@@ -1,7 +1,7 @@
-invalid Mosaic GPU configuration: unsupported compute capability `8.0`, expected Hopper or Blackwell
+invalid Mosaic GPU configuration: unsupported compute capability `8.0`, expected 9.0 through 12.9
 module verified: true
 buffer 0: f32[5]
 buffer 1: f32[5]
 parameter slots: [0, 1]
 10.0: admitted
-12.1: kernel compiler `ryft_mosaic::kernels::gpu` cannot implement `mosaic_gpu.tmem` contract ``tcgen05` requires compute capability 10.0, 10.1, or 11.0 in the pinned compiler`: missing Mosaic GPU lowering at ^0[2] ("src/main.rs:40:5"::"src/main.rs:40:18")
+12.1: kernel compiler `ryft_mosaic::kernels::gpu` cannot implement `mosaic_gpu.tmem` contract ``tcgen05` requires compute capability 10.0, 10.1, 10.3, 10.7, or 11.0 in the pinned compiler`: missing Mosaic GPU lowering at ^0[2] ("src/main.rs:41:5"::"src/main.rs:41:18")

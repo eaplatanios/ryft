@@ -4,9 +4,9 @@
 //! on unsharded device arrays with default layouts. Other shapes or layouts keep the portable projection. Differentiate
 //! in the enclosing XLA context so the reverse rule can decode the saved inputs.
 //!
-//! To run on a B200, bind the Mosaic GPU compiler with `GpuOperation` extensions, 192 threads per block, 227 KiB
-//! of available shared memory and `Mma::Tmem`. A verification budget of 2,048 grid points covers all four launches.
-//! Tracing alone requires no GPU.
+//! To run on a B200, bind the Mosaic GPU compiler with `GpuOperation` extensions and `Mma::Tmem`. Set the shared memory
+//! limit to the device's opt-in capacity. Use `options.with_launch(Launch::new(192)?)` to reproduce the benchmark
+//! launch. A verification budget of 2,048 grid points covers all four launches. Tracing alone requires no GPU.
 //!
 //! ```sh
 //! cargo run -p ryft --features models,mosaic --example kernels_grouped

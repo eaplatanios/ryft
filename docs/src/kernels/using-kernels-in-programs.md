@@ -2,15 +2,16 @@
 
 A verified kernel definition is not tied to the host interpreter. Called with host arrays, a kernel runs in the
 interpreter, as in [The Kernel Language](kernel-language.md). Called inside a traced XLA function, the same call
-becomes one instruction of a larger computation, and the transforms of that computation reach it. Batching adds an axis
-to the kernel's grid, and differentiation uses rules that you supply.
+becomes one instruction of a larger computation. Batching can add an axis to the kernel's grid. Forward mode can
+compute the value and its tangent in the same kernel.
 
-This chapter computes the average power of a signal with the `square_samples` kernel, traces it for XLA, batches it,
-calls a kernel that has no inputs and differentiates the call. It assumes The Kernel Language and
-[Just-In-Time Compilation](../compilation/just-in-time-compilation.md). Every program except one runs on a host with
-XLA's CPU plugin. XLA runs a kernel only after a _kernel compiler_ turns it into device code, and no kernel compiler
-targets the CPU. On the host, the interpreter computes every kernel result, and the programs show where XLA stops. The
-programs that run on the host use this dependency entry:
+This chapter computes the average power of a signal with the `square_samples` kernel and traces the computation for
+XLA. It shows how to batch signals, call a kernel that has no inputs and differentiate `square_samples`. It assumes
+The Kernel Language and [Just-In-Time Compilation](../compilation/just-in-time-compilation.md).
+
+Every program except one runs on a host with XLA's CPU plugin. XLA runs a kernel only after a _kernel compiler_
+turns it into device code, and no kernel compiler targets the CPU. On the host, the interpreter computes every
+kernel result, and the programs show where XLA stops. The programs that run on the host use this dependency entry:
 
 ```toml
 {{#include ../../generated/kernels-programs.toml}}
@@ -158,11 +159,10 @@ belongs to, and that context can batch a kernel call. With [`batch`](../api/ryft
 receive batching tracers of the array view, which do not implement `KernelCall`. That version does not compile, and the
 compiler reports that the trait bound `KernelCall` is not satisfied.
 
-Batching does not run the body once per signal. It rewrites the call. The grid gains a second parallel axis with one
-point per signal, `grid=[3:parallel, 2:parallel]`, and the new grid coordinate `batch` selects the row in both block
-mappings. Each block holds one row, `[1, 5]` for the samples and `[1, 2]` for the squares, and the body reads and
-writes row 0 of its block. The `reduce` that follows now averages over axis 1, which leaves one average power per
-signal.
+Batching rewrites this call to use a second parallel grid axis with one point per signal,
+`grid=[3:parallel, 2:parallel]`. The new grid coordinate `batch` selects the row in both block mappings. Each block
+holds one row, `[1, 5]` for the samples and `[1, 2]` for the squares, and the body reads and writes row 0 of its block.
+The `reduce` that follows now averages over axis 1, which leaves one average power per signal.
 
 The host cannot run the batched program, but it can run the batched definition.
 [`KernelDefinition::batched`](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.batched) applies the same
@@ -170,6 +170,20 @@ rewrite to the definition. The first argument is the number of batch items, and 
 batch axis for each parameter, the output included. The batched definition is verified again, with a budget of six
 grid points for the $3 \times 2$ grid. Interpreting it gives both rows of squares, and the loop checks each row against
 an ordinary call of `square_samples`.
+
+The signals share the same grid bounds. A kernel can also share a scalar prefetch input across the batch. If each
+signal supplies its own prefetched scalar, batching stages a `scan` that calls the original kernel once per signal
+and stacks the results along a leading axis. For example, each signal can select a different starting offset for
+its first tile. To vary the number of tiles too, use a bounded dimension as the extent and bind it to a prefetched
+scalar. For example, `GridAxis::parallel(count).with_prefetch(0)` takes its extent from the first prefetched scalar.
+A zero extent skips the body. An `inout` array retains its original values outside the updated prefix. Every element
+of a fresh output must still be initialized.
+
+Native compilation needs static grid bounds and known prefetch values. When these vary, specialize each call on
+the host with
+[`specialize_grid`](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.specialize_grid) and
+[`specialize_prefetch`](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.specialize_prefetch)
+before staging it.
 
 ### Kernels Without Inputs
 
@@ -202,12 +216,12 @@ Contexts describes the same situation for ordinary operations.
 
 ## Derivative Rules and Pure Fallbacks
 
-A kernel body writes its outputs through mutable references, and Ryft does not differentiate it. To differentiate a
-function that calls a kernel, you supply the derivative.
-[`KernelStagingContext`](../api/ryft_xla/kernels/staging/trait.KernelStagingContext.html) offers two ways to attach one
-in an XLA trace. A _pure fallback_ is an ordinary program with the same inputs and outputs as the kernel, and Ryft
-differentiates the fallback in place of the kernel. An explicit rule computes the derivative directly. The following
-program tries the call without either, then with each.
+For a sample $x$ and an input direction $dx$, forward mode computes the square $x^2$ and its tangent $2x\,dx$ in one
+pass over the tiles. The following program checks the resulting kernel against a _pure fallback_, an ordinary program
+that computes the same squares. It then supplies a rule that calls the original kernel for the squares and computes the
+tangent separately. Both alternatives use
+[`KernelStagingContext`](../api/ryft_xla/kernels/staging/trait.KernelStagingContext.html) to attach the derivative to
+the call.
 
 ```rust
 {{#include ../../examples/kernels/fallback.rs:imports}}
@@ -217,28 +231,35 @@ program tries the call without either, then with each.
 {{#include ../../examples/kernels/fallback.rs:main}}
 ```
 
-The first and last lines report different failures. Between them, check whether you can find a `kernel_call` in the
-derivative that produced the printed value and tangent.
+For the first sample, $x = -2$ and $dx = 1$, so the first square is 4 and the first tangent is $-4$.
 
 ```text
 {{#include ../../examples/kernels/fallback_output.txt}}
 ```
 
-The first line shows that forward mode stops at an ordinary call, because the `kernel_call` instruction has no
-differentiation rule.
+The first trace contains one `kernel_call` even after differentiation. To inspect or run that kernel directly, use
+[`VerifiedKernel::jvp`](../api/ryft_kernels/compilation/struct.VerifiedKernel.html#method.jvp). The selection `&[0]`
+asks for the derivative with respect to the first input. The new definition accepts the samples followed by their
+tangents. Each of the three grid points writes a tile of squares and a tile of tangents. Both stores skip the sixth
+position, which lies outside the five-element signal.
+
+Automatic forward mode requires separate inputs and outputs, effects confined to local array state and a forward
+rule for each operation in the body. Specialize scalar prefetch values first. A tiled body can use masks and
+non-atomic loads and stores. Structured control flow requires a body expressed entirely in array IR. For a kernel
+that updates an input in place, supply an explicit derivative. Peer calls, linearization and reverse mode also
+require explicit rules.
 
 [`trace_projected`](../api/ryft/struct.TracingContext.html#method.trace_projected) traces the fallback
 $x \mapsto x \cdot x$ for the type of `samples`, and
 [`stage_kernel_with_fallback`](../api/ryft_xla/kernels/staging/trait.KernelStagingContext.html#method.stage_kernel_with_fallback)
 attaches it to the call. Ordinary execution of the staged call still runs the kernel. Its forward mode derivative,
-printed next, contains no `kernel_call` at all. Both the value `%2` and the tangent `%5` come from the fallback, and
-the tangent is $x \, dx + x \, dx = 2 x \, dx$. That is why this derivative runs on the CPU and prints the squares and
-the tangent $2x = (-4, 2, 6, -8, 10)$ for $dx = 1$.
+printed after the two arrays, contains no `kernel_call`. Both the value `%2` and the tangent `%5` come from the
+fallback. The two products `%3` and `%4` each contribute $x\,dx$ to the tangent. XLA can run those ordinary array
+operations on the CPU without a kernel compiler.
 
-Try changing `tile * tile` to `tile + tile` in `square_samples`. The printed value and tangent stay the same because the
-derivative uses only the fallback. The next assertion fails because it calls `square_samples(&samples)` in the host
-interpreter. For the first sample, the fallback returns 4 while the modified kernel returns $-4$. Restore `tile * tile`
-to reach the explicit rule.
+Try changing `tile * tile` to `tile + tile` in `square_samples`. The first printed value becomes $-4$ and its tangent
+becomes 2. The fallback still computes 4 and $-4$, so the comparison fails. Restore `tile * tile` to reach the explicit
+rule.
 
 This comparison checks that the fallback agrees with the interpreted kernel on these inputs. To catch a compiler that
 generates incorrect device code, also run the kernel on the GPU. The cuTile program above compares the average power.

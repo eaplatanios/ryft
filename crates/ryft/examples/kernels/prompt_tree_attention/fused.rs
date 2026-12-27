@@ -16,7 +16,7 @@ use ryft::kernels::{
     DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelDefinition, KernelError, KernelExtension, KernelSchedule,
 };
 #[cfg(feature = "mosaic")]
-use ryft::mosaic::kernels::gpu::{Compiler, GpuOperation, LoopSchedule, Mma, Options, Target};
+use ryft::mosaic::kernels::gpu::{Compiler, GpuOperation, LoopSchedule, Mma, Options, ProductSchedule, Target};
 #[cfg(feature = "mosaic")]
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 #[cfg(feature = "mosaic")]
@@ -148,27 +148,29 @@ where
     Ok((query.convert_element_type(DataType::BF16)?, key, value))
 }
 
-/// Keeps the forward schedule and assigns two cooperating blocks to each backward tile.
+/// Keeps the forward schedule and splits each backward product across cooperating blocks.
 #[cfg(feature = "mosaic")]
 pub(super) fn with_backward<const SIZE: usize, const MEMBERS: usize>(
     binding: KernelCompilerBinding,
+    target: Target,
     tokens: usize,
     heads: usize,
 ) -> Result<KernelCompilerBinding, Box<dyn Error>> {
     let definition = gradients_definition::<ROWS, SIZE, MEMBERS>(tokens, heads)?;
-    attach(binding, &definition)
+    attach(binding, target, &definition)
 }
 
-/// Assigns the collective schedule to a backward kernel without changing the forward schedule.
+/// Splits the backward products on the same device as the forward pass without changing its schedule.
 #[cfg(feature = "mosaic")]
 pub(super) fn attach<Extension>(
     binding: KernelCompilerBinding,
+    target: Target,
     definition: &KernelDefinition<Extension>,
 ) -> Result<KernelCompilerBinding, Box<dyn Error>>
 where
     Extension: KernelExtension + Into<GpuOperation> + TryFrom<XlaKernelExtension, Error = ProgramError> + Send + Sync,
 {
-    let (target, options, schedule) = configuration()?;
+    let (options, schedule) = configuration();
     let backward = KernelCompilerBinding::new_with_extensions::<_, _, Extension>(
         Compiler,
         target,
@@ -180,19 +182,15 @@ where
     Ok(binding.with_kernel(definition, backward)?)
 }
 
-/// Both head sizes use the same cluster and pipeline depth.
+/// Both head sizes use the same decomposition and pipeline depth. Mosaic chooses the launch for the target.
 #[cfg(feature = "mosaic")]
-pub(super) fn configuration() -> Result<(Target, Options, KernelSchedule), Box<dyn Error>> {
-    let target = Target::new(10, 0)?
-        .with_threads_per_block(448)?
-        .with_blocks_per_cluster(2)?
-        .with_maximum_shared_memory_bytes(227 * 1024)?;
+pub(super) fn configuration() -> (Options, KernelSchedule) {
     let options = Options::default()
         .with_mma(Mma::Tmem)
         .with_approximate_exp(true)
-        .with_loop_schedule(LoopSchedule::Collective);
+        .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
     let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-    Ok((target, options, schedule))
+    (options, schedule)
 }
 
 /// The per-kernel assignment must match the shapes after flattening heads into the channel dimension.
@@ -221,12 +219,14 @@ fn gradients_definition<const WIDTH: usize, const SIZE: usize, const MEMBERS: us
 mod tests {
     use ryft::kernels::KernelCompiler;
     use ryft::mlir::{Context, Operation, WalkOrder, WalkResult};
+    use ryft::mosaic::kernels::gpu::Launch;
 
     use super::*;
 
     #[test]
     fn test_gradients_definition() -> Result<(), Box<dyn Error>> {
-        let (target, options, schedule) = configuration()?;
+        let target = Target::new(10, 0)?.with_maximum_shared_memory_bytes(227 * 1024)?;
+        let (options, schedule) = configuration();
         for definition in
             [gradients_definition::<ROWS, 256, 2>(60032, 32)?, gradients_definition::<ROWS, 512, 8>(60032, 32)?]
         {
@@ -240,8 +240,8 @@ mod tests {
     #[test]
     fn test_gradients_definition_warp() -> Result<(), Box<dyn Error>> {
         let context = Context::new();
-        let target = Target::new(10, 0)?.with_threads_per_block(128)?.with_maximum_shared_memory_bytes(227 * 1024)?;
-        let options = Options::default().with_mma(Mma::Warp);
+        let target = Target::new(10, 0)?.with_maximum_shared_memory_bytes(227 * 1024)?;
+        let options = Options::default().with_launch(Launch::new(128)?).with_mma(Mma::Warp);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::MIN);
 
         // Both long sequences require a static coverage proof. The 512-channel case only fits if the two loop

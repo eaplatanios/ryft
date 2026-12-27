@@ -9,22 +9,24 @@
 //! Each native matrix instruction contributes one eager partial product, rounded to the type of the accumulator.
 //! Hardware can round differently within an instruction, which matters most for `f16` accumulators. Two kinds of tensor
 //! memory products instead follow the arithmetic measured on compute capability 10.0, whatever the target. Products of
-//! `f32` inputs match its results bit for bit. So do dense block-scaled products and sparse ones of packed `E2M1`
-//! inputs unless a partial sum is subnormal. Products of `i8` inputs are exact, with `i32` sums that wrap like the
-//! native ones. Portable array operations retain their own accumulation rules.
+//! `f32` inputs match its results bit for bit. So do its dense block-scaled products and 4:8 sparse products of packed
+//! `E2M1` inputs unless a partial sum is subnormal. Products of `i8` inputs are exact, with `i32` sums that wrap like
+//! the native ones. Portable array operations retain their own accumulation rules.
+
+use std::ops::Range;
 
 use ryft_core::{
     Abs, Add, And, Array, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayReference, ArrayType, AssertionError,
-    BlockDequantize, BlockQuantize, BlockQuantizedValue, BlockScaleRule, ConvertElementType, DataType, Dot,
-    DotDimensionNumbers, EagerContext, InterpretableOperation, InterpretationDriver, Maximum, Minimum, Mul,
-    Nvfp4GlobalScaling, Nvfp4ScaleSelection, Operation, Or, ProgramError, Reduce, ReferenceType, Reshape, Slice,
-    Transpose, TypeError, Typed, ValueProjection, Xor, bf16, f16,
+    BlockDequantize, BlockQuantize, BlockQuantizedValue, BlockScaleRule, Concretizable, ConvertElementType, DataType,
+    Dot, DotDimensionNumbers, EagerContext, InterpretableOperation, InterpretationDriver, Maximum, Minimum, Mul,
+    Nvfp4GlobalScaling, Nvfp4ScaleSelection, Operation, Or, ProgramError, Reduce, ReferenceAccessOperation,
+    ReferenceType, Reshape, Slice, Transpose, TypeError, Typed, ValueProjection, Xor, bf16, f16,
 };
-use ryft_kernels::KernelOperation;
+use ryft_kernels::{KernelExtension, KernelOperation};
 
 use crate::kernels::gpu::operations::{AtomicOperation, GpuOperation};
 use crate::kernels::gpu::quantization::QuantizationOperation;
-use crate::kernels::gpu::tmem::{TmemOperation, format_tmem_sparse_metadata};
+use crate::kernels::gpu::tmem::{Accumulation, TmemOperation, format_tmem_sparse_metadata, sparse_shape};
 use crate::kernels::gpu::wgmma_issue_width;
 
 impl InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<Self>>> for GpuOperation {
@@ -44,7 +46,39 @@ impl InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<Se
         };
 
         let outputs = match *self {
-            Self::Tmem(operation) => return operation.interpret(inputs, &output_types),
+            Self::Tmem(operation) => return operation.interpret(inputs, &output_types, None),
+            Self::TmemAccess(access) => {
+                // Keep the original allocation behind each view. A write through the selected reference must be
+                // visible to later accesses through the root after the corresponding wait.
+                let operation = access.operation();
+                let mut selected = inputs[..operation.base_input_count()].to_vec();
+                for (index, input) in selected.iter_mut().enumerate() {
+                    if let Some(slice) = self.reference_slice(index) {
+                        let reference = ValueProjection::<ReferenceType<ArrayType>>::projected(input)?;
+                        *input = slice.select(reference, inputs)?.into();
+                    }
+                }
+
+                // Sparse metadata is copied in formatted tiles. Only after undoing the format can we select
+                // the requested contraction interval from each row.
+                let mut bytes = None;
+                if let Some(input) = access.metadata_input() {
+                    let slice = access.reference_slice(input).unwrap();
+                    let offset = if let Some((position, _, _)) = slice.index() {
+                        Some(array(position)?.concretize()?)
+                    } else {
+                        None
+                    };
+                    let reference = ValueProjection::<ReferenceType<ArrayType>>::projected(&inputs[input])?;
+                    let shape = sparse_shape(reference.r#type().referent()).unwrap();
+                    let logical = ArrayType::new_static(DataType::U8, shape);
+                    let axis = slice.axes(&logical, offset)?[1];
+                    let start = axis.start() / 8;
+                    bytes = Some(start..start + axis.size() / 8);
+                }
+
+                return operation.interpret(&selected, &output_types, bytes);
+            }
             Self::Quantization(operation) => operation.interpret(inputs)?,
             Self::Atomic(operation) => {
                 let destination = ValueProjection::<ReferenceType<ArrayType>>::projected(&inputs[0])?;
@@ -57,12 +91,34 @@ impl InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<Se
                 })?;
                 return Ok(vec![]);
             }
+            Self::Trace { id } => {
+                let buffer = ValueProjection::<ReferenceType<ArrayType>>::projected(&inputs[0])?;
+                buffer.update(|current| {
+                    let mut words = current.elements::<u64>()?;
+                    let capacity = (words.len() - 1) / 2;
+
+                    // Clamp before incrementing so even an arbitrary initial count cannot wrap or index past
+                    // the window. The interpreter has no device clock.
+                    let count = words[0].min(capacity as u64);
+                    if count < capacity as u64 {
+                        let index = 1 + 2 * count as usize;
+                        words[index] = u64::from(id);
+                        words[index + 1] = 0;
+                    }
+
+                    words[0] = count + 1;
+
+                    Ok((Array::from_elements(current.r#type().into_owned(), &words)?, ()))
+                })?;
+
+                return Ok(vec![]);
+            }
             Self::Native(_) => {
                 return Err(ProgramError::UnsupportedOperation {
                     message: "the host interpreter cannot execute unchecked native code".into(),
                 });
             }
-            Self::Exchange { .. } => {
+            Self::Exchange(_) => {
                 // The protocol interpreter stores the received arrays while the body is suspended.
                 return Ok(vec![]);
             }
@@ -75,7 +131,7 @@ impl InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<Se
             }
             Self::Nvfp4 { tensor_scale } | Self::Nvfp4Sparse { tensor_scale } => {
                 let (left, step) = if matches!(self, Self::Nvfp4Sparse { .. }) {
-                    (expand_sparse_pairs(array(0)?, array(5)?)?, 128)
+                    (expand_sparse_fp4(array(0)?, &array(5)?.elements::<u8>()?)?, 128)
                 } else {
                     (array(0)?.clone(), 64)
                 };
@@ -176,10 +232,24 @@ impl TmemOperation {
         self,
         inputs: &[ArrayIrValue<Array>],
         output_types: &[ArrayIrType],
+        metadata_bytes: Option<Range<usize>>,
     ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
         let array = |index: usize| ValueProjection::<ArrayType>::projected(&inputs[index]);
         let reference = |index: usize| ValueProjection::<ReferenceType<ArrayType>>::projected(&inputs[index]);
         let left = || if self.left_in_tmem() { reference(0)?.read() } else { Ok(array(0)?.clone()) };
+
+        // The first product can initialize the destination. Resolve its condition before reading any prior sum.
+        let accumulator = |accumulate| -> Result<_, ProgramError> {
+            let index = self.destination_index();
+            let accumulate = match accumulate {
+                Accumulation::Constant(value) => value,
+                Accumulation::Runtime => array(index + 1)?.concretize()?,
+            };
+            let destination = reference(index)?;
+            let initial = if accumulate { Some(destination.read()?) } else { None };
+            Ok((destination, initial))
+        };
+
         let (destination, value) = match self {
             Self::Allocate { .. }
             | Self::AllocateInput { .. }
@@ -201,8 +271,7 @@ impl TmemOperation {
             }
             Self::Mma { accumulate, .. } => {
                 let left = left()?;
-                let destination = reference(2)?;
-                let initial = if accumulate { Some(destination.read()?) } else { None };
+                let (destination, initial) = accumulator(accumulate)?;
                 let accumulator = destination.r#type().referent().data_type();
                 let data_type = left.r#type().data_type();
                 let product = if data_type == DataType::F32 {
@@ -213,9 +282,8 @@ impl TmemOperation {
                 (destination, product)
             }
             Self::MmaSparse { accumulate, .. } | Self::MmaSparseBlockScaled { accumulate } => {
-                let destination = reference(inputs.len() - 1)?;
-                let initial = if accumulate { Some(destination.read()?) } else { None };
-                let metadata = reference(inputs.len() - 2)?.read()?;
+                let (destination, initial) = accumulator(accumulate)?;
+                let metadata = reference(self.destination_index() - 1)?.read()?;
                 let scales = if matches!(self, Self::MmaSparseBlockScaled { .. }) {
                     Some([reference(2)?.read()?, reference(3)?.read()?])
                 } else {
@@ -224,25 +292,22 @@ impl TmemOperation {
 
                 let accumulator = destination.r#type().referent().data_type();
                 let left = left()?;
+                let selectors = sparse_selectors(&metadata, left.r#type().data_type(), metadata_bytes)?;
                 let product = match scales {
                     Some([left_scales, right_scales]) if left.r#type().data_type() == DataType::U8 => {
-                        // An omitted pair can become two zeros because `E2M1` has no infinities or NaNs and every scale
-                        // also covers retained pairs.
-                        let rows = left.r#type().dimension(0).value().unwrap();
-                        let groups = sparse_selectors(&metadata, DataType::U8)?;
-                        let groups = groups.iter().flat_map(|code| [code & 15, code >> 4]).collect::<Vec<_>>();
-                        let groups = Array::matrix(rows, groups.len() / rows, groups)?;
-                        let left = expand_sparse_pairs(&left, &groups)?;
+                        // An omitted element can become zero because `E2M1` has no infinities or NaNs and every scale
+                        // also covers retained elements.
+                        let groups = selectors.iter().flat_map(|code| [code & 15, code >> 4]).collect::<Vec<_>>();
+                        let left = expand_sparse_fp4(&left, &groups)?;
                         block_scaled_matmul(&left, array(1)?, &left_scales, &right_scales, true, initial)?
                     }
-                    scales => sparse_matmul(&left, array(1)?, &metadata, scales, initial, accumulator)?,
+                    scales => sparse_matmul(&left, array(1)?, &selectors, scales, initial, accumulator)?,
                 };
 
                 (destination, product)
             }
             Self::MmaBlockScaled { accumulate, .. } | Self::MmaNvfp4 { accumulate, .. } => {
-                let destination = reference(4)?;
-                let initial = if accumulate { Some(destination.read()?) } else { None };
+                let (destination, initial) = accumulator(accumulate)?;
                 let mut left_scales = reference(2)?.read()?;
                 let right_scales = reference(3)?.read()?;
 
@@ -434,7 +499,8 @@ fn tf32_matmul(left: &Array, right: &Array, initial: Option<Array>) -> Result<Ar
 /// [`scaled_elements`] defines. Products that are zero do not count, but products that cancel do.
 ///
 /// These rules come from measurements on compute capability 10.0 (B200). They reproduce its results bit-for-bit unless
-/// a partial sum is subnormal, which can change its last bits.
+/// a partial sum is subnormal, which can change its last bits. For scale formats and sparse products that require
+/// compute capability 10.7, the interpreter applies the same rounding model without a bit-for-bit guarantee.
 fn block_scaled_matmul(
     left: &Array,
     right: &Array,
@@ -506,8 +572,8 @@ fn instruction_sum(terms: &[f64], place: i32) -> f32 {
 
 /// Returns every element of a matrix times the scale of its block along the rows, together with the exponent that
 /// aligns its products. For an `fp8` element this is the sum of the exponents of the element and its scale. For an
-/// `E2M1` element it is only the exponent of the scale. Subnormal `fp8` elements and `F8E4M3FN` scales have the
-/// exponent of the smallest normal value.
+/// `E2M1` element it is only the exponent of the scale. Subnormal elements and scales use the exponent of the
+/// smallest normal value of their respective types.
 fn scaled_elements(input: &Array, scales: &Array) -> Result<Vec<(f64, i32)>, ProgramError> {
     let smallest = match input.r#type().data_type() {
         DataType::F8E4M3FN => Some(-6),
@@ -515,7 +581,11 @@ fn scaled_elements(input: &Array, scales: &Array) -> Result<Vec<(f64, i32)>, Pro
         _ => None,
     };
 
-    let smallest_scale = if scales.r#type().data_type() == DataType::F8E4M3FN { -6 } else { -127 };
+    let smallest_scale = match scales.r#type().data_type() {
+        DataType::F8E4M3FN => -6,
+        DataType::F8E5M3FNU => -14,
+        _ => -127,
+    };
     let columns = input.r#type().dimension(1).value().unwrap();
     let blocks = scales.r#type().dimension(1).value().unwrap();
     let elements = input.convert_element_type(DataType::F64)?.elements::<f64>()?;
@@ -546,7 +616,11 @@ fn unpack_pairs(input: &Array) -> Result<Array, ProgramError> {
 }
 
 /// Returns the selectors of a formatted metadata tile in row-major order, with four retained positions per byte.
-fn sparse_selectors(metadata: &Array, input_type: DataType) -> Result<Vec<u8>, ProgramError> {
+fn sparse_selectors(
+    metadata: &Array,
+    input_type: DataType,
+    selection: Option<Range<usize>>,
+) -> Result<Vec<u8>, ProgramError> {
     let shape = metadata.r#type().static_shape().unwrap();
     let [row_tiles, column_tiles, height, bytes] = *shape.dimensions() else { unreachable!() };
 
@@ -557,16 +631,29 @@ fn sparse_selectors(metadata: &Array, input_type: DataType) -> Result<Vec<u8>, P
         .reshape([row_tiles, column_tiles, height, bytes])?
         .transpose([0, 2, 1, 3])?;
 
-    Ok(selectors.logical_bytes())
+    let mut selectors = selectors.logical_bytes();
+    if let Some(range) = selection {
+        let width = column_tiles * bytes;
+        let selected = range.len();
+        for row in 0..row_tiles * height {
+            let start = row * width + range.start;
+            selectors.copy_within(start..start + selected, row * selected);
+        }
+        selectors.truncate(row_tiles * height * selected);
+    }
+
+    Ok(selectors)
 }
 
 /// Multiplies only the retained elements in each instruction. An omitted position skips the corresponding right-hand
-/// side value even if it is infinite or NaN. A retained zero still multiplies that value. Every instruction rounds its
-/// partial product to the type of the accumulator. The `f32` partial products of `i8` inputs are exact.
+/// side value even if it is infinite or NaN. A retained zero still multiplies that value. Each unscaled instruction
+/// rounds its partial product to the type of the accumulator before addition. The `F32` partial products of `I8` inputs
+/// are exact. With block scales the interpreter applies the rounding rule of [`block_scaled_matmul`] to the combined
+/// sum of the accumulator and retained products.
 fn sparse_matmul(
     left: &Array,
     right: &Array,
-    metadata: &Array,
+    selectors: &[u8],
     scales: Option<[Array; 2]>,
     initial: Option<Array>,
     accumulator: DataType,
@@ -577,28 +664,49 @@ fn sparse_matmul(
     let data_type = left.r#type().data_type();
     let step = 512 / data_type.bit_width();
 
-    let selectors = sparse_selectors(metadata, data_type)?;
-
-    let (left, right) = if let Some([left_scales, right_scales]) = scales {
-        let left = BlockQuantizedValue::new(left.clone(), left_scales).block_dequantize(1, DataType::F32)?;
-        let right_scales = right_scales.slice_axis(0, 0, columns, 1)?;
-        let right = BlockQuantizedValue::new(right.clone(), right_scales.transpose([1, 0])?)
-            .block_dequantize(0, DataType::F32)?;
-        (left, right)
-    } else {
-        (left.convert_element_type(DataType::F32)?, right.convert_element_type(DataType::F32)?)
+    let position = |index: usize| {
+        let selector = (selectors[index / 4] >> (2 * (index % 4))) & 3;
+        4 * (index / 2) % contraction + usize::from(selector)
     };
 
-    let left = left.elements::<f32>()?;
-    let right = right.elements::<f32>()?;
+    // A scaled input can exceed `F32` even when its product is small. Apply the dense alignment rule to the
+    // 32 retained products of each sparse instruction and round only after adding the accumulator.
+    if let Some([left_scales, right_scales]) = scales {
+        let left = scaled_elements(left, &left_scales)?;
+        let right = scaled_elements(&right.transpose([1, 0])?, &right_scales)?;
+        let mut output = match initial {
+            Some(initial) => initial.elements::<f32>()?,
+            None => vec![0.0; rows * columns],
+        };
+
+        for (index, output) in output.iter_mut().enumerate() {
+            let row = index / columns * (contraction / 2);
+            let column = index % columns * contraction;
+            for start in (row..row + contraction / 2).step_by(32) {
+                let initial = f64::from(*output);
+                let mut terms = [(initial, exponent(initial).max(f32::MIN_EXP - 1)); 33];
+                for (i, term) in (start..).zip(&mut terms[1..]) {
+                    let (left, right) = (left[i], right[column + position(i)]);
+                    *term = (left.0 * right.0, left.1 + right.1);
+                }
+
+                let exponents = terms.iter().filter(|term| term.0 != 0.0).map(|term| term.1);
+                *output = instruction_sum(&terms.map(|term| term.0), exponents.max().unwrap_or(0) - 25);
+            }
+        }
+
+        return Array::matrix(rows, columns, output);
+    }
+
+    let left = left.convert_element_type(DataType::F32)?.elements::<f32>()?;
+    let right = right.convert_element_type(DataType::F32)?.elements::<f32>()?;
     let mut sum = initial;
     for start in (0..contraction).step_by(step) {
         let mut partial = vec![0.0f32; rows * columns];
         for (row, output) in partial.chunks_mut(columns).enumerate() {
             for i in 0..step / 2 {
                 let index = (row * contraction + start) / 2 + i;
-                let selector = (selectors[index / 4] >> (2 * (i % 4))) & 3;
-                let k = start + 4 * (i / 2) + usize::from(selector);
+                let k = position(index);
                 for (sum, &value) in output.iter_mut().zip(&right[k * columns..]) {
                     *sum += left[index] * value;
                 }
@@ -615,16 +723,18 @@ fn sparse_matmul(
     Ok(sum.unwrap())
 }
 
-/// A byte holds one adjacent pair of values. Each group of eight logical elements retains two pairs in increasing
-/// order. Reject an invalid selector before evaluating any part of the product.
-fn expand_sparse_pairs(input: &Array, metadata: &Array) -> Result<Array, ProgramError> {
+/// Restores the omitted zeros of a sparse `E2M1` matrix. Each code selects two positions out of four. In the 4:8
+/// format each position holds a pair of elements, so one code consumes two input bytes. The 2:4 format uses twice
+/// as many codes and places the two elements of each input byte independently.
+fn expand_sparse_fp4(input: &Array, codes: &[u8]) -> Result<Array, ProgramError> {
     let shape = input.r#type().static_shape().unwrap();
     let [rows, columns] = shape.dimensions() else { unreachable!() };
     let output_type = input.r#type().into_owned().with_layout(None).with_shape([*rows, columns * 2]);
     let retained = input.elements::<u8>()?;
-    let mut pairs = vec![0u8; Array::element_count(&output_type)?];
+    let individual = codes.len() == retained.len();
+    let mut expanded = vec![0u8; Array::element_count(&output_type)?];
 
-    for (index, code) in metadata.elements::<u8>()?.into_iter().enumerate() {
+    for (index, &code) in codes.iter().enumerate() {
         let first = usize::from(code & 3);
         let second = usize::from(code >> 2);
         if first >= second || second >= 4 {
@@ -638,11 +748,18 @@ fn expand_sparse_pairs(input: &Array, metadata: &Array) -> Result<Array, Program
             .into());
         }
 
-        pairs[4 * index + first] = retained[2 * index];
-        pairs[4 * index + second] = retained[2 * index + 1];
+        if individual {
+            let byte = retained[index];
+            for (position, value) in [(first, byte & 15), (second, byte >> 4)] {
+                expanded[2 * index + position / 2] |= value << (4 * (position % 2));
+            }
+        } else {
+            expanded[4 * index + first] = retained[2 * index];
+            expanded[4 * index + second] = retained[2 * index + 1];
+        }
     }
 
-    Array::from_elements(output_type, &pairs)
+    Array::from_elements(output_type, &expanded)
 }
 
 #[cfg(test)]
@@ -651,41 +768,48 @@ mod tests {
     use std::collections::HashSet;
     #[cfg(feature = "xla")]
     use std::num::NonZeroUsize;
-    #[cfg(feature = "xla")]
-    use std::ops::Range;
 
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Context, EmptyRegionDriver, Layout, ReductionKind, ReferenceRead, ReferenceWrite, StridedLayout, TiledLayout,
+        Context, EmptyRegionDriver, Layout, Provenance, ReductionKind, ReferenceRead, ReferenceWrite, StridedLayout,
+        TiledLayout,
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
-        Grid, GridAxis, KernelCallOperation, KernelDebugOptions, KernelDefinition, KernelParameter,
-        KernelParameterAccess, ParameterWindow,
+        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDebugOptions, KernelDefinition,
+        KernelInterpretationError, KernelParameter, KernelParameterAccess, MappingExpression, ParameterWindow,
     };
 
     #[cfg(feature = "xla")]
     use ryft_core::{
-        AbsOperation, ArrayElement, ArrayOperation, Atan2Operation, CeilOperation, ClampOperation,
-        ConcatenateOperation, CosOperation, CountLeadingZerosOperation, DivOperation, ErfOperation, ExpM1Operation,
-        FloorOperation, Ln1pOperation, LogOperation, LogisticOperation, MeshAxis, MeshAxisType, PowOperation,
-        RemOperation, RoundOperation, RoundingMethod, ShiftKind, ShiftOperation, SignOperation, SinOperation,
-        SliceOperation, SqrtOperation, TanOperation, TanhOperation,
+        AbsOperation, Add, ArrayElement, ArrayOperation, Atan2Operation, Broadcast, CeilOperation, ClampOperation,
+        Compare, ComparisonDirection, ConcatenateOperation, Condition, ConvertElementType, CosOperation,
+        CountLeadingZerosOperation, DimensionToScalar, DivOperation, ErfOperation, ExpM1Operation, FloorOperation,
+        Ln1pOperation, LogOperation, LogisticOperation, MeshAxis, MeshAxisType, Mul, NamedAxes, PowOperation,
+        RemOperation, Reshape, RoundOperation, RoundingMethod, Select, ShiftKind, ShiftOperation, SignOperation,
+        SinOperation, SliceOperation, SqrtOperation, StagingContext, Sub, TanOperation, TanhOperation, Tracer, bf16,
     };
     #[cfg(feature = "xla")]
-    use ryft_kernels::{BoundaryPolicy, KernelSchedule, MappingExpression};
+    use ryft_kernels::{
+        KernelCompilationError, KernelCompiler, KernelContextExtension, KernelOperation, KernelReferenceTarget,
+        KernelSchedule,
+    };
     #[cfg(feature = "xla")]
     use ryft_pjrt::Value as PjrtValue;
     #[cfg(feature = "xla")]
-    use ryft_xla::{Array as XlaArray, CompilationOptions, KernelCompilerBinding};
+    use ryft_xla::{Array as XlaArray, CompilationOptions, KernelCompilerBinding, Session};
 
-    use crate::kernels::gpu::operations::GpuOperation::Tmem;
+    use crate::kernels::gpu::operations::GpuOperation::{Tmem, TmemAccess};
+    use crate::kernels::gpu::tests::{sliced_scale_product, sliced_sparse_product, trace_events};
+    use crate::kernels::gpu::tmem::TmemSlice;
 
     #[cfg(feature = "xla")]
-    use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel};
+    use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
     #[cfg(feature = "xla")]
-    use crate::kernels::gpu::{Compiler, Options, Target};
+    use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel, run_gpu_kernel_outputs, tmem_product};
+    #[cfg(feature = "xla")]
+    use crate::kernels::gpu::{Compiler, Error, Launch, Options, Target};
     #[cfg(feature = "xla")]
     use crate::xla::MosaicGpuCustomCallAdapter;
 
@@ -706,8 +830,60 @@ mod tests {
             .collect()
     }
 
+    /// Checks the square, event order, counts and both guards of each program against the same reference on the
+    /// host and device. Only device execution supplies timestamps.
+    fn check_trace_events(device: bool, run: impl Fn(&KernelDefinition<GpuOperation>, &[Array]) -> Vec<Vec<u8>>) {
+        let values = (0..512).map(|index| ((index % 17) as f32 - 8.0) / 8.0).collect::<Vec<_>>();
+        let squares = Array::vector(values.iter().map(|&x| x * x).collect()).unwrap();
+        let input = Array::vector(values).unwrap();
+        let baseline = run(&trace_events(0, &[]), std::slice::from_ref(&input));
+        assert_eq!(baseline, [squares.logical_bytes()]);
+
+        // A counter alone, an exact fill, and repeated events with uneven initial counts. The last program
+        // starts with a count that would wrap on an unchecked increment.
+        for (words, ids, counts) in
+            [(1, &[1, 2][..], [0; 4]), (5, &[1, 2], [0; 4]), (7, &[u32::MAX, 3, 3, 7], [0, 1, 3, u64::MAX])]
+        {
+            let definition = trace_events(words, ids);
+            let stride = words + 2;
+            let mut expected = (0..4 * stride).map(|index| 100 + index as u64).collect::<Vec<_>>();
+            for (program, &count) in counts.iter().enumerate() {
+                expected[program * stride + 1] = count;
+                // An unwritten timestamp must fail the check even if the initial contents are monotonic.
+                if device {
+                    let first = program * stride + 3;
+                    for slot in count as usize..words / 2 {
+                        expected[first + 2 * slot] = 0;
+                    }
+                }
+            }
+            let buffer = Array::vector(expected.clone()).unwrap();
+            let outputs = run(&definition, &[input.clone(), buffer]);
+            let [actual, trace] = outputs.as_slice() else { panic!("expected a square and trace buffer") };
+            assert_eq!(actual, &baseline[0]);
+            let trace = trace.as_chunks::<8>().0.iter().copied().map(u64::from_ne_bytes).collect::<Vec<_>>();
+            let capacity = words / 2;
+            for (program, count) in counts.into_iter().enumerate() {
+                let first = program * stride + 1;
+                expected[first] = count.saturating_add(ids.len() as u64).min(capacity as u64 + 1);
+                let mut previous = 0;
+                for (slot, &id) in (count as usize..capacity).zip(ids) {
+                    let index = first + 1 + 2 * slot;
+                    expected[index] = u64::from(id);
+                    let time = trace[index + 1];
+                    assert_eq!(time != 0, device);
+                    assert!(time >= previous);
+                    previous = time;
+                    expected[index + 1] = time;
+                }
+            }
+
+            assert_eq!(trace, expected);
+        }
+    }
+
     /// Builds a single grid point that reads whole matrices and writes one product.
-    fn product_call(inputs: &[Array]) -> KernelCallOperation {
+    fn product_call(inputs: &[Array], columns: usize) -> KernelCallOperation {
         let mut parameters = inputs
             .iter()
             .map(|input| {
@@ -715,9 +891,194 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let rows = inputs[0].r#type().dimension(0).value().unwrap();
-        let output = ArrayType::new_static(DataType::F32, [rows, 32]);
+        let output = ArrayType::new_static(DataType::F32, [rows, columns]);
         parameters.push(KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap());
         KernelCallOperation::new(Grid::empty(), parameters).unwrap()
+    }
+
+    /// Stores two disjoint tiles in one allocation, then selects the second tile or the tile named by the low bit
+    /// of a runtime scalar. Every element is distinct so a wrong row or column changes the answer.
+    fn sliced_accumulator(rows: usize, index: Option<u32>) -> (KernelDefinition<GpuOperation>, Vec<Array>) {
+        let tile = |start: usize| {
+            let values = (start..start + rows * 64).map(|element| element as f32).collect();
+            Array::matrix(rows, 64, values).unwrap()
+        };
+        let mut inputs = vec![tile(0), tile(rows * 64)];
+        if let Some(index) = index {
+            inputs.push(Array::scalar(index).unwrap());
+        }
+
+        let mut parameters = inputs
+            .iter()
+            .map(|input| {
+                KernelParameter::whole_array(input.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let output = inputs[0].r#type().into_owned();
+        parameters.push(KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap());
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let allocate = TmemOperation::Allocate { rows: rows as u16, columns: 128, data_type: DataType::F32 };
+            let allocation = context.bind(Extension(Tmem(allocate)), vec![], &[])?.remove(0);
+            let tiles = [references[0].read()?, references[1].read()?];
+            for (tile, start) in tiles.into_iter().zip([0, 64]) {
+                let store = TmemOperation::Store.with_slice(1, TmemSlice::new(start, 64)?)?;
+                context.bind(Extension(TmemAccess(store)), vec![], &[tile, allocation.clone()])?;
+            }
+
+            let mut operands = vec![allocation.clone()];
+            let slice = if index.is_some() {
+                let mask = context.lift(ArrayIrValue::Array(Array::scalar(1u32)?))?;
+                operands.push(references[2].read()?.and(&mask)?);
+                TmemSlice::new(0, 64)?.with_index(64, 2)?
+            } else {
+                TmemSlice::new(64, 64)?
+            };
+            let load = TmemOperation::Load.with_slice(0, slice)?;
+            let result = context.bind(Extension(TmemAccess(load)), vec![], &operands)?;
+            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &[allocation])?;
+            references.last().unwrap().write(&result[0])
+        })
+        .unwrap();
+        (definition, inputs)
+    }
+
+    /// An identity right input exposes the retained positions of each sparse row. The first half of the metadata
+    /// selects even positions and the second half selects odd positions.
+    fn sparse_slice(start: u16) -> (Vec<Array>, Array) {
+        let values = (0..128 * 32).map(|index| (1 + index % 29) as f32).collect::<Vec<_>>();
+        let mut expected = vec![0.0; 128 * 64];
+        for (index, &value) in values.iter().enumerate() {
+            expected[2 * index + usize::from(start / 64)] = value;
+        }
+
+        let left = Array::matrix(128, 32, values).unwrap().convert_element_type(DataType::BF16).unwrap();
+        let right = (0..64 * 64).map(|i| f32::from(i % 65 == 0)).collect();
+        let right = Array::matrix(64, 64, right).unwrap().convert_element_type(DataType::BF16).unwrap();
+        let selectors = [vec![0x88u8; 8], vec![0xdd; 8]].concat().repeat(128);
+        let metadata = Array::matrix(128, 16, selectors).unwrap();
+        let metadata = format_tmem_sparse_metadata(&metadata, DataType::BF16).unwrap();
+        (vec![left, right, metadata], Array::matrix(128, 64, expected).unwrap())
+    }
+
+    /// An identity right matrix exposes the four retained elements of every group of eight. An instruction reads
+    /// 64 selector positions in pairs or 128 individually. The same four scales of two multiply both inputs.
+    fn packed_sparse_slice(start: u16, width: u16) -> (KernelDefinition<GpuOperation>, Vec<Array>, Array) {
+        let (codes, positions) = match width {
+            64 => ([0x88u8, 0xdd], [[0, 1, 4, 5], [2, 3, 6, 7]]),
+            128 => ([0xe4, 0xc9], [[0, 1, 6, 7], [1, 2, 4, 7]]),
+            _ => unreachable!(),
+        };
+        let positions = positions[usize::from(start / width)];
+        let values = (0..128 * 64).map(|index| (1 + index % 3) as f32).collect::<Vec<_>>();
+        let mut expected = vec![0.0; 128 * 128];
+        for (group, values) in values.as_chunks::<4>().0.iter().enumerate() {
+            for (position, &value) in positions.into_iter().zip(values) {
+                expected[8 * group + position] = 4.0 * value;
+            }
+        }
+
+        let pack = |columns, elements| {
+            Array::matrix(128, columns, elements)
+                .unwrap()
+                .convert_element_type(DataType::F4E2M1FN)
+                .unwrap()
+                .reshape([128, columns / 2, 2])
+                .unwrap()
+                .bitcast_element_type(DataType::U8)
+                .unwrap()
+        };
+        let left = pack(64, values);
+        let right = pack(128, (0..128 * 128).map(|i| f32::from(i % 129 == 0)).collect());
+        let bytes = usize::from(width / 8);
+        let selectors = codes.map(|code| vec![code; bytes]).concat().repeat(128);
+        let metadata = Array::matrix(128, 2 * bytes, selectors).unwrap();
+        let metadata = format_tmem_sparse_metadata(&metadata, DataType::U8).unwrap();
+        let scales = Array::matrix(128, 4, vec![2.0f32; 128 * 4]).unwrap();
+        let scales = scales.convert_element_type(DataType::F8E4M3FN).unwrap();
+        let inputs = vec![left, right, metadata, scales];
+
+        let definition = KernelDefinition::trace(product_call(&inputs, 128), |(references, _)| {
+            let context = references[0].context();
+            let bind = |operation, inputs: &[_]| context.bind(Extension(Tmem(operation)), vec![], inputs);
+            let complete = |token: &[_]| {
+                bind(TmemOperation::Commit, token)?;
+                bind(TmemOperation::Wait, token)
+            };
+            let sum = bind(TmemOperation::Allocate { rows: 128, columns: 128, data_type: DataType::F32 }, &[])?;
+            let metadata = bind(TmemOperation::AllocateSparseMetadata { rows: 128, contraction: 2 * width }, &[])?;
+            let scales = TmemOperation::AllocateScales { rows: 128, blocks: 4, data_type: DataType::F8E4M3FN };
+            let scales = bind(scales, &[])?;
+            complete(&bind(TmemOperation::CopySparseMetadata, &[references[2].read()?, metadata[0].clone()])?)?;
+            complete(&bind(TmemOperation::CopyScales, &[references[3].read()?, scales[0].clone()])?)?;
+
+            let product = TmemOperation::MmaSparseBlockScaled { accumulate: false.into() };
+            let product = product.with_slice(4, TmemSlice::new(start, width)?)?;
+            let operands = [
+                references[0].read()?,
+                references[1].read()?,
+                scales[0].clone(),
+                scales[0].clone(),
+                metadata[0].clone(),
+                sum[0].clone(),
+            ];
+            complete(&context.bind(Extension(TmemAccess(product)), vec![], &operands)?)?;
+            let result = bind(TmemOperation::Load, &sum)?;
+            bind(TmemOperation::Release, &scales)?;
+            bind(TmemOperation::Release, &metadata)?;
+            bind(TmemOperation::Release, &sum)?;
+            references[4].write(&result[0])
+        })
+        .unwrap();
+        (definition, inputs, Array::matrix(128, 128, expected).unwrap())
+    }
+
+    /// Both matrices use the same scale allocation. The first and last four scales vary by row and by contraction
+    /// group. Multiplication by the scaled identity keeps every result exact.
+    fn scale_slices() -> (Vec<Array>, Array) {
+        let mut scales = vec![127u8; 128 * 132];
+        for row in 0..128 {
+            for group in 0..4 {
+                scales[row * 132 + group] += ((row + group) % 3) as u8;
+                scales[row * 132 + 128 + group] += (1 + (2 * row + group) % 3) as u8;
+            }
+        }
+
+        let values = (0..128 * 128).map(|i| (i % 7 + 1) as f32).collect::<Vec<_>>();
+        let expected = values.iter().enumerate().map(|(i, value)| {
+            let (row, column) = (i / 128, i % 128);
+            let left = scales[row * 132 + column / 32] - 127;
+            let right = scales[column * 132 + 128 + column / 32] - 127;
+            value * f32::from(1u8 << (left + right))
+        });
+
+        let expected = Array::matrix(128, 128, expected.collect()).unwrap();
+        let left = Array::matrix(128, 128, values).unwrap().convert_element_type(DataType::F8E4M3FN).unwrap();
+        let right = (0..128 * 128).map(|i| f32::from(i % 129 == 0)).collect();
+        let right = Array::matrix(128, 128, right).unwrap().convert_element_type(DataType::F8E4M3FN).unwrap();
+        let scales = Array::matrix(128, 132, scales).unwrap().bitcast_element_type(DataType::F8E8M0FNU).unwrap();
+        (vec![left, right, scales], expected)
+    }
+
+    /// Scaling the left input in `F32` would overflow. The scales are 2^127 and 2^-126, so each retained product is
+    /// exactly 4. Selectors `0x44` omit the NaN in the third row of the right input.
+    fn sparse_mxfp8_inputs() -> [Array; 4] {
+        let element = DataType::F8E4M3FN;
+        let left = Array::matrix(128, 64, vec![2.0f32; 128 * 64]).unwrap().convert_element_type(element).unwrap();
+        let mut right = vec![1.0f32; 128 * 32];
+        right[2 * 32] = f32::NAN;
+        let right = Array::matrix(128, 32, right).unwrap().convert_element_type(element).unwrap();
+        let left_scales = Array::matrix(128, 2, vec![254u8; 128 * 2]).unwrap();
+        let right_scales = Array::matrix(32, 2, vec![1u8; 32 * 2]).unwrap();
+
+        [
+            left,
+            right,
+            left_scales.bitcast_element_type(DataType::F8E8M0FNU).unwrap(),
+            right_scales.bitcast_element_type(DataType::F8E8M0FNU).unwrap(),
+        ]
     }
 
     // Compares compiled array operations and tensor memory products with the host interpreter on a CUDA device.
@@ -735,8 +1096,8 @@ mod tests {
     }
 
     /// Returns the array operations to check for matrices of one row and `count` columns. Each comes with the positions
-    /// of its inputs, where the constant divisor follows the three matrices, and with the permitted error in units in
-    /// the last place.
+    /// of its inputs, where a constant exponent or divisor follows the three matrices, and with the permitted error
+    /// in units in the last place.
     #[cfg(feature = "xla")]
     fn arithmetic(data_type: DataType, count: usize) -> Vec<(ArrayOperation<Array>, Vec<usize>, u64)> {
         /// Bound for functions of the native library, which leaves room for the errors of the device and the host.
@@ -763,6 +1124,7 @@ mod tests {
             let away = RoundOperation::new().with_rounding_method(RoundingMethod::AwayFromZero);
             cases.extend([
                 (ArrayOperation::Pow(PowOperation::new()), vec![0, 1], LIBRARY),
+                (ArrayOperation::Pow(PowOperation::new()), vec![0, 3], 0),
                 (ArrayOperation::Sqrt(SqrtOperation::new()), vec![0], LIBRARY),
                 (ArrayOperation::Sin(SinOperation::new()), vec![0], LIBRARY),
                 (ArrayOperation::Cos(CosOperation::new()), vec![0], LIBRARY),
@@ -830,124 +1192,302 @@ mod tests {
         Array::from_logical_bytes(ArrayType::new_static(data_type, shape), &elements).unwrap()
     }
 
-    /// Stages a program that adds the product of the first two inputs to the last one, or ignores the last one if the
-    /// operation does not accumulate. The inputs in between are the two scale matrices of a block-scaled product or the
-    /// selectors of a sparse product. With `shared`, the program doubles the sum in `F32` or its own integer type,
-    /// which requires the sum in shared memory. A left input in tensor memory then arrives with a store instead of a
-    /// copy. The kernel runs the program `programs` times and concatenates the equal results along the rows.
-    ///
-    /// The result is the last output of `load`, which reads the allocation of input `source`. The program loads and
-    /// writes a product input before it waits for the product. With `shared`, a result with 8-bit elements stays
-    /// unchanged but is written twice, which also requires shared memory.
+    /// Both targets support the integer products. Only 11.0 can reduce the floating-point rows during the load.
     #[cfg(feature = "xla")]
-    fn product(
-        operation: TmemOperation,
-        inputs: &[Array],
-        source: usize,
-        load: TmemOperation,
-        shared: bool,
-        programs: usize,
-    ) -> KernelDefinition<GpuOperation> {
-        let types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
-        let sum = types.last().unwrap().clone();
-        let extents = |r#type: &ArrayType| [0, 1].map(|axis| r#type.dimension(axis).value().unwrap() as u16);
-        let loaded = &types[source];
-        let doubled = shared && loaded.data_type().bit_width() > 8;
-        let output = match loaded.data_type() {
-            DataType::F16 | DataType::BF16 if doubled => DataType::F32,
-            data_type => data_type,
+    fn product_target(session: &Session) -> Target {
+        let device = session.client().addressable_devices().unwrap().remove(0);
+        let PjrtValue::String(capability) = device.attribute("compute_capability").unwrap() else { panic!() };
+        let target = match capability.as_str() {
+            "10.0" => Target::new(10, 0).unwrap(),
+            "11.0" => Target::new(11, 0).unwrap().with_ptx_version(9, 0),
+            _ => panic!("expected compute capability 10.0 or 11.0, got {capability}"),
         };
-        let mut shape = extents(loaded).map(usize::from).to_vec();
-        if load != TmemOperation::Load {
-            shape.truncate(1);
-        }
-        let mut indices = vec![MappingExpression::Constant(0); shape.len()];
-        indices[0] = MappingExpression::GridCoordinate(0);
-        let window =
-            ParameterWindow::BlockIndices { block_shape: shape.clone(), boundary: BoundaryPolicy::InBounds, indices };
-        shape[0] *= programs;
-        let results = ArrayType::new_static(output, shape);
-        let parameters = types
-            .iter()
-            .map(|r#type| (r#type.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray))
-            .chain([(results, KernelParameterAccess::WriteOnly, window)]);
-        let grid = Grid::new(vec![GridAxis::parallel(programs)]).unwrap();
-        let call = KernelCallOperation::from_windows(grid, parameters.collect(), vec![]).unwrap();
+        target.with_maximum_shared_memory_bytes(227 * 1024).unwrap()
+    }
 
-        KernelDefinition::trace(call, |(references, _)| {
+    /// Copies the scales once. Each right matrix uses the first `width` rows of the same tensor memory allocation.
+    #[cfg(feature = "xla")]
+    fn scaled_products(rows: usize, scales: usize, widths: &[usize]) -> (KernelDefinition<GpuOperation>, Vec<Array>) {
+        let right_rows = if widths.len() == 1 { widths[0] } else { 256 };
+        let data_type = DataType::F8E8M0FNU;
+        let mut inputs = vec![
+            encoded(data_type, [rows, scales], 125..130, &[], 1),
+            encoded(data_type, [right_rows, scales], 125..130, &[], 2),
+            matrix(DataType::F8E4M3FN, [rows, scales * 32], 3),
+        ];
+        for &width in widths {
+            inputs.push(matrix(DataType::F8E5M2, [scales * 32, width], 4));
+        }
+
+        let mut parameters = inputs
+            .iter()
+            .map(|input| {
+                KernelParameter::whole_array(input.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap()
+            })
+            .collect::<Vec<_>>();
+        for &width in widths {
+            let output = ArrayType::new_static(DataType::F32, [rows, width]);
+            parameters.push(KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap());
+        }
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let definition = KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context();
-            let tmem = |operation, inputs: &[_]| context.bind(Extension(Tmem(operation)), vec![], inputs);
-            let complete = |token: &[_]| {
-                tmem(TmemOperation::Commit, token)?;
-                tmem(TmemOperation::Wait, token)
+            let bind = |operation, values: &[_]| context.bind(Extension(Tmem(operation)), vec![], values);
+            let complete = |token: Vec<_>| {
+                bind(TmemOperation::Commit, &token)?;
+                bind(TmemOperation::Wait, &token)
             };
 
-            let mut values =
-                references[..types.len()].iter().map(ReferenceRead::read).collect::<Result<Vec<_>, _>>()?;
-            let [rows, columns] = extents(&sum);
-            let allocate = TmemOperation::Allocate { rows, columns, data_type: sum.data_type() };
-            let accumulator = tmem(allocate, &[])?.remove(0);
-            tmem(TmemOperation::Store, &[values.pop().unwrap(), accumulator.clone()])?;
-
-            // Replace the inputs that the product reads from tensor memory by their allocations.
-            let mut allocations = vec![accumulator.clone()];
-            if operation.left_in_tmem() {
-                let [rows, columns] = extents(&types[0]);
-                let allocate = TmemOperation::AllocateInput { rows, columns, data_type: types[0].data_type() };
-                let input = tmem(allocate, &[])?.remove(0);
-                let write = [values[0].clone(), input.clone()];
-                if shared {
-                    tmem(TmemOperation::Store, &write)?;
-                } else {
-                    complete(&tmem(TmemOperation::Copy, &write)?)?;
-                }
-                allocations.push(input.clone());
-                values[0] = input;
+            // Allocate the wide accumulator before the scales. Tensor memory widths cannot increase.
+            let allocate = |columns| TmemOperation::Allocate { rows: rows as u16, columns, data_type: DataType::F32 };
+            let wide = if widths.len() > 1 { bind(allocate(widths[0] as u16), &[])? } else { vec![] };
+            let mut allocations = Vec::new();
+            for (input, rows) in references.iter().zip([rows, right_rows]) {
+                let allocate = TmemOperation::AllocateScales { rows: rows as u16, blocks: scales as u16, data_type };
+                let allocation = bind(allocate, &[])?.remove(0);
+                complete(bind(TmemOperation::CopyScales, &[input.read()?, allocation.clone()])?)?;
+                allocations.push(allocation);
             }
-            for (value, r#type) in values.iter_mut().zip(&types).skip(2) {
-                let (allocate, copy) = if r#type.data_type() == DataType::U8 {
-                    let contraction = 128 * extents(r#type)[1];
-                    (TmemOperation::AllocateSparseMetadata { rows, contraction }, TmemOperation::CopySparseMetadata)
-                } else {
-                    let [rows, blocks] = extents(r#type);
-                    let data_type = r#type.data_type();
-                    (TmemOperation::AllocateScales { rows, blocks, data_type }, TmemOperation::CopyScales)
+
+            let left = references[2].read()?;
+            for (index, &width) in widths.iter().enumerate() {
+                let sum = match wide.get(index) {
+                    Some(sum) => sum.clone(),
+                    None => bind(allocate(width as u16), &[])?.remove(0),
                 };
-                let allocation = tmem(allocate, &[])?.remove(0);
-                complete(&tmem(copy, &[value.clone(), allocation.clone()])?)?;
-                allocations.push(allocation.clone());
-                *value = allocation;
+                let right = references[3 + index].read()?;
+                let operands = [left.clone(), right, allocations[0].clone(), allocations[1].clone(), sum.clone()];
+                let product = TmemOperation::MmaBlockScaled { accumulate: false.into(), left_in_tmem: false };
+                complete(bind(product, &operands)?)?;
+                let result = bind(TmemOperation::Load, std::slice::from_ref(&sum))?;
+                references[inputs.len() + index].write(&result[0])?;
+                bind(TmemOperation::Release, &[sum])?;
             }
-
-            values.push(accumulator);
-            let token = tmem(operation, &values)?;
-            tmem(TmemOperation::Commit, &token)?;
-
-            // Only a load of the accumulator must wait for the product.
-            let pending = source + 1 < types.len();
-            if !pending {
-                tmem(TmemOperation::Wait, &token)?;
-            }
-
-            // The compiler writes the result without a shared copy only if the write directly follows the load.
-            let result = tmem(load, &values[source..=source])?.pop().unwrap();
-            if doubled {
-                let result = result.convert_element_type(output)?;
-                references[types.len()].write(&result.add(&result)?)?;
-            } else {
-                references[types.len()].write(&result)?;
-                if shared {
-                    references[types.len()].write(&result)?;
-                }
-            }
-
-            if pending {
-                tmem(TmemOperation::Wait, &token)?;
-            }
-
             for allocation in allocations {
-                tmem(TmemOperation::Release, &[allocation])?;
+                bind(TmemOperation::Release, &[allocation])?;
             }
+            Ok(())
+        })
+        .unwrap();
+        (definition, inputs)
+    }
+
+    #[test]
+    fn test_gpu_operation_interpretation_atomic() {
+        let window = ParameterWindow::ElementStarts {
+            block_shape: vec![2],
+            boundary: BoundaryPolicy::InBounds,
+            starts: vec![MappingExpression::Constant(1)],
+        };
+        let update = Array::vector(vec![f16::ONE, f16::MAX]).unwrap();
+        let initial = Array::vector(vec![f16::INFINITY, f16::ZERO, f16::MAX]).unwrap();
+        let parameters = vec![
+            (update.r#type().into_owned(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
+            (initial.r#type().into_owned(), KernelParameterAccess::ReadWrite, window),
+        ];
+        let call = KernelCallOperation::from_windows(Grid::empty(), parameters, vec![]).unwrap();
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            AtomicOperation::Add.update(&references[1], &references[0].read()?)
+        })
+        .unwrap();
+
+        let inputs = vec![update, initial];
+        let expected = Array::vector(vec![f16::INFINITY, f16::ONE, f16::INFINITY]).unwrap();
+        assert_eq!(definition.interpret(inputs.clone(), 1), Ok(vec![expected]));
+
+        // The first infinity is outside the window. The second is produced by the update and never read again.
+        let options = KernelDebugOptions::new().with_infinity_checks(true);
+        let error = definition.interpret_with_options(inputs, &options).unwrap_err();
+        assert_eq!(
+            error.downcast_custom::<KernelInterpretationError>(),
+            Some(&KernelInterpretationError::Infinity {
+                operation: "mosaic_gpu.atomic_add",
+                position: "output",
+                value: 0,
+                element: 1,
+                data_type: DataType::F16,
+                coordinate: vec![],
+                provenance: Provenance::unknown(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_gpu_operation_interpretation_trace() {
+        check_trace_events(false, |definition, inputs| {
+            definition.interpret(inputs.to_vec(), 4).unwrap().iter().map(Array::logical_bytes).collect()
+        });
+    }
+
+    /// Multiplies the rows of each group by a right matrix of its own.
+    ///
+    /// The inputs are the left matrix, the right matrices of all groups one after the other and the number of rows of
+    /// each group. Each program computes one tile with the elements of `output`. The first group in the tile
+    /// initializes all rows, and each later one replaces the rows from its start onward. Every group runs its own loop
+    /// over `steps` products. A product before the loop starts the sum if `leading` is set. Otherwise, the loop
+    /// compares its counter with zero.
+    #[cfg(feature = "xla")]
+    fn grouped_products(
+        inputs: &[Array],
+        [rows, columns]: [usize; 2],
+        steps: usize,
+        output: DataType,
+        leading: bool,
+    ) -> KernelDefinition<GpuOperation> {
+        /// Computes the product with the right matrix of `group`. `state` holds the accumulator and both matrices.
+        fn multiply<C>(
+            state: &[Tracer<C>],
+            group: &Tracer<C>,
+            [rows, columns, depth]: [usize; 3],
+            steps: usize,
+            leading: bool,
+        ) -> Result<Tracer<C>, ProgramError>
+        where
+            C: NamedAxes
+                + StagingContext<
+                    Type = ArrayIrType,
+                    Constant = ArrayIrValue<Array>,
+                    Operation = KernelOperation<GpuOperation>,
+                >,
+        {
+            /// Issues the product of iteration `step` and waits for it.
+            fn issue<C>(
+                step: &Tracer<C>,
+                state: &[Tracer<C>],
+                [rows, columns, depth]: [usize; 3],
+                accumulate: Accumulation,
+            ) -> Result<(), ProgramError>
+            where
+                C: NamedAxes
+                    + StagingContext<
+                        Type = ArrayIrType,
+                        Constant = ArrayIrValue<Array>,
+                        Operation = KernelOperation<GpuOperation>,
+                    >,
+            {
+                let context = step.context();
+                let zero = context.scalar::<i64>(0)?;
+                let left = context.tile_load(&state[1], [rows, depth], &[zero.clone(), step.clone()], None::<bf16>)?;
+                let index = [state[3].add(step)?, zero];
+                let right = context.tile_load(&state[2], [depth, columns], &index, None::<bf16>)?;
+                let product = TmemOperation::Mma { accumulate, left_in_tmem: false };
+                let mut inputs = vec![left, right, state[0].clone()];
+                if accumulate == Accumulation::Runtime {
+                    inputs.push(step.greater_than(&context.scalar::<i64>(0)?)?);
+                }
+                let token = context.bind(Extension(Tmem(product)), vec![], &inputs)?;
+                for operation in [TmemOperation::Commit, TmemOperation::Wait] {
+                    context.bind(Extension(Tmem(operation)), vec![], &token)?;
+                }
+                Ok(())
+            }
+
+            let context = group.context();
+            let tile = [rows, columns, depth];
+            let mut state = state[..3].to_vec();
+            state.push(group.convert_element_type(DataType::I64)?.mul(&context.scalar::<i64>(steps)?)?);
+            let accumulate = if leading { Accumulation::Constant(true) } else { Accumulation::Runtime };
+            if leading {
+                issue(&context.scalar::<i64>(0)?, &state, tile, Accumulation::Constant(false))?;
+            }
+            let state = context.for_loop(usize::from(leading)..steps, None, state, |step, state| {
+                issue(&step, &state, tile, accumulate)?;
+                Ok(state)
+            })?;
+            Ok(context.bind(Extension(Tmem(TmemOperation::Load)), vec![], &state[..1])?.remove(0))
+        }
+
+        let [left, right, sizes] = [0, 1, 2].map(|index| inputs[index].r#type().into_owned());
+        let extent = |r#type: &ArrayType, axis| r#type.dimension(axis).value().unwrap();
+        let [length, right_rows, groups] = [extent(&left, 1), extent(&right, 0), extent(&sizes, 0)];
+        let depth = length / steps;
+        let grid = Grid::new(vec![
+            GridAxis::parallel(extent(&right, 1) / columns),
+            GridAxis::parallel(extent(&left, 0) / rows),
+        ])
+        .unwrap();
+        let [column, row] = [0, 1].map(MappingExpression::GridCoordinate);
+        let zero = MappingExpression::Constant(0);
+        let result = ArrayType::new_static(output, [extent(&left, 0), extent(&right, 1)]);
+        let parameters = [
+            (left, vec![rows, length], vec![row.clone(), zero.clone()], KernelParameterAccess::ReadOnly),
+            (right, vec![right_rows, columns], vec![zero.clone(), column.clone()], KernelParameterAccess::ReadOnly),
+            (sizes, vec![groups], vec![zero], KernelParameterAccess::ReadOnly),
+            (result, vec![rows, columns], vec![row, column], KernelParameterAccess::WriteOnly),
+        ]
+        .map(|(r#type, block_shape, indices, access)| {
+            let window = ParameterWindow::BlockIndices { block_shape, boundary: BoundaryPolicy::InBounds, indices };
+            (r#type, access, window)
+        });
+
+        let call = KernelCallOperation::from_windows(grid, parameters.to_vec(), vec![]).unwrap();
+        KernelDefinition::trace(call, |(references, coordinates)| {
+            let [left, right, sizes, destination] = references.as_slice() else { unreachable!() };
+            let context = left.context();
+            let [zero, one, height] = [0, 1, rows]
+                .map(|value| context.scalar::<u32>(value))
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?
+                .try_into()
+                .unwrap();
+            let base = coordinates[1].to_scalar()?.convert_element_type(DataType::U32)?.mul(&height)?;
+            let limit = base.add(&height)?;
+
+            // Find the first and the last group of the tile.
+            let mut starts = vec![zero.clone()];
+            let mut first = zero.clone();
+            let mut last = zero.clone();
+            for group in 0..groups {
+                let size = context.tile_load(sizes, [1], &[context.scalar::<i64>(group)?], None::<u32>)?.reshape([])?;
+                let end = starts[group].add(&size)?;
+                if group + 1 < groups {
+                    first = first.add(&end.less_than_or_equal(&base)?.select(&one, &zero)?)?;
+                    last = last.add(&end.less_than(&limit)?.select(&one, &zero)?)?;
+                }
+                starts.push(end);
+            }
+
+            let allocation =
+                TmemOperation::Allocate { rows: rows as u16, columns: columns as u16, data_type: DataType::F32 };
+            let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
+            let tile = [rows, columns, depth];
+            let state = [accumulator.clone(), left.clone(), right.clone()];
+            let mut value = multiply(&state, &first, tile, steps, leading)?;
+            if output != DataType::F32 {
+                value = value.convert_element_type(output)?;
+            }
+            destination.write(&value)?;
+
+            if groups > 1 {
+                let mut outer = vec![zero, last.sub(&first)?];
+                outer.extend(state);
+                outer.extend([destination.clone(), base, first]);
+                outer.extend(starts);
+                context.while_loop(
+                    groups,
+                    None,
+                    outer,
+                    |_, state| state[0].less_than(&state[1]),
+                    |context, mut state| {
+                        let next = state[0].add(&context.scalar::<u32>(1)?)?;
+                        let group = state[7].add(&next)?;
+                        let mut start = context.scalar::<u32>(0)?;
+                        for (other, candidate) in state[8..].iter().enumerate() {
+                            start = context.scalar::<u32>(other)?.equal(&group)?.select(candidate, &start)?;
+                        }
+                        let ids = context.iota::<u32>([rows, 1], 0)?;
+                        let mask = ids.greater_than_or_equal(&start.sub(&state[6])?)?.broadcast_to([rows, columns])?;
+                        let mut value = multiply(&state[2..5], &group, tile, steps, leading)?;
+                        if output != DataType::F32 {
+                            value = value.convert_element_type(output)?;
+                        }
+                        context.masked_store(&state[5], &value, &mask)?;
+                        state[0] = next;
+                        Ok(state)
+                    },
+                )?;
+            }
+            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &[accumulator])?;
             Ok(())
         })
         .unwrap()
@@ -962,7 +1502,7 @@ mod tests {
             .unwrap();
         let right = Array::matrix(32, 32, vec![0.5f32; 32 * 32]).unwrap().convert_element_type(DataType::BF16).unwrap();
         let inputs = vec![left, right];
-        let definition = KernelDefinition::<GpuOperation>::trace(product_call(&inputs), |(references, _)| {
+        let definition = KernelDefinition::<GpuOperation>::trace(product_call(&inputs, 32), |(references, _)| {
             let context = references[0].context();
             let left = references[0].read()?;
             let right = references[1].read()?;
@@ -974,8 +1514,8 @@ mod tests {
 
             // Start with the immutable array, then accumulate from the stored copy after the first wait.
             for (operation, source) in [
-                (TmemOperation::Mma { accumulate: false, left_in_tmem: false }, left),
-                (TmemOperation::Mma { accumulate: true, left_in_tmem: true }, input.clone()),
+                (TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false }, left),
+                (TmemOperation::Mma { accumulate: true.into(), left_in_tmem: true }, input.clone()),
             ] {
                 let inputs = [source, right.clone(), accumulator.clone()];
                 let token = context.bind(Extension(Tmem(operation)), vec![], &inputs)?;
@@ -996,10 +1536,91 @@ mod tests {
     }
 
     #[test]
+    fn test_gpu_operation_interpretation_tmem_slices() {
+        for index in [None, Some(0), Some(3)] {
+            let (definition, inputs) = sliced_accumulator(128, index);
+            let expected = inputs[index.unwrap_or(1) as usize & 1].clone();
+
+            let output = definition.interpret(inputs, 1).unwrap();
+
+            assert_eq!(output, vec![expected]);
+        }
+    }
+
+    #[test]
+    fn test_gpu_operation_interpretation_tmem_sparse_slices() {
+        for start in [0, 64] {
+            let (inputs, expected) = sparse_slice(start);
+            let definition = sliced_sparse_product(start);
+
+            let output = definition.interpret(inputs, 1).unwrap();
+
+            assert_eq!(output, vec![expected]);
+        }
+    }
+
+    #[test]
+    fn test_gpu_operation_interpretation_tmem_runtime_accumulation() {
+        let (inputs, product) = sparse_slice(64);
+        let product = product.elements::<f32>().unwrap();
+        let metadata = ArrayReference::new(inputs[2].clone());
+        let initial = Array::matrix(128, 128, vec![7.0f32; 128 * 128]).unwrap();
+        let operation = TmemOperation::MmaSparse { accumulate: Accumulation::Runtime, left_in_tmem: false };
+        let slice = TmemSlice::new(0, 64).unwrap().with_index(64, 2).unwrap();
+        let operation = TmemAccess(operation.with_slice(2, slice).unwrap().with_slice(3, slice).unwrap());
+
+        // The predicate follows the destination and precedes the two slice indices. Use opposite halves for the
+        // metadata and the destination so exchanging the indices changes both the product and its location.
+        for accumulate in [false, true] {
+            let destination = ArrayReference::new(initial.clone());
+            let arguments = [
+                inputs[0].clone().into(),
+                inputs[1].clone().into(),
+                metadata.clone().into(),
+                destination.clone().into(),
+                Array::scalar(accumulate).unwrap().into(),
+                Array::scalar(1u32).unwrap().into(),
+                Array::scalar(0u32).unwrap().into(),
+            ];
+            let mut expected = initial.elements::<f32>().unwrap();
+            for (row, values) in expected.as_chunks_mut::<128>().0.iter_mut().zip(product.as_chunks::<64>().0) {
+                for (output, value) in row.iter_mut().zip(values) {
+                    *output = if accumulate { *output + value } else { *value };
+                }
+            }
+
+            operation.interpret(&EagerContext::new(), &EmptyRegionDriver, &arguments).unwrap();
+
+            assert_eq!(destination.read().unwrap(), Array::matrix(128, 128, expected).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_gpu_operation_interpretation_tmem_packed_sparse_slices() {
+        for (start, width) in [(0, 64), (64, 64), (0, 128), (128, 128)] {
+            let (definition, inputs, expected) = packed_sparse_slice(start, width);
+
+            let output = definition.interpret(inputs, 1).unwrap();
+
+            assert_eq!(output, vec![expected]);
+        }
+    }
+
+    #[test]
+    fn test_gpu_operation_interpretation_tmem_scale_slices() {
+        let (inputs, expected) = scale_slices();
+        let definition = sliced_scale_product();
+
+        let output = definition.interpret(inputs, 1).unwrap();
+
+        assert_eq!(output, vec![expected]);
+    }
+
+    #[test]
     fn test_gpu_operation_interpretation_tmem_zero_accumulator() {
         // An unscaled product rounds the partial sum of its second instruction from -2^24 + 0.5 to -2^24 and gives 0. A
         // block-scaled product adds the exact terms to the accumulator, which leaves 0.5.
-        let check = |operation: fn(bool) -> TmemOperation, tiles: &[Array]| {
+        let check = |operation: fn(Accumulation) -> TmemOperation, tiles: &[Array]| {
             let expected = if tiles.len() == 4 { 0.5 } else { 0.0 };
             let mut inputs = vec![tiles[0].clone().into(), tiles[1].clone().into()];
             if tiles.len() == 4 {
@@ -1013,12 +1634,26 @@ mod tests {
             // Both updates must preserve the destination layout even though eager dots use row-major temporaries.
             let layout = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
             let output = ArrayType::new_static(DataType::F32, [128, 32]).with_layout(layout);
-            let destination = ArrayReference::new(Array::uninitialized(output).unwrap());
+            let destination = ArrayReference::new(Array::uninitialized(output.clone()).unwrap());
             inputs.push(destination.clone().into());
             for accumulate in [false, true] {
-                Tmem(operation(accumulate)).interpret(&EagerContext::new(), &EmptyRegionDriver, &inputs).unwrap();
+                Tmem(operation(accumulate.into()))
+                    .interpret(&EagerContext::new(), &EmptyRegionDriver, &inputs)
+                    .unwrap();
                 let values = destination.read().unwrap().elements::<f32>().unwrap();
                 assert_eq!(values.into_iter().find(|&value| value != expected), None);
+            }
+
+            // Four survives the first large addition exactly. A runtime replacement discards it.
+            let product = Tmem(operation(Accumulation::Runtime));
+            let initial = Array::from_elements(output, &vec![4.0f32; 128 * 32]).unwrap();
+            for (condition, result) in [(false, expected), (true, expected + 4.0)] {
+                destination.write(initial.clone()).unwrap();
+                inputs.push(Array::scalar(condition).unwrap().into());
+                product.interpret(&EagerContext::new(), &EmptyRegionDriver, &inputs).unwrap();
+                let values = destination.read().unwrap().elements::<f32>().unwrap();
+                assert_eq!(values.into_iter().find(|&value| value != result), None);
+                inputs.pop();
             }
         };
 
@@ -1123,7 +1758,7 @@ mod tests {
             let destination = ArrayReference::new(sum);
 
             let inputs = [left.into(), right.into(), destination.clone().into()];
-            let product = Tmem(TmemOperation::Mma { accumulate: true, left_in_tmem: false });
+            let product = Tmem(TmemOperation::Mma { accumulate: true.into(), left_in_tmem: false });
             product.interpret(&EagerContext::new(), &EmptyRegionDriver, &inputs).unwrap();
             let bits = destination.read().unwrap().elements::<f32>().unwrap().into_iter().map(f32::to_bits);
             assert_eq!(bits.collect::<Vec<_>>(), vec![expected; 128 * columns]);
@@ -1139,7 +1774,7 @@ mod tests {
 
             let destination = ArrayReference::new(accumulator);
             let inputs = [left.into(), right.into(), destination.clone().into()];
-            let product = Tmem(TmemOperation::Mma { accumulate: true, left_in_tmem: false });
+            let product = Tmem(TmemOperation::Mma { accumulate: true.into(), left_in_tmem: false });
             product.interpret(&EagerContext::new(), &EmptyRegionDriver, &inputs).unwrap();
             assert_eq!(destination.read().unwrap(), *expected);
         }
@@ -1421,7 +2056,7 @@ mod tests {
             }
 
             let nvfp4 = inputs[0].r#type().data_type() == DataType::U8;
-            let definition = KernelDefinition::<GpuOperation>::trace(product_call(&inputs), |(references, _)| {
+            let definition = KernelDefinition::<GpuOperation>::trace(product_call(&inputs, 32), |(references, _)| {
                 let context = references[0].context();
                 let mut values = vec![references[0].read()?, references[1].read()?];
                 if left_in_tmem {
@@ -1450,7 +2085,7 @@ mod tests {
                 let allocate = TmemOperation::Allocate { rows: 128, columns: 32, data_type: DataType::F32 };
                 let accumulator = context.bind(Extension(Tmem(allocate)), vec![], &[])?;
                 values.extend_from_slice(&accumulator);
-                for accumulate in [false, true] {
+                for accumulate in [false.into(), true.into()] {
                     let operation = if nvfp4 {
                         TmemOperation::MmaNvfp4 { accumulate, left_in_tmem }
                     } else {
@@ -1546,10 +2181,29 @@ mod tests {
         check([DataType::U8; 2], e4m3, [&packed(0x01), &negated(0x01)], [&scales, &scales], 0.0, 0.0);
         check([DataType::U8; 2], e4m3, [&packed(0x11), &negated(0x11)], [&scales, &scales], 0.0, power(-19));
 
+        // The first scale covers the two canceling terms and the second weights the surviving product.
+        let scales: [&[f32]; 2] = [&[1.5, 2.25], &[2.0, 0.5]];
+        for scale_type in [e4m3, DataType::F8E5M3FNU] {
+            check([DataType::U8; 2], scale_type, [&packed(2), &negated(2)], scales, 0.0, 1.125);
+        }
+
         // A product with a zero does not affect the alignment, even if the other element has the largest exponent.
         let below = 1.0 - power(-24);
         check([e4m3; 2], scale, [&[1.0, 0.0], &[1.0, 256.0]], ones, -power(-25), below);
         check([DataType::U8; 2], scale, [&[2.0], &[2.0]], [&[1.0, 4.0, 1.0, 1.0], &[1.0; 4]], -power(-35), below);
+    }
+
+    #[test]
+    fn test_scaled_elements() {
+        // The first subnormal of each scale type is three powers of two below the first normal. They share the
+        // same alignment exponent even though the values differ.
+        let input = Array::matrix(1, 2, vec![1.0f32; 2]).unwrap().convert_element_type(DataType::F4E2M1FN).unwrap();
+        for (data_type, minimum) in [(DataType::F8E4M3FN, -6), (DataType::F8E5M3FNU, -14)] {
+            let normal = 2.0f64.powi(minimum);
+            let scales =
+                Array::matrix(1, 2, vec![normal / 8.0, normal]).unwrap().convert_element_type(data_type).unwrap();
+            assert_eq!(scaled_elements(&input, &scales), Ok(vec![(normal / 8.0, minimum), (normal, minimum)]));
+        }
     }
 
     #[test]
@@ -1577,38 +2231,68 @@ mod tests {
         let layout = Layout::Strided(StridedLayout::new(vec![256, 8]));
         let output = ArrayType::new_static(DataType::F32, [128, 32]).with_layout(layout);
         let destination = ArrayReference::new(Array::uninitialized(output).unwrap());
-        let inputs = [left.into(), right.into(), metadata.into(), destination.clone().into()];
-        let product = TmemOperation::MmaSparse { accumulate: false, left_in_tmem: false };
+        let inputs = [left.into(), right.into(), metadata.clone().into(), destination.clone().into()];
+        let product = TmemOperation::MmaSparse { accumulate: false.into(), left_in_tmem: false };
         Tmem(product).interpret(&context, &EmptyRegionDriver, &inputs).unwrap();
         let result = destination.read().unwrap().elements::<f32>().unwrap();
         assert_eq!([result[0], result[2]], [0.0, 0.0]);
         assert!(result[1].is_nan() && result[3].is_nan());
 
-        // Each selector picks a pair of packed elements. Positions one and three hold pairs of 1 and 2, and the omitted
-        // ones hold pairs of 6. A scale covers four groups, whose retained products add up to 24.
-        let left = Array::matrix(128, 64, vec![0x22u8; 128 * 64]).unwrap();
-        let right = Array::matrix(32, 128, [0x77u8, 0x22, 0x77, 0x44].repeat(32 * 32)).unwrap();
-        let selectors = Array::matrix(128, 16, vec![0xddu8; 128 * 16]).unwrap();
-        let metadata = ArrayReference::new(format_tmem_sparse_metadata(&selectors, DataType::U8).unwrap());
-        let scales = |rows, values: &[f32]| {
-            let scales = Array::matrix(rows, 8, values.repeat(rows)).unwrap();
-            ArrayReference::new(scales.convert_element_type(DataType::F8E4M3FN).unwrap())
-        };
-        let left_scales = scales(128, &[1.0, -2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5]);
-        let right_scales = scales(32, &[1.0, 4.0, 1.0, 1.0, 1.0, 1.0, 1.0, -8.0]);
-        let destination = ArrayReference::new(Array::matrix(128, 32, vec![1.0f32; 128 * 32]).unwrap());
+        // Two sparse instructions each retain 32 products of 4.
+        let [left, right, left_scales, right_scales] = sparse_mxfp8_inputs();
         let inputs = [
             left.into(),
             right.into(),
-            left_scales.into(),
-            right_scales.into(),
+            ArrayReference::new(left_scales).into(),
+            ArrayReference::new(right_scales).into(),
             metadata.into(),
             destination.clone().into(),
         ];
-        let product = TmemOperation::MmaSparseBlockScaled { accumulate: true };
+        let product = TmemOperation::MmaSparseBlockScaled { accumulate: false.into() };
         Tmem(product).interpret(&context, &EmptyRegionDriver, &inputs).unwrap();
-        let expected = Array::matrix(128, 32, vec![-143.0f32; 128 * 32]).unwrap();
-        assert_eq!(destination.read().unwrap(), expected);
+        assert_eq!(destination.read().unwrap().elements::<f32>().unwrap(), vec![256.0; 128 * 32]);
+
+        let product = Tmem(TmemOperation::MmaSparseBlockScaled { accumulate: Accumulation::Runtime });
+        for (condition, expected) in [(true, 512.0), (false, 256.0)] {
+            let mut inputs = inputs.to_vec();
+            inputs.push(Array::scalar(condition).unwrap().into());
+            product.interpret(&context, &EmptyRegionDriver, &inputs).unwrap();
+            assert_eq!(destination.read().unwrap().elements::<f32>().unwrap(), vec![expected; 128 * 32]);
+        }
+
+        // Both formats retain the same elements. A 4:8 group picks pairs one and three (0xdd), while two 2:4
+        // groups each pick elements two and three (0xee). The retained values alternate between pairs of 1 and
+        // pairs of 2. A scale covers 16 or 32 retained products, which add up to 24 or 48.
+        let left = Array::matrix(128, 64, vec![0x22u8; 128 * 64]).unwrap();
+        let right = Array::matrix(32, 128, [0x77u8, 0x22, 0x77, 0x44].repeat(32 * 32)).unwrap();
+        let check = |data_type, (bytes, code), left_scales: &[f32], right_scales: &[f32], expected: f32| {
+            let selectors = Array::matrix(128, bytes, vec![code; 128 * bytes]).unwrap();
+            let metadata = ArrayReference::new(format_tmem_sparse_metadata(&selectors, DataType::U8).unwrap());
+            let scales = |rows, values: &[f32]| {
+                let scales = Array::matrix(rows, values.len(), values.repeat(rows)).unwrap();
+                ArrayReference::new(scales.convert_element_type(data_type).unwrap())
+            };
+            let destination = ArrayReference::new(Array::matrix(128, 32, vec![1.0f32; 128 * 32]).unwrap());
+            let inputs = [
+                left.clone().into(),
+                right.clone().into(),
+                scales(128, left_scales).into(),
+                scales(32, right_scales).into(),
+                metadata.into(),
+                destination.clone().into(),
+            ];
+            let product = TmemOperation::MmaSparseBlockScaled { accumulate: true.into() };
+            Tmem(product).interpret(&context, &EmptyRegionDriver, &inputs).unwrap();
+            assert_eq!(destination.read().unwrap(), Array::matrix(128, 32, vec![expected; 128 * 32]).unwrap());
+        };
+        check(
+            DataType::F8E4M3FN,
+            (16, 0xddu8),
+            &[1.0, -2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5],
+            &[1.0, 4.0, 1.0, 1.0, 1.0, 1.0, 1.0, -8.0],
+            -143.0,
+        );
+        check(DataType::F8E5M3FNU, (32, 0xee), &[1.0, 2.0, 4.0, 8.0], &[1.0; 4], 721.0);
     }
 
     #[test]
@@ -1746,20 +2430,22 @@ mod tests {
         let longs = words.iter().map(|&value| i64::from(value)).chain([63, 1 << 40, i64::MAX, i64::MIN]);
         let longs = longs.collect::<Vec<_>>();
 
-        for (inputs, divisor) in [
-            (combinations(&singles), Array::scalar(7.0f32)),
-            (combinations(&doubles), Array::scalar(7.0f64)),
+        // The exponent rounds to an even integer in `F32` and stays odd in `F64`. The negative bases therefore
+        // produce opposite signs, including at zero and infinity.
+        for (inputs, constant) in [
+            (combinations(&singles), Array::scalar((1i64 << 24) + 1)),
+            (combinations(&doubles), Array::scalar((1i64 << 24) + 1)),
             (combinations(&words), Array::scalar(7i32)),
             (combinations(&longs), Array::scalar(7i64)),
             (combinations(&words.map(|value| value as u32)), Array::scalar(7u32)),
             (combinations(&longs.iter().map(|&value| value as u64).collect::<Vec<_>>()), Array::scalar(7u64)),
         ] {
             // Every program handles one row, which keeps the results of all operations within its shared memory.
-            let divisor = divisor.unwrap();
-            let data_type = divisor.r#type().data_type();
+            let constant = constant.unwrap();
+            let data_type = inputs[0].r#type().data_type();
             let count = inputs[0].r#type().element_count().unwrap().unwrap().isqrt();
             let row = ArrayType::new_static(data_type, [1, count]);
-            let types = [row.clone(), row.clone(), row, divisor.r#type().into_owned()];
+            let types = [row.clone(), row.clone(), row, constant.r#type().into_owned()];
             let cases = arithmetic(data_type, count);
             let outputs = cases.iter().map(|(operation, positions, _)| {
                 let types = positions.iter().map(|&position| types[position].clone()).collect::<Vec<_>>();
@@ -1781,7 +2467,7 @@ mod tests {
             let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
                 let context = references[0].context();
                 let mut values = references[..3].iter().map(ReferenceRead::read).collect::<Result<Vec<_>, _>>()?;
-                values.push(context.lift(ArrayIrValue::Array(divisor))?);
+                values.push(context.lift(ArrayIrValue::Array(constant))?);
                 for ((operation, positions, _), output) in cases.iter().zip(&references[3..]) {
                     let inputs = positions.iter().map(|&position| values[position].clone()).collect::<Vec<_>>();
                     output.write(&context.bind(operation.clone(), vec![], &inputs)?[0])?;
@@ -1834,11 +2520,173 @@ mod tests {
     #[cfg(feature = "xla")]
     #[test]
     #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_compile_kernel_integer_conversion_gpu() {
+        let session = gpu_session();
+        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+            Compiler,
+            Target::new(10, 0).unwrap(),
+            Options::default(),
+            KernelSchedule::new(),
+            MosaicGpuCustomCallAdapter,
+            1,
+        )
+        .unwrap();
+        let targets = [DataType::I8, DataType::U8, DataType::I32, DataType::U32, DataType::I64, DataType::U64];
+        for (source, epsilon, smallest, largest) in [
+            (DataType::F64, f64::EPSILON, f64::from_bits(1), f64::MAX),
+            (DataType::F32, f64::from(f32::EPSILON), f64::from(f32::from_bits(1)), f64::from(f32::MAX)),
+            (DataType::F16, f16::EPSILON.to_f64(), f16::from_bits(1).to_f64(), f16::MAX.to_f64()),
+            (DataType::BF16, bf16::EPSILON.to_f64(), bf16::from_bits(1).to_f64(), bf16::MAX.to_f64()),
+        ] {
+            let mut values = [f64::NAN, f64::INFINITY, largest, 1.75, 0.75, smallest, 0.0]
+                .into_iter()
+                .flat_map(|value| [value, -value])
+                .collect::<Vec<_>>();
+
+            // At each power of two the spacing toward zero is half the spacing away from zero. Include both
+            // neighbors in the input precision as well as the exact integer endpoints when representable.
+            for width in [8, 32, 64] {
+                let limit = 2.0f64.powi(width - 1);
+                if limit > largest {
+                    break;
+                }
+
+                for bound in [-limit, limit, 2.0 * limit] {
+                    values.extend([
+                        bound * (1.0 - epsilon / 2.0),
+                        bound - 1.0,
+                        bound,
+                        bound + 1.0,
+                        bound * (1.0 + epsilon),
+                    ]);
+                }
+            }
+
+            let count = values.len();
+            let input = Array::vector(values).unwrap().converted_to(source).unwrap();
+            let mut parameters = vec![
+                KernelParameter::whole_array(input.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
+            ];
+            parameters.extend(targets.map(|target| {
+                KernelParameter::whole_array(ArrayType::new_static(target, [count]), KernelParameterAccess::WriteOnly)
+                    .unwrap()
+            }));
+            let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+            let definition = KernelDefinition::trace(call, |(references, _)| {
+                let value = references[0].read()?;
+                for (output, target) in references[1..].iter().zip(targets) {
+                    output.write(&value.convert_element_type(target)?)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+            let outputs = run_gpu_kernel_outputs(&session, &definition, binding.clone(), std::slice::from_ref(&input));
+            let expected = definition.interpret(vec![input], 1).unwrap();
+            assert_eq!(outputs.len(), targets.len());
+            assert_eq!(expected.len(), targets.len());
+            for ((actual, expected), target) in outputs.iter().zip(expected).zip(targets) {
+                assert_eq!(*actual, expected.logical_bytes(), "{source} to {target}");
+            }
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a CUDA GPU and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_compile_kernel_trace_gpu() {
+        let session = gpu_session();
+        let device = session.client().addressable_devices().unwrap().remove(0);
+        let PjrtValue::String(capability) = device.attribute("compute_capability").unwrap() else { panic!() };
+        let (major, minor) = capability.split_once('.').unwrap();
+        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+            Compiler,
+            Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap(),
+            Options::default().with_launch(Launch::new(128).unwrap()),
+            KernelSchedule::default(),
+            MosaicGpuCustomCallAdapter,
+            4,
+        )
+        .unwrap();
+        check_trace_events(true, |definition, inputs| {
+            run_gpu_kernel_outputs(&session, definition, binding.clone(), inputs)
+        });
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_compile_kernel_tmem_slices_gpu() {
+        let session = gpu_session();
+        let check = |definition: KernelDefinition<GpuOperation>, inputs: &[Array], expected: &Array| {
+            let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+            let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                Compiler,
+                target,
+                Options::default(),
+                KernelSchedule::new(),
+                MosaicGpuCustomCallAdapter,
+                1,
+            )
+            .unwrap();
+
+            let actual = run_gpu_kernel(&session, &definition, binding, inputs);
+            let expected = expected.logical_bytes();
+
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(actual.iter().zip(&expected).position(|(a, b)| a != b), None);
+        };
+
+        for (rows, index) in [(128, None), (128, Some(0)), (128, Some(1)), (256, Some(1))] {
+            let (definition, inputs) = sliced_accumulator(rows, index);
+            check(definition, &inputs, &inputs[index.unwrap_or(1) as usize]);
+        }
+
+        for start in [0, 64] {
+            let (inputs, expected) = sparse_slice(start);
+            check(sliced_sparse_product(start), &inputs, &expected);
+
+            let (definition, inputs, expected) = packed_sparse_slice(start, 64);
+            check(definition, &inputs, &expected);
+        }
+
+        let (inputs, expected) = scale_slices();
+        check(sliced_scale_product(), &inputs, &expected);
+
+        // A packed input can expose a 16-byte tail to a load even when no product consumes that tail.
+        for (data_type, columns) in [(DataType::BF16, 8), (DataType::F32, 4), (DataType::BF16, 24)] {
+            let values = (0..128 * columns).map(|i| (i % 251) as f32).collect();
+            let input = Array::matrix(128, columns, values).unwrap().convert_element_type(data_type).unwrap();
+            let parameters = [KernelParameterAccess::ReadOnly, KernelParameterAccess::WriteOnly]
+                .map(|access| KernelParameter::whole_array(input.r#type().into_owned(), access).unwrap());
+            let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+            let definition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                let bind = |operation, values: &[_]| context.bind(Extension(Tmem(operation)), vec![], values);
+                let allocate = TmemOperation::AllocateInput { rows: 128, columns: columns as u16, data_type };
+                let tile = bind(allocate, &[])?;
+                let token = bind(TmemOperation::Copy, &[references[0].read()?, tile[0].clone()])?;
+                bind(TmemOperation::Commit, &token)?;
+                bind(TmemOperation::Wait, &token)?;
+                let result = bind(TmemOperation::Load, &tile)?;
+                bind(TmemOperation::Release, &tile)?;
+                references[1].write(&result[0])
+            })
+            .unwrap();
+
+            check(definition, std::slice::from_ref(&input), &input);
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires compute capability 10.0 or 11.0, 227 KiB of shared memory and PJRT_PLUGIN_CUDA_13_LIB"]
     fn test_compile_kernel_tmem_products_gpu() {
         const E4M3: DataType = DataType::F8E4M3FN;
         const E5M2: DataType = DataType::F8E5M2;
 
         let session = gpu_session();
+        let target = product_target(&session);
         let mut cases = Vec::new();
 
         // Products with 128 rows per block also run with the left input in tensor memory, unless the accumulator fills
@@ -1856,10 +2704,25 @@ mod tests {
                 matrix(DataType::F32, [contraction, columns], 2),
                 matrix(DataType::F32, [rows, columns], 3),
             ];
-            if rows == 128 * blocks && columns < 512 {
-                cases.push((blocks, TmemOperation::Mma { accumulate: true, left_in_tmem: true }, inputs.clone()));
+
+            // Exercise each division of the result into native instructions. Only the first instruction along
+            // the contraction of each part may replace the initial sum.
+            if contraction > 8 {
+                let operation = TmemOperation::Mma { accumulate: Accumulation::Runtime, left_in_tmem: false };
+                cases.push((blocks, operation, inputs.clone()));
+                if rows == 128 * blocks && columns < 512 {
+                    let operation = TmemOperation::Mma { accumulate: Accumulation::Runtime, left_in_tmem: true };
+                    cases.push((blocks, operation, inputs.clone()));
+                }
             }
-            cases.push((blocks, TmemOperation::Mma { accumulate: true, left_in_tmem: false }, inputs));
+            if rows == 128 * blocks && columns < 512 {
+                cases.push((
+                    blocks,
+                    TmemOperation::Mma { accumulate: true.into(), left_in_tmem: true },
+                    inputs.clone(),
+                ));
+            }
+            cases.push((blocks, TmemOperation::Mma { accumulate: true.into(), left_in_tmem: false }, inputs));
         }
 
         for blocks in [1, 2] {
@@ -1878,7 +2741,11 @@ mod tests {
                     matrix(right, [contraction, columns], 5),
                     matrix(DataType::F16, [rows, columns], 6).convert_element_type(sum).unwrap(),
                 ];
-                cases.push((blocks, TmemOperation::Mma { accumulate: columns != 64, left_in_tmem: false }, inputs));
+                cases.push((
+                    blocks,
+                    TmemOperation::Mma { accumulate: (columns != 64).into(), left_in_tmem: false },
+                    inputs,
+                ));
             }
 
             // The left input of a sparse product holds only its retained half. These products need 128 rows per block.
@@ -1897,7 +2764,7 @@ mod tests {
                     format_tmem_sparse_metadata(&selectors, left).unwrap(),
                     matrix(DataType::F16, [rows, columns], 10).convert_element_type(sum).unwrap(),
                 ];
-                for accumulate in [false, true] {
+                for accumulate in [false.into(), true.into()] {
                     for left_in_tmem in [false, true] {
                         cases.push((blocks, TmemOperation::MmaSparse { accumulate, left_in_tmem }, inputs.clone()));
                     }
@@ -1905,15 +2772,24 @@ mod tests {
 
                 // Small scales keep the sums exact.
                 if left == E4M3 {
+                    let sparse = TmemOperation::MmaSparse { accumulate: Accumulation::Runtime, left_in_tmem: false };
+                    cases.push((blocks, sparse, inputs.clone()));
                     let powers = |rows, seed| encoded(DataType::F8E8M0FNU, [rows, 4], 125..130, &[], seed);
                     let mut inputs = inputs;
                     inputs.splice(2..2, [powers(rows, 20), powers(128 * blocks, 21)]);
-                    for accumulate in [false, true] {
+                    for accumulate in [false.into(), true.into(), Accumulation::Runtime] {
                         cases.push((blocks, TmemOperation::MmaSparseBlockScaled { accumulate }, inputs.clone()));
                     }
                 }
             }
         }
+
+        // Opposite scale exponents keep the retained products finite even when one scaled input exceeds `F32`.
+        let mut inputs = sparse_mxfp8_inputs().to_vec();
+        let selectors = Array::matrix(128, 16, vec![0x44u8; 128 * 16]).unwrap();
+        inputs.push(format_tmem_sparse_metadata(&selectors, E4M3).unwrap());
+        inputs.push(matrix(DataType::F32, [128, 32], 10));
+        cases.push((1, TmemOperation::MmaSparseBlockScaled { accumulate: false.into() }, inputs));
 
         // The interpreter models the rounding of block-scaled products, so all finite elements can occur. The first row
         // and column have a NaN scale. The next ones have infinite and NaN elements. Two cooperating blocks can also
@@ -1946,9 +2822,17 @@ mod tests {
                         powers(right_rows, scales, codes, 15),
                         initial(columns),
                     ];
+                    let accumulate = accumulate.into();
                     if rows == 128 * blocks {
                         let product = TmemOperation::MmaBlockScaled { accumulate, left_in_tmem: true };
                         cases.push((blocks, product, inputs.clone()));
+                        if accumulate == Accumulation::Constant(true) && [left, right] == [E5M2, E4M3] {
+                            let product = TmemOperation::MmaBlockScaled {
+                                accumulate: Accumulation::Runtime,
+                                left_in_tmem: false,
+                            };
+                            cases.push((blocks, product, inputs.clone()));
+                        }
                     }
                     cases.push((blocks, TmemOperation::MmaBlockScaled { accumulate, left_in_tmem: false }, inputs));
                 }
@@ -1986,11 +2870,19 @@ mod tests {
                             metadata.clone(),
                             initial(columns),
                         ];
-                        cases.push((blocks, TmemOperation::MmaSparseBlockScaled { accumulate }, inputs));
+                        cases.push((
+                            blocks,
+                            TmemOperation::MmaSparseBlockScaled { accumulate: accumulate.into() },
+                            inputs,
+                        ));
                     }
                 }
 
-                for accumulate in [false, true] {
+                if rows == 128 * blocks && scale_type == E4M3 {
+                    let product = TmemOperation::MmaNvfp4 { accumulate: Accumulation::Runtime, left_in_tmem: false };
+                    cases.push((blocks, product, inputs.clone()));
+                }
+                for accumulate in [false.into(), true.into()] {
                     if rows == 128 * blocks {
                         cases.push((
                             blocks,
@@ -2009,7 +2901,7 @@ mod tests {
             matrix(DataType::BF16, [48, 32], 28),
             matrix(DataType::F16, [128, 32], 29).convert_element_type(DataType::F32).unwrap(),
         ];
-        cases.push((1, TmemOperation::Mma { accumulate: true, left_in_tmem: true }, inputs));
+        cases.push((1, TmemOperation::Mma { accumulate: true.into(), left_in_tmem: true }, inputs));
 
         // With 192 threads, a single block issues the products from a separate warp. With two programs, one persistent
         // worker runs both of them. The unscaled dense products then use the same tensor memory allocations, which must
@@ -2017,12 +2909,18 @@ mod tests {
         let variants = [(false, 128, 1), (true, 128, 1), (false, 192, 1), (false, 128, 2)];
 
         // Every product returns its sum in all variants. The first one also reads back each layout of a left input or
-        // scales and reduces `I32` sums and `F32` inputs. Only left inputs then differ with `shared`, because scales
+        // scales and reduces `I32` and `F32` sums and `F32` inputs. Only left inputs differ with `shared`, because scales
         // always go through shared memory. The three kinds of keys have different lengths.
         let mut layouts = HashSet::new();
         let mut loads = Vec::new();
         for (case, (blocks, operation, inputs)) in cases.iter().enumerate() {
             let last = inputs.len() - 1;
+            if operation.accumulation() == Some(Accumulation::Runtime) {
+                // Runtime products exercise the two-iteration loop. Constant products cover the other launches.
+                loads.push((case, last, TmemOperation::Load, &variants[..1]));
+                continue;
+            }
+
             loads.push((case, last, TmemOperation::Load, &variants[..]));
             let rows = inputs[0].r#type().dimension(0).value().unwrap();
             for (index, input) in inputs.iter().enumerate() {
@@ -2043,9 +2941,9 @@ mod tests {
                         loads.push((case, index, TmemOperation::Load, &variants[..1]));
                     }
                 } else if index == last
-                    && data_type == DataType::I32
+                    && matches!(data_type, DataType::I32 | DataType::F32)
                     && rows == 128 * blocks
-                    && layouts.insert(vec![*blocks])
+                    && layouts.insert(vec![*blocks, usize::from(data_type == DataType::F32)])
                 {
                     for kind in [ReductionKind::Min, ReductionKind::Max] {
                         let operation = TmemOperation::LoadReduce { kind, absolute: false };
@@ -2057,6 +2955,7 @@ mod tests {
 
         for (index, source, load, variants) in loads {
             let (blocks, operation, inputs) = cases[index].clone();
+
             // The doubled array has 32-bit elements and does not fit next to the largest sums and inputs. Arrays with
             // 8-bit elements are not doubled.
             let loaded = inputs[source].r#type();
@@ -2072,13 +2971,19 @@ mod tests {
                     continue;
                 }
 
-                let definition = product(operation, &inputs, source, load, shared, programs);
-                let target = Target::new(10, 0).unwrap().with_threads_per_block(threads).unwrap();
-                let target = target.with_blocks_per_cluster(blocks as u32).unwrap();
+                let definition = tmem_product(operation, &inputs, source, load, shared, programs);
+                let launch = Launch::new(threads).unwrap().with_blocks_per_cluster(blocks as u32).unwrap();
+
+                // Multicast the right scales for one variant of each collective block-scaled product. Keep
+                // ordinary reads for the other variant so both paths see the same scale values and signs.
+                let multicast = blocks == 2
+                    && !shared
+                    && source == inputs.len() - 1
+                    && matches!(operation, TmemOperation::MmaNvfp4 { .. } | TmemOperation::MmaBlockScaled { .. });
                 let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
                     Compiler,
-                    target.with_maximum_shared_memory_bytes(227 * 1024).unwrap(),
-                    Options::default(),
+                    target.clone(),
+                    Options::default().with_launch(launch).with_tma(multicast),
                     KernelSchedule::default().with_persistent_workers(NonZeroUsize::MIN),
                     MosaicGpuCustomCallAdapter,
                     programs,
@@ -2100,6 +3005,292 @@ mod tests {
                      threads, {programs} programs, shared = {shared}",
                     inputs[0].r#type(),
                     inputs[1].r#type(),
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    fn test_compile_kernel_tmem_scale_capacity() {
+        // Each of the 64 scales covers 32 elements. At 2,048 bytes per row a single block cannot even
+        // stage the left matrix. Two blocks split both matrices and leave room for the scales.
+        let (definition, _) = scaled_products(128, 64, &[32]);
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let compile = |blocks| {
+            let launch = Launch::new(128).unwrap().with_blocks_per_cluster(blocks).unwrap();
+            let options = Options::default().with_launch(launch);
+            Compiler.compile(&kernel, &target, &options, &KernelSchedule::default())
+        };
+        assert!(matches!(
+            compile(1),
+            Err(KernelCompilationError::Compiler(Error::SharedMemory { required, maximum }))
+                if required >= 128 * 2048 && maximum == 227 * 1024,
+        ));
+        assert!(compile(2).unwrap().shared_memory_bytes() <= target.maximum_shared_memory_bytes());
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires compute capability 10.0 or 11.0, 227 KiB of shared memory and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_compile_kernel_tmem_scales_gpu() {
+        let session = gpu_session();
+        let target = product_target(&session);
+
+        // The wider product reads both 128-row tiles of the right scales. The last case stages 64 rows
+        // of the left matrix per block to fit all 64 scales of a long contraction.
+        for (blocks, rows, scales, widths) in
+            [(1, 128, 2, &[160, 32][..]), (2, 256, 2, &[160, 32]), (2, 128, 64, &[32])]
+        {
+            let (definition, inputs) = scaled_products(rows, scales, widths);
+            let launch = Launch::new(128).unwrap().with_blocks_per_cluster(blocks).unwrap();
+            let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                Compiler,
+                target.clone(),
+                Options::default().with_launch(launch),
+                KernelSchedule::new(),
+                MosaicGpuCustomCallAdapter,
+                1,
+            )
+            .unwrap();
+            let results = run_gpu_kernel_outputs(&session, &definition, binding, &inputs);
+            let expected = definition.interpret(inputs, 1).unwrap();
+            assert_eq!(results.len(), widths.len());
+            for (actual, expected) in results.iter().zip(expected) {
+                let expected = expected.logical_bytes();
+                assert_eq!(actual.len(), expected.len());
+                assert_eq!(actual.iter().zip(&expected).position(|(a, b)| a != b), None);
+            }
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires compute capability 10.0 or 11.0, 227 KiB of shared memory and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_compile_kernel_tmem_streams_gpu() {
+        let session = gpu_session();
+        let target = product_target(&session);
+        let launch = Launch::new(192).unwrap().with_blocks_per_cluster(2).unwrap();
+
+        // Report the bytes of the first wrong element, since a comparison of the arrays would print both.
+        let compare = |actual: &[u8], expected: &Array, label: &str| {
+            let width = expected.r#type().data_type().bit_width() / 8;
+            let expected = expected.logical_bytes();
+            assert_eq!(actual.len(), expected.len());
+
+            let mut elements = actual.chunks(width).zip(expected.chunks(width)).enumerate();
+            assert_eq!(elements.find(|(_, (actual, expected))| actual != expected), None, "{label}");
+        };
+
+        // The cases cover one and several groups, empty groups, both kinds of stores, both ways to start a sum and
+        // loops that are shorter and longer than the ring. One cluster runs all programs, each cluster runs one of
+        // them, or the clusters request them. The tiles have one or two column groups along each axis. The unused rows
+        // of the second case prevent copies that interleave the groups of the right matrix. The last two cases have
+        // more programs than clusters fit on the GPU, so each cluster then receives several of them.
+        for ([grid_columns, grid_rows], [columns, depth], steps, stages, output, sizes, unused, leading) in [
+            ([2, 3], [256, 64], 2, 3, DataType::BF16, &[100u32, 0, 412, 256][..], 0, true),
+            ([2, 3], [256, 64], 7, 3, DataType::F32, &[768], 4, true),
+            ([2, 3], [128, 128], 5, 4, DataType::F16, &[40, 30, 200, 498], 0, true),
+            ([2, 3], [128, 128], 5, 3, DataType::BF16, &[300, 468], 0, false),
+            ([2, 3], [128, 64], 4, 2, DataType::F32, &[768], 0, false),
+            ([16, 10], [128, 64], 2, 2, DataType::F16, &[1000, 1560], 0, true),
+            ([16, 10], [128, 64], 3, 2, DataType::F16, &[1000, 1560], 0, false),
+        ] {
+            let data_type = if output == DataType::F32 { DataType::F16 } else { output };
+            let inputs = vec![
+                matrix(data_type, [grid_rows * 256, steps * depth], 40),
+                matrix(data_type, [sizes.len() * steps * depth + unused, grid_columns * columns], 41),
+                Array::vector(sizes.to_vec()).unwrap(),
+            ];
+            let programs = grid_columns * grid_rows;
+            let definition = grouped_products(&inputs, [256, columns], steps, output, leading);
+
+            // All sums are small integers, so their order does not matter.
+            let [left, right] = [0, 1]
+                .map(|index| inputs[index].convert_element_type(DataType::F32).unwrap().elements::<f32>().unwrap());
+            let [height, width, length] = [grid_rows * 256, grid_columns * columns, steps * depth];
+            let groups = sizes.iter().enumerate().flat_map(|(group, &size)| std::iter::repeat_n(group, size as usize));
+            let mut sums = vec![0f32; height * width];
+            for ((sums, left), group) in sums.chunks_mut(width).zip(left.chunks(length)).zip(groups) {
+                for (factor, right) in left.iter().zip(right.chunks(width).skip(group * length)) {
+                    for (sum, value) in sums.iter_mut().zip(right) {
+                        *sum += factor * value;
+                    }
+                }
+            }
+            let expected = Array::matrix(height, width, sums).unwrap().convert_element_type(output).unwrap();
+
+            // The interpreter is slow, so it only confirms the expected result of the smallest case with several
+            // groups.
+            if programs == 6 && steps == 2 {
+                let interpreted = definition.interpret(inputs.clone(), programs).unwrap().remove(0);
+                compare(&interpreted.logical_bytes(), &expected, "interpreter");
+            }
+
+            let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+            let dynamic = Schedule::ordinary(&work).with_dynamic_grid().unwrap();
+            let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
+            let single = schedule.with_persistent_workers(NonZeroUsize::MIN);
+            let options = Options::default().with_launch(launch).with_tma(true);
+            for (name, options, schedule) in [
+                ("one worker", options.clone(), single),
+                ("static", options.clone(), schedule),
+                ("dynamic", options.with_loop_schedule(dynamic), schedule),
+            ] {
+                let label = format!(
+                    "{name} stream of {columns} columns with {steps} steps, {stages} stages, {output} and leading = \
+                     {leading}",
+                );
+                let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                    Compiler,
+                    target.clone(),
+                    options,
+                    schedule,
+                    MosaicGpuCustomCallAdapter,
+                    programs,
+                )
+                .unwrap();
+                compare(&run_gpu_kernel(&session, &definition, binding, &inputs), &expected, &label);
+            }
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_compile_kernel_tmem_product_pairs_gpu() {
+        const ROWS: usize = 256;
+        const COLUMNS: usize = 64;
+        const CONTRACTION: usize = 16;
+
+        let session = gpu_session();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+
+        // With one persistent cluster, only its first pair has a second program. A static grid leaves one pair
+        // idle at the end. The dynamic grid has enough clusters to give a running cluster work to claim.
+        for (blocks, programs, workers, dynamic, delayed) in [
+            (4, 3, Some(2), false, false),
+            (6, 4, Some(3), false, false),
+            (8, 5, Some(4), false, false),
+            (8, 5, Some(4), false, true),
+            (8, 7, None, false, false),
+            (8, 513, None, true, false),
+        ] {
+            let left = (0..programs * ROWS).flat_map(|row| {
+                let program = row / ROWS;
+                [f16::from_f32((row % ROWS + program + 1) as f32); CONTRACTION]
+            });
+            let right = (0..programs * CONTRACTION * COLUMNS).map(|index| {
+                let program = index / (CONTRACTION * COLUMNS);
+                f16::from_f32((index % COLUMNS + program + 1) as f32)
+            });
+            let initial = (0..programs * ROWS * COLUMNS).map(|index| (index / (ROWS * COLUMNS) + 1) as f32);
+            let inputs = [
+                Array::matrix(programs * ROWS, CONTRACTION, left.collect()).unwrap(),
+                Array::matrix(programs * CONTRACTION, COLUMNS, right.collect()).unwrap(),
+                Array::matrix(programs * ROWS, COLUMNS, initial.collect()).unwrap(),
+            ];
+
+            // Map a different tile of every input to each program.
+            let parameter = |array: &Array, access| {
+                let mut block_shape = array.r#type().static_dimensions().unwrap();
+                block_shape[0] /= programs;
+                let window = ParameterWindow::BlockIndices {
+                    block_shape,
+                    boundary: BoundaryPolicy::InBounds,
+                    indices: vec![MappingExpression::GridCoordinate(0), MappingExpression::Constant(0)],
+                };
+                (array.r#type().into_owned(), access, window)
+            };
+            let mut parameters =
+                inputs.iter().map(|array| parameter(array, KernelParameterAccess::ReadOnly)).collect::<Vec<_>>();
+            parameters.push(parameter(&inputs[2], KernelParameterAccess::WriteOnly));
+            let grid = Grid::new(vec![GridAxis::parallel(programs)]).unwrap();
+            let call = KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap();
+            let definition = KernelDefinition::trace(call, |(references, coordinates)| {
+                let context = references[0].context();
+                if delayed {
+                    // Pair zero runs programs 0 and 4. Delay both with 32 copies of a half tile while the other
+                    // three pairs can finish their products and drain independently.
+                    let first = context.compare_dimension(&coordinates[0], ComparisonDirection::Equal, 0)?;
+                    let last = context.compare_dimension(&coordinates[0], ComparisonDirection::Equal, 4)?;
+                    first.or(&last)?.condition(
+                        |source| {
+                            source.context().for_loop(0..32, None, vec![source.clone()], |index, inputs| {
+                                let context = index.context();
+                                let tile = inputs[0].slice_ranges(&[Some(0..ROWS / 2), None])?;
+                                let scratch = context.scratch::<f16>([ROWS / 2, CONTRACTION], 16)?;
+                                scratch.write(&tile.read()?)?;
+                                Ok(inputs)
+                            })?;
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                        references[0].clone(),
+                    )?;
+                }
+
+                let tmem = |operation, inputs: &[_]| context.bind(Extension(Tmem(operation)), vec![], inputs);
+                let left = references[0].read()?;
+                let right = references[1].read()?;
+                let initial = references[2].read()?;
+                let allocate =
+                    TmemOperation::Allocate { rows: ROWS as u16, columns: COLUMNS as u16, data_type: DataType::F32 };
+                let accumulator = tmem(allocate, &[])?;
+                tmem(TmemOperation::Store, &[initial, accumulator[0].clone()])?;
+                let operation = TmemOperation::Mma { accumulate: true.into(), left_in_tmem: false };
+                let token = tmem(operation, &[left, right, accumulator[0].clone()])?;
+                tmem(TmemOperation::Commit, &token)?;
+                tmem(TmemOperation::Wait, &token)?;
+
+                // The addition can use the same register vector twice. In the test with a delayed pair, give
+                // the load another consumer so each block must gather the peer's rows before either write.
+                let sum = tmem(TmemOperation::Load, &accumulator)?.remove(0);
+                if delayed {
+                    references[3].write(&sum)?;
+                }
+                references[3].write(&sum.add(&sum)?)?;
+                tmem(TmemOperation::Release, &accumulator)?;
+                Ok(())
+            })
+            .unwrap();
+
+            let launch = Launch::new(128).unwrap().with_blocks_per_cluster(blocks).unwrap();
+            let mut options = Options::default().with_launch(launch);
+            let mut schedule = KernelSchedule::new();
+            if let Some(workers) = workers {
+                schedule = schedule.with_persistent_workers(NonZeroUsize::new(workers).unwrap());
+            }
+            if dynamic {
+                let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+                options = options.with_loop_schedule(Schedule::ordinary(&work).with_dynamic_grid().unwrap());
+            }
+
+            let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                Compiler,
+                target.clone(),
+                options,
+                schedule,
+                MosaicGpuCustomCallAdapter,
+                programs,
+            )
+            .unwrap();
+            let actual = run_gpu_kernel(&session, &definition, binding, &inputs);
+
+            // All operands and intermediate sums are exactly representable, including those in the last program.
+            assert_eq!(actual.len(), programs * ROWS * COLUMNS * size_of::<f32>());
+            for (index, &bytes) in actual.as_chunks::<4>().0.iter().enumerate() {
+                let program = index / (ROWS * COLUMNS);
+                let row = index / COLUMNS % ROWS;
+                let column = index % COLUMNS;
+                let product = CONTRACTION * (row + program + 1) * (column + program + 1);
+                let expected = 2 * (product + program + 1);
+                assert_eq!(
+                    f32::from_le_bytes(bytes),
+                    expected as f32,
+                    "{blocks} blocks, {programs} programs, delayed = {delayed}, program {program}, row {row}, \
+                     column {column}",
                 );
             }
         }

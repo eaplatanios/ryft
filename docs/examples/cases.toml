@@ -1853,6 +1853,17 @@ expected-output = "mosaic/targets_output.txt"
 shown-in = ["kernels/mosaic-gpu.md"]
 
 [[cases]]
+id = "mosaic-gpu-scaled-product"
+owner = "guide"
+backend = "xla"
+sources = ["mosaic/scaled_product.rs:imports", "mosaic/scaled_product.rs:kernel"]
+dependencies = "mosaic"
+group = "xla-cpu"
+check = "check-only"
+library = true
+excerpted-in = ["kernels/mosaic-gpu.md"]
+
+[[cases]]
 id = "mosaic-gpu-run"
 owner = "guide"
 backend = "xla"

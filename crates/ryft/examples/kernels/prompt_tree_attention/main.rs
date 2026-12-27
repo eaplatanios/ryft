@@ -589,7 +589,9 @@ mod cuda {
     use std::num::NonZeroUsize;
 
     use ryft::kernels::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelCallContext, KernelSchedule};
-    use ryft::mosaic::kernels::gpu::{Compiler, GpuOperation, Mma, Options, Target, nvfp4_dequantize, nvfp4_quantize};
+    use ryft::mosaic::kernels::gpu::{
+        Compiler, GpuOperation, Launch, Mma, Options, Target, nvfp4_dequantize, nvfp4_quantize,
+    };
     use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
     use ryft::pjrt::Value as PjrtValue;
     use ryft::xla::{CompilationOptions, KernelCompilerBinding, PlacementOptions, Platform, Session, Type, Value};
@@ -630,7 +632,7 @@ mod cuda {
         mask
     }
 
-    /// Compiles for a single B200 and copies only the four final results back to the host.
+    /// Compiles for the selected GPU and copies only the four final results back to the host.
     pub(super) fn run<const SIZE: usize>(
         precision: Precision,
         split: bool,
@@ -639,27 +641,34 @@ mod cuda {
     ) -> Result<(), Box<dyn Error>> {
         let session = Session::builder().platform(Platform::Cuda).build()?;
         let device = session.client().addressable_devices()?.into_iter().next().ok_or("no CUDA device")?;
-        if !matches!(device.attribute("compute_capability")?, PjrtValue::String(value) if value == "10.0") {
-            return Err("this example targets compute capability 10.0".into());
+        let PjrtValue::String(capability) = device.attribute("compute_capability")? else {
+            return Err("the device does not report its compute capability".into());
+        };
+        let (major, minor) = capability.split_once('.').ok_or("malformed compute capability")?;
+        let mut target = Target::new(major.parse()?, minor.parse()?)?;
+        if let Some(PjrtValue::I64(bytes)) = device.attributes()?.get("shared_memory_per_block_optin")
+            && *bytes > 0
+        {
+            target = target.with_maximum_shared_memory_bytes(usize::try_from(*bytes)?)?;
         }
 
-        // Four warps compute one row per lane. Two more issue the copies and tensor core operations.
-        let target = Target::new(10, 0)?.with_threads_per_block(192)?.with_maximum_shared_memory_bytes(227 * 1024)?;
+        // Four warps compute one row per lane and two issue copies and matrix instructions. The fused backward kernel
+        // chooses its own launch.
         let stages = if SIZE == 512 || precision.is_native() { 2 } else { 3 };
         let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
             Compiler,
-            target,
-            Options::default().with_mma(Mma::Tmem),
+            target.clone(),
+            Options::default().with_launch(Launch::new(192)?).with_mma(Mma::Tmem),
             KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap()),
             MosaicGpuCustomCallAdapter,
             DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
         )?;
         let binding = if precision == Precision::Balanced {
-            super::balanced::with_backward::<SIZE, MEMBERS>(binding, TOKENS, HEADS)?
+            super::balanced::with_backward::<SIZE, MEMBERS>(binding, target, TOKENS, HEADS)?
         } else if fused && precision.is_native() {
-            super::native::with_backward(binding, precision)?
+            super::native::with_backward(binding, target, precision)?
         } else if fused {
-            fused::with_backward::<SIZE, MEMBERS>(binding, TOKENS, HEADS)?
+            fused::with_backward::<SIZE, MEMBERS>(binding, target, TOKENS, HEADS)?
         } else {
             binding
         };

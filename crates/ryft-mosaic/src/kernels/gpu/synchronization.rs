@@ -50,7 +50,9 @@
 //! With 128 threads, thread zero issues tensor memory products. In a specialized CTA of 192 threads, thread 128 issues
 //! them and the last warp copies the next tiles of a pipelined loop. Each tile stays reserved until its producer waits
 //! and the CTA publishes the copy. Reuse also requires a barrier after the last reader, including a product that reads
-//! the tile directly.
+//! the tile directly. With 256 threads the first 128 run the product ring. Replay checks the logical load before the
+//! next product. The second warpgroup reads the preceding result from one half of the allocation while the next
+//! product writes to the other half.
 //!
 //! The compiler's private pipeline for dependent products uses per-slot publication between warps. Replay checks
 //! physical column ranges and the generation of each handoff for every possible tail of the copy ring.
@@ -75,7 +77,9 @@ use ryft_core::{
     ProgramError, ReferenceAccessMode, ValueId,
 };
 
-use crate::kernels::gpu::{MAXIMUM_COPY_GROUPS, SPECIALIZED_THREADS, WGMMA_MAXIMUM_STAGES, tensor_issuer};
+use crate::kernels::gpu::{
+    DEFERRED_STORE_THREADS, MAXIMUM_COPY_GROUPS, SPECIALIZED_THREADS, TmemSlice, WGMMA_MAXIMUM_STAGES, tensor_issuer,
+};
 
 /// Maximum cost of a communication replay or of the finite prefixes used to prove a collective loop.
 pub(super) const MAXIMUM_EVENTS: usize = 65_536;
@@ -307,7 +311,8 @@ pub enum SynchronizationEvent {
         /// Buffer owner and static selection of the right-hand side input.
         right: (ValueId, ArrayReferenceTransform),
 
-        /// Whether to add the product to the initialized accumulator. If `false`, the product overwrites it.
+        /// Whether the product always adds to the initialized accumulator. A runtime choice counts as `false`
+        /// because kernel verification checks its initialization.
         accumulate: bool,
 
         /// The two scale allocations of a scaled product in input order.
@@ -345,7 +350,8 @@ pub enum SynchronizationEvent {
         /// Buffer owner and static selection of the right-hand side input for each CTA, indexed by CTA rank.
         right: [(ValueId, ArrayReferenceTransform); 2],
 
-        /// Whether to add the product to each CTA's initialized rows. If `false`, the product overwrites those rows.
+        /// Whether the product always adds to each CTA's initialized rows. A runtime choice counts as `false`
+        /// because kernel verification checks its initialization.
         accumulate: bool,
 
         /// The two scale allocations of a scaled product in input order. Each CTA resolves the IDs in its own tensor
@@ -524,6 +530,10 @@ pub struct CtaSynchronization {
     /// Whether dedicated warps issue tensor memory products and asynchronous copies.
     specialized: bool,
 
+    /// Logical columns selected by a load or written by an asynchronous tensor memory instruction. Only the
+    /// compiler can narrow these ranges, after checking every possible offset against the allocation.
+    tensor_slices: HashMap<InstructionId, TmemSlice>,
+
     /// Checked operations. Each uniform event has one shared record.
     records: Vec<RecordedEvent>,
 
@@ -558,6 +568,7 @@ impl CtaSynchronization {
             participants,
             storage,
             specialized: false,
+            tensor_slices: HashMap::new(),
             records: vec![],
             cost: 0,
             events: vec![vec![]; participants.get() as usize],
@@ -565,10 +576,15 @@ impl CtaSynchronization {
         })
     }
 
+    /// Associates the instruction with the columns selected at its destination or by its load.
+    pub(super) fn record_tensor_slice(&mut self, instruction: InstructionId, slice: TmemSlice) {
+        self.tensor_slices.insert(instruction, slice);
+    }
+
     /// Assigns separate warps to products and copies before recording events. Ordinary kernels can use the same CTA
     /// size and distribute copies over all threads.
     pub(super) fn with_specialized_warps(mut self, specialized: bool) -> Self {
-        debug_assert!(!specialized || self.participants.get() == SPECIALIZED_THREADS);
+        debug_assert!(!specialized || matches!(self.participants.get(), SPECIALIZED_THREADS | DEFERRED_STORE_THREADS));
         self.specialized = specialized;
         self
     }
@@ -924,7 +940,7 @@ impl CtaSynchronization {
                 }
 
                 if let SynchronizationEvent::LoadTensorMemory { transform, .. } = &event {
-                    // Replay reserves the whole allocation by identity, so only charge the selection here.
+                    // Charge the range count for this thread. Replay checks the full column selection at the load.
                     cost = cost.max(self.resolve_access(*value, transform, false)?.ranges.len());
                 }
             }
@@ -983,7 +999,15 @@ impl CtaSynchronization {
                 let source = self.resolve_access(source.0, &source.1, false)?;
                 let destination =
                     self.storage.get(destination).ok_or(SynchronizationError::Storage { value: *destination })?;
-                let size = ArrayAddressing::new(destination.clone())?.logical_byte_len();
+
+                // A runtime index can move the copy, but its byte count is still the size of one selection.
+                let mut selected = destination.clone();
+                if let Some(slice) = self.tensor_slices.get(&instruction) {
+                    let rows = destination.dimension(0).value().unwrap();
+                    selected = selected.with_shape([rows, usize::from(slice.columns())]);
+                }
+
+                let size = ArrayAddressing::new(selected)?.logical_byte_len();
                 if size == 0 || source.ranges.iter().map(Range::len).sum::<usize>() != size {
                     return Err(SynchronizationError::TensorMemory {
                         value: *token,
@@ -991,6 +1015,7 @@ impl CtaSynchronization {
                         reason: "copy requires matching non-empty logical byte counts",
                     });
                 }
+
                 accesses.push(source);
             }
             SynchronizationEvent::Access { value, transform, mode } => {
@@ -1355,8 +1380,8 @@ struct TensorMemory {
     /// Whether a store or completed asynchronous write initialized its contents.
     initialized: bool,
 
-    /// Whether a matrix result is awaiting publication to the CTA.
-    pending: bool,
+    /// Columns of a matrix result awaiting publication to the CTA.
+    pending: Option<Range<usize>>,
 
     /// Whether any warp may still be reading this allocation.
     loaded: bool,
@@ -1371,7 +1396,7 @@ impl TensorMemory {
         &self,
         value: ValueId,
         instruction: InstructionId,
-        reading: bool,
+        read: Option<Range<usize>>,
     ) -> Result<(), SynchronizationError> {
         if self.released {
             return Err(SynchronizationError::TensorMemory { value, instruction, reason: "is released" });
@@ -1385,7 +1410,9 @@ impl TensorMemory {
             });
         }
 
-        if self.pending {
+        if let Some(write) = &self.pending
+            && read.as_ref().is_none_or(|read| read.start < write.end && write.start < read.end)
+        {
             return Err(SynchronizationError::TensorMemory {
                 value,
                 instruction,
@@ -1393,7 +1420,7 @@ impl TensorMemory {
             });
         }
 
-        if reading && !self.initialized {
+        if read.is_some() && !self.initialized {
             return Err(SynchronizationError::TensorMemory {
                 value,
                 instruction,
@@ -1401,7 +1428,7 @@ impl TensorMemory {
             });
         }
 
-        if self.loaded && !reading {
+        if self.loaded && read.is_none() {
             return Err(SynchronizationError::TensorMemory {
                 value,
                 instruction,
@@ -1505,6 +1532,9 @@ struct CtaState<'o> {
     /// Canonical tensor memory roots, including allocations that have not yet executed.
     tensor_roots: BTreeSet<ValueId>,
 
+    /// Column ranges established by the compiler for the CTA's explicit tensor memory accesses.
+    tensor_slices: &'o HashMap<InstructionId, TmemSlice>,
+
     /// Canonical tensor memory allocation states.
     tensor_memory: BTreeMap<ValueId, TensorMemory>,
 
@@ -1523,7 +1553,7 @@ struct CtaState<'o> {
 
 impl<'o> CtaState<'o> {
     /// Creates empty communication state for a checked CTA trace.
-    fn new(synchronization: &CtaSynchronization) -> Self {
+    fn new(synchronization: &'o CtaSynchronization) -> Self {
         // Thread zero participates in every allocation. Other warps can reach an access before that rendezvous.
         let tensor_roots = synchronization.events[0]
             .iter()
@@ -1545,6 +1575,7 @@ impl<'o> CtaState<'o> {
             wgmma_fenced: BTreeSet::new(),
             proxy_fenced: false,
             tensor_roots,
+            tensor_slices: &synchronization.tensor_slices,
             tensor_memory: BTreeMap::new(),
             tensor_operations: BTreeMap::new(),
             transactions: BTreeMap::new(),
@@ -1783,6 +1814,15 @@ impl<'o> CtaState<'o> {
         self.publish(synchronization, clustered, progressed)
     }
 
+    /// A load can precede a pending write's completion only if their columns are disjoint at every possible offset.
+    /// Events without a compiler-checked slice cover the whole allocation.
+    fn tensor_columns(&self, instruction: InstructionId) -> Range<usize> {
+        let Some(slice) = self.tensor_slices.get(&instruction) else { return 0..usize::MAX };
+        let start = usize::from(slice.start());
+        let shift = slice.index().map_or(0, |(stride, count)| usize::from(stride) * usize::from(count - 1));
+        start..start + shift + usize::from(slice.columns())
+    }
+
     /// Applies the storage transition after the native allocation, load, store or release participants rendezvous.
     fn tensor_collective(
         &mut self,
@@ -1805,20 +1845,21 @@ impl<'o> CtaState<'o> {
                     allocation: instruction,
                     published: false,
                     initialized: false,
-                    pending: false,
+                    pending: None,
                     loaded: false,
                     released: false,
                 },
             );
         } else {
+            let loading = matches!(event, SynchronizationEvent::LoadTensorMemory { .. });
+            let read = loading.then(|| self.tensor_columns(instruction));
             let memory = self.tensor_memory.get_mut(&value).ok_or(SynchronizationError::TensorMemory {
                 value,
                 instruction,
                 reason: "is not allocated",
             })?;
 
-            let loading = matches!(event, SynchronizationEvent::LoadTensorMemory { .. });
-            memory.validate_access(value, instruction, loading)?;
+            memory.validate_access(value, instruction, read)?;
 
             if loading {
                 // A native load synchronizes each warp separately. Only a CTA barrier orders the last reader in every
@@ -1871,7 +1912,7 @@ impl<'o> CtaState<'o> {
             reason: "is not allocated",
         })?;
 
-        memory.validate_access(*destination, instruction, false)?;
+        memory.validate_access(*destination, instruction, None)?;
 
         if accumulate && !memory.initialized {
             return Err(SynchronizationError::TensorMemory {
@@ -1915,7 +1956,7 @@ impl<'o> CtaState<'o> {
                 instruction,
                 reason: "is not allocated",
             })?;
-            memory.validate_access(left.value, instruction, true)?;
+            memory.validate_access(left.value, instruction, Some(0..usize::MAX))?;
             &sources[1..]
         } else {
             sources
@@ -1942,7 +1983,7 @@ impl<'o> CtaState<'o> {
                 instruction,
                 reason: unallocated,
             })?;
-            if memory.released || !memory.published || !memory.initialized || memory.pending {
+            if memory.released || !memory.published || !memory.initialized || memory.pending.is_some() {
                 return Err(SynchronizationError::TensorMemory {
                     value: *destination,
                     instruction,
@@ -1951,7 +1992,8 @@ impl<'o> CtaState<'o> {
             }
         }
 
-        self.tensor_memory.get_mut(destination).unwrap().pending = true;
+        let columns = self.tensor_columns(instruction);
+        self.tensor_memory.get_mut(destination).unwrap().pending = Some(columns);
         self.tensor_operations.insert(
             *token,
             TensorOperation {
@@ -2253,7 +2295,7 @@ impl<'o> CtaState<'o> {
             for operation in tensor_operations.values_mut() {
                 if operation.completion == TensorCompletion::Waited {
                     operation.completion = TensorCompletion::Published;
-                    tensor_memory.get_mut(&operation.destination).unwrap().pending = false;
+                    tensor_memory.get_mut(&operation.destination).unwrap().pending = None;
                 }
             }
 
@@ -2876,12 +2918,7 @@ impl ProductSynchronization {
         else {
             return Err(SynchronizationError::Barrier { instruction, reason: "requires input release before reuse" });
         };
-        if expected != transferred || !expected.is_multiple_of(16) || expected >= 1 << 20 {
-            return Err(SynchronizationError::Copy {
-                instruction,
-                reason: "requires matching aligned transaction bytes",
-            });
-        }
+        check_transaction(instruction, expected, transferred)?;
 
         if self.products == [ProductAction::WaitForInput, ProductAction::Accumulate] {
             return self.simulate_explicit(copy);
@@ -3129,6 +3166,18 @@ impl ProductSynchronization {
 
         Ok(())
     }
+}
+
+/// Checks that a transaction barrier can count the bytes that it expects and that the copies transfer exactly as many.
+pub(super) fn check_transaction(
+    instruction: InstructionId,
+    expected: usize,
+    transferred: usize,
+) -> Result<(), SynchronizationError> {
+    if expected != transferred || !expected.is_multiple_of(16) || expected >= 1 << 20 {
+        return Err(SynchronizationError::Copy { instruction, reason: "requires matching aligned transaction bytes" });
+    }
+    Ok(())
 }
 
 /// Pending readers of a single physical slot. The matrix issuer and computation warps both wait for the input. The
@@ -5293,8 +5342,8 @@ mod tests {
         }
         assert_eq!(disjoint.simulate().unwrap().last(), Some(&(31, instruction(15))));
 
-        // The barrier completes neither the product nor the reads of its inputs. Replay reserves whole allocations, so
-        // a load cannot select some columns of the destination either.
+        // The barrier completes neither the product nor the reads of its inputs. This product writes the whole
+        // destination, so even a partial load must wait.
         for columns in [8, 4] {
             let mut destination = pending.clone();
             load(&mut destination, 10, value(2), columns);

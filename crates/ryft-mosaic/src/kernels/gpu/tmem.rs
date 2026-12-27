@@ -1,15 +1,16 @@
-//! Tensor memory allocation, matrix products and completion on Blackwell GPUs.
+//! Tensor memory allocation, matrix products and completion on NVIDIA GPUs.
 //!
 //! Each [`TmemOperation`] declares reference effects for validation. An allocation starts uninitialized. A store writes
-//! the entire allocation synchronously. A copy or product reserves its destination and any input references until the
-//! kernel commits and waits for its token. The wait publishes the writes so the next product can accumulate into the
-//! same destination. A load yields an immutable array that remains valid after release.
+//! the entire allocation or a [slice](TmemSlice) synchronously. A copy or product reserves the columns it reads and
+//! writes until the kernel commits and waits for its token. The wait publishes the writes so the next product can
+//! accumulate into the same destination. A load yields an immutable array that remains valid after release.
 //!
 //! The [`KernelExtension`] implementation supplies this completion protocol to the kernel verifier. The Mosaic compiler
 //! separately checks physical placement and the available tensor memory.
 
 use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
+use std::num::NonZeroU16;
 use std::sync::LazyLock;
 
 use ryft_core::{
@@ -20,9 +21,39 @@ use ryft_core::{
 };
 use ryft_kernels::{
     KernelExtension, KernelExtensionCompletionProtocol, KernelExtensionMemorySemantics, KernelOperation,
+    KernelReferenceSlice,
 };
 
 use crate::kernels::gpu::{GpuOperation, MatrixRef, accumulation_type, supports_product};
+
+/// Whether a tensor memory product adds to its destination or replaces its contents. The choice applies to the first
+/// step along the contracting dimension of each output tile. Subsequent steps always add to the partial sum.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Accumulation {
+    /// Make the same choice each time the product runs. If `true`, the destination must be initialized.
+    Constant(bool),
+
+    /// Add to the destination when the scalar Boolean input immediately after it is true. The destination must be
+    /// initialized unless kernel verification can prove that this input is false. For two cooperating blocks,
+    /// use a predicate that both blocks provably agree on, e.g., a comparison of the loop counter with zero
+    /// or a read-only scalar parameter.
+    Runtime,
+}
+
+impl From<bool> for Accumulation {
+    fn from(value: bool) -> Self {
+        Self::Constant(value)
+    }
+}
+
+impl Display for Accumulation {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Constant(value) => Display::fmt(value, formatter),
+            Self::Runtime => formatter.write_str("runtime"),
+        }
+    }
+}
 
 /// One step in the lifetime of a tensor memory allocation on datacenter Blackwell GPUs.
 ///
@@ -41,12 +72,17 @@ pub enum TmemOperation {
     /// An accumulator with 64 rows per CTA supports [`Self::Mma`], [`Self::Load`] and [`Self::Store`] but not
     /// [`Self::Copy`], [`Self::LoadReduce`], sparse products or products that read their left-hand side input from
     /// tensor memory. Two CTAs also support [`Self::MmaBlockScaled`] and [`Self::MmaNvfp4`].
+    ///
+    /// Compute capability 10.7 also supports an exclusive allocation of 544 or 576 columns with 128 rows per CTA.
+    /// No other allocation can be live at the same time. Use [slices](Self::with_slice) to direct products into
+    /// different parts of this accumulator.
     Allocate {
         /// Number of rows across all participating CTAs, either 64, 128 or 256.
         rows: u16,
 
-        /// Number of columns, either 512 or a multiple of 8 up to 256. With 64 rows it must be a multiple of 16, and
-        /// with two CTAs a multiple of 32. The compiler allocates the next power of two of at least 32 columns.
+        /// Number of columns, either a multiple of 8 up to 256, 512, 544 or 576. With 64 rows it must be a multiple
+        /// of 16, and with two CTAs a multiple of 32. The compiler rounds nonexclusive allocations up to a power of
+        /// two of at least 32 columns.
         columns: u16,
 
         /// Element type of the sum, either `F32`, `F16` for products of `F16`, `F8E4M3FN` or `F8E5M2` matrices, or
@@ -63,8 +99,9 @@ pub enum TmemOperation {
         /// Number of rows across all participating CTAs, either 128 or 256.
         rows: u16,
 
-        /// Number of logical columns. Each row must occupy a positive multiple of 32 bytes, up to 2,048. The compiler
-        /// allocates the next power of two of at least 32 physical columns of 4 bytes each.
+        /// Number of logical columns. Each row must occupy a positive multiple of 16 bytes, up to 2,048. The compiler
+        /// allocates the next power of two of at least 32 physical columns of 4 bytes each. A product consumes whole
+        /// groups of 32 bytes per row.
         columns: u16,
 
         /// Element type of the input, either `F32`, `F16`, `BF16`, `I8`, `F8E4M3FN`, `F8E5M2` or `U8` for packed `E2M1`
@@ -74,9 +111,9 @@ pub enum TmemOperation {
 
     /// Copies a whole immutable matrix into a matching [accumulator](Self::Allocate) or
     /// [left-hand side input](Self::AllocateInput). The compiler packs the source in shared memory and issues
-    /// asynchronous copies of 32 bytes per row. The second input is the destination reference. [Commit](Self::Commit)
-    /// and [wait](Self::Wait) on the returned token before using the destination. An `F16` accumulator requires
-    /// [`Self::Store`] instead because the copy cannot give each element its own column.
+    /// asynchronous copies of 16 or 32 bytes per row. The second input is the destination reference.
+    /// [Commit](Self::Commit) and [wait](Self::Wait) on the returned token before using the destination. An `F16`
+    /// accumulator requires [`Self::Store`] instead because the copy cannot give each element its own column.
     Copy,
 
     /// Allocates uninitialized block scales. Scale magnitudes and any sign storage belong to the same reference and
@@ -87,10 +124,12 @@ pub enum TmemOperation {
         /// Products of different widths can thus share one allocation, except in a pair of blocks with 64 rows each.
         rows: u16,
 
-        /// Number of scales in each logical row, from 1 through 128.
+        /// Number of scales in each logical row, from 1 through 512. The row layout and the other live
+        /// allocations determine how many columns fit in a block.
         blocks: u16,
 
-        /// Scale representation, either `F8E8M0FNU` for `MXFP8` and `E2M1` inputs or signed `F8E4M3FN` for `NVFP4`.
+        /// Scale representation. `F8E8M0FNU` applies to both `MXFP8` and `E2M1` inputs. Packed `E2M1` products also
+        /// accept signed `F8E4M3FN` and, on compute capability 10.7, unsigned `F8E5M3FNU`.
         data_type: DataType,
     },
 
@@ -105,8 +144,9 @@ pub enum TmemOperation {
         /// Number of rows `M`, 128 for one block or 256 for two cooperating blocks.
         rows: u16,
 
-        /// Number of contraction positions `K` before compression, a positive multiple of 128 up to 16,384. A packed
-        /// pair of `E2M1` elements counts as one position.
+        /// Number of contraction positions before compression, a positive multiple of 128 up to 16,384. A position
+        /// is one element, except for [pairwise sparse `E2M1` products](Self::MmaSparseBlockScaled), where it is a
+        /// pair of elements.
         contraction: u16,
     },
 
@@ -141,18 +181,19 @@ pub enum TmemOperation {
     /// With 64 rows per block, each block holds the two halves of the output columns in different rows of its tensor
     /// memory. One block then issues two instructions for each step along `K`. A pair of blocks needs only one.
     Mma {
-        /// Whether to add the product to an initialized destination instead of replacing its contents.
-        accumulate: bool,
+        /// Whether to add the product to the destination or replace its contents.
+        accumulate: Accumulation,
 
         /// Whether the left-hand side input is an initialized [`Self::AllocateInput`] reference instead of an immutable
         /// array.
         left_in_tmem: bool,
     },
 
-    /// Issues a 2:4 sparse product. Pass a compressed left matrix `[M, K / 2]`, a right matrix `[K, N]`, an initialized
-    /// [metadata allocation](Self::AllocateSparseMetadata) for `[M, K]` and a destination `[M, N]`. The right matrix is
-    /// an immutable array. The left matrix can also be a tensor memory reference. The matrices have matching `F16`,
-    /// `BF16` or `I8` elements, or each uses either `F8E4M3FN` or `F8E5M2`. The number of columns `N` must be a
+    /// Issues a 2:4 sparse product. Pass a compressed left matrix `[M, K / 2]`, a right matrix `[K, N]`, an
+    /// initialized [metadata allocation](Self::AllocateSparseMetadata) for `[M, K]` and a destination `[M, N]`. Use
+    /// a [metadata slice](Self::with_slice) of a larger allocation when `K` is divisible by 64 but not 128. The right
+    /// matrix is an immutable array. The left matrix can also be a tensor memory reference. The matrices have matching
+    /// `F16`, `BF16` or `I8` elements, or each uses either `F8E4M3FN` or `F8E5M2`. The number of columns `N` must be a
     /// multiple of 16 up to 256. Otherwise, `N` and the destination follow the rules of [`Self::Mma`].
     ///
     /// Each pair in a compressed row supplies the two retained elements of four consecutive logical positions. For
@@ -160,8 +201,8 @@ pub enum TmemOperation {
     /// destination and any left reference until [`Self::Wait`]. An omitted position skips the corresponding right-hand
     /// side value, including infinities and NaNs. A retained zero participates in the product.
     MmaSparse {
-        /// Whether to add the product to an initialized destination instead of replacing its contents.
-        accumulate: bool,
+        /// Whether to add the product to the destination or replace its contents.
+        accumulate: Accumulation,
 
         /// Whether the compressed left matrix is an initialized [`Self::AllocateInput`] reference instead of an
         /// immutable array.
@@ -175,13 +216,20 @@ pub enum TmemOperation {
     /// Both allocations remain in use until [`Self::Wait`]. The left matrix must be an immutable array.
     ///
     /// The matrices can also hold packed `E2M1` elements in the format of [`Self::MmaNvfp4`]. The `U8` arrays then have
-    /// shapes `[M, K / 4]` and `[N, K / 2]`, where `K` is a multiple of 256. Selectors choose whole pairs, so every
-    /// eight logical elements retain two of their four pairs. Allocate the metadata for `K / 2` positions. Signed
-    /// `F8E4M3FN` scales cover 32 logical elements each, with shapes `[M, K / 32]` and `[N, K / 32]`. `F8E8M0FNU`
-    /// scales cover 32 or 64.
+    /// shapes `[M, K / 4]` and `[N, K / 2]`, where `K` is a positive multiple of 128. The width of the metadata
+    /// allocation or [slice](Self::with_slice) determines what each two-bit selector addresses:
+    ///
+    ///   - `K / 2` positions select pairs on compute capabilities 10.0, 10.1, 10.3 and 11.0. Each group of eight
+    ///     elements retains two of its four adjacent pairs, stored as two bytes (4:8 sparsity).
+    ///   - `K` positions select individual elements on compute capability 10.7. Each group of four elements retains
+    ///     two, stored in the low and high nibbles of one byte in increasing position order (2:4 sparsity).
+    ///     The start, width and stride of a metadata slice must be multiples of 128 positions.
+    ///
+    /// In either case each scale covers twice as many logical elements as in [the dense product](Self::MmaNvfp4),
+    /// so the scale shapes are `[M, K / 32]` and `[N, K / 32]` or `[M, K / 64]` and `[N, K / 64]`.
     MmaSparseBlockScaled {
-        /// Whether to add the product to an initialized destination instead of replacing its contents.
-        accumulate: bool,
+        /// Whether to add the product to the destination or replace its contents.
+        accumulate: Accumulation,
     },
 
     /// Issues `MXFP8` matrix multiplication using inputs of shapes `[M, K]` and `[K, N]`, `F8E8M0FNU` scales of shapes
@@ -193,19 +241,20 @@ pub enum TmemOperation {
     ///
     /// The right scales can also have more rows, as [`Self::AllocateScales`] describes.
     MmaBlockScaled {
-        /// Whether to add the product to an initialized destination instead of replacing its contents.
-        accumulate: bool,
+        /// Whether to add the product to the destination or replace its contents.
+        accumulate: Accumulation,
 
         /// Whether the left-hand side input is an initialized [`Self::AllocateInput`] reference instead of an immutable
         /// array.
         left_in_tmem: bool,
     },
 
-    /// Multiplies packed `E2M1` matrices using signed `F8E4M3FN` or power-of-two `F8E8M0FNU` scales. The `U8` arrays
+    /// Multiplies packed `E2M1` matrices using [block scales](Self::AllocateScales). The `U8` arrays
     /// have shapes `[M, K / 2]` and `[N, K / 2]`, the scale references have shapes `[M, K / 16]` and `[N, K / 16]`, and
-    /// the `F32` destination has shape `[M, N]`. Each scale covers 16 contraction elements. `F8E8M0FNU` scales can
-    /// instead cover 32 elements each, with shapes `[M, K / 32]` and `[N, K / 32]`. Both inputs use the same scale type
-    /// and block size. `M` is 128 or 256, `N` is a multiple of 8 up to 256, or of 32 with two CTAs, and `K` is positive
+    /// the `F32` destination has shape `[M, N]`. A scale covers 16 contraction elements. Power-of-two `F8E8M0FNU`
+    /// scales can also cover 32 elements each, with shapes `[M, K / 32]` and `[N, K / 32]`. Compute capability 10.7
+    /// supports both block sizes for `F8E4M3FN` and `F8E5M3FNU` as well. Both inputs use the same scale type and
+    /// block size. `M` is 128 or 256, `N` is a multiple of 8 up to 256, or of 32 with two CTAs, and `K` is positive
     /// and divisible by 64.
     ///
     /// The low nibble stores the earlier contraction element. Negative scale signs move into the packed inputs without
@@ -219,8 +268,8 @@ pub enum TmemOperation {
     ///
     /// The right scales can also have more rows, as [`Self::AllocateScales`] describes.
     MmaNvfp4 {
-        /// Whether to add the product to an initialized destination instead of replacing its contents.
-        accumulate: bool,
+        /// Whether to add the product to the destination or replace its contents.
+        accumulate: Accumulation,
 
         /// Whether the left-hand side input is an initialized [`Self::AllocateInput`] reference with `U8` elements
         /// instead of an immutable array.
@@ -261,13 +310,26 @@ pub enum TmemOperation {
 }
 
 impl TmemOperation {
+    /// Restricts the reference at zero-based `input` to a range of logical columns. Pass the resulting access to
+    /// [`GpuOperation::TmemAccess`]. A product can [slice several references](TmemAccess::with_slice) independently.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TypeError`] unless the input is an accumulator, a left-hand side input in tensor memory, a scale
+    /// reference or a product's [sparse metadata](TmemSlice) with a selection aligned to 64 contraction positions.
+    /// Allocation, metadata copies, completion and release always apply to the whole resource.
+    pub fn with_slice(self, input: usize, slice: TmemSlice) -> Result<TmemAccess, TypeError> {
+        TmemAccess { operation: self, slices: [None; 4] }.with_slice(input, slice)
+    }
+
     /// Issues a matrix product into a tensor memory accumulator held by the caller. The operation selects both the
     /// arithmetic and whether the product replaces or adds to the accumulator. Use 64 or 128 rows for one block and 128
     /// or 256 rows for two cooperating blocks.
     ///
     /// Pass `scales` only for a block-scaled product, as two initialized [scale allocations](Self::AllocateScales) in
     /// left-to-right order. Pass `metadata` only for a sparse product, as an initialized [metadata
-    /// allocation](Self::AllocateSparseMetadata). [`Self::Mma`] takes neither.
+    /// allocation](Self::AllocateSparseMetadata). [`Self::Mma`] takes neither. Pass a scalar Boolean `condition`
+    /// exactly when using [`Accumulation::Runtime`].
     ///
     /// Use [`MatrixRef::tmem`] for the left input of a product with `left_in_tmem`. Other matrix views are read when
     /// the product is issued. The returned token reserves the tensor memory inputs and destination. The caller must
@@ -275,8 +337,8 @@ impl TmemOperation {
     ///
     /// # Errors
     ///
-    /// Rejects other operations, missing or unused scales and metadata, and transformed tensor memory inputs.
-    /// Propagates matrix load, type and staging errors. Kernel verification checks initialization and token use.
+    /// Rejects other operations, missing or unused arguments and transformed tensor memory inputs. Propagates matrix
+    /// load, type and staging errors. Kernel verification checks initialization and token use.
     pub fn issue<C>(
         self,
         left: &MatrixRef<'_, C>,
@@ -284,6 +346,7 @@ impl TmemOperation {
         scales: Option<[&Tracer<C>; 2]>,
         metadata: Option<&Tracer<C>>,
         destination: &Tracer<C>,
+        condition: Option<&Tracer<C>>,
     ) -> Result<Tracer<C>, ProgramError>
     where
         C: NamedAxes
@@ -293,12 +356,14 @@ impl TmemOperation {
                 Operation = KernelOperation<GpuOperation>,
             >,
     {
-        if !(matches!(self, Self::Mma { .. }) || self.sparse() || self.block_scaled())
+        if self.accumulation().is_none()
             || scales.is_some() != self.block_scaled()
             || metadata.is_some() != self.sparse()
+            || condition.is_some() != self.read_condition_input().is_some()
         {
             return Err(TypeError::invalid(
-                "tensor memory issue requires a matrix product with exactly the scales and metadata that it reads",
+                "tensor memory issue requires a matrix product with exactly the scales, metadata and condition that it \
+                 reads",
             )
             .into());
         }
@@ -307,9 +372,34 @@ impl TmemOperation {
         let mut inputs = vec![left, right.load()?];
         inputs.extend(scales.into_iter().flatten().chain(metadata).cloned());
         inputs.push(destination.clone());
+        inputs.extend(condition.cloned());
 
         let operation = KernelOperation::Extension(GpuOperation::Tmem(self));
         Ok(destination.context().bind(operation, vec![], &inputs)?.remove(0))
+    }
+
+    /// Returns the accumulation choice of a matrix product, or [`None`] for other operations.
+    pub(super) fn accumulation(self) -> Option<Accumulation> {
+        match self {
+            Self::Mma { accumulate, .. }
+            | Self::MmaSparse { accumulate, .. }
+            | Self::MmaSparseBlockScaled { accumulate }
+            | Self::MmaBlockScaled { accumulate, .. }
+            | Self::MmaNvfp4 { accumulate, .. } => Some(accumulate),
+            _ => None,
+        }
+    }
+
+    /// Returns the position of the destination in a matrix product. Any scales and sparse metadata precede it.
+    /// A runtime accumulation condition and any slice indices follow it.
+    pub(super) fn destination_index(self) -> usize {
+        match self {
+            Self::Mma { .. } => 2,
+            Self::MmaSparse { .. } => 3,
+            Self::MmaBlockScaled { .. } | Self::MmaNvfp4 { .. } => 4,
+            Self::MmaSparseBlockScaled { .. } => 5,
+            _ => unreachable!(),
+        }
     }
 
     /// Whether the product reads its left-hand side input from a tensor memory reference.
@@ -332,48 +422,49 @@ impl TmemOperation {
     pub(super) fn sparse(self) -> bool {
         matches!(self, Self::MmaSparse { .. } | Self::MmaSparseBlockScaled { .. })
     }
-}
 
-impl Display for TmemOperation {
-    #[inline]
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        self.render(formatter, 0)
-    }
-}
-
-impl Operation for TmemOperation {
-    type Type = ArrayIrType;
-
-    fn name(&self) -> &'static str {
+    /// Renders operation fields before any input slices.
+    fn render_fields(&self, operation: &mut OperationFormatter<'_, '_>) -> std::fmt::Result {
         match self {
-            Self::Allocate { .. } => "mosaic_gpu.tmem.allocate",
-            Self::AllocateInput { .. } => "mosaic_gpu.tmem.allocate_input",
-            Self::Copy => "mosaic_gpu.tmem.copy",
-            Self::AllocateScales { .. } => "mosaic_gpu.tmem.allocate_scales",
-            Self::CopyScales => "mosaic_gpu.tmem.copy_scales",
-            Self::AllocateSparseMetadata { .. } => "mosaic_gpu.tmem.allocate_sparse_metadata",
-            Self::CopySparseMetadata => "mosaic_gpu.tmem.copy_sparse_metadata",
-            Self::Mma { .. } => "mosaic_gpu.tmem.mma",
-            Self::MmaSparse { .. } => "mosaic_gpu.tmem.mma_sparse",
-            Self::MmaSparseBlockScaled { .. } => "mosaic_gpu.tmem.mma_sparse_block_scaled",
-            Self::MmaBlockScaled { .. } => "mosaic_gpu.tmem.mma_block_scaled",
-            Self::MmaNvfp4 { .. } => "mosaic_gpu.tmem.mma_nvfp4",
-            Self::Commit => "mosaic_gpu.tmem.commit",
-            Self::Wait => "mosaic_gpu.tmem.wait",
-            Self::Load => "mosaic_gpu.tmem.load",
-            Self::LoadReduce { .. } => "mosaic_gpu.tmem.load_reduce",
-            Self::Store => "mosaic_gpu.tmem.store",
-            Self::Release => "mosaic_gpu.tmem.release",
+            Self::Allocate { rows, columns, data_type } | Self::AllocateInput { rows, columns, data_type } => {
+                operation.field("rows", rows)?;
+                operation.field("columns", columns)?;
+                operation.field("data_type", data_type)
+            }
+            Self::AllocateScales { rows, blocks, data_type } => {
+                operation.field("rows", rows)?;
+                operation.field("blocks", blocks)?;
+                operation.field("data_type", data_type)
+            }
+            Self::AllocateSparseMetadata { rows, contraction } => {
+                operation.field("rows", rows)?;
+                operation.field("contraction", contraction)
+            }
+            Self::Mma { accumulate, left_in_tmem }
+            | Self::MmaSparse { accumulate, left_in_tmem }
+            | Self::MmaBlockScaled { accumulate, left_in_tmem }
+            | Self::MmaNvfp4 { accumulate, left_in_tmem } => {
+                operation.field("accumulate", accumulate)?;
+                operation.field("left_in_tmem", left_in_tmem)
+            }
+            Self::MmaSparseBlockScaled { accumulate } => operation.field("accumulate", accumulate),
+            Self::LoadReduce { kind, absolute } => {
+                operation.field("kind", kind)?;
+                operation.field("absolute", absolute)
+            }
+            _ => Ok(()),
         }
     }
 
-    fn infer_output_types(
+    /// Checks the selected matrix types. Sparse metadata retains its complete tile shape, since a product may
+    /// consume only half of a tile or span two partial tiles. Its slice selects logical contraction positions.
+    fn infer(
         &self,
         inputs: &[ArrayIrType],
-        regions: &[RegionInterface<ArrayIrType>],
+        metadata_slice: Option<KernelReferenceSlice>,
     ) -> Result<Vec<ArrayIrType>, TypeError> {
-        /// Checks the logical shape before packing the elements into tensor memory. An instruction reads 32 bytes of
-        /// each row and an allocation holds at most 2,048.
+        /// Checks the logical shape before packing the elements into tensor memory. The narrowest copy reads 16 bytes
+        /// of each row and an allocation holds at most 2,048.
         fn validate_input(array: &ArrayType) -> Result<(), TypeError> {
             if !matrix_shape(array).is_some_and(|[rows, columns]| {
                 let bytes = columns.saturating_mul(array.data_type().bit_width() / 8);
@@ -387,12 +478,12 @@ impl Operation for TmemOperation {
                         | DataType::F8E4M3FN
                         | DataType::F8E5M2
                 ) && matches!(rows, 128 | 256)
-                    && (32..=2048).contains(&bytes)
-                    && bytes.is_multiple_of(32)
+                    && (16..=2048).contains(&bytes)
+                    && bytes.is_multiple_of(16)
             }) {
                 return Err(TypeError::invalid(
                     "tensor memory input requires 128 or 256 rows of `f32`, `f16`, `bf16`, `i8`, `u8` or `fp8` \
-                     elements and a positive multiple of 32 bytes per row, up to 2048",
+                     elements and a positive multiple of 16 bytes per row, up to 2048",
                 ));
             }
 
@@ -429,13 +520,21 @@ impl Operation for TmemOperation {
             Ok(())
         }
 
-        if !regions.is_empty() {
-            return Err(TypeError::invalid(format!("`{}` does not accept regions", self.name())));
-        }
-
         let count = self.base_input_count();
         if inputs.len() != count {
             return Err(TypeError::invalid(format!("`{}` requires {} inputs", self.name(), count)));
+        }
+
+        if let Some(index) = self.read_condition_input()
+            && !matches!(
+                &inputs[index],
+                ArrayIrType::Array(array) if array.rank() == 0 && array.data_type() == DataType::Boolean
+            )
+        {
+            return Err(TypeError::invalid(format!(
+                "`{}` requires a scalar Boolean condition after its destination",
+                self.name(),
+            )));
         }
 
         let token = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)));
@@ -448,7 +547,8 @@ impl Operation for TmemOperation {
                 let shape = [usize::from(*rows), usize::from(*columns)];
                 if !is_accumulator(shape, 8) {
                     return Err(TypeError::invalid(
-                        "tensor memory columns must be 512 or divisible by 8 in `[8, 256]`, or by 16 with 64 rows",
+                        "tensor memory columns must be divisible by 8 in `[8, 256]` (by 16 with 64 rows), 512, or \
+                         544 or 576 with 128 or 256 rows",
                     ));
                 }
 
@@ -466,13 +566,15 @@ impl Operation for TmemOperation {
                 Ok(vec![ReferenceType::new(array).into()])
             }
             Self::AllocateScales { rows, blocks, data_type } => {
-                if !matches!(data_type, DataType::F8E8M0FNU | DataType::F8E4M3FN) {
-                    return Err(TypeError::invalid("tensor memory scales require `f8e8m0fnu` or `f8e4m3fn`"));
+                if !is_scale(*data_type) {
+                    return Err(TypeError::invalid(
+                        "tensor memory scales require `f8e8m0fnu`, `f8e4m3fn` or `f8e5m3fnu`",
+                    ));
                 }
 
-                if !(8..=256).contains(rows) || rows % 8 != 0 || *blocks == 0 || *blocks > 128 {
+                if !(8..=256).contains(rows) || rows % 8 != 0 || *blocks == 0 || *blocks > 512 {
                     return Err(TypeError::invalid(
-                        "tensor memory scales require `rows` divisible by 8 in `[8, 256]` and `blocks` in `[1, 128]`",
+                        "tensor memory scales require `rows` divisible by 8 in `[8, 256]` and `blocks` in `[1, 512]`",
                     ));
                 }
 
@@ -485,9 +587,10 @@ impl Operation for TmemOperation {
                 };
 
                 let destination = <&ReferenceType<ArrayType>>::try_from(&inputs[1])?.referent();
-                if source != destination || !matches!(source.data_type(), DataType::F8E8M0FNU | DataType::F8E4M3FN) {
+                if source != destination || !is_scale(source.data_type()) {
                     return Err(TypeError::invalid(
-                        "scale copy requires matching `f8e8m0fnu` or `f8e4m3fn` source and destination types",
+                        "scale copy requires matching `f8e8m0fnu`, `f8e4m3fn` or `f8e5m3fnu` source and destination \
+                         types",
                     ));
                 }
 
@@ -532,7 +635,8 @@ impl Operation for TmemOperation {
                     && matches!(
                         (matrix_shape(left), matrix_shape(right)),
                         (Some([rows, contraction]), Some([width, columns]))
-                            if is_accumulator([rows, columns], if data_type == DataType::I8 { 16 } else { 8 })
+                            if columns <= 512
+                                && is_accumulator([rows, columns], if data_type == DataType::I8 { 16 } else { 8 })
                                 && contraction > 0
                                 && contraction.is_multiple_of(256 / data_type.bit_width())
                                 && width == contraction
@@ -553,34 +657,55 @@ impl Operation for TmemOperation {
             }
             Self::MmaSparse { .. } | Self::MmaSparseBlockScaled { .. } => {
                 let [left, right] = matrix_inputs(*self, inputs)?;
-                let metadata = <&ReferenceType<ArrayType>>::try_from(&inputs[count - 2])?.referent();
-                let destination = <&ReferenceType<ArrayType>>::try_from(&inputs[count - 1])?.referent();
-                let Some([rows, contraction]) = sparse_shape(metadata) else {
+                let index = self.destination_index();
+                let metadata = <&ReferenceType<ArrayType>>::try_from(&inputs[index - 1])?.referent();
+                let destination = <&ReferenceType<ArrayType>>::try_from(&inputs[index])?.referent();
+                let Some([rows, positions]) = sparse_shape(metadata) else {
                     return Err(TypeError::invalid("sparse multiplication requires a tensor memory metadata tile"));
+                };
+                let positions = if let Some(slice) = metadata_slice {
+                    slice.axes(&ArrayType::new_static(DataType::U8, [rows, positions]), None)?;
+                    slice.size()
+                } else {
+                    positions
                 };
 
                 let Some([width, columns]) = matrix_shape(right) else {
                     return Err(TypeError::invalid("sparse multiplication requires a static right matrix"));
                 };
 
-                // Packed pairs need scales. Their right matrix is transposed.
+                // The right matrix of a packed product is transposed. Its width counts bytes regardless of whether
+                // the selectors address whole pairs (one position per byte) or individual elements (two per byte).
                 let scaled = matches!(self, Self::MmaSparseBlockScaled { .. });
                 let packed = scaled && left.data_type() == DataType::U8 && right.data_type() == DataType::U8;
-                let [width, columns] = if packed { [columns, width] } else { [width, columns] };
+                let [contraction, columns] = if packed { [columns, width] } else { [width, columns] };
                 if !(packed || supports_product(left.data_type(), right.data_type()))
                     || matrix_shape(left) != Some([rows, contraction / 2])
-                    || width != contraction
+                    || !contraction.is_multiple_of(64)
+                    || !(contraction == positions || packed && contraction == positions / 2)
                     || !(16..=256).contains(&columns)
                     || !columns.is_multiple_of(16)
                     || matrix_shape(destination) != Some([rows, columns])
                 {
                     return Err(TypeError::invalid(if packed {
-                        "sparse multiplication requires packed `u8` inputs `[M, K / 4]` and `[N, K / 2]`, a \
-                         destination `[M, N]` and `N` divisible by 16 in `[16, 256]`"
+                        "sparse multiplication requires packed `u8` inputs `[M, K / 4]` and `[N, K / 2]`, metadata for \
+                         `K / 2` pairs or `K` elements, a destination `[M, N]`, positive `K` divisible by 128 and `N` \
+                         divisible by 16 in `[16, 256]`"
                     } else {
                         "sparse multiplication requires matching `i8`, `f16` or `bf16` or two `fp8` inputs \
                          `[M, K / 2]` and `[K, N]`, a destination `[M, N]` and `N` divisible by 16 in `[16, 256]`"
                     }));
+                }
+
+                if packed
+                    && positions != contraction
+                    && let Some(slice) = metadata_slice
+                    && (!slice.start().is_multiple_of(128)
+                        || slice.index().is_some_and(|(_, stride, _)| !stride.is_multiple_of(128)))
+                {
+                    return Err(TypeError::invalid(
+                        "2:4 sparse `e2m1` metadata slice start and stride must be multiples of 128 elements",
+                    ));
                 }
 
                 validate_accumulator(left.data_type(), destination)?;
@@ -590,10 +715,9 @@ impl Operation for TmemOperation {
                     let right_scale = <&ReferenceType<ArrayType>>::try_from(&inputs[3])?.referent();
                     let right_scale = &leading_scales(right_scale, columns);
 
-                    // A scale of a packed input covers 16 or 32 positions, which hold two elements each.
+                    // A scale of a packed input covers 16 or 32 bytes of the uncompressed matrix.
                     let blocks: &[usize] = match (left.data_type(), left_scale.data_type()) {
-                        (DataType::U8, DataType::F8E4M3FN) => &[contraction / 16],
-                        (DataType::U8, DataType::F8E8M0FNU) => &[contraction / 16, contraction / 32],
+                        (DataType::U8, scale) if is_scale(scale) => &[contraction / 16, contraction / 32],
                         (DataType::F8E4M3FN | DataType::F8E5M2, DataType::F8E8M0FNU) => &[contraction / 64],
                         _ => &[],
                     };
@@ -605,8 +729,8 @@ impl Operation for TmemOperation {
                         })
                     {
                         return Err(TypeError::invalid(if packed {
-                            "block-scaled sparse multiplication of packed `u8` inputs requires `f8e4m3fn` scales per \
-                             32 or `f8e8m0fnu` scales per 32 or 64 logical elements, where the right scales have one \
+                            "block-scaled sparse multiplication of packed `u8` inputs requires `f8e4m3fn`, `f8e5m3fnu` \
+                             or `f8e8m0fnu` scales per 32 or 64 logical elements, where the right scales have one \
                              row per output column, or 128 or 256 rows if that is more"
                         } else {
                             "block-scaled sparse multiplication requires `fp8` inputs, `f8e8m0fnu` scales per 64 \
@@ -639,8 +763,8 @@ impl Operation for TmemOperation {
                     let name = self.name();
                     return Err(TypeError::invalid(if packed {
                         format!(
-                            "`{name}` requires packed `u8` inputs `[M, K / 2]` and `[N, K / 2]`, `f8e4m3fn` scales per \
-                             16 elements or `f8e8m0fnu` scales per 16 or 32 elements, and an `f32` destination \
+                            "`{name}` requires packed `u8` inputs `[M, K / 2]` and `[N, K / 2]`, `f8e4m3fn`, \
+                             `f8e5m3fnu` or `f8e8m0fnu` scales per 16 or 32 elements, and an `f32` destination \
                              `[M, N]`, with `M` in `{{128, 256}}`, positive `K` divisible by 64 and `N` divisible by \
                              8 in `[8, 256]`, where the right scales have one row per output column, or 128 or 256 \
                              rows if that is more",
@@ -686,7 +810,7 @@ impl Operation for TmemOperation {
                         || validate_input(array).is_ok())
                 {
                     validate_input(array)?;
-                } else if matches!(array.data_type(), DataType::F8E8M0FNU | DataType::F8E4M3FN) {
+                } else if is_scale(array.data_type()) {
                     if matches!(self, Self::Copy | Self::Store) {
                         return Err(TypeError::invalid(format!(
                             "use `{}` to write tensor memory scales",
@@ -703,7 +827,8 @@ impl Operation for TmemOperation {
                 } else if !accumulator {
                     return Err(TypeError::invalid(
                         "tensor memory access requires an `i32`, `f16` or `f32` accumulator with 64, 128 or 256 rows \
-                         and a column count that is 512 or divisible by 8 in `[8, 256]`, or by 16 with 64 rows",
+                         and a column count divisible by 8 in `[8, 256]` (by 16 with 64 rows), 512, or 544 or 576 \
+                         with 128 or 256 rows",
                     ));
                 }
 
@@ -735,6 +860,52 @@ impl Operation for TmemOperation {
                 }
             }
         }
+    }
+}
+
+impl Display for TmemOperation {
+    #[inline]
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        self.render(formatter, 0)
+    }
+}
+
+impl Operation for TmemOperation {
+    type Type = ArrayIrType;
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Allocate { .. } => "mosaic_gpu.tmem.allocate",
+            Self::AllocateInput { .. } => "mosaic_gpu.tmem.allocate_input",
+            Self::Copy => "mosaic_gpu.tmem.copy",
+            Self::AllocateScales { .. } => "mosaic_gpu.tmem.allocate_scales",
+            Self::CopyScales => "mosaic_gpu.tmem.copy_scales",
+            Self::AllocateSparseMetadata { .. } => "mosaic_gpu.tmem.allocate_sparse_metadata",
+            Self::CopySparseMetadata => "mosaic_gpu.tmem.copy_sparse_metadata",
+            Self::Mma { .. } => "mosaic_gpu.tmem.mma",
+            Self::MmaSparse { .. } => "mosaic_gpu.tmem.mma_sparse",
+            Self::MmaSparseBlockScaled { .. } => "mosaic_gpu.tmem.mma_sparse_block_scaled",
+            Self::MmaBlockScaled { .. } => "mosaic_gpu.tmem.mma_block_scaled",
+            Self::MmaNvfp4 { .. } => "mosaic_gpu.tmem.mma_nvfp4",
+            Self::Commit => "mosaic_gpu.tmem.commit",
+            Self::Wait => "mosaic_gpu.tmem.wait",
+            Self::Load => "mosaic_gpu.tmem.load",
+            Self::LoadReduce { .. } => "mosaic_gpu.tmem.load_reduce",
+            Self::Store => "mosaic_gpu.tmem.store",
+            Self::Release => "mosaic_gpu.tmem.release",
+        }
+    }
+
+    fn infer_output_types(
+        &self,
+        inputs: &[ArrayIrType],
+        regions: &[RegionInterface<ArrayIrType>],
+    ) -> Result<Vec<ArrayIrType>, TypeError> {
+        if !regions.is_empty() {
+            return Err(TypeError::invalid(format!("`{}` does not accept regions", self.name())));
+        }
+
+        self.infer(inputs, None)
     }
 
     fn effects(&self) -> Cow<'_, Effects> {
@@ -793,19 +964,19 @@ impl Operation for TmemOperation {
             declare(vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Consume }])
         });
 
+        // A runtime choice can read the destination. The verifier checks the condition separately.
+        let reads = |accumulate| usize::from(accumulate != Accumulation::Constant(false));
         Cow::Borrowed(match self {
             Self::Allocate { .. }
             | Self::AllocateInput { .. }
             | Self::AllocateScales { .. }
             | Self::AllocateSparseMetadata { .. } => &ALLOCATE,
             Self::Copy | Self::CopyScales | Self::CopySparseMetadata => &COPY,
-            Self::Mma { accumulate, left_in_tmem } => &MMA[usize::from(*left_in_tmem)][usize::from(*accumulate)],
-            Self::MmaSparse { accumulate, left_in_tmem } => {
-                &SPARSE_MMA[usize::from(*left_in_tmem)][usize::from(*accumulate)]
-            }
-            Self::MmaSparseBlockScaled { accumulate } => &SCALED_SPARSE_MMA[0][usize::from(*accumulate)],
+            Self::Mma { accumulate, left_in_tmem } => &MMA[usize::from(*left_in_tmem)][reads(*accumulate)],
+            Self::MmaSparse { accumulate, left_in_tmem } => &SPARSE_MMA[usize::from(*left_in_tmem)][reads(*accumulate)],
+            Self::MmaSparseBlockScaled { accumulate } => &SCALED_SPARSE_MMA[0][reads(*accumulate)],
             Self::MmaBlockScaled { accumulate, left_in_tmem } | Self::MmaNvfp4 { accumulate, left_in_tmem } => {
-                &SCALED_MMA[usize::from(*left_in_tmem)][usize::from(*accumulate)]
+                &SCALED_MMA[usize::from(*left_in_tmem)][reads(*accumulate)]
             }
             Self::Commit | Self::Load | Self::LoadReduce { .. } => &READ,
             Self::Store => &STORE,
@@ -815,42 +986,6 @@ impl Operation for TmemOperation {
 
     fn render(&self, formatter: &mut Formatter<'_>, indentation: usize) -> std::fmt::Result {
         match self {
-            Self::Allocate { rows, columns, data_type } | Self::AllocateInput { rows, columns, data_type } => {
-                OperationFormatter::new(formatter, indentation, self.name())?.bracketed(|operation| {
-                    operation.field("rows", rows)?;
-                    operation.field("columns", columns)?;
-                    operation.field("data_type", data_type)
-                })
-            }
-            Self::AllocateScales { rows, blocks, data_type } => {
-                OperationFormatter::new(formatter, indentation, self.name())?.bracketed(|operation| {
-                    operation.field("rows", rows)?;
-                    operation.field("blocks", blocks)?;
-                    operation.field("data_type", data_type)
-                })
-            }
-            Self::AllocateSparseMetadata { rows, contraction } => {
-                OperationFormatter::new(formatter, indentation, self.name())?.bracketed(|operation| {
-                    operation.field("rows", rows)?;
-                    operation.field("contraction", contraction)
-                })
-            }
-            Self::Mma { accumulate, left_in_tmem }
-            | Self::MmaSparse { accumulate, left_in_tmem }
-            | Self::MmaBlockScaled { accumulate, left_in_tmem }
-            | Self::MmaNvfp4 { accumulate, left_in_tmem } => {
-                OperationFormatter::new(formatter, indentation, self.name())?.bracketed(|operation| {
-                    operation.field("accumulate", accumulate)?;
-                    operation.field("left_in_tmem", left_in_tmem)
-                })
-            }
-            Self::MmaSparseBlockScaled { accumulate } => OperationFormatter::new(formatter, indentation, self.name())?
-                .bracketed(|operation| operation.field("accumulate", accumulate)),
-            Self::LoadReduce { kind, absolute } => OperationFormatter::new(formatter, indentation, self.name())?
-                .bracketed(|operation| {
-                    operation.field("kind", kind)?;
-                    operation.field("absolute", absolute)
-                }),
             Self::Copy
             | Self::CopyScales
             | Self::CopySparseMetadata
@@ -859,6 +994,8 @@ impl Operation for TmemOperation {
             | Self::Load
             | Self::Store
             | Self::Release => formatter.write_str(self.name()),
+            _ => OperationFormatter::new(formatter, indentation, self.name())?
+                .bracketed(|operation| self.render_fields(operation)),
         }
     }
 }
@@ -873,10 +1010,13 @@ impl ReferenceAccessOperation for TmemOperation {
             | Self::AllocateScales { .. }
             | Self::AllocateSparseMetadata { .. } => 0,
             Self::Copy | Self::CopyScales | Self::CopySparseMetadata | Self::Store => 2,
-            Self::Mma { .. } => 3,
-            Self::MmaSparse { .. } => 4,
-            Self::MmaSparseBlockScaled { .. } => 6,
-            Self::MmaBlockScaled { .. } | Self::MmaNvfp4 { .. } => 5,
+            Self::Mma { .. }
+            | Self::MmaSparse { .. }
+            | Self::MmaSparseBlockScaled { .. }
+            | Self::MmaBlockScaled { .. }
+            | Self::MmaNvfp4 { .. } => {
+                self.destination_index() + 1 + usize::from(self.read_condition_input().is_some())
+            }
             Self::Commit | Self::Wait | Self::Load | Self::LoadReduce { .. } | Self::Release => 1,
         }
     }
@@ -913,6 +1053,10 @@ impl KernelExtension for TmemOperation {
         let _ = identity;
 
         // Operation tags are part of the kernel key and independent of enum declaration order.
+        let accumulation = |choice| match choice {
+            Accumulation::Constant(value) => u8::from(value),
+            Accumulation::Runtime => 2,
+        };
         let mut key = b"ryft-mosaic.gpu.tmem.v1\0".to_vec();
         match self {
             Self::Allocate { rows, columns, data_type } => {
@@ -955,7 +1099,12 @@ impl KernelExtension for TmemOperation {
                 key.push(match data_type {
                     DataType::F8E8M0FNU => 0,
                     DataType::F8E4M3FN => 1,
-                    _ => return Err(TypeError::invalid("tensor memory scales require `f8e8m0fnu` or `f8e4m3fn`")),
+                    DataType::F8E5M3FNU => 2,
+                    _ => {
+                        return Err(TypeError::invalid(
+                            "tensor memory scales require `f8e8m0fnu`, `f8e4m3fn` or `f8e5m3fnu`",
+                        ));
+                    }
                 });
                 key.extend_from_slice(&rows.to_le_bytes());
                 key.extend_from_slice(&blocks.to_le_bytes());
@@ -968,17 +1117,17 @@ impl KernelExtension for TmemOperation {
             }
             Self::CopySparseMetadata => key.push(14),
             Self::Mma { accumulate, left_in_tmem } => {
-                key.extend_from_slice(&[1, u8::from(*accumulate), u8::from(*left_in_tmem)]);
+                key.extend_from_slice(&[1, accumulation(*accumulate), u8::from(*left_in_tmem)]);
             }
             Self::MmaSparse { accumulate, left_in_tmem } => {
-                key.extend_from_slice(&[15, u8::from(*accumulate), u8::from(*left_in_tmem)]);
+                key.extend_from_slice(&[15, accumulation(*accumulate), u8::from(*left_in_tmem)]);
             }
-            Self::MmaSparseBlockScaled { accumulate } => key.extend_from_slice(&[16, u8::from(*accumulate)]),
+            Self::MmaSparseBlockScaled { accumulate } => key.extend_from_slice(&[16, accumulation(*accumulate)]),
             Self::MmaBlockScaled { accumulate, left_in_tmem } => {
-                key.extend_from_slice(&[8, u8::from(*accumulate), u8::from(*left_in_tmem)]);
+                key.extend_from_slice(&[8, accumulation(*accumulate), u8::from(*left_in_tmem)]);
             }
             Self::MmaNvfp4 { accumulate, left_in_tmem } => {
-                key.extend_from_slice(&[9, u8::from(*accumulate), u8::from(*left_in_tmem)]);
+                key.extend_from_slice(&[9, accumulation(*accumulate), u8::from(*left_in_tmem)]);
             }
             Self::Commit => key.push(2),
             Self::Wait => key.push(3),
@@ -1025,11 +1174,263 @@ impl KernelExtension for TmemOperation {
             Self::Release => KernelExtensionMemorySemantics::Release { input_index: 0 },
         })
     }
+
+    fn read_condition_input(&self) -> Option<usize> {
+        (self.accumulation() == Some(Accumulation::Runtime)).then(|| self.destination_index() + 1)
+    }
 }
 
 /// Tensor memory completion tokens require exactly one commit before their wait.
 const TMEM_COMPLETION_PROTOCOL: KernelExtensionCompletionProtocol =
     KernelExtensionCompletionProtocol::new("mosaic_gpu.tmem").with_required_commit();
+
+/// Consecutive logical columns of a tensor memory matrix, across all its rows. Columns count elements of the
+/// reference, so one column of a packed `U8` matrix holds a pair of `E2M1` elements per row.
+///
+/// For a sparse product's metadata, use contraction positions before compression. The start, width and stride
+/// must be multiples of 64. For example, `TmemSlice::new(64, 64)?` selects the second half of a 128-position
+/// tile. This describes 64 elements of a `BF16` matrix or 128 elements of a pairwise sparse `E2M1` matrix.
+/// For [elementwise sparse `E2M1` products](TmemOperation::MmaSparseBlockScaled), use multiples of 128 for all three.
+///
+/// [`TmemOperation::with_slice`] associates the slice with one input. Type inference checks that every possible
+/// selection fits in the allocation. The compiler also checks the alignment required by the physical layout.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TmemSlice {
+    /// First logical column before applying the index.
+    start: u16,
+
+    /// Number of logical columns in one selection.
+    columns: NonZeroU16,
+
+    /// Distance between successive starts and number of possible starts.
+    index: Option<(NonZeroU16, u16)>,
+}
+
+impl TmemSlice {
+    /// Selects `columns` consecutive columns starting at `start`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TypeError`] if the selection is empty or its exclusive end exceeds `u16::MAX`.
+    pub fn new(start: u16, columns: u16) -> Result<Self, TypeError> {
+        let columns = NonZeroU16::new(columns)
+            .filter(|columns| start.checked_add(columns.get()).is_some())
+            .ok_or_else(|| TypeError::invalid("tensor memory slice must be nonempty and fit in `u16` columns"))?;
+        Ok(Self { start, columns, index: None })
+    }
+
+    /// Offsets the first column by `index * stride`, where a scalar `U32` input supplies `index` in `0..count`.
+    /// Native compilation requires proof that every participating thread selects the same in-bounds slice.
+    /// For example, `TmemSlice::new(0, 32)?.with_index(32, 2)?` selects either `0..32` or `32..64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TypeError`] if the stride or count is zero or the last selection ends beyond `u16::MAX`.
+    pub fn with_index(self, stride: u16, count: u16) -> Result<Self, TypeError> {
+        let stride = NonZeroU16::new(stride)
+            .filter(|_| count > 0 && count - 1 <= (u16::MAX - self.start - self.columns()) / stride)
+            .ok_or_else(|| {
+                TypeError::invalid(
+                    "indexed tensor memory slice requires positive stride and count and must fit in `u16` columns",
+                )
+            })?;
+        Ok(Self { index: Some((stride, count)), ..self })
+    }
+
+    /// Returns the first column before applying the index.
+    pub fn start(self) -> u16 {
+        self.start
+    }
+
+    /// Returns the number of logical columns per selection.
+    pub fn columns(self) -> u16 {
+        self.columns.get()
+    }
+
+    /// Returns the stride and count, or [`None`] for a fixed slice.
+    pub fn index(self) -> Option<(u16, u16)> {
+        self.index.map(|(stride, count)| (stride.get(), count))
+    }
+}
+
+/// A [tensor memory operation](TmemOperation) with one or more sliced reference inputs. Bind the ordinary inputs
+/// first, using the whole allocations. Append a scalar `U32` for each [indexed slice](TmemSlice::with_index), in
+/// increasing order of reference input position. The order of calls to [`Self::with_slice`] has no effect.
+///
+/// For example, a [product](TmemOperation::Mma) with [runtime accumulation](Accumulation::Runtime) that indexes both
+/// its left input in tensor memory and its accumulator takes
+/// `[left, right, accumulator, condition, left_index, accumulator_index]`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TmemAccess {
+    /// Operation applied to the selected columns.
+    operation: TmemOperation,
+
+    /// No product has more than four eligible inputs. Scaled sparse products take metadata and an immutable
+    /// left matrix, while scaled dense products can read a left matrix in tensor memory.
+    slices: [Option<TmemSlice>; 4],
+}
+
+impl TmemAccess {
+    /// Restricts another reference to a range of logical columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TypeError`] for an already sliced input or an input that [`TmemOperation::with_slice`] rejects.
+    pub fn with_slice(mut self, input: usize, slice: TmemSlice) -> Result<Self, TypeError> {
+        let slot = self
+            .slot(input)
+            .ok_or_else(|| TypeError::invalid(format!("cannot slice input {input} of `{}`", self.operation.name())))?;
+        if self.slices[slot].is_some() {
+            return Err(TypeError::invalid(format!(
+                "input {input} of `{}` already has a slice",
+                self.operation.name()
+            )));
+        }
+
+        self.slices[slot] = Some(slice);
+        if self.metadata_input() == Some(input)
+            && (!slice.start().is_multiple_of(64)
+                || !slice.columns().is_multiple_of(64)
+                || slice.index().is_some_and(|(stride, _)| !stride.is_multiple_of(64)))
+        {
+            return Err(TypeError::invalid(
+                "sparse metadata slice start, width and stride must be multiples of 64 contraction positions",
+            ));
+        }
+
+        Ok(self)
+    }
+
+    /// Returns the operation applied to the selected columns.
+    pub fn operation(self) -> TmemOperation {
+        self.operation
+    }
+
+    /// Returns the slice at zero-based `input`, or [`None`] if the input has no slice.
+    pub fn slice(&self, input: usize) -> Option<TmemSlice> {
+        self.slices[self.slot(input)?]
+    }
+
+    /// Maps eligible inputs to slots in input order. Loads and transfers have only one reference.
+    fn slot(&self, input: usize) -> Option<usize> {
+        match (self.operation, input) {
+            (TmemOperation::Load | TmemOperation::LoadReduce { .. }, 0)
+            | (TmemOperation::Store | TmemOperation::Copy | TmemOperation::CopyScales, 1) => Some(0),
+            (_, 0) if self.operation.left_in_tmem() => Some(0),
+            (TmemOperation::MmaSparse { .. }, 2) => Some(2),
+            (TmemOperation::MmaSparseBlockScaled { .. }, 2..=5) => Some(input - 2),
+            (TmemOperation::MmaBlockScaled { .. } | TmemOperation::MmaNvfp4 { .. }, 2 | 3) => Some(input - 1),
+            (TmemOperation::Mma { .. }, 2)
+            | (TmemOperation::MmaSparse { .. }, 3)
+            | (TmemOperation::MmaBlockScaled { .. } | TmemOperation::MmaNvfp4 { .. }, 4) => Some(3),
+            _ => None,
+        }
+    }
+
+    /// Returns the position of the sliced metadata input, if any. Metadata precedes the destination.
+    pub(super) fn metadata_input(&self) -> Option<usize> {
+        if !self.operation.sparse() {
+            return None;
+        }
+
+        let input = self.operation.destination_index() - 1;
+        self.slice(input).map(|_| input)
+    }
+
+    /// Counts the ordinary inputs followed by the indices of the runtime slices.
+    pub(super) fn input_count(&self) -> usize {
+        self.operation.base_input_count() + self.slices.iter().flatten().filter(|slice| slice.index.is_some()).count()
+    }
+
+    /// Describes the accessed columns and binds the index after all earlier indexed slices.
+    pub(super) fn reference_slice(&self, input: usize) -> Option<KernelReferenceSlice> {
+        let slot = self.slot(input)?;
+        let slice = self.slices[slot]?;
+        let range = KernelReferenceSlice::new(1, usize::from(slice.start), usize::from(slice.columns()));
+        let Some((stride, count)) = slice.index() else { return Some(range) };
+        let preceding = self.slices[..slot].iter().flatten().filter(|slice| slice.index.is_some()).count();
+        Some(range.with_index(self.operation.base_input_count() + preceding, usize::from(stride), usize::from(count)))
+    }
+
+    /// Replaces sliced matrices with their selected types and removes the index inputs. Packed metadata keeps
+    /// its original type because a range of contraction positions can span partial tiles.
+    pub(super) fn input_types(&self, inputs: &[ArrayIrType]) -> Result<Vec<ArrayIrType>, TypeError> {
+        if inputs.len() != self.input_count() {
+            return Err(TypeError::invalid(format!(
+                "`{}` expects {} inputs including slice indices but got {}",
+                self.operation.name(),
+                self.input_count(),
+                inputs.len(),
+            )));
+        }
+
+        let mut types = inputs[..self.operation.base_input_count()].to_vec();
+        for (input, r#type) in types.iter_mut().enumerate() {
+            let Some(slice) = self.reference_slice(input) else { continue };
+            slice.validate_index(inputs)?;
+            if self.metadata_input() == Some(input) {
+                continue;
+            }
+
+            let reference = <&ReferenceType<ArrayType>>::try_from(&inputs[input])?;
+            let matrix = reference.referent();
+            let Some([rows, _]) = matrix_shape(matrix) else {
+                return Err(TypeError::invalid("tensor memory slices require a static rank-2 reference"));
+            };
+            slice.axes(matrix, None)?;
+            *r#type = ReferenceType::new(matrix.clone().with_shape([rows, slice.size()])).into();
+        }
+        Ok(types)
+    }
+
+    /// Checks the product against the selected contraction width while retaining the complete metadata allocation.
+    pub(super) fn infer_output_types(&self, inputs: &[ArrayIrType]) -> Result<Vec<ArrayIrType>, TypeError> {
+        let metadata = self.metadata_input().and_then(|input| self.reference_slice(input));
+        self.operation.infer(&self.input_types(inputs)?, metadata)
+    }
+
+    /// Slicing changes the range of each access but preserves its mode and the completion protocol.
+    pub(super) fn effects(&self) -> Cow<'_, Effects> {
+        self.operation.effects()
+    }
+
+    /// Renders slices in input order, including the position and bounds of each index.
+    pub(super) fn render(&self, formatter: &mut Formatter<'_>, indentation: usize) -> std::fmt::Result {
+        OperationFormatter::new(formatter, indentation, self.operation.name())?.bracketed(|operation| {
+            self.operation.render_fields(operation)?;
+            for input in 0..self.operation.base_input_count() {
+                let Some(slice) = self.reference_slice(input) else { continue };
+                let name = format!("slice[{input}]");
+                let start = slice.start();
+                let end = start + slice.size();
+                if let Some((index, stride, count)) = slice.index() {
+                    operation.field(&name, format_args!("{start}..{end} + {stride} * input[{index}] in 0..{count}"))?;
+                } else {
+                    operation.field(&name, format_args!("{start}..{end}"))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Extends the whole operation's key in input order. Each record has a fixed length and a zero stride and
+    /// count denote a fixed slice.
+    pub(super) fn semantic_key(
+        &self,
+        identity: &mut dyn FnMut(&DimensionVariable) -> usize,
+    ) -> Result<Vec<u8>, TypeError> {
+        let mut key = self.operation.semantic_key(identity)?;
+        key.extend_from_slice(b"slices.v1\0");
+        for input in 0..self.operation.base_input_count() {
+            if let Some(slice) = self.slice(input) {
+                let (stride, count) = slice.index().unwrap_or_default();
+                key.push(input as u8);
+                key.extend([slice.start, slice.columns(), stride, count].into_iter().flat_map(u16::to_le_bytes));
+            }
+        }
+        Ok(key)
+    }
+}
 
 /// Returns the logical matrix shape described by a tensor memory allocation of packed selectors. Each 128-by-128 tile
 /// occupies four of the 512 tensor memory columns in its block.
@@ -1059,9 +1460,12 @@ pub(super) fn sparse_shape(metadata: &ArrayType) -> Option<[usize; 2]> {
 ///
 /// The result has shape `[M / 128, K / 128, 128, 16]`. Each tile contains the selectors for 128 rows and 128
 /// contraction elements. The order within a tile depends on `input_type`, the element type of the left-hand side input.
-/// `I8`, `F8E4M3FN` and `F8E5M2` keep the original order, as does `U8`. The latter stands for packed `E2M1` pairs, and
-/// each pair counts as one element here. For `BF16` and `F16`, groups of eight rows exchange places with pairs of
-/// bytes. Both formats preserve every selector bit.
+/// `I8`, `F8E4M3FN` and `F8E5M2` keep the original order, as does `U8`. For `BF16` and `F16`, groups of eight rows
+/// exchange places with pairs of bytes. Both formats preserve every selector bit.
+///
+/// Pass `U8` for [packed `E2M1` products](TmemOperation::MmaSparseBlockScaled). For 2:4 sparsity each position is
+/// one element, as above. For 4:8 sparsity each position is a pair, so the input to this helper contains one byte
+/// of selectors per 16 logical elements.
 ///
 /// This helper only rearranges the bytes. [`TmemOperation::CopySparseMetadata`] checks the selectors and issues the
 /// tensor memory copies. The helper accepts ordinary arrays and staged kernel values. The [`Reshape`] and [`Transpose`]
@@ -1111,6 +1515,11 @@ where
     }
 }
 
+/// Returns whether tensor memory can hold block scales with this element type.
+pub(super) fn is_scale(data_type: DataType) -> bool {
+    matches!(data_type, DataType::F8E8M0FNU | DataType::F8E4M3FN | DataType::F8E5M3FNU)
+}
+
 /// Returns the type of the right scales that a product with `columns` output columns reads. Tensor memory holds scales
 /// in tiles of 128 rows, so a product can ignore the last rows of an allocation that consists of whole tiles.
 fn leading_scales(scales: &ArrayType, columns: usize) -> ArrayType {
@@ -1122,12 +1531,11 @@ fn leading_scales(scales: &ArrayType, columns: usize) -> ArrayType {
     }
 }
 
-/// Returns whether tensor memory products can write an accumulator with the given rows and columns. `divisor` is the
-/// smallest number of output columns that one instruction supports. With 64 rows, each half of the columns must be a
-/// multiple of it.
+/// Returns whether the shape fits a tensor memory accumulator. With 64 rows, each half of the columns must be a
+/// multiple of the instruction's `divisor`. Products can only write slices of an exclusive allocation.
 fn is_accumulator([rows, columns]: [usize; 2], divisor: usize) -> bool {
     matches!(rows, 64 | 128 | 256)
-        && ((1..=256).contains(&columns) || columns == 512)
+        && ((1..=256).contains(&columns) || columns == 512 || rows != 64 && matches!(columns, 544 | 576))
         && columns.is_multiple_of(if rows == 64 { 2 * divisor } else { divisor })
 }
 
@@ -1142,8 +1550,8 @@ pub(super) fn block_scaled_shape(
     packed: bool,
 ) -> Option<[usize; 2]> {
     // Each instruction consumes 32 bytes per row. A packed input holds two values per byte and the right one is
-    // transposed. A scale covers 32 bytes of an `FP8` input or eight bytes of a packed input. A power-of-two scale can
-    // also cover 16 packed bytes.
+    // transposed. A scale covers 32 bytes of an `FP8` input or eight or 16 bytes of a packed input. Lowering
+    // checks the scale type and block size against the target.
     let [rows, bytes] = matrix_shape(left)?;
     let [first, second] = matrix_shape(right)?;
     let [width, columns] = if packed { [second, first] } else { [first, second] };
@@ -1154,8 +1562,7 @@ pub(super) fn block_scaled_shape(
         DataType::F8E4M3FN | DataType::F8E5M2 => !packed,
         _ => false,
     }) && match scale_type {
-        DataType::F8E4M3FN => packed && blocks == bytes / 8,
-        DataType::F8E8M0FNU if packed => blocks == bytes / 8 || blocks == bytes / 16,
+        scale if packed && is_scale(scale) => blocks == bytes / 8 || blocks == bytes / 16,
         DataType::F8E8M0FNU => blocks == bytes / 32,
         _ => false,
     };
@@ -1188,7 +1595,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, Array, ArrayReferenceTransformIndex, Context, ConvertElementType, InstructionId, ReferenceRead,
+        Add, Array, ArrayReferenceTransformIndex, Compare, Context, ConvertElementType, InstructionId, ReferenceRead,
         ReferenceRoot, ReferenceWrite, RegionId, check_operation_type_inference,
     };
     use ryft_kernels::KernelOperation::Extension;
@@ -1202,7 +1609,7 @@ mod tests {
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::tests::named_operations;
-    use crate::kernels::gpu::{Compiler, ExplicitKernel, Options, Target};
+    use crate::kernels::gpu::{Compiler, ExplicitKernel, Launch, Options, Target};
 
     use super::*;
 
@@ -1219,7 +1626,7 @@ mod tests {
             let right = references[1].read()?;
             let allocate = TmemOperation::Allocate { rows: 128, columns: 32, data_type: DataType::F32 };
             let allocation = context.bind(Extension(Tmem(allocate)), vec![], &[])?.remove(0);
-            let operation = Extension(Tmem(TmemOperation::Mma { accumulate: false, left_in_tmem: false }));
+            let operation = Extension(Tmem(TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false }));
             let token = context.bind(operation, vec![], &[left, right, allocation.clone()])?.remove(0);
             for &step in steps {
                 let input = match step {
@@ -1233,6 +1640,32 @@ mod tests {
         })
     }
 
+    /// Checks that only a scalar Boolean can follow the destination of a product with runtime accumulation.
+    fn check_runtime_accumulation(product: TmemOperation, inputs: &[ArrayIrType]) {
+        let count = inputs.len() + 1;
+        assert_eq!(product.base_input_count(), count);
+        assert_eq!(product.read_condition_input(), Some(inputs.len()));
+        assert_eq!(
+            product.infer_output_types(inputs, &[]),
+            Err(TypeError::invalid(format!("`{}` requires {count} inputs", product.name()))),
+        );
+
+        let mut inputs = inputs.to_vec();
+        inputs.push(ArrayType::scalar(DataType::Boolean).into());
+        let token = ReferenceType::new(ArrayType::scalar(DataType::Token));
+        assert_eq!(product.infer_output_types(&inputs, &[]), Ok(vec![token.into()]));
+        for condition in [ArrayType::scalar(DataType::U32), ArrayType::new_static(DataType::Boolean, [1])] {
+            inputs[count - 1] = condition.into();
+            assert_eq!(
+                product.infer_output_types(&inputs, &[]),
+                Err(TypeError::invalid(format!(
+                    "`{}` requires a scalar Boolean condition after its destination",
+                    product.name(),
+                ))),
+            );
+        }
+    }
+
     #[test]
     fn test_tmem_operation() {
         let allocate = TmemOperation::Allocate { rows: 128, columns: 32, data_type: DataType::F32 };
@@ -1241,9 +1674,11 @@ mod tests {
         assert_eq!(input.to_string(), "mosaic_gpu.tmem.allocate_input [rows=128, columns=64, data_type=bf16]");
         let scales = TmemOperation::AllocateScales { rows: 128, blocks: 4, data_type: DataType::F8E4M3FN };
         assert_eq!(scales.to_string(), "mosaic_gpu.tmem.allocate_scales [rows=128, blocks=4, data_type=f8e4m3fn]");
-        let product = TmemOperation::Mma { accumulate: true, left_in_tmem: false };
+        let product = TmemOperation::Mma { accumulate: true.into(), left_in_tmem: false };
         assert_eq!(product.to_string(), "mosaic_gpu.tmem.mma [accumulate=true, left_in_tmem=false]");
-        let product = TmemOperation::MmaSparseBlockScaled { accumulate: false };
+        let product = TmemOperation::Mma { accumulate: Accumulation::Runtime, left_in_tmem: false };
+        assert_eq!(product.to_string(), "mosaic_gpu.tmem.mma [accumulate=runtime, left_in_tmem=false]");
+        let product = TmemOperation::MmaSparseBlockScaled { accumulate: false.into() };
         assert_eq!(product.to_string(), "mosaic_gpu.tmem.mma_sparse_block_scaled [accumulate=false]");
         let load = TmemOperation::LoadReduce { kind: ReductionKind::Min, absolute: true };
         assert_eq!(load.to_string(), "mosaic_gpu.tmem.load_reduce [kind=min, absolute=true]");
@@ -1256,24 +1691,56 @@ mod tests {
     }
 
     #[test]
+    fn test_tmem_operation_with_slice() {
+        let slice = TmemSlice::new(32, 32).unwrap();
+        let product = TmemOperation::MmaSparse { accumulate: false.into(), left_in_tmem: true };
+        assert_eq!(
+            product.with_slice(3, slice),
+            Ok(TmemAccess { operation: product, slices: [None, None, None, Some(slice)] }),
+        );
+
+        // Immutable matrices, metadata copies and lifetime operations always use their original inputs.
+        for (operation, input) in [
+            (TmemOperation::Allocate { rows: 128, columns: 64, data_type: DataType::F32 }, 0),
+            (TmemOperation::Copy, 0),
+            (TmemOperation::CopySparseMetadata, 1),
+            (TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false }, 0),
+            (product, 1),
+            (TmemOperation::Commit, 0),
+            (TmemOperation::Wait, 0),
+            (TmemOperation::Release, 0),
+        ] {
+            assert_eq!(
+                operation.with_slice(input, slice),
+                Err(TypeError::invalid(format!("cannot slice input {input} of `{}`", operation.name()))),
+            );
+        }
+    }
+
+    #[test]
+    fn test_tmem_operation_with_slice_sparse_metadata() {
+        let product = TmemOperation::MmaSparse { accumulate: false.into(), left_in_tmem: false };
+        let error = Err(TypeError::invalid(
+            "sparse metadata slice start, width and stride must be multiples of 64 contraction positions",
+        ));
+        assert_eq!(product.with_slice(2, TmemSlice::new(32, 64).unwrap()), error);
+        assert_eq!(product.with_slice(2, TmemSlice::new(0, 32).unwrap()), error);
+        assert_eq!(product.with_slice(2, TmemSlice::new(0, 64).unwrap().with_index(32, 2).unwrap()), error);
+    }
+
+    #[test]
     fn test_tmem_operation_issue() {
         // A single launch covers the whole logical tile. In a cluster the second block sees different rows.
         for (rows, product) in [
-            (128, TmemOperation::Mma { accumulate: false, left_in_tmem: true }),
-            (256, TmemOperation::Mma { accumulate: false, left_in_tmem: false }),
-            (128, TmemOperation::MmaBlockScaled { accumulate: false, left_in_tmem: false }),
-            (256, TmemOperation::MmaNvfp4 { accumulate: false, left_in_tmem: false }),
-            (128, TmemOperation::MmaBlockScaled { accumulate: false, left_in_tmem: true }),
-            (128, TmemOperation::MmaNvfp4 { accumulate: false, left_in_tmem: true }),
+            (128, TmemOperation::Mma { accumulate: false.into(), left_in_tmem: true }),
+            (256, TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false }),
+            (128, TmemOperation::MmaBlockScaled { accumulate: false.into(), left_in_tmem: false }),
+            (256, TmemOperation::MmaNvfp4 { accumulate: false.into(), left_in_tmem: false }),
+            (128, TmemOperation::MmaBlockScaled { accumulate: false.into(), left_in_tmem: true }),
+            (128, TmemOperation::MmaNvfp4 { accumulate: false.into(), left_in_tmem: true }),
         ] {
-            let target = Target::new(10, 0)
-                .unwrap()
-                .with_threads_per_block(128)
-                .unwrap()
-                .with_blocks_per_cluster((rows / 128) as u32)
-                .unwrap()
-                .with_maximum_shared_memory_bytes(225 * 1024)
-                .unwrap();
+            let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(225 * 1024).unwrap();
+            let launch = Launch::new(128).unwrap().with_blocks_per_cluster((rows / 128) as u32).unwrap();
             let packed = matches!(product, TmemOperation::MmaNvfp4 { .. });
             let mxfp8 = product.block_scaled() && !packed;
 
@@ -1321,7 +1788,7 @@ mod tests {
             let output = ArrayType::new_static(DataType::F32, [rows, 32]);
             parameters.push(KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap());
             let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
-            let (kernel, choice) = ExplicitKernel::trace(call, &target, |kernel, references, _| {
+            let (kernel, choice) = ExplicitKernel::trace(call, launch, |kernel, references, _| {
                 let context = references[0].context();
                 let bind = |operation, values: &[_]| context.bind(Extension(Tmem(operation)), vec![], values);
                 let complete = |tokens: &[_]| -> Result<(), ProgramError> {
@@ -1357,7 +1824,7 @@ mod tests {
                 };
                 let right = MatrixRef::new(&references[1])?;
                 let scales = if let [.., left, right] = &allocations[..] { Some([left, right]) } else { None };
-                let token = product.issue(&left, &right, scales, None, &allocation[0])?;
+                let token = product.issue(&left, &right, scales, None, &allocation[0], None)?;
                 complete(&[token])?;
                 let result = MatrixRef::tmem(&allocation[0])?.load()?;
                 for reference in allocations.into_iter().chain(allocation) {
@@ -1393,8 +1860,8 @@ mod tests {
             let output = context.bind(Extension(Tmem(output)), vec![], &[])?.remove(0);
             let left = MatrixRef::tmem(&input)?.transpose();
             let right = MatrixRef::new(&references[0])?;
-            let product = TmemOperation::Mma { accumulate: false, left_in_tmem: true };
-            product.issue(&left, &right, None, None, &output)?;
+            let product = TmemOperation::Mma { accumulate: false.into(), left_in_tmem: true };
+            product.issue(&left, &right, None, None, &output, None)?;
             Ok(())
         });
         assert_eq!(
@@ -1407,29 +1874,33 @@ mod tests {
 
     #[test]
     fn test_tmem_operation_issue_invalid_arguments() {
-        // A missing or superfluous allocation must fail before the product reads its matrices.
+        // A missing or superfluous argument must fail before the product reads its matrices.
         let input = ArrayType::new_static(DataType::BF16, [128, 32]);
         let parameter = KernelParameter::whole_array(input, KernelParameterAccess::ReadOnly).unwrap();
-        for (product, scaled, sparse) in [
-            (TmemOperation::Mma { accumulate: false, left_in_tmem: false }, false, true),
-            (TmemOperation::Mma { accumulate: false, left_in_tmem: false }, true, false),
-            (TmemOperation::MmaSparse { accumulate: false, left_in_tmem: false }, false, false),
-            (TmemOperation::MmaSparseBlockScaled { accumulate: false }, false, true),
-            (TmemOperation::MmaBlockScaled { accumulate: false, left_in_tmem: false }, false, false),
-            (TmemOperation::Load, false, false),
+        let dense = TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false };
+        for (product, scaled, sparse, condition) in [
+            (dense, false, true, false),
+            (dense, true, false, false),
+            (dense, false, false, true),
+            (TmemOperation::Mma { accumulate: Accumulation::Runtime, left_in_tmem: false }, false, false, false),
+            (TmemOperation::MmaSparse { accumulate: false.into(), left_in_tmem: false }, false, false, false),
+            (TmemOperation::MmaSparseBlockScaled { accumulate: false.into() }, false, true, false),
+            (TmemOperation::MmaBlockScaled { accumulate: false.into(), left_in_tmem: false }, false, false, false),
+            (TmemOperation::Load, false, false, false),
         ] {
             let call = KernelCallOperation::new(Grid::empty(), vec![parameter.clone()]).unwrap();
             let result = KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
                 let input = &references[0];
                 let matrix = MatrixRef::new(input)?;
                 let scales = scaled.then_some([input, input]);
-                product.issue(&matrix, &matrix, scales, sparse.then_some(input), input)?;
+                product.issue(&matrix, &matrix, scales, sparse.then_some(input), input, condition.then_some(input))?;
                 Ok(())
             });
             assert_eq!(
                 result.unwrap_err(),
                 KernelError::Program(ProgramError::Type(TypeError::invalid(
-                    "tensor memory issue requires a matrix product with exactly the scales and metadata that it reads",
+                    "tensor memory issue requires a matrix product with exactly the scales, metadata and condition \
+                     that it reads",
                 ))),
             );
         }
@@ -1437,12 +1908,7 @@ mod tests {
 
     #[test]
     fn test_tmem_operation_issue_sparse() {
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
 
         for (left_type, right_type, accumulator, rows, columns, scaled, left_in_tmem) in [
             (DataType::BF16, DataType::BF16, DataType::F32, 128, 128, false, false),
@@ -1454,7 +1920,7 @@ mod tests {
             (DataType::F8E5M2, DataType::F8E4M3FN, DataType::F16, 256, 64, false, false),
             (DataType::F8E5M2, DataType::F8E4M3FN, DataType::F32, 256, 128, true, false),
         ] {
-            let target = target.clone().with_blocks_per_cluster((rows / 128) as u32).unwrap();
+            let launch = Launch::new(128).unwrap().with_blocks_per_cluster((rows / 128) as u32).unwrap();
             let accumulate = columns < 128;
 
             // Each case uses four instructions. Exercise every selector byte. Multiplication by selected columns of the
@@ -1558,12 +2024,13 @@ mod tests {
                 let left =
                     if let Some(input) = &input { MatrixRef::tmem(input)? } else { MatrixRef::new(&references[0])? };
                 let right = MatrixRef::new(&references[1])?;
+                let accumulate = accumulate.into();
                 let (product, scales) = if let [left_scales, right_scales] = &allocations[..] {
                     (TmemOperation::MmaSparseBlockScaled { accumulate }, Some([left_scales, right_scales]))
                 } else {
                     (TmemOperation::MmaSparse { accumulate, left_in_tmem }, None)
                 };
-                let token = product.issue(&left, &right, scales, Some(&metadata), &destination)?;
+                let token = product.issue(&left, &right, scales, Some(&metadata), &destination, None)?;
                 bind(TmemOperation::Commit, std::slice::from_ref(&token))?;
                 bind(TmemOperation::Wait, &[token])?;
                 allocations.push(metadata);
@@ -1592,9 +2059,8 @@ mod tests {
             // A copy fills four metadata columns. A 16-bit issue selects one column of its pair. An 8-bit issue
             // consumes both and leaves the selector at zero.
             let context = MlirContext::new();
-            let module = Compiler
-                .module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
-                .unwrap();
+            let options = Options::default().with_launch(launch);
+            let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
             let copy = if scaled {
                 named_operations::<4>(&module, "nvvm.tcgen05.cp")[2]
             } else if contraction == 256 {
@@ -1648,13 +2114,23 @@ mod tests {
             destination.clone(),
         ];
         assert_eq!(
-            TmemOperation::Mma { accumulate: false, left_in_tmem: false }.infer_output_types(&inputs, &[]),
+            TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false }.infer_output_types(&inputs, &[]),
             Ok(vec![token.clone()]),
         );
         assert_eq!(
-            TmemOperation::Mma { accumulate: true, left_in_tmem: false }.infer_output_types(&inputs, &[]),
+            TmemOperation::Mma { accumulate: true.into(), left_in_tmem: false }.infer_output_types(&inputs, &[]),
             Ok(vec![token.clone()]),
         );
+        let runtime = TmemOperation::Mma { accumulate: Accumulation::Runtime, left_in_tmem: false };
+        check_runtime_accumulation(runtime, &inputs);
+        let constant = TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false };
+        let mut extra = inputs.to_vec();
+        extra.push(ArrayType::scalar(DataType::Boolean).into());
+        assert_eq!(
+            constant.infer_output_types(&extra, &[]),
+            Err(TypeError::invalid("`mosaic_gpu.tmem.mma` requires 3 inputs")),
+        );
+
         assert_eq!(TmemOperation::Commit.infer_output_types(std::slice::from_ref(&token), &[]), Ok(vec![]));
         assert_eq!(TmemOperation::Wait.infer_output_types(&[token], &[]), Ok(vec![]));
         assert_eq!(
@@ -1668,12 +2144,17 @@ mod tests {
         };
         let accumulator = |shape| Ok(vec![ReferenceType::new(ArrayType::new_static(DataType::F32, shape)).into()]);
         let error = Err(TypeError::invalid(
-            "tensor memory columns must be 512 or divisible by 8 in `[8, 256]`, or by 16 with 64 rows",
+            "tensor memory columns must be divisible by 8 in `[8, 256]` (by 16 with 64 rows), 512, or 544 or 576 \
+             with 128 or 256 rows",
         ));
         assert_eq!(allocate(128, 8), accumulator([128, 8]));
         assert_eq!(allocate(128, 12), error);
         assert_eq!(allocate(128, 264), error);
         assert_eq!(allocate(128, 512), accumulator([128, 512]));
+        assert_eq!(allocate(128, 520), error);
+        assert_eq!(allocate(64, 544), error);
+        assert_eq!(allocate(256, 576), accumulator([256, 576]));
+        assert_eq!(allocate(128, 608), error);
         assert_eq!(allocate(64, 8), error);
         assert_eq!(allocate(64, 16), accumulator([64, 16]));
 
@@ -1686,7 +2167,7 @@ mod tests {
             Err(TypeError::invalid("tensor memory accumulators require `i32`, `f16` or `f32` elements")),
         );
         assert_eq!(
-            TmemOperation::Mma { accumulate: false, left_in_tmem: false }.infer_output_types(&inputs[..2], &[]),
+            TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false }.infer_output_types(&inputs[..2], &[]),
             Err(TypeError::invalid("`mosaic_gpu.tmem.mma` requires 3 inputs")),
         );
         assert_eq!(
@@ -1740,13 +2221,14 @@ mod tests {
             };
             let inputs = [array([128, 32]), array([32, 32]), reference.clone()];
             assert_eq!(
-                TmemOperation::Mma { accumulate: true, left_in_tmem: false }.infer_output_types(&inputs, &[]),
+                TmemOperation::Mma { accumulate: true.into(), left_in_tmem: false }.infer_output_types(&inputs, &[]),
                 expected,
             );
             let metadata = ReferenceType::new(selectors.clone()).into();
             let inputs = [array([128, 64]), array([128, 32]), metadata, reference];
             assert_eq!(
-                TmemOperation::MmaSparse { accumulate: true, left_in_tmem: false }.infer_output_types(&inputs, &[]),
+                TmemOperation::MmaSparse { accumulate: true.into(), left_in_tmem: false }
+                    .infer_output_types(&inputs, &[]),
                 expected,
             );
         }
@@ -1771,7 +2253,7 @@ mod tests {
         let accumulator =
             |data_type, shape| ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(data_type, shape)));
         check_operation_type_inference!(
-            operation = TmemOperation::Mma { accumulate: false, left_in_tmem: false },
+            operation = TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false },
             cases = [
                 {
                     input_types = [mixed[0].clone(), mixed[1].clone(), reference(DataType::F16)],
@@ -1828,7 +2310,7 @@ mod tests {
                        `K` divisible by 16, or 32 for 8-bit elements and 8 for `f32`, and `N` either 512 or divisible \
                        by 8 in `[8, 256]`, where `i8` elements and `M = 64` each double the divisor";
         check_operation_type_inference!(
-            operation = TmemOperation::Mma { accumulate: false, left_in_tmem: false },
+            operation = TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false },
             cases = [
                 {
                     input_types = [
@@ -1861,6 +2343,14 @@ mod tests {
                         accumulator(DataType::F32, [128, 512]),
                     ],
                     output_types = [token.clone()],
+                },
+                {
+                    input_types = [
+                        wide.clone(),
+                        array(DataType::BF16, [16, 576]),
+                        accumulator(DataType::F32, [128, 576]),
+                    ],
+                    error = message,
                 },
                 {
                     input_types = [
@@ -1914,24 +2404,24 @@ mod tests {
             cases = [{ input_types = [], output_types = [input.clone()] }],
         );
 
-        // Each row holds a multiple of 32 bytes, which corresponds to a different number of elements for each type.
+        // Each row holds a multiple of 16 bytes, which corresponds to a different number of elements for each type.
         for (data_type, columns, supported) in [
-            (DataType::F16, 16, true),
-            (DataType::F16, 40, false),
+            (DataType::F16, 8, true),
+            (DataType::F16, 12, false),
             (DataType::F16, 48, true),
             (DataType::F16, 1024, true),
             (DataType::F16, 2048, false),
-            (DataType::I8, 48, false),
-            (DataType::I8, 96, true),
+            (DataType::I8, 24, false),
+            (DataType::I8, 48, true),
             (DataType::I8, 2048, true),
-            (DataType::F8E4M3FN, 16, false),
-            (DataType::F8E4M3FN, 32, true),
+            (DataType::F8E4M3FN, 8, false),
+            (DataType::F8E4M3FN, 16, true),
             (DataType::F8E5M2, 2048, true),
-            (DataType::U8, 48, false),
-            (DataType::U8, 96, true),
+            (DataType::U8, 24, false),
+            (DataType::U8, 48, true),
             (DataType::F32, 0, false),
-            (DataType::F32, 8, true),
-            (DataType::F32, 12, false),
+            (DataType::F32, 4, true),
+            (DataType::F32, 6, false),
             (DataType::F32, 512, true),
             (DataType::F32, 1024, false),
             (DataType::F64, 64, false),
@@ -1942,7 +2432,7 @@ mod tests {
             } else {
                 Err(TypeError::invalid(
                     "tensor memory input requires 128 or 256 rows of `f32`, `f16`, `bf16`, `i8`, `u8` or `fp8` \
-                     elements and a positive multiple of 32 bytes per row, up to 2048",
+                     elements and a positive multiple of 16 bytes per row, up to 2048",
                 ))
             };
             let operation = TmemOperation::AllocateInput { rows: 128, columns, data_type };
@@ -1961,7 +2451,7 @@ mod tests {
             ],
         );
         check_operation_type_inference!(
-            operation = TmemOperation::Mma { accumulate: false, left_in_tmem: true },
+            operation = TmemOperation::Mma { accumulate: false.into(), left_in_tmem: true },
             cases = [
                 {
                     input_types = [input.clone(), right.clone(), destination.clone()],
@@ -2012,7 +2502,7 @@ mod tests {
             (TmemOperation::Store, vec![packed.into(), packed_input.clone()], Ok(vec![])),
             (TmemOperation::Release, vec![packed_input.clone()], Ok(vec![])),
             (
-                TmemOperation::Mma { accumulate: false, left_in_tmem: true },
+                TmemOperation::Mma { accumulate: false.into(), left_in_tmem: true },
                 vec![
                     packed_input,
                     ArrayType::new_static(DataType::U8, [64, 32]).into(),
@@ -2083,10 +2573,10 @@ mod tests {
                     error = "tensor memory loads can only reduce `i32` or `f32` elements",
                 },
                 {
-                    input_types = [ReferenceType::new(ArrayType::new_static(DataType::F32, [128, 20])).into()],
+                    input_types = [ReferenceType::new(ArrayType::new_static(DataType::F32, [128, 18])).into()],
                     error = "tensor memory access requires an `i32`, `f16` or `f32` accumulator with 64, 128 or 256 \
-                             rows and a column count that is 512 or divisible by 8 in `[8, 256]`, or by 16 with 64 \
-                             rows",
+                             rows and a column count divisible by 8 in `[8, 256]` (by 16 with 64 rows), 512, or 544 \
+                             or 576 with 128 or 256 rows",
                 },
             ],
         );
@@ -2146,8 +2636,12 @@ mod tests {
         let destination = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::F32, [128, 128])));
         let right_input = |columns| ArrayType::new_static(DataType::BF16, [128, columns]).into();
         let accumulator = |columns| ReferenceType::new(ArrayType::new_static(DataType::F32, [128, columns])).into();
+        check_runtime_accumulation(
+            TmemOperation::MmaSparse { accumulate: Accumulation::Runtime, left_in_tmem: false },
+            &[left.clone(), right.clone(), metadata.clone(), destination.clone()],
+        );
         check_operation_type_inference!(
-            operation = TmemOperation::MmaSparse { accumulate: true, left_in_tmem: false },
+            operation = TmemOperation::MmaSparse { accumulate: true.into(), left_in_tmem: false },
             cases = [
                 {
                     input_types = [left.clone(), right.clone(), metadata.clone(), destination.clone()],
@@ -2186,7 +2680,7 @@ mod tests {
 
         let input = ReferenceType::new(ArrayType::new_static(DataType::BF16, [128, 64])).into();
         check_operation_type_inference!(
-            operation = TmemOperation::MmaSparse { accumulate: false, left_in_tmem: true },
+            operation = TmemOperation::MmaSparse { accumulate: false.into(), left_in_tmem: true },
             cases = [
                 {
                     input_types = [input, right.clone(), metadata.clone(), destination.clone()],
@@ -2204,11 +2698,15 @@ mod tests {
         let array = |shape| ArrayType::new_static(DataType::F8E4M3FN, shape).into();
         let scale = |blocks| ReferenceType::new(ArrayType::new_static(DataType::F8E8M0FNU, [128, blocks])).into();
         let half = ReferenceType::new(ArrayType::new_static(DataType::F16, [128, 128])).into();
+        check_runtime_accumulation(
+            TmemOperation::MmaSparseBlockScaled { accumulate: Accumulation::Runtime },
+            &[array([128, 64]), array([128, 128]), scale(2), scale(2), metadata.clone(), destination.clone()],
+        );
         let message = "block-scaled sparse multiplication requires `fp8` inputs, `f8e8m0fnu` scales per 64 logical \
                        contraction positions and an `f32` destination, where the right scales have one row per output \
                        column, or 128 or 256 rows if that is more";
         check_operation_type_inference!(
-            operation = TmemOperation::MmaSparseBlockScaled { accumulate: false },
+            operation = TmemOperation::MmaSparseBlockScaled { accumulate: false.into() },
             cases = [
                 {
                     input_types = [
@@ -2239,21 +2737,30 @@ mod tests {
             ],
         );
 
-        // Packed inputs of 256 logical elements have the same metadata. The right one is transposed.
+        // For 256 logical elements one tile selects pairs and two tiles select individual elements. The right
+        // matrix is transposed, and the scale shapes are independent of the selector format.
         let array = |shape| ArrayType::new_static(DataType::U8, shape).into();
         let scale = |data_type, shape| ReferenceType::new(ArrayType::new_static(data_type, shape)).into();
+        let selectors = |tiles| ReferenceType::new(ArrayType::new_static(DataType::U8, [1, tiles, 128, 16])).into();
         let destination = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::F32, [128, 64])));
         let (signed, power) = (DataType::F8E4M3FN, DataType::F8E8M0FNU);
-        for (scale_type, blocks, right_rows) in [(signed, 8, 64), (power, 8, 128), (power, 4, 64)] {
+        for (scale_type, blocks, right_rows, tiles) in [
+            (signed, 8, 64, 1),
+            (signed, 4, 64, 2),
+            (power, 8, 128, 2),
+            (power, 4, 64, 1),
+            (DataType::F8E5M3FNU, 8, 64, 2),
+            (DataType::F8E5M3FNU, 4, 64, 2),
+        ] {
             check_operation_type_inference!(
-                operation = TmemOperation::MmaSparseBlockScaled { accumulate: true },
+                operation = TmemOperation::MmaSparseBlockScaled { accumulate: true.into() },
                 cases = [{
                     input_types = [
                         array([128, 64]),
                         array([64, 128]),
                         scale(scale_type, [128, blocks]),
                         scale(scale_type, [right_rows, blocks]),
-                        metadata.clone(),
+                        selectors(tiles),
                         destination.clone(),
                     ],
                     output_types = [token.clone()],
@@ -2261,11 +2768,14 @@ mod tests {
             );
         }
 
-        let message = "block-scaled sparse multiplication of packed `u8` inputs requires `f8e4m3fn` scales per 32 or \
+        let shape = "sparse multiplication requires packed `u8` inputs `[M, K / 4]` and `[N, K / 2]`, metadata for \
+                     `K / 2` pairs or `K` elements, a destination `[M, N]`, positive `K` divisible by 128 and `N` \
+                     divisible by 16 in `[16, 256]`";
+        let message = "block-scaled sparse multiplication of packed `u8` inputs requires `f8e4m3fn`, `f8e5m3fnu` or \
                        `f8e8m0fnu` scales per 32 or 64 logical elements, where the right scales have one row per \
                        output column, or 128 or 256 rows if that is more";
         check_operation_type_inference!(
-            operation = TmemOperation::MmaSparseBlockScaled { accumulate: false },
+            operation = TmemOperation::MmaSparseBlockScaled { accumulate: false.into() },
             cases = [
                 {
                     input_types = [
@@ -2276,15 +2786,25 @@ mod tests {
                         metadata.clone(),
                         destination.clone(),
                     ],
-                    error = "sparse multiplication requires packed `u8` inputs `[M, K / 4]` and `[N, K / 2]`, a \
-                             destination `[M, N]` and `N` divisible by 16 in `[16, 256]`",
+                    error = shape,
                 },
                 {
                     input_types = [
                         array([128, 64]),
                         array([64, 128]),
-                        scale(signed, [128, 4]),
-                        scale(signed, [64, 4]),
+                        scale(power, [128, 8]),
+                        scale(power, [64, 8]),
+                        selectors(3),
+                        destination.clone(),
+                    ],
+                    error = shape,
+                },
+                {
+                    input_types = [
+                        array([128, 64]),
+                        array([64, 128]),
+                        scale(signed, [128, 2]),
+                        scale(signed, [64, 2]),
                         metadata.clone(),
                         destination.clone(),
                     ],
@@ -2324,17 +2844,17 @@ mod tests {
         let selectors = ReferenceType::new(ArrayType::new_static(DataType::U8, [1, 1, 128, 16])).into();
         let scales = [reference(DataType::F8E8M0FNU, [128, 2]), reference(DataType::F8E8M0FNU, [32, 2])];
         let rows = "tensor memory input requires 128 or 256 rows of `f32`, `f16`, `bf16`, `i8`, `u8` or `fp8` \
-                    elements and a positive multiple of 32 bytes per row, up to 2048";
+                    elements and a positive multiple of 16 bytes per row, up to 2048";
         for (operation, right, additional, expected) in [
             (
-                TmemOperation::MmaSparse { accumulate: false, left_in_tmem: true },
+                TmemOperation::MmaSparse { accumulate: false.into(), left_in_tmem: true },
                 [128, 32],
                 vec![selectors],
                 "sparse multiplication requires matching `i8`, `f16` or `bf16` or two `fp8` inputs `[M, K / 2]` and \
                  `[K, N]`, a destination `[M, N]` and `N` divisible by 16 in `[16, 256]`",
             ),
             (
-                TmemOperation::MmaBlockScaled { accumulate: false, left_in_tmem: true },
+                TmemOperation::MmaBlockScaled { accumulate: false.into(), left_in_tmem: true },
                 [64, 32],
                 scales.to_vec(),
                 "`mosaic_gpu.tmem.mma_block_scaled` requires `fp8` inputs `[M, K]` and `[K, N]`, `f8e8m0fnu` scales \
@@ -2343,13 +2863,13 @@ mod tests {
                  128 or 256 rows if that is more",
             ),
             (
-                TmemOperation::MmaNvfp4 { accumulate: false, left_in_tmem: true },
+                TmemOperation::MmaNvfp4 { accumulate: false.into(), left_in_tmem: true },
                 [32, 64],
                 scales.to_vec(),
-                "`mosaic_gpu.tmem.mma_nvfp4` requires packed `u8` inputs `[M, K / 2]` and `[N, K / 2]`, `f8e4m3fn` \
-                 scales per 16 elements or `f8e8m0fnu` scales per 16 or 32 elements, and an `f32` destination \
-                 `[M, N]`, with `M` in `{128, 256}`, positive `K` divisible by 64 and `N` divisible by 8 in \
-                 `[8, 256]`, where the right scales have one row per output column, or 128 or 256 rows if that is more",
+                "`mosaic_gpu.tmem.mma_nvfp4` requires packed `u8` inputs `[M, K / 2]` and `[N, K / 2]`, `f8e4m3fn`, \
+                 `f8e5m3fnu` or `f8e8m0fnu` scales per 16 or 32 elements, and an `f32` destination `[M, N]`, with `M` \
+                 in `{128, 256}`, positive `K` divisible by 64 and `N` divisible by 8 in `[8, 256]`, where the right \
+                 scales have one row per output column, or 128 or 256 rows if that is more",
             ),
         ] {
             for (left, expected) in [([128, 64], expected), ([64, 64], rows)] {
@@ -2366,42 +2886,60 @@ mod tests {
     fn test_tmem_operation_type_inference_scales() {
         let scale_left = ArrayType::new_static(DataType::F8E8M0FNU, [128, 1]);
         let scale_right = ArrayType::new_static(DataType::F8E8M0FNU, [32, 1]);
-        let allocation = TmemOperation::AllocateScales { rows: 128, blocks: 1, data_type: DataType::F8E8M0FNU };
-        assert_eq!(allocation.infer_output_types(&[], &[]), Ok(vec![ReferenceType::new(scale_left.clone()).into()]));
+        let token = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)));
+        for data_type in [DataType::F8E8M0FNU, DataType::F8E5M3FNU] {
+            let scales = ArrayType::new_static(data_type, [128, 1]);
+            let allocation = TmemOperation::AllocateScales { rows: 128, blocks: 1, data_type };
+            let reference = ArrayIrType::Reference(ReferenceType::new(scales.clone()));
+            assert_eq!(allocation.infer_output_types(&[], &[]), Ok(vec![reference.clone()]));
+
+            let copy = [scales.clone().into(), reference.clone()];
+            assert_eq!(TmemOperation::CopyScales.infer_output_types(&copy, &[]), Ok(vec![token.clone()]));
+            assert_eq!(
+                TmemOperation::Store.infer_output_types(&copy, &[]),
+                Err(TypeError::invalid("use `mosaic_gpu.tmem.copy_scales` to write tensor memory scales")),
+            );
+
+            let inputs = [reference];
+            assert_eq!(TmemOperation::Load.infer_output_types(&inputs, &[]), Ok(vec![scales.into()]));
+            assert_eq!(TmemOperation::Release.infer_output_types(&inputs, &[]), Ok(vec![]));
+        }
+
         for (rows, supported) in [(4, false), (8, true), (40, true), (44, false), (264, false)] {
             let allocation = TmemOperation::AllocateScales { rows, blocks: 1, data_type: DataType::F8E8M0FNU };
             assert_eq!(allocation.infer_output_types(&[], &[]).is_ok(), supported);
         }
+        for (blocks, supported) in [(132, true), (512, true), (513, false)] {
+            let allocation = TmemOperation::AllocateScales { rows: 128, blocks, data_type: DataType::F8E8M0FNU };
+            assert_eq!(allocation.infer_output_types(&[], &[]).is_ok(), supported);
+        }
+
         assert_eq!(
             TmemOperation::AllocateScales { rows: 128, blocks: 1, data_type: DataType::F32 }
                 .infer_output_types(&[], &[]),
-            Err(TypeError::invalid("tensor memory scales require `f8e8m0fnu` or `f8e4m3fn`")),
+            Err(TypeError::invalid("tensor memory scales require `f8e8m0fnu`, `f8e4m3fn` or `f8e5m3fnu`")),
         );
         assert_eq!(
             TmemOperation::AllocateScales { rows: 128, blocks: 0, data_type: DataType::F8E8M0FNU }
                 .infer_output_types(&[], &[]),
             Err(TypeError::invalid(
-                "tensor memory scales require `rows` divisible by 8 in `[8, 256]` and `blocks` in `[1, 128]`",
+                "tensor memory scales require `rows` divisible by 8 in `[8, 256]` and `blocks` in `[1, 512]`",
             )),
-        );
-
-        let token = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)));
-        let copy = [scale_left.clone().into(), ReferenceType::new(scale_left.clone()).into()];
-        assert_eq!(TmemOperation::CopyScales.infer_output_types(&copy, &[]), Ok(vec![token.clone()]));
-        assert_eq!(
-            TmemOperation::Store.infer_output_types(&copy, &[]),
-            Err(TypeError::invalid("use `mosaic_gpu.tmem.copy_scales` to write tensor memory scales")),
         );
 
         let mut inputs = [
             ArrayType::new_static(DataType::F8E4M3FN, [128, 32]).into(),
             ArrayType::new_static(DataType::F8E4M3FN, [32, 32]).into(),
             ReferenceType::new(scale_left).into(),
-            ReferenceType::new(scale_right.clone()).into(),
+            ReferenceType::new(scale_right).into(),
             ReferenceType::new(ArrayType::new_static(DataType::F32, [128, 32])).into(),
         ];
-        let product = TmemOperation::MmaBlockScaled { accumulate: false, left_in_tmem: false };
-        let product_left_in_tmem = TmemOperation::MmaBlockScaled { accumulate: false, left_in_tmem: true };
+        let product = TmemOperation::MmaBlockScaled { accumulate: false.into(), left_in_tmem: false };
+        check_runtime_accumulation(
+            TmemOperation::MmaBlockScaled { accumulate: Accumulation::Runtime, left_in_tmem: false },
+            &inputs,
+        );
+        let product_left_in_tmem = TmemOperation::MmaBlockScaled { accumulate: false.into(), left_in_tmem: true };
         for right_type in [DataType::F8E4M3FN, DataType::F8E5M2] {
             inputs[1] = ArrayType::new_static(right_type, [32, 32]).into();
             assert_eq!(product.infer_output_types(&inputs, &[]), Ok(vec![token.clone()]));
@@ -2455,9 +2993,10 @@ mod tests {
         inputs[3] = ReferenceType::new(ArrayType::new_static(DataType::F8E4M3FN, [32, 1])).into();
         assert_eq!(product.infer_output_types(&inputs, &[]), error);
 
-        let scales = [ReferenceType::new(scale_right.clone()).into()];
-        assert_eq!(TmemOperation::Load.infer_output_types(&scales, &[]), Ok(vec![scale_right.into()]));
-        assert_eq!(TmemOperation::Release.infer_output_types(&scales, &[]), Ok(vec![]));
+        let unsigned = DataType::F8E5M3FNU;
+        inputs[2] = ReferenceType::new(ArrayType::new_static(unsigned, [128, 1])).into();
+        inputs[3] = ReferenceType::new(ArrayType::new_static(unsigned, [32, 1])).into();
+        assert_eq!(product.infer_output_types(&inputs, &[]), error);
     }
 
     #[test]
@@ -2477,7 +3016,7 @@ mod tests {
         assert_eq!(
             TmemOperation::CopyScales.infer_output_types(&[signed.into(), unsigned.into()], &[]),
             Err(TypeError::invalid(
-                "scale copy requires matching `f8e8m0fnu` or `f8e4m3fn` source and destination types",
+                "scale copy requires matching `f8e8m0fnu`, `f8e4m3fn` or `f8e5m3fnu` source and destination types",
             )),
         );
 
@@ -2488,18 +3027,22 @@ mod tests {
             ReferenceType::new(ArrayType::new_static(DataType::F8E4M3FN, [32, 8])).into(),
             ReferenceType::new(ArrayType::new_static(DataType::F32, [128, 32])).into(),
         ];
-        let operation = TmemOperation::MmaNvfp4 { accumulate: true, left_in_tmem: false };
+        let operation = TmemOperation::MmaNvfp4 { accumulate: true.into(), left_in_tmem: false };
+        check_runtime_accumulation(
+            TmemOperation::MmaNvfp4 { accumulate: Accumulation::Runtime, left_in_tmem: false },
+            &inputs,
+        );
         assert_eq!(
             operation.infer_output_types(&inputs, &[]),
             Ok(vec![ReferenceType::new(ArrayType::scalar(DataType::Token)).into()]),
         );
 
-        // Each power-of-two scale can cover 16 or 32 elements, but both inputs need the same scale type and block size.
+        // Each scale can cover 16 or 32 elements, but both inputs need the same scale type and block size.
         let scale = |data_type, rows, blocks| -> ArrayIrType {
             ReferenceType::new(ArrayType::new_static(data_type, [rows, blocks])).into()
         };
         let diagnostic = "`mosaic_gpu.tmem.mma_nvfp4` requires packed `u8` inputs `[M, K / 2]` and `[N, K / 2]`, \
-                          `f8e4m3fn` scales per 16 elements or `f8e8m0fnu` scales per 16 or 32 elements, and an `f32` \
+                          `f8e4m3fn`, `f8e5m3fnu` or `f8e8m0fnu` scales per 16 or 32 elements, and an `f32` \
                           destination `[M, N]`, with `M` in `{128, 256}`, positive `K` divisible by 64 and `N` \
                           divisible by 8 in `[8, 256]`, where the right scales have one row per output column, or 128 \
                           or 256 rows if that is more";
@@ -2509,7 +3052,10 @@ mod tests {
             (DataType::F8E8M0FNU, [8, 4], false),
             (DataType::F8E8M0FNU, [2, 2], false),
             (DataType::F8E8M0FNU, [3, 3], false),
-            (DataType::F8E4M3FN, [4, 4], false),
+            (DataType::F8E4M3FN, [4, 4], true),
+            (DataType::F8E5M3FNU, [8, 8], true),
+            (DataType::F8E5M3FNU, [4, 4], true),
+            (DataType::F8E5M3FNU, [4, 8], false),
         ] {
             let mut inputs = inputs.clone();
             inputs[2] = scale(data_type, 128, blocks[0]);
@@ -2522,7 +3068,7 @@ mod tests {
             assert_eq!(operation.infer_output_types(&inputs, &[]), expected.clone());
 
             inputs[0] = ReferenceType::new(ArrayType::new_static(DataType::U8, [128, 64])).into();
-            let operation = TmemOperation::MmaNvfp4 { accumulate: true, left_in_tmem: true };
+            let operation = TmemOperation::MmaNvfp4 { accumulate: true.into(), left_in_tmem: true };
             assert_eq!(operation.infer_output_types(&inputs, &[]), expected);
         }
         inputs[1] = ArrayType::new_static(DataType::U8, [64, 32]).into();
@@ -2566,7 +3112,11 @@ mod tests {
         }
 
         let read = ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Read };
-        for (accumulate, mode) in [(false, ReferenceAccessMode::Write), (true, ReferenceAccessMode::ReadWrite)] {
+        for (accumulate, mode) in [
+            (false.into(), ReferenceAccessMode::Write),
+            (true.into(), ReferenceAccessMode::ReadWrite),
+            (Accumulation::Runtime, ReferenceAccessMode::ReadWrite),
+        ] {
             let dense = [ReferenceEffect::Access { input_index: 2, mode }, allocation];
             let sparse = [
                 ReferenceEffect::Access { input_index: 2, mode: ReferenceAccessMode::Read },
@@ -2616,7 +3166,7 @@ mod tests {
 
     #[test]
     fn test_tmem_operation_reference_access_descriptor() {
-        let operation = TmemOperation::MmaBlockScaled { accumulate: true, left_in_tmem: false };
+        let operation = TmemOperation::MmaBlockScaled { accumulate: true.into(), left_in_tmem: false };
         assert_eq!(operation.reference_access_descriptor(0), None);
         assert_eq!(operation.reference_access_descriptor(1), None);
         for input in 2..5 {
@@ -2627,7 +3177,7 @@ mod tests {
 
     #[test]
     fn test_tmem_operation_with_reference_access_transforms() {
-        let operation = TmemOperation::Mma { accumulate: false, left_in_tmem: false };
+        let operation = TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false };
         assert_eq!(operation.with_reference_access_transforms(2, vec![]), Ok(operation));
 
         let error = ProgramError::UnsupportedOperation {
@@ -2671,6 +3221,10 @@ mod tests {
             (unsigned, &[6, 0, 128, 0, 1, 0]),
             (signed, &[6, 1, 128, 0, 1, 0]),
             (
+                TmemOperation::AllocateScales { rows: 128, blocks: 1, data_type: DataType::F8E5M3FNU },
+                &[6, 2, 128, 0, 1, 0],
+            ),
+            (
                 TmemOperation::AllocateScales { rows: 256, blocks: 2, data_type: DataType::F8E8M0FNU },
                 &[6, 0, 0, 1, 2, 0],
             ),
@@ -2678,20 +3232,25 @@ mod tests {
             (TmemOperation::Copy, &[17]),
             (TmemOperation::AllocateSparseMetadata { rows: 128, contraction: 128 }, &[13, 128, 0, 128, 0]),
             (TmemOperation::CopySparseMetadata, &[14]),
-            (TmemOperation::Mma { accumulate: false, left_in_tmem: false }, &[1, 0, 0]),
-            (TmemOperation::Mma { accumulate: true, left_in_tmem: false }, &[1, 1, 0]),
-            (TmemOperation::Mma { accumulate: false, left_in_tmem: true }, &[1, 0, 1]),
-            (TmemOperation::Mma { accumulate: true, left_in_tmem: true }, &[1, 1, 1]),
-            (TmemOperation::MmaSparse { accumulate: false, left_in_tmem: false }, &[15, 0, 0]),
-            (TmemOperation::MmaSparse { accumulate: true, left_in_tmem: false }, &[15, 1, 0]),
-            (TmemOperation::MmaSparse { accumulate: true, left_in_tmem: true }, &[15, 1, 1]),
-            (TmemOperation::MmaSparseBlockScaled { accumulate: true }, &[16, 1]),
-            (TmemOperation::MmaBlockScaled { accumulate: false, left_in_tmem: false }, &[8, 0, 0]),
-            (TmemOperation::MmaBlockScaled { accumulate: true, left_in_tmem: false }, &[8, 1, 0]),
-            (TmemOperation::MmaBlockScaled { accumulate: true, left_in_tmem: true }, &[8, 1, 1]),
-            (TmemOperation::MmaNvfp4 { accumulate: false, left_in_tmem: false }, &[9, 0, 0]),
-            (TmemOperation::MmaNvfp4 { accumulate: true, left_in_tmem: false }, &[9, 1, 0]),
-            (TmemOperation::MmaNvfp4 { accumulate: true, left_in_tmem: true }, &[9, 1, 1]),
+            (TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false }, &[1, 0, 0]),
+            (TmemOperation::Mma { accumulate: true.into(), left_in_tmem: false }, &[1, 1, 0]),
+            (TmemOperation::Mma { accumulate: Accumulation::Runtime, left_in_tmem: false }, &[1, 2, 0]),
+            (TmemOperation::Mma { accumulate: false.into(), left_in_tmem: true }, &[1, 0, 1]),
+            (TmemOperation::Mma { accumulate: true.into(), left_in_tmem: true }, &[1, 1, 1]),
+            (TmemOperation::MmaSparse { accumulate: false.into(), left_in_tmem: false }, &[15, 0, 0]),
+            (TmemOperation::MmaSparse { accumulate: true.into(), left_in_tmem: false }, &[15, 1, 0]),
+            (TmemOperation::MmaSparse { accumulate: Accumulation::Runtime, left_in_tmem: false }, &[15, 2, 0]),
+            (TmemOperation::MmaSparse { accumulate: true.into(), left_in_tmem: true }, &[15, 1, 1]),
+            (TmemOperation::MmaSparseBlockScaled { accumulate: true.into() }, &[16, 1]),
+            (TmemOperation::MmaSparseBlockScaled { accumulate: Accumulation::Runtime }, &[16, 2]),
+            (TmemOperation::MmaBlockScaled { accumulate: false.into(), left_in_tmem: false }, &[8, 0, 0]),
+            (TmemOperation::MmaBlockScaled { accumulate: true.into(), left_in_tmem: false }, &[8, 1, 0]),
+            (TmemOperation::MmaBlockScaled { accumulate: Accumulation::Runtime, left_in_tmem: false }, &[8, 2, 0]),
+            (TmemOperation::MmaBlockScaled { accumulate: true.into(), left_in_tmem: true }, &[8, 1, 1]),
+            (TmemOperation::MmaNvfp4 { accumulate: false.into(), left_in_tmem: false }, &[9, 0, 0]),
+            (TmemOperation::MmaNvfp4 { accumulate: true.into(), left_in_tmem: false }, &[9, 1, 0]),
+            (TmemOperation::MmaNvfp4 { accumulate: Accumulation::Runtime, left_in_tmem: false }, &[9, 2, 0]),
+            (TmemOperation::MmaNvfp4 { accumulate: true.into(), left_in_tmem: true }, &[9, 1, 1]),
             (TmemOperation::Commit, &[2]),
             (TmemOperation::Wait, &[3]),
             (TmemOperation::Load, &[4]),
@@ -2720,7 +3279,7 @@ mod tests {
         let invalid = TmemOperation::AllocateScales { rows: 128, blocks: 1, data_type: DataType::F32 };
         assert_eq!(
             invalid.semantic_key(&mut |_| 0),
-            Err(TypeError::invalid("tensor memory scales require `f8e8m0fnu` or `f8e4m3fn`")),
+            Err(TypeError::invalid("tensor memory scales require `f8e8m0fnu`, `f8e4m3fn` or `f8e5m3fnu`")),
         );
     }
 
@@ -2737,15 +3296,15 @@ mod tests {
             (TmemOperation::Copy, asynchronous),
             (TmemOperation::AllocateSparseMetadata { rows: 128, contraction: 128 }, allocation),
             (TmemOperation::CopySparseMetadata, asynchronous),
-            (TmemOperation::Mma { accumulate: true, left_in_tmem: false }, asynchronous),
-            (TmemOperation::Mma { accumulate: true, left_in_tmem: true }, asynchronous),
-            (TmemOperation::MmaSparse { accumulate: false, left_in_tmem: false }, asynchronous),
-            (TmemOperation::MmaSparseBlockScaled { accumulate: false }, asynchronous),
-            (TmemOperation::MmaBlockScaled { accumulate: false, left_in_tmem: false }, asynchronous),
-            (TmemOperation::MmaNvfp4 { accumulate: false, left_in_tmem: false }, asynchronous),
-            (TmemOperation::MmaSparse { accumulate: false, left_in_tmem: true }, asynchronous),
-            (TmemOperation::MmaBlockScaled { accumulate: false, left_in_tmem: true }, asynchronous),
-            (TmemOperation::MmaNvfp4 { accumulate: false, left_in_tmem: true }, asynchronous),
+            (TmemOperation::Mma { accumulate: true.into(), left_in_tmem: false }, asynchronous),
+            (TmemOperation::Mma { accumulate: true.into(), left_in_tmem: true }, asynchronous),
+            (TmemOperation::MmaSparse { accumulate: false.into(), left_in_tmem: false }, asynchronous),
+            (TmemOperation::MmaSparseBlockScaled { accumulate: false.into() }, asynchronous),
+            (TmemOperation::MmaBlockScaled { accumulate: false.into(), left_in_tmem: false }, asynchronous),
+            (TmemOperation::MmaNvfp4 { accumulate: false.into(), left_in_tmem: false }, asynchronous),
+            (TmemOperation::MmaSparse { accumulate: false.into(), left_in_tmem: true }, asynchronous),
+            (TmemOperation::MmaBlockScaled { accumulate: false.into(), left_in_tmem: true }, asynchronous),
+            (TmemOperation::MmaNvfp4 { accumulate: false.into(), left_in_tmem: true }, asynchronous),
             (TmemOperation::Commit, KernelExtensionMemorySemantics::Commit { completion_input_index: 0, protocol }),
             (TmemOperation::Wait, KernelExtensionMemorySemantics::Wait { completion_input_index: 0, protocol }),
             (TmemOperation::Load, KernelExtensionMemorySemantics::Synchronous),
@@ -2865,6 +3424,45 @@ mod tests {
     }
 
     #[test]
+    fn test_tmem_operation_memory_semantics_runtime_accumulation() {
+        let parameters = [[128, 16], [16, 32]].map(|shape| {
+            KernelParameter::whole_array(ArrayType::new_static(DataType::BF16, shape), KernelParameterAccess::ReadOnly)
+                .unwrap()
+        });
+        let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+        let verify = |inverted| {
+            KernelDefinition::trace(call.clone(), |(references, _)| {
+                let context = references[0].context();
+                let allocate = TmemOperation::Allocate { rows: 128, columns: 32, data_type: DataType::F32 };
+                let sum = context.bind(Extension(Tmem(allocate)), vec![], &[])?.remove(0);
+                let inputs = vec![sum, references[0].clone(), references[1].clone()];
+                let state = context.for_loop(0..2, None, inputs, |step, state| {
+                    let context = step.context();
+                    let zero = context.scalar::<i64>(0)?;
+                    let condition = if inverted { step.equal(&zero)? } else { step.greater_than(&zero)? };
+                    let left = MatrixRef::new(&state[1])?;
+                    let right = MatrixRef::new(&state[2])?;
+                    let product = TmemOperation::Mma { accumulate: Accumulation::Runtime, left_in_tmem: false };
+                    let token = [product.issue(&left, &right, None, None, &state[0], Some(&condition))?];
+                    context.bind(Extension(Tmem(TmemOperation::Commit)), vec![], &token)?;
+                    context.bind(Extension(Tmem(TmemOperation::Wait)), vec![], &token)?;
+                    Ok(state)
+                })?;
+                context.bind(Extension(Tmem(TmemOperation::Load)), vec![], &state[..1])?;
+                context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &state[..1])?;
+                Ok(())
+            })
+            .unwrap()
+            .verify()
+            .map(|_| ())
+        };
+
+        // The first product must initialize the sum before a later iteration or the final load can read it.
+        assert_eq!(verify(false), Ok(()));
+        assert!(matches!(verify(true), Err(KernelInitializationError::UninitializedRead { .. })));
+    }
+
+    #[test]
     fn test_tmem_operation_memory_semantics_input_lifetime() {
         let parameters = [[128, 32], [32, 32]].map(|shape| {
             KernelParameter::whole_array(ArrayType::new_static(DataType::F16, shape), KernelParameterAccess::ReadOnly)
@@ -2885,7 +3483,7 @@ mod tests {
                     context.bind(store.clone(), vec![], &source)?;
                 }
 
-                let product = Extension(Tmem(TmemOperation::Mma { accumulate: false, left_in_tmem: true }));
+                let product = Extension(Tmem(TmemOperation::Mma { accumulate: false.into(), left_in_tmem: true }));
                 let inputs = [input.clone(), references[1].read()?, destination.clone()];
                 let token = context.bind(product, vec![], &inputs)?;
                 context.bind(Extension(Tmem(TmemOperation::Commit)), vec![], &token)?;
@@ -2920,6 +3518,232 @@ mod tests {
                 token: ReferenceRoot::Allocation { instruction: InstructionId::new(region, 5), output_index: 0 },
             }),
         );
+    }
+
+    #[test]
+    fn test_tmem_slice_new() {
+        assert_eq!(
+            TmemSlice::new(16, 32),
+            Ok(TmemSlice { start: 16, columns: NonZeroU16::new(32).unwrap(), index: None }),
+        );
+        let error = Err(TypeError::invalid("tensor memory slice must be nonempty and fit in `u16` columns"));
+        assert_eq!(TmemSlice::new(0, 0), error);
+        assert_eq!(TmemSlice::new(u16::MAX, 1), error);
+    }
+
+    #[test]
+    fn test_tmem_slice_with_index() {
+        let slice = TmemSlice::new(15, 16).unwrap();
+        assert_eq!(
+            slice.with_index(32, 2048),
+            Ok(TmemSlice { index: Some((NonZeroU16::new(32).unwrap(), 2048)), ..slice }),
+        );
+        let error = Err(TypeError::invalid(
+            "indexed tensor memory slice requires positive stride and count and must fit in `u16` columns",
+        ));
+        assert_eq!(slice.with_index(0, 1), error);
+        assert_eq!(slice.with_index(1, 0), error);
+        assert_eq!(slice.with_index(32, 2049), error);
+    }
+
+    #[test]
+    fn test_tmem_slice_start() {
+        assert_eq!(TmemSlice::new(16, 32).unwrap().start(), 16);
+    }
+
+    #[test]
+    fn test_tmem_slice_columns() {
+        assert_eq!(TmemSlice::new(16, 32).unwrap().columns(), 32);
+    }
+
+    #[test]
+    fn test_tmem_slice_index() {
+        let slice = TmemSlice::new(16, 32).unwrap();
+        assert_eq!(slice.index(), None);
+        assert_eq!(slice.with_index(32, 3).unwrap().index(), Some((32, 3)));
+    }
+
+    #[test]
+    fn test_tmem_access_with_slice() {
+        let left = TmemSlice::new(64, 64).unwrap();
+        let destination = TmemSlice::new(0, 32).unwrap().with_index(32, 2).unwrap();
+        let product = TmemOperation::Mma { accumulate: true.into(), left_in_tmem: true };
+        let access = product.with_slice(2, destination).unwrap();
+        assert_eq!(access.with_slice(0, left), product.with_slice(0, left).unwrap().with_slice(2, destination),);
+        assert_eq!(
+            access.with_slice(2, left),
+            Err(TypeError::invalid("input 2 of `mosaic_gpu.tmem.mma` already has a slice")),
+        );
+    }
+
+    #[test]
+    fn test_tmem_access_operation() {
+        let access = TmemOperation::CopyScales.with_slice(1, TmemSlice::new(4, 4).unwrap()).unwrap();
+        assert_eq!(access.operation(), TmemOperation::CopyScales);
+    }
+
+    #[test]
+    fn test_tmem_access_slice() {
+        let slice = TmemSlice::new(8, 8).unwrap();
+        let access = TmemOperation::Store.with_slice(1, slice).unwrap();
+        assert_eq!(access.slice(0), None);
+        assert_eq!(access.slice(1), Some(slice));
+        assert_eq!(access.slice(usize::MAX), None);
+    }
+
+    #[test]
+    fn test_tmem_access_metadata_input() {
+        let product = TmemOperation::MmaSparseBlockScaled { accumulate: Accumulation::Runtime };
+        let scales = TmemSlice::new(0, 4).unwrap().with_index(4, 2).unwrap();
+        let metadata = TmemSlice::new(0, 64).unwrap().with_index(64, 2).unwrap();
+        let destination = TmemSlice::new(0, 32).unwrap().with_index(32, 2).unwrap();
+        let access = product.with_slice(2, scales).unwrap().with_slice(3, scales).unwrap();
+        assert_eq!(access.metadata_input(), None);
+
+        // The metadata index counts toward the trailing inputs even though a copy writes all the tiles together.
+        let access = access.with_slice(5, destination).unwrap().with_slice(4, metadata).unwrap();
+        assert_eq!(access.metadata_input(), Some(4));
+        assert_eq!(access.input_count(), 11);
+        assert_eq!(access.reference_slice(4), Some(KernelReferenceSlice::new(1, 0, 64).with_index(9, 64, 2)));
+        assert_eq!(access.reference_slice(5), Some(KernelReferenceSlice::new(1, 0, 32).with_index(10, 32, 2)));
+        let operation = GpuOperation::TmemAccess(access);
+        assert_eq!(operation.read_condition_input(), Some(6));
+        assert_eq!(operation.reference_slice(4), Some(KernelReferenceSlice::new(3, 0, 16).with_index(9, 0, 2)));
+    }
+
+    #[test]
+    fn test_tmem_access_input_types() {
+        let slice = TmemSlice::new(0, 32).unwrap().with_index(32, 2).unwrap();
+        let access = TmemOperation::Load.with_slice(0, slice).unwrap();
+        let load = GpuOperation::TmemAccess(access);
+        let matrix = ArrayType::new_static(DataType::F32, [128, 64]);
+        let inputs = [ReferenceType::new(matrix).into(), ArrayType::scalar(DataType::U32).into()];
+        let selected = ArrayType::new_static(DataType::F32, [128, 32]);
+        assert_eq!(access.input_types(&inputs), Ok(vec![ReferenceType::new(selected.clone()).into()]));
+        assert_eq!(load.infer_output_types(&inputs, &[]), Ok(vec![selected.clone().into()]));
+
+        // The first range fits, but the second would cross the end of this allocation.
+        let smaller = ReferenceType::new(selected.clone()).into();
+        assert_eq!(
+            access.input_types(&[smaller, inputs[1].clone()]),
+            Err(TypeError::invalid(format!("kernel reference slice exceeds axis 1 of `{selected}`"))),
+        );
+        assert_eq!(
+            access.input_types(&inputs[..1]),
+            Err(TypeError::invalid("`mosaic_gpu.tmem.load` expects 2 inputs including slice indices but got 1")),
+        );
+        assert_eq!(
+            access.input_types(&[inputs[0].clone(), ArrayType::scalar(DataType::I32).into()]),
+            Err(TypeError::invalid("kernel reference slice requires a `U32` scalar at input 1")),
+        );
+        let vector = ReferenceType::new(ArrayType::new_static(DataType::F32, [64])).into();
+        assert_eq!(
+            access.input_types(&[vector, inputs[1].clone()]),
+            Err(TypeError::invalid("tensor memory slices require a static rank-2 reference")),
+        );
+    }
+
+    #[test]
+    fn test_tmem_access_infer_output_types() {
+        let product = TmemOperation::MmaSparse { accumulate: false.into(), left_in_tmem: false };
+        let slice = TmemSlice::new(0, 64).unwrap().with_index(64, 2).unwrap();
+        let access = GpuOperation::TmemAccess(product.with_slice(2, slice).unwrap());
+        let mut inputs = [
+            ArrayType::new_static(DataType::BF16, [128, 32]).into(),
+            ArrayType::new_static(DataType::BF16, [64, 64]).into(),
+            ReferenceType::new(ArrayType::new_static(DataType::U8, [1, 1, 128, 16])).into(),
+            ReferenceType::new(ArrayType::new_static(DataType::F32, [128, 64])).into(),
+            ArrayType::scalar(DataType::U32).into(),
+        ];
+        let token = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)));
+        assert_eq!(access.infer_output_types(&inputs, &[]), Ok(vec![token]));
+        assert_eq!(
+            access.infer_output_types(&inputs[..4], &[]),
+            Err(TypeError::invalid("`mosaic_gpu.tmem.mma_sparse` expects 5 inputs including slice indices but got 4")),
+        );
+
+        // A K=64 product needs a slice of a complete tile. Neither a whole read nor a short copy can substitute.
+        assert_eq!(
+            product.infer_output_types(&inputs[..4], &[]),
+            Err(TypeError::invalid(
+                "sparse multiplication requires matching `i8`, `f16` or `bf16` or two `fp8` inputs `[M, K / 2]` and \
+                 `[K, N]`, a destination `[M, N]` and `N` divisible by 16 in `[16, 256]`",
+            )),
+        );
+        let outside = product.with_slice(2, slice.with_index(64, 3).unwrap()).unwrap();
+        let logical = ArrayType::new_static(DataType::U8, [128, 128]);
+        assert_eq!(
+            outside.infer_output_types(&inputs),
+            Err(TypeError::invalid(format!("kernel reference slice exceeds axis 1 of `{logical}`"))),
+        );
+        inputs[2] = ReferenceType::new(ArrayType::new_static(DataType::U8, [1, 1, 128, 8])).into();
+        assert_eq!(
+            access.infer_output_types(&inputs, &[]),
+            Err(TypeError::invalid("sparse multiplication requires a tensor memory metadata tile")),
+        );
+    }
+
+    #[test]
+    fn test_tmem_access_infer_output_types_sparse_scales() {
+        let product = TmemOperation::MmaSparseBlockScaled { accumulate: true.into() };
+        let access = product.with_slice(4, TmemSlice::new(64, 64).unwrap()).unwrap();
+        let token = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)));
+
+        // The selected half tile covers 64 FP8 elements or 128 packed elements. The latter take two or four scales.
+        for (data_type, scale, blocks, right) in [
+            (DataType::F8E4M3FN, DataType::F8E8M0FNU, 1, [64, 32]),
+            (DataType::U8, DataType::F8E8M0FNU, 2, [32, 64]),
+            (DataType::U8, DataType::F8E8M0FNU, 4, [32, 64]),
+            (DataType::U8, DataType::F8E4M3FN, 4, [32, 64]),
+        ] {
+            let inputs = [
+                ArrayType::new_static(data_type, [256, 32]).into(),
+                ArrayType::new_static(data_type, right).into(),
+                ReferenceType::new(ArrayType::new_static(scale, [256, blocks])).into(),
+                ReferenceType::new(ArrayType::new_static(scale, [32, blocks])).into(),
+                ReferenceType::new(ArrayType::new_static(DataType::U8, [2, 1, 128, 16])).into(),
+                ReferenceType::new(ArrayType::new_static(DataType::F32, [256, 32])).into(),
+            ];
+            assert_eq!(access.infer_output_types(&inputs), Ok(vec![token.clone()]));
+        }
+
+        // A full tile selects individual elements of the same packed matrices. Only the selected width matters.
+        let slice = TmemSlice::new(0, 128).unwrap().with_index(128, 2).unwrap();
+        let access = product.with_slice(4, slice).unwrap();
+        let scales = |rows| ReferenceType::new(ArrayType::new_static(DataType::F8E5M3FNU, [rows, 2])).into();
+        let inputs = [
+            ArrayType::new_static(DataType::U8, [256, 32]).into(),
+            ArrayType::new_static(DataType::U8, [32, 64]).into(),
+            scales(256),
+            scales(32),
+            ReferenceType::new(ArrayType::new_static(DataType::U8, [2, 3, 128, 16])).into(),
+            ReferenceType::new(ArrayType::new_static(DataType::F32, [256, 32])).into(),
+            ArrayType::scalar(DataType::U32).into(),
+        ];
+        assert_eq!(access.infer_output_types(&inputs), Ok(vec![token]));
+
+        for (start, stride) in [(64, 128), (0, 64)] {
+            let slice = TmemSlice::new(start, 128).unwrap().with_index(stride, 2).unwrap();
+            let access = product.with_slice(4, slice).unwrap();
+            assert_eq!(
+                access.infer_output_types(&inputs),
+                Err(TypeError::invalid(
+                    "2:4 sparse `e2m1` metadata slice start and stride must be multiples of 128 elements",
+                )),
+            );
+        }
+    }
+
+    #[test]
+    fn test_tmem_access_semantic_key() {
+        let left = TmemSlice::new(256, 32).unwrap();
+        let destination = TmemSlice::new(0, 64).unwrap().with_index(64, 2).unwrap();
+        let product = TmemOperation::Mma { accumulate: true.into(), left_in_tmem: true };
+        let access = product.with_slice(2, destination).unwrap().with_slice(0, left).unwrap();
+        let mut key = b"ryft-mosaic.gpu.tmem.v1\0\x01\x01\x01slices.v1\0".to_vec();
+        key.extend([0, 0, 1, 32, 0, 0, 0, 0, 0]);
+        key.extend([2, 0, 0, 64, 0, 64, 0, 2, 0]);
+        assert_eq!(GpuOperation::TmemAccess(access).semantic_key(&mut |_| 0), Ok(key));
     }
 
     #[test]
