@@ -111,7 +111,7 @@ use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::{arith, gpu, llvm, memref, nvgpu, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Type, TypeRef, UnknownLocationRef, Value};
 
-use crate::kernels::gpu::lowering::dual::collective::CollectiveBarriers;
+use crate::kernels::gpu::lowering::dual::split_products::SplitProductBarriers;
 use crate::kernels::gpu::lowering::module::{TMA_DESCRIPTOR_BYTES, TmaWindow, memref_type};
 use crate::kernels::gpu::lowering::pipeline::{self, MatrixCopy, Pipeline, PipelineLoad, panel_columns};
 use crate::kernels::gpu::lowering::tmem::{RowOperation, Tmem};
@@ -121,8 +121,8 @@ use crate::kernels::gpu::lowering::{
     Storage, append, element_count, is_whole_reference_transforms, is_whole_slice, shape,
 };
 use crate::kernels::gpu::operations::AtomicOperation;
-use crate::kernels::gpu::scheduling::collectives::{CollectiveStep, REDUCTION_SLAB};
 use crate::kernels::gpu::scheduling::placement::Completion;
+use crate::kernels::gpu::scheduling::split_products::{REDUCTION_SLAB, SplitProductStep};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Launch, Options, Target};
 
@@ -200,8 +200,8 @@ type StoreTransfer<'a, 'c, 't> = (&'a Buffer<'c, 't>, &'a Reference<'c, 't>, Bul
 /// An additive transfer to a global parameter through one tensor map, which every issue of the reduction reuses.
 ///
 /// Three schedules build this type. [`plan_bulk_reduction`] adds a tile already in shared memory, which
-/// [`Lowering::bulk_store`] emits. [`plan_reduction`] and [`plan_collective_reduction`] stream a product out of tensor
-/// memory in slabs, which [`Lowering::reduce_product`] and [`Lowering::reduce_collective_product`] emit.
+/// [`Lowering::bulk_store`] emits. [`plan_reduction`] and [`plan_split_product_reduction`] stream a product out of
+/// tensor memory in slabs, which [`Lowering::reduce_product`] and [`Lowering::reduce_split_product_product`] emit.
 #[derive(Copy, Clone)]
 pub(super) struct Reduction {
     /// Destination index in the kernel call's reference parameter list.
@@ -223,9 +223,9 @@ impl Reduction {
     /// tensor memory product.
     pub(super) const SHARED_BYTES: usize = 2 * Self::SLOT_BYTES;
 
-    /// Shared bytes for [`Lowering::reduce_collective_product`]. Both pairs of warps stage their slabs together, so
+    /// Shared bytes for [`Lowering::reduce_split_product_product`]. Both pairs of warps stage their slabs together, so
     /// this holds two consecutive slabs of 8 KiB.
-    pub(super) const COLLECTIVE_SHARED_BYTES: usize = 2 * REDUCTION_SLAB[0] * REDUCTION_SLAB[1] * size_of::<f32>();
+    pub(super) const SPLIT_PRODUCT_SHARED_BYTES: usize = 2 * REDUCTION_SLAB[0] * REDUCTION_SLAB[1] * size_of::<f32>();
 
     /// Returns the destination parameter and layout for host descriptor initialization.
     pub(super) fn descriptor(self) -> (usize, TmaWindow) {
@@ -275,7 +275,7 @@ impl Plan {
 /// A copy pipeline calls [`begin_pipeline`](Self::begin_pipeline) once, then [`issue_pipeline`](Self::issue_pipeline),
 /// [`wait_pipeline`](Self::wait_pipeline) and [`pipeline_inputs`](Self::pipeline_inputs) in every iteration. Stores to
 /// global memory use [`bulk_store`](Self::bulk_store), [`store_product`](Self::store_product),
-/// [`reduce_product`](Self::reduce_product) or [`reduce_collective_product`](Self::reduce_collective_product).
+/// [`reduce_product`](Self::reduce_product) or [`reduce_split_product_product`](Self::reduce_split_product_product).
 impl<'c, 't> Lowering<'c, 't> {
     /// Records the read of a reference for the synchronization replay if its storage is the destination of an explicit
     /// copy. The function does nothing for other storage. It emits no operations.
@@ -1487,8 +1487,8 @@ impl<'c, 't> Lowering<'c, 't> {
         self.with_participants(block, issuer, |lowering, body| lowering.wait_stores(body, 0, false))
     }
 
-    /// Adds this block's 64 rows of a collective product in tensor memory to a global window. The four reduction warps
-    /// call this function in each block, and only they join its barriers.
+    /// Adds this block's 64 rows of a split-product product in tensor memory to a global window. The four reduction
+    /// warps call this function in each block, and only they join its barriers.
     ///
     /// The function stages the two column halves of the product together. Tensor memory stores the second half below
     /// the first, so each pair of warps has 64 rows at the same tensor memory columns and consecutive shared rows form
@@ -1502,20 +1502,20 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     /// Both slabs go to the same global rows, which start at row zero in the first block and row 64 in the second. The
     /// issuer commits both transfers as one group and waits for their shared reads before the warps refill the slabs.
-    /// The caller waits for the global writes with [`wait_collective_reductions`](Self::wait_collective_reductions)
-    /// after the loop.
+    /// The caller waits for the global writes with
+    /// [`wait_split_product_reductions`](Self::wait_split_product_reductions) after the loop.
     ///
     /// # Parameters
     ///
     ///   - `destination`: Global window with 128 rows and 128 or 256 columns that receives the sum of both blocks.
     ///   - `tensor`: Tensor memory address of the first column of the product.
     ///   - `rank`: Rank of this block in its pair, as a 32-bit integer.
-    ///   - `shared`: Shared byte address of the two slabs, which occupy [`Reduction::COLLECTIVE_SHARED_BYTES`].
+    ///   - `shared`: Shared byte address of the two slabs, which occupy [`Reduction::SPLIT_PRODUCT_SHARED_BYTES`].
     ///   - `issuer`: Predicate that is true only in the thread that issues and waits for the transfers.
     ///   - `steps`: Verified tensor reads, release and paired slab transfers in issue order.
     ///   - `barriers`: Joins and completions that release the tensor columns and protect the shared slabs.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn reduce_collective_product(
+    pub(super) fn reduce_split_product_product(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         reduction: Reduction,
@@ -1524,8 +1524,8 @@ impl<'c, 't> Lowering<'c, 't> {
         rank: KernelValue<'c, 't>,
         shared: KernelValue<'c, 't>,
         issuer: KernelValue<'c, 't>,
-        steps: &[CollectiveStep],
-        barriers: &CollectiveBarriers<'_, 'c, 't>,
+        steps: &[SplitProductStep],
+        barriers: &SplitProductBarriers<'_, 'c, 't>,
     ) -> Result<(), Error> {
         let [rows, columns] = REDUCTION_SLAB;
 
@@ -1537,7 +1537,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let offset = self.slab_offset(block)?;
         let row_base = self.tmem_lane(block, tensor)?;
         let first = self.shared_pointer_at(block, shared)?;
-        let second = self.add_offset(block, shared, Reduction::COLLECTIVE_SHARED_BYTES / 2)?;
+        let second = self.add_offset(block, shared, Reduction::SPLIT_PRODUCT_SHARED_BYTES / 2)?;
         let second = self.shared_pointer_at(block, second)?;
 
         // Each thread loads the columns of two consecutive slabs at a time. As soon as every warp has read the last two
@@ -1546,23 +1546,23 @@ impl<'c, 't> Lowering<'c, 't> {
         let mut loaded = None;
         for &step in steps {
             match step {
-                CollectiveStep::Read(start) => {
+                SplitProductStep::Read(start) => {
                     let floats = self.tmem_load_vector(block, row_base, start, 2 * columns)?;
                     let words = self.tmem_pack_vector(block, floats, DataType::F32, 2 * columns)?;
                     loaded = Some((start, words));
                 }
-                CollectiveStep::Release => {
+                SplitProductStep::Release => {
                     self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
-                    self.join_collective_reductions(block, barriers)?;
+                    self.join_split_product_reductions(block, barriers)?;
                     self.when(block, issuer, |body| self.signal_leader(body, barriers, Completion::Released))?;
                 }
-                CollectiveStep::Reduce(column) => {
+                SplitProductStep::Reduce(column) => {
                     let (start, words) = loaded.unwrap();
                     let offset_in_row = column - start;
-                    self.wait_collective_reductions(block, issuer, true, barriers)?;
+                    self.wait_split_product_reductions(block, issuer, true, barriers)?;
                     self.stage_slab(block, shared, offset, words, offset_in_row..offset_in_row + columns)?;
                     self.fence_async_shared(block)?;
-                    self.join_collective_reductions(block, barriers)?;
+                    self.join_split_product_reductions(block, barriers)?;
                     self.when(block, issuer, |body| {
                         let slabs = [(first, column), (second, column + half)];
                         self.reduce_tile(body, reduction, destination, Some(row), &slabs)?;
@@ -1577,18 +1577,18 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Waits in the issuing thread for every pending transfer of a collective reduction, then joins the four reduction
-    /// warps. The caller sets `reads_only` to `true` to wait for the shared reads before reusing either slab, and to
-    /// `false` to wait for the global writes at loop exit.
-    pub(super) fn wait_collective_reductions(
+    /// Waits in the issuing thread for every pending transfer of a split-product reduction, then joins the four
+    /// reduction warps. The caller sets `reads_only` to `true` to wait for the shared reads before reusing either slab,
+    /// and to `false` to wait for the global writes at loop exit.
+    pub(super) fn wait_split_product_reductions(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         issuer: KernelValue<'c, 't>,
         reads_only: bool,
-        barriers: &CollectiveBarriers<'_, 'c, 't>,
+        barriers: &SplitProductBarriers<'_, 'c, 't>,
     ) -> Result<(), Error> {
         self.when(block, issuer, |body| self.wait_stores(body, 0, reads_only))?;
-        self.join_collective_reductions(block, barriers)
+        self.join_split_product_reductions(block, barriers)
     }
 
     /// Returns the byte offset of the calling thread's row within a swizzle group of a slab that the block stages in
@@ -2332,10 +2332,10 @@ pub(super) fn plan_reduction<Extension: KernelExtension>(
     matrix_reduction(kernel, id, TmaWindow::Swizzled(Reduction::SLAB))
 }
 
-/// Plans the reduction store `id` of a collective product partitioned across two blocks, which
-/// [`Lowering::reduce_collective_product`] emits. Each transfer covers one swizzled slab of 64 rows and 32 columns.
+/// Plans the reduction store `id` of a split-product product partitioned across two blocks, which
+/// [`Lowering::reduce_split_product_product`] emits. Each transfer covers one swizzled slab of 64 rows and 32 columns.
 /// [`None`] has the same meaning as for [`plan_reduction`].
-pub(super) fn plan_collective_reduction<Extension: KernelExtension>(
+pub(super) fn plan_split_product_reduction<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
 ) -> Option<Reduction> {

@@ -44,12 +44,12 @@
 //! The constructor selects the family. Each product schedule replaces the complete entry loop. An ordinary schedule
 //! can assign [warp roles](Schedule::with_rows) within a block or keep the default participants of each instruction.
 //!
-//!   | Constructor         | Order of the work                    | Pins                                        |
-//!   | ------------------- | ------------------------------------ | ------------------------------------------- |
-//!   | [`ordinary`]        | [`ProductGroups`], [`WgmmaGroups`]   | [`SharedOffset`]                            |
-//!   | [`single_block`]    | [`Pipeline`]                         | [`SharedOffset`]                            |
-//!   | [`whole_products`]  | [`IndependentOrder`]                 | [`SharedOffset`], [`TensorColumn`]          |
-//!   | [`split_products`]  | [`CollectiveOrder`], [`MatrixOrder`] | [`CollectivePlacement`], [`PipelineOffset`] |
+//!   | Constructor        | Order of the work                      | Pins                                          |
+//!   | ------------------ | -------------------------------------- | --------------------------------------------- |
+//!   | [`ordinary`]       | [`ProductGroups`], [`WgmmaGroups`]     | [`SharedOffset`]                              |
+//!   | [`single_block`]   | [`SingleBlockProducts`]                | [`SharedOffset`]                              |
+//!   | [`whole_products`] | [`WholeProductOrder`]                  | [`SharedOffset`], [`TensorColumn`]            |
+//!   | [`split_products`] | [`SplitProductOrder`], [`MatrixOrder`] | [`SplitProductPlacement`], [`SplitProductOffset`] |
 //!
 //! [`ordinary`]: Schedule::ordinary
 //! [`single_block`]: Schedule::single_block
@@ -58,47 +58,50 @@
 //!
 //! # Module Map
 //!
-//!   | Module         | Contents                                                                           |
-//!   | -------------- | ---------------------------------------------------------------------------------- |
-//!   | `work`         | [`LoopWork`] and its handles, which name the instructions of one kernel            |
-//!   | `explicit`     | [`Schedule`], the builders of its ordinary choices and their admission             |
-//!   | `groups`       | Order of the products and stores in one ordinary loop                              |
-//!   | `wgmma`        | Commit groups of one Hopper warpgroup product                                      |
-//!   | `pipelines`    | Order and layout of the single-block product schedule                              |
-//!   | `independent`  | Order and layout of the schedule that gives each block whole products              |
-//!   | `collectives`  | Roles, transfers and handoffs of the schedule that divides every product           |
-//!   | `issues`       | Matrix instructions of the collective schedule                                     |
-//!   | `placement`    | Typed offsets, tensor memory columns, warp joins and completion barriers           |
+//!   | Module           | Contents                                                                 |
+//!   | ---------------- | ------------------------------------------------------------------------ |
+//!   | `work`           | [`LoopWork`] and its handles, which name the instructions of one kernel  |
+//!   | `explicit`       | [`Schedule`], the builders of its ordinary choices and their admission   |
+//!   | `groups`         | Order of the products and stores in one ordinary loop                    |
+//!   | `wgmma`          | Commit groups of one Hopper warpgroup product                            |
+//!   | `single_block`   | Order and layout of the single-block product schedule                    |
+//!   | `whole_products` | Order and layout of the schedule that gives each block whole products    |
+//!   | `split_products` | Roles, transfers and handoffs of the schedule that divides every product |
+//!   | `issues`         | Matrix instructions of the split-product schedule                        |
+//!   | `placement`      | Typed offsets, tensor memory columns, warp joins and completion barriers |
 
 use std::num::NonZeroUsize;
 
 use ryft_core::InstructionId;
 
-use crate::kernels::gpu::scheduling::explicit::{Assignment, CollectiveChoices, OrdinaryChoices};
-use crate::kernels::gpu::scheduling::pipelines::PipelineOrder;
+use crate::kernels::gpu::scheduling::explicit::{Assignment, OrdinaryChoices, SplitProductChoices};
+use crate::kernels::gpu::scheduling::single_block::SingleBlockOrder;
+use crate::kernels::gpu::scheduling::split_products::SPLIT_PRODUCT_THREADS;
+use crate::kernels::gpu::scheduling::whole_products::WHOLE_PRODUCT_THREADS;
+use crate::kernels::gpu::{Error, Launch, SPECIALIZED_THREADS};
 
-pub(super) mod collectives;
 pub(super) mod explicit;
-pub(super) mod independent;
-pub(super) mod pipelines;
 pub(super) mod placement;
+pub(super) mod single_block;
+pub(super) mod split_products;
 pub(super) mod wgmma;
+pub(super) mod whole_products;
 pub(super) mod work;
 
 mod groups;
 mod issues;
 
-pub use collectives::{CollectiveOrder, CollectiveStep, CopyWait, ProjectionCopyOrder};
 pub use explicit::{Copies, RowPublication, Schedule, WarpRoles};
 pub use groups::ProductGroups;
-pub use independent::{IndependentBlocks, IndependentOrder};
 pub use issues::{MatrixIssuer, MatrixOrder};
-pub use pipelines::Pipeline;
 pub use placement::{
-    BarrierOffset, CollectivePins, CollectivePlacement, Completion, JoinIndex, PipelineOffset, SharedOffset,
+    BarrierOffset, Completion, JoinIndex, SplitProductOffset, SharedOffset, SplitProductPins, SplitProductPlacement,
     TensorColumn, TensorView, WarpJoin,
 };
+pub use single_block::SingleBlockProducts;
+pub use split_products::{CopyWait, ProjectionCopyOrder, SplitProductOrder, SplitProductStep};
 pub use wgmma::WgmmaGroups;
+pub use whole_products::{WholeProductBlocks, WholeProductOrder};
 pub use work::{
     LoopWork, WorkCarry, WorkLoad, WorkLoop, WorkProduct, WorkRegion, WorkRow, WorkStore, WorkUpdate, WorkValue,
 };
@@ -136,31 +139,31 @@ impl LoopSchedule {
     pub(super) fn ordinary_choices(&self) -> Option<&OrdinaryChoices> {
         match self.assignment()? {
             Assignment::Ordinary(choices) => Some(choices),
-            Assignment::Pipeline(_) | Assignment::Independent(_) | Assignment::Collective(_) => None,
+            Assignment::SingleBlock(_) | Assignment::WholeProducts(_) | Assignment::SplitProducts(_) => None,
         }
     }
 
-    /// Returns the choices of an explicit collective.
-    pub(super) fn collective_choices(&self) -> Option<&CollectiveChoices> {
+    /// Returns the choices of an explicit split-product schedule.
+    pub(super) fn split_product_choices(&self) -> Option<&SplitProductChoices> {
         match self.assignment()? {
-            Assignment::Collective(choices) => Some(choices),
-            Assignment::Ordinary(_) | Assignment::Pipeline(_) | Assignment::Independent(_) => None,
+            Assignment::SplitProducts(choices) => Some(choices),
+            Assignment::Ordinary(_) | Assignment::SingleBlock(_) | Assignment::WholeProducts(_) => None,
         }
     }
 
     /// Returns the requested order of both blocks of an independent product loop.
-    fn independent_order(&self) -> Option<&IndependentOrder> {
+    fn whole_product_order(&self) -> Option<&WholeProductOrder> {
         match self.assignment()? {
-            Assignment::Independent(order) => Some(order),
-            Assignment::Ordinary(_) | Assignment::Pipeline(_) | Assignment::Collective(_) => None,
+            Assignment::WholeProducts(order) => Some(order),
+            Assignment::Ordinary(_) | Assignment::SingleBlock(_) | Assignment::SplitProducts(_) => None,
         }
     }
 
     /// Returns the requested issue order of a single-block product loop.
-    pub(super) fn pipeline_order(&self, id: InstructionId) -> Option<PipelineOrder> {
+    pub(super) fn single_block_order(&self, id: InstructionId) -> Option<SingleBlockOrder> {
         match self.assignment()? {
-            Assignment::Pipeline(orders) => orders.get(&id).copied(),
-            Assignment::Ordinary(_) | Assignment::Independent(_) | Assignment::Collective(_) => None,
+            Assignment::SingleBlock(orders) => orders.get(&id).copied(),
+            Assignment::Ordinary(_) | Assignment::WholeProducts(_) | Assignment::SplitProducts(_) => None,
         }
     }
 
@@ -207,6 +210,17 @@ pub enum ProductSchedule {
     SplitProducts,
 }
 
+impl ProductSchedule {
+    /// Derives the launch from the participating warps of the current implementation.
+    pub(crate) fn launch(self) -> Result<Launch, Error> {
+        match self {
+            Self::SingleBlock => Launch::new(SPECIALIZED_THREADS),
+            Self::WholeProducts => Launch::new(WHOLE_PRODUCT_THREADS)?.with_blocks_per_cluster(2),
+            Self::SplitProducts => Launch::new(SPLIT_PRODUCT_THREADS)?.with_blocks_per_cluster(2),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -220,10 +234,10 @@ mod tests {
         LoopWork::new(&projection_definition::<1, 32, 1>(32, 32).verify().unwrap()).unwrap()
     }
 
-    /// Requests the library order of a collective for the loop of [`projection_work`].
-    fn collective(work: &LoopWork) -> Schedule {
+    /// Requests the library order of a split-product schedule for the loop of [`projection_work`].
+    fn split_products(work: &LoopWork) -> Schedule {
         let step = work.entry().only_loop().unwrap();
-        Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap()
+        Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap()
     }
 
     /// Requests a single-block pipeline that issues the projection before the update.
@@ -246,7 +260,7 @@ mod tests {
         assert_eq!(LoopSchedule::Products(ProductSchedule::SplitProducts).description(), "Products(SplitProducts)");
         assert_eq!(LoopSchedule::from(Schedule::ordinary(&work)).description(), "Explicit(Ordinary)");
         assert_eq!(LoopSchedule::from(pipeline(&work)).description(), "Explicit(Products(SingleBlock))");
-        assert_eq!(LoopSchedule::from(collective(&work)).description(), "Explicit(Products(SplitProducts))");
+        assert_eq!(LoopSchedule::from(split_products(&work)).description(), "Explicit(Products(SplitProducts))");
     }
 
     #[test]
@@ -255,21 +269,21 @@ mod tests {
         assert_eq!(LoopSchedule::Auto.ordinary_choices(), None);
         assert_eq!(LoopSchedule::Ordinary.ordinary_choices(), None);
         assert_eq!(LoopSchedule::from(pipeline(&work)).ordinary_choices(), None);
-        assert_eq!(LoopSchedule::from(collective(&work)).ordinary_choices(), None);
+        assert_eq!(LoopSchedule::from(split_products(&work)).ordinary_choices(), None);
         assert_eq!(LoopSchedule::from(Schedule::ordinary(&work)).ordinary_choices(), Some(&OrdinaryChoices::default()));
     }
 
     #[test]
-    fn test_loop_schedule_collective_choices() {
+    fn test_loop_schedule_split_product_choices() {
         let work = projection_work();
-        assert_eq!(LoopSchedule::Products(ProductSchedule::SplitProducts).collective_choices(), None);
-        assert_eq!(LoopSchedule::from(Schedule::ordinary(&work)).collective_choices(), None);
-        assert_eq!(LoopSchedule::from(pipeline(&work)).collective_choices(), None);
+        assert_eq!(LoopSchedule::Products(ProductSchedule::SplitProducts).split_product_choices(), None);
+        assert_eq!(LoopSchedule::from(Schedule::ordinary(&work)).split_product_choices(), None);
+        assert_eq!(LoopSchedule::from(pipeline(&work)).split_product_choices(), None);
 
-        let requested = LoopSchedule::from(collective(&work));
-        let choices = requested.collective_choices().unwrap();
+        let requested = LoopSchedule::from(split_products(&work));
+        let choices = requested.split_product_choices().unwrap();
         assert_eq!(choices.publication(), RowPublication::Together);
-        assert_eq!(choices.placement(), CollectivePlacement::default());
+        assert_eq!(choices.placement(), SplitProductPlacement::default());
         assert!(choices.verify());
         assert_eq!(choices.order(), None);
         assert_eq!(choices.matrix_order(), None);
@@ -278,27 +292,27 @@ mod tests {
     }
 
     #[test]
-    fn test_loop_schedule_independent_order() {
+    fn test_loop_schedule_whole_product_order() {
         let work = projection_work();
-        assert_eq!(LoopSchedule::Products(ProductSchedule::WholeProducts).independent_order(), None);
-        assert_eq!(LoopSchedule::from(Schedule::ordinary(&work)).independent_order(), None);
-        assert_eq!(LoopSchedule::from(pipeline(&work)).independent_order(), None);
-        assert_eq!(LoopSchedule::from(collective(&work)).independent_order(), None);
+        assert_eq!(LoopSchedule::Products(ProductSchedule::WholeProducts).whole_product_order(), None);
+        assert_eq!(LoopSchedule::from(Schedule::ordinary(&work)).whole_product_order(), None);
+        assert_eq!(LoopSchedule::from(pipeline(&work)).whole_product_order(), None);
+        assert_eq!(LoopSchedule::from(split_products(&work)).whole_product_order(), None);
     }
 
     #[test]
-    fn test_loop_schedule_pipeline_order() {
+    fn test_loop_schedule_single_block_order() {
         let work = projection_work();
         let step = work.entry().only_loop().unwrap();
         let product = step.body().product(0).unwrap();
-        assert_eq!(LoopSchedule::Products(ProductSchedule::SingleBlock).pipeline_order(step.instruction()), None);
-        assert_eq!(LoopSchedule::from(Schedule::ordinary(&work)).pipeline_order(step.instruction()), None);
-        assert_eq!(LoopSchedule::from(collective(&work)).pipeline_order(step.instruction()), None);
+        assert_eq!(LoopSchedule::Products(ProductSchedule::SingleBlock).single_block_order(step.instruction()), None);
+        assert_eq!(LoopSchedule::from(Schedule::ordinary(&work)).single_block_order(step.instruction()), None);
+        assert_eq!(LoopSchedule::from(split_products(&work)).single_block_order(step.instruction()), None);
 
         // The request records one order for each loop and none for the instructions inside it.
         let requested = LoopSchedule::from(pipeline(&work));
-        assert!(requested.pipeline_order(step.instruction()).is_some());
-        assert_eq!(requested.pipeline_order(product.instruction()), None);
+        assert!(requested.single_block_order(step.instruction()).is_some());
+        assert_eq!(requested.single_block_order(product.instruction()), None);
     }
 
     #[test]
@@ -311,7 +325,7 @@ mod tests {
         assert_eq!(requested.copy_stages(step.instruction()), NonZeroUsize::new(2));
         assert_eq!(requested.copy_stages(load.instruction()), None);
         assert_eq!(LoopSchedule::Ordinary.copy_stages(step.instruction()), None);
-        assert_eq!(LoopSchedule::from(collective(&work)).copy_stages(step.instruction()), None);
+        assert_eq!(LoopSchedule::from(split_products(&work)).copy_stages(step.instruction()), None);
     }
 
     #[test]

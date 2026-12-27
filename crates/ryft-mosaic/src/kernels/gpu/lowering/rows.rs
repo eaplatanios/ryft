@@ -26,7 +26,7 @@
 //! [`Lowering::compute_rows`] holds complete rows in registers. [`Lowering::publish_product_rows`] instead works on
 //! one strip at a time. It reads the [`STRIP`] columns of strip `s0` from both projections, computes and stores the
 //! matching columns of its results, and only then reads `s1`. A thread therefore never holds both complete rows.
-//! The collective schedule divides the rows differently, as [`Lowering::publish_collective_rows`] illustrates.
+//! The split-product schedule divides the rows differently, as [`Lowering::publish_split_product_rows`] illustrates.
 //!
 //! # Planning
 //!
@@ -54,11 +54,11 @@
 //!
 //! # Emission
 //!
-//!   | Function                              | Schedule                      | Results                             |
-//!   | ------------------------------------- | ----------------------------- | ----------------------------------- |
-//!   | [`Lowering::compute_rows`]            | Product pipeline in one block | Registers that the caller stores    |
-//!   | [`Lowering::publish_product_rows`]    | Independent dual products     | Three `BF16` tiles in shared memory |
-//!   | [`Lowering::publish_collective_rows`] | Collective dual products      | Three half tiles in shared memory   |
+//!   | Function                                 | Schedule                      | Results                             |
+//!   | ---------------------------------------- | ----------------------------- | ----------------------------------- |
+//!   | [`Lowering::compute_rows`]               | Product pipeline in one block | Registers that the caller stores    |
+//!   | [`Lowering::publish_product_rows`]       | Whole-product schedule        | Three `BF16` tiles in shared memory |
+//!   | [`Lowering::publish_split_product_rows`] | Split-product dual products   | Three half tiles in shared memory   |
 //!
 //! All three load the staged inputs, load the projections and evaluate the instructions. None of them makes its results
 //! visible to other threads at the end. The caller fences the stores and then signals or joins the consumers.
@@ -85,7 +85,7 @@ use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::arrays::{
     element_bits, integer_predicate, is_pointwise, one_bits, reduction_identity, splat,
 };
-use crate::kernels::gpu::lowering::dual::collective::CollectiveBarriers;
+use crate::kernels::gpu::lowering::dual::split_products::SplitProductBarriers;
 use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::pipeline::MATRIX_COLUMNS;
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, append, shape};
@@ -99,7 +99,7 @@ const STRIP: usize = 16;
 ///
 /// Planning builds an instance with [`Rows::new`] for each loop that a product pipeline or a pair of dual products
 /// replaces. Emission passes it back to [`Lowering::compute_rows`], [`Lowering::publish_product_rows`] or
-/// [`Lowering::publish_collective_rows`] together with the same loop body. Every [`AtomId`] refers to that body.
+/// [`Lowering::publish_split_product_rows`] together with the same loop body. Every [`AtomId`] refers to that body.
 pub(super) struct Rows {
     /// Number of elements that each thread needs of each body atom, indexed by atom. Zero skips the atom, one selects a
     /// scalar, and any other value is the number of columns of a complete row.
@@ -464,7 +464,7 @@ impl Rows {
 
     /// Returns whether the second stored tile needs the first projection but not the second one.
     ///
-    /// The collective schedule then publishes the second tile as soon as the first projection completes, and the
+    /// The split-product schedule then publishes the second tile as soon as the first projection completes, and the
     /// product that reads the tile can start while the second projection is still in flight. Otherwise the threads wait
     /// for both projections before they compute either tile. The answer includes the inputs of every selection
     /// predicate, so the first projection suffices even on partial tiles, where the fallback evaluates the predicate.
@@ -751,7 +751,7 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Computes this block's half of the two transformed tiles of the collective schedule and writes it to shared
+    /// Computes this block's half of the two transformed tiles of the split-product schedule and writes it to shared
     /// memory.
     ///
     /// Each block of the cluster holds 64 rows of both projections and calls this function on the 256 threads of warps
@@ -798,7 +798,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///     The stored tiles are then `F32` and this function quantizes them.
     ///   - `barriers`: Joins and completion barriers for early publication and the second projection.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn publish_collective_rows<Extension: KernelExtension>(
+    pub(super) fn publish_split_product_rows<Extension: KernelExtension>(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
@@ -811,7 +811,7 @@ impl<'c, 't> Lowering<'c, 't> {
         exchange: KernelValue<'c, 't>,
         early: Option<KernelValue<'c, 't>>,
         scales: Option<[KernelValue<'c, 't>; 3]>,
-        barriers: &CollectiveBarriers<'_, 'c, 't>,
+        barriers: &SplitProductBarriers<'_, 'c, 't>,
     ) -> Result<(), Error> {
         let data_type = body.atoms()[rows.stores[0].index()].r#type().as_array_type().unwrap().data_type();
         debug_assert!(rows.supports_strips(body, data_type));
@@ -930,11 +930,11 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             publish(block, &initial)?;
-            self.join_collective_rows(block, barriers, Some(nvvm::SharedSpace::Cta))?;
+            self.join_split_product_rows(block, barriers, Some(nvvm::SharedSpace::Cta))?;
             let zero = self.index(block, 0)?;
             let leader = append(block, arith::cmpi(self.thread, zero, IntegerComparisonPredicate::Equal, location)?)?;
             self.when(block, leader, |block| self.signal_leader(block, barriers, Completion::Transformed))?;
-            self.acquire_collective_product(block, barriers, Completion::Projected(1), phase)?;
+            self.acquire_split_product_product(block, barriers, Completion::Projected(1), phase)?;
         }
 
         publish(block, &widths)

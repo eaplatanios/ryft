@@ -15,7 +15,7 @@ use std::cell::OnceCell;
 use ryft_core::{ArrayIrOperation, ArrayMemberType, ArrayOperation, AtomId, DataType, InstructionId, Typed};
 use ryft_kernels::{KernelExtension, KernelOperation, KernelProducers, VerifiedKernel};
 
-use crate::kernels::gpu::lowering::memory::{Reduction, plan_collective_reduction, plan_reduction};
+use crate::kernels::gpu::lowering::memory::{Reduction, plan_reduction, plan_split_product_reduction};
 use crate::kernels::gpu::lowering::tiles::transpose_input;
 use crate::kernels::gpu::lowering::validation::read_only;
 use crate::kernels::gpu::operations::GpuOperation;
@@ -74,7 +74,7 @@ impl<'a> ProductLoop<'a> {
     ///   - `kernel`: Kernel that contains the loop.
     ///   - `id`: Loop to match, which must be an instruction of `kernel`.
     ///   - `counter`: Position of the iteration counter in the loop state.
-    ///   - `collective`: Whether both blocks issue each product together, which also permits block-scaled products.
+    ///   - `split_products`: Whether both blocks issue each product together, which also permits block-scaled products.
     ///   - `producers`: Index of the body's producers. Only loops with five products need this index.
     ///
     /// # Errors
@@ -85,7 +85,7 @@ impl<'a> ProductLoop<'a> {
         kernel: &VerifiedKernel<'_, Extension>,
         id: InstructionId,
         counter: usize,
-        collective: bool,
+        split_products: bool,
         producers: &'a OnceCell<KernelProducers>,
     ) -> Result<Self, (InstructionId, &'static str)> {
         let program = kernel.definition().body();
@@ -105,7 +105,7 @@ impl<'a> ProductLoop<'a> {
                 KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_))) => {
                     products.push(instruction)
                 }
-                KernelOperation::Extension(extension) if collective => match extension.clone().into() {
+                KernelOperation::Extension(extension) if split_products => match extension.clone().into() {
                     GpuOperation::BlockScaledMatmul => {
                         scaled += 1;
                         products.push(instruction);
@@ -124,7 +124,7 @@ impl<'a> ProductLoop<'a> {
 
         let store = store.ok_or((id, "requires one tile reduction"))?;
         let destination =
-            if collective { plan_collective_reduction(kernel, store) } else { plan_reduction(kernel, store) };
+            if split_products { plan_split_product_reduction(kernel, store) } else { plan_reduction(kernel, store) };
         let destination = destination.ok_or((store, "requires a complete, aligned `F32` tile reduction"))?;
 
         let producers = producers.get_or_init(|| kernel.producers(body.id()).unwrap());
@@ -163,7 +163,7 @@ impl<'a> ProductLoop<'a> {
         let reduction = product(output).ok_or(unsupported)?;
         let first = transpose_input(body, rows(reduction)?).ok_or(unsupported)?;
         let shape = array(output).and_then(|r#type| r#type.static_dimensions());
-        let channels = match (collective, shape.as_deref()) {
+        let channels = match (split_products, shape.as_deref()) {
             (_, Some([128, 128])) if scaled != 5 => 128,
             (_, Some([128, 256])) => 256,
             (true, Some([128, 512])) => 512,
@@ -199,7 +199,7 @@ impl<'a> ProductLoop<'a> {
         products.retain(|product| ![a.product, b.product, reduction].contains(product));
         let &[x, y] = products.as_slice() else { return Err(unsupported) };
         let mut projections = [x, y];
-        let narrow = collective && array(a.rows).ok_or(unsupported)?.data_type() == DataType::F8E4M3FN;
+        let narrow = split_products && array(a.rows).ok_or(unsupported)?.data_type() == DataType::F8E4M3FN;
         if scaled == 5 || narrow {
             if projections.iter().any(|id| !is_matrix(instructions[id.index()].outputs()[0], [128, 128])) {
                 return Err(unsupported);
@@ -295,13 +295,13 @@ mod tests {
     use crate::kernels::gpu::lowering::dual::scaled::tests::scaled_definition;
     use crate::kernels::gpu::lowering::dual::tests::{cluster_options, target};
     use crate::kernels::gpu::operations::GpuOperation;
-    use crate::kernels::gpu::scheduling::collectives::COLLECTIVE_THREADS;
+    use crate::kernels::gpu::scheduling::split_products::SPLIT_PRODUCT_THREADS;
     use crate::kernels::gpu::scheduling::{LoopSchedule, ProductSchedule};
 
     #[test]
     fn test_product_loop_new() {
         let target = target();
-        let options = cluster_options(COLLECTIVE_THREADS)
+        let options = cluster_options(SPLIT_PRODUCT_THREADS)
             .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
 

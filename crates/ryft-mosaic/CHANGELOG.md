@@ -55,10 +55,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   A single addition to an entire `U32` parameter can use an asynchronous bulk reduction.
 - Added bulk `F32` tile reductions with `reduce_sum` and a relaxed element-wise fallback for partial tiles. The compiler
   report identifies each atomic update or reduction that uses a bulk transfer outside the paired product schedules.
-  Two-block schedules share projections between two tensor memory accumulators and a reduction, including collective
-  products with up to 512 channels. The collective schedule accepts `BF16` products, `BF16` or `F8E4M3FN` projections
+  Two-block schedules share projections between two tensor memory accumulators and a reduction, including split
+  products with up to 512 channels. The split-product schedule accepts `BF16` products, `BF16` or `F8E4M3FN` projections
   with `F8E4M3FN` updates, and `MXFP8` or `NVFP4` projections with `MXFP8` updates.
-- Added ordinary `F8E4M3FN` updates after a block-scaled projection. Collective projections and sums also support an
+- Added ordinary `F8E4M3FN` updates after a block-scaled projection. Split-product projections and sums also support an
   `F8E4M3FN` left-hand side input with an `F8E5M2` right-hand side input.
 - Added `Target::with_ptx_version` to enable native `F32` atomic addition with subnormal support on compatible targets.
 - Added `Mma::Warp` to multiply `BF16` matrices with `F32` accumulation in 16 × 8 warp fragments. Portable products can
@@ -115,7 +115,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added `GpuOperation::WarpMma` for warp products with an initial `F32` accumulator and host interpretation of GPU
   operations, including tensor memory products.
 - Added `Compiler::interpret` to check admission before host replay. It rejects unchecked native code, unsafe register
-  redistribution and collective orders that skip verification.
+  redistribution and split-product orders that skip verification.
 - Added `trace_event` to record event IDs and device timestamps in bounded per-program windows. The count reports
   overflow without overwriting earlier records.
 - Added a PyTorch example that imports contiguous CUDA tensors, checks alignment and aliasing, and runs a compiled

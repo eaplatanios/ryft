@@ -159,9 +159,9 @@ impl Plan {
             EntrySchedule::Dual(products) => {
                 let offset = self.shared_memory.offsets[self.pipeline_barriers.unwrap()];
                 report = report.with_setting("product_placement", KernelSetting::Applied(products.placement(offset)));
-                let family = if products.is_collective() {
+                let family = if products.is_split_products() {
                     let status = if products.verifies_protocol() { "verified" } else { "unverified" };
-                    report = report.with_setting("collective_protocol", KernelSetting::Applied(status.into()));
+                    report = report.with_setting("split_product_protocol", KernelSetting::Applied(status.into()));
                     "split_products"
                 } else {
                     "whole_products"

@@ -1,4 +1,4 @@
-//! Checks the collective schedule before any MLIR construction.
+//! Checks the split-product schedule before any MLIR construction.
 //!
 //! One vertex is an action of a role or an asynchronous completion. Edges follow program order within a role, from
 //! each issue to its completion and from all arrivals of one generation to each of its waits. The order in which the
@@ -23,16 +23,16 @@
 use std::ops::Range;
 
 use crate::kernels::gpu::Error;
-use crate::kernels::gpu::lowering::dual::collective::Protocol;
 use crate::kernels::gpu::lowering::dual::scaled::ScaledSources;
+use crate::kernels::gpu::lowering::dual::split_products::Protocol;
 use crate::kernels::gpu::lowering::dual::{DualProducts, Sources, TILE_BYTES};
 use crate::kernels::gpu::lowering::memory::Reduction;
 use crate::kernels::gpu::lowering::scaled::Tile;
 use crate::kernels::gpu::lowering::tmem::scale_width;
-use crate::kernels::gpu::scheduling::collectives::{CollectiveStep, CopyWait, Issue, Layout, REDUCTION_SLAB};
 use crate::kernels::gpu::scheduling::placement::{
     Completion, GROUP_COLUMNS, PROJECTION_COLUMNS, REDUCTION_COLUMN, SIGNALS, SUM_COLUMNS, TENSOR_COLUMNS,
 };
+use crate::kernels::gpu::scheduling::split_products::{CopyWait, Issue, Layout, REDUCTION_SLAB, SplitProductStep};
 use crate::kernels::gpu::synchronization::{MAXIMUM_EVENTS, SynchronizationError};
 
 impl Protocol {
@@ -101,8 +101,8 @@ impl Protocol {
     /// Lists the actions of all roles in both blocks for the first `count` iterations and the final drain.
     fn graph(&self, products: &DualProducts, count: usize) -> Graph {
         let layout = match &products.sources {
-            Sources::Collective(inputs) => Some(inputs.layout()),
-            Sources::Independent { .. } | Sources::Scaled(_) => None,
+            Sources::SplitProducts(inputs) => Some(inputs.layout()),
+            Sources::WholeProducts { .. } | Sources::Scaled(_) => None,
         };
         let layout = layout.as_ref();
 
@@ -310,37 +310,37 @@ impl Protocol {
             // With early publication, `Z` and its projection belong to the first of two passes.
             let mut early = self.publishes_early();
             for &step in self.row_steps() {
-                if let CollectiveStep::Acquire(signal) = step {
+                if let SplitProductStep::Acquire(signal) = step {
                     graph.wait(role, generation, rank, CopyWait::Current(signal));
                     continue;
                 }
 
                 let node = graph.step(role, generation);
                 match step {
-                    CollectiveStep::PackProjections => {
+                    SplitProductStep::PackProjections => {
                         for [_, tile] in packed.unwrap().tiles(true) {
                             graph.write(node, node, rank, Storage::data(base, tile));
                             graph.write(node, node, rank, Storage::scales(base, tile));
                         }
                     }
-                    CollectiveStep::StageRows => {
+                    SplitProductStep::StageRows => {
                         if !graph.rows.is_empty() {
                             graph.write(node, node, rank, Storage::shared(graph.rows.start, graph.rows.len()));
                         }
                     }
-                    CollectiveStep::PackUpdates => {
+                    SplitProductStep::PackUpdates => {
                         for [_, tile] in packed.unwrap().tiles(false).take(SUM_COLUMNS.len()) {
                             graph.write(node, node, rank, Storage::data(base, tile));
                             graph.write(node, node, rank, Storage::scales(base, tile));
                         }
                     }
-                    CollectiveStep::PublishRows if early => {
+                    SplitProductStep::PublishRows if early => {
                         early = false;
                         let rows = layout.unwrap().transformed(1);
                         graph.read(node, node, rank, Storage::tensor(PROJECTION_COLUMNS[0], 64));
                         graph.write(node, node, rank, Storage::shared(rows.start, rows.len()));
                     }
-                    CollectiveStep::PublishRows => {
+                    SplitProductStep::PublishRows => {
                         if !graph.rows.is_empty() {
                             graph.read(node, node, rank, Storage::shared(graph.rows.start, graph.rows.len()));
                         }
@@ -379,7 +379,7 @@ impl Protocol {
 
                         graph.write(node, node, rank, Storage::shared(offset, quadrant.len()));
                     }
-                    CollectiveStep::Exchange => {
+                    SplitProductStep::Exchange => {
                         let layout = layout.unwrap();
                         let peer = 1 - rank;
                         let end = graph.completion(node);
@@ -391,7 +391,7 @@ impl Protocol {
                         graph.arrive(end, peer, Completion::Received, 1);
                         graph.wait(role, generation, rank, CopyWait::Current(Completion::Received));
                     }
-                    CollectiveStep::Arrive(signal) => graph.arrive(node, 0, signal, 1),
+                    SplitProductStep::Arrive(signal) => graph.arrive(node, 0, signal, 1),
                     _ => unreachable!(),
                 }
             }
@@ -403,7 +403,7 @@ impl Protocol {
     fn reductions(&self, graph: &mut Graph, rank: usize) {
         let role = Role::Reduction(rank);
         let steps = self.reduction_steps();
-        let bytes = Reduction::COLLECTIVE_SHARED_BYTES;
+        let bytes = Reduction::SPLIT_PRODUCT_SHARED_BYTES;
         let offset = graph.rows.start - bytes;
         let mut pending = None;
         let mut writes = Vec::new();
@@ -412,16 +412,16 @@ impl Protocol {
             let mut read = None;
             for &step in steps {
                 match step {
-                    CollectiveStep::Read(first) => {
+                    SplitProductStep::Read(first) => {
                         let columns = 2 * REDUCTION_SLAB[1];
                         let start = graph.step(role, generation);
                         graph.read(start, start, rank, Storage::tensor(REDUCTION_COLUMN + first, columns));
                         read = Some(start);
                     }
-                    CollectiveStep::Release => {
+                    SplitProductStep::Release => {
                         graph.arrive(read.unwrap(), 0, Completion::Released, 1);
                     }
-                    CollectiveStep::Reduce(_) => {
+                    SplitProductStep::Reduce(_) => {
                         let stage = graph.step(role, generation);
                         if let Some(end) = pending {
                             graph.order(end, stage);
@@ -740,7 +740,7 @@ impl Graph {
     /// added for conflicts. In particular, a missing wait cannot turn into a valid schedule by visiting the writer
     /// before the reader.
     fn validate(mut self, protocol: &Protocol, products: &DualProducts, summarize: bool) -> Result<Vec<bool>, Error> {
-        let invalid = |reason: String| Error::Invalid { message: format!("collective loop {reason}") };
+        let invalid = |reason: String| Error::Invalid { message: format!("split-product loop {reason}") };
         for (generation, blocks) in self.phases.iter().enumerate() {
             for (rank, signals) in blocks.iter().enumerate() {
                 for (slot, phase) in signals.iter().enumerate() {
@@ -963,8 +963,8 @@ mod tests {
     };
     use crate::kernels::gpu::lowering::tests::{Site, thread_sites};
     use crate::kernels::gpu::lowering::{EntrySchedule, Plan};
-    use crate::kernels::gpu::scheduling::collectives::COLLECTIVE_THREADS;
-    use crate::kernels::gpu::scheduling::collectives::tests::{drain_mut, issues_mut, replace_first_panel};
+    use crate::kernels::gpu::scheduling::split_products::SPLIT_PRODUCT_THREADS;
+    use crate::kernels::gpu::scheduling::split_products::tests::{drain_mut, issues_mut, replace_first_panel};
     use crate::kernels::gpu::scheduling::{LoopSchedule, ProductSchedule};
     use crate::kernels::gpu::tests::{named_operations, operations};
     use crate::kernels::gpu::{Compiler, GpuOperation};
@@ -977,7 +977,7 @@ mod tests {
         let protocol = products.protocol.as_ref().unwrap();
         let placement = &products.placement;
         let layout = match &products.sources {
-            Sources::Collective(inputs) => Some(inputs.layout()),
+            Sources::SplitProducts(inputs) => Some(inputs.layout()),
             _ => None,
         };
         let other = |name: &str| Site::Other(name.to_owned());
@@ -1006,12 +1006,14 @@ mod tests {
             for generation in 0..count {
                 for &step in protocol.row_steps() {
                     match step {
-                        CollectiveStep::PackProjections if thread < 128 => sites.push(Site::Publish(SharedSpace::Cta)),
-                        CollectiveStep::StageRows => sites.push(join(row_join, 256)),
-                        CollectiveStep::Acquire(signal) => {
+                        SplitProductStep::PackProjections if thread < 128 => {
+                            sites.push(Site::Publish(SharedSpace::Cta))
+                        }
+                        SplitProductStep::StageRows => sites.push(join(row_join, 256)),
+                        SplitProductStep::Acquire(signal) => {
                             sites.extend([wait(signal, generation), Site::Fence(Tcgen05FenceKind::After)]);
                         }
-                        CollectiveStep::PublishRows => {
+                        SplitProductStep::PublishRows => {
                             let space = if layout.is_some() { SharedSpace::Cta } else { SharedSpace::Cluster };
                             sites.extend([
                                 Site::Fence(Tcgen05FenceKind::Before),
@@ -1019,7 +1021,7 @@ mod tests {
                                 join(row_join, 256),
                             ]);
                         }
-                        CollectiveStep::Exchange if thread == 0 => {
+                        SplitProductStep::Exchange if thread == 0 => {
                             let layout = layout.as_ref().unwrap();
                             let [source, destination] = [1 - rank, rank].map(|rank| layout.quadrant(rank));
                             let bytes = source.len();
@@ -1036,7 +1038,7 @@ mod tests {
                                 wait(Completion::Received, generation),
                             ]);
                         }
-                        CollectiveStep::Arrive(signal) if thread == 0 => {
+                        SplitProductStep::Arrive(signal) if thread == 0 => {
                             sites.push(Site::Arrive { barrier: [0, signal.index()] });
                         }
                         _ => {}
@@ -1049,13 +1051,13 @@ mod tests {
                 sites.extend([wait(Completion::Reduced, generation), Site::Fence(Tcgen05FenceKind::After)]);
                 for &step in protocol.reduction_steps() {
                     match step {
-                        CollectiveStep::Release => {
+                        SplitProductStep::Release => {
                             sites.extend([Site::Fence(Tcgen05FenceKind::Before), join(reduction_join, 128)]);
                             if issuer {
                                 sites.push(Site::Arrive { barrier: [0, Completion::Released.index()] });
                             }
                         }
-                        CollectiveStep::Reduce(_) => {
+                        SplitProductStep::Reduce(_) => {
                             if issuer {
                                 sites.push(Site::WaitStores { reads_only: true });
                             }
@@ -1166,11 +1168,11 @@ mod tests {
     ) {
         let kernel = definition.verify().unwrap();
         let target = target();
-        let options = cluster_options(COLLECTIVE_THREADS)
+        let options = cluster_options(SPLIT_PRODUCT_THREADS)
             .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
         let schedule = KernelSchedule::new();
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
-        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected collective products") };
+        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split-product products") };
 
         let context = Context::new();
         let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
@@ -1213,16 +1215,16 @@ mod tests {
         }
     }
 
-    /// Builds the actual collective so that a mutation changes a site the emitter consumes.
-    fn collective<Extension: KernelExtension + Into<GpuOperation>>(
+    /// Builds the actual protocol so that a mutation changes a site the emitter consumes.
+    fn split_products<Extension: KernelExtension + Into<GpuOperation>>(
         definition: KernelDefinition<Extension>,
     ) -> Box<DualProducts> {
         let kernel = definition.verify().unwrap();
-        let options = cluster_options(COLLECTIVE_THREADS)
+        let options = cluster_options(SPLIT_PRODUCT_THREADS)
             .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
-        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected collective products") };
+        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split-product products") };
         products
     }
 
@@ -1238,7 +1240,7 @@ mod tests {
 
     #[test]
     fn test_protocol_validate() {
-        let products = collective(project_definition::<256>());
+        let products = split_products(project_definition::<256>());
         let protocol = products.protocol.as_ref().unwrap();
         assert!(protocol.publishes_early());
         assert!(protocol.split());
@@ -1261,14 +1263,14 @@ mod tests {
         assert_eq!(
             protocol.row_steps(),
             [
-                CollectiveStep::StageRows,
-                CollectiveStep::Acquire(Completion::Projected(0)),
-                CollectiveStep::PublishRows,
-                CollectiveStep::Arrive(Completion::Transformed),
-                CollectiveStep::Acquire(Completion::Projected(1)),
-                CollectiveStep::PublishRows,
-                CollectiveStep::Exchange,
-                CollectiveStep::Arrive(Completion::Ready),
+                SplitProductStep::StageRows,
+                SplitProductStep::Acquire(Completion::Projected(0)),
+                SplitProductStep::PublishRows,
+                SplitProductStep::Arrive(Completion::Transformed),
+                SplitProductStep::Acquire(Completion::Projected(1)),
+                SplitProductStep::PublishRows,
+                SplitProductStep::Exchange,
+                SplitProductStep::Arrive(Completion::Ready),
             ],
         );
         for bound in [0, i32::MAX as usize] {
@@ -1282,11 +1284,11 @@ mod tests {
 
         // The boundary also repeats for the other widths and for block-scaled products.
         for products in [
-            collective(project_definition::<128>()),
-            collective(project_definition::<512>()),
-            collective(mixed_definition()),
-            collective(scaled_projection_definition()),
-            collective(scaled_definition::<0>()),
+            split_products(project_definition::<128>()),
+            split_products(project_definition::<512>()),
+            split_products(mixed_definition()),
+            split_products(scaled_projection_definition()),
+            split_products(scaled_definition::<0>()),
         ] {
             products.protocol.as_ref().unwrap().validate(&products, i32::MAX as usize, true).unwrap();
         }
@@ -1294,7 +1296,7 @@ mod tests {
 
     #[test]
     fn test_protocol_validate_arrivals() {
-        let products = collective(project_definition::<256>());
+        let products = split_products(project_definition::<256>());
         let mut protocol = products.protocol.as_ref().unwrap().clone();
         let first = protocol.projections()[0];
         replace_first_panel(&mut protocol, first.matrix(), first.bytes() - 16);
@@ -1311,7 +1313,7 @@ mod tests {
         ready.arrivals -= 1;
         ready.producers.pop().unwrap();
         let error = graph.validate(protocol, &products, false).unwrap_err();
-        let expected = "collective loop has 1 arrivals on block 0 barrier 13 generation 0, expected 2";
+        let expected = "split-product loop has 1 arrivals on block 0 barrier 13 generation 0, expected 2";
         assert!(matches!(error, Error::Invalid { message } if message == expected));
 
         // Drop or repeat the commit of the reduction.
@@ -1322,14 +1324,14 @@ mod tests {
             issues.extend(std::iter::repeat_n(commit, commits));
             let error = protocol.validate(&products, 1, true).unwrap_err();
             let expected =
-                format!("collective loop has {arrivals} arrivals on block 0 barrier 14 generation 0, expected 1");
+                format!("split-product loop has {arrivals} arrivals on block 0 barrier 14 generation 0, expected 1");
             assert!(matches!(error, Error::Invalid { message } if message == expected));
         }
     }
 
     #[test]
     fn test_protocol_validate_drain() {
-        let products = collective(mixed_definition());
+        let products = split_products(mixed_definition());
 
         // With early publication the row warps already acquire the first projection. Otherwise the last copy
         // iteration must drain its notification. Waiting on later commits only guarantees that the data is ready.
@@ -1341,27 +1343,27 @@ mod tests {
 
         drain_mut(&mut delayed).retain(|&completion| completion != Completion::Projected(0));
         let error = delayed.validate(&products, 1, true).unwrap_err();
-        let expected = "collective loop exits with a pending matrix commit on block 0 barrier 8 generation 0";
+        let expected = "split-product loop exits with a pending matrix commit on block 0 barrier 8 generation 0";
         assert!(matches!(error, Error::Invalid { message } if message == expected));
 
         // No role waits for the first half of a narrow update or for the last updates of a loop without a drain.
-        let narrow = collective(project_definition::<128>());
+        let narrow = split_products(project_definition::<128>());
         let mut extra = narrow.protocol.as_ref().unwrap().clone();
         issues_mut(&mut extra).push(Issue::Commit { complete: Completion::Partial(0) });
-        let split = collective(project_definition::<256>());
+        let split = split_products(project_definition::<256>());
         let mut undrained = split.protocol.as_ref().unwrap().clone();
         drain_mut(&mut undrained).clear();
         for (products, protocol) in [(&narrow, extra), (&split, undrained)] {
             let error = protocol.validate(products, 1, true).unwrap_err();
-            let expected = "collective loop exits with a pending matrix commit on block 0 barrier 6 generation 0";
+            let expected = "split-product loop exits with a pending matrix commit on block 0 barrier 6 generation 0";
             assert!(matches!(error, Error::Invalid { message } if message == expected));
         }
     }
 
     #[test]
     fn test_protocol_validate_reuse() {
-        let products = collective(project_definition::<256>());
-        let scaled = collective(scaled_definition::<0>());
+        let products = split_products(project_definition::<256>());
+        let scaled = split_products(scaled_definition::<0>());
 
         // Both the next reduction and the next scale copy reuse the preceding reduction's tensor columns.
         for schedule in [&products, &scaled] {
@@ -1369,7 +1371,7 @@ mod tests {
             issues_mut(&mut protocol)
                 .retain(|issue| !matches!(issue, Issue::Wait(CopyWait::Previous(Completion::Released))));
             let error = protocol.validate(schedule, 2, true).unwrap_err();
-            let expected = "collective loop has unordered `Reduction(0)` and `Matrix` accesses to block 0 tensor \
+            let expected = "split-product loop has unordered `Reduction(0)` and `Matrix` accesses to block 0 tensor \
                  columns `384..448` at generations 0 and 1";
             assert!(matches!(error, Error::Invalid { message } if message == expected));
         }
@@ -1384,20 +1386,20 @@ mod tests {
             Issue::Project { index: 1, panel: 0, advance: true, complete: Completion::Projected(1) },
         );
         let error = protocol.validate(&products, 2, true).unwrap_err();
-        let expected = "collective loop has unordered `Rows(0)` and `Matrix` accesses to block 0 shared bytes \
+        let expected = "split-product loop has unordered `Rows(0)` and `Matrix` accesses to block 0 shared bytes \
              `196608..204800` at generations 1 and 0";
         assert!(matches!(error, Error::Invalid { message } if message == expected));
 
         let mut protocol = products.protocol.as_ref().unwrap().clone();
         issues_mut(&mut protocol).insert(0, Issue::Wait(CopyWait::Current(Completion::Ready)));
         let error = protocol.validate(&products, 1, true).unwrap_err();
-        let expected = "collective loop has a cyclic wait in `Copy(0)` at generation 0";
+        let expected = "split-product loop has a cyclic wait in `Copy(0)` at generation 0";
         assert!(matches!(error, Error::Invalid { message } if message == expected));
     }
 
     #[test]
     fn test_graph_validate() {
-        let products = collective(project_definition::<128>());
+        let products = split_products(project_definition::<128>());
         let mut graph = Graph::new(3, 0..0);
 
         // The first phase is acquired before the peer sends the second quadrant. The peer can then send a third
@@ -1411,13 +1413,13 @@ mod tests {
             graph.wait(Role::Rows(0), generation, 0, CopyWait::Current(Completion::Received));
         }
         let error = graph.validate(products.protocol.as_ref().unwrap(), &products, false).unwrap_err();
-        let expected = "collective loop reuses block 0 barrier 16 before all waits on generation 1";
+        let expected = "split-product loop reuses block 0 barrier 16 before all waits on generation 1";
         assert!(matches!(error, Error::Invalid { message } if message == expected));
     }
 
     #[test]
     fn test_graph_validate_access_order() {
-        let products = collective(project_definition::<128>());
+        let products = split_products(project_definition::<128>());
         let protocol = products.protocol.as_ref().unwrap();
 
         // The second panel accumulates into the first even when we record the reservations in reverse order.
@@ -1440,7 +1442,7 @@ mod tests {
         graph.read(read, read, 0, Storage::tensor(PROJECTION_COLUMNS[0], 64));
         graph.write(write, write, 0, Storage::tensor(PROJECTION_COLUMNS[0], 64));
         let error = graph.validate(protocol, &products, false).unwrap_err();
-        let expected = "collective loop reads `256..320` in `Rows(0)` before `Matrix` writes generation 0";
+        let expected = "split-product loop reads `256..320` in `Rows(0)` before `Matrix` writes generation 0";
         assert!(matches!(error, Error::Invalid { message } if message == expected));
     }
 }

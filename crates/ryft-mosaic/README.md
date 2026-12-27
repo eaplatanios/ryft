@@ -407,7 +407,7 @@ peer outputs to its successor, wrapping at the ends. A single block can run sign
 after the kernel body and at each `ExplicitKernel::exchange`. For a grid of independent blocks, run the body first
 without exchange points. The last block to finish performs the remaining steps for its device.
 
-For example, a collective matrix product can send its left operand to the next device while multiplying by the local
+For example, a split-product matrix product can send its left operand to the next device while multiplying by the local
 right operand. Write the tile into a peer output and call `kernel.exchange(&[tile], &[tile])?` once. Each rank signals
 its successor and waits for its predecessor. The second product then reads the incoming tile directly from local memory.
 This uses one output buffer per device. The verifier rules out further writes to that buffer and any transfer step
@@ -415,7 +415,7 @@ involving it.
 
 On CUDA systems with multicast memory, `MosaicGpuCustomCallAdapter::bind_multimem_peers` lets a single instruction
 store to every device or reduce integers across all devices. XLA allocates the affected outputs in collective memory.
-Floating-point reductions retain mesh order. To move data with XLA collectives instead, use
+Floating-point reductions retain mesh order. To move data with XLA split-product schedules instead, use
 [`KernelStagingContext::stage_peer_protocol`][xla-staging].
 
 ## Compiling for Mosaic GPU
@@ -654,19 +654,19 @@ dependency on a later product or an attempt to move work across a reference acce
 depths when the order of their consumers changes. Pass the rows from `body.rows_feeding(product.lhs())?` to `with_rows`
 to assign their computation. The report uses the original instruction numbers even when a producer moves.
 
-For a single-block pipeline, use `Pipeline::project` and `Pipeline::update` to select products in issue order.
-Use `Pipeline::copy_ring_at` to reserve the ring at a particular byte offset. For two blocks, the
-[schedule tests][schedule-tests] start at `body.only_reduction()?` and follow shared inputs to identify each update.
-They assemble both two-block schedules from setup through the final drain. `IndependentOrder::from_products`,
-`CollectiveOrder::from_products` and `MatrixOrder::from_products` provide the corresponding library orders.
+For a single-block pipeline, use `SingleBlockProducts::project` and `SingleBlockProducts::update` to select products in
+issue order. Use `SingleBlockProducts::copy_ring_at` to reserve the ring at a particular byte offset. For two blocks,
+the [schedule tests][schedule-tests] start at `body.only_reduction()?` and follow shared inputs to identify each update.
+They assemble both two-block schedules from setup through the final drain. `WholeProductOrder::from_products`,
+`SplitProductOrder::from_products` and `MatrixOrder::from_products` provide the corresponding library orders.
 
 With `WholeProducts` the blocks issue independent products. The peer owns both running sums. Use
-`IndependentBlocks::stage_at` to stage an update's input tile at 64 or 128 KiB in the peer's shared memory. Use
-`IndependentBlocks::update_at` to pin a sum to a multiple of its width in the peer's 512 tensor memory columns.
+`WholeProductBlocks::stage_at` to stage an update's input tile at 64 or 128 KiB in the peer's shared memory. Use
+`WholeProductBlocks::update_at` to pin a sum to a multiple of its width in the peer's 512 tensor memory columns.
 The same columns hold the initial value, every update and the final result. Changing the issue order alone leaves
 the sums in place.
 
-With `SplitProducts`, `CollectiveOrder` describes how the four roles interact. Its `Issue` step runs the products,
+With `SplitProducts`, `SplitProductOrder` describes how the four roles interact. Its `Issue` step runs the products,
 waits and commits of `MatrixOrder`. The two blocks run each role concurrently. For example, the copy warp can stage
 a new tile as soon as the matrix warp releases its slot.
 
@@ -681,18 +681,18 @@ a new tile as soon as the matrix warp releases its slot.
 ```
 
 Warp 12 issues dense copies and warp 13 issues matrix instructions in the first block by default. Use
-`pins.matrix_warp(12)?` inside `CollectivePlacement::new` to exchange their roles. Leave the row and reduction warps
+`pins.matrix_warp(12)?` inside `SplitProductPlacement::new` to exchange their roles. Leave the row and reduction warps
 in place because their positions determine which tensor memory rows they can read.
 
-Collective schedules also accept pins for named joins, completion barriers and groups of 128 tensor columns. The
-projections occupy two halves of one group. Moving one moves both, along with the scales that reuse those columns.
-Use `Schedule::with_projection_slot` to assign the changing input of a projection to one of two equal-sized slots.
-A `PipelineOffset` counts bytes from the start of the pipeline allocation, like the relative bytes of the slots in
-`product_placement`. The completion bytes in that setting and the peer inputs of an independent schedule instead count
+Split-product schedules also accept pins for named joins, completion barriers and groups of 128 tensor columns. The
+projections occupy two halves of one group. Moving one moves both, along with the scales that reuse those columns. Use
+`Schedule::with_projection_slot` to assign the changing input of a projection to one of two equal-sized slots. A
+`SplitProductOffset` counts bytes from the start of the pipeline allocation, like the relative bytes of the slots in
+`product_placement`. The completion bytes in that setting and the peer inputs of an whole-product schedule instead count
 from the start of the block's shared memory. With split copies the projections exchange slots each iteration. A pin
 determines the first iteration. You can also choose which input to copy first for streamed projections and when to
-publish transformed rows. The compiler checks peer arrivals and buffer lifetimes before emitting the collective. An
-incomplete sequence fails admission at the responsible loop.
+publish transformed rows. The compiler checks peer arrivals and buffer lifetimes before emitting the split-product
+schedule. An incomplete sequence fails admission at the responsible loop.
 
 On Blackwell, `with_dynamic_grid` lets a running cluster take over the work of a cluster that has yet to start. The
 hardware cancels the pending launch and returns its grid position to exactly one cluster. Each block reserves 24 bytes
@@ -812,10 +812,10 @@ of unchecked calls under `unverified_native_code`. Memory and synchronization ch
 allocation depends on the native compiler. Check the compiled allocation against `unverified_register_limits` before
 launching the kernel.
 
-A collective with both orders supplied can opt out of the dependency proof using the unsafe
-`Schedule::without_protocol_verification`. The report then marks `collective_protocol` as `unverified`. Before launching
-it, verify every barrier phase, handoff and reuse of storage, including the final drain. A stale wait can cause a race
-or hang the device. Automatic selection never skips this proof.
+A split-product schedule with both orders supplied can opt out of the dependency proof using the unsafe
+`Schedule::without_protocol_verification`. The report then marks `split_product_protocol` as `unverified`. Before
+launching it, verify every barrier phase, handoff and reuse of storage, including the final drain. A stale wait can
+cause a race or hang the device. Automatic selection never skips this proof.
 
 ### Array Operations and Control Flow
 

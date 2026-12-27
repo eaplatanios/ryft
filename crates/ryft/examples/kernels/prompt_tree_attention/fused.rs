@@ -231,7 +231,7 @@ mod tests {
             [gradients_definition::<ROWS, 256, 2>(60032, 32)?, gradients_definition::<ROWS, 512, 8>(60032, 32)?]
         {
             let kernel = definition.verify_with_limit(0)?;
-            Compiler.report(&kernel, &target, &options, &schedule).require_applied("collective_protocol")?;
+            Compiler.report(&kernel, &target, &options, &schedule).require_applied("split_product_protocol")?;
             kernel.compile(&Compiler, &target, &options, &schedule)?;
         }
         Ok(())

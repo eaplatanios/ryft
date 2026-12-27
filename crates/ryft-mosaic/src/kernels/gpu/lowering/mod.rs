@@ -79,7 +79,7 @@
 //! copies, and thread 160, its first thread, issues the bulk copies of a pipeline. In a pair, the thread that issues
 //! tensor memory products belongs to the first block. With 256 threads, the first 128 run the product ring and the
 //! other 128 store the preceding tile. A pair whose blocks have 192 threads runs a separate copy of the program for
-//! each of the three roles, as `streams` describes. The collective schedule of `dual` uses 448 threads per block and
+//! each of the three roles, as `streams` describes. The split-product schedule of `dual` uses 448 threads per block and
 //! divides them among pointwise work, a reduction and the issuing warps.
 //!
 //! # Where Values Live
@@ -335,10 +335,9 @@ pub(super) struct Plan {
     /// `Plan::plan_body` fills this and [`Lowering::while_loop`] emits the rings.
     product_rings: BTreeMap<InstructionId, Result<ProductRing, &'static str>>,
 
-    // TODO(eaplatanios): Why `pub(super)`? This goes against our conventions. Use an accessor function instead?
     /// Number of issues in two adjacent independent WGMMA products that share a final wait. The key is the first
     /// product. The pair packs common inputs once and keeps separate accumulators and outputs.
-    pub(super) wgmma_pairs: BTreeMap<InstructionId, usize>,
+    wgmma_pairs: BTreeMap<InstructionId, usize>,
 
     /// How to execute the entry region. Dual products determine which product checks apply before planning the body. A
     /// single-block product pipeline can replace the ordinary walk after the copy and placement checks.
@@ -466,6 +465,11 @@ impl Plan {
     /// Returns the launch that the compiler validated for this plan.
     pub(super) fn launch(&self) -> Launch {
         self.launch
+    }
+
+    /// Returns the number of issues that the product `id` shares with the next WGMMA product, if it starts a pair.
+    pub(super) fn wgmma_pair(&self, id: InstructionId) -> Option<usize> {
+        self.wgmma_pairs.get(&id).copied()
     }
 
     /// Returns the owner, buffer index and window of each tensor map initialized on the host. Peer admission checks
@@ -1457,7 +1461,7 @@ struct Lowering<'c, 't> {
     /// Rank of the current block in its cooperating pair, or `None` for a single block.
     ///
     /// Functions that find a rank synchronize with the other block and restrict global writes to the first one. The
-    /// independent schedule of dual products removes the rank while each block works on its own and restores it only
+    /// whole-product schedule of dual products removes the rank while each block works on its own and restores it only
     /// for barriers that join both blocks.
     pair_rank: Option<KernelValue<'c, 't>>,
 
@@ -1927,7 +1931,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Emits a loop over the indices below `count` that starts at `first` and advances by `stride`. A thread whose
-    /// first index is out of bounds skips the loop and still participates in any following collective.
+    /// first index is out of bounds skips the loop and still participates in any following split-product schedule.
     fn strided<F>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -2104,8 +2108,8 @@ impl<'c, 't> Lowering<'c, 't> {
             return Ok(());
         }
 
-        // The simulator identifies collectives by instruction. Reserve a region outside the program for barriers
-        // emitted by the launch itself. Such barriers have a site but no instruction provenance to report.
+        // The simulator identifies split-product schedules by instruction. Reserve a region outside the program for
+        // barriers emitted by the launch itself. Such barriers have a site but no instruction provenance to report.
         let instruction = self.current_instruction.unwrap_or_else(|| InstructionId::new(RegionId::new(usize::MAX), 0));
         for plan in &mut self.synchronization {
             plan.record_uniform(instruction, event.clone())?;

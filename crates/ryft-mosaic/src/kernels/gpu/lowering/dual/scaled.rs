@@ -1,12 +1,12 @@
-//! Block-scaled products of the collective schedule.
+//! Block-scaled products of the split-product schedule.
 //!
 //! A block-scaled matrix consists of elements and one scale per block of consecutive elements in a row. The native
 //! instruction reads the elements from shared memory and the scales from tensor memory. This module plans where both
-//! parts go and emits the packing and the products. It serves collectives in which all five products are block-scaled
-//! and collectives in which only one projection is.
+//! parts go and emits the packing and the products. It serves split-product schedules in which all five products are
+//! block-scaled and split-product schedules in which only one projection is.
 //!
 //! During planning, [`ScaledSources::new`] matches the sources and assigns shared memory offsets. During emission,
-//! the [`collective`](crate::kernels::gpu::lowering::dual::collective) module calls three functions.
+//! the [`split_products`](crate::kernels::gpu::lowering::dual::split_products) module calls three functions.
 //!
 //!   - [`Lowering::pack_invariant_inputs`] packs the invariant inputs once before the loop.
 //!   - [`Lowering::pack_changing_inputs`] packs the changing inputs in every iteration.
@@ -51,10 +51,10 @@ use crate::kernels::gpu::lowering::tiles::transpose_input;
 use crate::kernels::gpu::lowering::tmem::scale_width;
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, Reference, append};
 use crate::kernels::gpu::scheduling::placement::{
-    CollectivePlacement, PROJECTION_COLUMNS, REDUCTION_COLUMN, SUM_COLUMNS, TENSOR_COLUMNS,
+    PROJECTION_COLUMNS, REDUCTION_COLUMN, SUM_COLUMNS, SplitProductPlacement, TENSOR_COLUMNS,
 };
 
-/// Sources and shared memory layout of the block-scaled products of one collective.
+/// Sources and shared memory layout of the block-scaled products of one split-product schedule.
 ///
 /// An instance describes the invariant parameter reads, the changing tile loads and where each block packs them. Both
 /// blocks use the same offsets. All offsets are in bytes and relative to a base that the caller passes to the packing
@@ -97,8 +97,8 @@ impl ScaledSources {
     ///
     /// # Errors
     ///
-    /// Returns the instruction and the first unmet requirement when the collective cannot pack an input. The caller
-    /// uses the instruction's original location to explain the decline.
+    /// Returns the instruction and the first unmet requirement when the split-product schedule cannot pack an input.
+    /// The caller uses the instruction's original location to explain the decline.
     pub(super) fn new<Extension: KernelExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
         work: &ProductLoop<'_>,
@@ -256,7 +256,7 @@ impl ScaledSources {
     /// Returns the byte offset of the tiles with one value per row, which follow the reduction buffers. This applies
     /// only if all products are block-scaled.
     pub(super) fn rows(&self) -> usize {
-        self.bytes + Reduction::COLLECTIVE_SHARED_BYTES
+        self.bytes + Reduction::SPLIT_PRODUCT_SHARED_BYTES
     }
 
     /// Returns the packed inputs in matrix issue order. The verifier uses the same tiles to check shared memory
@@ -377,7 +377,7 @@ impl<'c, 't> Lowering<'c, 't> {
         scaled: &ScaledSources,
         shared: KernelValue<'c, 't>,
         tensor: KernelValue<'c, 't>,
-        placement: &CollectivePlacement,
+        placement: &SplitProductPlacement,
         signal: KernelValue<'c, 't>,
         phase: KernelValue<'c, 't>,
         project: bool,
@@ -394,7 +394,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let source = self.add_offset(block, shared, tile.scales())?;
                 let destination = self.add_offset(block, tensor, placement.column(column))?;
                 column += scale_width(128, tile.blocks());
-                self.copy_collective_scales(block, source, destination, tile)?;
+                self.copy_split_product_scales(block, source, destination, tile)?;
                 Ok::<_, Error>(destination)
             };
             let scales = [copy(product.left)?, copy(product.right)?];
@@ -409,7 +409,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         // Only the issuing thread waits for the scales, so the commit signals only the first block. The barrier of the
         // peer must not advance to a phase that no thread will acquire.
-        self.commit_collective_product(block, signal, ScaledSources::SCALE_MASK)?;
+        self.commit_split_product_product(block, signal, ScaledSources::SCALE_MASK)?;
         self.await_transfer(block, signal, phase)?;
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
 
@@ -423,7 +423,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 REDUCTION_COLUMN
             };
             let destination = self.add_offset(block, tensor, placement.column(column))?;
-            self.issue_scaled_collective_product(
+            self.issue_scaled_split_product_product(
                 block,
                 inputs,
                 scales,
@@ -469,7 +469,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let data = offset(block, data, tile.bytes())?;
         let scales = offset(block, scales, tile.blocks())?;
-        self.pack_collective_input(
+        self.pack_split_input(
             block,
             [&data, &scales],
             destinations,
@@ -498,7 +498,7 @@ pub(super) mod tests {
     use crate::kernels::gpu::lowering::dual::tests::{cluster_options, target};
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant};
     use crate::kernels::gpu::quantization::mxfp8_quantize;
-    use crate::kernels::gpu::scheduling::collectives::COLLECTIVE_THREADS;
+    use crate::kernels::gpu::scheduling::split_products::SPLIT_PRODUCT_THREADS;
     use crate::kernels::gpu::scheduling::{LoopSchedule, ProductSchedule};
     use crate::kernels::gpu::tests::{named_operations, operations};
     use crate::kernels::gpu::{Compiler, GpuOperation};
@@ -582,7 +582,7 @@ pub(super) mod tests {
     #[test]
     fn test_scaled_sources_new() {
         let target = target();
-        let options = cluster_options(COLLECTIVE_THREADS)
+        let options = cluster_options(SPLIT_PRODUCT_THREADS)
             .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
 
@@ -606,7 +606,7 @@ pub(super) mod tests {
     #[test]
     fn test_lowering_issue_encoded_products() {
         let target = target();
-        let options = cluster_options(COLLECTIVE_THREADS);
+        let options = cluster_options(SPLIT_PRODUCT_THREADS);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let context = Context::new();
         for swap in [false, true] {
@@ -622,7 +622,7 @@ pub(super) mod tests {
             }
 
             let report = Compiler.report(&kernel, &target, &options, &schedule);
-            report.require_applied("collective_protocol").unwrap();
+            report.require_applied("split_product_protocol").unwrap();
             assert_eq!(report.effective_schedule().producer_warps(), None);
             let module = module.unwrap();
             let [launch] = named_operations(&module, "gpu.launch");

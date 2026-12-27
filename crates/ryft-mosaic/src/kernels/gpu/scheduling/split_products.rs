@@ -1,8 +1,8 @@
 //! Orders copying, matrix instructions, row computation and reduction for two blocks of a cluster.
 //!
-//! [`Collective::build`] binds the loop's inputs to one timeline. Both automatic and explicit schedules use it.
-//! An explicit schedule can supply the steps of all four roles, including the matrix warp's issue order. The compiler
-//! checks the resulting dependencies before [lowering](crate::kernels::gpu::lowering).
+//! [`SplitProductProtocol::build`] binds the loop's inputs to one timeline. Both automatic and explicit schedules use
+//! it. An explicit schedule can supply the steps of all four roles, including the matrix warp's issue order. The
+//! compiler checks the resulting dependencies before [lowering](crate::kernels::gpu::lowering).
 //!
 //! Each projection produces a tile of rows. The row warps transform these tiles into the left inputs of two updates.
 //! One of those inputs also supplies the reduction. Its transpose must remain available until both blocks finish
@@ -99,7 +99,7 @@ pub(crate) const REDUCTION_THREADS: Range<usize> = ROW_THREADS.end..ROW_THREADS.
 pub(crate) const ISSUER_WARPS: Range<usize> = REDUCTION_THREADS.end / 32..REDUCTION_THREADS.end / 32 + 2;
 
 /// A block consists of fourteen warps, including both issuing warps.
-pub(crate) const COLLECTIVE_THREADS: u32 = (ISSUER_WARPS.end * 32) as u32;
+pub(crate) const SPLIT_PRODUCT_THREADS: u32 = (ISSUER_WARPS.end * 32) as u32;
 
 /// A pair of reduction warps stages 64 rows of 32 columns. The other pair stages the corresponding columns
 /// from the second half of the output, so one commit credits two slabs.
@@ -301,8 +301,8 @@ impl Layout {
 const ARRIVALS: [usize; SIGNALS] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 1, 2, 1];
 
 /// Size in bytes of a tile with 128 rows and 128 columns of two-byte `BF16` elements, which is 32 KiB. Each input of an
-/// independent product has at most 256 columns and therefore fits in two such tiles. The collective schedule uses the
-/// same size as the limit for one panel of a projection input.
+/// independent product has at most 256 columns and therefore fits in two such tiles. The split-product schedule uses
+/// the same size as the limit for one panel of a projection input.
 pub(crate) const TILE_BYTES: usize = 128 * 128 * 2;
 
 /// The order of the two copies that stage one panel of a projection. Both copies credit the same completion
@@ -336,7 +336,7 @@ pub enum CopyWait {
     Current(Completion),
 }
 
-/// One action of a two-block collective. Each warp executes its own sequence once per iteration. The order between
+/// One action of a split-product schedule. Each warp executes its own sequence once per iteration. The order between
 /// warps comes from waits and arrivals. The two joins delimit the loops and include every thread of both blocks.
 ///
 /// ```text
@@ -349,7 +349,7 @@ pub enum CopyWait {
 /// An encoded projection adds packing before staging. Encoded updates also require the row warps to acquire
 /// `Reduced` before the next iteration, in addition to the acquisition by the reduction warps.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum CollectiveStep {
+pub enum SplitProductStep {
     /// Copy the resident dense matrices once, using the first load barrier before its initialization for the loop.
     StageMatrices,
 
@@ -424,11 +424,11 @@ pub enum CollectiveStep {
     Retire,
 }
 
-/// The setup, loops and drain of a two-block collective. Attach this order with
-/// [`Schedule::with_collective_order`](super::Schedule::with_collective_order). The [matrix order](MatrixOrder)
-/// supplies the operations at [`Issue`](CollectiveStep::Issue) and can be set independently.
+/// The setup, loops and drain of a split-product schedule. Attach this order with
+/// [`Schedule::with_split_product_order`](super::Schedule::with_split_product_order). The [matrix order](MatrixOrder)
+/// supplies the operations at [`Issue`](SplitProductStep::Issue) and can be set independently.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct CollectiveOrder {
+pub struct SplitProductOrder {
     /// Digest of the kernel that contains the loop, including its pipeline hints. A schedule rejects an order whose
     /// digest differs from that of its own kernel.
     source: [u8; 32],
@@ -438,50 +438,52 @@ pub struct CollectiveOrder {
 
     /// Between 1 and 64 actions with valid completion indices, grouped by role. Only admission checks that they cover
     /// the setup, all four roles, the final drain and the stores.
-    steps: Arc<[CollectiveStep]>,
+    steps: Arc<[SplitProductStep]>,
 }
 
-impl CollectiveOrder {
-    /// Records the [steps](CollectiveStep) of one loop. Start from the [library order](Self::from_products)
+impl SplitProductOrder {
+    /// Records the [steps](SplitProductStep) of one loop. Start from the [library order](Self::from_products)
     /// or specify all steps directly. The order can change which matrices are staged first, the order of the
     /// transactions, the two slab transfers of a read and the final stores. Dense projections let the row warps
-    /// [stage their inputs](CollectiveStep::StageRows) just before or after acquiring their first projection.
+    /// [stage their inputs](SplitProductStep::StageRows) just before or after acquiring their first projection.
     ///
     /// # Errors
     ///
     /// Rejects an empty order, more than 64 steps or an invalid completion index. Admission checks that every
     /// role covers its assigned work and that each copy waits for the reader of its slot. By default, it also
     /// verifies the dependencies across roles and iterations.
-    pub fn new(step: &WorkLoop<'_>, steps: &[CollectiveStep]) -> Result<Self, Error> {
+    pub fn new(step: &WorkLoop<'_>, steps: &[SplitProductStep]) -> Result<Self, Error> {
         if !(1..=64).contains(&steps.len()) {
-            return Err(step.invalid("a collective order requires between 1 and 64 steps"));
+            return Err(step.invalid("a split-product order requires between 1 and 64 steps"));
         }
         for &action in steps {
             match action {
-                CollectiveStep::Copy { complete, wait: CopyWait::Previous(signal) | CopyWait::Current(signal) } => {
+                SplitProductStep::Copy { complete, wait: CopyWait::Previous(signal) | CopyWait::Current(signal) } => {
                     complete.validate_index()?;
                     signal.validate_index()?;
                 }
-                CollectiveStep::Drain(signal) | CollectiveStep::Acquire(signal) | CollectiveStep::Arrive(signal) => {
+                SplitProductStep::Drain(signal)
+                | SplitProductStep::Acquire(signal)
+                | SplitProductStep::Arrive(signal) => {
                     signal.validate_index()?;
                 }
-                CollectiveStep::StageMatrices
-                | CollectiveStep::PackInvariants
-                | CollectiveStep::InitializeBarriers
-                | CollectiveStep::ClearSums
-                | CollectiveStep::Join
-                | CollectiveStep::Issue
-                | CollectiveStep::PackProjections
-                | CollectiveStep::StageRows
-                | CollectiveStep::PublishRows
-                | CollectiveStep::PackUpdates
-                | CollectiveStep::Exchange
-                | CollectiveStep::Read(_)
-                | CollectiveStep::Release
-                | CollectiveStep::Reduce(_)
-                | CollectiveStep::DrainReductions
-                | CollectiveStep::StoreSum(_)
-                | CollectiveStep::Retire => {}
+                SplitProductStep::StageMatrices
+                | SplitProductStep::PackInvariants
+                | SplitProductStep::InitializeBarriers
+                | SplitProductStep::ClearSums
+                | SplitProductStep::Join
+                | SplitProductStep::Issue
+                | SplitProductStep::PackProjections
+                | SplitProductStep::StageRows
+                | SplitProductStep::PublishRows
+                | SplitProductStep::PackUpdates
+                | SplitProductStep::Exchange
+                | SplitProductStep::Read(_)
+                | SplitProductStep::Release
+                | SplitProductStep::Reduce(_)
+                | SplitProductStep::DrainReductions
+                | SplitProductStep::StoreSum(_)
+                | SplitProductStep::Retire => {}
             }
         }
 
@@ -492,13 +494,13 @@ impl CollectiveOrder {
     /// the same order as for [`MatrixOrder::from_products`]. Each dense projection uses at most two panels.
     /// Block-scaled products instead share a packing step and transfer their scales as a group. The timeline follows
     /// the publication selected by `schedule`. Attach it to the same schedule with
-    /// [`Schedule::with_collective_order`].
+    /// [`Schedule::with_split_product_order`].
     ///
     /// # Errors
     ///
-    /// Rejects a schedule that is not a collective of `step`, a missing or ambiguous reduction, an unsupported output
-    /// shape or products that do not partition the loop body. Admission checks the proposed grouping and publication
-    /// against the actual inputs.
+    /// Rejects a schedule that is not a split-product schedule of `step`, a missing or ambiguous reduction, an
+    /// unsupported output shape or products that do not partition the loop body. Admission checks the proposed grouping
+    /// and publication against the actual inputs.
     pub fn from_products(
         schedule: &Schedule,
         step: &WorkLoop<'_>,
@@ -510,7 +512,7 @@ impl CollectiveOrder {
         let reduction = body.only_reduction()?.product()?;
         let products = [projections[0], projections[1], updates[0], updates[1], &reduction];
         if body.products().count() != products.len() || body.products().any(|product| !products.contains(&&product)) {
-            return Err(step.invalid("a collective order requires all five products of the selected loop"));
+            return Err(step.invalid("a split-product order requires all five products of the selected loop"));
         }
 
         let (channels, panels) = dimensions(step, projections, &reduction)?;
@@ -521,7 +523,7 @@ impl CollectiveOrder {
     }
 
     /// Returns the actions grouped by role, including the setup and final drain.
-    pub fn steps(&self) -> &[CollectiveStep] {
+    pub fn steps(&self) -> &[SplitProductStep] {
         &self.steps
     }
 
@@ -536,7 +538,7 @@ impl CollectiveOrder {
     }
 }
 
-/// Determines the collective output width and projection panel counts for both public order builders.
+/// Determines the split-product output width and projection panel counts for both public order builders.
 pub(super) fn dimensions(
     step: &WorkLoop<'_>,
     projections: [&WorkProduct<'_>; 2],
@@ -731,7 +733,7 @@ pub(crate) enum RowAction {
 /// The other two roles have a variable number of transfers, issues and waits. The verifier and the emitter both consume
 /// these sequences, including the guarded sites in the prologue and drain.
 #[cfg_attr(test, derive(Clone))]
-pub(crate) struct Collective<Matrix> {
+pub(crate) struct SplitProductProtocol<Matrix> {
     /// Number of arrivals that complete one phase of each barrier, indexed by [`Completion::index`]. The placement of
     /// the barriers does not affect this order.
     arrivals: [usize; SIGNALS],
@@ -753,7 +755,7 @@ pub(crate) struct Collective<Matrix> {
     issues: Vec<Issue>,
 
     /// Complete timeline, with the setup followed by the actions of each role, the final stores and the retirement.
-    steps: Vec<CollectiveStep>,
+    steps: Vec<SplitProductStep>,
 
     /// Whether an explicit order changed a step other than a copy. The schedule description then lists the roles.
     custom_roles: bool,
@@ -769,7 +771,7 @@ pub(crate) struct Collective<Matrix> {
     split: bool,
 }
 
-impl<Matrix> Collective<Matrix> {
+impl<Matrix> SplitProductProtocol<Matrix> {
     /// Schedules one cluster. A zero panel count denotes a block-scaled projection. With two such projections
     /// the updates also use block scales and there is no dense row type. `bind` resolves a selected matrix panel
     /// to its source and the number of bytes in one block. Neither the verifier nor the emitter reorders it.
@@ -797,7 +799,7 @@ impl<Matrix> Collective<Matrix> {
         let mut drain = Vec::new();
         for &step in &steps {
             match step {
-                CollectiveStep::Copy { complete: Completion::Load(panel, index), wait } => {
+                SplitProductStep::Copy { complete: Completion::Load(panel, index), wait } => {
                     let columns = if split { 128 } else { channels / panels[index] };
                     let shape = [64, columns];
                     let (matrix, bytes) = bind(MatrixSource::Changing(index), shape);
@@ -812,7 +814,7 @@ impl<Matrix> Collective<Matrix> {
                         complete: Completion::Load(panel, index),
                     });
                 }
-                CollectiveStep::Copy { complete: Completion::Staged(slot), wait } => {
+                SplitProductStep::Copy { complete: Completion::Staged(slot), wait } => {
                     let shape = if split { [64, 128] } else { [128, channels.min(256) / 2] };
                     let (matrix, bytes) = bind(MatrixSource::Update(1 - slot), shape);
                     updates.push(Transfer {
@@ -825,7 +827,7 @@ impl<Matrix> Collective<Matrix> {
                         bytes: 2 * bytes,
                     });
                 }
-                CollectiveStep::Drain(signal) => drain.push(signal),
+                SplitProductStep::Drain(signal) => drain.push(signal),
                 _ => {}
             }
         }
@@ -846,16 +848,16 @@ impl<Matrix> Collective<Matrix> {
     }
 
     /// Returns the setup, up to and including the rendezvous that makes the inputs visible to the cluster.
-    pub(crate) fn setup(&self) -> &[CollectiveStep] {
-        let join = self.steps.iter().position(|&step| step == CollectiveStep::Join).unwrap();
+    pub(crate) fn setup(&self) -> &[SplitProductStep] {
+        let join = self.steps.iter().position(|&step| step == SplitProductStep::Join).unwrap();
         &self.steps[..=join]
     }
 
     /// Returns the actions of the row warps. Their last action for encoded products and the first action of
     /// the reduction warps both acquire the same completion. Only the latter immediately precedes a read.
-    pub(crate) fn row_steps(&self) -> &[CollectiveStep] {
-        let issue = self.steps.iter().position(|&step| step == CollectiveStep::Issue).unwrap();
-        let read = self.steps.iter().position(|step| matches!(step, CollectiveStep::Read(_))).unwrap();
+    pub(crate) fn row_steps(&self) -> &[SplitProductStep] {
+        let issue = self.steps.iter().position(|&step| step == SplitProductStep::Issue).unwrap();
+        let read = self.steps.iter().position(|step| matches!(step, SplitProductStep::Read(_))).unwrap();
         &self.steps[issue + 1..read - 1]
     }
 
@@ -867,24 +869,24 @@ impl<Matrix> Collective<Matrix> {
         std::iter::from_fn(move || {
             let (action, rest) = match steps {
                 [] => return None,
-                [CollectiveStep::PackProjections, CollectiveStep::StageRows, rest @ ..] => {
+                [SplitProductStep::PackProjections, SplitProductStep::StageRows, rest @ ..] => {
                     (RowAction::Stage { pack: true }, rest)
                 }
-                [CollectiveStep::StageRows, rest @ ..] => (RowAction::Stage { pack: false }, rest),
-                [CollectiveStep::Acquire(signal), rest @ ..] => (RowAction::Acquire(*signal), rest),
-                [CollectiveStep::PackUpdates, rest @ ..] => (RowAction::PackUpdates, rest),
+                [SplitProductStep::StageRows, rest @ ..] => (RowAction::Stage { pack: false }, rest),
+                [SplitProductStep::Acquire(signal), rest @ ..] => (RowAction::Acquire(*signal), rest),
+                [SplitProductStep::PackUpdates, rest @ ..] => (RowAction::PackUpdates, rest),
                 [
-                    CollectiveStep::PublishRows,
-                    CollectiveStep::Arrive(Completion::Transformed),
-                    CollectiveStep::Acquire(Completion::Projected(1)),
-                    CollectiveStep::PublishRows,
+                    SplitProductStep::PublishRows,
+                    SplitProductStep::Arrive(Completion::Transformed),
+                    SplitProductStep::Acquire(Completion::Projected(1)),
+                    SplitProductStep::PublishRows,
                     rest @ ..,
                 ] => (RowAction::Publish { early: true }, rest),
-                [CollectiveStep::PublishRows, rest @ ..] => (RowAction::Publish { early: false }, rest),
-                [CollectiveStep::Exchange, CollectiveStep::Arrive(signal), rest @ ..] => {
+                [SplitProductStep::PublishRows, rest @ ..] => (RowAction::Publish { early: false }, rest),
+                [SplitProductStep::Exchange, SplitProductStep::Arrive(signal), rest @ ..] => {
                     (RowAction::Arrive { signal: *signal, exchange: true }, rest)
                 }
-                [CollectiveStep::Arrive(signal), rest @ ..] => {
+                [SplitProductStep::Arrive(signal), rest @ ..] => {
                     (RowAction::Arrive { signal: *signal, exchange: false }, rest)
                 }
                 _ => unreachable!(),
@@ -895,15 +897,15 @@ impl<Matrix> Collective<Matrix> {
     }
 
     /// Returns the tensor reads and slab transfers between the acquisition of the result and the final drain.
-    pub(crate) fn reduction_steps(&self) -> &[CollectiveStep] {
-        let read = self.steps.iter().position(|step| matches!(step, CollectiveStep::Read(_))).unwrap();
-        let drain = self.steps.iter().position(|&step| step == CollectiveStep::DrainReductions).unwrap();
+    pub(crate) fn reduction_steps(&self) -> &[SplitProductStep] {
+        let read = self.steps.iter().position(|step| matches!(step, SplitProductStep::Read(_))).unwrap();
+        let drain = self.steps.iter().position(|&step| step == SplitProductStep::DrainReductions).unwrap();
         &self.steps[read..drain]
     }
 
     /// Returns the running sums in store order. Both writes follow the final join and precede retirement.
     pub(crate) fn stores(&self) -> [usize; 2] {
-        let [.., CollectiveStep::StoreSum(first), CollectiveStep::StoreSum(second), CollectiveStep::Retire] =
+        let [.., SplitProductStep::StoreSum(first), SplitProductStep::StoreSum(second), SplitProductStep::Retire] =
             self.steps.as_slice()
         else {
             unreachable!()
@@ -959,15 +961,15 @@ impl<Matrix> Collective<Matrix> {
     /// Checks the roles against the bound tiles before the dependency proof. The staging barrier is shared
     /// with the loop, so it must be idle when the leader initializes it. A read keeps exactly two slabs live
     /// in registers. Each pair can be reduced in either order before the next read overwrites those registers.
-    pub(crate) fn order_roles(&mut self, order: &CollectiveOrder) -> Result<(), &'static str> {
+    pub(crate) fn order_roles(&mut self, order: &SplitProductOrder) -> Result<(), &'static str> {
         let steps = order.steps();
         if steps.len() != self.steps.len() {
-            return Err("a collective order must cover setup, all four roles, the drain and both stores");
+            return Err("a split-product order must cover setup, all four roles, the drain and both stores");
         }
 
         let setup = &steps[..self.setup().len() - 1];
-        let matrices = setup.iter().position(|&step| step == CollectiveStep::StageMatrices);
-        let initialize = setup.iter().position(|&step| step == CollectiveStep::InitializeBarriers);
+        let matrices = setup.iter().position(|&step| step == SplitProductStep::StageMatrices);
+        let initialize = setup.iter().position(|&step| step == SplitProductStep::InitializeBarriers);
         if let (Some(matrices), Some(initialize)) = (matrices, initialize)
             && matrices > initialize
         {
@@ -978,23 +980,23 @@ impl<Matrix> Collective<Matrix> {
         for (i, (&expected, &action)) in self.steps.iter().zip(steps).enumerate() {
             match (expected, action) {
                 (
-                    CollectiveStep::StageMatrices
-                    | CollectiveStep::PackInvariants
-                    | CollectiveStep::InitializeBarriers
-                    | CollectiveStep::ClearSums,
+                    SplitProductStep::StageMatrices
+                    | SplitProductStep::PackInvariants
+                    | SplitProductStep::InitializeBarriers
+                    | SplitProductStep::ClearSums,
                     _,
                 ) => {
                     if !setup.contains(&expected) {
-                        return Err("each required collective setup step must occur exactly once before the join");
+                        return Err("each required split-product setup step must occur exactly once before the join");
                     }
                 }
                 (
-                    CollectiveStep::Copy { complete: Completion::Load(..), .. },
-                    CollectiveStep::Copy { complete: complete @ Completion::Load(..), .. },
+                    SplitProductStep::Copy { complete: Completion::Load(..), .. },
+                    SplitProductStep::Copy { complete: complete @ Completion::Load(..), .. },
                 )
                 | (
-                    CollectiveStep::Copy { complete: Completion::Staged(_), .. },
-                    CollectiveStep::Copy { complete: complete @ Completion::Staged(_), .. },
+                    SplitProductStep::Copy { complete: Completion::Staged(_), .. },
+                    SplitProductStep::Copy { complete: complete @ Completion::Staged(_), .. },
                 ) => {
                     if !self.steps.contains(&action) {
                         return Err("each copy must wait for the reader of its destination slot");
@@ -1002,27 +1004,27 @@ impl<Matrix> Collective<Matrix> {
                     copies.push(complete);
                     continue;
                 }
-                (CollectiveStep::StageRows, CollectiveStep::Acquire(_))
+                (SplitProductStep::StageRows, SplitProductStep::Acquire(_))
                     if self.packed.is_none() && self.steps[i + 1] == action && steps[i + 1] == expected =>
                 {
                     // Dense projections use no row inputs. Acquiring the first result can precede staging those
                     // inputs, provided that all eight warps still join before publishing any transformed rows.
                 }
-                (CollectiveStep::Acquire(_), CollectiveStep::StageRows)
+                (SplitProductStep::Acquire(_), SplitProductStep::StageRows)
                     if self.packed.is_none() && self.steps[i - 1] == action && steps[i - 1] == expected => {}
-                (CollectiveStep::Reduce(_), CollectiveStep::Reduce(_)) if expected != action => {
-                    let other = if matches!(self.steps[i - 1], CollectiveStep::Reduce(_)) { i - 1 } else { i + 1 };
+                (SplitProductStep::Reduce(_), SplitProductStep::Reduce(_)) if expected != action => {
+                    let other = if matches!(self.steps[i - 1], SplitProductStep::Reduce(_)) { i - 1 } else { i + 1 };
                     if steps[other] != expected || self.steps[other] != action {
                         return Err("each read must supply both slab pairs exactly once");
                     }
                 }
-                (CollectiveStep::StoreSum(_), CollectiveStep::StoreSum(_)) if expected != action => {
+                (SplitProductStep::StoreSum(_), SplitProductStep::StoreSum(_)) if expected != action => {
                     if !steps.contains(&expected) {
-                        return Err("a collective must store each running sum exactly once");
+                        return Err("a split-product order must store each running sum exactly once");
                     }
                 }
                 _ if expected != action => {
-                    return Err("the collective steps do not match the required role boundaries and handoffs");
+                    return Err("the split-product steps do not match the required role boundaries and handoffs");
                 }
                 _ => {}
             }
@@ -1238,7 +1240,7 @@ pub(crate) fn panel_width(channels: usize, data_type: DataType) -> usize {
 /// Orders the transfers of one iteration and the waits after the final iteration. The copy warps stage the
 /// changing inputs of both projections before the updates. With two panels they also stage the invariant inputs,
 /// because only one panel fits at a time. A projection with no dense panels uses the row warps instead.
-fn transfers(panels: [usize; 2], split: bool, separate: bool, early: bool, mut issue: impl FnMut(CollectiveStep)) {
+fn transfers(panels: [usize; 2], split: bool, separate: bool, early: bool, mut issue: impl FnMut(SplitProductStep)) {
     if panels == [0, 0] {
         return;
     }
@@ -1249,7 +1251,7 @@ fn transfers(panels: [usize; 2], split: bool, separate: bool, early: bool, mut i
         for index in 0..2 {
             let previous = [Completion::Partial(index), Completion::Updated(index)];
             for (panel, signal) in previous.into_iter().enumerate() {
-                issue(CollectiveStep::Copy {
+                issue(SplitProductStep::Copy {
                     complete: Completion::Load(panel, index),
                     wait: CopyWait::Previous(signal),
                 });
@@ -1257,14 +1259,14 @@ fn transfers(panels: [usize; 2], split: bool, separate: bool, early: bool, mut i
         }
 
         for index in 0..2 {
-            issue(CollectiveStep::Copy {
+            issue(SplitProductStep::Copy {
                 complete: Completion::Staged(1 - index),
                 wait: CopyWait::Current(Completion::Projected(index)),
             });
         }
 
-        issue(CollectiveStep::Drain(Completion::Partial(0)));
-        issue(CollectiveStep::Drain(Completion::Partial(1)));
+        issue(SplitProductStep::Drain(Completion::Partial(0)));
+        issue(SplitProductStep::Drain(Completion::Partial(1)));
     } else {
         for panel in 0..2 {
             for (index, &count) in panels.iter().enumerate() {
@@ -1278,7 +1280,7 @@ fn transfers(panels: [usize; 2], split: bool, separate: bool, early: bool, mut i
                     CopyWait::Current(Completion::Partial(index))
                 };
 
-                issue(CollectiveStep::Copy { complete: Completion::Load(panel, index), wait });
+                issue(SplitProductStep::Copy { complete: Completion::Load(panel, index), wait });
             }
         }
 
@@ -1289,19 +1291,19 @@ fn transfers(panels: [usize; 2], split: bool, separate: bool, early: bool, mut i
                 CopyWait::Current(Completion::Projected(slot))
             };
 
-            issue(CollectiveStep::Copy { complete: Completion::Staged(slot), wait });
+            issue(SplitProductStep::Copy { complete: Completion::Staged(slot), wait });
         }
 
         // A separate update slot lets the copy warp defer acquisition of the first projection until the next
         // iteration. Without an early reader that leaves its final notification outstanding. The second commit
         // covers both products but cannot establish delivery of the first notification.
         if separate && !early && panels[0] != 0 {
-            issue(CollectiveStep::Drain(Completion::Projected(0)));
+            issue(SplitProductStep::Drain(Completion::Projected(0)));
         }
     }
 
-    issue(CollectiveStep::Drain(Completion::Updated(0)));
-    issue(CollectiveStep::Drain(Completion::Updated(1)));
+    issue(SplitProductStep::Drain(Completion::Updated(0)));
+    issue(SplitProductStep::Drain(Completion::Updated(1)));
 }
 
 /// Builds one iteration of the elected issuer. A zero panel count denotes a projection whose data and scales
@@ -1371,33 +1373,33 @@ pub(crate) fn issues(channels: usize, panels: [usize; 2], early: bool) -> Vec<Is
 
 /// Builds one iteration of each role between the two cluster rendezvous. Only the setup and final stores
 /// run even if the loop is empty. The matrix warp expands `Issue` independently of the other three roles.
-fn timeline(channels: usize, panels: [usize; 2], rows: Option<DataType>, early: bool) -> Vec<CollectiveStep> {
+fn timeline(channels: usize, panels: [usize; 2], rows: Option<DataType>, early: bool) -> Vec<SplitProductStep> {
     let mut steps = Vec::with_capacity(40);
 
     if rows.is_some() {
-        steps.push(CollectiveStep::StageMatrices);
+        steps.push(SplitProductStep::StageMatrices);
     }
 
     if panels[0] == 0 {
-        steps.push(CollectiveStep::PackInvariants);
+        steps.push(SplitProductStep::PackInvariants);
     }
 
-    steps.extend([CollectiveStep::InitializeBarriers, CollectiveStep::ClearSums, CollectiveStep::Join]);
+    steps.extend([SplitProductStep::InitializeBarriers, SplitProductStep::ClearSums, SplitProductStep::Join]);
 
     let split = rows == Some(DataType::BF16) && channels == 256;
     let separate = rows == Some(DataType::F8E4M3FN);
 
     transfers(panels, split, separate, early, |step| steps.push(step));
-    steps.push(CollectiveStep::Issue);
+    steps.push(SplitProductStep::Issue);
 
     if panels[0] == 0 {
-        steps.push(CollectiveStep::PackProjections);
+        steps.push(SplitProductStep::PackProjections);
     }
 
-    steps.push(CollectiveStep::StageRows);
+    steps.push(SplitProductStep::StageRows);
 
     if panels[0] == 0 {
-        steps.push(CollectiveStep::Arrive(if panels[1] == 0 {
+        steps.push(SplitProductStep::Arrive(if panels[1] == 0 {
             Completion::Transformed
         } else {
             Completion::Load(0, 0)
@@ -1406,53 +1408,53 @@ fn timeline(channels: usize, panels: [usize; 2], rows: Option<DataType>, early: 
 
     if early {
         steps.extend([
-            CollectiveStep::Acquire(Completion::Projected(0)),
-            CollectiveStep::PublishRows,
-            CollectiveStep::Arrive(Completion::Transformed),
+            SplitProductStep::Acquire(Completion::Projected(0)),
+            SplitProductStep::PublishRows,
+            SplitProductStep::Arrive(Completion::Transformed),
         ]);
     }
 
     // Both blocks contribute to Ready. For dense updates the local exchange must finish first. With encoded
     // updates the row warps write both destinations, including their separate scale groups.
-    steps.push(CollectiveStep::Acquire(Completion::Projected(1)));
+    steps.push(SplitProductStep::Acquire(Completion::Projected(1)));
 
     if rows.is_none() {
-        steps.push(CollectiveStep::PackUpdates);
+        steps.push(SplitProductStep::PackUpdates);
     }
 
-    steps.push(CollectiveStep::PublishRows);
+    steps.push(SplitProductStep::PublishRows);
 
     if rows.is_some() {
-        steps.push(CollectiveStep::Exchange);
+        steps.push(SplitProductStep::Exchange);
     }
 
-    steps.push(CollectiveStep::Arrive(Completion::Ready));
+    steps.push(SplitProductStep::Arrive(Completion::Ready));
 
     // The changing matrices and both orientations of the block-scaled rows share a single slot. Their last consumer
     // is the streamed reduction.
     if rows.is_none() {
-        steps.push(CollectiveStep::Acquire(Completion::Reduced));
+        steps.push(SplitProductStep::Acquire(Completion::Reduced));
     }
 
     // Release the tensor columns immediately after the last read. The shared slabs become available after the
     // bulk reads finish. The global writes can still be pending until the drain.
     let width = channels.min(256) / 2;
     let slab = REDUCTION_SLAB[1];
-    steps.push(CollectiveStep::Acquire(Completion::Reduced));
+    steps.push(SplitProductStep::Acquire(Completion::Reduced));
     for first in (0..width).step_by(2 * slab) {
-        steps.push(CollectiveStep::Read(first));
+        steps.push(SplitProductStep::Read(first));
         if first + 2 * slab == width {
-            steps.push(CollectiveStep::Release);
+            steps.push(SplitProductStep::Release);
         }
-        steps.extend([CollectiveStep::Reduce(first), CollectiveStep::Reduce(first + slab)]);
+        steps.extend([SplitProductStep::Reduce(first), SplitProductStep::Reduce(first + slab)]);
     }
 
     steps.extend([
-        CollectiveStep::DrainReductions,
-        CollectiveStep::Join,
-        CollectiveStep::StoreSum(0),
-        CollectiveStep::StoreSum(1),
-        CollectiveStep::Retire,
+        SplitProductStep::DrainReductions,
+        SplitProductStep::Join,
+        SplitProductStep::StoreSum(0),
+        SplitProductStep::StoreSum(1),
+        SplitProductStep::Retire,
     ]);
 
     steps
@@ -1467,44 +1469,48 @@ pub(crate) mod tests {
     use super::*;
 
     // The lowering tests damage one part of an otherwise complete schedule to exercise the verifier.
-    pub(crate) fn replace_first_panel<Matrix>(collective: &mut Collective<Matrix>, matrix: Matrix, bytes: usize) {
-        let transfer = &mut collective.projections[0];
+    pub(crate) fn replace_first_panel<Matrix>(
+        protocol: &mut SplitProductProtocol<Matrix>,
+        matrix: Matrix,
+        bytes: usize,
+    ) {
+        let transfer = &mut protocol.projections[0];
         transfer.matrix = matrix;
         transfer.bytes = bytes;
     }
 
-    pub(crate) fn issues_mut<Matrix>(collective: &mut Collective<Matrix>) -> &mut Vec<Issue> {
-        &mut collective.issues
+    pub(crate) fn issues_mut<Matrix>(protocol: &mut SplitProductProtocol<Matrix>) -> &mut Vec<Issue> {
+        &mut protocol.issues
     }
 
-    pub(crate) fn drain_mut<Matrix>(collective: &mut Collective<Matrix>) -> &mut Vec<Completion> {
-        &mut collective.drain
+    pub(crate) fn drain_mut<Matrix>(protocol: &mut SplitProductProtocol<Matrix>) -> &mut Vec<Completion> {
+        &mut protocol.drain
     }
 
     #[test]
-    fn test_collective_order_new() {
+    fn test_split_product_order_new() {
         let definition = projection_definition::<1, 32, 1>(32, 32);
         let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
         let step = work.entry().only_loop().unwrap();
-        CollectiveOrder::new(&step, &[CollectiveStep::Join; 64]).unwrap();
-        for steps in [&[][..], &[CollectiveStep::Join; 65]] {
-            let Err(Error::Instruction { location, source }) = CollectiveOrder::new(&step, steps) else { panic!() };
+        SplitProductOrder::new(&step, &[SplitProductStep::Join; 64]).unwrap();
+        for steps in [&[][..], &[SplitProductStep::Join; 65]] {
+            let Err(Error::Instruction { location, source }) = SplitProductOrder::new(&step, steps) else { panic!() };
             assert_eq!(location.instruction(), step.instruction());
             assert!(matches!(
                 *source,
-                Error::Invalid { message } if message == "a collective order requires between 1 and 64 steps",
+                Error::Invalid { message } if message == "a split-product order requires between 1 and 64 steps",
             ));
         }
 
         let invalid = Completion::Staged(2);
         for action in [
-            CollectiveStep::Copy { complete: invalid, wait: CopyWait::Previous(Completion::Reduced) },
-            CollectiveStep::Copy { complete: Completion::Staged(0), wait: CopyWait::Current(invalid) },
-            CollectiveStep::Drain(invalid),
-            CollectiveStep::Acquire(invalid),
-            CollectiveStep::Arrive(invalid),
+            SplitProductStep::Copy { complete: invalid, wait: CopyWait::Previous(Completion::Reduced) },
+            SplitProductStep::Copy { complete: Completion::Staged(0), wait: CopyWait::Current(invalid) },
+            SplitProductStep::Drain(invalid),
+            SplitProductStep::Acquire(invalid),
+            SplitProductStep::Arrive(invalid),
         ] {
-            let result = CollectiveOrder::new(&step, &[CollectiveStep::Join, action]);
+            let result = SplitProductOrder::new(&step, &[SplitProductStep::Join, action]);
             assert!(matches!(
                 result,
                 Err(Error::Invalid { message }) if message == "completion `Staged(2)` requires indices in `0..2`",

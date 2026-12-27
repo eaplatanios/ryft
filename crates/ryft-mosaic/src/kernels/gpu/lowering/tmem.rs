@@ -1307,8 +1307,8 @@ impl<'c, 't> Lowering<'c, 't> {
     /// destination and the block can reuse either input. Each completed product advances the barrier to the opposite
     /// parity, so the caller must alternate `phase` between calls. This function records no synchronization events.
     ///
-    /// The independent schedule of the dual products runs different products in the two blocks of a cluster. It clears
-    /// the cluster rank first, so the barriers here join only the calling block.
+    /// The whole-product schedule of the dual products runs different products in the two blocks of a cluster. It
+    /// clears the cluster rank first, so the barriers here join only the calling block.
     ///
     /// # Parameters
     ///
@@ -1385,12 +1385,12 @@ impl<'c, 't> Lowering<'c, 't> {
         self.inline_assembly(block, "mov.b32 $0, $1;", "=r,r", &[value], value.r#type()?)
     }
 
-    /// Issues a 128-row collective product on behalf of both blocks of a pair.
+    /// Issues a 128-row split-product product on behalf of both blocks of a pair.
     ///
     /// Only the elected thread of the first block may execute the emitted code. Each block supplies 64 rows of the
     /// left-hand side input and half the columns of the right-hand side input, at the same shared memory offsets. The
     /// module documentation shows how the result is distributed among the warps. The caller must first wait for both
-    /// inputs in both blocks and commit with [`Self::commit_collective_product`] after all issues. This function
+    /// inputs in both blocks and commit with [`Self::commit_split_product_product`] after all issues. This function
     /// records no synchronization events.
     ///
     /// # Parameters
@@ -1404,7 +1404,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `accumulate`: Whether to add the product to the destination instead of replacing its contents.
     ///   - `transpose_left`: Whether consecutive elements of the left-hand side tile belong to consecutive output rows.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn issue_collective_product(
+    pub(super) fn issue_split_product_product(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         left: KernelValue<'c, 't>,
@@ -1510,7 +1510,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     ///   - `barrier`: Pointer to the completion barrier in the shared memory of the calling block.
     ///   - `mask`: Blocks to signal in the pair. `0b11` signals both blocks and `0b01` only the first.
-    pub(super) fn commit_collective_product(
+    pub(super) fn commit_split_product_product(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         barrier: KernelValue<'c, 't>,
@@ -1614,14 +1614,14 @@ impl<'c, 't> Lowering<'c, 't> {
         debug_assert_eq!(data_types[0].bit_width(), data_types[1].bit_width());
         let packed = data_types[0] == DataType::U8;
         let element_bytes = data_types[0].bit_width() / 8;
-        let collective = self.pair_rank.is_some();
+        let split_products = self.pair_rank.is_some();
         let sparse = matches!(left, ProductInput::Sparse { .. });
         let (local_rows, transpose_left) = match left {
             ProductInput::Shared { rows, .. } => (rows, false),
             ProductInput::Swizzled { rows, transpose, .. } => (rows, transpose),
             ProductInput::Tensor(_) | ProductInput::Sparse { .. } | ProductInput::Split { .. } => (128, false),
         };
-        let rows = if collective { local_rows * 2 } else { local_rows };
+        let rows = if split_products { local_rows * 2 } else { local_rows };
 
         // The instruction descriptor follows PTX ISA 9.5 §9.7.18.4.2. All forms encode N in units of 8 from bit 17 and
         // the input formats from bits 7 and 10. The ordinary form encodes M in units of 16 from bit 24. Scaled forms
@@ -1732,7 +1732,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
                 // When a block owns 64 rows, each warp pair holds only the right-hand side scales of its half of the
                 // columns.
-                let halved = collective && local_rows == 64;
+                let halved = split_products && local_rows == 64;
                 let right_rows = if halved { scales.right_rows / 2 } else { scales.right_rows };
                 let right_scale =
                     self.tmem_offset(block, scales.addresses[1], scale_group * scale_stride(right_rows))?;
@@ -1759,7 +1759,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let memory = if tensor_left { "tensor" } else { "shared" };
             let intrinsic = format!("llvm.nvvm.tcgen05.mma{sparsity}.{memory}{format}");
 
-            arguments.push(self.integer(block, 32, if collective { 2 } else { 1 })?);
+            arguments.push(self.integer(block, 32, if split_products { 2 } else { 1 })?);
 
             let discard = self.integer(block, 32, 0)?;
             arguments.extend([discard, discard]);
@@ -2221,7 +2221,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         self.with_participants(block, Participants::TensorIssuer, |lowering, body| {
             if lowering.pair_rank.is_some() {
-                lowering.commit_collective_product(body, token.barrier, 0b11)
+                lowering.commit_split_product_product(body, token.barrier, 0b11)
             } else {
                 lowering.commit_product(body, token.barrier)
             }
@@ -4130,7 +4130,7 @@ mod tests {
         output.store(tmem_matmul_sum([&a, &c, &c, &a, &a], [&b, &d, &d, &b, &b]));
     }
 
-    /// Traces native contraction groups and all scale and metadata copies. A collective packed product maps a
+    /// Traces native contraction groups and all scale and metadata copies. A packed split product maps a
     /// second pair of input tiles to expose non-zero origins for both the ordinary left input and the transposed right
     /// input. The kernel copies the left input to tensor memory first if `product` reads it from there. The product has
     /// one output column per row of the right scales, but only 32 if these fill whole tiles of 128 rows. A sparse
@@ -4158,7 +4158,7 @@ mod tests {
             types.push(ArrayType::new_static(DataType::U8, [rows / 128, metadata_positions / 128, 128, 16]));
         }
 
-        // In the dense packed collective case, advance both inputs and the right scales by row.
+        // In the dense packed split-product case, advance both inputs and the right scales by row.
         // The right input is already transposed.
         let mapped = packed && rows == 256 && !product.sparse();
         let grid = if mapped { Grid::new(vec![GridAxis::parallel(2usize)]).unwrap() } else { Grid::empty() };
@@ -4333,10 +4333,10 @@ mod tests {
             [ArrayType::new_static(DataType::F16, [2048]), ArrayType::new_static(DataType::F16, [512])],
         );
 
-        let collective =
+        let split_products =
             [ArrayType::new_static(DataType::F16, [256, 16]), ArrayType::new_static(DataType::F16, [16, 32])];
         assert_eq!(
-            requirements(collective, 2).unwrap(),
+            requirements(split_products, 2).unwrap(),
             [ArrayType::new_static(DataType::F16, [2048]), ArrayType::new_static(DataType::F16, [256])],
         );
 
@@ -4394,7 +4394,7 @@ mod tests {
             ArrayType::new_static(DataType::U8, [512]),
         );
 
-        // Even identically shaped scales need different transports for the two inputs of a collective product.
+        // Even identically shaped scales need different transports for the two inputs of a split-product product.
         let scales = ArrayType::new_static(DataType::F8E8M0FNU, [256, 5]);
         assert_eq!(
             scale_requirements(&scales, ScaleCopy::Partitioned).unwrap(),
@@ -5519,7 +5519,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lowering_issue_collective_product() {
+    fn test_lowering_issue_split_product_product() {
         let context = Context::new();
         let source = ValueId::new(RegionId::new(0), AtomId::new(0));
         for (data_types, columns, [transpose, contiguous], descriptor, kind, offsets) in [
@@ -5542,7 +5542,7 @@ mod tests {
             let (rows, width) = if contiguous { (128, columns / 2) } else { (64, 512 / bytes) };
             let layout = TileLayout::swizzled_matrix(source, rows, width, contiguous, data_types[1]);
             lowering
-                .issue_collective_product(
+                .issue_split_product_product(
                     &mut block,
                     base,
                     MatrixInput::new(layout, base),
@@ -5748,7 +5748,7 @@ mod tests {
                 let name = operation.name().as_str().unwrap().to_owned();
 
                 // Trace the first two shared byte reads to the 128-row tile selection for each set of scales.
-                // A collective left read starts at `(block_id % 2) * 128`. All other reads enumerate the tiles.
+                // A split-product left read starts at `(block_id % 2) * 128`. All other reads enumerate the tiles.
                 if name == (if packed { "vector.load" } else { "memref.load" })
                     && scale_tiles.len() < 2
                     && operation.result_type(0).unwrap().to_string() == (if packed { "vector<4xi8>" } else { "i8" })

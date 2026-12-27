@@ -1,4 +1,4 @@
-//! Orders the actions of the elected matrix issuer in a two-block collective.
+//! Orders the actions of the elected matrix issuer in a split-product schedule.
 //!
 //! Build a [matrix order](MatrixOrder) from the [products](WorkRegion::products) of one loop body.
 //! A [wait](MatrixIssuer::wait) observes a [completion](Completion) from this iteration or the
@@ -11,9 +11,9 @@ use std::sync::Arc;
 use ryft_core::InstructionId;
 
 use crate::kernels::gpu::Error;
-use crate::kernels::gpu::scheduling::collectives::{self, CopyWait, Issue};
 use crate::kernels::gpu::scheduling::explicit::{RowPublication, Schedule};
 use crate::kernels::gpu::scheduling::placement::Completion;
+use crate::kernels::gpu::scheduling::split_products::{self, CopyWait, Issue};
 use crate::kernels::gpu::scheduling::work::{WorkLoop, WorkProduct, WorkRegion};
 
 /// Bounds the size of the issuer's program independently of the number of loop iterations.
@@ -60,7 +60,7 @@ impl MatrixOrder {
         Ok(Self { source: *step.work().source_hash(), instruction: step.instruction(), steps: issuer.steps.into() })
     }
 
-    /// Issues two groups of products with the library's collective order. The reduction is the unique
+    /// Issues two groups of products with the library's split-product order. The reduction is the unique
     /// `reduce_sum` in `step`. Supply the update that shares its left-hand side input with the reduction first.
     /// For `BF16`, put each projection in the same position as the update that reuses its changing tile. For
     /// `F8E4M3FN`, put the encoded projection first if there is one and otherwise keep program order.
@@ -71,9 +71,9 @@ impl MatrixOrder {
     ///
     /// # Errors
     ///
-    /// Rejects a schedule that is not a collective of `step`, a missing or ambiguous reduction, an unsupported output
-    /// shape or products that do not partition the work of this loop. Admission checks the proposed grouping against
-    /// the actual inputs and layouts.
+    /// Rejects a schedule that is not a split-product schedule of `step`, a missing or ambiguous reduction, an
+    /// unsupported output shape or products that do not partition the work of this loop. Admission checks the proposed
+    /// grouping against the actual inputs and layouts.
     pub fn from_products(
         schedule: &Schedule,
         step: &WorkLoop<'_>,
@@ -82,9 +82,9 @@ impl MatrixOrder {
     ) -> Result<Self, Error> {
         let publication = schedule.publication(step)?;
         let reduction = step.body().only_reduction()?.product()?;
-        let (channels, panels) = collectives::dimensions(step, projections, &reduction)?;
+        let (channels, panels) = split_products::dimensions(step, projections, &reduction)?;
         Self::new(step, |issuer| {
-            for issue in collectives::issues(channels, panels, publication == RowPublication::Early) {
+            for issue in split_products::issues(channels, panels, publication == RowPublication::Early) {
                 match issue {
                     Issue::Wait(CopyWait::Current(signal)) => issuer.wait(signal)?,
                     Issue::Wait(CopyWait::Previous(signal)) => issuer.wait_previous(signal)?,

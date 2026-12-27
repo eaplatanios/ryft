@@ -29,7 +29,7 @@
 //!
 //!   - [`Pair`] recognizes the products of a loop and assigns their tensor memory columns.
 //!   - [`Pipeline`] proves that every tile can run ahead and lays out one ring slot.
-//!   - [`PipelineStep`] orders the issues of the matrix warp and the handoffs to the row warps.
+//!   - [`SingleBlockStep`] orders the issues of the matrix warp and the handoffs to the row warps.
 //!   - [`Rows`] checks and emits the arithmetic of one row.
 //!   - [`ScaledProducts`] packs the inputs of block-scaled products.
 //!   - [`Initializer`] and [`Epilogue`] supply the values before the first loop and the stores after the last one.
@@ -85,7 +85,7 @@
 //! The other forms of the loop change the steps of the matrix warp as follows:
 //!
 //!   - With two projections, two ring slots and a sum split across blocks, the default order issues the update first.
-//!     See [`PipelineStep`].
+//!     See [`SingleBlockStep`].
 //!   - Without a projection, step `n` waits for `copy n` and `publish n` and then issues `update n`. There is no extra
 //!     step.
 //!   - Without an update, step `n` first waits for the rows of iteration `n-2` and signals `Release` for them. It then
@@ -178,7 +178,7 @@ use crate::kernels::gpu::lowering::{
     SharedMemory, Storage, append,
 };
 use crate::kernels::gpu::operations::GpuOperation;
-use crate::kernels::gpu::scheduling::pipelines::{self, Guard, PipelineOrder, PipelineStep, RowInputs};
+use crate::kernels::gpu::scheduling::single_block::{self, Guard, RowInputs, SingleBlockOrder, SingleBlockStep};
 use crate::kernels::gpu::synchronization::{ProductAction, ProductBarrier, ProductSynchronization};
 use crate::kernels::gpu::tmem::{Accumulation, TmemOperation};
 use crate::kernels::gpu::{
@@ -327,7 +327,7 @@ impl ProductPipeline {
             let body = entry.with_id(instruction.regions()[1]).ok()?;
             plan.product_fallback = Some((id, "requires compatible projections, updates and tensor memory placement"));
             let pair = plan.matrix.pair(kernel, id)?;
-            let order = options.loop_schedule().pipeline_order(id);
+            let order = options.loop_schedule().single_block_order(id);
             let Some(pair) = pair.with_groups(minimum_groups, order) else {
                 let update = pair.update().unwrap_or(pair.leader());
                 plan.product_fallback =
@@ -520,9 +520,10 @@ impl ProductPipeline {
                 return None;
             }
 
-            let schedule = PipelineStep::new(instructions, copies.stages(), layout.groups(), scaled.is_some(), order)
-                .inspect_err(|&failure| plan.product_fallback = Some(failure))
-                .ok()?;
+            let schedule =
+                SingleBlockStep::new(instructions, copies.stages(), layout.groups(), scaled.is_some(), order)
+                    .inspect_err(|&failure| plan.product_fallback = Some(failure))
+                    .ok()?;
 
             sum = pair.sum().map(|position| instruction.outputs()[position]);
             state = carries.iter().map(|&position| instruction.outputs()[position]).collect();
@@ -783,7 +784,7 @@ struct ProductLoop {
     pair: Pair,
 
     /// Matrix work of one step and the order in which the row warps acquire their inputs.
-    schedule: PipelineStep,
+    schedule: SingleBlockStep,
 
     /// Right-hand side matrices read directly by ordinary products, in projection order followed by the update.
     native: Vec<(MatrixInput, DataType)>,
@@ -815,7 +816,7 @@ impl ProductLoop {
     fn barriers(&self) -> Range<usize> {
         let copies = &self.copies;
         let scales = self.scaled.as_ref().map_or(0, |scaled| scaled.barriers().len());
-        pipelines::barrier_bytes(copies.stages(), copies.slot_bytes(), copies.payload_bytes(), scales)
+        single_block::barrier_bytes(copies.stages(), copies.slot_bytes(), copies.payload_bytes(), scales)
     }
 
     /// Returns the size in bytes of the copy ring and the barrier arrays that follow it. For block-scaled products this
@@ -867,9 +868,9 @@ impl Plan {
             let id = products.loops[0].id;
             let pair = products.loops[0].pair;
             let layout = pair.layout();
-            let order = options.loop_schedule().pipeline_order(id);
-            let offset = order.and_then(PipelineOrder::copy_ring);
-            let fixed = order.is_some_and(PipelineOrder::has_fixed_partition);
+            let order = options.loop_schedule().single_block_order(id);
+            let offset = order.and_then(SingleBlockOrder::copy_ring);
+            let fixed = order.is_some_and(SingleBlockOrder::has_fixed_partition);
             if self.tma_copies.len() + products.matrices.len() > descriptor_capacity(self.buffer_types.len()) {
                 self.product_fallback =
                     Some((pair.leader(), "the matrix descriptors exceed the kernel parameter limit"));
@@ -1618,7 +1619,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
 
                 let zero = this.integer(block, 32, 0)?;
-                this.product_event(block, &mut run, pipelines::INITIALIZE, zero)?;
+                this.product_event(block, &mut run, single_block::INITIALIZE, zero)?;
 
                 let mut updated = this.product_iterations(block, count, &state, |this, block, iteration, state| {
                     this.update_product_rows(block, &mut run, body, row_base, iteration, inputs, state)
@@ -1696,7 +1697,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let stages = run.step.copies.stages();
         self.with_participants(block, Participants::CopyIssuer, |this, body| {
             let scales = run.step.scaled.as_ref().map_or(0, |scaled| scaled.barriers().len());
-            let arrivals = pipelines::arrivals(stages, scales).enumerate();
+            let arrivals = single_block::arrivals(stages, scales).enumerate();
             this.set_product_barriers(body, run.barriers, arrivals, initialize)
         })?;
         if initialize {
@@ -2056,7 +2057,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let copies = &run.step.copies;
         let transferred = copies.loads().iter().map(|load| load.bytes()).sum();
-        let [wait, copy] = pipelines::copies(copies.total_bytes(), transferred);
+        let [wait, copy] = single_block::copies(copies.total_bytes(), transferred);
         let stages = self.integer(block, 32, wait.distance(copies.stages()) as u64)?;
         let reuse = append(
             block,
@@ -2177,7 +2178,7 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         let Some(left) = values.left() else {
-            self.product_event(block, run, pipelines::PUBLISH, iteration)?;
+            self.product_event(block, run, single_block::PUBLISH, iteration)?;
             return Ok(values.into_updates());
         };
 
@@ -2194,8 +2195,8 @@ impl<'c, 't> Lowering<'c, 't> {
         })?;
 
         if let Some(scale) = values.factor() {
-            // Tensor memory loads and stores are warp collectives. Skip the round trip only when every row has a factor
-            // of exactly one. The unordered comparison keeps NaNs on the multiplication path.
+            // Tensor memory loads and stores are warp split-product schedules. Skip the round trip only when every row
+            // has a factor of exactly one. The unordered comparison keeps NaNs on the multiplication path.
             let one = self.literal(block, DataType::F32, one_bits(DataType::F32))?;
             let changed =
                 append(block, arith::cmpf(scale, one, FloatingPointComparisonPredicate::NotEqual, location)?)?;
@@ -2228,7 +2229,7 @@ impl<'c, 't> Lowering<'c, 't> {
             )?;
             self.tmem_store_vector(block, tile, 0, packed)?;
         }
-        self.product_event(block, run, pipelines::PUBLISH, iteration)?;
+        self.product_event(block, run, single_block::PUBLISH, iteration)?;
 
         Ok(values.into_updates())
     }
@@ -2268,7 +2269,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Emits the loops of the copy issuer and the matrix warp. The computation threads skip both loops.
     ///
-    /// The copy issuer runs one step per iteration. [`PipelineStep`] specifies the work of the matrix warp, where
+    /// The copy issuer runs one step per iteration. [`SingleBlockStep`] specifies the work of the matrix warp, where
     /// `count` is the number of iterations.
     ///
     ///   | Products              | Steps       | Work in Step `n`                                                    |
@@ -2442,7 +2443,7 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         let [expected, transferred] = ring_bytes(ring, body, transfers, self.synchronization.len());
-        let [reuse, copy] = pipelines::copies(expected, transferred);
+        let [reuse, copy] = single_block::copies(expected, transferred);
 
         let mut synchronization = ProductSynchronization::new(product, stages);
         let count = self.integer(block, 32, range.len() as u64)?;
@@ -2524,7 +2525,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let (_, release) =
                     this.product_site(block, barriers, &mut synchronization, ProductAction::Accumulate, step)?;
                 if this.pair_rank.is_some() {
-                    this.commit_collective_product(block, release, 0b11)?;
+                    this.commit_split_product_product(block, release, 0b11)?;
                 } else {
                     this.commit_product(block, release)?;
                 }

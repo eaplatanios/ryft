@@ -8,15 +8,15 @@
 //!
 //! # Who Packs What
 //!
-//! The product pipeline and the collective schedule of two blocks use this module.
+//! The product pipeline and the split-product schedule of two blocks use this module.
 //!
-//!   | Input                          | Read From     | Packed By              | Function                            |
-//!   | ------------------------------ | ------------- | ---------------------- | ----------------------------------- |
-//!   | Invariant left-hand side input | Global memory | Four computation warps | [`Lowering::pack_scaled`]           |
-//!   | Changing right-hand side input | Copy ring     | Matrix warp            | [`Lowering::pack_scaled`]           |
-//!   | Quantized row of an update     | Registers     | Thread owning the row  | [`Lowering::store_scaled_row`]      |
-//!   | Collective parameter input     | Global memory | First 128 threads      | [`Lowering::pack_collective_input`] |
-//!   | Quantized collective rows      | Registers     | Pointwise warps        | [`Lowering::store_scaled_sectors`]  |
+//!   | Input                          | Read From     | Packed By              | Function                           |
+//!   | ------------------------------ | ------------- | ---------------------- | ---------------------------------- |
+//!   | Invariant left-hand side input | Global memory | Four computation warps | [`Lowering::pack_scaled`]          |
+//!   | Changing right-hand side input | Copy ring     | Matrix warp            | [`Lowering::pack_scaled`]          |
+//!   | Quantized row of an update     | Registers     | Thread owning the row  | [`Lowering::store_scaled_row`]     |
+//!   | Split-product parameter input  | Global memory | First 128 threads      | [`Lowering::pack_split_input`]     |
+//!   | Quantized split-product rows   | Registers     | Pointwise warps        | [`Lowering::store_scaled_sectors`] |
 //!
 //! No function in this module synchronizes. The caller must publish the complete tiles to the asynchronous proxy before
 //! issuing the corresponding scale copies and products. It emits a proxy fence in every packing thread and then a
@@ -56,7 +56,7 @@ pub(super) enum Source<'a, 'c, 't> {
 }
 
 /// Order of the scale tiles in shared memory. Each scale group occupies one 128-word tile, or two consecutive tiles for
-/// the right-hand side input of a 128-row collective product.
+/// the right-hand side input of a 128-row split-product product.
 ///
 /// The following example lists the tiles of two scale groups, `g0` and `g1`:
 ///
@@ -74,11 +74,11 @@ enum ScaleOrder {
     /// for the next 128 rows.
     Matrix { groups: usize },
 
-    /// Left-hand side input of a collective product. Each block stores one tile per group for its own 64 rows, which
+    /// Left-hand side input of a split-product product. Each block stores one tile per group for its own 64 rows, which
     /// fill the first two words of each line.
     Left,
 
-    /// Right-hand side input of a collective product. Each group has one tile for the first `half` rows, followed by
+    /// Right-hand side input of a split-product product. Each group has one tile for the first `half` rows, followed by
     /// one for the other `half`. A half has 64 or 128 rows, and one with 64 rows fills only the first two words of each
     /// line. Both blocks store the scales of all rows.
     Right { half: usize },
@@ -148,7 +148,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.pack_scaled_rows(block, sources, destinations, None, rows, contraction_bytes, packed)
     }
 
-    /// Packs one block's half of an input of a collective product, together with the scales that the block needs.
+    /// Packs one block's half of an input of a split-product product, together with the scales that the block needs.
     ///
     /// The first 128 threads pack this block's half of a contiguous matrix. Each block needs the scales of its own 64
     /// rows on the left-hand side and the scales of both column halves on the right-hand side. Both source windows
@@ -167,7 +167,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `packed`: Whether the elements are `NVFP4` instead of `MXFP8`.
     ///   - `left`: Whether the matrix is the left-hand side input.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn pack_collective_input(
+    pub(super) fn pack_split_input(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         [data, scales]: [&Reference<'c, 't>; 2],
@@ -185,12 +185,12 @@ impl<'c, 't> Lowering<'c, 't> {
         self.pack_scaled_rows(block, sources, destinations, Some((first_row, left)), rows, bytes, packed)
     }
 
-    /// Implements [`Self::pack_scaled`] and [`Self::pack_collective_input`].
+    /// Implements [`Self::pack_scaled`] and [`Self::pack_split_input`].
     ///
-    /// `partition` is `None` for a whole matrix. For a collective product, it holds the first row of this block's half
-    /// and whether the matrix is the left-hand side input. The function then selects that half in the source before
-    /// packing local cells. `NVFP4` scales are stored along with their elements. `MXFP8` scales take a second pass over
-    /// the rows.
+    /// `partition` is `None` for a whole matrix. For a split-product product, it holds the first row of this block's
+    /// half and whether the matrix is the left-hand side input. The function then selects that half in the source
+    /// before packing local cells. `NVFP4` scales are stored along with their elements. `MXFP8` scales take a second
+    /// pass over the rows.
     #[allow(clippy::too_many_arguments)]
     fn pack_scaled_rows(
         &self,
@@ -568,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lowering_pack_collective_input() {
+    fn test_lowering_pack_split_input() {
         let context = Context::new();
         let pack = |left| {
             packing_module(&context, |lowering, block| {
@@ -584,7 +584,7 @@ mod tests {
                 let destinations = [0, 8192].map(|offset| lowering.integer(block, 32, offset).unwrap());
                 let first = lowering.index(block, 64).unwrap();
                 lowering
-                    .pack_collective_input(block, [&data, &scales], destinations, first, 128, 128, true, left)
+                    .pack_split_input(block, [&data, &scales], destinations, first, 128, 128, true, left)
                     .unwrap();
             })
         };

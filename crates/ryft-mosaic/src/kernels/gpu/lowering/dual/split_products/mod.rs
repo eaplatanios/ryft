@@ -1,5 +1,5 @@
-//! Lowers the [collective schedule](crate::kernels::gpu::scheduling::collectives) for [`DualProducts`]. Both blocks
-//! of a cluster contribute to every matrix instruction.
+//! Lowers the [split-product schedule](crate::kernels::gpu::scheduling::split_products) for [`DualProducts`]. Both
+//! blocks of a cluster contribute to every matrix instruction.
 //!
 //! The names `A`, `B`, `F`, `X`, `Y`, `R`, `S`, `U`, `V`, `W`, `Z`, `P`, `Q` and `D` are those of the
 //! [`dual`](crate::kernels::gpu::lowering::dual) module, and `N` is the number of channels. A product is
@@ -61,7 +61,7 @@
 //! and their left-hand side input stays in shared memory for the whole loop. Every cluster computes the complete
 //! projections, even if it owns only half of the output columns.
 //!
-//! With `BF16` rows and 256 channels, each changing tile is _split_ into two halves ([`CollectiveSources::split`]).
+//! With `BF16` rows and 256 channels, each changing tile is _split_ into two halves ([`SplitProductSources::split`]).
 //! `X` and `R` are the same tile in this case, and so are `Y` and `S`. A projection reads 64 rows with all 256 columns
 //! and an update reads all 128 rows with 128 columns. Their common quadrant is already in place, so the update needs a
 //! copy of only one more quadrant. Each update commits its halves separately, which lets the copy warp refill the first
@@ -75,26 +75,27 @@ use ryft_mlir::{Block, DetachedBlock};
 
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::dual::work::ProductLoop;
-use crate::kernels::gpu::lowering::dual::{CollectiveSources, DualProducts, Projection, Sources, TILE_BYTES};
+use crate::kernels::gpu::lowering::dual::{DualProducts, Projection, Sources, SplitProductSources, TILE_BYTES};
 use crate::kernels::gpu::lowering::memory::Reduction;
 use crate::kernels::gpu::lowering::pipeline::MatrixCopy;
 use crate::kernels::gpu::lowering::placement::slot;
 use crate::kernels::gpu::lowering::tiles::{MatrixInput, TileLayout};
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, append, element_type};
-use crate::kernels::gpu::scheduling::collectives::{
-    Collective, CollectiveStep, CopyWait, Issue, Layout, MatrixSource, REDUCTION_THREADS, ROW_THREADS, RowAction,
-};
-use crate::kernels::gpu::scheduling::explicit::CollectiveChoices;
+use crate::kernels::gpu::scheduling::explicit::SplitProductChoices;
 use crate::kernels::gpu::scheduling::placement::{
     Completion, PROJECTION_COLUMNS, REDUCTION_COLUMN, SIGNALS, SUM_COLUMNS, TENSOR_COLUMNS,
+};
+use crate::kernels::gpu::scheduling::split_products::{
+    CopyWait, Issue, Layout, MatrixSource, REDUCTION_THREADS, ROW_THREADS, RowAction, SplitProductProtocol,
+    SplitProductStep,
 };
 
 mod barriers;
 mod protocol;
 
-pub(crate) use self::barriers::CollectiveBarriers;
+pub(crate) use self::barriers::SplitProductBarriers;
 
-impl CollectiveSources {
+impl SplitProductSources {
     /// Binds the layout to the sizes of the input panels and the optional packed input.
     pub(super) fn layout(&self) -> Layout {
         let panels = [0, 1].map(|i| match self.projections[i] {
@@ -108,20 +109,20 @@ impl CollectiveSources {
 
     /// Returns the byte offset of the tiles with one value per row, which follow the reduction buffers.
     pub(super) fn rows(&self) -> usize {
-        self.layout().exchange().end + Reduction::COLLECTIVE_SHARED_BYTES
+        self.layout().exchange().end + Reduction::SPLIT_PRODUCT_SHARED_BYTES
     }
 }
 
 impl DualProducts {
     /// Resolves caller-selected loads and products before checking the resulting protocol. Each pin selects
     /// the orientation of the same pair of changing slots. A second pin must agree with the first.
-    pub(super) fn apply_collective_schedule(
+    pub(super) fn apply_split_product_schedule(
         &mut self,
-        choices: &CollectiveChoices,
+        choices: &SplitProductChoices,
         work: &ProductLoop<'_>,
     ) -> Result<(), (InstructionId, &'static str)> {
         for &(id, offset) in choices.slots() {
-            let Sources::Collective(inputs) = &mut self.sources else {
+            let Sources::SplitProducts(inputs) = &mut self.sources else {
                 return Err((id, "packed projections have no dense copy slots"));
             };
 
@@ -166,14 +167,14 @@ impl DualProducts {
 }
 
 /// The library schedule with the selected tensor maps bound to its transfers.
-pub(super) type Protocol = Collective<MatrixCopy>;
+pub(super) type Protocol = SplitProductProtocol<MatrixCopy>;
 
 impl Protocol {
     /// Binds the matrix inputs selected by the schedule. Only dense products require tensor maps.
     pub(super) fn new(products: &DualProducts, early: bool) -> Self {
         let inputs = match &products.sources {
-            Sources::Independent { .. } => unreachable!(),
-            Sources::Collective(inputs) => Some(inputs),
+            Sources::WholeProducts { .. } => unreachable!(),
+            Sources::SplitProducts(inputs) => Some(inputs),
             Sources::Scaled(_) => None,
         };
 
@@ -213,7 +214,7 @@ impl Protocol {
     ///
     ///   - `lowering`: Resources and native operations for this kernel.
     ///   - `block`: MLIR block that receives the operations.
-    ///   - `products`: Plan of the loop, which must use a collective schedule.
+    ///   - `products`: Plan of the loop, which must use a split-product schedule.
     ///   - `body`: Body region of the loop.
     ///   - `values`: Lowered values of the entry region, indexed by atom. It must contain the references to the kernel
     ///     parameters and the outputs of all retained setup instructions.
@@ -237,8 +238,8 @@ impl Protocol {
         let word = lowering.mlir_context.signless_integer_type(32);
         let copies = &products.copies;
         let (dense, scaled) = match &products.sources {
-            Sources::Independent { .. } => unreachable!(),
-            Sources::Collective(inputs) => (Some(inputs), None),
+            Sources::WholeProducts { .. } => unreachable!(),
+            Sources::SplitProducts(inputs) => (Some(inputs), None),
             Sources::Scaled(sources) => (None, Some(sources.as_ref())),
         };
         let packed = products.sources.scaled();
@@ -299,7 +300,7 @@ impl Protocol {
         let mut fixed = [shared; 2];
         let mut dynamic = [shared; 2];
         let mut updates = [shared; 2];
-        let layout = dense.map(CollectiveSources::layout);
+        let layout = dense.map(SplitProductSources::layout);
         if let Some(layout) = &layout {
             for i in 0..2 {
                 fixed[i] = lowering.add_offset(block, shared, layout.fixed(i))?;
@@ -338,13 +339,13 @@ impl Protocol {
             let address = lowering.add_offset(block, shared, base + 8 * usize::from(slot))?;
             *completion = lowering.shared_pointer_at(block, address)?;
         }
-        let barriers = CollectiveBarriers::new(placement, completions);
+        let barriers = SplitProductBarriers::new(placement, completions);
 
         let source = |matrix: MatrixCopy| values[matrix.input().atom().index()].as_ref().unwrap().reference();
 
         for &step in self.setup() {
             match step {
-                CollectiveStep::StageMatrices => {
+                SplitProductStep::StageMatrices => {
                     let inputs = dense.unwrap();
 
                     // Every invariant matrix that fits in one panel stays in shared memory for the whole loop,
@@ -369,17 +370,17 @@ impl Protocol {
                     }
                     lowering.stage_matrices(block, &resident, barriers.completion(Completion::Load(0, 0)))?;
                 }
-                CollectiveStep::PackInvariants => lowering.when(block, writers, |block| {
+                SplitProductStep::PackInvariants => lowering.when(block, writers, |block| {
                     lowering.pack_invariant_inputs(block, packed.unwrap(), packed_base, values)
                 })?,
-                CollectiveStep::InitializeBarriers => lowering.when(block, first, |block| {
+                SplitProductStep::InitializeBarriers => lowering.when(block, first, |block| {
                     for (&barrier, &arrivals) in barriers.completions().iter().zip(self.arrivals()) {
                         lowering.init_signal(block, barrier, arrivals)?;
                     }
                     block.append_operation(nvvm::fence_mbarrier_init(&[], &[], &[], false, location)?)?;
                     Ok(())
                 })?,
-                CollectiveStep::ClearSums => lowering.when(block, writers, |block| {
+                SplitProductStep::ClearSums => lowering.when(block, writers, |block| {
                     lowering.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
                     let zero = lowering.integer(block, 32, 0)?;
                     let words = lowering.broadcast_vector(block, zero, 64)?;
@@ -389,7 +390,7 @@ impl Protocol {
                     lowering.tmem_complete(block, nvvm::Tcgen05WaitKind::Store)?;
                     lowering.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)
                 })?,
-                CollectiveStep::Join => {
+                SplitProductStep::Join => {
                     lowering.fence_async_shared(block)?;
                     lowering.barrier(block)?;
                 }
@@ -573,7 +574,7 @@ impl Protocol {
                         let offset = layout.projection(i, half).start;
                         let left = this.add_offset(block, fixed[i], offset)?;
                         let right = this.add_offset(block, input, offset)?;
-                        this.issue_collective_product(
+                        this.issue_split_product_product(
                             block,
                             left,
                             MatrixInput::new(tile, right),
@@ -584,7 +585,7 @@ impl Protocol {
                             false,
                         )?;
                     }
-                    this.commit_collective_product(block, barriers.completion(complete), 0b11)
+                    this.commit_split_product_product(block, barriers.completion(complete), 0b11)
                 };
 
                 for &issue in self.issues() {
@@ -659,7 +660,7 @@ impl Protocol {
                                     let [lhs, rhs] = layout.update_inputs(half);
                                     let lhs = this.add_offset(block, left[i], lhs.start)?;
                                     let rhs = this.add_offset(block, input, rhs.start)?;
-                                    this.issue_collective_product(
+                                    this.issue_split_product_product(
                                         block,
                                         lhs,
                                         MatrixInput::new(tile, rhs),
@@ -674,7 +675,7 @@ impl Protocol {
                                     } else {
                                         Completion::Updated(slot)
                                     };
-                                    this.commit_collective_product(block, barriers.completion(completion), 0b11)?;
+                                    this.commit_split_product_product(block, barriers.completion(completion), 0b11)?;
                                 }
                             }
                             Issue::Reduce => {
@@ -688,7 +689,7 @@ impl Protocol {
                                     true,
                                     data_type,
                                 );
-                                this.issue_collective_product(
+                                this.issue_split_product_product(
                                     block,
                                     exchange,
                                     MatrixInput::new(layout, right),
@@ -700,7 +701,7 @@ impl Protocol {
                                 )?;
                             }
                             Issue::Commit { complete } => {
-                                this.commit_collective_product(block, barriers.completion(complete), 0b11)?;
+                                this.commit_split_product_product(block, barriers.completion(complete), 0b11)?;
                             }
                         }
                     }
@@ -716,7 +717,7 @@ impl Protocol {
 
         lowering.when_active(block, rows, |this, block| {
             for (position, initial) in &products.row_inputs {
-                let value = this.initialize_collective_row(block, initial, rank, values)?;
+                let value = this.initialize_split_product_row(block, initial, rank, values)?;
                 inputs.push((body.input_ids()[*position], value));
             }
 
@@ -762,10 +763,10 @@ impl Protocol {
                                 }
                                 Ok(())
                             })?;
-                            this.join_collective_rows(block, &barriers, None)?;
+                            this.join_split_product_rows(block, &barriers, None)?;
                         }
                         RowAction::Acquire(completion) => {
-                            this.acquire_collective_product(block, &barriers, completion, phase)?;
+                            this.acquire_split_product_product(block, &barriers, completion, phase)?;
                         }
                         RowAction::PackUpdates => {
                             this.when(block, writers, |block| {
@@ -781,7 +782,7 @@ impl Protocol {
                             })?;
                         }
                         RowAction::Publish { early } => {
-                            this.publish_collective_rows(
+                            this.publish_split_product_rows(
                                 block,
                                 body,
                                 &products.rows,
@@ -797,7 +798,7 @@ impl Protocol {
                             )?;
                             let space =
                                 if scaled.is_some() { nvvm::SharedSpace::Cluster } else { nvvm::SharedSpace::Cta };
-                            this.join_collective_rows(block, &barriers, Some(space))?;
+                            this.join_split_product_rows(block, &barriers, Some(space))?;
                         }
                         RowAction::Arrive { signal, exchange: send } => {
                             this.when(block, first, |block| {
@@ -826,8 +827,8 @@ impl Protocol {
                     this.pipeline_store_window(block, &copies.stores()[0], |i| captures[i].as_ref().unwrap(), index)?;
                 let destination = this.window(block, &full, &[zero, first_channel], &[128, columns])?;
 
-                this.acquire_collective_product(block, &barriers, Completion::Reduced, phase)?;
-                this.reduce_collective_product(
+                this.acquire_split_product_product(block, &barriers, Completion::Reduced, phase)?;
+                this.reduce_split_product_product(
                     block,
                     products.reduction,
                     &destination,
@@ -842,7 +843,7 @@ impl Protocol {
                 Ok(Vec::new())
             })?;
 
-            this.wait_collective_reductions(block, reducer, false, &barriers)
+            this.wait_split_product_reductions(block, reducer, false, &barriers)
         })?;
 
         lowering.barrier(block)?;
@@ -852,7 +853,7 @@ impl Protocol {
             for i in self.stores() {
                 let update = &products.updates[i];
                 let address = this.add_offset(block, lane, placement.column(SUM_COLUMNS[i]))?;
-                this.store_collective_output(block, address, rank, first_channel, &update.output, values)?;
+                this.store_split_product_output(block, address, rank, first_channel, &update.output, values)?;
             }
             this.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)
         })?;
@@ -922,12 +923,14 @@ mod tests {
     use crate::kernels::gpu::Compiler;
     use crate::kernels::gpu::lowering::dual::tests::{cluster_options, project_definition, target};
     use crate::kernels::gpu::lowering::tests::{integer_constant, producer};
-    use crate::kernels::gpu::scheduling::collectives::CollectiveStep::{
+    use crate::kernels::gpu::scheduling::explicit::{RowPublication, Schedule};
+    use crate::kernels::gpu::scheduling::placement::SplitProductPlacement;
+    use crate::kernels::gpu::scheduling::split_products::SplitProductStep::{
         Acquire, ClearSums, Copy, InitializeBarriers, Read, Reduce, Release, StageMatrices, StageRows, StoreSum,
     };
-    use crate::kernels::gpu::scheduling::collectives::{COLLECTIVE_THREADS, CollectiveOrder, ProjectionCopyOrder};
-    use crate::kernels::gpu::scheduling::explicit::{RowPublication, Schedule};
-    use crate::kernels::gpu::scheduling::placement::CollectivePlacement;
+    use crate::kernels::gpu::scheduling::split_products::{
+        ProjectionCopyOrder, SPLIT_PRODUCT_THREADS, SplitProductOrder,
+    };
     use crate::kernels::gpu::scheduling::work::LoopWork;
     use crate::kernels::gpu::scheduling::{LoopSchedule, MatrixIssuer, MatrixOrder};
     use crate::kernels::gpu::tests::{named_operations, operations};
@@ -935,14 +938,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_dual_products_apply_collective_schedule_roles() {
+    fn test_dual_products_apply_split_product_schedule_roles() {
         let definition = project_definition::<128>();
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
         let step = work.entry().only_loop().unwrap();
         let body = step.body();
-        let plan = Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
-        let order = CollectiveOrder::from_products(
+        let plan = Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
+        let order = SplitProductOrder::from_products(
             &plan,
             &step,
             [&body.product(0).unwrap(), &body.product(1).unwrap()],
@@ -951,16 +954,16 @@ mod tests {
         .unwrap();
         let target = target();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-        let options = |steps: &[CollectiveStep]| {
-            let order = CollectiveOrder::new(&step, steps).unwrap();
-            let plan = plan.clone().with_collective_order(order).unwrap();
-            cluster_options(COLLECTIVE_THREADS).with_loop_schedule(LoopSchedule::Explicit(plan))
+        let options = |steps: &[SplitProductStep]| {
+            let order = SplitProductOrder::new(&step, steps).unwrap();
+            let plan = plan.clone().with_split_product_order(order).unwrap();
+            cluster_options(SPLIT_PRODUCT_THREADS).with_loop_schedule(LoopSchedule::Explicit(plan))
         };
         let position = |action| order.steps().iter().position(|&step| step == action).unwrap();
         let key = |steps| {
             let options = options(steps);
             let report = Compiler.report(&kernel, &target, &options, &schedule);
-            report.require_applied("collective_protocol").unwrap();
+            report.require_applied("split_product_protocol").unwrap();
             Compiler.code_generation_key(&target, &options, &report).unwrap()
         };
 
@@ -993,15 +996,19 @@ mod tests {
 
         let load = Completion::Load(0, 0);
         for (original, replacement, reason) in [
-            (StageMatrices, ClearSums, "each required collective setup step must occur exactly once before the join"),
+            (
+                StageMatrices,
+                ClearSums,
+                "each required split-product setup step must occur exactly once before the join",
+            ),
             (
                 Copy { complete: load, wait: CopyWait::Previous(Completion::Updated(0)) },
                 Copy { complete: load, wait: CopyWait::Current(Completion::Updated(0)) },
                 "each copy must wait for the reader of its destination slot",
             ),
-            (Release, Read(0), "the collective steps do not match the required role boundaries and handoffs"),
+            (Release, Read(0), "the split-product steps do not match the required role boundaries and handoffs"),
             (Reduce(0), Reduce(32), "each read must supply both slab pairs exactly once"),
-            (StoreSum(1), StoreSum(0), "a collective must store each running sum exactly once"),
+            (StoreSum(1), StoreSum(0), "a split-product order must store each running sum exactly once"),
         ] {
             let mut steps = order.steps().to_vec();
             steps[position(original)] = replacement;
@@ -1015,19 +1022,19 @@ mod tests {
     }
 
     #[test]
-    fn test_dual_products_apply_collective_schedule_copies() {
+    fn test_dual_products_apply_split_product_schedule_copies() {
         let definition = project_definition::<512>();
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
         let step = work.entry().only_loop().unwrap();
-        let plan = Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
         let target = target();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-        let options = cluster_options(COLLECTIVE_THREADS);
+        let options = cluster_options(SPLIT_PRODUCT_THREADS);
         let original = Compiler.report(&kernel, &target, &options, &schedule);
         let key = Compiler.code_generation_key(&target, &options, &original).unwrap();
         let body = step.body();
-        let library = CollectiveOrder::from_products(
+        let library = SplitProductOrder::from_products(
             &plan,
             &step,
             [&body.product(0).unwrap(), &body.product(1).unwrap()],
@@ -1038,7 +1045,7 @@ mod tests {
         // Move each transaction together with the wait for its slot. All other steps keep their positions.
         let order = |signals: [Completion; 6]| {
             let transaction = |signal| {
-                let copy = |step: &&CollectiveStep| matches!(step, Copy { complete, .. } if *complete == signal);
+                let copy = |step: &&SplitProductStep| matches!(step, Copy { complete, .. } if *complete == signal);
                 *library.steps().iter().find(copy).unwrap()
             };
             let mut signals = signals.into_iter();
@@ -1046,8 +1053,8 @@ mod tests {
                 Copy { .. } => transaction(signals.next().unwrap()),
                 step => step,
             });
-            let order = CollectiveOrder::new(&step, &steps.collect::<Vec<_>>()).unwrap();
-            options.clone().with_loop_schedule(plan.clone().with_collective_order(order).unwrap())
+            let order = SplitProductOrder::new(&step, &steps.collect::<Vec<_>>()).unwrap();
+            options.clone().with_loop_schedule(plan.clone().with_split_product_order(order).unwrap())
         };
         let loads = [
             Completion::Load(0, 0),
@@ -1067,7 +1074,7 @@ mod tests {
         }
         let reversed = order(reversed);
         let report = Compiler.report(&kernel, &target, &reversed, &schedule);
-        report.require_applied("collective_protocol").unwrap();
+        report.require_applied("split_product_protocol").unwrap();
         assert_ne!(Compiler.code_generation_key(&target, &reversed, &report).unwrap(), key);
         let context = Context::new();
         let module = Compiler.module(&context, &kernel, &target, &reversed, &schedule).unwrap();
@@ -1096,21 +1103,21 @@ mod tests {
         let error = Compiler.admit(&kernel, &target, &order(cyclic), &schedule).unwrap_err();
         let KernelCompilationError::Compiler(Error::Instruction { location, source }) = error else { panic!() };
         assert_eq!(location.instruction(), step.instruction());
-        let expected = "collective loop has a cyclic wait in `Copy(0)` at generation 0";
+        let expected = "split-product loop has a cyclic wait in `Copy(0)` at generation 0";
         assert!(matches!(*source, Error::Invalid { message } if message == expected));
     }
 
     #[test]
-    fn test_dual_products_apply_collective_schedule_projection_copies() {
+    fn test_dual_products_apply_split_product_schedule_projection_copies() {
         let definition = project_definition::<512>();
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
         let step = work.entry().only_loop().unwrap();
         let first = step.body().product(0).unwrap();
-        let plan = Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let target = target();
-        let options = cluster_options(COLLECTIVE_THREADS);
+        let options = cluster_options(SPLIT_PRODUCT_THREADS);
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
 
@@ -1121,7 +1128,7 @@ mod tests {
         let plan = plan.with_projection_copy_order(&first, ProjectionCopyOrder::InvariantFirst).unwrap();
         let options = options.with_loop_schedule(LoopSchedule::Explicit(plan));
         let report = Compiler.report(&kernel, &target, &options, &schedule);
-        report.require_applied("collective_protocol").unwrap();
+        report.require_applied("split_product_protocol").unwrap();
         assert_ne!(Compiler.code_generation_key(&target, &options, &report).unwrap(), key);
 
         // The tensor maps of both invariant inputs precede the changing inputs. Only the first projection
@@ -1140,7 +1147,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dual_products_apply_collective_schedule_projection_copies_split() {
+    fn test_dual_products_apply_split_product_schedule_projection_copies_split() {
         let definition = project_definition::<256>();
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
@@ -1152,9 +1159,9 @@ mod tests {
         ] {
             let product = step.body().product(index).unwrap();
             let plan =
-                Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+                Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
             let plan = plan.with_projection_copy_order(&product, ProjectionCopyOrder::InvariantFirst).unwrap();
-            let options = cluster_options(COLLECTIVE_THREADS).with_loop_schedule(LoopSchedule::Explicit(plan));
+            let options = cluster_options(SPLIT_PRODUCT_THREADS).with_loop_schedule(LoopSchedule::Explicit(plan));
             let error = Compiler.admit(&kernel, &target(), &options, &schedule).unwrap_err();
             let KernelCompilationError::Unsupported { location: Some(location), requested, .. } = error else {
                 panic!()
@@ -1165,7 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dual_products_apply_collective_schedule_matrices() {
+    fn test_dual_products_apply_split_product_schedule_matrices() {
         let definition = project_definition::<512>();
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
@@ -1189,9 +1196,9 @@ mod tests {
             })
             .unwrap();
             let plan =
-                Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+                Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
             let plan = plan.with_matrix_order(order).unwrap();
-            cluster_options(COLLECTIVE_THREADS).with_loop_schedule(LoopSchedule::Explicit(plan))
+            cluster_options(SPLIT_PRODUCT_THREADS).with_loop_schedule(LoopSchedule::Explicit(plan))
         };
         let panels = options(&|issuer| {
             for panel in 0..2 {
@@ -1237,9 +1244,9 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
         let step = work.entry().only_loop().unwrap();
-        let placement = CollectivePlacement::new(|pins| pins.matrix_warp(12)).unwrap();
+        let placement = SplitProductPlacement::new(|pins| pins.matrix_warp(12)).unwrap();
         let plan = Schedule::split_products(&step, RowPublication::Early, placement).unwrap();
-        let options = cluster_options(COLLECTIVE_THREADS).with_loop_schedule(LoopSchedule::Explicit(plan));
+        let options = cluster_options(SPLIT_PRODUCT_THREADS).with_loop_schedule(LoopSchedule::Explicit(plan));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let context = Context::new();
         let module = Compiler.module(&context, &kernel, &target(), &options, &schedule).unwrap();

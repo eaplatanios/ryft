@@ -5,16 +5,16 @@
 //! slots and can copy both inputs together.
 //!
 //! ```text
-//!                first block                         peer
-//!  setup         stage the invariants                initialize the sums
+//!                First Block                         Peer
+//!  Setup         stage the invariants                initialize the sums
 //!                ──────────────────── join ───────────────────────
-//!  iteration     copy X → project U                  stage both updates
+//!  Iteration     copy X → project U                  stage both updates
 //!                copy Y → project V
 //!                write W and Z to the peer
 //!                ────────────────── publish ──────────────────────
 //!                reduce using Wᵀ                     update both sums
 //!                ────────────────── release ──────────────────────
-//!  exit          wait for reductions                 store both sums
+//!  Exit          wait for reductions                 store both sums
 //!                retire local storage                retire local storage
 //! ```
 //!
@@ -28,15 +28,18 @@ use ryft_core::{ArrayMemberType, InstructionId, Typed};
 
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::scheduling::LoopSchedule;
-use crate::kernels::gpu::scheduling::collectives::TILE_BYTES;
 use crate::kernels::gpu::scheduling::placement::{SharedOffset, TensorColumn};
+use crate::kernels::gpu::scheduling::split_products::TILE_BYTES;
 use crate::kernels::gpu::scheduling::work::{WorkLoad, WorkLoop, WorkProduct, WorkRegion};
 
 /// The first two tiles in the peer receive the transformed rows. Each changing input has room for another
 /// two tiles, enough for 256 channels. The first block uses the same offsets for its changing input and transpose.
 pub(crate) const INPUT_OFFSETS: [usize; 2] = [2 * TILE_BYTES, 4 * TILE_BYTES];
 
-/// The complete independent schedule has three setup actions, eleven in each iteration and three at exit.
+/// Four warps read and write all 128 rows of each block's own tensor memory allocation.
+pub(crate) const WHOLE_PRODUCT_THREADS: u32 = 4 * 32;
+
+/// The complete whole-product schedule has three setup actions, eleven in each iteration and three at exit.
 const ACTIONS: usize = 17;
 
 /// Actions of both blocks in one loop. Pass the order to [`Schedule::whole_products`](super::Schedule::whole_products).
@@ -51,7 +54,7 @@ const ACTIONS: usize = 17;
 ///
 /// Admission rejects any other sequence at the product or load that is out of place.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct IndependentOrder {
+pub struct WholeProductOrder {
     /// Digest of the kernel and its loop hints, from [`LoopWork::source_hash`](super::LoopWork::source_hash). Admission
     /// rejects the order for any other kernel.
     source: [u8; 32],
@@ -69,12 +72,12 @@ pub struct IndependentOrder {
     columns: [Option<TensorColumn>; 2],
 }
 
-impl IndependentOrder {
-    /// Runs `build` once. Start by [staging the invariants](IndependentBlocks::stage_invariants)
-    /// and [initializing the sums](IndependentBlocks::initialize_sums). [Join](IndependentBlocks::join) both blocks
-    /// before recording one iteration. Its [release](IndependentBlocks::release) ends the lifetime of the peer's
-    /// inputs. Finish by [waiting for reductions](IndependentBlocks::wait_reductions),
-    /// [storing the sums](IndependentBlocks::store_sums) and [retiring the allocations](IndependentBlocks::retire).
+impl WholeProductOrder {
+    /// Runs `build` once. Start by [staging the invariants](WholeProductBlocks::stage_invariants)
+    /// and [initializing the sums](WholeProductBlocks::initialize_sums). [Join](WholeProductBlocks::join) both blocks
+    /// before recording one iteration. Its [release](WholeProductBlocks::release) ends the lifetime of the peer's
+    /// inputs. Finish by [waiting for reductions](WholeProductBlocks::wait_reductions),
+    /// [storing the sums](WholeProductBlocks::store_sums) and [retiring the allocations](WholeProductBlocks::retire).
     ///
     /// The compiler repeats the iteration up to the kernel's runtime limit. Setup and drain run even if that limit
     /// is zero. Within each phase the two blocks can issue their groups in either order.
@@ -86,10 +89,10 @@ impl IndependentOrder {
     /// and the product that consumes it.
     pub fn new(
         step: &WorkLoop<'_>,
-        build: impl FnOnce(&mut IndependentBlocks<'_>) -> Result<(), Error>,
+        build: impl FnOnce(&mut WholeProductBlocks<'_>) -> Result<(), Error>,
     ) -> Result<Self, Error> {
         step.validate_only_entry_loop()?;
-        let mut blocks = IndependentBlocks {
+        let mut blocks = WholeProductBlocks {
             body: step.body(),
             actions: Vec::with_capacity(ACTIONS),
             slots: [None; 2],
@@ -100,7 +103,7 @@ impl IndependentOrder {
 
         for product in blocks.body.products() {
             if !blocks.issued(product.instruction()) {
-                let message = "missing product in independent order";
+                let message = "missing product in whole-product order";
                 return Err(step.work().invalid(Some(product.instruction()), message.into()));
             }
         }
@@ -140,7 +143,7 @@ impl IndependentOrder {
         let [u, v] = projections;
         let [p, q] = updates;
         Self::new(step, |blocks| {
-            for action in independent([u, v, p, q, &reduction], [load(u)?, load(v)?]) {
+            for action in library_order([u, v, p, q, &reduction], [load(u)?, load(v)?]) {
                 match action {
                     Action::StageInvariants => blocks.stage_invariants()?,
                     Action::InitializeSums => blocks.initialize_sums()?,
@@ -169,11 +172,11 @@ impl IndependentOrder {
     }
 }
 
-/// Records the two blocks' actions for [`IndependentOrder::new`]. Every product and tile load must belong to
+/// Records the two blocks' actions for [`WholeProductOrder::new`]. Every product and tile load must belong to
 /// the selected loop. Each local transfer and matrix instruction waits for its own completion. Use the
 /// [publication](Self::publish) and [release](Self::release) rendezvous to order access to the shared rows.
 /// The builder rejects repeated products and more than 17 actions across setup, one iteration and drain.
-pub struct IndependentBlocks<'o> {
+pub struct WholeProductBlocks<'o> {
     /// Body of the only entry loop. Every product and tile load must belong to this use of the region.
     body: WorkRegion<'o>,
 
@@ -189,7 +192,7 @@ pub struct IndependentBlocks<'o> {
     columns: [Option<TensorColumn>; 2],
 }
 
-impl IndependentBlocks<'_> {
+impl WholeProductBlocks<'_> {
     /// Loads the first block's two invariant matrices into shared and tensor memory, respectively.
     pub fn stage_invariants(&mut self) -> Result<(), Error> {
         self.push(Action::StageInvariants)
@@ -302,7 +305,7 @@ impl IndependentBlocks<'_> {
         let invalid = |message| product.work().invalid(Some(product.instruction()), message);
         let shape = product.output().r#type().as_array_type()?.static_dimensions();
         let Some(&[128, width @ (128 | 256)]) = shape.as_deref() else {
-            return Err(invalid("an independent sum requires 128 rows and 128 or 256 columns".into()));
+            return Err(invalid("an whole-product sum requires 128 rows and 128 or 256 columns".into()));
         };
 
         let start = column.column();
@@ -316,7 +319,7 @@ impl IndependentBlocks<'_> {
 
         let update = self.actions.iter().filter(|step| matches!(step, Action::Update(_))).count();
         if update >= self.columns.len() {
-            return Err(invalid("an independent schedule has only two updates".into()));
+            return Err(invalid("an whole-product schedule has only two updates".into()));
         }
 
         self.update(product)?;
@@ -364,7 +367,11 @@ impl IndependentBlocks<'_> {
     /// Bounds the record independently of the trip count. Admission checks ordering against the actual work.
     fn push(&mut self, action: Action) -> Result<(), Error> {
         if self.actions.len() == ACTIONS {
-            return Err(self.body.enclosing_loop().unwrap().invalid("an independent schedule has at most 17 actions"));
+            return Err(self
+                .body
+                .enclosing_loop()
+                .unwrap()
+                .invalid("an whole-product schedule has at most 17 actions"));
         }
 
         if let Some(instruction) = action.product()
@@ -380,16 +387,16 @@ impl IndependentBlocks<'_> {
 
 /// Setup, one iteration and drain after assigning each product and copy to its physical slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct IndependentPlan {
-    /// Work before the loop in issue order. The last entry is always [`IndependentSetup::Join`].
-    setup: [IndependentSetup; 3],
+pub(crate) struct WholeProductPlan {
+    /// Work before the loop in issue order. The last entry is always [`WholeProductSetup::Join`].
+    setup: [WholeProductSetup; 3],
 
-    /// Work of every iteration in issue order. [`IndependentStep::Publish`] is always third and
-    /// [`IndependentStep::Release`] is always last. The two steps before each of them can trade places.
-    steps: [IndependentStep; 6],
+    /// Work of every iteration in issue order. [`WholeProductStep::Publish`] is always third and
+    /// [`WholeProductStep::Release`] is always last. The two steps before each of them can trade places.
+    steps: [WholeProductStep; 6],
 
-    /// Work after the loop in issue order. The last entry is always [`IndependentDrain::Retire`].
-    drain: [IndependentDrain; 3],
+    /// Work after the loop in issue order. The last entry is always [`WholeProductDrain::Retire`].
+    drain: [WholeProductDrain; 3],
 
     /// Peer input slot of each sum as an index into [`INPUT_OFFSETS`], or [`None`] if the author pinned neither input.
     /// In that case each sum uses the slot at its own position, and the compiler can place the allocation freely.
@@ -400,7 +407,7 @@ pub(crate) struct IndependentPlan {
     columns: [usize; 2],
 }
 
-impl IndependentPlan {
+impl WholeProductPlan {
     /// Resolves a library or user schedule against the actual projection, update and store identities.
     /// Changing the issue order preserves the assignment. A pinned column follows its sum through setup and drain.
     pub(crate) fn new(
@@ -409,7 +416,7 @@ impl IndependentPlan {
         channels: usize,
         schedule: &LoopSchedule,
     ) -> Result<Self, (InstructionId, &'static str)> {
-        if let Some(order) = schedule.independent_order() {
+        if let Some(order) = schedule.whole_product_order() {
             let pins = order.columns.map(|pin| pin.map(TensorColumn::column));
             let mut plan = Self::resolve(&order.actions, products, loads, channels, pins)?;
             for (slot, &load) in order.slots.iter().enumerate() {
@@ -426,7 +433,7 @@ impl IndependentPlan {
             return Ok(plan);
         }
 
-        Self::resolve(&independent(products, loads), products, loads, channels, [None; 2])
+        Self::resolve(&library_order(products, loads), products, loads, channels, [None; 2])
     }
 
     /// Returns the two slots in sum order. Both the copies and the products use this assignment.
@@ -446,45 +453,45 @@ impl IndependentPlan {
 
     /// The first block stages its invariant matrices while the peer initializes both running sums. The
     /// rendezvous publishes those writes even when the runtime limit skips every iteration.
-    pub(crate) fn setup(&self) -> [IndependentSetup; 3] {
+    pub(crate) fn setup(&self) -> [WholeProductSetup; 3] {
         self.setup
     }
 
     /// Returns the operations of one iteration. Per-block actions can overlap between the two rendezvous.
-    pub(crate) fn steps(&self) -> &[IndependentStep; 6] {
+    pub(crate) fn steps(&self) -> &[WholeProductStep; 6] {
         &self.steps
     }
 
     /// The reduction buffers remain live until the last global store completes. The peer can store both sums
     /// concurrently. Each block retires its own product barrier and tensor memory allocation.
-    pub(crate) fn drain(&self) -> [IndependentDrain; 3] {
+    pub(crate) fn drain(&self) -> [WholeProductDrain; 3] {
         self.drain
     }
 
     /// Reports the resolved order, including which block issues first in each phase.
     pub(crate) fn description(&self) -> String {
         let setup = match self.setup[0] {
-            IndependentSetup::StageInvariants => "stage invariants, initialize sums",
-            IndependentSetup::InitializeSums => "initialize sums, stage invariants",
-            IndependentSetup::Join => unreachable!(),
+            WholeProductSetup::StageInvariants => "stage invariants, initialize sums",
+            WholeProductSetup::InitializeSums => "initialize sums, stage invariants",
+            WholeProductSetup::Join => unreachable!(),
         };
 
         let steps = self
             .steps
             .map(|step| match step {
-                IndependentStep::Project([first, _]) => ["project U, V", "project V, U"][usize::from(first)],
-                IndependentStep::StageUpdates([first, _]) => ["stage R, S", "stage S, R"][usize::from(first)],
-                IndependentStep::Publish => "publish rows",
-                IndependentStep::Reduce => "reduce D",
-                IndependentStep::Update([first, _]) => ["update P, Q", "update Q, P"][usize::from(first)],
-                IndependentStep::Release => "release rows",
+                WholeProductStep::Project([first, _]) => ["project U, V", "project V, U"][usize::from(first)],
+                WholeProductStep::StageUpdates([first, _]) => ["stage R, S", "stage S, R"][usize::from(first)],
+                WholeProductStep::Publish => "publish rows",
+                WholeProductStep::Reduce => "reduce D",
+                WholeProductStep::Update([first, _]) => ["update P, Q", "update Q, P"][usize::from(first)],
+                WholeProductStep::Release => "release rows",
             })
             .join(", ");
 
         let drain = match self.drain[0] {
-            IndependentDrain::WaitReductions => "wait for reductions, store sums",
-            IndependentDrain::StoreSums => "store sums, wait for reductions",
-            IndependentDrain::Retire => unreachable!(),
+            WholeProductDrain::WaitReductions => "wait for reductions, store sums",
+            WholeProductDrain::StoreSums => "store sums, wait for reductions",
+            WholeProductDrain::Retire => unreachable!(),
         };
 
         format!("{setup}, join, {steps}, {drain}, retire")
@@ -511,7 +518,8 @@ impl IndependentPlan {
 
         // Each block waits for its own writes before joining the other. No setup work may depend on a non-empty loop,
         // including initialization of the final sums.
-        let mut setup = [IndependentSetup::StageInvariants, IndependentSetup::InitializeSums, IndependentSetup::Join];
+        let mut setup =
+            [WholeProductSetup::StageInvariants, WholeProductSetup::InitializeSums, WholeProductSetup::Join];
         let rest = match actions {
             [Action::StageInvariants, Action::InitializeSums, Action::Join, rest @ ..] => rest,
             [Action::InitializeSums, Action::StageInvariants, Action::Join, rest @ ..] => {
@@ -569,7 +577,7 @@ impl IndependentPlan {
 
         // The reduction buffers stay live through the final asynchronous store. Each block retires its
         // own allocation only after completing its own drain.
-        let mut drain = [IndependentDrain::WaitReductions, IndependentDrain::StoreSums, IndependentDrain::Retire];
+        let mut drain = [WholeProductDrain::WaitReductions, WholeProductDrain::StoreSums, WholeProductDrain::Retire];
         match rest {
             [Action::WaitReductions, Action::StoreSums, Action::Retire] => {}
             [Action::StoreSums, Action::WaitReductions, Action::Retire] => drain.swap(0, 1),
@@ -577,12 +585,12 @@ impl IndependentPlan {
         }
 
         let mut steps = [
-            IndependentStep::Project(project),
-            IndependentStep::StageUpdates(copies),
-            IndependentStep::Publish,
-            IndependentStep::Reduce,
-            IndependentStep::Update(updates),
-            IndependentStep::Release,
+            WholeProductStep::Project(project),
+            WholeProductStep::StageUpdates(copies),
+            WholeProductStep::Publish,
+            WholeProductStep::Reduce,
+            WholeProductStep::Update(updates),
+            WholeProductStep::Release,
         ];
 
         if copies_first {
@@ -609,7 +617,7 @@ impl IndependentPlan {
 
 /// Setup operations of the two blocks, followed by their first rendezvous.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum IndependentSetup {
+pub(crate) enum WholeProductSetup {
     /// The first block loads the matrices that stay the same across iterations.
     StageInvariants,
 
@@ -623,7 +631,7 @@ pub(crate) enum IndependentSetup {
 /// Each variant is one branch or a rendezvous between the two blocks. Indices identify physical slots after admission
 /// has matched every product to its inputs and output.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum IndependentStep {
+pub(crate) enum WholeProductStep {
     /// The first block stages and issues both projections in this order, then writes the rows to its peer.
     Project([u8; 2]),
 
@@ -645,7 +653,7 @@ pub(crate) enum IndependentStep {
 
 /// Exit operations of the first block and its peer, followed by local retirement.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum IndependentDrain {
+pub(crate) enum WholeProductDrain {
     /// The first block waits for its last global accumulation.
     WaitReductions,
 
@@ -660,46 +668,46 @@ pub(crate) enum IndependentDrain {
 /// An update copy names the product that will consume it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 enum Action<P = InstructionId, L = InstructionId> {
-    /// See [`IndependentBlocks::stage_invariants`].
+    /// See [`WholeProductBlocks::stage_invariants`].
     StageInvariants,
 
-    /// See [`IndependentBlocks::initialize_sums`].
+    /// See [`WholeProductBlocks::initialize_sums`].
     InitializeSums,
 
-    /// See [`IndependentBlocks::join`].
+    /// See [`WholeProductBlocks::join`].
     Join,
 
-    /// See [`IndependentBlocks::stage_projection`].
+    /// See [`WholeProductBlocks::stage_projection`].
     StageProjection(L),
 
-    /// See [`IndependentBlocks::project`].
+    /// See [`WholeProductBlocks::project`].
     Project(P),
 
-    /// See [`IndependentBlocks::write_rows`].
+    /// See [`WholeProductBlocks::write_rows`].
     WriteRows,
 
-    /// See [`IndependentBlocks::stage_updates`].
+    /// See [`WholeProductBlocks::stage_updates`].
     StageUpdates([P; 2]),
 
-    /// See [`IndependentBlocks::publish`].
+    /// See [`WholeProductBlocks::publish`].
     Publish,
 
-    /// See [`IndependentBlocks::reduce`].
+    /// See [`WholeProductBlocks::reduce`].
     Reduce(P),
 
-    /// See [`IndependentBlocks::update`].
+    /// See [`WholeProductBlocks::update`].
     Update(P),
 
-    /// See [`IndependentBlocks::release`].
+    /// See [`WholeProductBlocks::release`].
     Release,
 
-    /// See [`IndependentBlocks::wait_reductions`].
+    /// See [`WholeProductBlocks::wait_reductions`].
     WaitReductions,
 
-    /// See [`IndependentBlocks::store_sums`].
+    /// See [`WholeProductBlocks::store_sums`].
     StoreSums,
 
-    /// See [`IndependentBlocks::retire`].
+    /// See [`WholeProductBlocks::retire`].
     Retire,
 }
 
@@ -725,7 +733,7 @@ impl Action {
 
 /// The library order. A downstream author supplies product and load handles. Automatic selection already
 /// knows the corresponding instruction identities and uses the same order without building a work index.
-fn independent<P: Copy, L>([u, v, p, q, d]: [P; 5], [x, y]: [L; 2]) -> [Action<P, L>; ACTIONS] {
+fn library_order<P: Copy, L>([u, v, p, q, d]: [P; 5], [x, y]: [L; 2]) -> [Action<P, L>; ACTIONS] {
     [
         Action::StageInvariants,
         Action::InitializeSums,
@@ -772,53 +780,53 @@ mod tests {
 
     /// Checks the first invalid action and its position in the portable kernel.
     #[track_caller]
-    fn assert_invalid(order: Result<IndependentOrder, Error>, instruction: InstructionId, expected: &str) {
+    fn assert_invalid(order: Result<WholeProductOrder, Error>, instruction: InstructionId, expected: &str) {
         let Err(Error::Instruction { location, source }) = order else { panic!("expected a located error") };
         assert_eq!(location.instruction(), instruction);
         assert!(matches!(*source, Error::Invalid { message } if message == expected));
     }
 
     #[test]
-    fn test_independent_order_new() {
+    fn test_whole_product_order_new() {
         let work = work();
         let step = work.entry().only_loop().unwrap();
-        let missing = IndependentOrder::new(&step, |blocks| blocks.stage_invariants());
+        let missing = WholeProductOrder::new(&step, |blocks| blocks.stage_invariants());
         let first = step.body().product(0).unwrap().instruction();
-        assert_invalid(missing, first, "missing product in independent order");
+        assert_invalid(missing, first, "missing product in whole-product order");
 
-        let long = IndependentOrder::new(&step, |blocks| {
+        let long = WholeProductOrder::new(&step, |blocks| {
             for _ in 0..=ACTIONS {
                 blocks.join()?;
             }
             Ok(())
         });
-        assert_invalid(long, step.instruction(), "an independent schedule has at most 17 actions");
+        assert_invalid(long, step.instruction(), "an whole-product schedule has at most 17 actions");
 
         let work = LoopWork::new(&shared_product_loops().verify().unwrap()).unwrap();
         let step = work.entry().loop_at(0).unwrap();
-        let ambiguous = IndependentOrder::new(&step, |_| unreachable!());
+        let ambiguous = WholeProductOrder::new(&step, |_| unreachable!());
         assert_invalid(ambiguous, step.instruction(), "a two-block product schedule requires a single entry loop");
     }
 
     #[test]
-    fn test_independent_blocks_stage_projection() {
+    fn test_whole_product_blocks_stage_projection() {
         let (work, foreign) = (work(), foreign_work());
         let step = work.entry().only_loop().unwrap();
         let other = foreign.entry().only_loop().unwrap().body().load(0).unwrap();
-        let foreign = IndependentOrder::new(&step, |blocks| blocks.stage_projection(&other));
+        let foreign = WholeProductOrder::new(&step, |blocks| blocks.stage_projection(&other));
         assert_invalid(foreign, other.instruction(), "load belongs to a different kernel or use of the loop body");
     }
 
     #[test]
-    fn test_independent_blocks_project() {
+    fn test_whole_product_blocks_project() {
         let (work, foreign) = (work(), foreign_work());
         let step = work.entry().only_loop().unwrap();
         let other = foreign.entry().only_loop().unwrap().body().product(0).unwrap();
-        let foreign = IndependentOrder::new(&step, |blocks| blocks.project(&other));
+        let foreign = WholeProductOrder::new(&step, |blocks| blocks.project(&other));
         assert_invalid(foreign, other.instruction(), "product belongs to a different kernel or use of the loop body");
 
         let product = step.body().product(0).unwrap();
-        let duplicate = IndependentOrder::new(&step, |blocks| {
+        let duplicate = WholeProductOrder::new(&step, |blocks| {
             blocks.project(&product)?;
             blocks.project(&product)
         });
@@ -826,22 +834,22 @@ mod tests {
     }
 
     #[test]
-    fn test_independent_blocks_stage_updates() {
+    fn test_whole_product_blocks_stage_updates() {
         let work = work();
         let step = work.entry().only_loop().unwrap();
         let product = step.body().product(1).unwrap();
-        let duplicate = IndependentOrder::new(&step, |blocks| blocks.stage_updates([&product, &product]));
+        let duplicate = WholeProductOrder::new(&step, |blocks| blocks.stage_updates([&product, &product]));
         assert_invalid(duplicate, product.instruction(), "each update requires its own staged input");
     }
 
     #[test]
-    fn test_independent_blocks_stage_at() {
+    fn test_whole_product_blocks_stage_at() {
         let work = work();
         let step = work.entry().only_loop().unwrap();
         let first = step.body().load(0).unwrap();
         let second = step.body().load(1).unwrap();
         let stage = |load, offset| {
-            IndependentOrder::new(&step, |blocks| {
+            WholeProductOrder::new(&step, |blocks| {
                 blocks.stage_at(&first, SharedOffset::new(65536))?;
                 blocks.stage_at(load, SharedOffset::new(offset))
             })
@@ -859,7 +867,7 @@ mod tests {
             "peer input at byte 0 must start at one of [65536, 131072]",
         );
 
-        let late = IndependentOrder::new(&step, |blocks| {
+        let late = WholeProductOrder::new(&step, |blocks| {
             blocks.publish()?;
             blocks.stage_at(&first, SharedOffset::new(65536))
         });
@@ -867,44 +875,44 @@ mod tests {
     }
 
     #[test]
-    fn test_independent_blocks_update_at() {
+    fn test_whole_product_blocks_update_at() {
         let work = work();
         let step = work.entry().only_loop().unwrap();
         let product = step.body().product(1).unwrap();
-        let narrow = IndependentOrder::new(&step, |blocks| blocks.update_at(&product, TensorColumn::new(0)?));
-        assert_invalid(narrow, product.instruction(), "an independent sum requires 128 rows and 128 or 256 columns");
+        let narrow = WholeProductOrder::new(&step, |blocks| blocks.update_at(&product, TensorColumn::new(0)?));
+        assert_invalid(narrow, product.instruction(), "an whole-product sum requires 128 rows and 128 or 256 columns");
     }
 
     #[test]
-    fn test_independent_plan_new() {
+    fn test_whole_product_plan_new() {
         let [u, v, p, q, d, x, y] = [0, 1, 2, 3, 4, 5, 6].map(|index| InstructionId::new(RegionId::new(0), index));
-        let plan = IndependentPlan::new([u, v, p, q, d], [x, y], 128, &LoopSchedule::Auto).unwrap();
+        let plan = WholeProductPlan::new([u, v, p, q, d], [x, y], 128, &LoopSchedule::Auto).unwrap();
         assert_eq!(
             plan.steps(),
             &[
-                IndependentStep::Project([0, 1]),
-                IndependentStep::StageUpdates([0, 1]),
-                IndependentStep::Publish,
-                IndependentStep::Reduce,
-                IndependentStep::Update([0, 1]),
-                IndependentStep::Release,
+                WholeProductStep::Project([0, 1]),
+                WholeProductStep::StageUpdates([0, 1]),
+                WholeProductStep::Publish,
+                WholeProductStep::Reduce,
+                WholeProductStep::Update([0, 1]),
+                WholeProductStep::Release,
             ]
         );
     }
 
     #[test]
-    fn test_independent_plan_resolve() {
+    fn test_whole_product_plan_resolve() {
         let [u, v, p, q, d, x, y] = [0, 1, 2, 3, 4, 5, 6].map(|index| InstructionId::new(RegionId::new(0), index));
         let products = [u, v, p, q, d];
         let loads = [x, y];
-        let verify = |actions: &[Action]| IndependentPlan::resolve(actions, products, loads, 128, [None; 2]);
+        let verify = |actions: &[Action]| WholeProductPlan::resolve(actions, products, loads, 128, [None; 2]);
 
         // A projection and update can have identical shapes. The copy and both uses must still match by identity.
-        let wrong = independent([u, p, v, q, d], loads);
+        let wrong = library_order([u, p, v, q, d], loads);
         assert_eq!(verify(&wrong), Err((p, "expected a projection before publishing rows")));
-        let wrong = independent(products, [y, x]);
+        let wrong = library_order(products, [y, x]);
         assert_eq!(verify(&wrong), Err((y, "the staged tile must supply the changing input of the next projection")));
-        let wrong = independent([u, v, p, d, q], loads);
+        let wrong = library_order([u, v, p, d, q], loads);
         assert_eq!(verify(&wrong), Err((d, "expected the inputs of both running sums")));
         let wrong = wrong.map(
             |action| {
@@ -924,7 +932,7 @@ mod tests {
             (Action::Publish, p, "publish the transformed rows before the peer reads them"),
             (Action::Release, p, "release the rows after both updates and the reduction"),
         ] {
-            let mut actions = independent(products, loads).to_vec();
+            let mut actions = library_order(products, loads).to_vec();
             actions.retain(|&action| action != missing);
             assert_eq!(verify(&actions), Err((location, reason)));
         }

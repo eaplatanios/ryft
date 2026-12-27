@@ -7,12 +7,12 @@
 //!
 //! # Supported Layouts
 //!
-//!   | Layout            | Element Types                       | Contracting Axis | Accepted By                     |
-//!   | ----------------- | ----------------------------------- | ---------------- | ------------------------------- |
-//!   | 8-by-8 cells      | `BF16`, `F16`                       | Rows or columns  | Ordinary and pipeline products  |
-//!   | 8-by-16 cells     | `F8E4M3FN` elements of `MXFP8`      | Columns          | Block-scaled pipeline products  |
-//!   | 128-byte swizzle  | `BF16`, `F16`, `F8E4M3FN`, `F8E5M2` | Rows or columns  | Pipeline and two-block products |
-//!   | 64-byte swizzle   | `F8E4M3FN`, `F8E5M2`                | Rows or columns  | Collective products             |
+//!   | Layout           | Element Types                       | Contracting Axis | Accepted By                     |
+//!   | ---------------- | ----------------------------------- | ---------------- | ------------------------------- |
+//!   | 8-by-8 cells     | `BF16`, `F16`                       | Rows or columns  | Ordinary and pipeline products  |
+//!   | 8-by-16 cells    | `F8E4M3FN` elements of `MXFP8`      | Columns          | Block-scaled pipeline products  |
+//!   | 128-byte swizzle | `BF16`, `F16`, `F8E4M3FN`, `F8E5M2` | Rows or columns  | Pipeline and two-block products |
+//!   | 64-byte swizzle  | `F8E4M3FN`, `F8E5M2`                | Rows or columns  | Split-product products          |
 //!
 //! The following example shows a matrix of 32 rows and 64 columns in 8-by-8 cells of 16-bit elements. Cells are
 //! numbered in memory order, 128 bytes apart. A cell stores its rows one after another, so each 16-byte row holds eight
@@ -61,8 +61,8 @@ use crate::kernels::gpu::tmem::TmemOperation;
 use crate::kernels::gpu::lowering::module::TmaWindow;
 
 /// A matrix input bound to a copy slot or to the address of a panel in shared memory. A single-block pipeline records
-/// an offset until it knows which slot is current. A collective binds the address after the copy warp and the matrix
-/// warp have selected the same half of the tile.
+/// an offset until it knows which slot is current. A split-product schedule binds the address after the copy warp and
+/// the matrix warp have selected the same half of the tile.
 #[derive(Copy, Clone)]
 pub(super) struct MatrixInput<Storage = usize> {
     /// Native layout of the matrix, which supplies the descriptor fields and the distance to each contracted step.

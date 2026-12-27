@@ -150,7 +150,7 @@ use crate::kernels::gpu::lowering::{
 };
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::quantization::QuantizationOperation;
-use crate::kernels::gpu::scheduling::pipelines::{PipelineLayout, PipelineOrder};
+use crate::kernels::gpu::scheduling::single_block::{SingleBlockLayout, SingleBlockOrder};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Mma, Options};
 
@@ -160,8 +160,8 @@ use crate::kernels::gpu::{Error, Mma, Options};
 /// the issue width, the location of the left-hand side input and the values that stay resident. [`Lowering::product`]
 /// reads the final choices.
 struct Product {
-    /// Element type of the left-hand side input. The right-hand side input has the same type, except that a collective
-    /// `F8E4M3FN` product can read an `F8E5M2` input.
+    /// Element type of the left-hand side input. The right-hand side input has the same type, except that a
+    /// split-product schedule `F8E4M3FN` product can read an `F8E5M2` input.
     data_type: DataType,
 
     /// Number of stored elements along the contraction. An `NVFP4` byte that packs two values counts once.
@@ -461,7 +461,7 @@ struct Accumulator {
 /// Up to two projections and a dependent update that share one tensor memory allocation in a product pipeline.
 ///
 /// [`MatrixPlan::pair`] identifies the products, their invariant inputs and the carry of one verified loop.
-/// [`PipelineLayout`] assigns the columns and partitions a wide sum over several blocks. The product pipeline checks
+/// [`SingleBlockLayout`] assigns the columns and partitions a wide sum over several blocks. The product pipeline checks
 /// that the same inputs, sum and columns can stay live across the entire chain.
 #[derive(Copy, Clone)]
 pub(super) struct Pair {
@@ -495,7 +495,7 @@ pub(super) struct Pair {
     swizzle: Option<usize>,
 
     /// Columns used by this block for the entire loop.
-    layout: PipelineLayout,
+    layout: SingleBlockLayout,
 }
 
 impl Pair {
@@ -556,7 +556,7 @@ impl Pair {
     }
 
     /// Returns the allocation that the projections and the update share.
-    pub(super) fn layout(&self) -> PipelineLayout {
+    pub(super) fn layout(&self) -> SingleBlockLayout {
         self.layout
     }
 
@@ -566,7 +566,7 @@ impl Pair {
     }
 
     /// Applies the shared memory constraint of the current attempt and any partition requested by the caller.
-    pub(super) fn with_groups(mut self, minimum: usize, order: Option<PipelineOrder>) -> Option<Self> {
+    pub(super) fn with_groups(mut self, minimum: usize, order: Option<SingleBlockOrder>) -> Option<Self> {
         self.layout = self.layout.with_groups(minimum, self.swizzle, order)?;
         Some(self)
     }
@@ -713,9 +713,9 @@ impl Placement {
 
     /// Records an ordinary matrix multiplication whose issues start with at most 256 output channels.
     ///
-    /// The final plan checks that an unscaled `F8E4M3FN` product has a matching collective or paired schedule and that
-    /// a product with 16 output channels belongs to a pair of projections (see [`Plan::unsupported_product`]).
-    /// `rows` is the number of logical rows assigned to the product. Only a collective schedule also accepts an
+    /// The final plan checks that an unscaled `F8E4M3FN` product has a matching split-product or paired schedule and
+    /// that a product with 16 output channels belongs to a pair of projections (see [`Plan::unsupported_product`]).
+    /// `rows` is the number of logical rows assigned to the product. Only a split-product schedule also accepts an
     /// `F8E5M2` right-hand side input.
     ///
     /// # Errors
@@ -727,7 +727,7 @@ impl Placement {
         operation: &DotOperation,
         inputs: &[ArrayType; 2],
         rows: usize,
-        collective: bool,
+        split_products: bool,
     ) -> Result<(), Error> {
         if rows != 128 {
             return Err(Error::Unsupported {
@@ -740,7 +740,7 @@ impl Placement {
         let right = inputs[1].data_type();
         let compatible = match data_type {
             DataType::F16 | DataType::BF16 => right == data_type,
-            DataType::F8E4M3FN => right == data_type || collective && right == DataType::F8E5M2,
+            DataType::F8E4M3FN => right == data_type || split_products && right == DataType::F8E5M2,
             _ => false,
         };
         if operation.dimensions() != DotOperation::matmul().dimensions()
@@ -751,7 +751,7 @@ impl Placement {
             return Err(Error::Unsupported {
                 operation: operation.name(),
                 reason: "`tcgen05` requires ordinary matmul with matching `F16`, `BF16`, or `F8E4M3FN` inputs and \
-                         explicit `F32` accumulation. Collective `F8E4M3FN` products accept an `F8E5M2` right input"
+                         explicit `F32` accumulation. `F8E4M3FN` split products accept an `F8E5M2` right input"
                     .to_owned(),
             });
         }
@@ -1339,7 +1339,7 @@ impl MatrixPlan {
     /// The loop body must have one or two projections, each with its own invariant left-hand side input, or an update
     /// that consumes rows computed from staged tiles. With both, the update must come last, contract the output
     /// channels of the projections and depend on every projection. If the sum does not fit or has more than 256
-    /// columns, [`PipelineLayout`] partitions it across blocks.
+    /// columns, [`SingleBlockLayout`] partitions it across blocks.
     ///
     /// Returns `None` if the kernel has explicit allocations, the loop does not match or its columns exceed the budget.
     /// The caller then lowers the kernel without a product pipeline. This function does not check everything a pipeline
@@ -1512,7 +1512,7 @@ impl MatrixPlan {
             .then(|| swizzle_columns(product.data_type))
         });
         let scales = scaled.then(|| ScaleLayout::new(scale_columns, if ordinary_update { 0 } else { channels }));
-        let layout = PipelineLayout::new(
+        let layout = SingleBlockLayout::new(
             products.len(),
             projection.channels,
             projection.contraction,
@@ -1612,7 +1612,7 @@ impl MatrixPlan {
         };
         let projections = usize::from(input.is_some());
         let data_type = product.data_type;
-        let layout = PipelineLayout::new(projections, width, contraction, data_type, None, channels, None)?;
+        let layout = SingleBlockLayout::new(projections, width, contraction, data_type, None, channels, None)?;
         Some(Pair {
             first: input.map(|_| id),
             additional: None,
@@ -1689,9 +1689,9 @@ impl MatrixPlan {
 impl Plan {
     /// Returns the first product that needs a specialized schedule but did not get one, with the unmet requirement.
     ///
-    /// An unscaled `F8E4M3FN` product must belong to a collective schedule or update the sum of a product pipeline with
-    /// block-scaled projections. A product with 16 output channels must belong to a product pipeline. Planning turns
-    /// the result into an error.
+    /// An unscaled `F8E4M3FN` product must belong to a split-product schedule or update the sum of a product pipeline
+    /// with block-scaled projections. A product with 16 output channels must belong to a product pipeline. Planning
+    /// turns the result into an error.
     pub(super) fn unsupported_product(&self) -> Option<(InstructionId, &'static str)> {
         let pair = |id| self.entry.pipeline().and_then(|pipeline| pipeline.pair(id));
         self.matrix
@@ -1701,12 +1701,12 @@ impl Plan {
             .filter_map(|(&id, product)| {
                 if product.scales.is_none()
                     && product.data_type == DataType::F8E4M3FN
-                    && !self.is_collective_body(id.region())
+                    && !self.is_split_product_body(id.region())
                     && !pair(id).is_some_and(|pair| pair.scale_layout().is_some() && pair.update() == Some(id))
                 {
                     Some((
                         id,
-                        "ordinary `F8E4M3FN` products require a collective schedule or a block-scaled projection",
+                        "ordinary `F8E4M3FN` products require a split-product schedule or a block-scaled projection",
                     ))
                 } else if product.channels == 16 && pair(id).is_none() {
                     Some((id, "16 output columns require two paired `BF16` projections and a resident update"))
@@ -1732,10 +1732,10 @@ impl Plan {
         };
 
         if let Some(products) = self.entry.dual() {
-            if products.is_collective() {
+            if products.is_split_products() {
                 let channels = product.channels.min(256);
                 return format!(
-                    "{instruction}, collective products, shared inputs, 64 rows per block, \
+                    "{instruction}, split-product products, shared inputs, 64 rows per block, \
                      {channels} output channels",
                 );
             }
@@ -3470,7 +3470,8 @@ mod tests {
         assert!(matches!(
             Plan::new(&kernel, &target, &options, &KernelSchedule::new()).map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "dot", reason })
-                if reason == "ordinary `F8E4M3FN` products require a collective schedule or a block-scaled projection",
+                if reason == "ordinary `F8E4M3FN` products require a split-product schedule or a block-scaled \
+                              projection",
         ));
     }
 

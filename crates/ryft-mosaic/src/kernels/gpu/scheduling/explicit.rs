@@ -10,13 +10,13 @@ use std::sync::Arc;
 use ryft_core::{ArrayIrOperation, ArrayIrType, ArrayOperation, InstructionId, Operation, Typed, ValueId};
 use ryft_kernels::{GridExecution, KernelExtension, KernelOperation, VerifiedKernel};
 
-use crate::kernels::gpu::scheduling::collectives::{CollectiveOrder, ProjectionCopyOrder};
 use crate::kernels::gpu::scheduling::groups::{GroupOrder, ProductGroups};
-use crate::kernels::gpu::scheduling::independent::IndependentOrder;
 use crate::kernels::gpu::scheduling::issues::MatrixOrder;
-use crate::kernels::gpu::scheduling::pipelines::{Pipeline, PipelineOrder};
-use crate::kernels::gpu::scheduling::placement::{CollectivePlacement, PipelineOffset, SharedOffset};
+use crate::kernels::gpu::scheduling::placement::{SplitProductOffset, SharedOffset, SplitProductPlacement};
+use crate::kernels::gpu::scheduling::single_block::{SingleBlockOrder, SingleBlockProducts};
+use crate::kernels::gpu::scheduling::split_products::{ProjectionCopyOrder, SplitProductOrder};
 use crate::kernels::gpu::scheduling::wgmma::{WgmmaGroups, WgmmaOrder};
+use crate::kernels::gpu::scheduling::whole_products::WholeProductOrder;
 use crate::kernels::gpu::scheduling::work::{
     LoopWork, WorkLoad, WorkLoop, WorkProduct, WorkRegion, WorkRow, WorkStore,
 };
@@ -25,7 +25,7 @@ use crate::kernels::gpu::{
     Error, GpuOperation, Launch, MAXIMUM_COPY_GROUPS, Options, Target, TmemOperation, source_hash,
 };
 
-/// When the row warps publish the inputs of two collective updates.
+/// When the row warps publish the inputs of two split-product updates.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RowPublication {
     /// Publish the second input as soon as the first projection completes. Admission requires that the input can be
@@ -104,21 +104,21 @@ impl Schedule {
     #[inline]
     pub fn single_block(
         work: &LoopWork,
-        build: impl FnOnce(&mut Pipeline<'_>) -> Result<(), Error>,
+        build: impl FnOnce(&mut SingleBlockProducts<'_>) -> Result<(), Error>,
     ) -> Result<Self, Error> {
-        Ok(Self::new(work, Assignment::Pipeline(Pipeline::build(work, build)?)))
+        Ok(Self::new(work, Assignment::SingleBlock(SingleBlockProducts::build(work, build)?)))
     }
 
     /// Assigns the two projections and the reduction to the first block and the two sums to its peer, in the given
     /// order. Use [`ProductSchedule::WholeProducts`] for the library's order. Admission checks the products, their
     /// input sharing, the initial sums and the final stores.
     #[inline]
-    pub fn whole_products(order: IndependentOrder) -> Self {
-        Self { source: *order.source_hash(), assignment: Arc::new(Assignment::Independent(order)) }
+    pub fn whole_products(order: WholeProductOrder) -> Self {
+        Self { source: *order.source_hash(), assignment: Arc::new(Assignment::WholeProducts(order)) }
     }
 
     /// Divides all five products between the two blocks and chooses when the second update can start. Use
-    /// [`CollectivePlacement::default`] to keep the built-in locations or [`CollectivePlacement::new`] to pin them.
+    /// [`SplitProductPlacement::default`] to keep the built-in locations or [`SplitProductPlacement::new`] to pin them.
     ///
     /// # Errors
     ///
@@ -127,12 +127,12 @@ impl Schedule {
     pub fn split_products(
         step: &WorkLoop<'_>,
         publication: RowPublication,
-        placement: CollectivePlacement,
+        placement: SplitProductPlacement,
     ) -> Result<Self, Error> {
         step.validate_only_entry_loop()?;
         Ok(Self::new(
             step.work(),
-            Assignment::Collective(CollectiveChoices {
+            Assignment::SplitProducts(SplitProductChoices {
                 instruction: step.instruction(),
                 publication,
                 placement,
@@ -462,20 +462,21 @@ impl Schedule {
         Ok(self)
     }
 
-    /// Assigns the setup, transfers, row exchange, reduction and drain of both blocks of a collective. This order
-    /// includes all copy transactions. Use [`Self::with_matrix_order`] to choose the matrix instructions separately.
+    /// Assigns the setup, transfers, row exchange, reduction and drain of both blocks of a split-product schedule. This
+    /// order includes all copy transactions. Use [`Self::with_matrix_order`] to choose the matrix instructions
+    /// separately.
     ///
     /// # Errors
     ///
     /// Rejects a different loop or schedule family and a second order.
-    pub fn with_collective_order(mut self, order: CollectiveOrder) -> Result<Self, Error> {
-        let choices = Self::collective_choices(&mut self.assignment, "a collective order")?;
+    pub fn with_split_product_order(mut self, order: SplitProductOrder) -> Result<Self, Error> {
+        let choices = Self::split_product_choices(&mut self.assignment, "a split-product order")?;
         if order.source_hash() != &self.source || order.instruction() != choices.instruction {
-            return Err(Error::Invalid { message: "the collective order belongs to a different loop".into() });
+            return Err(Error::Invalid { message: "the split-product order belongs to a different loop".into() });
         }
 
         if choices.order.is_some() {
-            return Err(Error::Invalid { message: "the schedule already has a collective order".into() });
+            return Err(Error::Invalid { message: "the schedule already has a split-product order".into() });
         }
 
         choices.order = Some(order);
@@ -483,14 +484,14 @@ impl Schedule {
         Ok(self)
     }
 
-    /// Replaces the collective matrix warp's default issue order. The copy, row and reduction warps retain their
+    /// Replaces the split-product matrix warp's default issue order. The copy, row and reduction warps retain their
     /// schedules. Admission checks panel coverage, slot lifetimes and the waits between all four roles together.
     ///
     /// # Errors
     ///
     /// Rejects a different loop or schedule family and a second order.
     pub fn with_matrix_order(mut self, order: MatrixOrder) -> Result<Self, Error> {
-        let choices = Self::collective_choices(&mut self.assignment, "a matrix order")?;
+        let choices = Self::split_product_choices(&mut self.assignment, "a matrix order")?;
         if order.source_hash() != &self.source || order.instruction() != choices.instruction {
             return Err(Error::Invalid { message: "the matrix order belongs to a different loop".into() });
         }
@@ -504,16 +505,16 @@ impl Schedule {
         Ok(self)
     }
 
-    /// Binds the changing input of a collective projection to a shared slot. The compiler can exchange two equal-sized
-    /// slots. Any update reusing that storage moves with it. Split projections alternate slots, so `offset` selects the
-    /// first iteration.
+    /// Binds the changing input of a split-product projection to a shared slot. The compiler can exchange two
+    /// equal-sized slots. Any update reusing that storage moves with it. Split projections alternate slots, so `offset`
+    /// selects the first iteration.
     ///
     /// # Errors
     ///
     /// Rejects a load from another loop, a duplicate pin and a different schedule family. Admission requires a distinct
     /// dense input at one of the compatible offsets listed in `product_placement`.
-    pub fn with_projection_slot(mut self, load: &WorkLoad<'_>, offset: PipelineOffset) -> Result<Self, Error> {
-        let choices = Self::collective_choices(&mut self.assignment, "a projection slot")?;
+    pub fn with_projection_slot(mut self, load: &WorkLoad<'_>, offset: SplitProductOffset) -> Result<Self, Error> {
+        let choices = Self::split_product_choices(&mut self.assignment, "a projection slot")?;
         let id = load.instruction();
 
         load.work().validate_source(&self.source, id)?;
@@ -527,7 +528,7 @@ impl Schedule {
         };
 
         if choices.slots.len() == 2 {
-            return Err(load.invalid("a collective has only two projection slots"));
+            return Err(load.invalid("a split-product schedule has only two projection slots"));
         }
 
         if choices.slots.iter().any(|&(_, other)| other == offset) {
@@ -539,10 +540,10 @@ impl Schedule {
         Ok(self)
     }
 
-    /// Chooses which input the collective copy warp stages first for every panel of `projection`. A streamed projection
-    /// stages both inputs together. The two copies fill distinct slots and signal the same barrier. With no explicit
-    /// order, the changing input goes first. A [collective order](Self::with_collective_order) instead orders whole
-    /// transactions.
+    /// Chooses which input the split-product copy warp stages first for every panel of `projection`. A streamed
+    /// projection stages both inputs together. The two copies fill distinct slots and signal the same barrier. With no
+    /// explicit order, the changing input goes first. A [split-product order](Self::with_split_product_order) instead
+    /// orders whole transactions.
     ///
     /// # Errors
     ///
@@ -554,7 +555,7 @@ impl Schedule {
         projection: &WorkProduct<'_>,
         order: ProjectionCopyOrder,
     ) -> Result<Self, Error> {
-        let choices = Self::collective_choices(&mut self.assignment, "a projection copy order")?;
+        let choices = Self::split_product_choices(&mut self.assignment, "a projection copy order")?;
         let id = projection.instruction();
 
         let invalid = |message: &str| projection.work().invalid(Some(id), message.into());
@@ -570,20 +571,20 @@ impl Schedule {
         };
 
         if choices.copy_orders.len() == 2 {
-            return Err(invalid("a collective has only two projections"));
+            return Err(invalid("a split-product schedule has only two projections"));
         }
 
         choices.copy_orders.insert(position, (id, order));
         Ok(self)
     }
 
-    /// Skips the dependency proof for a collective with explicit role and matrix orders. Admission still checks the
-    /// selected instructions, transactions, target and storage. The report records `unverified` under
-    /// `collective_protocol`.
+    /// Skips the dependency proof for a split-product schedule with explicit role and matrix orders. Admission still
+    /// checks the selected instructions, transactions, target and storage. The report records `unverified` under
+    /// `split_product_protocol`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Invalid`] unless both orders have been supplied for this collective.
+    /// Returns [`Error::Invalid`] unless both orders have been supplied for this split-product schedule.
     ///
     /// # Safety
     ///
@@ -591,10 +592,10 @@ impl Schedule {
     /// matrix operation completes before its result is consumed or its storage is reused, including across loop
     /// iterations and during the drain. A violation can deadlock the device or cause a data race.
     pub unsafe fn without_protocol_verification(mut self) -> Result<Self, Error> {
-        let choices = Self::collective_choices(&mut self.assignment, "an unverified protocol")?;
+        let choices = Self::split_product_choices(&mut self.assignment, "an unverified protocol")?;
         if choices.order.is_none() || choices.matrix_order.is_none() {
             return Err(Error::Invalid {
-                message: "skipping verification requires explicit collective and matrix orders".into(),
+                message: "skipping verification requires explicit split-product and matrix orders".into(),
             });
         }
         choices.verify = false;
@@ -604,12 +605,12 @@ impl Schedule {
     /// Returns the publication order that the library orders of `step` must follow. Reading it from the schedule keeps
     /// the row, copy and matrix warps on the same timeline.
     pub(super) fn publication(&self, step: &WorkLoop<'_>) -> Result<RowPublication, Error> {
-        let Assignment::Collective(choices) = self.assignment.as_ref() else {
-            return Err(step.invalid("the library orders require a collective schedule"));
+        let Assignment::SplitProducts(choices) = self.assignment.as_ref() else {
+            return Err(step.invalid("the library orders require a split-product schedule"));
         };
 
         if step.work().source_hash() != &self.source || step.instruction() != choices.instruction {
-            return Err(step.invalid("the collective schedule belongs to a different loop"));
+            return Err(step.invalid("the split-product schedule belongs to a different loop"));
         }
 
         Ok(choices.publication)
@@ -624,9 +625,9 @@ impl Schedule {
     pub(crate) fn family(&self) -> &LoopSchedule {
         match self.assignment.as_ref() {
             Assignment::Ordinary(_) => &LoopSchedule::Ordinary,
-            Assignment::Pipeline(_) => &LoopSchedule::Products(ProductSchedule::SingleBlock),
-            Assignment::Independent(_) => &LoopSchedule::Products(ProductSchedule::WholeProducts),
-            Assignment::Collective(_) => &LoopSchedule::Products(ProductSchedule::SplitProducts),
+            Assignment::SingleBlock(_) => &LoopSchedule::Products(ProductSchedule::SingleBlock),
+            Assignment::WholeProducts(_) => &LoopSchedule::Products(ProductSchedule::WholeProducts),
+            Assignment::SplitProducts(_) => &LoopSchedule::Products(ProductSchedule::SplitProducts),
         }
     }
 
@@ -634,7 +635,7 @@ impl Schedule {
     pub(crate) fn required_launch(&self) -> Option<Launch> {
         match self.assignment() {
             Assignment::Ordinary(choices) => choices.launch,
-            Assignment::Pipeline(_) | Assignment::Independent(_) | Assignment::Collective(_) => None,
+            Assignment::SingleBlock(_) | Assignment::WholeProducts(_) | Assignment::SplitProducts(_) => None,
         }
     }
 
@@ -650,13 +651,13 @@ impl Schedule {
         Ok(choices)
     }
 
-    /// Opens the choices of a collective schedule in the same way as [`Self::ordinary_choices`].
-    fn collective_choices<'a>(
+    /// Opens the choices of a split-product schedule in the same way as [`Self::ordinary_choices`].
+    fn split_product_choices<'a>(
         assignment: &'a mut Arc<Assignment>,
         choice: &str,
-    ) -> Result<&'a mut CollectiveChoices, Error> {
-        let Assignment::Collective(choices) = Arc::make_mut(assignment) else {
-            return Err(Error::Invalid { message: format!("{choice} requires a collective schedule") });
+    ) -> Result<&'a mut SplitProductChoices, Error> {
+        let Assignment::SplitProducts(choices) = Arc::make_mut(assignment) else {
+            return Err(Error::Invalid { message: format!("{choice} requires a split-product schedule") });
         };
         Ok(choices)
     }
@@ -802,9 +803,9 @@ impl Schedule {
                     }
                 }
             }
-            Assignment::Pipeline(_) | Assignment::Independent(_) | Assignment::Collective(_) => {
+            Assignment::SingleBlock(_) | Assignment::WholeProducts(_) | Assignment::SplitProducts(_) => {
                 // The builders checked the entry loop against this exact source. Those of pipeline and independent
-                // schedules also checked its products, while admission checks the products of a collective schedule.
+                // schedules also checked its products, while admission checks the products of a split-product schedule.
             }
         }
 
@@ -1260,7 +1261,7 @@ impl OrdinaryChoices {
 
 /// Choices for a loop whose five products span both blocks.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct CollectiveChoices {
+pub(crate) struct SplitProductChoices {
     /// The only loop in the entry region.
     instruction: InstructionId,
 
@@ -1268,32 +1269,32 @@ pub(crate) struct CollectiveChoices {
     publication: RowPublication,
 
     /// Warp joins, completion barriers and tensor columns.
-    placement: CollectivePlacement,
+    placement: SplitProductPlacement,
 
     /// Whether admission must prove the dependencies between the four roles.
     verify: bool,
 
     /// Actions of all four roles, or [`None`] for the library order.
-    order: Option<CollectiveOrder>,
+    order: Option<SplitProductOrder>,
 
     /// Actions of the matrix issuer, or [`None`] for the library order.
     matrix_order: Option<MatrixOrder>,
 
     /// Shared slots of the changing projection inputs in the first iteration, in instruction order.
-    slots: Vec<(InstructionId, PipelineOffset)>,
+    slots: Vec<(InstructionId, SplitProductOffset)>,
 
     /// Order of the two copies in each panel of a projection, in instruction order.
     copy_orders: Vec<(InstructionId, ProjectionCopyOrder)>,
 }
 
-impl CollectiveChoices {
+impl SplitProductChoices {
     /// Returns when the row warps publish the inputs of the updates.
     pub(crate) fn publication(&self) -> RowPublication {
         self.publication
     }
 
     /// Returns the warp joins, completion barriers and tensor columns.
-    pub(crate) fn placement(&self) -> CollectivePlacement {
+    pub(crate) fn placement(&self) -> SplitProductPlacement {
         self.placement
     }
 
@@ -1303,7 +1304,7 @@ impl CollectiveChoices {
     }
 
     /// Returns the actions of all four roles, or [`None`] for the library order.
-    pub(crate) fn order(&self) -> Option<&CollectiveOrder> {
+    pub(crate) fn order(&self) -> Option<&SplitProductOrder> {
         self.order.as_ref()
     }
 
@@ -1313,7 +1314,7 @@ impl CollectiveChoices {
     }
 
     /// Returns the shared slots of the changing projection inputs in the first iteration, in instruction order.
-    pub(crate) fn slots(&self) -> &[(InstructionId, PipelineOffset)] {
+    pub(crate) fn slots(&self) -> &[(InstructionId, SplitProductOffset)] {
         &self.slots
     }
 
@@ -1331,14 +1332,14 @@ pub(super) enum Assignment {
 
     /// Order the products of a chain of single-block loops. The map has one entry for each loop in the entry region,
     /// keyed by the instruction of that loop.
-    Pipeline(BTreeMap<InstructionId, PipelineOrder>),
+    SingleBlock(BTreeMap<InstructionId, SingleBlockOrder>),
 
     /// Give each block of the cluster whole products of the only entry loop. The first block projects and reduces while
     /// its peer updates both sums.
-    Independent(IndependentOrder),
+    WholeProducts(WholeProductOrder),
 
     /// Divide every product of the only entry loop between the two blocks of the cluster.
-    Collective(CollectiveChoices),
+    SplitProducts(SplitProductChoices),
 }
 
 /// All rings in one uniquely attached body advance together.
@@ -1439,18 +1440,18 @@ mod tests {
     };
     use ryft_macros::kernel;
 
-    use crate::kernels::gpu::scheduling::collectives::CollectiveStep;
-    use crate::kernels::gpu::scheduling::collectives::CollectiveStep::{
-        Acquire, Arrive, ClearSums, Copy, Drain, DrainReductions, Exchange, InitializeBarriers, Issue, Join,
-        PackInvariants, PackProjections, PackUpdates, PublishRows, Read, Release, Retire, StageMatrices, StageRows,
-        StoreSum,
-    };
-    use crate::kernels::gpu::scheduling::collectives::CopyWait::{Current, Previous};
     use crate::kernels::gpu::scheduling::placement::Completion::{
         Load, Partial, Projected, Ready, Reduced, Staged, Transformed, Updated,
     };
     use crate::kernels::gpu::scheduling::placement::{
         BarrierOffset, Completion, JoinIndex, TensorColumn, TensorView, WarpJoin,
+    };
+    use crate::kernels::gpu::scheduling::split_products::CopyWait::{Current, Previous};
+    use crate::kernels::gpu::scheduling::split_products::SplitProductStep;
+    use crate::kernels::gpu::scheduling::split_products::SplitProductStep::{
+        Acquire, Arrive, ClearSums, Copy, Drain, DrainReductions, Exchange, InitializeBarriers, Issue, Join,
+        PackInvariants, PackProjections, PackUpdates, PublishRows, Read, Release, Retire, StageMatrices, StageRows,
+        StoreSum,
     };
     use crate::kernels::gpu::tests::{
         copy_definition, projection_definition, shared_product_loops, warp_mma_definition, wgmma_accumulate_definition,
@@ -1578,7 +1579,7 @@ mod tests {
 
     /// Constructs the four roles independently of the matrix warp's instruction sequence. The dense and fully scaled
     /// fixtures own 128 output columns per block. The mixed fixture owns 64.
-    fn collective_order(step: &WorkLoop<'_>, publication: RowPublication) -> CollectiveOrder {
+    fn split_product_order(step: &WorkLoop<'_>, publication: RowPublication) -> SplitProductOrder {
         let body = step.body();
         let encoded = body.projections().any(|product| product.lhs().scale().is_some());
         let scaled = body.only_reduction().unwrap().product().unwrap().lhs().scale().is_some();
@@ -1647,19 +1648,19 @@ mod tests {
         // The reduction warps release the tensor columns as soon as the final read completes.
         steps.extend([Acquire(Reduced), Read(0)]);
         if encoded && !scaled {
-            steps.extend([Release, CollectiveStep::Reduce(0), CollectiveStep::Reduce(32)]);
+            steps.extend([Release, SplitProductStep::Reduce(0), SplitProductStep::Reduce(32)]);
         } else {
             steps.extend([
-                CollectiveStep::Reduce(0),
-                CollectiveStep::Reduce(32),
+                SplitProductStep::Reduce(0),
+                SplitProductStep::Reduce(32),
                 Read(64),
                 Release,
-                CollectiveStep::Reduce(64),
-                CollectiveStep::Reduce(96),
+                SplitProductStep::Reduce(64),
+                SplitProductStep::Reduce(96),
             ]);
         }
         steps.extend([DrainReductions, Join, StoreSum(0), StoreSum(1), Retire]);
-        CollectiveOrder::new(step, &steps).unwrap()
+        SplitProductOrder::new(step, &steps).unwrap()
     }
 
     /// Checks both the selected instruction and the exact cause of a rejected choice.
@@ -1728,15 +1729,18 @@ mod tests {
         };
 
         let complete = order(false);
-        let plan = Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
         assert_eq!(complete, MatrixOrder::from_products(&plan, &step, [&first, &second], [&shared, &other]).unwrap());
 
         let (target, options) = dual_configuration(448);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-        let roles = collective_order(&step, RowPublication::Together);
-        assert_eq!(roles, CollectiveOrder::from_products(&plan, &step, [&first, &second], [&shared, &other]).unwrap());
+        let roles = split_product_order(&step, RowPublication::Together);
+        assert_eq!(
+            roles,
+            SplitProductOrder::from_products(&plan, &step, [&first, &second], [&shared, &other]).unwrap()
+        );
         let custom = |order| {
-            let plan = plan.clone().with_collective_order(roles.clone()).unwrap();
+            let plan = plan.clone().with_split_product_order(roles.clone()).unwrap();
             options.clone().with_loop_schedule(plan.with_matrix_order(order).unwrap())
         };
         let automatic = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
@@ -1745,7 +1749,7 @@ mod tests {
 
         // Move the projections and reduction into the groups formerly occupied by the sums. Their scales must
         // follow the same permutation, including the single encoded projection in a mixed schedule.
-        let placement = CollectivePlacement::new(|pins| {
+        let placement = SplitProductPlacement::new(|pins| {
             pins.tensor(TensorView::Projection(1), TensorColumn::new(64)?)?;
             pins.tensor(TensorView::Reduction, TensorColumn::new(128)?)
         })
@@ -1753,7 +1757,7 @@ mod tests {
         let moved = Schedule::split_products(&step, RowPublication::Together, placement).unwrap();
         let moved = options.clone().with_loop_schedule(moved);
         let report = Compiler.report(&kernel, &target, &moved, &schedule);
-        report.require_applied("collective_protocol").unwrap();
+        report.require_applied("split_product_protocol").unwrap();
         let KernelSetting::Applied(layout) = &report.settings()["product_placement"] else { panic!() };
         assert_eq!(
             layout.split_once(", completion bytes ").unwrap().0,
@@ -1776,7 +1780,8 @@ mod tests {
         assert_eq!(requested, format!("cannot apply `Products(SplitProducts)` ({reason})"));
 
         if scaled {
-            let early = Schedule::split_products(&step, RowPublication::Early, CollectivePlacement::default()).unwrap();
+            let early =
+                Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
             let early = options.with_loop_schedule(early);
             let error = Compiler.admit(&kernel, &target, &early, &schedule).unwrap_err();
             let KernelCompilationError::Unsupported { location: Some(location), requested, .. } = error else {
@@ -1870,7 +1875,7 @@ mod tests {
         let sum = LoopWork::new(&sum_definition(192).verify().unwrap()).unwrap();
         let store = sum.entry().store(0).unwrap();
         let product_schedule =
-            || Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+            || Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
         for (result, choice) in [
             (product_schedule().with_copies(|_| unreachable!()), "copy rings"),
             (product_schedule().with_prefetch(&load), "an L2 prefetch"),
@@ -1988,10 +1993,10 @@ mod tests {
                     .find(|product| product.rhs().transpose_source([1, 0]).unwrap() == update.rhs())
                     .unwrap()
             });
-            let order = IndependentOrder::from_products(&step, projections.each_ref(), updates.each_ref()).unwrap();
+            let order = WholeProductOrder::from_products(&step, projections.each_ref(), updates.each_ref()).unwrap();
 
             let assemble = |reverse: bool, wait: bool| {
-                IndependentOrder::new(&step, |blocks| {
+                WholeProductOrder::new(&step, |blocks| {
                     blocks.stage_invariants()?;
                     blocks.initialize_sums()?;
                     blocks.join()?;
@@ -2078,7 +2083,7 @@ mod tests {
 
         // Issue the second update first. Its default destination must move when the later update reserves it.
         let pinned = |first, second, offsets: &[usize]| {
-            IndependentOrder::new(&step, |blocks| {
+            WholeProductOrder::new(&step, |blocks| {
                 blocks.initialize_sums()?;
                 blocks.stage_invariants()?;
                 blocks.join()?;
@@ -2155,7 +2160,7 @@ mod tests {
         let work = LoopWork::new(&shared_product_loops().verify().unwrap()).unwrap();
         let step = work.entry().loop_at(1).unwrap();
         assert_invalid_at(
-            Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()),
+            Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()),
             step.instruction(),
             "a two-block product schedule requires a single entry loop",
         );
@@ -2181,15 +2186,15 @@ mod tests {
             assert_eq!(automatic.tuning_key(key.clone()).unwrap(), report.tuning_key(effective).unwrap());
         }
 
-        let early = Schedule::split_products(&step, RowPublication::Early, CollectivePlacement::default()).unwrap();
+        let early = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
         let early = options.clone().with_loop_schedule(early);
         let report = Compiler.report(&kernel, &target, &early, &schedule);
-        report.require_applied("collective_protocol").unwrap();
+        report.require_applied("split_product_protocol").unwrap();
         assert_eq!(automatic, report);
         assert_eq!(Compiler.code_generation_key(&target, &early, &report).unwrap(), key);
 
         // Pinning default locations constrains admission but leaves the same trial for the tuner.
-        let placement = CollectivePlacement::new(|pins| {
+        let placement = SplitProductPlacement::new(|pins| {
             pins.join(WarpJoin::Rows, JoinIndex::new(1)?)?;
             pins.barrier(Completion::Load(0, 0), BarrierOffset::new(0)?)?;
             pins.tensor(TensorView::Projection(0), TensorColumn::new(256)?)
@@ -2207,10 +2212,10 @@ mod tests {
 
         // Waiting for both projections is legal. It leaves the same products and buffers but changes the issue order.
         let together =
-            Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+            Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
         let together = options.clone().with_loop_schedule(together);
         let report = Compiler.report(&kernel, &target, &together, &schedule);
-        report.require_applied("collective_protocol").unwrap();
+        report.require_applied("split_product_protocol").unwrap();
         assert_ne!(Compiler.code_generation_key(&target, &together, &report).unwrap(), key);
         let first = Compiler.compile(&kernel, &target, &early, &schedule).unwrap();
         let second = Compiler.compile(&kernel, &target, &together, &schedule).unwrap();
@@ -2218,7 +2223,7 @@ mod tests {
         assert_ne!(first.hash(), second.hash());
 
         // Exchange the two issuing warps without moving any of the storage.
-        let placement = CollectivePlacement::new(|pins| pins.matrix_warp(12)).unwrap();
+        let placement = SplitProductPlacement::new(|pins| pins.matrix_warp(12)).unwrap();
         let plan = Schedule::split_products(&step, RowPublication::Early, placement).unwrap();
         let swapped = options.clone().with_loop_schedule(plan);
         let report = Compiler.report(&kernel, &target, &swapped, &schedule);
@@ -2230,7 +2235,7 @@ mod tests {
         assert_ne!(first.hash(), compiled.hash());
 
         // Pinning one completion displaces another. Every block must now use the same permutation of addresses.
-        let placement = CollectivePlacement::new(|pins| {
+        let placement = SplitProductPlacement::new(|pins| {
             pins.join(WarpJoin::Rows, JoinIndex::new(5)?)?;
             pins.barrier(Completion::Reduced, BarrierOffset::new(0)?)
         })
@@ -2779,24 +2784,30 @@ mod tests {
     }
 
     #[test]
-    fn test_schedule_with_collective_order() {
+    fn test_schedule_with_split_product_order() {
         let work = projection_work();
         let step = work.entry().only_loop().unwrap();
-        let order = CollectiveOrder::new(&step, &[CollectiveStep::Join]).unwrap();
-        let collective =
-            || Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+        let order = SplitProductOrder::new(&step, &[SplitProductStep::Join]).unwrap();
+        let split_products =
+            || Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
         assert_invalid(
-            collective().with_collective_order(order.clone()).unwrap().with_collective_order(order.clone()),
-            "the schedule already has a collective order",
+            split_products()
+                .with_split_product_order(order.clone())
+                .unwrap()
+                .with_split_product_order(order.clone()),
+            "the schedule already has a split-product order",
         );
         assert_invalid(
-            Schedule::ordinary(&work).with_collective_order(order),
-            "a collective order requires a collective schedule",
+            Schedule::ordinary(&work).with_split_product_order(order),
+            "a split-product order requires a split-product schedule",
         );
 
         let other = other_work();
-        let foreign = CollectiveOrder::new(&other.entry().only_loop().unwrap(), &[CollectiveStep::Join]).unwrap();
-        assert_invalid(collective().with_collective_order(foreign), "the collective order belongs to a different loop");
+        let foreign = SplitProductOrder::new(&other.entry().only_loop().unwrap(), &[SplitProductStep::Join]).unwrap();
+        assert_invalid(
+            split_products().with_split_product_order(foreign),
+            "the split-product order belongs to a different loop",
+        );
     }
 
     #[test]
@@ -2808,19 +2819,19 @@ mod tests {
             MatrixOrder::new(step, |issuer| step.body().products().try_for_each(|product| issuer.product(&product, 0)))
                 .unwrap()
         };
-        let collective =
-            || Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+        let split_products =
+            || Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
         assert_invalid(
-            collective().with_matrix_order(order(&step)).unwrap().with_matrix_order(order(&step)),
+            split_products().with_matrix_order(order(&step)).unwrap().with_matrix_order(order(&step)),
             "the schedule already has a matrix order",
         );
         assert_invalid(
-            collective().with_matrix_order(order(&other.entry().only_loop().unwrap())),
+            split_products().with_matrix_order(order(&other.entry().only_loop().unwrap())),
             "the matrix order belongs to a different loop",
         );
         assert_invalid(
             Schedule::ordinary(&work).with_matrix_order(order(&step)),
-            "a matrix order requires a collective schedule",
+            "a matrix order requires a split-product schedule",
         );
     }
 
@@ -2864,11 +2875,11 @@ mod tests {
         };
         let (target, options) = dual_configuration(448);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-        let plan = Schedule::split_products(&step, RowPublication::Early, CollectivePlacement::default()).unwrap();
-        let roles = collective_order(&step, RowPublication::Early);
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        let roles = split_product_order(&step, RowPublication::Early);
         assert_eq!(
             roles,
-            CollectiveOrder::from_products(
+            SplitProductOrder::from_products(
                 &plan,
                 &step,
                 [&body.product(0).unwrap(), &body.product(1).unwrap()],
@@ -2877,7 +2888,7 @@ mod tests {
             .unwrap(),
         );
         let custom = |order| {
-            let plan = plan.clone().with_collective_order(roles.clone()).unwrap();
+            let plan = plan.clone().with_split_product_order(roles.clone()).unwrap();
             options.clone().with_loop_schedule(plan.with_matrix_order(order).unwrap())
         };
         let automatic = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
@@ -3036,12 +3047,12 @@ mod tests {
         let step = work.entry().only_loop().unwrap();
         let first = step.body().load(0).unwrap();
         let second = step.body().load(1).unwrap();
-        let offset = PipelineOffset::new(65536);
-        let collective =
-            Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
-        let pinned = collective.clone().with_projection_slot(&first, offset).unwrap();
+        let offset = SplitProductOffset::new(65536);
+        let split_products =
+            Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
+        let pinned = split_products.clone().with_projection_slot(&first, offset).unwrap();
         assert_invalid_at(
-            pinned.clone().with_projection_slot(&first, PipelineOffset::new(0)),
+            pinned.clone().with_projection_slot(&first, SplitProductOffset::new(0)),
             first.instruction(),
             "the projection load already has a slot",
         );
@@ -3054,13 +3065,13 @@ mod tests {
         let other = other_work();
         let foreign = other.entry().only_loop().unwrap().body().load(0).unwrap();
         assert_invalid_at(
-            collective.with_projection_slot(&foreign, offset),
+            split_products.with_projection_slot(&foreign, offset),
             foreign.instruction(),
             "the instruction belongs to a different kernel",
         );
         assert_invalid(
             Schedule::ordinary(&work).with_projection_slot(&first, offset),
-            "a projection slot requires a collective schedule",
+            "a projection slot requires a split-product schedule",
         );
     }
 
@@ -3077,16 +3088,16 @@ mod tests {
         let placement = |plan| {
             let options = options.clone().with_loop_schedule(plan);
             let report = Compiler.report(&kernel, &target, &options, &schedule);
-            report.require_applied("collective_protocol").unwrap();
+            report.require_applied("split_product_protocol").unwrap();
             let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
             let module = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
             (key, module.hash().to_vec(), module.shared_memory_bytes())
         };
 
         // The two stages alternate the slots. Pinning either first-iteration load determines both addresses.
-        let plan = Schedule::split_products(&step, RowPublication::Early, CollectivePlacement::default()).unwrap();
-        let low = PipelineOffset::new(65536);
-        let high = PipelineOffset::new(98304);
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        let low = SplitProductOffset::new(65536);
+        let high = SplitProductOffset::new(98304);
         let original = placement(plan.clone());
         let moved = plan.clone().with_projection_slot(&first, high).unwrap();
         let changed = placement(moved.clone());
@@ -3096,7 +3107,7 @@ mod tests {
         assert_ne!(original.1, changed.1);
         assert_eq!(original.2, changed.2);
 
-        let invalid = plan.with_projection_slot(&first, PipelineOffset::new(65537)).unwrap();
+        let invalid = plan.with_projection_slot(&first, SplitProductOffset::new(65537)).unwrap();
         let options = options.with_loop_schedule(invalid);
         let error = Compiler.admit(&kernel, &target, &options, &schedule).unwrap_err();
         let KernelCompilationError::Unsupported { location: Some(location), requested, .. } = error else { panic!() };
@@ -3115,10 +3126,10 @@ mod tests {
         let first = step.body().product(0).unwrap();
         let order = ProjectionCopyOrder::InvariantFirst;
         let schedule =
-            Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+            Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
         let schedule = schedule.with_projection_copy_order(&first, order).unwrap();
         let requested = LoopSchedule::from(schedule.clone());
-        assert_eq!(requested.collective_choices().unwrap().copy_orders, [(first.instruction(), order)]);
+        assert_eq!(requested.split_product_choices().unwrap().copy_orders, [(first.instruction(), order)]);
         assert_invalid_at(
             schedule.with_projection_copy_order(&first, ProjectionCopyOrder::ChangingFirst),
             first.instruction(),
@@ -3126,7 +3137,7 @@ mod tests {
         );
         assert_invalid(
             Schedule::ordinary(&work).with_projection_copy_order(&first, order),
-            "a projection copy order requires a collective schedule",
+            "a projection copy order requires a split-product schedule",
         );
     }
 
@@ -3134,13 +3145,13 @@ mod tests {
     fn test_schedule_without_protocol_verification() {
         let work = projection_work();
         let step = work.entry().only_loop().unwrap();
-        let order = CollectiveOrder::new(&step, &[CollectiveStep::Join]).unwrap();
+        let order = SplitProductOrder::new(&step, &[SplitProductStep::Join]).unwrap();
         let schedule =
-            Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+            Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
 
         // SAFETY: No unchecked schedule in this test is launched.
-        let incomplete = unsafe { schedule.with_collective_order(order).unwrap().without_protocol_verification() };
-        assert_invalid(incomplete, "skipping verification requires explicit collective and matrix orders");
+        let incomplete = unsafe { schedule.with_split_product_order(order).unwrap().without_protocol_verification() };
+        assert_invalid(incomplete, "skipping verification requires explicit split-product and matrix orders");
     }
 
     #[test]
@@ -3152,8 +3163,8 @@ mod tests {
         let body = step.body();
         let (target, options) = dual_configuration(448);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-        let plan = Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
-        let plan = plan.with_collective_order(collective_order(&step, RowPublication::Together)).unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
+        let plan = plan.with_split_product_order(split_product_order(&step, RowPublication::Together)).unwrap();
         let order = MatrixOrder::from_products(
             &plan,
             &step,
@@ -3165,7 +3176,7 @@ mod tests {
         let key = |plan| {
             let requested = options.clone().with_loop_schedule(plan);
             let report = Compiler.report(&kernel, &target, &requested, &schedule);
-            report.require_applied("collective_protocol").unwrap();
+            report.require_applied("split_product_protocol").unwrap();
             Compiler.code_generation_key(&target, &requested, &report).unwrap()
         };
 
@@ -3194,14 +3205,14 @@ mod tests {
         let error = Compiler.admit(&kernel, &target, &stale, &schedule).unwrap_err();
         let KernelCompilationError::Compiler(Error::Instruction { location, source }) = error else { panic!() };
         assert_eq!(location.instruction(), step.instruction());
-        let expected = "collective loop reads `256..320` in `Rows(0)` before `Matrix` writes generation 0";
+        let expected = "split-product loop reads `256..320` in `Rows(0)` before `Matrix` writes generation 0";
         assert!(matches!(*source, Error::Invalid { message } if message == expected));
 
         // SAFETY: This deliberately stale order is compiled only for inspection. Never launch it.
         let unchecked = unsafe { plan.without_protocol_verification() }.unwrap();
         let unchecked = options.with_loop_schedule(unchecked);
         let report = Compiler.report(&kernel, &target, &unchecked, &schedule);
-        assert_eq!(report.settings()["collective_protocol"], KernelSetting::Applied("unverified".into()));
+        assert_eq!(report.settings()["split_product_protocol"], KernelSetting::Applied("unverified".into()));
         Compiler.compile(&kernel, &target, &unchecked, &schedule).unwrap();
         let error = Compiler.interpret(&kernel, &target, &unchecked, &schedule, vec![], 1).unwrap_err();
         let KernelCompilationError::Compiler(Error::Invalid { message }) = error else { panic!() };
@@ -3213,11 +3224,12 @@ mod tests {
         let (work, other) = (projection_work(), other_work());
         let step = work.entry().only_loop().unwrap();
         let foreign = other.entry().only_loop().unwrap();
-        let schedule = Schedule::split_products(&step, RowPublication::Early, CollectivePlacement::default()).unwrap();
+        let schedule =
+            Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
         assert_eq!(schedule.publication(&step).unwrap(), RowPublication::Early);
         for (schedule, step, expected) in [
-            (&schedule, &foreign, "the collective schedule belongs to a different loop"),
-            (&Schedule::ordinary(&work), &step, "the library orders require a collective schedule"),
+            (&schedule, &foreign, "the split-product schedule belongs to a different loop"),
+            (&Schedule::ordinary(&work), &step, "the library orders require a split-product schedule"),
         ] {
             let Err(Error::Instruction { location, source }) = schedule.publication(step) else { panic!() };
             assert_eq!(location.instruction(), step.instruction());

@@ -472,6 +472,24 @@ impl Error {
             },
         }
     }
+
+    /// Only an implementation constraint or a resource miss permits another attempt. A failed synchronization
+    /// proof, malformed program or invalid request must reach the caller.
+    fn can_try_another_launch(&self) -> bool {
+        match self {
+            Self::Instruction { source, .. } => source.can_try_another_launch(),
+            Self::Unsupported { .. } | Self::SharedMemory { .. } => true,
+            Self::Invalid { .. }
+            | Self::CopyDepth
+            | Self::ProducerWarps { .. }
+            | Self::Kernel(_)
+            | Self::Initialization(_)
+            | Self::Type(_)
+            | Self::Program(_)
+            | Self::Mlir(_)
+            | Self::Synchronization(_) => false,
+        }
+    }
 }
 
 /// GPU architecture, toolchain support and device resource limits.
@@ -655,7 +673,7 @@ impl Launch {
     }
 
     /// Selects one block or a cluster of up to four cooperating pairs. Each pair executes a separate program,
-    /// partitions collective matrix operations between its two blocks and assigns a single owner to global writes.
+    /// partitions split-product matrix operations between its two blocks and assigns a single owner to global writes.
     /// An unassigned pair in the last cluster skips the program. Schedules that prescribe a particular number of
     /// participants still require their original launch dimensions.
     ///
@@ -1059,7 +1077,7 @@ impl Compiler {
         let unverified_ordinary = choices
             .ordinary_choices()
             .is_some_and(|choices| choices.native_code() || choices.register_limits().is_some());
-        if unverified_ordinary || choices.collective_choices().is_some_and(|choices| !choices.verify()) {
+        if unverified_ordinary || choices.split_product_choices().is_some_and(|choices| !choices.verify()) {
             return Err(Error::Invalid { message: "cannot interpret an unverified GPU schedule".into() }.into());
         }
 
@@ -1719,10 +1737,10 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("lowering/arrays.rs"),
     include_str!("lowering/dimensions.rs"),
     include_str!("lowering/dual/mod.rs"),
-    include_str!("lowering/dual/collective/mod.rs"),
-    include_str!("lowering/dual/collective/barriers.rs"),
-    include_str!("lowering/dual/collective/protocol.rs"),
-    include_str!("lowering/dual/independent.rs"),
+    include_str!("lowering/dual/split_products/mod.rs"),
+    include_str!("lowering/dual/split_products/barriers.rs"),
+    include_str!("lowering/dual/split_products/protocol.rs"),
+    include_str!("lowering/dual/whole_products.rs"),
     include_str!("lowering/dual/scaled.rs"),
     include_str!("lowering/dual/work.rs"),
     include_str!("lowering/epilogue.rs"),
@@ -1751,12 +1769,12 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("operations.rs"),
     include_str!("quantization.rs"),
     include_str!("scheduling/mod.rs"),
-    include_str!("scheduling/collectives.rs"),
+    include_str!("scheduling/split_products.rs"),
     include_str!("scheduling/explicit.rs"),
     include_str!("scheduling/groups.rs"),
-    include_str!("scheduling/independent.rs"),
+    include_str!("scheduling/whole_products.rs"),
     include_str!("scheduling/issues.rs"),
-    include_str!("scheduling/pipelines.rs"),
+    include_str!("scheduling/single_block.rs"),
     include_str!("scheduling/placement.rs"),
     include_str!("scheduling/wgmma.rs"),
     include_str!("scheduling/work.rs"),
@@ -1832,7 +1850,7 @@ fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
             {
                 let groups = plan
                     .ok()
-                    .and_then(|plan| plan.wgmma_pairs.get(&id).copied())
+                    .and_then(|plan| plan.wgmma_pair(id))
                     .unwrap_or_else(|| contraction / wgmma_issue_width(left.data_type()))
                     .min(WGMMA_MAXIMUM_STAGES);
                 if let Some(usage) = loops.get_mut(id.region().index()) {
@@ -3866,8 +3884,8 @@ pub(crate) mod tests {
         assert_ne!(Compiler.code_generation_key(&target, &ordinary, &report).unwrap(), key);
         Compiler.compile(&kernel, &target, &ordinary, &schedule).unwrap();
 
-        let collective = options.with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
-        let report = Compiler.report(&kernel, &target, &collective, &schedule);
+        let split_products = options.with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
+        let report = Compiler.report(&kernel, &target, &split_products, &schedule);
         let message = "`Products(SplitProducts)` requires `Mma::Tmem`, 2 blocks per cluster and 448 threads per block";
         assert_eq!(
             report.settings()["loop_schedule"],
@@ -3878,7 +3896,7 @@ pub(crate) mod tests {
         );
         assert_eq!(report.tuning_key(Vec::new()), None);
         assert!(matches!(
-            Compiler.admit(&kernel, &target, &collective, &schedule),
+            Compiler.admit(&kernel, &target, &split_products, &schedule),
             Err(KernelCompilationError::Compiler(Error::Invalid { message: reason })) if reason == message,
         ));
 

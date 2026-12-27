@@ -72,7 +72,7 @@ use ryft_kernels::{
 };
 
 use crate::kernels::gpu::lowering::dimensions::validate_dimension;
-use crate::kernels::gpu::lowering::dual::{DualProducts, WHOLE_PRODUCT_THREADS};
+use crate::kernels::gpu::lowering::dual::DualProducts;
 use crate::kernels::gpu::lowering::memory::{
     BulkStore, contiguous_tile_bytes, descriptor_capacity, plan_bulk_reduction, plan_bulk_stores, plan_tma_copies,
     validate_async_copies, validate_copy, validate_copy_source,
@@ -84,7 +84,6 @@ use crate::kernels::gpu::lowering::{
 };
 use crate::kernels::gpu::operations::{GpuOperation, wgmma_output_type};
 use crate::kernels::gpu::quantization::QuantizationOperation;
-use crate::kernels::gpu::scheduling::collectives::COLLECTIVE_THREADS;
 use crate::kernels::gpu::scheduling::explicit::{OrdinaryChoices, RowRole};
 use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, ProductSchedule, Schedule};
 use crate::kernels::gpu::tmem::{Accumulation, TmemAccess, TmemOperation, sparse_shape};
@@ -110,39 +109,6 @@ struct Candidate<'a> {
 
     /// First unmet requirement of the product matcher, for the report if ordinary lowering succeeds.
     failure: Option<(InstructionId, &'static str)>,
-}
-
-// TODO(eaplatanios): Should this be moved next to the `Error` declaration? Are there more instances of code that needs to be moved?
-impl Error {
-    /// Only an implementation constraint or a resource miss permits another attempt. A failed synchronization
-    /// proof, malformed program or invalid request must reach the caller.
-    fn can_try_another_launch(&self) -> bool {
-        match self {
-            Self::Instruction { source, .. } => source.can_try_another_launch(),
-            Self::Unsupported { .. } | Self::SharedMemory { .. } => true,
-            Self::Invalid { .. }
-            | Self::CopyDepth
-            | Self::ProducerWarps { .. }
-            | Self::Kernel(_)
-            | Self::Initialization(_)
-            | Self::Type(_)
-            | Self::Program(_)
-            | Self::Mlir(_)
-            | Self::Synchronization(_) => false,
-        }
-    }
-}
-
-// TODO(eaplatanios): Should this be moved next to the `ProductSchedule` declaration? Are there more instances of code that needs to be moved?
-impl ProductSchedule {
-    /// Derives the launch from the participating warps of the current implementation.
-    fn launch(self) -> Result<Launch, Error> {
-        match self {
-            Self::SingleBlock => Launch::new(SPECIALIZED_THREADS),
-            Self::WholeProducts => Launch::new(WHOLE_PRODUCT_THREADS)?.with_blocks_per_cluster(2),
-            Self::SplitProducts => Launch::new(COLLECTIVE_THREADS)?.with_blocks_per_cluster(2),
-        }
-    }
 }
 
 impl Plan {
@@ -1574,10 +1540,10 @@ impl Plan {
             || self.persistent_workers(schedule).is_some()
     }
 
-    /// Returns whether `region` is the loop body matched by a collective schedule. Only that body executes with the
-    /// collective product and row instructions.
-    pub(super) fn is_collective_body(&self, region: RegionId) -> bool {
-        self.entry.dual().is_some_and(|products| products.is_collective() && products.body() == region)
+    /// Returns whether `region` is the loop body matched by a split-product schedule. Only that body executes with the
+    /// split-product product and row instructions.
+    pub(super) fn is_split_product_body(&self, region: RegionId) -> bool {
+        self.entry.dual().is_some_and(|products| products.is_split_products() && products.body() == region)
     }
 
     /// Plans every region and returns the loops whose local allocations may share storage once the last reader and any
@@ -1617,9 +1583,9 @@ impl Plan {
             {
                 let region = body.region_ref(id.region())?;
                 let inputs = [0, 1].map(|index| array_type(region, instruction.inputs()[index]));
-                let collective = self.is_collective_body(id.region());
+                let split_products = self.is_split_product_body(id.region());
                 self.product_rows(target, id)
-                    .and_then(|rows| self.matrix.placement.add(id, operation, &inputs, rows, collective))
+                    .and_then(|rows| self.matrix.placement.add(id, operation, &inputs, rows, split_products))
                     .map_err(|error| error.at_instruction(id, instruction.provenance()))?;
                 self.uses_tmem = true;
             }

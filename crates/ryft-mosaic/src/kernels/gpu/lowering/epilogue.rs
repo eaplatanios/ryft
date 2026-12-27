@@ -24,8 +24,9 @@
 //! [`dual`](crate::kernels::gpu::lowering::dual) use the same types for their sums and row inputs, and the ordinary
 //! placement uses them for a block-scaled sum that stays in tensor memory. In every case, planning builds both types.
 //! Emission then calls [`Lowering::initialize_matrix`] for matrices and [`Lowering::initialize_row`] for row values
-//! before the loop, and [`Lowering::store_outputs`] after it. The collective schedule instead uses
-//! [`Lowering::initialize_collective_row`] for row values and [`Lowering::store_collective_output`] after the loop.
+//! before the loop, and [`Lowering::store_outputs`] after it. The split-product schedule instead uses
+//! [`Lowering::initialize_split_product_row`] for row values and [`Lowering::store_split_product_output`] after the
+//! loop.
 //!
 //! # Complete Windows
 //!
@@ -351,8 +352,8 @@ impl TileSource {
 /// and any number of row values or the final counter from registers.
 ///
 /// Planning builds an epilogue from the entry instructions after the loop. Emission passes it to
-/// [`Lowering::store_outputs`] or [`Lowering::store_collective_output`]. The matrix goes through the following steps,
-/// and each step before the store is optional.
+/// [`Lowering::store_outputs`] or [`Lowering::store_split_product_output`]. The matrix goes through the following
+/// steps, and each step before the store is optional.
 ///
 /// ```text
 /// `F32` sum ──▶ divide each row ──▶ multiply by a scalar ──▶ convert to `F16` or `BF16` ──▶ store
@@ -699,9 +700,9 @@ impl<'c, 't> Lowering<'c, 't> {
         self.row_value(block, initial, None, values)
     }
 
-    /// Returns the calling thread's scalar of an initial row value in the collective schedule, where the block with
+    /// Returns the calling thread's scalar of an initial row value in the split-product schedule, where the block with
     /// cluster rank `rank` owns 64 rows. All threads that share a row read the same scalar.
-    pub(super) fn initialize_collective_row(
+    pub(super) fn initialize_split_product_row(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         initial: &Initializer,
@@ -712,7 +713,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Returns the scalar of the row that the calling thread owns. Only a value from a parameter depends on the row. A
-    /// `rank` selects the row distribution of the collective schedule, and `None` gives thread `t` row `t`.
+    /// `rank` selects the row distribution of the split-product schedule, and `None` gives thread `t` row `t`.
     fn row_value(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -729,7 +730,7 @@ impl<'c, 't> Lowering<'c, 't> {
             Source::Parameter(input) => {
                 let window = values[input.index()].as_ref().unwrap().reference();
                 let row = match rank {
-                    Some(rank) => self.collective_row(block, rank)?,
+                    Some(rank) => self.split_product_row(block, rank)?,
                     None => self.thread,
                 };
                 let (index, _) = self.address(block, window, row)?;
@@ -739,9 +740,9 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Returns the logical row `64 * rank + thread % 64` of the calling thread in the collective schedule. Each block
-    /// owns 64 consecutive rows, and each further pair of warps repeats those rows at a column offset.
-    fn collective_row(
+    /// Returns the logical row `64 * rank + thread % 64` of the calling thread in the split-product schedule. Each
+    /// block owns 64 consecutive rows, and each further pair of warps repeats those rows at a column offset.
+    fn split_product_row(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         rank: KernelValue<'c, 't>,
@@ -836,8 +837,8 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Emits the matrix store of an [`Epilogue`] in the collective schedule. The eight pointwise warps of a block store
-    /// the block's 64 logical rows, and each pair of warps stores a quarter of their columns.
+    /// Emits the matrix store of an [`Epilogue`] in the split-product schedule. The eight pointwise warps of a block
+    /// store the block's 64 logical rows, and each pair of warps stores a quarter of their columns.
     ///
     /// Tensor memory holds each logical row in two physical rows. Physical rows 0 to 63 hold the first half of the
     /// output columns and physical rows 64 to 127 hold the second half. Warps 4 to 7 access the same physical rows as
@@ -859,7 +860,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `first_channel`: First output column that the cluster owns. A cluster owns at most 256 columns.
     ///   - `epilogue`: Stores to emit. It must have a matrix and no row values.
     ///   - `values`: Entry values indexed by atom.
-    pub(super) fn store_collective_output(
+    pub(super) fn store_split_product_output(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         lane: KernelValue<'c, 't>,
@@ -872,7 +873,7 @@ impl<'c, 't> Lowering<'c, 't> {
         debug_assert!(matches!(window.shape.as_slice(), [128, 128 | 256 | 512]));
 
         let columns = window.shape[1].min(256) / 4;
-        let row = self.collective_row(block, rank)?;
+        let row = self.split_product_row(block, rank)?;
         let rows = self.index(block, 64)?;
         let pair = append(block, arith::divui(self.thread, rows, self.location)?)?;
         let two = self.index(block, 2)?;
