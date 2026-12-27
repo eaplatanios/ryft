@@ -66,26 +66,26 @@ use std::num::NonZeroUsize;
 use ryft_core::InstructionId;
 
 use crate::kernels::gpu::scheduling::explicit::{Assignment, CollectiveChoices, OrdinaryChoices};
-use crate::kernels::gpu::scheduling::pipeline::PipelineOrder;
+use crate::kernels::gpu::scheduling::pipelines::PipelineOrder;
 
-pub(super) mod collective;
+pub(super) mod collectives;
 pub(super) mod dependencies;
 pub(super) mod explicit;
 pub(super) mod independent;
-pub(super) mod pipeline;
+pub(super) mod pipelines;
 pub(super) mod placement;
 pub(super) mod wgmma;
 pub(super) mod work;
 
 mod groups;
-mod issue;
+mod issues;
 
-pub use collective::{CollectiveOrder, CollectiveStep, CopyWait, ProjectionCopyOrder};
+pub use collectives::{CollectiveOrder, CollectiveStep, CopyWait, ProjectionCopyOrder};
 pub use explicit::{Copies, RowPublication, Schedule, WarpRoles};
 pub use groups::ProductGroups;
 pub use independent::{IndependentBlocks, IndependentOrder};
-pub use issue::{MatrixIssuer, MatrixOrder};
-pub use pipeline::Pipeline;
+pub use issues::{MatrixIssuer, MatrixOrder};
+pub use pipelines::Pipeline;
 pub use placement::{
     BarrierOffset, CollectivePins, CollectivePlacement, Completion, JoinIndex, PipelineOffset, SharedOffset,
     TensorColumn, TensorView, WarpJoin,

@@ -14,8 +14,8 @@ use crate::kernels::gpu::scheduling::LoopSchedule;
 use crate::kernels::gpu::scheduling::collectives::{CollectiveOrder, ProjectionCopyOrder};
 use crate::kernels::gpu::scheduling::groups::{GroupOrder, ProductGroups};
 use crate::kernels::gpu::scheduling::independent::IndependentOrder;
-use crate::kernels::gpu::scheduling::issue::MatrixOrder;
-use crate::kernels::gpu::scheduling::pipeline::{Pipeline, PipelineOrder};
+use crate::kernels::gpu::scheduling::issues::MatrixOrder;
+use crate::kernels::gpu::scheduling::pipelines::{Pipeline, PipelineOrder};
 use crate::kernels::gpu::scheduling::placement::{CollectivePlacement, PipelineOffset, SharedOffset};
 use crate::kernels::gpu::scheduling::wgmma::{WgmmaGroups, WgmmaOrder};
 use crate::kernels::gpu::scheduling::work::{

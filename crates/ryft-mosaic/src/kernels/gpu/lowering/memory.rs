@@ -114,7 +114,7 @@ use crate::kernels::gpu::lowering::{
     element_count, is_whole_reference_transforms, is_whole_slice, shape,
 };
 use crate::kernels::gpu::operations::AtomicOperation;
-use crate::kernels::gpu::scheduling::collective::{CollectiveStep, REDUCTION_SLAB};
+use crate::kernels::gpu::scheduling::collectives::{CollectiveStep, REDUCTION_SLAB};
 use crate::kernels::gpu::scheduling::placement::Completion;
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Options, Target};

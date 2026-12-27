@@ -168,7 +168,7 @@ use crate::kernels::gpu::lowering::{
     SharedMemory, Storage, append,
 };
 use crate::kernels::gpu::operations::GpuOperation;
-use crate::kernels::gpu::scheduling::pipeline::{self, Guard, PipelineOrder, PipelineStep, RowInputs};
+use crate::kernels::gpu::scheduling::pipelines::{self, Guard, PipelineOrder, PipelineStep, RowInputs};
 use crate::kernels::gpu::synchronization::{ProductAction, ProductBarrier, ProductSynchronization};
 use crate::kernels::gpu::tmem::TmemOperation;
 use crate::kernels::gpu::{
@@ -806,7 +806,7 @@ impl ProductLoop {
     fn barriers(&self) -> Range<usize> {
         let copies = &self.copies;
         let scales = self.scaled.as_ref().map_or(0, |scaled| scaled.barriers().len());
-        pipeline::barrier_bytes(copies.stages(), copies.slot_bytes(), copies.payload_bytes(), scales)
+        pipelines::barrier_bytes(copies.stages(), copies.slot_bytes(), copies.payload_bytes(), scales)
     }
 
     /// Returns the size in bytes of the copy ring and the barrier arrays that follow it. For block-scaled products this
@@ -1526,7 +1526,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
 
                 let zero = this.integer(block, 32, 0)?;
-                this.product_event(block, &mut run, pipeline::INITIALIZE, zero)?;
+                this.product_event(block, &mut run, pipelines::INITIALIZE, zero)?;
 
                 let mut updated = this.product_iterations(block, count, &state, |this, block, iteration, state| {
                     this.update_product_rows(block, &mut run, body, row_base, iteration, inputs, state)
@@ -1631,7 +1631,7 @@ impl<'c, 't> Lowering<'c, 't> {
         scales: usize,
         initialize: bool,
     ) -> Result<(), Error> {
-        for (index, arrivals) in pipeline::arrivals(stages, scales).enumerate() {
+        for (index, arrivals) in pipelines::arrivals(stages, scales).enumerate() {
             let address = self.add_offset(block, barriers, 8 * index)?;
             let pointer = self.shared_pointer_at(block, address)?;
             if initialize {
@@ -1954,7 +1954,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let copies = &run.step.copies;
         let transferred = copies.loads().iter().map(|load| load.bytes()).sum();
-        let [wait, copy] = pipeline::copies(copies.total_bytes(), transferred);
+        let [wait, copy] = pipelines::copies(copies.total_bytes(), transferred);
         let stages = self.integer(block, 32, wait.distance(copies.stages()) as u64)?;
         let reuse = append(
             block,
@@ -2075,7 +2075,7 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         let Some(left) = values.left() else {
-            self.product_event(block, run, pipeline::PUBLISH, iteration)?;
+            self.product_event(block, run, pipelines::PUBLISH, iteration)?;
             return Ok(values.into_updates());
         };
 
@@ -2126,7 +2126,7 @@ impl<'c, 't> Lowering<'c, 't> {
             )?;
             self.tmem_store_vector(block, tile, 0, packed)?;
         }
-        self.product_event(block, run, pipeline::PUBLISH, iteration)?;
+        self.product_event(block, run, pipelines::PUBLISH, iteration)?;
 
         Ok(values.into_updates())
     }
@@ -2320,7 +2320,7 @@ impl<'c, 't> Lowering<'c, 't> {
             .iter()
             .sum();
         let transferred = self.synchronization.len() * (rows.bytes() + columns.bytes());
-        let [reuse, copy] = pipeline::copies(expected, transferred);
+        let [reuse, copy] = pipelines::copies(expected, transferred);
 
         let mut synchronization = ProductSynchronization::new(product, stages);
         let count = self.integer(block, 32, range.len() as u64)?;

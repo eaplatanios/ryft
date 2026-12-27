@@ -150,7 +150,7 @@ use crate::kernels::gpu::lowering::{
 };
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::quantization::QuantizationOperation;
-use crate::kernels::gpu::scheduling::pipeline::{PipelineLayout, PipelineOrder};
+use crate::kernels::gpu::scheduling::pipelines::{PipelineLayout, PipelineOrder};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Mma, Options, Target};
 

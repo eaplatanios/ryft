@@ -84,7 +84,7 @@ use crate::kernels::gpu::lowering::tmem::{
     ProductInput, ProductScales, SCALE_DESCRIPTOR, ScaleCopy, matrix_descriptor, scale_width,
 };
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, MatrixPlan, append};
-use crate::kernels::gpu::scheduling::pipeline::barrier_bytes;
+use crate::kernels::gpu::scheduling::pipelines::barrier_bytes;
 use crate::kernels::gpu::synchronization::ProductBarrier;
 
 /// A complete, contiguous parameter window that the kernel reads before the loop and passes to it as a loop input. One

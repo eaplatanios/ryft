@@ -164,7 +164,7 @@ use crate::kernels::gpu::lowering::tiles::transpose_input;
 use crate::kernels::gpu::lowering::validation::read_only;
 use crate::kernels::gpu::lowering::{LoopLoad, Lowered, Lowering, Plan, ScalarView, SharedMemory, Storage, append};
 use crate::kernels::gpu::operations::GpuOperation;
-use crate::kernels::gpu::scheduling::collective::{COLLECTIVE_THREADS, TILE_BYTES, panel_width};
+use crate::kernels::gpu::scheduling::collectives::{COLLECTIVE_THREADS, TILE_BYTES, panel_width};
 use crate::kernels::gpu::scheduling::explicit::RowPublication;
 use crate::kernels::gpu::scheduling::independent::{INPUT_OFFSETS, IndependentPlan};
 use crate::kernels::gpu::scheduling::placement::{

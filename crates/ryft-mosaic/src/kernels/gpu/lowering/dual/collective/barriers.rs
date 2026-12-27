@@ -30,7 +30,7 @@
 //!   └───────────────────────────────────────────────┘   └──────────────────────────┘
 //! ```
 //!
-//! The [`collective`](crate::kernels::gpu::scheduling::collective) module lists all completion barriers of the
+//! The [`collective`](crate::kernels::gpu::scheduling::collectives) module lists all completion barriers of the
 //! schedule along with their users.
 
 use ryft_mlir::dialects::{arith, llvm, nvvm, scf};
@@ -38,7 +38,7 @@ use ryft_mlir::{Block, DetachedBlock, Type, TypeRef, UnknownLocationRef};
 
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, append};
-use crate::kernels::gpu::scheduling::collective::{REDUCTION_THREADS, ROW_THREADS};
+use crate::kernels::gpu::scheduling::collectives::{REDUCTION_THREADS, ROW_THREADS};
 use crate::kernels::gpu::scheduling::placement::{CollectivePlacement, Completion, SIGNALS, WarpJoin};
 
 /// Local completion barriers and warp barriers of a collective loop, at the locations that its placement selects.

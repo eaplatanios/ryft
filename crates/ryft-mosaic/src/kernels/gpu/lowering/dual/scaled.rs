@@ -499,7 +499,7 @@ pub(super) mod tests {
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant};
     use crate::kernels::gpu::quantization::mxfp8_quantize;
     use crate::kernels::gpu::scheduling::LoopSchedule;
-    use crate::kernels::gpu::scheduling::collective::COLLECTIVE_THREADS;
+    use crate::kernels::gpu::scheduling::collectives::COLLECTIVE_THREADS;
     use crate::kernels::gpu::tests::{named_operations, operations};
     use crate::kernels::gpu::{Compiler, GpuOperation, Mma, Options};
 

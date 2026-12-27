@@ -1,4 +1,4 @@
-//! Lowers the [collective schedule](crate::kernels::gpu::scheduling::collective) for [`DualProducts`]. Both blocks
+//! Lowers the [collective schedule](crate::kernels::gpu::scheduling::collectives) for [`DualProducts`]. Both blocks
 //! of a cluster contribute to every matrix instruction.
 //!
 //! The names `A`, `B`, `F`, `X`, `Y`, `R`, `S`, `U`, `V`, `W`, `Z`, `P`, `Q` and `D` are those of the
@@ -81,7 +81,7 @@ use crate::kernels::gpu::lowering::pipeline::MatrixCopy;
 use crate::kernels::gpu::lowering::placement::slot;
 use crate::kernels::gpu::lowering::tiles::{MatrixInput, TileLayout};
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, append, element_type};
-use crate::kernels::gpu::scheduling::collective::{
+use crate::kernels::gpu::scheduling::collectives::{
     Collective, CollectiveStep, CopyWait, Issue, Layout, MatrixSource, REDUCTION_THREADS, ROW_THREADS, RowAction,
 };
 use crate::kernels::gpu::scheduling::explicit::CollectiveChoices;
@@ -934,10 +934,10 @@ pub(crate) mod tests {
 
     use crate::kernels::gpu::lowering::dual::tests::{project_definition, target};
     use crate::kernels::gpu::lowering::tests::{integer_constant, producer};
-    use crate::kernels::gpu::scheduling::collective::CollectiveStep::{
+    use crate::kernels::gpu::scheduling::collectives::CollectiveStep::{
         Acquire, ClearSums, Copy, InitializeBarriers, Read, Reduce, Release, StageMatrices, StageRows, StoreSum,
     };
-    use crate::kernels::gpu::scheduling::collective::{COLLECTIVE_THREADS, CollectiveOrder, ProjectionCopyOrder};
+    use crate::kernels::gpu::scheduling::collectives::{COLLECTIVE_THREADS, CollectiveOrder, ProjectionCopyOrder};
     use crate::kernels::gpu::scheduling::explicit::{RowPublication, Schedule};
     use crate::kernels::gpu::scheduling::placement::CollectivePlacement;
     use crate::kernels::gpu::scheduling::work::LoopWork;

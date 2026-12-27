@@ -293,7 +293,7 @@ mod tests {
     use crate::kernels::gpu::lowering::dual::tests::target;
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::scheduling::LoopSchedule;
-    use crate::kernels::gpu::scheduling::collective::COLLECTIVE_THREADS;
+    use crate::kernels::gpu::scheduling::collectives::COLLECTIVE_THREADS;
     use crate::kernels::gpu::{Compiler, Mma, Options};
 
     #[test]

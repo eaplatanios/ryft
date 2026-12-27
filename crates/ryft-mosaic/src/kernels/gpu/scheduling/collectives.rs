@@ -84,7 +84,7 @@ use ryft_core::{ArrayMemberType, DataType, InstructionId, Typed};
 
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::scheduling::explicit::{RowPublication, Schedule};
-use crate::kernels::gpu::scheduling::issue::{MatrixOrder, MatrixStep};
+use crate::kernels::gpu::scheduling::issues::{MatrixOrder, MatrixStep};
 use crate::kernels::gpu::scheduling::placement::{Completion, SIGNALS};
 use crate::kernels::gpu::scheduling::work::{WorkLoop, WorkProduct};
 

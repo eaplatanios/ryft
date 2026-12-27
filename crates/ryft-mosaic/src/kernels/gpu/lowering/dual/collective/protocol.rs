@@ -29,7 +29,7 @@ use crate::kernels::gpu::lowering::dual::{DualProducts, Sources, TILE_BYTES};
 use crate::kernels::gpu::lowering::memory::Reduction;
 use crate::kernels::gpu::lowering::scaled::Tile;
 use crate::kernels::gpu::lowering::tmem::scale_width;
-use crate::kernels::gpu::scheduling::collective::{CollectiveStep, CopyWait, Issue, Layout, REDUCTION_SLAB};
+use crate::kernels::gpu::scheduling::collectives::{CollectiveStep, CopyWait, Issue, Layout, REDUCTION_SLAB};
 use crate::kernels::gpu::scheduling::placement::{
     Completion, GROUP_COLUMNS, PROJECTION_COLUMNS, REDUCTION_COLUMN, SIGNALS, SUM_COLUMNS, TENSOR_COLUMNS,
 };
@@ -966,8 +966,8 @@ pub(super) mod tests {
     };
     use crate::kernels::gpu::lowering::{EntrySchedule, Plan};
     use crate::kernels::gpu::scheduling::LoopSchedule;
-    use crate::kernels::gpu::scheduling::collective::COLLECTIVE_THREADS;
-    use crate::kernels::gpu::scheduling::collective::tests::{drain_mut, issues_mut, replace_first_panel};
+    use crate::kernels::gpu::scheduling::collectives::COLLECTIVE_THREADS;
+    use crate::kernels::gpu::scheduling::collectives::tests::{drain_mut, issues_mut, replace_first_panel};
     use crate::kernels::gpu::tests::{named_operations, operations};
     use crate::kernels::gpu::{Compiler, GpuOperation, Mma, Options};
 

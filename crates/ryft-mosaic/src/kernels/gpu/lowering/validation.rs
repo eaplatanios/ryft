@@ -82,7 +82,7 @@ use crate::kernels::gpu::lowering::{
 use crate::kernels::gpu::operations::{GpuOperation, wgmma_output_type};
 use crate::kernels::gpu::quantization::QuantizationOperation;
 use crate::kernels::gpu::scheduling::LoopSchedule;
-use crate::kernels::gpu::scheduling::collective::COLLECTIVE_THREADS;
+use crate::kernels::gpu::scheduling::collectives::COLLECTIVE_THREADS;
 use crate::kernels::gpu::scheduling::explicit::{OrdinaryChoices, RowRole};
 use crate::kernels::gpu::tmem::TmemOperation;
 use crate::kernels::gpu::{
