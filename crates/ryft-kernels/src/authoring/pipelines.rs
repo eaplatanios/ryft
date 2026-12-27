@@ -27,29 +27,27 @@ use super::{
 
 /// One read-only stream in a coordinated tile pipeline. Each stream can have its own element type, rank and tile shape.
 /// All streams in a group must yield the same number of tiles.
-pub struct TileStream<'a, V: Value<Type = ArrayIrType>> {
+pub struct TileStream<'o, V: Value<Type = ArrayIrType>> {
     /// An input or a static view of one. The context resolves the view before issuing any copies.
-    source: &'a dyn KernelReferenceTarget<V>,
+    source: &'o dyn KernelReferenceTarget<V>,
 
     /// The selection applies to the view, after any transforms on the source.
-    selection: TileSelection<'a, V>,
+    selection: TileSelection<'o, V>,
 
     /// Number of additional consumer steps before another copy can overwrite the slot.
     release_delay: usize,
 }
 
-impl<'a, V: Value<Type = ArrayIrType>> TileStream<'a, V> {
+impl<'o, V: Value<Type = ArrayIrType>> TileStream<'o, V> {
     /// Selects one tile per leading index. A source of shape `[K, M, N]` yields `K` tiles of shape `[M, N]`.
-    #[inline]
-    pub fn rows(source: &'a impl KernelReferenceTarget<V>) -> Self {
+    pub fn rows(source: &'o impl KernelReferenceTarget<V>) -> Self {
         Self { source, selection: TileSelection::Rows, release_delay: 0 }
     }
 
     /// Splits `axis` into complete chunks of `width` elements without dropping the axis. For example, splitting
     /// shape `[M, K]` along axis one yields `K / width` tiles of shape `[M, width]`. Staging checks the axis and
     /// rejects zero widths and partial chunks.
-    #[inline]
-    pub fn chunks(source: &'a impl KernelReferenceTarget<V>, axis: usize, width: usize) -> Self {
+    pub fn chunks(source: &'o impl KernelReferenceTarget<V>, axis: usize, width: usize) -> Self {
         Self { source, selection: TileSelection::Chunks { axis, width }, release_delay: 0 }
     }
 
@@ -59,11 +57,10 @@ impl<'a, V: Value<Type = ArrayIrType>> TileStream<'a, V> {
     ///
     /// The shape must have one positive extent per axis. Staging checks all coordinates before the first copy.
     /// The number of indices is the step count. Use [`Self::chunks`] to traverse just one axis in order.
-    #[inline]
     pub fn blocks<const N: usize>(
-        source: &'a impl KernelReferenceTarget<V>,
-        shape: &'a [usize; N],
-        indices: &'a [[usize; N]],
+        source: &'o impl KernelReferenceTarget<V>,
+        shape: &'o [usize; N],
+        indices: &'o [[usize; N]],
     ) -> Self {
         let selection = TileSelection::Blocks { shape, indices: indices.as_flattened() };
         Self { source, selection, release_delay: 0 }
@@ -78,8 +75,7 @@ impl<'a, V: Value<Type = ArrayIrType>> TileStream<'a, V> {
     /// indexing](ReferenceView::dynamic_index), negative scalar integer indices count from the end once. Each
     /// coordinate then clamps to the axis bounds. Use [blocks](Self::blocks) or [dynamic blocks](Self::dynamic_blocks)
     /// for ranges that keep the source rank.
-    #[inline]
-    pub fn indexed<const N: usize>(source: &'a impl KernelReferenceTarget<V>, indices: &'a [[V; N]]) -> Self {
+    pub fn indexed<const N: usize>(source: &'o impl KernelReferenceTarget<V>, indices: &'o [[V; N]]) -> Self {
         let selection = TileSelection::Indexed { axes: N, indices: indices.as_flattened() };
         Self { source, selection, release_delay: 0 }
     }
@@ -91,7 +87,6 @@ impl<'a, V: Value<Type = ArrayIrType>> TileStream<'a, V> {
     ///
     /// Every window drains before advancing. The delay controls refills within a window and does not extend the
     /// lifetime of a slot into the next window.
-    #[inline]
     pub fn with_release_delay(mut self, steps: usize) -> Self {
         self.release_delay = steps;
         self
@@ -189,7 +184,7 @@ where
 }
 
 /// How the step selects one tile. Only rows and runtime indices drop axes.
-enum TileSelection<'a, V: Value<Type = ArrayIrType>> {
+enum TileSelection<'o, V: Value<Type = ArrayIrType>> {
     /// One tile per index of the leading axis, which the tile drops. See [`TileStream::rows`].
     Rows,
 
@@ -205,10 +200,10 @@ enum TileSelection<'a, V: Value<Type = ArrayIrType>> {
     /// Complete blocks at coordinates known while tracing. See [`TileStream::blocks`].
     Blocks {
         /// Extent of a block along each axis of the source view.
-        shape: &'a [usize],
+        shape: &'o [usize],
 
         /// Block coordinates of all steps in order, with `shape.len()` values per step.
-        indices: &'a [usize],
+        indices: &'o [usize],
     },
 
     /// One tile per step at runtime coordinates along the leading axes, which the tile drops.
@@ -218,17 +213,17 @@ enum TileSelection<'a, V: Value<Type = ArrayIrType>> {
         axes: usize,
 
         /// Coordinates of all steps in order, with `axes` values per step.
-        indices: &'a [V],
+        indices: &'o [V],
     },
 
     /// Blocks at runtime coordinates, read with a tile load and not an asynchronous copy.
     /// See [`TileStream::dynamic_blocks`].
     DynamicBlocks {
         /// Extent of a block along each axis of the source view.
-        shape: &'a [usize],
+        shape: &'o [usize],
 
         /// Block coordinates of all steps in order, with `shape.len()` values per step.
-        indices: &'a [V],
+        indices: &'o [V],
 
         /// Stages the tile load of one block from the view, the block shape and the coordinates of one step.
         /// Only [`TileStream::dynamic_blocks`] has the operation bounds that a tile load requires.
@@ -519,12 +514,12 @@ where
 
 /// Resolve all streams before allocating scratch. The number of staged iterations counts groups, independent of
 /// the number of copies issued at each step.
-fn pipeline_sources<'a, C: StagingContext<Type = ArrayIrType>, const N: usize>(
+fn pipeline_sources<'o, C: StagingContext<Type = ArrayIrType>, const N: usize>(
     context: &C,
-    sources: &[TileStream<'a, C::Value>; N],
+    sources: &[TileStream<'o, C::Value>; N],
     maximum_tiles: usize,
     stages: usize,
-) -> Result<(Vec<StaticReference<'a, C::Value>>, Vec<ArrayType>, usize), ProgramError> {
+) -> Result<(Vec<StaticReference<'o, C::Value>>, Vec<ArrayType>, usize), ProgramError> {
     if stages == 0 {
         return Err(TypeError::invalid("kernel tile pipelines require a positive stage count").into());
     }

@@ -669,6 +669,11 @@ the array types. The upper bound 5 is exclusive. Calling `specialize_grid(&[4])`
 tracing `double` again. Supply one extent per grid axis, including repeated and fixed axes. Specialize the grid and any
 prefetched scalars before verification. Array shapes and window sizes remain static.
 
+If each call supplies a different count, use `grid(i = prefetch(count, samples.shape()[0]))` with a
+`#[prefetch(data_type = U32)] count: &Array` parameter. The macro also generates the callable in this case. The
+interpreter reads the count on each call, including a count of zero. For compilation, use `specialize_prefetch`
+with a host value to fix the extent before staging the kernel.
+
 ## Communicating Across Devices
 
 The next three examples use the host interpreter to simulate a group of devices. Choose a gather when every device needs
@@ -729,8 +734,12 @@ gather cannot be combined with other staged inputs.
 To run the same calculation on four devices, add `ranks = 4` to the annotation on `signal`, use `grid(i = 4)` and set
 the output shape to `[signal.shape()[0]]`. Pass four slices of local inputs to `interpret` and set its program limit to
 four. Each device receives the same sixteen samples in the order you supplied the slices, followed by the sixteen
-squares. Groups of three to eight devices support a single gather that copies all remote inputs before execution. Direct
-peer references and chunked copies require a pair.
+squares. Groups of three to eight devices support a single unchunked gather. Chunked copies require a pair.
+
+For a ring of four devices, use `#[input(peer = local, ranks = 4)]` to read the previous rank's input and
+`#[output(peer, ...)]` to write a result on the next rank. Rank zero reads rank three's input and writes rank one's
+result. Each input stays immutable and each output has one writer. On three or more devices, a ring cannot share a
+kernel with a gather, sum or multicast output.
 
 ### Summing Inputs Across Devices
 
@@ -850,6 +859,11 @@ The body calls [`ExplicitKernel::exchange`][mosaic-exchange] with the outputs it
 Each rank then needs one `Run` for every part of the body, with the usual steps in between. The verifier checks that
 these steps completely fill the received outputs before the body reads them. Such a kernel runs natively on two to eight
 devices through a `PeerKernelBinding`. XLA collectives cannot run inside a body, so `stage_peer_protocol` rejects it.
+
+When a kernel has a single exchange point, it can publish and receive the same peer output. Each rank first writes the
+next rank's buffer. The protocol must order those writes before that rank resumes. From then on each rank can read its
+own buffer, which contains the tile from the preceding rank. This requires a verified protocol and excludes transfer
+steps involving the buffer.
 
 The unsafe `unverified_protocol` constructor opts out of the dependency proof for one explicit launch plan. It still
 checks rank counts, memory bounds, semaphore counts and progress. The caller must ensure that each launch orders
@@ -993,7 +1007,6 @@ When you trace a function that calls `square_samples`, Ryft records the kernel c
 it with the [`ryft::xla` API][xla-kernels], enable the `xla` feature and pass a `KernelCompilerBinding` in
 `CompilationOptions`. You supply the compiler, target, options, schedule and verification budget, along with the adapter
 that turns the compiler output into an XLA custom call. The session needs a matching runtime to launch it.
-Differentiation requires [explicit derivative rules or a pure fallback program][rules].
 
 ### Customizing a Call
 
@@ -1019,8 +1032,17 @@ or the tracing context passed to your closure by `ryft::xla::trace_with_context`
 `context.call_kernel(&definition, &inputs)` for ordinary values or `context.call_projected_kernel(&definition, &inputs)`
 for projected arrays. The context must support the definition's extension family.
 
-To differentiate a kernel in an XLA trace, wrap the ordinary call in a [projected composite][rules]. To attach your own
-derivative rules or a pure fallback to a definition, use [`ryft::xla::KernelStagingContext`][xla-staging].
+### Differentiating a Call
+
+For the [square kernel](#example), `definition.verify()?.jvp(&[0])?` builds a kernel that takes the samples and a
+direction and returns both the squares and their directional derivatives. Each grid point computes both tiles, using
+the same windows as the original kernel. [`VerifiedKernel::jvp`][transforms] numbers the inputs in call order. Pass
+all original inputs, then the tangents in selection order. Integer arrays need no tangent.
+
+XLA forward mode applies this transform automatically when the body has supported portable operations, separate inputs
+and outputs and only local array effects. Specialize scalar prefetch values first. Supply a rule for an `inout`
+parameter, which aliases an input and an output. To override the derivative, wrap the call in a
+[projected composite][rules] or attach a rule or pure fallback with [`ryft::xla::KernelStagingContext`][xla-staging].
 
 ## Loops and Pipelines
 
@@ -1076,7 +1098,9 @@ an empty table.
 With zero tokens, the first predicate is false and the kernel stores zero. With 49 tokens, a fourth page would be
 needed, but the loop reaches its bound and returns three without testing the predicate again. Validate lengths against
 capacity before processing real data and ensure the token offsets fit in `U32`. Initialize any required outputs even
-when the body never runs. A copy started in a loop body must finish in that body.
+when the body never runs. If a counter comparison proves that the body runs at least once, a write on its first
+iteration can initialize an output. For example, a loop starting with `step = 0u32` and testing `step < 3u32`
+can initialize a scalar output with `output.store(step)`. A copy started in a loop body must finish in that body.
 
 For an explicit trace, [`KernelContextExtension::while_loop`][authoring] takes the bound, an optional pipeline depth,
 the initial state and two closures. Pass `None` to inherit the kernel schedule or `Some(stages)` to override it for

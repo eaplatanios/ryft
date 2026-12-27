@@ -55,8 +55,9 @@ use thiserror::Error;
 
 use ryft_core::{
     ArrayIrOperation, ArrayIrValue, ArrayMemberType, ArrayOperation, ArrayReferenceTransform,
-    ArrayReferenceTransformIndex, Atom, ComparisonDirection, Concretizable, DataType, EffectClass, EffectClasses,
-    Effects, EffectsSummary, Instruction, InstructionId, ProgramError, Provenance, Typed, ValueId,
+    ArrayReferenceTransformIndex, Atom, AtomId, ComparisonDirection, Concretizable, DataType, EffectClass,
+    EffectClasses, Effects, EffectsSummary, Instruction, InstructionId, ProgramError, Provenance, RegionId, Typed,
+    ValueId,
 };
 use ryft_macros::sources_sha256;
 
@@ -70,7 +71,8 @@ use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::validation::KernelParameterAccess;
 
 /// Hexadecimal SHA-256 digest of the production Rust tokens for the shared kernel analyses. It covers
-/// [`VerifiedKernel::private_scratch`], [`VerifiedKernel::counted_loop`], [block mapping proofs](crate::BlockMapping),
+/// [`VerifiedKernel::private_scratch`], [`VerifiedKernel::loop_bounds`], [`VerifiedKernel::loop_induction`],
+/// [`VerifiedKernel::counted_loop`], [`VerifiedKernel::producers`], [block mapping proofs](crate::BlockMapping),
 /// [peer staging](crate::PeerStaging) and their indexing, grid, call, memory, reference and initialization contracts.
 /// In Rust mode, [`sources_sha256!`] ignores comments and whitespace between tokens. Compilers should include this
 /// digest and their lowering revision in the [configuration key](KernelCompilerConfiguration::configuration_key).
@@ -78,6 +80,7 @@ pub const KERNEL_ANALYSIS_SHA256: &str = sources_sha256!(
     rust,
     include_str!("compilation.rs"),
     include_str!("memory.rs"),
+    include_str!("operations.rs"),
     include_str!("validation.rs"),
     include_str!("initialization.rs"),
     include_str!("mappings.rs"),
@@ -650,6 +653,141 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         let chosen = schedule(&self.verify()?)?;
         Ok((self, chosen))
     }
+
+    /// Recognizes the same ranges as [`VerifiedKernel::loop_bounds`] before launch verification. A peer kernel needs
+    /// this proof to expose each exchange point in the entry region for that verification.
+    pub(crate) fn loop_bounds(&self, instruction: InstructionId) -> Option<(usize, Range<usize>, Option<usize>)> {
+        let (position, end, runtime) = self.loop_induction(instruction)?;
+        let program = self.body();
+        let parent = instruction.region();
+        let instruction = program.instruction(instruction).ok()?;
+        let input = ValueId::new(parent, *instruction.inputs().get(position)?);
+        let r#type = program.region(parent).ok()?.atoms()[input.atom().index()].r#type();
+        let data_type = r#type.as_array_type().ok()?.data_type();
+        let start = self.loop_constant(input, data_type)?;
+        if start != 0 && (runtime.is_some() || data_type == DataType::U32) {
+            return None;
+        }
+
+        // Clip the trip count before adding it. Even the last increment then fits the counter's type.
+        let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() else {
+            return None;
+        };
+        let count = end.saturating_sub(start).min(operation.iteration_bound()?);
+
+        Some((position, start..start + count, runtime))
+    }
+
+    /// Identifies the counter and limit without assuming that the initial value is known.
+    fn loop_induction(&self, instruction: InstructionId) -> Option<(usize, usize, Option<usize>)> {
+        let program = self.body();
+        let instruction = program.instruction(instruction).ok()?;
+        let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() else {
+            return None;
+        };
+
+        operation.iteration_bound()?;
+        let [condition, body] = instruction.regions() else { return None };
+        let condition = program.region_ref(*condition).ok()?;
+        let body = program.region_ref(*body).ok()?;
+        if !condition.effects().is_pure() {
+            return None;
+        }
+
+        let producer = |id| {
+            let producer = program.instruction(program.producer(id).ok()??).ok()?;
+            let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = producer.operation() else {
+                return None;
+            };
+            Some((operation, producer.inputs()))
+        };
+
+        let (ArrayOperation::Compare(comparison), [index, limit]) =
+            producer(ValueId::new(condition.id(), *condition.output_ids().first()?))?
+        else {
+            return None;
+        };
+
+        if comparison.direction() != ComparisonDirection::LessThan {
+            return None;
+        }
+
+        // A bounded while loop can capture references or other values before its induction variable.
+        let position = condition.input_ids().iter().position(|input| input == index)?;
+
+        let r#type = condition.atoms()[index.index()].r#type();
+        let counter = r#type.as_array_type().ok()?;
+        if counter.rank() != 0 {
+            return None;
+        }
+
+        let data_type = counter.data_type();
+        let maximum = match data_type {
+            DataType::I64 => usize::try_from(i64::MAX).ok(),
+            DataType::U32 => usize::try_from(u32::MAX).ok(),
+            _ => return None,
+        };
+
+        // A compiler can omit the entire predicate. Even an unused instruction might trap, so accept only the
+        // comparison and the instruction for the limit when it is not already a constant atom.
+        let runtime = condition.input_ids().iter().position(|input| input == limit);
+        let literal = runtime.is_none() && condition.atoms()[limit.index()].is_variable();
+        if condition.instructions().len() != 1 + usize::from(literal) {
+            return None;
+        }
+
+        let (ArrayOperation::Add(_), [index, step]) =
+            producer(ValueId::new(body.id(), *body.output_ids().get(position)?))?
+        else {
+            return None;
+        };
+
+        if index != body.input_ids().get(position)?
+            || self.loop_constant(ValueId::new(body.id(), *step), data_type)? != 1
+        {
+            return None;
+        }
+
+        if let Some(limit_position) = runtime {
+            let r#type = condition.atoms()[limit.index()].r#type();
+            let array = r#type.as_array_type().ok()?;
+            if array.rank() != 0
+                || array.data_type() != data_type
+                || body.input_ids()[limit_position] != body.output_ids()[limit_position]
+            {
+                return None;
+            }
+
+            return Some((position, maximum?, runtime));
+        }
+
+        let limit = self.loop_constant(ValueId::new(condition.id(), *limit), data_type)?;
+        Some((position, limit, None))
+    }
+
+    /// Replacing the comparison and increment with induction arithmetic bypasses element type promotion.
+    /// Only use a non-negative scalar constant of the counter's own type.
+    fn loop_constant(&self, id: ValueId, data_type: DataType) -> Option<usize> {
+        let program = self.body();
+        let array = match &program.region(id.region()).ok()?.atoms()[id.atom().index()] {
+            Atom::Constant(ArrayIrValue::Array(array)) => array,
+            _ => {
+                let producer = program.instruction(program.producer(id).ok()??).ok()?;
+                let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Constant(constant))) =
+                    producer.operation()
+                else {
+                    return None;
+                };
+                constant.value()
+            }
+        };
+
+        if array.r#type().rank() != 0 || array.r#type().data_type() != data_type {
+            return None;
+        }
+
+        array.concretize().ok()
+    }
 }
 
 /// Immutable kernel borrow returned by [`KernelDefinition::verify`] or [`KernelDefinition::verify_with_limit`]. The
@@ -825,107 +963,52 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
     /// and increment must have the counter's scalar type. A `U32` counter must start at zero. Compilers can omit the
     /// condition but must preserve all body effects and final carries. Include [`KERNEL_ANALYSIS_SHA256`] in the
     /// compiler's configuration key when relying on this result.
+    #[inline]
     pub fn loop_bounds(&self, instruction: InstructionId) -> Option<(usize, Range<usize>, Option<usize>)> {
-        let program = self.definition.body();
-        let parent = instruction.region();
-        let instruction = program.instruction(instruction).ok()?;
-        let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() else {
-            return None;
-        };
+        self.definition.loop_bounds(instruction)
+    }
 
-        let [condition, body] = instruction.regions() else { return None };
-        let condition = program.region_ref(*condition).ok()?;
-        let body = program.region_ref(*body).ok()?;
-        if !condition.effects().is_pure() {
-            return None;
-        }
+    /// Returns the scalar counter position, an exclusive upper bound on its values in the body, and the optional
+    /// position of an invariant runtime limit. The predicate compares the counter with the limit using strict
+    /// less-than, and each iteration adds one. The limit is either the returned constant bound or, for a runtime limit,
+    /// a carry of the same type as the counter. In the latter case the bound is the largest value of that type. Returns
+    /// [`None`] if the bound does not fit in a [`usize`].
+    ///
+    /// Unlike [`Self::loop_bounds`], this proof places no restrictions on the initial counter. A compiler must also
+    /// respect the loop's iteration bound and preserve the initial counter when the loop takes no steps. Include
+    /// [`KERNEL_ANALYSIS_SHA256`] in the compiler's configuration key when relying on this result.
+    #[inline]
+    pub fn loop_induction(&self, instruction: InstructionId) -> Option<(usize, usize, Option<usize>)> {
+        self.definition.loop_induction(instruction)
+    }
 
-        let producer = |id| {
-            let producer = program.instruction(program.producer(id).ok()??).ok()?;
-            let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = producer.operation() else {
-                return None;
-            };
-            Some((operation, producer.inputs()))
-        };
-
-        let (ArrayOperation::Compare(comparison), [index, limit]) =
-            producer(ValueId::new(condition.id(), *condition.output_ids().first()?))?
-        else {
-            return None;
-        };
-
-        if comparison.direction() != ComparisonDirection::LessThan {
-            return None;
-        }
-
-        // A bounded while loop can capture references or other values before its induction variable.
-        let position = condition.input_ids().iter().position(|input| input == index)?;
-
-        let r#type = condition.atoms()[index.index()].r#type();
-        let data_type = r#type.as_array_type().ok()?.data_type();
-        let maximum = match data_type {
-            DataType::I64 => i64::MAX as usize,
-            DataType::U32 => u32::MAX as usize,
-            _ => return None,
-        };
-
-        // Replacing the comparison and increment with induction arithmetic bypasses element type promotion.
-        let constant = |id: ValueId| -> Option<usize> {
-            let array = match &program.region(id.region()).ok()?.atoms()[id.atom().index()] {
-                Atom::Constant(ArrayIrValue::Array(array)) => array,
-                _ => {
-                    let (ArrayOperation::Constant(constant), []) = producer(id)? else { return None };
-                    constant.value()
+    /// Indexes the instructions that produce values in `region`. Returns `None` if the region does not exist.
+    /// Build the index once per region for repeated lookups. For a single value, use
+    /// [`Program::producer`](ryft_core::Program::producer) directly. Include [`KERNEL_ANALYSIS_SHA256`]
+    /// in the compiler's configuration key when relying on this result.
+    pub fn producers(&self, region: RegionId) -> Option<KernelProducers> {
+        let region = self.definition.body().region(region).ok()?;
+        let instructions = region.instruction_by_output();
+        let additions = region
+            .input_ids()
+            .iter()
+            .zip(region.output_ids())
+            .map(|(&input, &output)| {
+                let index = instructions.get(output.index()).copied().flatten()?;
+                let instruction = &region.instructions()[index];
+                let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_))) =
+                    instruction.operation()
+                else {
+                    return None;
+                };
+                match instruction.inputs() {
+                    [left, right] if *left == input => Some((index, *right)),
+                    [left, right] if *right == input => Some((index, *left)),
+                    _ => None,
                 }
-            };
-
-            if array.r#type().rank() != 0 || array.r#type().data_type() != data_type {
-                return None;
-            }
-            array.concretize().ok()
-        };
-
-        // A compiler can omit the entire predicate. Even an unused instruction might trap, so accept only the
-        // comparison and the instruction for the limit when it is not already a constant atom.
-        let runtime = condition.input_ids().iter().position(|input| input == limit);
-        let literal = runtime.is_none() && condition.atoms()[limit.index()].is_variable();
-        if condition.instructions().len() != 1 + usize::from(literal) {
-            return None;
-        }
-
-        let (ArrayOperation::Add(_), [index, step]) =
-            producer(ValueId::new(body.id(), *body.output_ids().get(position)?))?
-        else {
-            return None;
-        };
-
-        if index != body.input_ids().get(position)? || constant(ValueId::new(body.id(), *step))? != 1 {
-            return None;
-        }
-
-        let start = constant(ValueId::new(parent, *instruction.inputs().get(position)?))?;
-        if start != 0 && (runtime.is_some() || data_type == DataType::U32) {
-            return None;
-        }
-
-        let bound = operation.iteration_bound()?;
-        if let Some(limit_position) = runtime {
-            let r#type = condition.atoms()[limit.index()].r#type();
-            let array = r#type.as_array_type().ok()?;
-            if array.rank() != 0
-                || array.data_type() != data_type
-                || body.input_ids()[limit_position] != body.output_ids()[limit_position]
-            {
-                return None;
-            }
-
-            return Some((position, 0..bound.min(maximum), runtime));
-        }
-
-        // Clip the trip count before adding it. Even the last increment then fits the counter's type.
-        let limit = constant(ValueId::new(condition.id(), *limit))?;
-        let count = limit.saturating_sub(start).min(bound);
-        Some((position, start..start + count, None))
+            })
+            .collect();
+        Some(KernelProducers { instructions, additions })
     }
 
     /// Admits and compiles this verified kernel for the requested target, options, and schedule by delegating to
@@ -953,6 +1036,35 @@ impl<Extension: KernelExtension> Clone for VerifiedKernel<'_, Extension> {
     #[inline]
     fn clone(&self) -> Self {
         *self
+    }
+}
+
+/// Producers in one region of a [verified kernel](VerifiedKernel). All atom IDs and instruction indices are local
+/// to that region. Rebuild the index with [`VerifiedKernel::producers`] after reordering instructions.
+#[derive(Debug)]
+pub struct KernelProducers {
+    /// Producing instruction for each atom.
+    instructions: Vec<Option<usize>>,
+
+    /// Direct additions of an input to form the output at the same position.
+    additions: Vec<Option<(usize, AtomId)>>,
+}
+
+impl KernelProducers {
+    /// Returns the index of the instruction that produces `atom`, or `None` for an input, constant atom or unknown ID.
+    #[inline]
+    pub fn get(&self, atom: AtomId) -> Option<usize> {
+        self.instructions.get(atom.index()).copied().flatten()
+    }
+
+    /// If the output at `position` directly adds the input at the same position to another operand, returns the
+    /// addition's instruction index and the other operand. Accepts either operand order.
+    ///
+    /// Only in a loop body does this identify an update to a loop carry. The other operand can itself depend on the
+    /// carry, so this match alone does not justify reassociating additions, reordering work or overlapping iterations.
+    #[inline]
+    pub fn addition(&self, position: usize) -> Option<(usize, AtomId)> {
+        self.additions.get(position).copied().flatten()
     }
 }
 
@@ -1138,8 +1250,9 @@ mod tests {
     use serde_json::error::Category;
 
     use ryft_core::{
-        AddOperation, Array, ArrayIrType, ArrayType, AssertOperation, CompareOperation, Context, PrintOperation,
-        ProgramError, ProvenanceScope, ReferenceRead, ReferenceRoot, ReferenceView, ReferenceWrite, RegionId,
+        AddOperation, Array, ArrayIrType, ArrayType, AssertOperation, CompareOperation, Context, MulOperation,
+        NestedTracingContext, PrintOperation, ProgramError, ProvenanceScope, ReferenceRead, ReferenceRoot,
+        ReferenceView, ReferenceWrite, WhileOperation,
     };
     use ryft_macros::kernel;
 
@@ -1312,29 +1425,9 @@ mod tests {
             ),
         );
 
-        let unavailable = KernelCompilationError::<Infallible>::Unavailable { message: "tool missing".to_owned() };
-        assert_eq!(unavailable.to_string(), "kernel compiler is unavailable: tool missing");
-
-        let incompatible = KernelCompilationError::<Infallible>::Incompatible { message: "schema 2".to_owned() };
-        assert_eq!(incompatible.to_string(), "kernel compiler is incompatible: schema 2");
-        assert_eq!(KernelCompilationError::Compiler(ToolError(1)).to_string(), "tool exited with status 1");
-    }
-
-    #[test]
-    fn test_kernel_instruction_location() {
         let instruction = InstructionId::new(RegionId::new(3), 2);
-        let unknown = KernelInstructionLocation::new(instruction, Provenance::unknown());
-        assert_eq!(unknown.instruction(), instruction);
-        assert!(unknown.provenance().is_unknown());
-        assert_eq!(unknown.to_string(), "^3[2]");
-
-        let origin = |name| Provenance::scope(ProvenanceScope::new(name), Provenance::unknown());
-        let fused = Provenance::fused([origin("first"), origin("second")]);
-        let nested = Provenance::scope(ProvenanceScope::new("helper.rs:19:8"), fused);
-        let location = KernelInstructionLocation::new(instruction, nested.clone());
-        assert_eq!(location.provenance(), &nested);
-        assert_eq!(location.to_string(), r#"^3[2] ("helper.rs:19:8"::fused[first, second])"#);
-
+        let origin = Provenance::scope(ProvenanceScope::new("helper.rs:19:8"), Provenance::unknown());
+        let location = KernelInstructionLocation::new(instruction, origin);
         let error = KernelCompilationError::Unsupported {
             owner: "fixture".to_owned(),
             operation: "add",
@@ -1347,9 +1440,16 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "kernel compiler `fixture` cannot implement `add` contract `precision`: missing f64 at ^3[2] \
-             (\"helper.rs:19:8\"::fused[first, second])",
+             (\"helper.rs:19:8\")",
         );
         assert_eq!(error.source().unwrap().to_string(), "tool exited with status 7");
+
+        let unavailable = KernelCompilationError::<Infallible>::Unavailable { message: "tool missing".to_owned() };
+        assert_eq!(unavailable.to_string(), "kernel compiler is unavailable: tool missing");
+
+        let incompatible = KernelCompilationError::<Infallible>::Incompatible { message: "schema 2".to_owned() };
+        assert_eq!(incompatible.to_string(), "kernel compiler is incompatible: schema 2");
+        assert_eq!(KernelCompilationError::Compiler(ToolError(1)).to_string(), "tool exited with status 1");
     }
 
     #[test]
@@ -1397,6 +1497,22 @@ mod tests {
                 source: None,
             },
         );
+    }
+
+    #[test]
+    fn test_kernel_instruction_location_new() {
+        let instruction = InstructionId::new(RegionId::new(3), 2);
+        let unknown = KernelInstructionLocation::new(instruction, Provenance::unknown());
+        assert_eq!(unknown.instruction(), instruction);
+        assert!(unknown.provenance().is_unknown());
+        assert_eq!(unknown.to_string(), "^3[2]");
+
+        let origin = |name| Provenance::scope(ProvenanceScope::new(name), Provenance::unknown());
+        let fused = Provenance::fused([origin("first"), origin("second")]);
+        let nested = Provenance::scope(ProvenanceScope::new("helper.rs:19:8"), fused);
+        let location = KernelInstructionLocation::new(instruction, nested.clone());
+        assert_eq!(location.provenance(), &nested);
+        assert_eq!(location.to_string(), r#"^3[2] ("helper.rs:19:8"::fused[first, second])"#);
     }
 
     #[test]
@@ -2264,6 +2380,99 @@ mod tests {
     }
 
     #[test]
+    fn test_verified_kernel_loop_induction() {
+        /// Both starts come from a parameter. Only the second loop has a runtime limit.
+        #[kernel(crate = "crate")]
+        fn advance(
+            #[input(data_type = U32, rank = 0)] start: &Array,
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = U32, shape = [])] output: &mut Array,
+        ) {
+            let mut left = start.load();
+            let mut right = left;
+            let end = limit.load();
+
+            #[bound(3)]
+            while left < 7u32 {
+                left += 1u32;
+            }
+
+            #[bound(3)]
+            while right < end {
+                right += 1u32;
+            }
+
+            output.store(left + right);
+        }
+
+        let scalar = ArrayType::scalar(DataType::U32);
+        let definition = advance::definition(&scalar, &scalar).unwrap();
+        let kernel = definition.verify().unwrap();
+        let mut loops = definition.body().entry_region_ref().instructions_in_closure().filter_map(|(id, _)| {
+            assert!(kernel.loop_bounds(id).is_none());
+            kernel.loop_induction(id)
+        });
+        assert_eq!(loops.next(), Some((0, 7, None)));
+        let (counter, end, limit) = loops.next().unwrap();
+        assert_eq!(end, u32::MAX as usize);
+        assert_ne!(counter, limit.unwrap());
+        assert_eq!(loops.next(), None);
+    }
+
+    #[test]
+    fn test_verified_kernel_loop_induction_batched_predicate() {
+        // The authoring helper requires a scalar predicate, but a body built from ordinary array IR can advance
+        // independent counters under a vector predicate.
+        let vector = ArrayType::new_static(DataType::U32, [2]);
+        let definition: KernelDefinition = KernelDefinition::trace(copy_call(vector.clone()), |(references, _)| {
+            let context = references[0].context();
+            let types = vec![ArrayIrType::Array(vector)];
+            let (_, condition) = NestedTracingContext::trace(
+                context.clone(),
+                |inputs: Vec<_>| {
+                    let context = inputs[0].context();
+                    let limit = context.lift(ArrayIrValue::Array(Array::scalar(7u32)?))?;
+                    let compare = ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::LessThan));
+                    context.bind(ArrayIrOperation::from(compare), vec![], &[inputs[0].clone(), limit])
+                },
+                types.clone(),
+            )?;
+            let (_, body) = NestedTracingContext::trace(
+                context.clone(),
+                |inputs: Vec<_>| {
+                    let context = inputs[0].context();
+                    let one = context.lift(ArrayIrValue::Array(Array::scalar(1u32)?))?;
+                    context.bind(AddOperation::new(), vec![], &[inputs[0].clone(), one])
+                },
+                types,
+            )?;
+
+            let operation = WhileOperation::new().with_iteration_bound(3)?;
+            let values = context.bind(operation, vec![condition, body], &[references[0].read()?])?;
+            references[1].write(&values[0])
+        })
+        .unwrap();
+
+        let kernel = definition.verify().unwrap();
+        let entry = definition.body().entry_region_ref();
+        let (id, _) = entry
+            .instructions_in_closure()
+            .find(|(_, instruction)| {
+                matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
+            })
+            .unwrap();
+        assert_eq!(kernel.loop_induction(id), None);
+    }
+
+    #[test]
+    fn test_verified_kernel_producers() {
+        let definition = copy_definition();
+        let kernel = definition.verify().unwrap();
+        assert!(kernel.producers(definition.body().entry_region_ref().id()).is_some());
+        assert!(kernel.producers(RegionId::new(usize::MAX)).is_none());
+    }
+
+    #[test]
     fn test_verified_kernel_compile() {
         let definition = copy_definition();
         let verified = definition.verify().unwrap();
@@ -2279,6 +2488,61 @@ mod tests {
             Err(KernelCompilationError::Unavailable { message: "target disabled".to_owned() }),
         );
         assert_eq!(compiler.events.into_inner(), ["admit"]);
+    }
+
+    #[test]
+    fn test_kernel_producers_get() {
+        let definition = copy_definition();
+        let entry = definition.body().entry_region_ref();
+        let producers = definition.verify().unwrap().producers(entry.id()).unwrap();
+        assert_eq!(producers.get(entry.instructions()[0].outputs()[0]), Some(0));
+        assert_eq!(producers.get(entry.input_ids()[0]), None);
+        assert_eq!(producers.get(AtomId::new(usize::MAX)), None);
+    }
+
+    #[test]
+    fn test_kernel_producers_addition() {
+        let call = copy_call(ArrayType::scalar(DataType::I32));
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let values = context.while_loop(
+                3,
+                None,
+                vec![references[0].read()?; 5],
+                |condition, _| condition.lift(ArrayIrValue::Array(Array::scalar(true)?)),
+                |body, inputs| {
+                    let sum = body.bind(ArrayIrOperation::from(AddOperation::new()), vec![], &inputs[..2])?;
+                    let other = body.bind(ArrayIrOperation::from(AddOperation::new()), vec![], &inputs[1..3])?;
+                    let product = body.bind(
+                        ArrayIrOperation::Array(ArrayOperation::Mul(MulOperation::new())),
+                        vec![],
+                        &inputs[3..],
+                    )?;
+                    Ok(vec![sum[0].clone(), sum[0].clone(), inputs[2].clone(), other[0].clone(), product[0].clone()])
+                },
+            )?;
+            references[1].write(&values[3])
+        })
+        .unwrap();
+
+        let entry = definition.body().entry_region_ref();
+        let instruction = entry
+            .instructions()
+            .iter()
+            .find(|instruction| {
+                matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
+            })
+            .unwrap();
+        let body = definition.body().region_ref(instruction.regions()[1]).unwrap();
+        let producers = definition.verify().unwrap().producers(body.id()).unwrap();
+
+        // Only the first two carries add to their previous values. They share the same addition.
+        assert_eq!(producers.addition(0), Some((0, body.input_ids()[1])));
+        assert_eq!(producers.addition(1), Some((0, body.input_ids()[0])));
+        assert_eq!(producers.addition(2), None);
+        assert_eq!(producers.addition(3), None);
+        assert_eq!(producers.addition(4), None);
+        assert_eq!(producers.addition(usize::MAX), None);
     }
 
     #[test]

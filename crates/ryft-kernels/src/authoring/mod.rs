@@ -2628,7 +2628,7 @@ pub fn kernel_static_output<C: StagingContext<Type = ArrayIrType>>(
 }
 
 /// Limits the work of tracing explicit loop unrolling across the whole definition, including inline functions.
-const MAXIMUM_UNROLLED_ITERATIONS: usize = 1024;
+pub(crate) const MAXIMUM_UNROLLED_ITERATIONS: usize = 1024;
 
 thread_local! {
     /// Tracing runs synchronously on the thread building the definition. Every nested region and inline function shares

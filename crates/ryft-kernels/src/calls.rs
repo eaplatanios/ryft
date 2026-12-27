@@ -36,10 +36,11 @@
 //! replays a body.
 //!
 //! Dynamic grid extents and scalar prefetched values are specialized after tracing.
-//! [`KernelDefinition::specialize_grid`] and [`KernelDefinition::specialize_prefetch`] bind grid extents and scalar
-//! prefetched values of an existing definition without retracing its body. These functions produce a new definition
-//! that is validated again, so no validation remains attached to changed semantics. Construction and validation
-//! failures are reported as [`KernelError`]s.
+//! [`KernelDefinition::specialize_grid`] and [`KernelDefinition::specialize_prefetch`] bind grid
+//! extents and scalar prefetched values without retracing the body. Specializing a scalar also binds any
+//! [grid extent](crate::GridAxis::with_prefetch) that uses it. Both functions validate the resulting definition,
+//! so no validation remains attached to changed semantics. Construction and validation failures are reported as
+//! [`KernelError`]s.
 //!
 //! A definition holds its body in simplified form. [`KernelDefinition::new`] removes dead work with
 //! [`Program::into_simplified`](ryft_core::Program::into_simplified) before it validates the body, so an instruction
@@ -58,7 +59,7 @@
 //! configuration key of the compiler before reusing compiled work.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 
 use serde::{Deserialize, Serialize};
@@ -69,7 +70,7 @@ use ryft_core::programs::serialization::{
 };
 use ryft_core::{
     Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArraySliceAxis,
-    ArrayType, Context, DataType, Dimension, DimensionBounds, DimensionError, DimensionFromScalar,
+    ArrayType, Atom, Context, DataType, Dimension, DimensionBounds, DimensionError, DimensionFromScalar,
     DimensionFromScalarOperation, DimensionType, DimensionValue, DimensionVariable, EagerContext, EffectClass,
     EffectClasses, Effects, EffectsSummary, FlatProgram, InputRegionProvenance, Instruction, InstructionId,
     LogicalMesh, MAX_DIMENSION_EXTENT, Operation, OperationFormatter, PadOperation, PartialEvaluationContext,
@@ -80,9 +81,10 @@ use ryft_core::{
     TypedProgram,
 };
 
-use crate::authoring::with_kernel_unroll_budget;
+use crate::authoring::{MAXIMUM_UNROLLED_ITERATIONS, with_kernel_unroll_budget};
 use crate::grids::{Grid, GridError, SerializedGridAxis};
 use crate::initialization::DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
+use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS;
 use crate::mappings::{BlockMapping, BlockMappingError, BoundaryPolicy};
 use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::serialization::KernelSerializationError;
@@ -477,11 +479,14 @@ impl KernelCallOperation {
     /// qualification, which preserves the ordinary array ABI at native call boundaries. A prefetched dimension cannot
     /// share its identity with a grid coordinate, because specialization binds it to a constant. Prefetched dimensions
     /// may share an identity with one another if their values agree at specialization.
+    /// A [prefetched grid extent](crate::GridAxis::with_prefetch) uses the same scalar
+    /// in the grid and mappings.
     ///
     /// # Errors
     ///
-    /// Returns [`KernelError::Type`] when a prefetched type is not a rank-0 integer array type, has an invalid layout,
-    /// or has a sharding, [`KernelError::MappingInputCount`] when a mapping does not take one input per grid axis and
+    /// Returns [`KernelError::Type`] when a prefetched type is not a rank-0 integer array type,
+    /// has an invalid layout, or has a sharding, or when a grid axis selects a missing prefetch input.
+    /// Returns [`KernelError::MappingInputCount`] when a mapping does not take one input per grid axis and
     /// prefetched array, [`KernelError::MappingInputIdentity`] when a coordinate shares an identity with a prefetched
     /// dimension or another coordinate that may differ, and [`KernelError::MappingInputBounds`] when a mapping input
     /// excludes a grid coordinate.
@@ -501,6 +506,20 @@ impl KernelCallOperation {
                 .into());
             }
             r#type.validate_layout()?;
+        }
+
+        for (axis, declaration) in grid.axes().iter().enumerate() {
+            if let Some(index) = declaration.prefetch()
+                && index >= prefetch_types.len()
+            {
+                return Err(TypeError::invalid(format!(
+                    "kernel grid axis {} selects scalar prefetch input {} but the call has {}",
+                    axis,
+                    index,
+                    prefetch_types.len(),
+                ))
+                .into());
+            }
         }
 
         let maximum_extents = grid
@@ -845,8 +864,10 @@ impl KernelCallOperation {
         )
     }
 
-    /// Specializes bounded grid extents while retaining the original coordinate identities and body signature. Mapping
-    /// programs and their bounds remain unchanged, and the concrete grid becomes part of semantic identity.
+    /// Specializes bounded grid extents while retaining the original coordinate identities and body signature.
+    /// Mapping programs and their bounds remain unchanged, and the concrete grid becomes part of semantic identity.
+    /// [Prefetched extents](crate::GridAxis::with_prefetch) retain their input positions so that
+    /// [`Self::specialize_prefetch`] can check the scalar values against these concrete extents.
     ///
     /// # Errors
     ///
@@ -856,14 +877,16 @@ impl KernelCallOperation {
         Ok(Self { grid: self.grid.specialize(extents)?, ..self.clone() })
     }
 
-    /// Specializes scalar prefetched values into every mapping, checking the dimension bounds of each mapping. Body
-    /// constants must be bound as well, so use [`KernelDefinition::specialize_prefetch`] for an attached definition.
+    /// Specializes prefetched values into the grid and every mapping. Each
+    /// [prefetched extent](crate::GridAxis::with_prefetch) binds all axes with the same variable. Other variables
+    /// stay symbolic. Use [`KernelDefinition::specialize_prefetch`] to bind the constants in an attached body as well.
     ///
     /// # Errors
     ///
     /// Returns [`KernelError::Type`] when the number or types of `values` differ from [`Self::prefetch_types`],
     /// [`KernelError::Program`] when a value does not convert to a dimension within the bounds of its mapping input,
-    /// and [`KernelError::Mapping`] when [`BlockMapping::specialize`] rejects the converted dimensions.
+    /// [`KernelError::Grid`] when an extent violates its bounds, disagrees with another binding, or makes the
+    /// program count overflow, and [`KernelError::Mapping`] when [`BlockMapping::specialize`] rejects the dimensions.
     pub fn specialize_prefetch(&self, values: &[Array]) -> Result<Self, KernelError> {
         if values.len() != self.prefetch_types.len() {
             return Err(TypeError::invalid(format!(
@@ -886,14 +909,17 @@ impl KernelCallOperation {
             }
         }
 
-        if self.parameters.is_empty() {
+        // A call without parameters still checks every conversion, even when no mapping consumes the value.
+        let grid = if self.parameters.is_empty() || self.grid.axes().iter().any(|axis| axis.prefetch().is_some()) {
+            let mut extents = Vec::with_capacity(values.len());
             for (position, value) in values.iter().enumerate() {
-                value.to_dimension(DimensionVariable::new(
-                    format!("prefetch_{position}"),
-                    DimensionBounds::unbounded(),
-                ))?;
+                let variable = DimensionVariable::new(format!("prefetch_{position}"), DimensionBounds::unbounded());
+                extents.push(value.to_dimension(variable)?.extent());
             }
-        }
+            self.grid.specialize_prefetch(&extents)?
+        } else {
+            self.grid.clone()
+        };
 
         let parameters = self
             .parameters
@@ -915,12 +941,7 @@ impl KernelCallOperation {
             })
             .collect::<Result<Vec<_>, KernelError>>()?;
 
-        Ok(Self {
-            grid: self.grid.clone(),
-            parameters,
-            coordinate_types: self.coordinate_types.clone(),
-            prefetch_types: vec![],
-        })
+        Ok(Self { grid, parameters, coordinate_types: self.coordinate_types.clone(), prefetch_types: vec![] })
     }
 
     /// Validates the exact attached body against the type signature and boundary contract of this call. A
@@ -1507,18 +1528,25 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// incompatible block types, and [`shard_map`](ryft_core::ShardMapOperation) instructions in the simplified body
     /// or any of its attached regions before a definition becomes observable.
     ///
+    /// For a [counted loop](crate::KernelContextExtension::for_loop) in the entry region with
+    /// [exchange points](crate::PeerKernel::exchange_points) directly in its body, each iteration becomes a sequence
+    /// of entry instructions. This gives verification, scheduling and execution the same ordered set of points.
+    /// The trip counts must be known and total at most 1024 iterations. Other loops stay intact.
+    ///
     /// # Errors
     ///
     /// Returns [`KernelError::Program`] when simplification fails, [`KernelError::UnsupportedOperation`] for a
     /// `shard_map` in the simplified body, [`KernelError::Type`] when the body interface does not match the call
     /// signature, and [`KernelError::Validation`] when [`RegionRefKernelValidationExtension::validate_kernel_body`]
-    /// rejects the reference accesses of the simplified body.
+    /// rejects the reference accesses of the simplified body. Expansion returns [`KernelError::Type`] for an
+    /// unknown trip count or work exceeding the unrolling or host replay budget and [`KernelError::Program`] for
+    /// structural errors in the original loop.
     #[inline]
     pub fn new(
         operation: KernelCallOperation,
         body: FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>,
     ) -> Result<Self, KernelError> {
-        Self::from_simplified_body(operation, body.into_simplified()?)
+        Self::from_simplified_body(operation, body.into_simplified()?)?.expand_exchange_loops()
     }
 
     /// Validates a call against an already simplified body. A change to the access declarations or grid extents
@@ -1529,6 +1557,127 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     ) -> Result<Self, KernelError> {
         let references = operation.validate_body(body.entry_region_ref())?;
         Ok(Self { operation, body, references })
+    }
+
+    /// Expands only loops that interrupt the body. Each iteration then has its own exchange instructions, so
+    /// verification, interpretation and device execution all agree on where to suspend and which writes to publish.
+    fn expand_exchange_loops(self) -> Result<Self, KernelError> {
+        let program = self.body();
+        let entry = program.entry_region_ref();
+        let mut loops = BTreeMap::new();
+        let mut iterations = 0usize;
+        for (index, instruction) in entry.instructions().iter().enumerate() {
+            let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() else {
+                continue;
+            };
+
+            let [condition, body] = instruction.regions() else { continue };
+            let body = entry.with_id(*body)?;
+            if !body.instructions().iter().any(|instruction| instruction.operation().is_exchange()) {
+                continue;
+            }
+
+            // Even a zero-trip loop must preserve the reference in each carried slot.
+            let types = instruction
+                .inputs()
+                .iter()
+                .map(|input| entry.atoms()[input.index()].r#type().into_owned())
+                .collect::<Vec<_>>();
+            operation.validate_application(&types, entry.with_id(*condition)?, body)?;
+
+            let id = InstructionId::new(entry.id(), index);
+            let Some((_, range, None)) = self.loop_bounds(id) else {
+                return Err(TypeError::invalid("an exchange loop requires a statically known trip count").into());
+            };
+
+            iterations = iterations.saturating_add(range.len());
+            if iterations > MAXIMUM_UNROLLED_ITERATIONS {
+                return Err(TypeError::invalid(format!(
+                    "exchange loops exceed the limit of {MAXIMUM_UNROLLED_ITERATIONS} unrolled iterations",
+                ))
+                .into());
+            }
+
+            loops.insert(index, (body, range.len()));
+        }
+
+        if loops.is_empty() {
+            return Ok(self);
+        }
+
+        // Even a discarded iteration has to obey operation, reference and asynchronous completion contracts.
+        self.validate_structure().map_err(ProgramError::custom)?;
+
+        // Splicing scans the destination for existing type identities. Charge the entire growing program on each
+        // pass, conservatively including the original loops and all their attachments.
+        let size = |program: &FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>| {
+            program
+                .regions()
+                .iter()
+                .map(|region| 1 + region.atoms().len() + region.instructions().len())
+                .sum::<usize>()
+        };
+        let mut scanned = size(program);
+        let mut remaining = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS;
+
+        // Map each entry atom to its replacement. Splicing threads all carries through the iterations, including
+        // forwarded references, and gives each iteration fresh identities for dimensions defined inside the body.
+        let mut builder = ProgramBuilder::new();
+        let mut atoms = vec![None; entry.atoms().len()];
+        for &input in entry.input_ids() {
+            atoms[input.index()] = Some(builder.add_input(entry.atoms()[input.index()].r#type().into_owned()));
+        }
+        for (index, atom) in entry.atoms().iter().enumerate() {
+            if let Atom::Constant(value) = atom {
+                atoms[index] = Some(builder.add_constant(value.clone()));
+            }
+        }
+
+        // Import the other attachments together to preserve sharing across instructions.
+        let regions = entry
+            .instructions()
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !loops.contains_key(index))
+            .flat_map(|(_, instruction)| instruction.regions())
+            .map(|&id| entry.with_id(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut regions = builder.import_regions(&regions)?.into_iter();
+
+        for (index, instruction) in entry.instructions().iter().enumerate() {
+            let mut values = instruction
+                .inputs()
+                .iter()
+                .map(|&id| atoms[id.index()].ok_or(ProgramError::UnboundAtomId { id }))
+                .collect::<Result<Vec<_>, _>>()?;
+            match loops.get(&index) {
+                Some((_, 0)) => {}
+                Some(&(body, count)) => {
+                    let body = body.to_program();
+                    let added = size(&body);
+                    for _ in 0..count {
+                        scanned = scanned.saturating_add(added);
+                        remaining = remaining.checked_sub(scanned).ok_or_else(|| {
+                            TypeError::invalid("expanding exchange loops exceeds the host replay budget")
+                        })?;
+                        values = builder.splice_program(&body, &values)?;
+                    }
+                }
+                None => {
+                    let regions = regions.by_ref().take(instruction.regions().len()).collect();
+                    let operation = instruction.operation().clone();
+                    let provenance = instruction.provenance().clone();
+                    values = builder.add_instruction(operation, regions, values, Some(provenance))?.to_vec();
+                }
+            }
+
+            for (output, value) in instruction.outputs().iter().zip(values) {
+                atoms[output.index()] = Some(value);
+            }
+        }
+
+        let body = builder.build(vec![], program.input_structure().clone(), program.output_structure().clone())?;
+        Self::from_simplified_body(self.operation, body.into_simplified()?)
     }
 
     /// Traces a body through ordinary Ryft staging and validates the finalized program. The closure receives a tuple of
@@ -1664,10 +1813,10 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         Self::from_simplified_body(self.operation.specialize_grid(extents)?, self.body.clone())
     }
 
-    /// Binds scalar prefetched arrays to canonical mapping and body constants without executing body effects. The
-    /// ordinary program splicer preserves nested regions and validates type identities, and the resulting definition
-    /// retains the functional boundary of arrays with these specialized inputs removed. Exact constant values
-    /// participate in [`Self::semantic_key`].
+    /// Binds scalar prefetched arrays to [grid extents](crate::GridAxis::with_prefetch) and canonical mapping and body
+    /// constants without executing body effects. The ordinary program splicer preserves nested regions and validates
+    /// type identities. The resulting definition retains the functional boundary of arrays with these specialized
+    /// inputs removed. Exact constant values participate in [`Self::semantic_key`].
     ///
     /// # Errors
     ///
@@ -1803,10 +1952,11 @@ mod tests {
         StagingContext, StridedLayout, TiledLayout, ZeroOperation,
     };
 
-    use crate::authoring::{MappingExpression, ParameterWindow};
+    use crate::authoring::{KernelContextExtension, MappingExpression, ParameterWindow};
     use crate::grids::GridAxis;
     use crate::initialization::KernelInitializationError;
     use crate::memory::{ScratchOperation, WindowMaskOperation};
+    use crate::operations::tests::TestExtension;
 
     use super::*;
 
@@ -3281,6 +3431,68 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(empty_unsigned.specialize_prefetch(&[overflow]).unwrap_err(), KernelError::Program(expected));
+    }
+
+    #[test]
+    fn test_kernel_call_operation_specialize_prefetch_grid() {
+        let bounds = DimensionBounds::non_negative(Some(4)).unwrap();
+        let rows = DimensionVariable::new("rows", bounds);
+        let columns = DimensionVariable::new("columns", bounds);
+        let grid = Grid::new(vec![
+            GridAxis::parallel(2),
+            GridAxis::parallel(rows.clone()),
+            GridAxis::sequential(rows).with_prefetch(0),
+            GridAxis::parallel(columns.clone()),
+        ])
+        .unwrap();
+        let call =
+            KernelCallOperation::new_with_prefetch(grid, vec![], vec![ArrayType::scalar(DataType::I32)]).unwrap();
+        let bind = |call: &KernelCallOperation, rows: i32| call.specialize_prefetch(&[Array::scalar(rows).unwrap()]);
+
+        // One scalar binds both occurrences of the same extent. The independent axis remains symbolic.
+        let partial = bind(&call, 0).unwrap();
+        assert_eq!(partial.grid().axes()[3], GridAxis::parallel(columns));
+        assert_eq!(partial.grid().axes()[2], GridAxis::sequential(0));
+        assert_eq!(partial.grid().axes()[1], GridAxis::parallel(0));
+        assert_eq!(partial.coordinate_types(), call.coordinate_types());
+        assert!(partial.prefetch_types().is_empty());
+
+        // Either specialization order enforces the same equality.
+        let extents = [2, 0, 0, 1];
+        let explicit = call.specialize_grid(&extents).unwrap();
+        assert_eq!(bind(&explicit, 0).unwrap(), partial.specialize_grid(&extents).unwrap());
+        assert_eq!(
+            bind(&explicit, 1),
+            Err(KernelError::Grid(GridError::ExtentMismatch { axis: 2, expected: 0, actual: 1 })),
+        );
+        assert_eq!(
+            bind(&call, 4),
+            Err(KernelError::Grid(GridError::Dimension(DimensionError::BindingOutOfBounds {
+                variable: "rows".to_owned(),
+                value: 4,
+                bounds,
+            }))),
+        );
+    }
+
+    #[test]
+    fn test_kernel_call_operation_specialize_prefetch_grid_shared_identity() {
+        let count = DimensionVariable::new("count", DimensionBounds::non_negative(Some(4)).unwrap());
+        let grid = Grid::new(vec![
+            GridAxis::parallel(count.clone()).with_prefetch(1),
+            GridAxis::parallel(count).with_prefetch(0),
+        ])
+        .unwrap();
+        let scalar = ArrayType::scalar(DataType::I32);
+        let call = KernelCallOperation::new_with_prefetch(grid, vec![], vec![scalar; 2]).unwrap();
+        assert_eq!(
+            call.specialize_prefetch(&[Array::scalar(2i32).unwrap(), Array::scalar(1i32).unwrap()]),
+            Err(KernelError::Grid(GridError::Dimension(DimensionError::InputDimensionMismatch {
+                dimension: "count".to_owned(),
+                expected: 1,
+                actual: 2,
+            }))),
+        );
     }
 
     #[test]
@@ -5079,6 +5291,85 @@ mod tests {
                 in ()"},
         );
         assert_eq!(definition.interpret(vec![], 1), Ok(vec![Array::vector(vec![true, true]).unwrap()]));
+    }
+
+    #[test]
+    fn test_kernel_definition_new_exchange_loops() {
+        let parameters =
+            [KernelParameterAccess::ReadOnly, KernelParameterAccess::WriteOnly, KernelParameterAccess::WriteOnly]
+                .map(|access| KernelParameter::whole_array(ArrayType::scalar(DataType::Boolean), access).unwrap());
+        let call = KernelCallOperation::new(Grid::empty(), parameters.to_vec()).unwrap();
+        let point = KernelOperation::Extension(TestExtension::Exchange { publish: 1, receive: 1 });
+        let definition = |count| {
+            KernelDefinition::trace(call.clone(), |(references, _)| {
+                let [local, partial, total] = references.as_slice() else { unreachable!() };
+                let state = vec![partial.clone(), total.clone(), local.read()?];
+                let state = local.context().for_loop(0..count, None, state, |_, mut state| {
+                    state[0].write(&state[2])?;
+                    state[0].context().bind(point.clone(), vec![], &state[..2])?;
+                    state[2] = state[1].read()?;
+                    Ok(state)
+                })?;
+
+                partial.write(&state[2])?;
+                local.context().bind(point.clone(), vec![], &references[1..])?;
+                Ok(())
+            })
+        };
+
+        // Only the final publication survives an empty range. The last carry feeds that publication in both cases.
+        for count in [0, 3] {
+            let definition = definition(count).unwrap();
+            definition.verify().unwrap();
+            let points =
+                definition.body().instructions().iter().filter(|instruction| instruction.operation().is_exchange());
+            assert_eq!(points.count(), count + 1);
+        }
+
+        // A small loop body can still require too many scans of previously expanded iterations.
+        assert_eq!(
+            definition(1024).unwrap_err(),
+            KernelError::Type(TypeError::invalid("expanding exchange loops exceeds the host replay budget")),
+        );
+        assert_eq!(
+            definition(1025).unwrap_err(),
+            KernelError::Type(TypeError::invalid("exchange loops exceed the limit of 1024 unrolled iterations")),
+        );
+
+        // A maximum number of iterations does not say how many times each rank will publish.
+        let definition = KernelDefinition::trace(call.clone(), |(references, _)| {
+            let context = references[0].context().clone();
+            context.while_loop(
+                2,
+                None,
+                references,
+                |_, state| state[0].read(),
+                |body, state| {
+                    state[1].write(&state[0].read()?)?;
+                    body.bind(point.clone(), vec![], &state[1..])?;
+                    Ok(state)
+                },
+            )?;
+            Ok(())
+        });
+        assert_eq!(
+            definition.unwrap_err(),
+            KernelError::Type(TypeError::invalid("an exchange loop requires a statically known trip count")),
+        );
+
+        // Removing an empty loop cannot hide a copy that lacks its matching wait.
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context().clone();
+            context.for_loop(0..0, None, references, |index, state| {
+                state[1].write(&state[0].read()?)?;
+                index.context().bind(point.clone(), vec![], &state[1..])?;
+                index.context().async_copy(&state[0], &state[1])?;
+                Ok(state)
+            })?;
+            Ok(())
+        });
+        let KernelError::Program(error) = definition.unwrap_err() else { unreachable!() };
+        assert!(matches!(error.downcast_custom(), Some(KernelInitializationError::UnwaitedCopy { .. })));
     }
 
     #[test]

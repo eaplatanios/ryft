@@ -32,6 +32,7 @@ use std::collections::HashSet;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
+use std::vec::Drain;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
@@ -769,7 +770,7 @@ pub enum KernelReplay {
     /// Only supported segments replay. Other launches stay outside capture.
     Segmented,
 
-    /// A graph covers the entire contractd region.
+    /// A single graph covers the entire region described by the contract.
     Whole,
 }
 
@@ -1223,10 +1224,7 @@ impl<P, T, E> KernelSubmission<P, T, E> {
     /// reconstruction failures, as for [`Execution::r#await`](<Execution::await>).
     #[inline]
     pub fn r#await(mut self) -> Result<T, E> {
-        let previous = self.drain_predecessors();
-        let result = self.execution.take().map(Execution::r#await);
-        previous?;
-        result.expect("only a failed predecessor can prevent submission")
+        Ok(self.drain()?.expect("only a failed predecessor can prevent submission"))
     }
 
     /// Cancels publication, drains submitted work and discards any successful result.
@@ -1239,24 +1237,41 @@ impl<P, T, E> KernelSubmission<P, T, E> {
         self.r#await().map(drop)
     }
 
-    /// Always visit later stages, retaining the first failure.
-    fn drain_predecessors(&mut self) -> Result<(), E> {
-        let mut result = Ok(());
-
-        for execution in self.predecessors.drain(..) {
-            result = result.and(execution.r#await());
+    /// Retain the first failure while waiting for all stages, including during implicit cancellation.
+    fn drain(&mut self) -> Result<Option<T>, E> {
+        // A completion's error mapper can panic. Keep the unvisited stages guarded until the last wait finishes.
+        let mut pending =
+            SubmissionDrain { predecessors: self.predecessors.drain(..), execution: self.execution.take() };
+        let mut previous = Ok(());
+        for execution in pending.predecessors.by_ref() {
+            previous = previous.and(execution.r#await());
         }
-        result
+        previous.and(pending.execution.take().map(Execution::r#await).transpose())
     }
 }
 
 impl<P, T, E> Drop for KernelSubmission<P, T, E> {
     #[inline]
     fn drop(&mut self) {
-        drop(self.drain_predecessors());
+        // There is no caller to receive an asynchronous failure on implicit cancellation.
+        let _ = self.drain();
+    }
+}
+
+/// Waits for any remaining stages before [`KernelSubmission`] releases the program during unwinding.
+struct SubmissionDrain<'o, T, E> {
+    predecessors: Drain<'o, Execution<(), E>>,
+    execution: Option<Execution<T, E>>,
+}
+
+impl<T, E> Drop for SubmissionDrain<'_, T, E> {
+    fn drop(&mut self) {
+        // A predecessor can still be using the program even if the next stage failed to submit.
+        for execution in self.predecessors.by_ref() {
+            let _ = execution.r#await();
+        }
         if let Some(execution) = self.execution.take() {
-            // There is no caller to receive an asynchronous failure on implicit cancellation.
-            drop(execution.r#await());
+            let _ = execution.r#await();
         }
     }
 }
@@ -1277,6 +1292,7 @@ struct Entry<P> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Weak};
     use std::time::Duration;
@@ -2368,6 +2384,48 @@ mod tests {
             }
 
             assert!(waited.load(Ordering::SeqCst));
+            assert!(previous.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn test_kernel_submission_await_drains_after_panic() {
+        let contract = contract();
+        for cancel in [false, true] {
+            let mut catalog = KernelCatalog::new(1);
+            let weights = Arc::new(());
+            let previous = Arc::downgrade(&weights);
+            catalog.publish(&contract, variant("step", 2, 3), weights).unwrap();
+            let selection = catalog.select(&contract, KernelRequest::new(1, 1)).unwrap();
+            let [copy, readback] = [(); 2].map(|()| {
+                ReferenceCompletion::new(Pending {
+                    weights: previous.clone(),
+                    waited: Arc::new(AtomicBool::new(false)),
+                })
+            });
+
+            let pending = selection
+                .submit(contract.input_types().to_vec(), |_, _| {
+                    let failure = ReferenceCompletion::ready(Err("device failed".into()));
+                    Execution::pending(Ok(7), failure, |_| panic!("error mapping failed"))
+                })
+                .unwrap()
+                .then(|value| Execution::pending(Ok(value), copy.clone(), |error| error))
+                .then(|value| Execution::pending(Ok(value), readback.clone(), |error| error));
+            catalog.replace(KernelCatalog::new(2)).unwrap();
+
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                if cancel {
+                    // Implicit cancellation starts the same chain of waits as an explicit await.
+                    drop(pending);
+                } else {
+                    pending.r#await().unwrap();
+                }
+            }));
+
+            assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"error mapping failed"));
+            assert_eq!(copy.is_ready(), Ok(true));
+            assert_eq!(readback.is_ready(), Ok(true));
             assert!(previous.upgrade().is_none());
         }
     }

@@ -103,11 +103,13 @@
 //! A pair of devices can also use `#[input(peer = local)]` to read the other device's `local` array directly. Add
 //! `chunk_elements` to one or more peer inputs or to a single gather to request [bounded staging](PeerStaging) during
 //! execution. The program reads the copies only when all of its staged windows are ready. An `#[output(peer, ...)]`
-//! reference writes a complete output for the other device in a pair. Neither body may read that output during the
-//! call. [`PeerKernel::verify_protocol`] checks that [signals](PeerSignal) and [waits](PeerStep::Wait) order
-//! conflicting [transfers](PeerTransfer) and make incoming outputs visible before each rank reads its results. Use
+//! reference writes a complete output for the other device in a pair. The macro body can only write this array.
+//! [`PeerKernel::verify_protocol`] checks that [signals](PeerSignal) and [waits](PeerStep::Wait) order conflicting
+//! [transfers](PeerTransfer) and make incoming outputs visible before each rank reads its results. Use
 //! [`PeerProtocol::interpret`] to evaluate the verified steps on the host. The body of a compiler-specific kernel can
-//! also pause at [exchange points](PeerKernel::exchange_points) while the protocol exchanges values.
+//! also pause at [exchange points](PeerKernel::exchange_points) while the protocol exchanges values. A single exchange
+//! can publish and receive the same [peer output](PeerBinding::Output). The body then reads the local array that the
+//! preceding rank wrote.
 //!
 //! The `prepare` function takes the same arguments as the ordinary callable. It returns the definition, the owned
 //! inputs in binding order and a function for checking and packing the outputs. This allows a caller to choose how to
@@ -145,12 +147,15 @@
 //! shared packet. A [single wait](KernelPageSubmission::await_group) returns independent updates, so the caller can
 //! publish one result even if another request was canceled.
 //!
-//! A [`composite`](ryft_core::composite) can supply derivative or batching rules for the ordinary callable. To bind a
-//! [`KernelDefinition`] directly, use [`KernelCallContext::call_kernel`] or, for projected arrays,
-//! [`KernelCallContext::call_projected_kernel`]. Both support any extension family the context can represent. Kernel
-//! calls have no implicit differentiation rule. In XLA, the `ryft_xla::KernelStagingContext` functions
-//! `stage_kernel_with_jvp`, `stage_kernel_with_vjp`, `stage_kernel_with_rules`, and `stage_kernel_with_fallback` attach
-//! explicit derivative rules or a pure fallback program.
+//! A [`composite`](ryft_core::composite) can supply derivative or batching rules for the ordinary callable.
+//! To bind a [`KernelDefinition`] directly, use [`KernelCallContext::call_kernel`] or, for projected arrays,
+//! [`KernelCallContext::call_projected_kernel`]. Both support any extension family the context can represent.
+//!
+//! [`VerifiedKernel::jvp`] builds one kernel for the primal outputs and their tangents. XLA forward mode applies this
+//! transform automatically to eligible portable calls with separate inputs and outputs. Supply an explicit derivative
+//! for a kernel that updates an input in place. The `ryft_xla::KernelStagingContext` functions
+//! `stage_kernel_with_jvp`, `stage_kernel_with_vjp`, `stage_kernel_with_rules`, and
+//! `stage_kernel_with_fallback` attach explicit derivative rules or a pure fallback program.
 //!
 //! This crate does not re-export the `#[kernel]` macro, which is `ryft_macros::kernel` and is also available as
 //! `ryft::kernel` through the facade. The code that it generates names this crate through the `ryft` facade path
@@ -201,8 +206,10 @@
 //! each element tile with its scales in a [`BlockQuantizedValue`](ryft_core::BlockQuantizedValue) and calls
 //! [`ScaledDot::scaled_dot`](ryft_core::ScaledDot::scaled_dot). For `[M, K] × [K, N]`, scale tiles of shape
 //! `[M, L]` and `[R, N]` specify block sizes `K / L` and `K / R`. Both must be integers of at least two. By default,
-//! the product batches all leading axes and accumulates in `F32`. As with `dot`, use `scaled_dot::<T>` to specify
-//! the accumulation and output element type and `contracting` and `batch` to specify the axis pairs.
+//! the product batches all leading axes and accumulates in `F32`. [`ScaledDotOperation`](ryft_core::ScaledDotOperation)
+//! converts the elements and expanded scales to `BF16` before multiplying them, even with `F32` accumulation. As with
+//! `dot`, use `scaled_dot::<T>` to specify the accumulation and output element type and `contracting` and `batch` to
+//! specify the axis pairs.
 //!
 //! `zeros`, `ones`, `full`, `iota`, reductions (e.g., `sum`, `reduce_max`, and `*_keep_dims` variants), and shape
 //! operations (e.g., `reshape`, `transpose`, `broadcast`, `concatenate`, and `reverse`) stage canonical array
@@ -381,9 +388,10 @@
 //! ```
 //!
 //! A symbolic grid generates only the definition module. Pass one variable per distinct symbolic name in order of first
-//! use. [`KernelDefinition::specialize_grid`] takes one concrete extent per axis, including repeated or fixed axes. It
-//! checks bounds and shared extents without retracing. Use [`KernelDefinition::specialize_prefetch`] to bind any
-//! prefetched values as well before verification, interpretation or compilation.
+//! use. [`KernelDefinition::specialize_grid`] takes one concrete extent per axis, including repeated or fixed axes.
+//! It checks bounds and shared extents without retracing. Use [`KernelDefinition::specialize_prefetch`] to bind any
+//! prefetched values before verification or compilation. The [host interpreter](KernelDefinition::interpret) binds
+//! them from the trailing inputs of each call.
 //!
 //! ## Reusing Rust Functions
 //!
@@ -466,9 +474,10 @@
 //! of either.
 //!
 //! A compiler can use [`VerifiedKernel::private_scratch`] to identify whole scratch allocations whose values can stay
-//! local to one program. It must still check target support, alignment and the scratch budget. Include
-//! [`KERNEL_ANALYSIS_SHA256`] in the compiler's configuration key when relying on this or other shared kernel analyses,
-//! such as [`VerifiedKernel::counted_loop`] and the [block mapping proofs](BlockMapping).
+//! local to one program. It must still check target support, alignment and the scratch budget. For repeated lookups
+//! in a loop body, [`VerifiedKernel::producers`] indexes instructions by output and identifies direct additions to
+//! loop carries. Include [`KERNEL_ANALYSIS_SHA256`] in the compiler's configuration key when relying on these or other
+//! shared kernel analyses, such as [`VerifiedKernel::counted_loop`] and the [block mapping proofs](BlockMapping).
 //!
 //! A [`KernelExtension`] adds target-specific operations whose semantics a compiler owns. The family `E` in
 //! [`KernelOperation<E>`](KernelOperation) must implement this trait and defaults to [`NoKernelExtension`]. An inline
@@ -480,7 +489,8 @@
 //! [`KernelExtensionCompletionProtocol`] in their [`KernelExtensionMemorySemantics`]. For example,
 //! `ryft_mosaic::kernels::gpu::tmem_matmul` allocates tensor memory, waits for multiplication to complete and releases
 //! the allocation before returning a staged array. Use explicit tracing for custom protocols that span several
-//! computations.
+//! computations. An extension can use [`KernelExtension::reference_slice`] to access part of a local allocation
+//! at a fixed offset or at one of a bounded set of offsets. The slices share the allocation's lifetime.
 //!
 //! # Qualification and Execution Bounds
 //!
@@ -521,9 +531,12 @@
 //!   - [`KernelDefinition::batched`] adds a parallel grid axis for a batch and maps each batched parameter along it,
 //!     supporting conditional and loop regions, window masks, shared read-only inputs, and shared read-write parameters
 //!     whose mutations are exclusively atomic updates.
+//!   - When batching a staged call, a shared scalar prefetch value can serve all grid points. A mapped scalar prefetch
+//!     input uses a [scan](KernelBatch::scan) that calls the original kernel once per item and stacks the outputs along
+//!     a leading axis.
 //!   - [`KernelDefinition::specialize_grid`] replaces dynamic grid extents with static ones, and
-//!     [`KernelDefinition::specialize_prefetch`] binds scalar prefetch values to constants. Transforms never read
-//!     device buffers back to the host, so prefetch values must be specialized explicitly (e.g., before batching).
+//!     [`KernelDefinition::specialize_prefetch`] binds scalar prefetch values to constants. For different launch
+//!     extents per item, specialize each call on the host. Transforms never read device buffers back to the host.
 //!   - [`KernelDefinition::semantic_key`] returns a versioned structural key of a definition, which excludes compiler
 //!     options and schedules, so caches can combine it with the configuration key of a compiler.
 //!   - [`KernelDefinition::to_source`] and [`KernelDefinition::from_source`] convert a definition to and from a
@@ -572,7 +585,7 @@ pub use calls::{
 };
 pub use compilation::{
     KERNEL_ANALYSIS_SHA256, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelCompilerReport,
-    KernelInstructionLocation, KernelSchedule, KernelSetting, KernelTuningKey, VerifiedKernel,
+    KernelInstructionLocation, KernelProducers, KernelSchedule, KernelSetting, KernelTuningKey, VerifiedKernel,
 };
 pub use contracts::{
     KernelCatalog, KernelContract, KernelContractError, KernelEffects, KernelEnvironment, KernelExecutionKey,
@@ -600,7 +613,7 @@ pub use memory::{
 };
 pub use operations::{
     KernelExtension, KernelExtensionCompletionProtocol, KernelExtensionMemorySemantics, KernelOperation,
-    KernelOperationKey, NoKernelExtension, SerializedKernelOperation,
+    KernelOperationKey, KernelReferenceSlice, NoKernelExtension, SerializedKernelOperation,
 };
 pub use pages::{KernelPageAccess, KernelPageError, KernelPagePool, KernelPageSubmission, KernelPageUpdate};
 pub use peers::{
