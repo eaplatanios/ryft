@@ -18,10 +18,12 @@
 //! call. After all devices finish successfully, each receives the shards concatenated along the first axis in rank
 //! order. Other outputs stay local. A multicast output must be the only peer binding.
 //!
-//! A pair of devices can also use `peer = local` on a read-only input and `peer` on a write-only output. The named
-//! input determines the full array type. Each reference can independently select a window. A peer output is written
-//! directly into a separate buffer on the other device. Neither body can read it. Once both devices finish, each
-//! receives its local outputs together with the peer outputs produced by the other device.
+//! Use `peer = local` on a read-only input and `peer` on a write-only output to exchange data in a
+//! [ring](PeerKernel::peer_permutation). Each rank reads the preceding rank's immutable input and writes directly into
+//! a separate buffer on the next rank. The named input determines the full array type. Each reference can independently
+//! select a window. A single [exchange point](PeerKernel::exchange_points) can hand a whole peer output to its receiver
+//! for local reads. Once all devices finish, each receives its local outputs together with the peer outputs produced by
+//! the preceding rank.
 //!
 //! On a pair, add `chunk_elements` to any number of peer inputs or to a single gathered input to request
 //! [bounded staging](PeerStaging) during execution. A program may use local copies if the other device has finished
@@ -35,8 +37,8 @@
 //! transfer and establish progress between the participating devices.
 //!
 //! The body of a compiler-specific kernel can also pause at [exchange points](PeerKernel::exchange_points). At each
-//! point it publishes some of its outputs and receives others. The steps between two [runs](PeerStep::Run) then use the
-//! same signals, waits and transfers to fill the received outputs before the body continues.
+//! point it names the outputs it publishes and those it receives. The steps between two [runs](PeerStep::Run) use
+//! signals, waits and transfers to make the received outputs available before the body continues.
 //!
 //! ```text
 //!   body     compute and write `partial` ┐                                 ┌► read `total` and compute
@@ -91,9 +93,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use ryft_core::macros::check_count;
 use ryft_core::programs::serialization::deserialize_bounded_records;
 use ryft_core::{
-    Add, And, Array, ArrayAddressing, ArrayIrType, ArrayIrValue, ArrayType, ConvertElementType, DataType, DeviceMesh,
-    Domain, EagerContext, InstructionId, InterpretableOperation, Maximum, Memory, Minimum, Or, ProgramError,
-    ReferenceAccessMode, ReferenceRoot, TypeError, Typed, Xor,
+    Add, And, Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayType, ConvertElementType,
+    DataType, DeviceMesh, Domain, EagerContext, InstructionId, InterpretableOperation, Maximum, Memory, Minimum, Or,
+    ProgramError, ReferenceAccessMode, ReferenceRoot, TypeError, Typed, Xor,
 };
 
 use crate::calls::{KernelDefinition, KernelError};
@@ -109,7 +111,8 @@ use crate::validation::KernelParameterAccess;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum PeerBinding {
-    /// Read the other device's local input at `source` through the window of `parameter`.
+    /// Read the [preceding rank's](PeerKernel::peer_permutation) local input at `source` through the window of
+    /// `parameter`.
     Input { parameter: usize, source: usize },
 
     /// Read the other device's input at `source`, using a [staged copy](PeerStaging) when available. Each producer
@@ -126,7 +129,8 @@ pub enum PeerBinding {
     /// [`DataType::I32`] and [`DataType::U32`] use addition modulo 2³². This binding supplies no extra output.
     SummedInput { parameter: usize, source: usize },
 
-    /// Write the output at `parameter` into a separate buffer owned by the other device.
+    /// Write the output at `parameter` into a separate buffer owned by the [next rank](PeerKernel::peer_permutation).
+    /// A [handoff](PeerKernel::exchange_points) lets the owner read it after publication.
     Output { parameter: usize },
 
     /// Write this device's shard at `parameter` to every device. The [published output](PeerKernel::multicast_output)
@@ -460,7 +464,7 @@ pub enum PeerStep<'a> {
     LoadReduce { source: PeerWindow, destination: PeerWindow, elements: usize, reduction: PeerReduction },
 }
 
-/// A call with one program and a mapping of peer references to buffers on other devices.
+/// A call with the same kernel on every rank and a mapping of peer references to buffers on other devices.
 /// An [`extension`](KernelExtension) selects the same operation family for all ranks. Host interpretation requires that
 /// the extension implements [`InterpretableOperation`] for the kernel interpreter.
 ///
@@ -503,13 +507,17 @@ pub struct PeerKernel<Extension: KernelExtension = NoKernelExtension> {
     /// Output accesses before, between, and after the exchange points of the body.
     #[serde(skip)]
     segments: Vec<PeerSegment>,
+
+    /// Peer outputs handed to their owners at the sole exchange, mapped to their slots among the declared outputs.
+    #[serde(skip)]
+    handoffs: BTreeMap<usize, usize>,
 }
 
 impl<Extension: KernelExtension> PeerKernel<Extension> {
     /// Binds references to inputs and outputs on the other device. Multiple inputs may share one source. Every peer
-    /// output must have its own storage and may only be written. An [ordinary peer output](PeerBinding::Output) belongs
-    /// to the other device. A [multicast output](PeerBinding::MulticastOutput) gives both devices the
-    /// [combined output](Self::multicast_output).
+    /// output must have its own storage. An [ordinary peer output](PeerBinding::Output) belongs to the other device,
+    /// which may read it after a [handoff](Self::exchange_points). A [multicast output](PeerBinding::MulticastOutput)
+    /// gives both devices the [combined output](Self::multicast_output).
     ///
     /// A [gathered input](PeerBinding::GatheredInput) has the [combined type](PeerKernel::gathered_type) and supplies
     /// the first output on both devices. A [summed input](PeerBinding::SummedInput) keeps the type of its local source
@@ -521,10 +529,10 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
     /// # Errors
     ///
     /// Returns [`KernelError::Type`] for an empty mapping, duplicate bindings, a peer input without a matching
-    /// read-only local source or a peer output with any access other than a write. The grid must be static, parameters
-    /// must be dense row-major device arrays and the call cannot take prefetched scalars or update inputs. A sum or
-    /// multicast output requires a non-empty, unsharded `I32` or `U32` array that fits in host storage and cannot be
-    /// combined with another binding. A multicast shard must also meet the requirements of
+    /// read-only local source or an invalid access to a peer output. The grid must be static, parameters must be dense
+    /// row-major device arrays and the call cannot take prefetched scalars or update inputs. A sum or multicast output
+    /// requires a non-empty, unsharded `I32` or `U32` array that fits in host storage and cannot be combined with
+    /// another binding. A multicast shard must also meet the requirements of
     /// [gathering](PeerKernel::gathered_type) along its first axis. A gather excludes other gathers and staged peer
     /// inputs. Chunked copies must meet the grid, window, chunk and combined storage requirements of [`PeerStaging`].
     /// Returns [`KernelError::Grid`] if adding the copy programs overflows the host index range. For calls with peer
@@ -535,7 +543,8 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
     }
 
     /// Binds peer references for a group of two to eight devices. A pair supports all bindings of [`Self::new`].
-    /// Larger groups support one [gathered input](PeerBinding::GatheredInput) copied before each launch, one
+    /// Larger groups support any combination of direct [inputs](PeerBinding::Input) and [outputs](PeerBinding::Output)
+    /// in a [ring](Self::peer_permutation). They can also use one [gathered input](PeerBinding::GatheredInput), one
     /// [summed input](PeerBinding::SummedInput) or one [multicast output](PeerBinding::MulticastOutput). A gather or
     /// multicast has a [combined type](PeerKernel::gathered_type_for_ranks) that includes one shard per device. A sum
     /// keeps the source type regardless of the number of devices. A body with [exchange points](Self::exchange_points)
@@ -568,7 +577,7 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
         }
 
         if ranks > 2
-            && !(has_points && peers.is_empty())
+            && !peers.iter().all(|peer| matches!(peer, PeerBinding::Input { .. } | PeerBinding::Output { .. }))
             && !matches!(
                 peers.as_slice(),
                 [PeerBinding::GatheredInput { chunk_elements: None, .. }
@@ -577,7 +586,7 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
             )
         {
             return Err(TypeError::invalid(
-                "groups larger than two require one unchunked gather, sum or multicast output",
+                "groups over two require direct bindings or one unchunked gather, sum or multicast output",
             )
             .into());
         }
@@ -626,6 +635,7 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
         let mut gathered_input = None;
         let mut multicast_output = None;
         let mut staged_inputs = Vec::new();
+        let mut handoffs = BTreeMap::new();
         for (index, &peer) in peers.iter().enumerate() {
             let parameter = peer.parameter();
             if index != 0 && peers[index - 1].parameter() == parameter {
@@ -689,10 +699,19 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
                 }
                 PeerBinding::Output { .. } | PeerBinding::MulticastOutput { .. } => {
                     // The declared access alone permits reads after initialization. The summary also covers aliases,
-                    // nested regions and swaps whose old value is dead. An exchange point only reads what it publishes,
-                    // but the body itself can neither read nor receive an output on another device.
+                    // nested regions and swaps whose old value is dead. A rank can only read its own incoming output
+                    // after handing the outgoing one to the next rank.
                     let is_read = segments.iter().any(|segment| segment.reads.contains(&parameter));
-                    if is_read
+                    let handoff = segments.iter().any(|segment| segment.received.contains(&parameter));
+                    if handoff && !PeerSegment::hands_off(&definition, &segments, parameter) {
+                        return Err(TypeError::invalid(format!(
+                            "peer output {parameter} requires direct stores before a single exchange that publishes \
+                             and receives it, and only direct reads afterward",
+                        ))
+                        .into());
+                    }
+
+                    if (is_read && !handoff)
                         || !definition.references().parameter(parameter).is_some_and(|summary| {
                             let modes = summary.modes().iter().copied();
                             summary.access() == KernelParameterAccess::WriteOnly
@@ -705,6 +724,11 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
                             "peer output {parameter} must be a write-only result accessed only by stores",
                         ))
                         .into());
+                    }
+
+                    if handoff {
+                        let (_, slot) = operation.parameter_slots().nth(parameter).unwrap();
+                        handoffs.insert(parameter, slot.unwrap());
                     }
 
                     if matches!(peer, PeerBinding::MulticastOutput { .. }) {
@@ -731,7 +755,17 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
             definition.verify().map_err(ProgramError::custom)?;
         }
 
-        Ok(Self { definition, peers, ranks, local, gathered_input, multicast_output, staged_inputs, segments })
+        Ok(Self {
+            definition,
+            peers,
+            ranks,
+            local,
+            gathered_input,
+            multicast_output,
+            staged_inputs,
+            segments,
+            handoffs,
+        })
     }
 
     /// Returns the definition on each device, with a separate physical parameter for each peer reference.
@@ -752,15 +786,36 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
         self.ranks
     }
 
+    /// Returns the `(sender, receiver)` ranks for [inputs](PeerBinding::Input) and [outputs](PeerBinding::Output)
+    /// in sender order. Each receiver reads the sender's local input and owns the peer output written by that sender.
+    /// On a pair this exchanges the two devices' values, including [staged inputs](PeerBinding::StagedInput).
+    ///
+    /// ```text
+    ///    0 ──▶ 1 ──▶ 2 ──▶ 3
+    ///    ▲                 │
+    ///    └─────────────────┘
+    /// ```
+    pub fn peer_permutation(&self) -> impl ExactSizeIterator<Item = (usize, usize)> {
+        (0..self.ranks).map(|sender| (sender, (sender + 1) % self.ranks))
+    }
+
     /// Returns the number of points at which the body waits for the group. Only a compiler-specific
     /// [extension](crate::KernelExtensionMemorySemantics::Exchange) can express such a point. Each rank's
     /// [protocol](Self::verify_protocol) then needs one [run](PeerStep::Run) per point and a final one. The steps
-    /// between two runs can read the outputs that the body has published and must store every element of the outputs
-    /// that it receives. A published output stays readable until the body changes it.
+    /// between two runs can read the outputs that the body has published and must store every element of the ordinary
+    /// outputs that it receives. A published output stays readable until the body changes it.
     ///
-    /// The launch must have one program, which reaches every point in its entry region. The references name whole
-    /// write-only parameters with [in-bounds](BoundaryPolicy::InBounds) windows. A received output cannot have a
-    /// [binding](Self::peers), but the body can publish an [output](PeerBinding::Output) on the other device of a pair.
+    /// The launch must have one program, which reaches every point in its entry region. The references name
+    /// whole write-only parameters with [in-bounds](BoundaryPolicy::InBounds) windows. The body can publish an
+    /// [output](PeerBinding::Output) on the next rank. If its only exchange also receives that parameter, the reference
+    /// changes from the outgoing buffer to the incoming one owned by this rank. Only direct writes before this handoff
+    /// and direct reads afterward are permitted, including accesses to slices. No transfer can use the parameter. Each
+    /// rank must acquire its predecessor's writes before the second run.
+    ///
+    /// A [counted loop](crate::KernelContextExtension::for_loop) in the entry region can exchange outputs directly
+    /// in its body. [`KernelDefinition::new`] expands each such loop before verification. An empty range forwards the
+    /// initial state and contributes no points. If that leaves no exchanges or peer bindings, use the ordinary kernel
+    /// definition directly.
     #[inline]
     pub fn exchange_points(&self) -> usize {
         self.segments.len() - 1
@@ -919,7 +974,8 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
     /// The same rule covers the whole protocol. Each run, transfer and final read has a set of accessed outputs. If two
     /// of them access the same storage and at least one writes, their order must be the same in every execution. A body
     /// with [exchange points](Self::exchange_points) has several runs. Each later run reads the outputs received at the
-    /// preceding point, so all transfers into them must complete first.
+    /// preceding point, so all transfers into them must complete first. A rank that receives a peer output directly
+    /// must wait for the preceding rank to publish it instead.
     ///
     /// Verification leaves the serialized kernel and the publication flags of [staged inputs](PeerStaging) unchanged.
     ///
@@ -927,11 +983,11 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
     ///
     /// Returns a [`TypeError`] if the group sizes disagree, a step is invalid, a counter overflows, a wait has
     /// insufficient signals, progress depends on a cycle, or an incoming output can be read before publication.
-    /// Transfers must use valid windows and order conflicting accesses. While a rank waits at an exchange point,
-    /// they can only read what it has published and only write what it receives, and they must store all of the latter.
-    /// The total increment of each semaphore must fit in `u32`. Verification charges one
-    /// [replay step](DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS) per step and signal destination
-    /// for the initial replay and each check that holds a run or transfer back.
+    /// Transfers must use valid windows and order conflicting accesses. While a rank waits at an exchange point, they
+    /// can only read what it has published and only write what it receives, and they must store all of the latter. A
+    /// peer output handed directly to its owner cannot participate in transfers. The total increment of each semaphore
+    /// must fit in `u32`. Verification charges one [replay step](DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS) per step
+    /// and signal destination for the initial replay and each check that holds a run or transfer back.
     pub fn verify_protocol<'a, const N: usize>(
         &'a self,
         mesh: &'a DeviceMesh,
@@ -950,7 +1006,8 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
     ///
     /// # Errors
     ///
-    /// Returns the structural, counter and progress errors of [`Self::verify_protocol`].
+    /// Returns the structural, counter and progress errors of [`Self::verify_protocol`]. A direct peer output
+    /// [handoff](Self::exchange_points) always requires verification.
     ///
     /// # Safety
     ///
@@ -966,13 +1023,12 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
         self.protocol(mesh, steps, false)
     }
 
-    /// Returns the ranks that store `parameter` for the body on `rank`. In a pair the other device owns a peer output,
-    /// so the same mapping leads from its owner back to its writer.
+    /// Returns the ranks that store `parameter` for the body on `rank`. A peer output belongs to the next rank.
     fn owners(&self, parameter: usize, rank: usize) -> u8 {
         if self.multicast_output().is_some_and(|(index, _)| index == parameter) {
             u8::MAX >> (8 - self.ranks)
         } else if self.peers.contains(&PeerBinding::Output { parameter }) {
-            1 << (1 - rank)
+            1 << ((rank + 1) % self.ranks)
         } else {
             1 << rank
         }
@@ -992,6 +1048,10 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
                 mesh.device_count(),
                 N,
             )));
+        }
+
+        if !verify_dependencies && !self.handoffs.is_empty() {
+            return Err(TypeError::invalid("a peer output handoff requires a verified protocol"));
         }
 
         let execution = self.execution(steps, verify_dependencies)?;
@@ -1116,6 +1176,12 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
                 PeerEvent::Run { rank, index, segment } => {
                     let received = segment.checked_sub(1).map(|point| &self.segments[point].received);
                     for &parameter in received.into_iter().flatten() {
+                        // A direct handoff depends on a run rather than a transfer. The order proof checks that the
+                        // owner cannot reach this run until the preceding rank has published every element.
+                        if self.handoffs.contains_key(&parameter) {
+                            continue;
+                        }
+
                         let array = self.definition.operation().parameters()[parameter].r#type();
                         let addressing = ArrayAddressing::new(array.into_owned())
                             .map_err(|error| TypeError::invalid(error.to_string()))?;
@@ -1178,6 +1244,20 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
         for (position, &event) in execution.events.iter().enumerate() {
             let (rank, index) = execution.position(event);
             let (_, reached) = PeerExecution::replay(self, steps, Some((rank, index)))?;
+
+            // Every handoff has the same producer and consumer. Holding the producer back must prevent the owner's
+            // second run even when a signal from a different sender could satisfy a partial wait.
+            if let PeerEvent::Run { segment: 0, .. } = event
+                && let Some((&parameter, _)) = self.handoffs.first_key_value()
+            {
+                let reader = (rank + 1) % N;
+                if steps[reader][..reached[reader]].iter().filter(|step| matches!(step, PeerStep::Run)).count() == 2 {
+                    return Err(TypeError::invalid(format!(
+                        "peer rank {reader} can receive output {parameter} before rank {rank} publishes it",
+                    )));
+                }
+            }
+
             for &later in &execution.events[position + 1..] {
                 let (other, step) = execution.position(later);
                 if reached[other] > step
@@ -1240,8 +1320,8 @@ where
 {
     /// Interprets all devices on the host in rank order. Each slice supplies only local inputs in declaration order.
     /// Each returned vector starts with the [gathered input](PeerBinding::GatheredInput) if present, followed by the
-    /// outputs in declaration order. A [peer output](PeerBinding::Output) comes from the body running on the other
-    /// device. A [multicast output](PeerBinding::MulticastOutput) combines every device's rows in rank order.
+    /// outputs in declaration order. A [peer output](PeerBinding::Output) comes from the preceding rank.
+    /// A [multicast output](PeerBinding::MulticastOutput) combines every device's rows in rank order.
     ///
     /// # Errors
     ///
@@ -1300,9 +1380,8 @@ where
             for &binding in &self.peers {
                 match binding {
                     PeerBinding::Input { parameter, source } | PeerBinding::StagedInput { parameter, source, .. } => {
-                        // These bindings are valid only on a pair.
                         let position = self.local.binary_search_by_key(&source, |pair| pair.0).unwrap();
-                        parameter_inputs[parameter] = Some(inputs[1 - rank][position].clone());
+                        parameter_inputs[parameter] = Some(inputs[(rank + N - 1) % N][position].clone());
                     }
                     PeerBinding::GatheredInput { parameter, .. } => parameter_inputs[parameter] = gathered.clone(),
                     PeerBinding::SummedInput { parameter, .. } => parameter_inputs[parameter] = summed.clone(),
@@ -1329,7 +1408,7 @@ where
                 output[slot] = result.clone();
             }
         } else {
-            self.swap_peer_outputs(&mut outputs);
+            self.route_peer_outputs(&mut outputs);
         }
 
         if let Some(array) = gathered {
@@ -1341,14 +1420,16 @@ where
         Ok(outputs)
     }
 
-    /// Converts between the outputs that each body writes and the outputs that each device of a pair owns.
-    fn swap_peer_outputs<T>(&self, outputs: &mut [Vec<T>]) {
-        if let [first, second] = outputs {
-            for (parameter, (_, output)) in self.definition.operation().parameter_slots().enumerate() {
-                if let Some(slot) = output
-                    && self.peers.binary_search_by_key(&parameter, PeerBinding::parameter).is_ok()
-                {
-                    swap(&mut first[slot], &mut second[slot]);
+    /// Moves each peer output from its writer to its owner. The first rank holds the preceding rank's output between
+    /// swaps and keeps the last rank's output at the end.
+    fn route_peer_outputs<T>(&self, outputs: &mut [Vec<T>]) {
+        let (first, rest) = outputs.split_first_mut().unwrap();
+        for (parameter, (_, output)) in self.definition.operation().parameter_slots().enumerate() {
+            if let Some(slot) = output
+                && self.peers.binary_search_by_key(&parameter, PeerBinding::parameter).is_ok()
+            {
+                for receiver in rest.iter_mut() {
+                    swap(&mut first[slot], &mut receiver[slot]);
                 }
             }
         }
@@ -1543,10 +1624,24 @@ impl<'a, const N: usize, Extension: KernelExtension> PeerProtocol<'a, N, Extensi
 
         // Every device's storage in the order of its results. A gathered input precedes them and stays immutable.
         let mut storage = launches.iter().map(|launch| launch.outputs().cloned().collect()).collect::<Vec<Vec<_>>>();
-        kernel.swap_peer_outputs(&mut storage);
+        kernel.route_peer_outputs(&mut storage);
         let offset = usize::from(gathered.is_some());
         for event in &self.execution.events {
             match *event {
+                PeerEvent::Run { rank, segment: 1, .. } if !kernel.handoffs.is_empty() => {
+                    // The suspended references still point at the outgoing buffers. Only this rank runs while they hold
+                    // its incoming values. Restore the outgoing values for later readers and publication.
+                    let mut saved = Vec::with_capacity(kernel.handoffs.len());
+                    for &slot in kernel.handoffs.values() {
+                        let outgoing = &storage[(rank + 1) % N][slot];
+                        let incoming = storage[rank][slot].read()?;
+                        saved.push((outgoing, outgoing.swap(incoming)?));
+                    }
+                    launches[rank].resume()?;
+                    for (outgoing, value) in saved {
+                        outgoing.write(value)?;
+                    }
+                }
                 PeerEvent::Run { rank, .. } => launches[rank].resume()?,
                 PeerEvent::Transfer(position) => {
                     let transfer = &self.execution.transfers[position];
@@ -1572,7 +1667,7 @@ impl<'a, const N: usize, Extension: KernelExtension> PeerProtocol<'a, N, Extensi
 }
 
 /// A resolved output window. Rank masks describe physical owners and initializing writers separately because a peer
-/// output on one rank is written by the other, and one multicast window can span several writers' shards.
+/// output on one rank is written by its predecessor, and one multicast window can span several writers' shards.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PeerAccess {
     /// Physical parameter index for diagnostics and alias checks.
@@ -1603,6 +1698,10 @@ impl PeerAccess {
         elements: usize,
     ) -> Result<Self, TypeError> {
         let PeerWindow { parameter, offset } = window;
+        if kernel.handoffs.contains_key(&parameter) {
+            return Err(TypeError::invalid(format!("peer transfer cannot access handed-off output {parameter}")));
+        }
+
         let operation = kernel.definition.operation();
         let Some((_, Some(slot))) = operation.parameter_slots().nth(parameter) else {
             return Err(TypeError::invalid(format!("peer transfer requires an output at parameter {parameter}")));
@@ -1630,7 +1729,8 @@ impl PeerAccess {
             let last = (end - 1) / shard;
             (first..=last).fold(0, |mask, rank| mask | (1 << rank))
         } else if kernel.peers.contains(&PeerBinding::Output { parameter }) {
-            ((owners & 1) << 1) | ((owners & 2) >> 1)
+            // Rotate the active rank bits back one position. The last rank writes rank zero's output.
+            (owners >> 1) | ((owners & 1) << (kernel.ranks - 1))
         } else {
             owners
         };
@@ -1881,6 +1981,39 @@ struct PeerSegment {
 }
 
 impl PeerSegment {
+    /// Checks that the sole point both publishes and receives this parameter. No reference may escape into another
+    /// region or survive as an alias when the owner takes over. Initialization checks the whole publication before
+    /// crediting any write of the exchange itself.
+    fn hands_off<Extension: KernelExtension>(
+        definition: &KernelDefinition<Extension>,
+        segments: &[Self],
+        parameter: usize,
+    ) -> bool {
+        let [sender, receiver] = segments else { return false };
+        if !sender.published.contains(&parameter)
+            || !sender.received.contains(&parameter)
+            || sender.reads.contains(&parameter)
+            || receiver.writes.contains(&parameter)
+        {
+            return false;
+        }
+
+        let entry = definition.body().entry_region_ref();
+        let slot = entry.input_ids()[parameter];
+        entry.instructions().iter().all(|instruction| {
+            let uses = instruction.inputs().iter().filter(|&&input| input == slot).count();
+            if instruction.operation().is_exchange() {
+                return uses == 2;
+            }
+
+            uses == 0
+                || matches!(
+                    instruction.operation(),
+                    KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_) | ArrayIrOperation::ReferenceWrite(_))
+                )
+        })
+    }
+
     /// Splits the entry region at its exchange points. Attached regions count as part of their instruction.
     fn partition<Extension: KernelExtension>(definition: &KernelDefinition<Extension>) -> Vec<Self> {
         let entry = definition.body().entry_region_ref();
@@ -2070,7 +2203,8 @@ impl<const N: usize> PeerExecution<N> {
     }
 
     /// Returns an output that both events access in the same storage, provided that at least one of them writes it.
-    /// Two runs never conflict. Bodies on different ranks write disjoint storage and cannot read each other's outputs.
+    /// Bodies on different ranks write disjoint storage. [`PeerKernel::verify_order`] checks direct handoffs
+    /// separately.
     fn conflict<Extension: KernelExtension>(
         &self,
         kernel: &PeerKernel<Extension>,
@@ -2089,8 +2223,7 @@ impl<const N: usize> PeerExecution<N> {
             }
             (PeerEvent::Run { rank, segment, .. }, PeerEvent::Transfer(transfer))
             | (PeerEvent::Transfer(transfer), PeerEvent::Run { rank, segment, .. }) => {
-                // Each access lists the ranks whose bodies write the window. Only these bodies can also read it,
-                // because a body cannot read an output that is stored on another device.
+                // Only the writer can read a window used in a transfer. Direct handoffs exclude transfers.
                 let PeerTransfer { source, destination, .. } = &self.transfers[transfer];
                 let PeerSegment { reads, writes, .. } = &kernel.segments[segment];
                 let accesses = |access: &PeerAccess, written: bool| {
@@ -2114,15 +2247,14 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        ArrayElement, Context, Device, DimensionBounds, DimensionVariable, Layout, LogicalMesh, MeshAxis, MeshAxisType,
-        ReferenceAddUpdate, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceSwap, ReferenceWrite, Sharding,
-        StridedLayout, TiledLayout,
+        ArrayElement, ArrayReferenceTransform, ArraySliceAxis, Context, Device, DimensionBounds, DimensionVariable,
+        Layout, LogicalMesh, MeshAxis, MeshAxisType, Mul, ReferenceAddUpdate, ReferenceAtomicAddUpdate, ReferenceRead,
+        ReferenceSwap, ReferenceWrite, Sharding, StridedLayout, TiledLayout,
     };
     use ryft_macros::kernel;
 
-    use crate::KernelTracer;
-    use crate::authoring::ParameterWindow;
-    use crate::calls::{KernelCallOperation, KernelParameter};
+    use crate::authoring::{KernelContextExtension, ParameterWindow};
+    use crate::calls::{KernelCallOperation, KernelParameter, KernelTracer};
     use crate::grids::{Grid, GridAxis};
     use crate::initialization::KernelInitializationError;
     use crate::operations::tests::TestExtension;
@@ -2190,6 +2322,18 @@ mod tests {
             result.write(&value.add(&value)?)
         });
         PeerKernel::new_with_ranks(definition, vec![], ranks).unwrap()
+    }
+
+    /// Publishes the local input on the next rank and multiplies it by the input from the preceding rank.
+    fn handoff(ranks: usize) -> PeerKernel<TestExtension> {
+        let definition = exchanging(&[2, 2], |references| {
+            let [local, slot, result] = references else { unreachable!() };
+            let value = local.read()?;
+            slot.write(&value)?;
+            exchange(1, &[slot, slot])?;
+            result.write(&value.mul(&slot.read()?)?)
+        });
+        PeerKernel::new_with_ranks(definition, vec![Output { parameter: 1 }], ranks).unwrap()
     }
 
     #[test]
@@ -2660,8 +2804,6 @@ mod tests {
         assert_eq!(kernel.staging(), None);
 
         for peers in [
-            vec![],
-            vec![Input { parameter: 1, source: 2 }],
             vec![StagedInput { parameter: 1, source: 2, chunk_elements: 1 }],
             vec![GatheredInput { parameter: 0, source: 2, chunk_elements: Some(1) }],
             vec![binding, Input { parameter: 1, source: 2 }],
@@ -2670,7 +2812,7 @@ mod tests {
             assert_eq!(
                 PeerKernel::new_with_ranks(definition.clone(), peers, 3).unwrap_err(),
                 KernelError::Type(TypeError::invalid(
-                    "groups larger than two require one unchunked gather, sum or multicast output",
+                    "groups over two require direct bindings or one unchunked gather, sum or multicast output",
                 )),
             );
         }
@@ -2692,8 +2834,7 @@ mod tests {
 
     #[test]
     fn test_peer_kernel_new_exchange_points() {
-        // Doubling the input and publishing it on the other device of a pair is valid. Every other combination needs
-        // storage that the point cannot provide.
+        // The point can publish a peer output. A separate result must be local.
         let definition = exchanging(&[2, 2], |references| {
             let [local, partial, total] = references else { unreachable!() };
             partial.write(&local.read()?)?;
@@ -2702,13 +2843,13 @@ mod tests {
         let published = PeerKernel::new(definition.clone(), vec![Output { parameter: 1 }]).unwrap();
         assert_eq!(published.exchange_points(), 1);
         for (peers, ranks, message) in [
-            (vec![Output { parameter: 2 }], 2, "peer output 2 must be a write-only result accessed only by stores"),
-            (vec![MulticastOutput { parameter: 1 }], 2, "a multicast output cannot be combined with exchange points"),
             (
-                vec![Output { parameter: 1 }],
+                vec![Output { parameter: 2 }],
                 3,
-                "groups larger than two require one unchunked gather, sum or multicast output",
+                "peer output 2 requires direct stores before a single exchange that publishes and receives it, and \
+                 only direct reads afterward",
             ),
+            (vec![MulticastOutput { parameter: 1 }], 2, "a multicast output cannot be combined with exchange points"),
         ] {
             assert_eq!(
                 PeerKernel::new_with_ranks(definition.clone(), peers, ranks).unwrap_err(),
@@ -2727,6 +2868,76 @@ mod tests {
             PeerKernel::new(definition, vec![Output { parameter: 1 }]).unwrap_err(),
             KernelError::Type(TypeError::invalid("peer output 1 must be a write-only result accessed only by stores")),
         );
+    }
+
+    #[test]
+    fn test_peer_kernel_new_handoff() {
+        // Receiving the slot does not initialize the missing element of the outgoing publication.
+        let incomplete = exchanging(&[3], |references| {
+            let [local, slot] = references else { unreachable!() };
+            let prefix = ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 2, 1)] };
+            slot.write_through(&local.read()?, &[prefix], &[])?;
+            exchange(1, &[slot, slot])
+        });
+        let region = incomplete.body().entry_region_ref().id();
+        assert_eq!(
+            PeerKernel::new(incomplete, vec![Output { parameter: 1 }]).unwrap_err(),
+            KernelError::Program(ProgramError::custom(KernelInitializationError::UninitializedRead {
+                instruction: InstructionId::new(region, 2),
+                root: ReferenceRoot::RegionInput { region, input_index: 1 },
+            })),
+        );
+
+        // Access changes once, from writing the next rank's slot to reading the local one.
+        let early = exchanging(&[2, 2], |references| {
+            let [local, slot, result] = references else { unreachable!() };
+            slot.write(&local.read()?)?;
+            result.write(&slot.read()?)?;
+            exchange(1, &[slot, slot])
+        });
+        let overwrite = exchanging(&[2], |references| {
+            let [local, slot] = references else { unreachable!() };
+            let value = local.read()?;
+            slot.write(&value)?;
+            exchange(1, &[slot, slot])?;
+            slot.write(&value)
+        });
+        let repeated = exchanging(&[2], |references| {
+            let [local, slot] = references else { unreachable!() };
+            slot.write(&local.read()?)?;
+            exchange(1, &[slot, slot])?;
+            exchange(1, &[slot, slot])
+        });
+        // A reference carried into a loop is not a direct read from the entry parameter.
+        let carried = exchanging(&[2, 2], |references| {
+            let [local, slot, result] = references else { unreachable!() };
+            let value = local.read()?;
+            slot.write(&value)?;
+            exchange(1, &[slot, slot])?;
+            let state = local.context().for_loop(0..2, None, vec![slot.clone(), value], |_, mut state| {
+                state[1] = state[1].add(&state[0].read()?)?;
+                Ok(state)
+            })?;
+            result.write(&state[1])
+        });
+        for definition in [early, overwrite, repeated, carried] {
+            assert_eq!(
+                PeerKernel::new(definition, vec![Output { parameter: 1 }]).unwrap_err(),
+                KernelError::Type(TypeError::invalid(
+                    "peer output 1 requires direct stores before a single exchange that publishes and receives it, \
+                     and only direct reads afterward",
+                )),
+            );
+        }
+    }
+
+    #[test]
+    fn test_peer_kernel_peer_permutation() {
+        let kernel = send::definition(&ArrayType::scalar(DataType::I32)).unwrap();
+        assert_eq!(kernel.peer_permutation().collect::<Vec<_>>(), [(0, 1), (1, 0)]);
+
+        let ring = PeerKernel::new_with_ranks(kernel.definition().clone(), kernel.peers().to_vec(), 4).unwrap();
+        assert_eq!(ring.peer_permutation().collect::<Vec<_>>(), [(0, 1), (1, 2), (2, 3), (3, 0)]);
     }
 
     #[test]
@@ -3377,6 +3588,38 @@ mod tests {
     }
 
     #[test]
+    fn test_peer_kernel_verify_protocol_handoff() {
+        let kernel = handoff(3);
+        let mesh = mesh(3);
+        let ready = Signal(&[Multicast { semaphore: 0, count: 1 }]);
+        let acquire = Wait { semaphore: 0, count: 3 };
+        let steps = [Run, ready, acquire, Run];
+
+        // Replay starts with rank zero. If its publication is delayed, the other two arrivals still let rank
+        // one resume. Acquiring the remaining signals before returning the output is too late for the product.
+        let missing = [Run, ready, Run, acquire];
+        let partial = [Run, ready, Wait { semaphore: 0, count: 2 }, Run, Wait { semaphore: 0, count: 1 }];
+        for early in [&missing[..], &partial] {
+            assert_eq!(
+                kernel.verify_protocol(&mesh, [&steps, early, &steps]).unwrap_err(),
+                TypeError::invalid("peer rank 1 can receive output 1 before rank 0 publishes it"),
+            );
+        }
+
+        // Even after the product, neither end of a transfer may name the handed-off slot.
+        let slot = PeerWindow::new(1, 0);
+        let result = PeerWindow::new(2, 0);
+        for (source, destination) in [(slot, result), (result, slot)] {
+            let load = Load { rank: 1, source, destination, elements: 2 };
+            let transfer = [Run, ready, acquire, Run, load];
+            assert_eq!(
+                kernel.verify_protocol(&mesh, [&steps, &transfer, &steps]).unwrap_err(),
+                TypeError::invalid("peer transfer cannot access handed-off output 1"),
+            );
+        }
+    }
+
+    #[test]
     fn test_peer_kernel_unverified_protocol() {
         let kernel = send::definition(&ArrayType::scalar(DataType::I32)).unwrap();
         let mesh = mesh(2);
@@ -3426,6 +3669,17 @@ mod tests {
                 "peer rank 0 requires 2 runs, one up to each exchange point and one to the end, but has 1",
             ),
         );
+    }
+
+    #[test]
+    fn test_peer_kernel_unverified_protocol_handoff() {
+        let kernel = handoff(2);
+        let mesh = mesh(2);
+        let steps = [Run, Signal(&[Multicast { semaphore: 0, count: 1 }]), Wait { semaphore: 0, count: 2 }, Run];
+
+        // SAFETY: This test only checks rejection. No backend receives the protocol.
+        let result = unsafe { kernel.unverified_protocol(&mesh, [&steps; 2]) };
+        assert_eq!(result.unwrap_err(), TypeError::invalid("a peer output handoff requires a verified protocol"));
     }
 
     #[test]
@@ -3622,6 +3876,16 @@ mod tests {
                 vec![second[0].clone(), Array::scalar(5i32).unwrap()],
             ]),
         );
+
+        // Only rank zero subtracts across the end of the ring. Rank one receives its negative difference.
+        source["ranks"] = serde_json::json!(8);
+        let ring = serde_json::from_value::<PeerKernel>(source.clone()).unwrap();
+        let inputs = std::array::from_fn::<_, 8, _>(|rank| [Array::scalar(rank as i32).unwrap()]);
+        let outputs = ring.interpret(inputs.each_ref().map(|input| input.as_slice()), 1).unwrap();
+        for (rank, output) in outputs.iter().enumerate() {
+            let difference = if rank == 1 { -7i32 } else { 1 };
+            assert_eq!(output, &[inputs[rank][0].clone(), Array::scalar(difference).unwrap()]);
+        }
 
         source["peers"][0]["Input"]["source"] = serde_json::json!(3);
         assert_eq!(
@@ -3845,10 +4109,14 @@ mod tests {
         let definition = exchanging(&[2, 2, 2], |references| {
             let [local, partial, total, result] = references else { unreachable!() };
             let value = local.read()?;
-            partial.write(&value)?;
-            exchange(1, &[partial, total])?;
-            partial.write(&total.read()?.add(&value)?)?;
-            exchange(1, &[partial, total])?;
+            let state = vec![value.clone(), partial.clone(), total.clone(), value];
+            local.context().for_loop(3..5, None, state, |_, mut state| {
+                state[1].write(&state[3])?;
+                let point = TestExtension::Exchange { publish: 1, receive: 1 };
+                state[1].context().bind(KernelOperation::Extension(point), vec![], &state[1..3])?;
+                state[3] = state[2].read()?.add(&state[0])?;
+                Ok(state)
+            })?;
             result.write(&total.read()?)
         });
         let kernel = PeerKernel::new(definition, vec![]).unwrap();
@@ -3866,6 +4134,12 @@ mod tests {
 
         // The body overwrites `partial` after the first point, so both ranks must have read it before they continue.
         let steps = [Run, ready, acquire, sum, done, release, Run, ready, acquire, sum, Run];
+        assert_eq!(
+            kernel.verify_protocol(&mesh, [&steps[..], &steps[..10]]).unwrap_err(),
+            TypeError::invalid(
+                "peer rank 1 requires 3 runs, one up to each exchange point and one to the end, but has 2",
+            ),
+        );
         let [first, second] = kernel.verify_protocol(&mesh, [&steps; 2]).unwrap().interpret(inputs, 1).unwrap();
         assert_eq!(first, [vec![12u32, 24], vec![33, 66], vec![33, 66]].map(|values| Array::vector(values).unwrap()));
         assert_eq!(second, [vec![21u32, 42], vec![33, 66], vec![33, 66]].map(|values| Array::vector(values).unwrap()));
@@ -3925,33 +4199,72 @@ mod tests {
 
     #[test]
     fn test_peer_protocol_interpret_published_peer_output() {
-        // Each body stores its partial result on the other device. The point publishes it there.
+        // Each body publishes its partial result on the next rank. The receiver copies it into a local
+        // output at the point and reads the copy in the rest of the body.
         let definition = exchanging(&[2, 2, 2], |references| {
             let [local, partial, total, result] = references else { unreachable!() };
             partial.write(&local.read()?)?;
             exchange(1, &[partial, total])?;
             result.write(&total.read()?)
         });
-        let kernel = PeerKernel::new(definition, vec![Output { parameter: 1 }]).unwrap();
-        let mesh = mesh(2);
+        let kernel = PeerKernel::new_with_ranks(definition, vec![Output { parameter: 1 }], 3).unwrap();
+        let mesh = mesh(3);
         let first = [Array::vector(vec![1u32, 2]).unwrap()];
         let second = [Array::vector(vec![3u32, 4]).unwrap()];
-        let ready = Signal(&[Multicast { semaphore: 0, count: 1 }]);
+        let third = [Array::vector(vec![5u32, 6]).unwrap()];
+        let ready = [1, 2, 0].map(|rank| [Single { rank, semaphore: 0, count: 1 }]);
+        let wait = Wait { semaphore: 0, count: 1 };
         let load = |rank| {
             let (source, destination) = (PeerWindow::new(1, 0), PeerWindow::new(2, 0));
             Load { rank, source, destination, elements: 2 }
         };
-        let steps = |rank| [Run, ready, Wait { semaphore: 0, count: 2 }, load(rank), Run];
-        let outputs = kernel.verify_protocol(&mesh, [&steps(0), &steps(1)]).unwrap();
-        let outputs = outputs.interpret([&first, &second], 1).unwrap();
-        assert_eq!(outputs, [vec![second[0].clone(); 3], vec![first[0].clone(); 3]]);
+        let steps = [0, 1, 2].map(|rank| [Run, Signal(&ready[rank]), wait, load(rank), Run]);
+        let protocol = kernel.verify_protocol(&mesh, steps.each_ref().map(|program| program.as_slice())).unwrap();
+        let outputs = protocol.interpret([&first, &second, &third], 1).unwrap();
+        assert_eq!(outputs, [vec![third[0].clone(); 3], vec![first[0].clone(); 3], vec![second[0].clone(); 3]]);
 
-        // Without the wait, rank 0 could return before rank 1 has written its output.
-        let early = [Run, ready, load(1), Run];
+        // Replay sees rank zero's publication before rank one's load. Delaying rank zero exposes the conflict.
+        let early = [Run, Signal(&ready[1]), load(1), wait, Run];
         assert_eq!(
-            kernel.verify_protocol(&mesh, [&early, &steps(1)]).unwrap_err(),
-            TypeError::invalid("peer rank 0 can read output parameter 1 before rank 1 writes it"),
+            kernel.verify_protocol(&mesh, [&steps[0], &early, &steps[2]]).unwrap_err(),
+            TypeError::invalid("peer rank 1 step 2 can access output parameter 1 before the run at rank 0 step 0"),
         );
+
+        // Rank zero can load its own publication from rank one immediately. It must still wait for rank two's
+        // publication before returning the peer output stored on rank zero.
+        let early = [Run, Signal(&ready[0]), load(1), Run];
+        assert_eq!(
+            kernel.verify_protocol(&mesh, [&early, &steps[1], &steps[2]]).unwrap_err(),
+            TypeError::invalid("peer rank 0 can read output parameter 1 before rank 2 writes it"),
+        );
+    }
+
+    #[test]
+    fn test_peer_protocol_interpret_handoff() {
+        let first = [Array::vector(vec![2u32, 3]).unwrap()];
+        let second = [Array::vector(vec![5u32, 7]).unwrap()];
+        let third = [Array::vector(vec![11u32, 13]).unwrap()];
+        let wait = Wait { semaphore: 0, count: 1 };
+        let ready = [0, 1, 2].map(|rank| [Single { rank, semaphore: 0, count: 1 }]);
+        let [to_first, to_second, to_third] = ready.each_ref().map(|signals| [Run, Signal(signals), wait, Run]);
+
+        let pair = handoff(2);
+        let devices = mesh(2);
+        let protocol = pair.verify_protocol(&devices, [&to_second, &to_first]).unwrap();
+        assert!(protocol.transfers().is_empty());
+        let [left, right] = protocol.interpret([&first, &second], 1).unwrap();
+        let product = Array::vector(vec![10u32, 21]).unwrap();
+        assert_eq!(left, [second[0].clone(), product.clone()]);
+        assert_eq!(right, [first[0].clone(), product.clone()]);
+
+        // Three ranks distinguish the next device from the one that supplied the input.
+        let ring = handoff(3);
+        let devices = mesh(3);
+        let protocol = ring.verify_protocol(&devices, [&to_second, &to_third, &to_first]).unwrap();
+        let outputs = protocol.interpret([&first, &second, &third], 1).unwrap();
+        assert_eq!(outputs[0], [third[0].clone(), Array::vector(vec![22u32, 39]).unwrap()]);
+        assert_eq!(outputs[1], [first[0].clone(), product]);
+        assert_eq!(outputs[2], [second[0].clone(), Array::vector(vec![55u32, 91]).unwrap()]);
     }
 
     #[test]
