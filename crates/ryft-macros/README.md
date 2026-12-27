@@ -580,7 +580,7 @@ fn power<const EXPONENT: usize>(value: &Array) -> Array {
     result
 }
 
-#[kernel(inline_helpers(power))]
+#[kernel(inline(power))]
 fn prefix_energy(
     #[input(data_type = F32, rank = 1)]
     samples: &Array,
@@ -619,10 +619,10 @@ to three iterations, so the result is `4 + 1 + 9 = 14`. There is no fourth predi
 check fails and the kernel stores the initial zero. A bound must be positive, so the specialized branch omits the loop
 for an empty buffer.
 
-`inline_helpers(power)` supplies the inferred staging context and operation family at `power::<2>`. Without that option,
+`inline(power)` supplies the inferred staging context and operation family at `power::<2>`. Without that option,
 use `power::<2, _, _>`. Paths match exactly, so list an alias if you call through that alias. Ordinary generic Rust
 functions keep their own argument lists. For an inline helper with `extension = E`, use
-`inline_helpers(extension(product))` on the caller. The family is fixed and only the context needs inference.
+`inline(extension(product))` on the caller. The family is fixed and only the context needs inference.
 
 Here `dynamic_index` takes its index from a staged scalar. For a grid coordinate `i`, pass `i as i64` to a helper that
 expects a rank-0 array or `i` to one that expects a dimension. If the helper returns a dimension, you can use its result

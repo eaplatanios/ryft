@@ -9,7 +9,7 @@ use ryft_macros::kernel;
 /// length. Queries, keys and outputs share `Query`. Weights round to `Value` before multiplying the value pages.
 #[kernel(
     crate = "ryft_kernels",
-    inline_helpers(attend_page),
+    inline(attend_page),
     grid(row = queries.shape()[0], head = keys.shape()[0]),
     requires = (UNROLL == 0 || UNROLL == table.shape()[2])
         && queries.shape()[1] == 4 * keys.shape()[0] && queries.shape()[2] == 128

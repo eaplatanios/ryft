@@ -126,7 +126,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   - Rust helpers can borrow reference views and return one or several arrays. Calls used as statements can return unit
     or one array inside a `Result`. Helpers written with `#[kernel(inline)]` share the caller's staging context and
     operation family. Use `#[kernel(inline, extension = E)]` to fix the family and
-    `inline_helpers(scale, extension(product))` on the caller to supply only the helpers' declared generic arguments.
+    `inline(scale, extension(product))` on the caller to supply only the helpers' declared generic arguments.
 - Added the `#[mermaid]` attribute macro, which renders the [Mermaid](https://mermaid.js.org/) diagrams written in
   `mermaid` code fences in rustdoc comments, choosing a light or dark diagram theme to match the rustdoc theme. It is
   meant to be applied as `#[cfg_attr(doc, mermaid)]`. It loads a vendored Mermaid bundle that it writes into the

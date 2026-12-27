@@ -69,7 +69,7 @@ pub(super) fn gradient_weights(
 
 /// Computes the online softmax and saves each row's maximum and normalizer for the backward pass.
 #[kernel(
-    inline_helpers(tree_mask),
+    inline(tree_mask),
     grid(tile = queries.shape()[0] / ROWS, group = queries.shape()[1] / (MEMBERS * SIZE), member = MEMBERS),
     requires = queries.shape()[0] % ROWS == 0 && queries.shape()[1] % (MEMBERS * SIZE) == 0
         && keys.shape()[0] == queries.shape()[0] && keys.shape()[1] * MEMBERS == queries.shape()[1]
@@ -168,7 +168,7 @@ pub(super) fn forward<Index: ArrayElement, const WIDTH: usize, const SIZE: usize
 
 /// Multiplies each score cotangent by its key and sums over the visible keys.
 #[kernel(
-    inline_helpers(tree_mask),
+    inline(tree_mask),
     grid(tile = queries.shape()[0] / ROWS, group = queries.shape()[1] / (MEMBERS * SIZE), member = MEMBERS),
     requires = queries.shape()[0] % ROWS == 0 && queries.shape()[1] % (MEMBERS * SIZE) == 0
         && keys.shape()[0] == queries.shape()[0] && keys.shape()[1] * MEMBERS == queries.shape()[1]
@@ -244,7 +244,7 @@ pub(super) fn query_gradients<Index: ArrayElement, const WIDTH: usize, const SIZ
 
 /// Accumulates each key's score cotangents times the corresponding queries, with one partial sum per head.
 #[kernel(
-    inline_helpers(reverse_mask),
+    inline(reverse_mask),
     grid(tile = keys.shape()[0] / ROWS, group = keys.shape()[1] / SIZE, member = MEMBERS),
     requires = keys.shape()[0] % ROWS == 0 && keys.shape()[1] % SIZE == 0
         && queries.shape()[0] == keys.shape()[0] && queries.shape()[1] == keys.shape()[1] * MEMBERS
@@ -321,7 +321,7 @@ pub(super) fn key_gradients<Index: ArrayElement, const WIDTH: usize, const SIZE:
 
 /// Accumulates output cotangents weighted by the normalized probabilities, with one partial sum per head.
 #[kernel(
-    inline_helpers(reverse_mask),
+    inline(reverse_mask),
     grid(tile = keys.shape()[0] / ROWS, group = keys.shape()[1] / SIZE, member = MEMBERS),
     requires = keys.shape()[0] % ROWS == 0 && keys.shape()[1] % SIZE == 0
         && queries.shape()[0] == keys.shape()[0] && queries.shape()[1] == keys.shape()[1] * MEMBERS

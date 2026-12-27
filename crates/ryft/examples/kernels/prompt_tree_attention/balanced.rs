@@ -36,7 +36,7 @@ pub(super) const OUTPUT_SCALE: f32 = 1.0 / (INPUT_GAIN * WEIGHT_GAIN);
 /// Replay the probabilities in `F32`. The two score gradients share one rounded tile, which the query gradient reads
 /// transposed. The value gradient needs the probability even at roots where the score derivative is zero.
 #[kernel(
-    inline_helpers(query_visits, reverse_mask, gradient_weights),
+    inline(query_visits, reverse_mask, gradient_weights),
     grid(
         group = grouped(keys.shape()[1] / SIZE, 2 - (keys.shape()[1] / SIZE) % 2),
         tile = keys.shape()[0] / ROWS,

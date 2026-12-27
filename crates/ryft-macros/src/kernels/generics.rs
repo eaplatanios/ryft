@@ -20,7 +20,7 @@ pub(super) struct InlineHelper {
 }
 
 impl InlineHelper {
-    /// Parses `inline_helpers(scale, math::shift, extension(product))`. The paths refer to the names visible at the
+    /// Parses `inline(scale, math::shift, extension(product))`. The paths refer to the names visible at the
     /// call site, so a renamed import needs no information about its original declaration.
     pub(super) fn parse(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<Vec<Self>> {
         let mut helpers = Vec::<Self>::new();
@@ -234,16 +234,16 @@ mod tests {
 
     #[test]
     fn test_inline_helper_parse() {
-        let parser = KernelParser::new(quote!(inline_helpers(scale, math::shift, extension(self::first, second))));
+        let parser = KernelParser::new(quote!(inline(scale, math::shift, extension(self::first, second))));
         assert!(parser.errors.is_empty());
         let paths = parser.inline_helpers.iter().map(|helper| helper.path.to_compact_string()).collect::<Vec<_>>();
         assert_eq!(paths, ["scale", "math::shift", "self::first", "second"]);
         let fixed = parser.inline_helpers.iter().map(InlineHelper::has_fixed_extension).collect::<Vec<_>>();
         assert_eq!(fixed, [false, false, true, true]);
 
-        let repeated = KernelParser::new(quote!(inline_helpers(scale, extension(r#scale))));
+        let repeated = KernelParser::new(quote!(inline(scale, extension(r#scale))));
         assert_eq!(repeated.errors[0].to_string(), "duplicate kernel inline helper path");
-        let reserved = KernelParser::new(quote!(inline_helpers(math::r#__kernel_scale)));
+        let reserved = KernelParser::new(quote!(inline(math::r#__kernel_scale)));
         assert_eq!(reserved.errors[0].to_string(), "kernel inline helper paths cannot use reserved `__kernel_` names");
     }
 

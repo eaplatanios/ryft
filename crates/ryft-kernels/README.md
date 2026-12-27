@@ -1301,7 +1301,7 @@ tracing functions are `KernelContextExtension::tile_pipeline_loop` and, for the 
   stage a nested launch, which verification rejects. Use `#[specialize]` on an `if` or `#[unroll]` on a bounded `for` to
   choose which helper calls run while tracing. A reference used only in an inactive static branch or an empty unroll
   adds no state to an enclosing staged loop. If you define an [inline helper named `power`][loop] with a constant
-  exponent, list its path in `#[kernel(inline_helpers(power))]` and call it as `power::<2>(value)`. The macro infers the
+  exponent, list its path in `#[kernel(inline(power))]` and call it as `power::<2>(value)`. The macro infers the
   staging parameters. Other Rust paths keep their ordinary generic arguments.
 - Call `window_mask()` on a view to get its validity mask. Given a readable view `source` and a writable view `buffer`,
   use `let token = source.slice([0..2]).copy_to(buffer.slice([2..4]));` to start a copy. Ryft returns a token so you can

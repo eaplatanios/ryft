@@ -36,7 +36,6 @@ mod views;
 
 const CRATE_ARGUMENT: Symbol = Symbol::new("crate");
 const INLINE_ARGUMENT: Symbol = Symbol::new("inline");
-const INLINE_HELPERS_ARGUMENT: Symbol = Symbol::new("inline_helpers");
 const BATCH_ARGUMENT: Symbol = Symbol::new("batch");
 const EXTENSION_ARGUMENT: Symbol = Symbol::new("extension");
 const REQUIRES_ARGUMENT: Symbol = Symbol::new("requires");
@@ -2371,7 +2370,7 @@ struct KernelParser {
     /// Whether the function stages array operations directly in its caller's trace.
     inline: bool,
 
-    /// Complete paths listed in `inline_helpers(...)`.
+    /// Complete paths listed in `inline(...)`.
     inline_helpers: Vec<InlineHelper>,
 
     /// The `batch` option and its argument names, in packing order.
@@ -2393,7 +2392,7 @@ struct KernelParser {
 impl KernelParser {
     /// Creates a new [`KernelParser`] from the arguments of the [`kernel`](crate::kernel) attribute. The `crate`
     /// argument selects the kernel namespace (defaulting to `::ryft::kernels`), and `inline` selects helper generation.
-    /// Both modes support `inline_helpers(...)` and an explicit operation family in `extension`. For a launch,
+    /// Both modes support `inline(...)` and an explicit operation family in `extension`. For a launch,
     /// `batch(...)` selects read-only arguments, `requires` sets a shape constraint and `grid(...)` declares the grid
     /// axes. Each [`GridAxis`] has a unique name and is written as `name = extent`, `name = parallel(extent)`, or
     /// `name = sequential(extent)`, where [`GridExtent`] describes the allowed extents. Argument errors are collected
@@ -2408,16 +2407,17 @@ impl KernelParser {
         let mut grid = None::<Vec<GridAxis>>;
         let parser = syn::meta::parser(|meta| match &meta.path {
             path if path == &CRATE_ARGUMENT => kernels.set(&meta),
-            path if path == &INLINE_ARGUMENT => inline.set(&meta),
-            path if path == &INLINE_HELPERS_ARGUMENT => {
+            // A list names the helpers that this function calls. The bare argument makes the function itself a helper.
+            path if path == &INLINE_ARGUMENT && meta.input.peek(syn::token::Paren) => {
                 if inline_helpers.is_some() {
-                    return Err(syn::Error::new_spanned(path, "duplicate ryft attribute `inline_helpers`"));
+                    return Err(syn::Error::new_spanned(path, "duplicate ryft attribute `inline(...)`"));
                 }
 
                 inline_helpers = Some(InlineHelper::parse(&meta)?);
 
                 Ok(())
             }
+            path if path == &INLINE_ARGUMENT => inline.set(&meta),
             path if path == &BATCH_ARGUMENT => {
                 if batch.is_some() {
                     return Err(syn::Error::new_spanned(path, "duplicate ryft attribute `batch`"));
@@ -2510,7 +2510,7 @@ impl KernelParser {
                 Ok(())
             }
             _ => Err(meta.error(format_args!(
-                "unsupported `kernel` argument `{}` (expected `crate = \"...\"`, `inline`, `inline_helpers(...)`, \
+                "unsupported `kernel` argument `{}` (expected `crate = \"...\"`, `inline`, `inline(...)`, \
                 `batch(...)`, `extension = ...`, `requires = ...`, or `grid(...)`)",
                 meta.path.to_compact_string(),
             ))),
@@ -5746,7 +5746,7 @@ mod tests {
         assert_eq!(error(quote!(batch(0))), "kernel `batch` requires argument names");
         assert_eq!(
             error(quote!(unknown = [1])),
-            "unsupported `kernel` argument `unknown` (expected `crate = \"...\"`, `inline`, `inline_helpers(...)`, \
+            "unsupported `kernel` argument `unknown` (expected `crate = \"...\"`, `inline`, `inline(...)`, \
             `batch(...)`, `extension = ...`, `requires = ...`, or `grid(...)`)",
         );
         assert_eq!(error(quote!(grid(i = 1), grid(j = 1))), "duplicate ryft attribute `grid`");

@@ -484,7 +484,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   - `extension = E` selects a [target-specific operation family](#target-specific-operations). A kernel generates
 ///     only the definition module. An inline helper requires a caller with the same family.
 ///   - `inline` declares an [inline helper](#inline-helpers) without a grid, `requires` or parameter annotations.
-///   - `inline_helpers(path, ...)` lets a caller supply only the declared generic arguments of the listed helpers.
+///   - `inline(path, ...)` lets a caller supply only the declared generic arguments of the listed helpers.
 ///   - `crate = "path"` selects the [kernel namespace](#kernel-namespace).
 ///
 /// Give each kernel parameter a unique, immutable binding and exactly one annotation below. The array reference itself
@@ -1035,8 +1035,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// arithmetic with a returned dimension.
 ///
 /// An inline helper can declare the same element type and size parameters as a kernel. List the helper in
-/// the caller's `inline_helpers` option to supply just those arguments. For example, a kernel annotated with
-/// `#[kernel(inline_helpers(scale, math::shift))]` can call `scale::<f32, 4>(values)` for a helper declared with
+/// the caller's `inline(...)` option to supply just those arguments. For example, a kernel annotated with
+/// `#[kernel(inline(scale, math::shift))]` can call `scale::<f32, 4>(values)` for a helper declared with
 /// `<T: ArrayElement, const WIDTH: usize>`. The macro supplies placeholders for the context and operation family. List
 /// the paths exactly as used at the call site, including imports and aliases. Each inline helper can have its own list
 /// for calls in its body.
@@ -1048,9 +1048,9 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// By default an inline helper infers the caller's operation family, which must implement
 /// `ryft_kernels::KernelExtension`. Use `#[kernel(inline, extension = E)]` when a helper requires a particular family
-/// `E`. Its only generated type parameter is then the context. Use `inline_helpers(extension(product))` on the caller
+/// `E`. Its only generated type parameter is then the context. Use `inline(extension(product))` on the caller
 /// to shorten calls to that helper or combine both kinds, as in
-/// `inline_helpers(scale, extension(product, math::typed))`. If `product` has a fixed family and one declared type
+/// `inline(scale, extension(product, math::typed))`. If `product` has a fixed family and one declared type
 /// parameter, its full spelling on an unlisted path is `product::<f32, _>(values)`. Use an ordinary Rust helper to run
 /// the same computation on eager arrays or to borrow a reference view.
 ///

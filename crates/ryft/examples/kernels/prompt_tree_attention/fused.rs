@@ -30,7 +30,7 @@ use super::kernels::{ROWS, query_visits, reverse_mask};
 /// When the number of key heads is even, consecutive programs work on the same tile for a pair of heads.
 /// This spreads concurrent updates across two query groups while keeping nearby tiles close in the grid.
 #[kernel(
-    inline_helpers(query_visits, reverse_mask),
+    inline(query_visits, reverse_mask),
     grid(
         group = grouped(keys.shape()[1] / SIZE, 2 - (keys.shape()[1] / SIZE) % 2),
         tile = keys.shape()[0] / WIDTH,

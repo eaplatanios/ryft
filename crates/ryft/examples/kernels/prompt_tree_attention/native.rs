@@ -139,7 +139,7 @@ fn product<const SHARING: usize>(
 /// for a query with just one visible key.
 #[kernel(
     extension = GpuOperation,
-    inline_helpers(tree_mask),
+    inline(tree_mask),
     grid(tile = ROW_TILES, head = HEADS),
 )]
 fn statistics<
@@ -299,7 +299,7 @@ fn statistics<
 /// numerator and denominator together. Encoding before the final division changes the rounding of the weights.
 #[kernel(
     extension = GpuOperation,
-    inline_helpers(tree_mask),
+    inline(tree_mask),
     grid(tile = ROW_TILES, head = HEADS),
 )]
 fn online<
@@ -423,7 +423,7 @@ fn online<
 /// softmax derivative. `SHARING` is one when each program owns query rows and `MEMBERS` when it owns key rows.
 #[kernel(
     extension = GpuOperation,
-    inline_helpers(tree_mask, reverse_mask),
+    inline(tree_mask, reverse_mask),
     grid(block = HEADS / SHARING * ROW_TILES, member = SHARING),
     requires = MEMBERS > 1,
 )]
@@ -630,7 +630,7 @@ fn weighted_sum<
 /// needs its own encoding along the tokens that it contracts.
 #[kernel(
     extension = GpuOperation,
-    inline_helpers(query_visits, reverse_mask),
+    inline(query_visits, reverse_mask),
     grid(group = grouped(GROUPS, 2 - GROUPS % 2), tile = ROW_TILES),
     requires = MEMBERS == 2 || MEMBERS == 8,
 )]
@@ -756,7 +756,7 @@ fn gradients<Score: ArrayElement, Scale: ArrayElement, Outer: ArrayElement, cons
 /// serves both orientations. Only the output cotangent needs the exponent range of `E5M2`.
 #[kernel(
     extension = GpuOperation,
-    inline_helpers(query_visits, reverse_mask, gradient_weights),
+    inline(query_visits, reverse_mask, gradient_weights),
     grid(group = grouped(GROUPS, 2 - GROUPS % 2), tile = ROW_TILES),
     requires = MEMBERS == 2 || MEMBERS == 8,
 )]

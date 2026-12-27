@@ -321,7 +321,7 @@ fn project_dot<const ROWS: usize, const DEPTH: usize>(
 /// grouped. Clip signed indices before converting to unsigned tile coordinates to match the ordinary gather.
 #[kernel(
     crate = "ryft_kernels",
-    inline_helpers(reduce_partial_sums),
+    inline(reduce_partial_sums),
     grid(slot = indices.shape()[0], tile = weights.shape()[1].div_ceil(ROWS)),
     requires = indices.shape()[0] > 0 && weights.shape()[0] > 0 && weights.shape()[0] <= MAX_ELEMENTS
         && weights.shape()[1] > 0 && weights.shape()[2] > 0 && input.shape()[1] == weights.shape()[2]

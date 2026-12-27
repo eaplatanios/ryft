@@ -390,8 +390,7 @@ mod tests {
     fn test_kernel_code_generator_inline_helper_path() {
         let mut generator = generator();
         generator.inline_helpers =
-            KernelParser::new(quote!(inline_helpers(scale, self::math::shift, extension(super::product))))
-                .inline_helpers;
+            KernelParser::new(quote!(inline(scale, self::math::shift, extension(super::product)))).inline_helpers;
         let specialize = |path| generator.inline_helper_path(&path);
         assert_eq!(specialize(parse_quote!(scale::<f32, 4>)), Some(parse_quote!(scale::<f32, 4, _, _>)));
         assert_eq!(specialize(parse_quote!(self::math::shift::<N>)), Some(parse_quote!(self::math::shift::<N, _, _>)));
