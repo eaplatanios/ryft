@@ -39,6 +39,7 @@ pub use renderers::{
 
 // The path starts with `self` because the external `tokenizers` crate has the same name as the module.
 pub use self::tokenizers::{
-    Bytes, HuggingFaceTokenDecoder, HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding,
-    TekkenTokenDecoder, TekkenTokenizer, TokenDecoder, TokenEncoder, TokenId, Tokenizer, TokenizerError, Tokens,
+    Bytes, HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, TekkenTokenizer, TokenDecoder,
+    TokenEncoder, TokenId, TokenizationDecodingProcessor, TokenizationEncodingProcessor, Tokenizer, TokenizerError,
+    Tokens,
 };

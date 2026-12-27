@@ -5,15 +5,15 @@ use std::fs::read_to_string;
 use std::path::Path;
 use std::str::from_utf8;
 
-use aho_corasick::AhoCorasick;
-use fancy_regex::Regex;
 use serde_json::{Value, from_str};
 
 use crate::tokenizers::byte_pair_encoding::{
-    Merge, OriginCursor, PendingBytes, TokenOrigins, align_tokens, apply_merges, literal_token_matcher,
+    LiteralTokenMatcher, Merge, OriginCursor, PendingBytes, SplitPattern, TokenOrigins, align_text, align_tokens,
+    apply_merges,
 };
 use crate::tokenizers::{
-    Bytes, SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, TokenId, Tokenizer, TokenizerError, Tokens,
+    Bytes, PendingTextEncoder, SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, TokenEncoder, TokenId,
+    Tokenizer, TokenizerError, Tokens,
 };
 use crate::{AlignmentBuilder, Processed};
 
@@ -44,7 +44,7 @@ use crate::{AlignmentBuilder, Processed};
 #[derive(Clone, Debug)]
 pub struct TekkenTokenizer {
     /// Regular expression that splits text into the pieces that are merged independently.
-    pattern: Regex,
+    pattern: SplitPattern,
 
     /// Strings of the special tokens, indexed by identifier.
     special_tokens: Vec<String>,
@@ -53,7 +53,7 @@ pub struct TekkenTokenizer {
     special_token_ids: HashMap<String, TokenId>,
 
     /// Matcher for the special token strings in [`SpecialTokenEncoding::Parse`], or [`None`] if there are none.
-    special_token_matcher: Option<AhoCorasick>,
+    special_token_matcher: Option<LiteralTokenMatcher>,
 
     /// Bytes of the ordinary tokens, indexed by rank.
     tokens: Vec<Vec<u8>>,
@@ -104,7 +104,7 @@ impl TekkenTokenizer {
         };
 
         let pattern = match configuration.get("pattern") {
-            Some(Value::String(pattern)) => Regex::new(pattern).map_err(|error| TokenizerError::Serialization {
+            Some(Value::String(pattern)) => SplitPattern::new(pattern).map_err(|error| TokenizerError::Serialization {
                 message: format!("`config.pattern` is not a valid regular expression: {error}"),
             })?,
             _ => {
@@ -261,7 +261,7 @@ impl TekkenTokenizer {
 
         Ok(Self {
             pattern,
-            special_token_matcher: literal_token_matcher(&special_tokens, "special_tokens")?,
+            special_token_matcher: LiteralTokenMatcher::new(&special_tokens, "special_tokens")?,
             special_tokens,
             special_token_ids,
             tokens,
@@ -270,53 +270,57 @@ impl TekkenTokenizer {
         })
     }
 
-    /// Encodes `text`. If `origins` is present, this function also appends the origin of each token to `origins`.
+    /// Encodes `text` and returns the tokens with the number of bytes that they encode. If `finish` is `true`, no more
+    /// text follows, and the tokens encode the entire text. Otherwise, they encode the part whose tokens later text
+    /// cannot change. If `origins` is present, this function also appends the origin of each token to `origins`.
     fn encode_text(
         &self,
         text: &str,
         special_tokens: SpecialTokenEncoding,
+        finish: bool,
         mut origins: Option<&mut TokenOrigins>,
-    ) -> Result<Vec<TokenId>, TokenizerError> {
+    ) -> Result<(Vec<TokenId>, usize), TokenizerError> {
+        let (matches, end) = match &self.special_token_matcher {
+            Some(matcher) if special_tokens == SpecialTokenEncoding::Parse => matcher.find_matches(text, finish),
+            _ => (Vec::new(), text.len()),
+        };
+
         let mut tokens = Vec::new();
         let mut start = 0;
-        if special_tokens == SpecialTokenEncoding::Parse
-            && let Some(matcher) = &self.special_token_matcher
-        {
-            for found in matcher.find_iter(text) {
-                self.encode_segment(&text[start..found.start()], start, &mut tokens, origins.as_deref_mut())?;
+        for found in matches {
+            self.encode_segment(&text[start..found.start], start, true, &mut tokens, origins.as_deref_mut())?;
 
-                // The matcher uses the order of `special_tokens`, which is indexed by token identifier.
-                tokens.push(found.pattern().as_usize());
-
-                if let Some(origins) = origins.as_deref_mut() {
-                    origins.push(found.range());
-                }
-
-                start = found.end();
+            tokens.push(self.special_token_ids[&text[found.clone()]]);
+            start = found.end;
+            if let Some(origins) = origins.as_deref_mut() {
+                origins.push(found);
             }
         }
 
-        self.encode_segment(&text[start..], start, &mut tokens, origins)?;
+        let encoded_length = self.encode_segment(&text[start..end], start, finish, &mut tokens, origins)?;
 
-        Ok(tokens)
+        Ok((tokens, start + encoded_length))
     }
 
-    /// Appends the ordinary tokens of `segment`, a span of text that contains no parsed special tokens, to `tokens`. If
-    /// `origins` is present, this function also appends the origin of each token to `origins`. The segment starts at
-    /// byte `offset` of the original text.
+    /// Appends the ordinary tokens of `segment`, a span of text that contains no parsed special tokens, to `tokens` and
+    /// returns the number of bytes that they encode. If `finish` is `false`, later text can continue the segment, as in
+    /// [`Self::encode_text`]. If `origins` is present, this function also appends the origin of each token to `origins`.
+    /// The segment starts at byte `offset` of the original text.
     fn encode_segment(
         &self,
         segment: &str,
         offset: usize,
+        finish: bool,
         tokens: &mut Vec<TokenId>,
         mut origins: Option<&mut TokenOrigins>,
-    ) -> Result<(), TokenizerError> {
+    ) -> Result<usize, TokenizerError> {
         let special_token_count = self.special_tokens.len();
-        for found in self.pattern.find_iter(segment) {
-            let found = found.map_err(|error| TokenizerError::Encoding {
+        let (matches, end) =
+            self.pattern.find_matches(segment, finish).map_err(|error| TokenizerError::Encoding {
                 message: format!("the `config.pattern` regular expression failed: {error}"),
             })?;
-            let piece = found.as_str();
+        for found in matches {
+            let piece = &segment[found.clone()];
 
             // An empty match has no bytes to merge.
             if piece.is_empty() {
@@ -333,7 +337,7 @@ impl TekkenTokenizer {
 
             if let Some(origins) = origins.as_deref_mut() {
                 let spellings = tokens[start..].iter().map(|id| self.tokens[id - special_token_count].as_slice());
-                let mut cursor = OriginCursor::new(piece, offset + found.start(), spellings, origins);
+                let mut cursor = OriginCursor::new(piece, offset + found.start, spellings, origins);
                 for (position, byte) in piece.bytes().enumerate() {
                     cursor.advance(&[byte], position..position + 1)?;
                 }
@@ -342,13 +346,24 @@ impl TekkenTokenizer {
             }
         }
 
-        Ok(())
+        Ok(end)
+    }
+
+    /// Decodes `tokens`. If `alignment` is present, this function also adds the origins of the text to it.
+    fn decode_tokens(
+        &self,
+        tokens: &[TokenId],
+        special_tokens: SpecialTokenDecoding,
+        mut alignment: Option<&mut AlignmentBuilder>,
+    ) -> Result<String, TokenizerError> {
+        let mut decoder = TekkenTokenDecoder { tokenizer: self, special_tokens, pending: PendingBytes::default() };
+        let mut text = decoder.decode_chunk(tokens, alignment.as_deref_mut())?;
+        decoder.pending.decode_utf8(true, &mut text, alignment);
+        Ok(text)
     }
 }
 
 impl Tokenizer for TekkenTokenizer {
-    type Decoder<'o> = TekkenTokenDecoder<'o>;
-
     fn vocabulary_size(&self) -> usize {
         self.special_tokens.len() + self.tokens.len()
     }
@@ -377,7 +392,7 @@ impl Tokenizer for TekkenTokenizer {
     }
 
     fn encode(&self, text: &str, special_tokens: SpecialTokenEncoding) -> Result<Vec<TokenId>, TokenizerError> {
-        self.encode_text(text, special_tokens, None)
+        Ok(self.encode_text(text, special_tokens, true, None)?.0)
     }
 
     fn encode_with_alignment(
@@ -386,11 +401,29 @@ impl Tokenizer for TekkenTokenizer {
         special_tokens: SpecialTokenEncoding,
     ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
         let mut origins = Vec::new();
-        let tokens = self.encode_text(text, special_tokens, Some(&mut origins))?;
+        let (tokens, _) = self.encode_text(text, special_tokens, true, Some(&mut origins))?;
         Ok(align_tokens(text, tokens, origins))
     }
 
-    fn decoder(&self, special_tokens: SpecialTokenDecoding) -> TekkenTokenDecoder<'_> {
+    fn encoder(&self, special_tokens: SpecialTokenEncoding) -> impl TokenEncoder {
+        PendingTextEncoder::new(move |text, finish| self.encode_text(text, special_tokens, finish, None))
+    }
+
+    fn decode(&self, tokens: &[TokenId], special_tokens: SpecialTokenDecoding) -> Result<String, TokenizerError> {
+        self.decode_tokens(tokens, special_tokens, None)
+    }
+
+    fn decode_with_alignment(
+        &self,
+        tokens: &[TokenId],
+        special_tokens: SpecialTokenDecoding,
+    ) -> Result<Processed<Tokens, Bytes, String>, TokenizerError> {
+        let mut builder = AlignmentBuilder::new();
+        let text = self.decode_tokens(tokens, special_tokens, Some(&mut builder))?;
+        Ok(align_text(tokens.len(), text, builder))
+    }
+
+    fn decoder(&self, special_tokens: SpecialTokenDecoding) -> impl TokenDecoder {
         TekkenTokenDecoder { tokenizer: self, special_tokens, pending: PendingBytes::default() }
     }
 }
@@ -400,8 +433,7 @@ impl Tokenizer for TekkenTokenizer {
 /// The decoder holds back an incomplete UTF-8 character at the end of a chunk until later tokens complete it. A special
 /// token ends the run of ordinary tokens, so a character that is still incomplete before it decodes to replacement
 /// characters.
-#[derive(Clone, Debug)]
-pub struct TekkenTokenDecoder<'o> {
+struct TekkenTokenDecoder<'o> {
     /// Vocabulary of the decoded tokens.
     tokenizer: &'o TekkenTokenizer,
 
@@ -412,8 +444,10 @@ pub struct TekkenTokenDecoder<'o> {
     pending: PendingBytes,
 }
 
-impl TokenDecoder for TekkenTokenDecoder<'_> {
-    fn decode(
+impl TekkenTokenDecoder<'_> {
+    /// Consumes the next chunk of `tokens` as in [`TokenDecoder::decode`]. If `alignment` is present, this function
+    /// also adds the origins of the returned text to it, unless it fails.
+    fn decode_chunk(
         &mut self,
         tokens: &[TokenId],
         mut alignment: Option<&mut AlignmentBuilder>,
@@ -444,11 +478,17 @@ impl TokenDecoder for TekkenTokenDecoder<'_> {
         self.pending.decode_utf8(false, &mut text, alignment);
         Ok(text)
     }
+}
 
-    fn finish(mut self, alignment: Option<&mut AlignmentBuilder>) -> String {
+impl TokenDecoder for TekkenTokenDecoder<'_> {
+    fn decode(&mut self, tokens: &[TokenId]) -> Result<String, TokenizerError> {
+        self.decode_chunk(tokens, None)
+    }
+
+    fn finish(mut self) -> Result<String, TokenizerError> {
         let mut text = String::new();
-        self.pending.decode_utf8(true, &mut text, alignment);
-        text
+        self.pending.decode_utf8(true, &mut text, None);
+        Ok(text)
     }
 }
 
@@ -512,6 +552,7 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::Projection;
+    use crate::tokenizers::tests::assert_streamed_encoding;
 
     use super::*;
 
@@ -575,7 +616,8 @@ mod tests {
         TekkenTokenizer::from_json(&definition.to_string())
     }
 
-    /// Returns the tokens of `text` with their origins. Checks that recording origins does not change the tokens.
+    /// Returns the tokens of `text` with their origins. Checks that neither recording origins nor encoding a stream with
+    /// any chunk length changes the tokens.
     #[allow(clippy::single_range_in_vec_init)]
     fn encode_with_origins(
         tokenizer: &TekkenTokenizer,
@@ -584,6 +626,7 @@ mod tests {
     ) -> Vec<(TokenId, Range<usize>)> {
         let (tokens, alignment) = tokenizer.encode_with_alignment(text, special_tokens).unwrap().into_parts();
         assert_eq!(tokenizer.encode(text, special_tokens), Ok(tokens.clone()));
+        assert_streamed_encoding(tokenizer, text, special_tokens);
         let origins = (0..tokens.len()).map(|position| alignment.sources(&[position..position + 1]).unwrap().remove(0));
         tokens.into_iter().zip(origins).collect()
     }
@@ -931,6 +974,32 @@ mod tests {
     }
 
     #[test]
+    fn test_tekken_tokenizer_encoder() {
+        let tokenizer = TekkenTokenizer::from_json(&definition().to_string()).unwrap();
+        let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Parse);
+
+        // More text can continue a word, complete a special token and change how the pattern groups digits.
+        assert_eq!(encoder.encode("abc"), Ok(vec![]));
+        assert_eq!(encoder.encode(" ab<"), Ok(vec![103, 262]));
+        assert_eq!(encoder.encode("s>12"), Ok(vec![264, 1]));
+        assert_eq!(encoder.encode("345"), Ok(vec![]));
+        assert_eq!(encoder.encode(" "), Ok(vec![266, 268]));
+        assert_eq!(encoder.finish(), Ok(vec![38]));
+
+        for text in ["1234567 12a<s>123", "a  b\n\n <s>é[INST", "<s<s></s>  </s"] {
+            assert_streamed_encoding(&tokenizer, text, SpecialTokenEncoding::Parse);
+            assert_streamed_encoding(&tokenizer, text, SpecialTokenEncoding::Literal);
+        }
+
+        // The encoder does not hold back text that the pattern drops.
+        let tokenizer = modified_tokenizer(|definition| definition["config"]["pattern"] = json!("[ab]+")).unwrap();
+        let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Literal);
+        assert_eq!(encoder.encode("abcc"), Ok(vec![263]));
+        assert_eq!(encoder.encode("ab"), Ok(vec![]));
+        assert_eq!(encoder.finish(), Ok(vec![263]));
+    }
+
+    #[test]
     fn test_tekken_tokenizer_decode() {
         let tokenizer = TekkenTokenizer::from_json(&definition().to_string()).unwrap();
         assert_eq!(tokenizer.decode(&[], SpecialTokenDecoding::Keep), Ok(String::new()));
@@ -954,33 +1023,9 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn test_tekken_tokenizer_decoder() {
-        let tokenizer = TekkenTokenizer::from_json(&definition().to_string()).unwrap();
-        assert_eq!(tokenizer.decoder(SpecialTokenDecoding::Keep).decode(&[1, 263], None), Ok("<s>ab".to_string()));
-        assert_eq!(tokenizer.decoder(SpecialTokenDecoding::Skip).decode(&[1, 263], None), Ok("ab".to_string()));
-    }
-
-    #[test]
-    fn test_tekken_token_decoder_decode() {
-        let tokenizer = TekkenTokenizer::from_json(&definition().to_string()).unwrap();
-        let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Skip);
-        assert_eq!(decoder.decode(&[103, 201], None), Ok("a".to_string()));
-        assert!(matches!(
-            decoder.decode(&[175, 269], None),
-            Err(TokenizerError::Decoding { message }) if message == "unknown token identifier 269",
-        ));
-        assert_eq!(decoder.decode(&[175, 263], None), Ok("éab".to_string()));
-
-        // A special token emits the pending incomplete character as a replacement character.
-        let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
-        assert_eq!(decoder.decode(&[201], None), Ok(String::new()));
-        assert_eq!(decoder.decode(&[2], None), Ok("\u{fffd}</s>".to_string()));
-    }
-
     #[allow(clippy::single_range_in_vec_init)]
     #[test]
-    fn test_tekken_token_decoder_decode_with_alignment() {
+    fn test_tekken_tokenizer_decode_with_alignment() {
         // Tokens 201 and 175 are the bytes of `é`. The special token between 201 and 263 ends the first character.
         let tokenizer = TekkenTokenizer::from_json(&definition().to_string()).unwrap();
         let tokens = [201, 175, 201, 1, 263];
@@ -988,14 +1033,8 @@ mod tests {
             (SpecialTokenDecoding::Keep, "é\u{fffd}<s>ab", vec![5..8]),
             (SpecialTokenDecoding::Skip, "é\u{fffd}ab", vec![]),
         ] {
-            let mut builder = AlignmentBuilder::new();
-            let mut decoder = tokenizer.decoder(special_tokens);
-            let mut decoded = decoder.decode(&tokens[..1], Some(&mut builder)).unwrap();
-            decoded.push_str(&decoder.decode(&tokens[1..], Some(&mut builder)).unwrap());
-            decoded.push_str(&decoder.finish(Some(&mut builder)));
+            let (decoded, alignment) = tokenizer.decode_with_alignment(&tokens, special_tokens).unwrap().into_parts();
             assert_eq!(decoded, text);
-
-            let alignment = builder.build::<Tokens, Bytes>(tokens.len(), text.len()).unwrap();
             assert_eq!(alignment.sources(&[0..2]), Ok(vec![0..2]));
             assert_eq!(alignment.sources(&[2..5]), Ok(vec![2..3]));
             assert_eq!(alignment.targets(&[3..4], Projection::Overlapping), Ok(special_origins));
@@ -1003,23 +1042,38 @@ mod tests {
             assert_eq!(alignment.target_boundaries(1), Ok(vec![]));
             assert_eq!(alignment.target_boundaries(3), Ok(vec![5]));
         }
+    }
 
-        // An error leaves the decoder and the builder unchanged.
-        let mut builder = AlignmentBuilder::new();
+    #[test]
+    fn test_tekken_tokenizer_decoder() {
+        let tokenizer = TekkenTokenizer::from_json(&definition().to_string()).unwrap();
+        assert_eq!(tokenizer.decoder(SpecialTokenDecoding::Keep).decode(&[1, 263]), Ok("<s>ab".to_string()));
+        assert_eq!(tokenizer.decoder(SpecialTokenDecoding::Skip).decode(&[1, 263]), Ok("ab".to_string()));
+    }
+
+    #[test]
+    fn test_tekken_token_decoder_decode() {
+        let tokenizer = TekkenTokenizer::from_json(&definition().to_string()).unwrap();
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Skip);
-        assert_eq!(decoder.decode(&[201], Some(&mut builder)), Ok(String::new()));
-        assert!(decoder.decode(&[175, 269], Some(&mut builder)).is_err());
-        assert_eq!(decoder.decode(&[175], Some(&mut builder)), Ok("é".to_string()));
-        assert_eq!(decoder.finish(Some(&mut builder)), "");
-        assert_eq!(builder.build::<Tokens, Bytes>(2, 2).unwrap().sources(&[0..2]), Ok(vec![0..2]));
+        assert_eq!(decoder.decode(&[103, 201]), Ok("a".to_string()));
+        assert!(matches!(
+            decoder.decode(&[175, 269]),
+            Err(TokenizerError::Decoding { message }) if message == "unknown token identifier 269",
+        ));
+        assert_eq!(decoder.decode(&[175, 263]), Ok("éab".to_string()));
+
+        // A special token emits the pending incomplete character as a replacement character.
+        let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
+        assert_eq!(decoder.decode(&[201]), Ok(String::new()));
+        assert_eq!(decoder.decode(&[2]), Ok("\u{fffd}</s>".to_string()));
     }
 
     #[test]
     fn test_tekken_token_decoder_finish() {
         let tokenizer = TekkenTokenizer::from_json(&definition().to_string()).unwrap();
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
-        assert_eq!(decoder.decode(&[103, 201], None), Ok("a".to_string()));
-        assert_eq!(decoder.finish(None), "\u{fffd}");
+        assert_eq!(decoder.decode(&[103, 201]), Ok("a".to_string()));
+        assert_eq!(decoder.finish(), Ok("\u{fffd}".to_string()));
     }
 
     #[test]

@@ -1716,8 +1716,6 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::{from_str, to_string};
 
-    use crate::TokenDecoder;
-
     use super::*;
 
     /// [`Tokenizer`] with one token per byte, whose identifier is the value of that byte, followed by special tokens.
@@ -1738,8 +1736,6 @@ mod tests {
     }
 
     impl Tokenizer for TestTokenizer {
-        type Decoder<'o> = TestTokenDecoder<'o>;
-
         fn vocabulary_size(&self) -> usize {
             self.tokens.len()
         }
@@ -1777,39 +1773,18 @@ mod tests {
             Ok(Processed::new(text.len(), tokens.len(), tokens, alignment).unwrap())
         }
 
-        fn decoder(&self, special_tokens: SpecialTokenDecoding) -> TestTokenDecoder<'_> {
-            TestTokenDecoder { tokenizer: self, special_tokens, bytes: Vec::new(), token_count: 0 }
-        }
-    }
-
-    /// [`TokenDecoder`] of a [`TestTokenizer`], which returns all of its text from [`TokenDecoder::finish`]. In an
-    /// alignment, that text comes from all tokens.
-    pub(super) struct TestTokenDecoder<'o> {
-        /// Tokenizer whose tokens this decoder decodes.
-        tokenizer: &'o TestTokenizer,
-
-        /// Whether special tokens contribute their strings to the decoded text.
-        special_tokens: SpecialTokenDecoding,
-
-        /// Bytes of the tokens decoded so far.
-        bytes: Vec<u8>,
-
-        /// Number of tokens decoded so far.
-        token_count: usize,
-    }
-
-    impl TokenDecoder for TestTokenDecoder<'_> {
-        fn decode(
-            &mut self,
+        /// Aligns the entire text with all tokens.
+        fn decode_with_alignment(
+            &self,
             tokens: &[TokenId],
-            _alignment: Option<&mut AlignmentBuilder>,
-        ) -> Result<String, TokenizerError> {
+            special_tokens: SpecialTokenDecoding,
+        ) -> Result<Processed<Tokens, Bytes, String>, TokenizerError> {
             let mut bytes = Vec::new();
             for id in tokens {
                 match *id {
                     0..256 => bytes.push(*id as u8),
-                    _ if self.special_tokens == SpecialTokenDecoding::Skip && *id < self.tokenizer.tokens.len() => {}
-                    _ => match self.tokenizer.tokens.get(*id) {
+                    _ if special_tokens == SpecialTokenDecoding::Skip && *id < self.tokens.len() => {}
+                    _ => match self.tokens.get(*id) {
                         Some(token) => bytes.extend_from_slice(token.as_bytes()),
                         None => {
                             return Err(TokenizerError::Decoding { message: format!("unknown token identifier {id}") });
@@ -1818,19 +1793,13 @@ mod tests {
                 }
             }
 
-            self.bytes.extend(bytes);
-            self.token_count += tokens.len();
-            Ok(String::new())
-        }
-
-        fn finish(self, alignment: Option<&mut AlignmentBuilder>) -> String {
-            let text = String::from_utf8_lossy(&self.bytes).into_owned();
-            if let Some(alignment) = alignment
-                && !text.is_empty()
-            {
-                alignment.add_shared(0..self.token_count, 0..text.len());
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let mut builder = AlignmentBuilder::new();
+            if !text.is_empty() {
+                builder.add_shared(0..tokens.len(), 0..text.len());
             }
-            text
+            let alignment = builder.build(tokens.len(), text.len()).unwrap();
+            Ok(Processed::new(tokens.len(), text.len(), text, alignment).unwrap())
         }
     }
 
@@ -2178,17 +2147,15 @@ mod tests {
     }
 
     #[test]
-    fn test_token_decoder_skip_special_tokens() {
+    fn test_tokenizer_decode_skip_special_tokens() {
         let tokenizer = TestTokenizer::new(&["</s>"]);
-        let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Skip);
-        assert_eq!(decoder.decode(&[65, 256], None), Ok(String::new()));
+        assert_eq!(tokenizer.decode(&[65, 256], SpecialTokenDecoding::Skip), Ok("A".to_string()));
 
-        // Skipping known special tokens must still reject unknown identifiers and leave the decoder unchanged.
+        // Skipping known special tokens must still reject unknown identifiers.
         assert!(matches!(
-            decoder.decode(&[66, 999], None),
+            tokenizer.decode(&[66, 999], SpecialTokenDecoding::Skip),
             Err(TokenizerError::Decoding { message }) if message == "unknown token identifier 999",
         ));
-        assert_eq!(decoder.finish(None), "A");
     }
 
     #[test]
@@ -2713,8 +2680,6 @@ mod tests {
         struct MisalignedTokenizer(TestTokenizer);
 
         impl Tokenizer for MisalignedTokenizer {
-            type Decoder<'o> = TestTokenDecoder<'o>;
-
             fn vocabulary_size(&self) -> usize {
                 self.0.vocabulary_size()
             }
@@ -2735,8 +2700,12 @@ mod tests {
                 self.0.encode_with_alignment("abc", special_tokens)
             }
 
-            fn decoder(&self, special_tokens: SpecialTokenDecoding) -> TestTokenDecoder<'_> {
-                self.0.decoder(special_tokens)
+            fn decode_with_alignment(
+                &self,
+                tokens: &[TokenId],
+                special_tokens: SpecialTokenDecoding,
+            ) -> Result<Processed<Tokens, Bytes, String>, TokenizerError> {
+                self.0.decode_with_alignment(tokens, special_tokens)
             }
         }
 

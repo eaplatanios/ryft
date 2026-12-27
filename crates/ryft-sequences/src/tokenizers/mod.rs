@@ -1,4 +1,4 @@
-//! Encode text as a sequence of [token identifiers](TokenId) and decode it one chunk at a time or all at once.
+//! Encode text as a sequence of [token identifiers](TokenId) and decode it, one chunk at a time or all at once.
 //!
 //! [`Tokenizer::encode`] takes a [`SpecialTokenEncoding`] argument. Use [`SpecialTokenEncoding::Literal`] if you want
 //! text that spells a special token (e.g., the "begin of sequence" token) to be treated as ordinary text, and use
@@ -11,12 +11,41 @@
 //! Use [`Tokenizer::token_bytes`] to inspect a vocabulary entry even when its bytes do not form valid UTF-8.
 //! [`Tokenizer::token_ids_for_bytes`] finds every token whose text representation matches those bytes.
 //!
+//! # Encoding Text as It Arrives
+//!
+//! Each call to [`Tokenizer::encoder`] creates a [`TokenEncoder`] that borrows the tokenizer. Separate streams can
+//! share a vocabulary while keeping their own pending text. The tokenizer in this example splits text into words and
+//! spaces. The encoder waits for the end of a word before it emits any tokens, because the next chunk can continue that
+//! word.
+//!
+//! ```rust
+//! # use ryft_sequences::{HuggingFaceTokenizer, SpecialTokenEncoding, TokenEncoder, Tokenizer};
+//! # fn main() -> Result<(), ryft_sequences::TokenizerError> {
+//! let tokenizer = HuggingFaceTokenizer::from_json(r#"{
+//!     "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+//!         {"type": "Split", "pattern": {"Regex": "\\w+|\\s"}, "behavior": "Isolated", "invert": false},
+//!         {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false}
+//!     ]},
+//!     "decoder": {"type": "ByteLevel"},
+//!     "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2, "Ġ": 3}, "merges": [["a", "b"]]}
+//! }"#)?;
+//!
+//! let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Literal);
+//! assert!(encoder.encode("a")?.is_empty());
+//! assert_eq!(encoder.encode("b a")?, [2, 3]);
+//! assert_eq!(encoder.finish()?, [0]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! After the last chunk, append the tokens that [`TokenEncoder::finish`] returns. The result matches
+//! [`Tokenizer::encode`] on the entire text.
+//!
 //! # Decoding Tokens as They Arrive
 //!
-//! Each call to [`Tokenizer::decoder`] creates a [`TokenDecoder`] that borrows the tokenizer. Separate streams can
-//! share a vocabulary while keeping their own pending bytes. In this example the two bytes of `é` have separate tokens.
-//! The first token has the vocabulary spelling `Ã`, which represents the byte `0xc3`. The decoder waits for the second
-//! byte before it emits any text.
+//! Each call to [`Tokenizer::decoder`] creates a [`TokenDecoder`], which borrows the tokenizer in the same way. In this
+//! example the two bytes of `é` have separate tokens. The first token has the vocabulary spelling `Ã`, which represents
+//! the byte `0xc3`. The decoder waits for the second byte before it emits any text.
 //!
 //! ```rust
 //! # use ryft_sequences::{HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, Tokenizer};
@@ -33,9 +62,9 @@
 //! assert_eq!(tokenizer.token_ids_for_bytes("Ã".as_bytes()).collect::<Vec<_>>(), vec![0]);
 //!
 //! let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
-//! assert_eq!(decoder.decode(&tokens[..1], None)?, "");
-//! assert_eq!(decoder.decode(&tokens[1..], None)?, "é");
-//! assert_eq!(decoder.finish(None), "");
+//! assert_eq!(decoder.decode(&tokens[..1])?, "");
+//! assert_eq!(decoder.decode(&tokens[1..])?, "é");
+//! assert_eq!(decoder.finish()?, "");
 //! # Ok(())
 //! # }
 //! ```
@@ -73,16 +102,17 @@
 //! # }
 //! ```
 //!
-//! To align a stream, pass the same [`AlignmentBuilder`] to every call of its [`TokenDecoder`].
-//! Use [`Tokenizer::encoder`] to encode the output of another [`Processor`].
+//! Use [`Tokenizer::encoder_with_alignment`] or [`Tokenizer::decoder_with_alignment`] to encode or decode the output of
+//! another [`Processor`]. Aligning requires the complete input, so a [`TokenEncoder`] or a [`TokenDecoder`] does not
+//! return an alignment.
 
 pub mod hugging_face;
 pub mod tekken;
 
 mod byte_pair_encoding;
 
-pub use hugging_face::{HuggingFaceTokenDecoder, HuggingFaceTokenizer};
-pub use tekken::{TekkenTokenDecoder, TekkenTokenizer};
+pub use hugging_face::HuggingFaceTokenizer;
+pub use tekken::TekkenTokenizer;
 
 use std::rc::Rc;
 use std::str::from_utf8;
@@ -90,7 +120,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::{AlignmentBuilder, Processed, Processor};
+use crate::{Processed, Processor};
 
 /// Error produced when loading a serialized tokenizer, encoding text, or decoding tokens.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
@@ -144,11 +174,6 @@ pub enum SpecialTokenDecoding {
 ///
 /// For any tokenizer `T`, `&T`, [`Box<T>`](Box), [`Rc<T>`](Rc) and [`Arc<T>`](Arc) forward each call to `T`.
 pub trait Tokenizer {
-    /// Incremental decoder that [`Self::decoder`] returns and which borrows this tokenizer.
-    type Decoder<'o>: TokenDecoder
-    where
-        Self: 'o;
-
     /// Returns the number of token identifiers of this tokenizer.
     fn vocabulary_size(&self) -> usize;
 
@@ -187,7 +212,7 @@ pub trait Tokenizer {
     ///
     /// Each call tokenizes its input independently. For example, a tokenizer that merges `a` and `b` into one token
     /// when encoding `ab` cannot merge them across two calls. If the boundary is arbitrary, join the text before
-    /// encoding it.
+    /// encoding it or use [`Self::encoder`].
     ///
     /// The default implementation calls [`Self::encode_with_alignment`] and drops the alignment. Tokenizers override
     /// this function to avoid the work of recording it.
@@ -232,13 +257,28 @@ pub trait Tokenizer {
         special_tokens: SpecialTokenEncoding,
     ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError>;
 
+    /// Starts an incremental encoder, which returns tokens as chunks of text arrive. The encoder applies
+    /// `special_tokens` to the stream as in [`Self::encode`].
+    ///
+    /// The default implementation holds back the entire text and calls [`Self::encode`] at the end of the stream.
+    /// Tokenizers override this function to return tokens earlier.
+    #[inline]
+    fn encoder(&self, special_tokens: SpecialTokenEncoding) -> impl TokenEncoder {
+        PendingTextEncoder::new(move |text, finish| {
+            if finish { Ok((self.encode(text, special_tokens)?, text.len())) } else { Ok((Vec::new(), 0)) }
+        })
+    }
+
     /// Returns a [`Processor`] that calls [`Self::encode_with_alignment`] with `special_tokens`.
     #[inline]
-    fn encoder(&self, special_tokens: SpecialTokenEncoding) -> TokenEncoder<'_, Self> {
-        TokenEncoder { tokenizer: self, special_tokens }
+    fn encoder_with_alignment(&self, special_tokens: SpecialTokenEncoding) -> TokenizationEncodingProcessor<'_, Self> {
+        TokenizationEncodingProcessor { tokenizer: self, special_tokens }
     }
 
     /// Decodes `tokens` into text.
+    ///
+    /// The default implementation calls [`Self::decode_with_alignment`] and drops the alignment. Tokenizers override
+    /// this function to avoid the work of recording it.
     ///
     /// # Parameters
     ///
@@ -249,11 +289,9 @@ pub trait Tokenizer {
     /// # Errors
     ///
     /// Returns [`TokenizerError::Decoding`] for an identifier that is not in the vocabulary.
+    #[inline]
     fn decode(&self, tokens: &[TokenId], special_tokens: SpecialTokenDecoding) -> Result<String, TokenizerError> {
-        let mut decoder = self.decoder(special_tokens);
-        let mut text = decoder.decode(tokens, None)?;
-        text.push_str(&decoder.finish(None));
-        Ok(text)
+        Ok(self.decode_with_alignment(tokens, special_tokens)?.into_parts().0)
     }
 
     /// Decodes `tokens` like [`Self::decode`] and aligns the text with the tokens.
@@ -263,6 +301,8 @@ pub trait Tokenizer {
     /// for example. A skipped special token has no text. The boundary between two tokens has no counterpart if it is
     /// inside a character.
     ///
+    /// A tokenizer that does not know the origin of each character can align the entire text with all tokens.
+    ///
     /// # Parameters
     ///
     ///   - `tokens`: Token identifiers to decode.
@@ -271,37 +311,88 @@ pub trait Tokenizer {
     ///
     /// # Errors
     ///
-    /// Returns [`TokenizerError::Decoding`] for an identifier that is not in the vocabulary, or if the decoder of this
-    /// tokenizer records an invalid alignment.
+    /// Returns [`TokenizerError::Decoding`] for an identifier that is not in the vocabulary.
     fn decode_with_alignment(
         &self,
         tokens: &[TokenId],
         special_tokens: SpecialTokenDecoding,
-    ) -> Result<Processed<Tokens, Bytes, String>, TokenizerError> {
-        let mut builder = AlignmentBuilder::new();
-        let mut decoder = self.decoder(special_tokens);
-        let mut text = decoder.decode(tokens, Some(&mut builder))?;
-        text.push_str(&decoder.finish(Some(&mut builder)));
-        let (source_extent, target_extent) = (tokens.len(), text.len());
-        let alignment = builder
-            .build(source_extent, target_extent)
-            .map_err(|error| TokenizerError::Decoding { message: format!("the alignment is invalid: {error}") })?;
-        Ok(Processed::new(source_extent, target_extent, text, alignment).unwrap())
-    }
+    ) -> Result<Processed<Tokens, Bytes, String>, TokenizerError>;
 
     /// Starts an incremental decoder, which returns text as chunks of tokens arrive. The decoder applies
-    /// `special_tokens` to every chunk as in [`Self::decode`].
-    fn decoder(&self, special_tokens: SpecialTokenDecoding) -> Self::Decoder<'_>;
+    /// `special_tokens` to the stream as in [`Self::decode`].
+    ///
+    /// The default implementation holds back all tokens and calls [`Self::decode`] at the end of the stream.
+    /// Tokenizers override this function to return text earlier.
+    #[inline]
+    fn decoder(&self, special_tokens: SpecialTokenDecoding) -> impl TokenDecoder {
+        PendingTokenDecoder { tokenizer: self, special_tokens, tokens: Vec::new() }
+    }
+
+    /// Returns a [`Processor`] that calls [`Self::decode_with_alignment`] with `special_tokens`.
+    #[inline]
+    fn decoder_with_alignment(&self, special_tokens: SpecialTokenDecoding) -> TokenizationDecodingProcessor<'_, Self> {
+        TokenizationDecodingProcessor { tokenizer: self, special_tokens }
+    }
 }
 
 // TODO(eaplatanios): Review from here onwards.
 
-// TODO(eaplatanios): Should this store a flag to control whether it uses `encode` or `encode_with_alignment`?
-// TODO(eaplatanios): Why is this a single type while for the decoder we are using an associated type?
-/// [`Processor`] that encodes text with a [`Tokenizer`]. Create one with [`Tokenizer::encoder`]. It accepts a [`str`]
-/// and any type that refers to one, such as [`String`].
+/// Incremental text encoder that [`Tokenizer::encoder`] returns. Concatenate the tokens returned by [`Self::encode`] and
+/// [`Self::finish`] to get the same tokens as encoding the complete text with [`Tokenizer::encode`]. Later text can
+/// change the tokens at the end of a chunk, so a chunk can yield no tokens or the tokens of earlier chunks.
+pub trait TokenEncoder {
+    /// Consumes the next chunk of `text` and returns the tokens determined so far.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenizerError::Encoding`] if the tokenizer cannot represent the text whose tokens are determined,
+    /// leaving the encoder unchanged.
+    fn encode(&mut self, text: &str) -> Result<Vec<TokenId>, TokenizerError>;
+
+    /// Returns any remaining tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenizerError::Encoding`] if the tokenizer cannot represent the remaining text.
+    fn finish(self) -> Result<Vec<TokenId>, TokenizerError>;
+}
+
+/// [`TokenEncoder`] that holds back the text whose tokens later text can still change.
+struct PendingTextEncoder<F> {
+    /// Function that encodes the pending text and returns the tokens with the number of bytes that they encode. Its
+    /// second argument is `true` if no more text follows, in which case the function must encode the entire text.
+    encode: F,
+
+    /// Text that is not encoded yet.
+    text: String,
+}
+
+impl<F: Fn(&str, bool) -> Result<(Vec<TokenId>, usize), TokenizerError>> PendingTextEncoder<F> {
+    /// Creates a [`PendingTextEncoder`] that encodes its text with `encode`.
+    fn new(encode: F) -> Self {
+        Self { encode, text: String::new() }
+    }
+}
+
+impl<F: Fn(&str, bool) -> Result<(Vec<TokenId>, usize), TokenizerError>> TokenEncoder for PendingTextEncoder<F> {
+    fn encode(&mut self, text: &str) -> Result<Vec<TokenId>, TokenizerError> {
+        let pending_length = self.text.len();
+        self.text.push_str(text);
+        let (tokens, encoded_length) =
+            (self.encode)(&self.text, false).inspect_err(|_| self.text.truncate(pending_length))?;
+        self.text.drain(..encoded_length);
+        Ok(tokens)
+    }
+
+    fn finish(self) -> Result<Vec<TokenId>, TokenizerError> {
+        Ok((self.encode)(&self.text, true)?.0)
+    }
+}
+
+/// [`Processor`] that encodes text with a [`Tokenizer`]. Create one with [`Tokenizer::encoder_with_alignment`]. It
+/// accepts a [`str`] and any type that refers to one, such as [`String`].
 #[derive(Clone, Debug)]
-pub struct TokenEncoder<'o, T: ?Sized> {
+pub struct TokenizationEncodingProcessor<'o, T: ?Sized> {
     /// Tokenizer that encodes the text.
     tokenizer: &'o T,
 
@@ -309,7 +400,7 @@ pub struct TokenEncoder<'o, T: ?Sized> {
     special_tokens: SpecialTokenEncoding,
 }
 
-impl<Text: AsRef<str> + ?Sized, T: Tokenizer + ?Sized> Processor<Text> for TokenEncoder<'_, T> {
+impl<Text: AsRef<str> + ?Sized, T: Tokenizer + ?Sized> Processor<Text> for TokenizationEncodingProcessor<'_, T> {
     type Source = Bytes;
     type Target = Tokens;
     type Output = Vec<TokenId>;
@@ -323,32 +414,66 @@ impl<Text: AsRef<str> + ?Sized, T: Tokenizer + ?Sized> Processor<Text> for Token
 /// Incremental text decoder that [`Tokenizer::decoder`] returns. Concatenate the strings returned by [`Self::decode`]
 /// and [`Self::finish`] to get the same text as decoding the complete sequence with [`Tokenizer::decode`]. A character
 /// may span several tokens, so a chunk can yield no text.
-///
-/// Both functions can add the origins of their text to an [`AlignmentBuilder`], as described in
-/// [`Tokenizer::decode_with_alignment`]. The positions of the tokens and of the text count from the start of the
-/// stream. Pass the same builder to every call, or [`None`] to every call. After [`Self::finish`], call
-/// [`AlignmentBuilder::build`] with the number of tokens and the number of bytes of the entire stream.
 pub trait TokenDecoder {
     /// Consumes the next chunk of `tokens` and returns the text determined so far.
     ///
-    /// # Parameters
+    /// # Errors
     ///
-    ///   - `tokens`: Next token identifiers of the stream.
-    ///   - `alignment`: Builder that receives the origins of the returned text, if present.
+    /// Returns [`TokenizerError::Decoding`] for an identifier that is not in the vocabulary, leaving the decoder
+    /// unchanged. A decoder that holds back such an identifier returns the error from [`Self::finish`] instead.
+    fn decode(&mut self, tokens: &[TokenId]) -> Result<String, TokenizerError>;
+
+    /// Returns any remaining text. Bytes that never formed a complete character yield replacement characters.
     ///
     /// # Errors
     ///
-    /// Returns [`TokenizerError::Decoding`] for an identifier that is not in the vocabulary, leaving the decoder and
-    /// `alignment` unchanged.
-    fn decode(
-        &mut self,
-        tokens: &[TokenId],
-        alignment: Option<&mut AlignmentBuilder>,
-    ) -> Result<String, TokenizerError>;
+    /// Returns [`TokenizerError::Decoding`] if the decoder held back an identifier that is not in the vocabulary.
+    fn finish(self) -> Result<String, TokenizerError>;
+}
 
-    /// Returns any remaining text and adds its origins to `alignment`, if present. Bytes that never formed a complete
-    /// character yield replacement characters.
-    fn finish(self, alignment: Option<&mut AlignmentBuilder>) -> String;
+/// [`TokenDecoder`] that holds back all tokens until the end of the stream.
+struct PendingTokenDecoder<'o, T: ?Sized> {
+    /// Tokenizer that decodes the tokens.
+    tokenizer: &'o T,
+
+    /// Treatment of special tokens in the stream.
+    special_tokens: SpecialTokenDecoding,
+
+    /// Tokens of the stream so far.
+    tokens: Vec<TokenId>,
+}
+
+impl<T: Tokenizer + ?Sized> TokenDecoder for PendingTokenDecoder<'_, T> {
+    fn decode(&mut self, tokens: &[TokenId]) -> Result<String, TokenizerError> {
+        self.tokens.extend_from_slice(tokens);
+        Ok(String::new())
+    }
+
+    fn finish(self) -> Result<String, TokenizerError> {
+        self.tokenizer.decode(&self.tokens, self.special_tokens)
+    }
+}
+
+/// [`Processor`] that decodes tokens with a [`Tokenizer`]. Create one with [`Tokenizer::decoder_with_alignment`]. It
+/// accepts a slice of [`TokenId`]s and any type that refers to one, such as [`Vec<TokenId>`](Vec).
+#[derive(Clone, Debug)]
+pub struct TokenizationDecodingProcessor<'o, T: ?Sized> {
+    /// Tokenizer that decodes the tokens.
+    tokenizer: &'o T,
+
+    /// Treatment of special tokens in the input.
+    special_tokens: SpecialTokenDecoding,
+}
+
+impl<Ids: AsRef<[TokenId]> + ?Sized, T: Tokenizer + ?Sized> Processor<Ids> for TokenizationDecodingProcessor<'_, T> {
+    type Source = Tokens;
+    type Target = Bytes;
+    type Output = String;
+    type Error = TokenizerError;
+
+    fn process(&self, tokens: &Ids) -> Result<Processed<Tokens, Bytes, String>, TokenizerError> {
+        self.tokenizer.decode_with_alignment(tokens.as_ref(), self.special_tokens)
+    }
 }
 
 /// Implements [`Tokenizer`] for a pointer to a tokenizer `T` by forwarding every function to that tokenizer.
@@ -386,11 +511,6 @@ macro_rules! impl_tokenizer_for_pointer {
                 (**self).encode(text, special_tokens)
             }
 
-            type Decoder<'o>
-                = T::Decoder<'o>
-            where
-                Self: 'o;
-
             #[inline]
             fn encode_with_alignment(
                 &self,
@@ -398,6 +518,11 @@ macro_rules! impl_tokenizer_for_pointer {
                 special_tokens: SpecialTokenEncoding,
             ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
                 (**self).encode_with_alignment(text, special_tokens)
+            }
+
+            #[inline]
+            fn encoder(&self, special_tokens: SpecialTokenEncoding) -> impl TokenEncoder {
+                (**self).encoder(special_tokens)
             }
 
             #[inline]
@@ -419,7 +544,7 @@ macro_rules! impl_tokenizer_for_pointer {
             }
 
             #[inline]
-            fn decoder(&self, special_tokens: SpecialTokenDecoding) -> Self::Decoder<'_> {
+            fn decoder(&self, special_tokens: SpecialTokenDecoding) -> impl TokenDecoder {
                 (**self).decoder(special_tokens)
             }
         }
@@ -437,6 +562,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
+    use crate::AlignmentBuilder;
+
     use super::*;
 
     /// Returns a byte level tokenizer with the tokens `a`, `b` and the byte `0xc3`, and with the special token `<s>`.
@@ -448,6 +575,86 @@ mod tests {
             "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "Ã": 2}, "merges": []},
         });
         HuggingFaceTokenizer::from_json(&definition.to_string()).unwrap()
+    }
+
+    /// [`Tokenizer`] with only the required functions. It has one token for each ASCII character, whose identifier is
+    /// the value of that character, and aligns its entire input with its entire output.
+    struct CharacterTokenizer;
+
+    impl CharacterTokenizer {
+        /// Pairs `output` with the alignment of its `target_extent` elements with `source_extent` elements.
+        fn align<Source, Target, Output>(
+            source_extent: usize,
+            target_extent: usize,
+            output: Output,
+        ) -> Processed<Source, Target, Output> {
+            let mut builder = AlignmentBuilder::new();
+            builder.add_shared(0..source_extent, 0..target_extent);
+            let alignment = builder.build(source_extent, target_extent).unwrap();
+            Processed::new(source_extent, target_extent, output, alignment).unwrap()
+        }
+    }
+
+    impl Tokenizer for CharacterTokenizer {
+        fn vocabulary_size(&self) -> usize {
+            128
+        }
+
+        fn token_id(&self, _token: &str) -> Option<TokenId> {
+            unimplemented!()
+        }
+
+        fn token(&self, _id: TokenId) -> Option<&str> {
+            unimplemented!()
+        }
+
+        fn encode_with_alignment(
+            &self,
+            text: &str,
+            _special_tokens: SpecialTokenEncoding,
+        ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
+            if !text.is_ascii() {
+                return Err(TokenizerError::Encoding { message: format!("`{text}` is not ASCII") });
+            }
+            Ok(Self::align(text.len(), text.len(), text.bytes().map(TokenId::from).collect()))
+        }
+
+        fn decode_with_alignment(
+            &self,
+            tokens: &[TokenId],
+            _special_tokens: SpecialTokenDecoding,
+        ) -> Result<Processed<Tokens, Bytes, String>, TokenizerError> {
+            if let Some(id) = tokens.iter().find(|id| **id >= 128) {
+                return Err(TokenizerError::Decoding { message: format!("unknown token identifier {id}") });
+            }
+            let text = tokens.iter().map(|id| char::from(*id as u8)).collect::<String>();
+            Ok(Self::align(tokens.len(), text.len(), text))
+        }
+    }
+
+    /// Checks that encoding `text` as a stream gives the same result as encoding it at once, for every number of
+    /// characters per chunk.
+    pub(super) fn assert_streamed_encoding(
+        tokenizer: &impl Tokenizer,
+        text: &str,
+        special_tokens: SpecialTokenEncoding,
+    ) {
+        let characters = text.chars().collect::<Vec<_>>();
+        for chunk_length in 1..=characters.len() {
+            let mut encoder = tokenizer.encoder(special_tokens);
+            let mut encode = || {
+                let mut tokens = Vec::new();
+                for chunk in characters.chunks(chunk_length) {
+                    tokens.extend(encoder.encode(&chunk.iter().collect::<String>())?);
+                }
+                Ok(tokens)
+            };
+            let streamed = encode().and_then(|mut tokens| {
+                tokens.extend(encoder.finish()?);
+                Ok(tokens)
+            });
+            assert_eq!(streamed, tokenizer.encode(text, special_tokens), "{text:?} in chunks of {chunk_length}");
+        }
     }
 
     /// Checks that a pointer to the test tokenizer forwards the complete [`Tokenizer`] API.
@@ -462,15 +669,21 @@ mod tests {
         let encoded = tokenizer.encode_with_alignment("a<s>", SpecialTokenEncoding::Parse).unwrap();
         assert_eq!(encoded.output(), &[0, 3]);
         assert_eq!(encoded.alignment().sources(&[1..2]), Ok(vec![1..4]));
-        assert_eq!(tokenizer.encoder(SpecialTokenEncoding::Parse).process("b<s>").unwrap().output(), &[1, 3]);
+        let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Parse);
+        assert_eq!(encoder.encode("a<s>b"), Ok(vec![0, 3]));
+        assert_eq!(encoder.finish(), Ok(vec![1]));
+        let processor = tokenizer.encoder_with_alignment(SpecialTokenEncoding::Parse);
+        assert_eq!(processor.process("b<s>").unwrap().output(), &[1, 3]);
 
         assert_eq!(tokenizer.decode(&[3, 0, 1], SpecialTokenDecoding::Skip), Ok("ab".to_string()));
         let decoded = tokenizer.decode_with_alignment(&[3, 0, 1], SpecialTokenDecoding::Skip).unwrap();
         assert_eq!(decoded.output(), "ab");
         assert_eq!(decoded.alignment().sources(&[0..1]), Ok(vec![1..2]));
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
-        assert_eq!(decoder.decode(&[3, 0, 2], None), Ok("<s>a".to_string()));
-        assert_eq!(decoder.finish(None), "\u{fffd}");
+        assert_eq!(decoder.decode(&[3, 0, 2]), Ok("<s>a".to_string()));
+        assert_eq!(decoder.finish(), Ok("\u{fffd}".to_string()));
+        let processor = tokenizer.decoder_with_alignment(SpecialTokenDecoding::Skip);
+        assert_eq!(processor.process(&[1, 3]).unwrap().output(), "b");
     }
 
     /// Checks all four pointer implementations without assuming that `T` is sized.
@@ -495,17 +708,45 @@ mod tests {
     }
 
     #[test]
-    fn test_tokenizer_encoder() {
+    fn test_tokenizer_defaults() {
+        assert_eq!(CharacterTokenizer.encode("ab", SpecialTokenEncoding::Literal), Ok(vec![97, 98]));
+        assert_eq!(CharacterTokenizer.decode(&[97, 98], SpecialTokenDecoding::Keep), Ok("ab".to_string()));
+
+        // The encoder and the decoder hold back everything, including errors, until the end of the stream.
+        let mut encoder = CharacterTokenizer.encoder(SpecialTokenEncoding::Literal);
+        assert_eq!(encoder.encode("a"), Ok(vec![]));
+        assert_eq!(encoder.encode("b"), Ok(vec![]));
+        assert_eq!(encoder.finish(), Ok(vec![97, 98]));
+
+        let mut encoder = CharacterTokenizer.encoder(SpecialTokenEncoding::Literal);
+        assert_eq!(encoder.encode("é"), Ok(vec![]));
+        assert_eq!(encoder.finish(), Err(TokenizerError::Encoding { message: "`é` is not ASCII".to_string() }));
+
+        let mut decoder = CharacterTokenizer.decoder(SpecialTokenDecoding::Keep);
+        assert_eq!(decoder.decode(&[97]), Ok(String::new()));
+        assert_eq!(decoder.decode(&[98]), Ok(String::new()));
+        assert_eq!(decoder.finish(), Ok("ab".to_string()));
+
+        let mut decoder = CharacterTokenizer.decoder(SpecialTokenDecoding::Keep);
+        assert_eq!(decoder.decode(&[128]), Ok(String::new()));
+        assert_eq!(
+            decoder.finish(),
+            Err(TokenizerError::Decoding { message: "unknown token identifier 128".to_string() }),
+        );
+    }
+
+    #[test]
+    fn test_tokenizer_encoder_with_alignment() {
         let tokenizer = tokenizer();
-        let encoder = tokenizer.encoder(SpecialTokenEncoding::Parse);
-        let encoded = encoder.process("ab<s>").unwrap();
+        let processor = tokenizer.encoder_with_alignment(SpecialTokenEncoding::Parse);
+        let encoded = processor.process("ab<s>").unwrap();
         assert_eq!(encoded.output(), &[0, 1, 3]);
         assert_eq!(encoded.alignment().sources(&[2..3]), Ok(vec![2..5]));
 
-        // The encoder also accepts a `String`, and it returns the error of the tokenizer.
-        assert_eq!(encoder.process(&"ab".to_string()).unwrap().output(), &[0, 1]);
+        // The processor also accepts a `String`, and it returns the error of the tokenizer.
+        assert_eq!(processor.process(&"ab".to_string()).unwrap().output(), &[0, 1]);
         assert!(matches!(
-            tokenizer.encoder(SpecialTokenEncoding::Literal).process("<s>"),
+            tokenizer.encoder_with_alignment(SpecialTokenEncoding::Literal).process("<s>"),
             Err(TokenizerError::Encoding { message }) if message == "the vocabulary has no token for the byte `0x3c`",
         ));
     }
@@ -516,7 +757,7 @@ mod tests {
         assert_eq!(tokenizer.decode(&[3, 0, 1], SpecialTokenDecoding::Keep), Ok("<s>ab".to_string()));
         assert_eq!(tokenizer.decode(&[3, 0, 1], SpecialTokenDecoding::Skip), Ok("ab".to_string()));
 
-        // The incomplete character at the end of the sequence comes from finishing the decoder.
+        // The incomplete character at the end of the sequence becomes a replacement character.
         assert_eq!(tokenizer.decode(&[0, 2], SpecialTokenDecoding::Keep), Ok("a\u{fffd}".to_string()));
         assert_eq!(
             tokenizer.decode(&[0, 4], SpecialTokenDecoding::Keep),
@@ -528,7 +769,7 @@ mod tests {
     fn test_tokenizer_decode_with_alignment() {
         let tokenizer = tokenizer();
 
-        // The incomplete character at the end of the sequence comes from finishing the decoder.
+        // The incomplete character at the end of the sequence becomes a replacement character.
         let decoded = tokenizer.decode_with_alignment(&[3, 0, 2], SpecialTokenDecoding::Skip).unwrap();
         let (text, alignment) = decoded.into_parts();
         assert_eq!(text, "a\u{fffd}");
@@ -548,57 +789,22 @@ mod tests {
     }
 
     #[test]
-    fn test_tokenizer_decode_with_alignment_invalid_alignment() {
-        /// [`Tokenizer`] and [`TokenDecoder`] that decode every token to `a` without recording its origin.
-        struct UnalignedTokenizer;
-
-        impl TokenDecoder for &UnalignedTokenizer {
-            fn decode(
-                &mut self,
-                tokens: &[TokenId],
-                _alignment: Option<&mut AlignmentBuilder>,
-            ) -> Result<String, TokenizerError> {
-                Ok("a".repeat(tokens.len()))
-            }
-
-            fn finish(self, _alignment: Option<&mut AlignmentBuilder>) -> String {
-                String::new()
-            }
-        }
-
-        impl Tokenizer for UnalignedTokenizer {
-            type Decoder<'o> = &'o UnalignedTokenizer;
-
-            fn vocabulary_size(&self) -> usize {
-                1
-            }
-
-            fn token_id(&self, token: &str) -> Option<TokenId> {
-                (token == "a").then_some(0)
-            }
-
-            fn token(&self, id: TokenId) -> Option<&str> {
-                (id == 0).then_some("a")
-            }
-
-            fn encode_with_alignment(
-                &self,
-                _text: &str,
-                _special_tokens: SpecialTokenEncoding,
-            ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
-                unreachable!()
-            }
-
-            fn decoder(&self, _special_tokens: SpecialTokenDecoding) -> &UnalignedTokenizer {
-                self
-            }
-        }
-
-        assert_eq!(UnalignedTokenizer.decode(&[0], SpecialTokenDecoding::Keep), Ok("a".to_string()));
+    fn test_tokenizer_decoder_with_alignment() {
+        let tokenizer = tokenizer();
+        let processor = tokenizer.decoder_with_alignment(SpecialTokenDecoding::Skip);
+        let decoded = processor.process(&[3, 0, 1]).unwrap();
+        assert_eq!(decoded.output(), "ab");
+        assert_eq!(decoded.alignment().sources(&[0..1]), Ok(vec![1..2]));
         assert!(matches!(
-            UnalignedTokenizer.decode_with_alignment(&[0], SpecialTokenDecoding::Keep),
-            Err(TokenizerError::Decoding { message }) if message.starts_with("the alignment is invalid: "),
+            processor.process(&[4]),
+            Err(TokenizerError::Decoding { message }) if message == "unknown token identifier 4",
         ));
+
+        // The processor also accepts the output of the processor that encodes text.
+        let pipeline = tokenizer.encoder_with_alignment(SpecialTokenEncoding::Parse).then(processor);
+        let processed = pipeline.process("<s>ab").unwrap();
+        assert_eq!(processed.output(), "ab");
+        assert_eq!(processed.alignment().sources(&[0..2]), Ok(vec![3..5]));
     }
 
     #[test]
