@@ -1,15 +1,16 @@
 //! Transform sequences in steps and trace the final output back to the original input.
 //!
-//! A [`Processor`] transforms one sequence into another and returns the result as a [`Processed`] value, which
-//! pairs the output with its [`Alignment`]. [`Processor::then`] runs another processor on the output and joins both
-//! alignments, so the result relates the final output to the original input.
+//! A [`Processor`] transforms one sequence into another. [`Processor::process`] returns only the output, and
+//! [`Processor::process_with_alignment`] returns a [`Processed`] value, which pairs the output with its [`Alignment`].
+//! [`Processor::then`] runs another processor on the output and joins both alignments, so the result relates the final
+//! output to the original input. A [`StreamingProcessor`] transforms a sequence as its chunks arrive.
 //!
 //! The type parameters of an alignment name what the positions on each side count. This crate defines
 //! [`Bytes`](crate::Bytes) and [`Tokens`](crate::Tokens). An application adds a type for its own values, such as
 //! `Words` in the following example. Derive [`Clone`] and [`Debug`] for that type if you need them for the values
 //! that refer to it.
 //!
-//! # Example
+//! # Tracing an Output to Its Input
 //!
 //! The pipeline in the following example joins the words `ab` and `c` and encodes the result, which merges `b` and `c`
 //! into one token. In the diagrams, numbers mark the boundaries, and each element is below those that it came from:
@@ -36,7 +37,10 @@
 //!     // Words:    |  ab   | c |
 //!     // Bytes:    | a | b | c |
 //!     //           0   1   2   3
-//!     fn process(&self, words: &[&str]) -> Result<Processed<Words, Bytes, String>, AlignmentError> {
+//!     fn process_with_alignment(
+//!         &self,
+//!         words: &[&str],
+//!     ) -> Result<Processed<Words, Bytes, String>, AlignmentError> {
 //!         let mut text = String::new();
 //!         let mut builder = AlignmentBuilder::new();
 //!         for (index, word) in words.iter().enumerate() {
@@ -67,7 +71,7 @@
 //! // Tokens:   | a |  bc   |
 //! //           0   1       2
 //! let pipeline = Join.then(tokenizer.encoding_processor(SpecialTokenEncoding::Literal));
-//! let (tokens, alignment) = pipeline.process(&["ab", "c"])?.into_parts();
+//! let (tokens, alignment) = pipeline.process_with_alignment(&["ab", "c"])?.into_parts();
 //! assert_eq!(tokens, [0, 3]);
 //!
 //! // The second token merges the end of the first word with the second word.
@@ -76,20 +80,79 @@
 //! // The first word overlaps both tokens, but it contains all sources of only the first one.
 //! assert_eq!(alignment.targets(&[0..1], Projection::Overlapping)?, [0..2]);
 //! assert_eq!(alignment.targets(&[0..1], Projection::Contained)?, [0..1]);
+//!
+//! // If you only need the tokens, the tokenizer does not record an alignment. `Join` still does, because it does not
+//! // override `process`.
+//! assert_eq!(pipeline.process(&["ab", "c"])?, [0, 3]);
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Processing a Stream
+//!
+//! A [`StreamingProcessor`] takes one chunk of its input at a time and keeps the state of the stream between them.
+//! [`StreamingProcessor::then`] passes the output for each chunk to another streaming processor. The stream in the
+//! following example decodes tokens and removes repeated spaces from the text, even if they are in separate chunks:
+//!
+//! ```rust
+//! # use std::convert::Infallible;
+//! # use ryft_sequences::{HuggingFaceTokenizer, SpecialTokenDecoding, StreamingProcessor, Tokenizer};
+//!
+//! /// Replaces each run of spaces with its first space.
+//! #[derive(Default)]
+//! struct CollapseSpaces {
+//!     /// Whether the last character of the stream is a space.
+//!     after_space: bool,
+//! }
+//!
+//! impl StreamingProcessor<str> for CollapseSpaces {
+//!     type Output = String;
+//!     type Error = Infallible;
+//!
+//!     fn process(&mut self, text: &str) -> Result<String, Infallible> {
+//!         let mut output = String::new();
+//!         for character in text.chars() {
+//!             if character != ' ' || !self.after_space {
+//!                 output.push(character);
+//!             }
+//!             self.after_space = character == ' ';
+//!         }
+//!         Ok(output)
+//!     }
+//!
+//!     fn finish(mut self, text: &str) -> Result<String, Infallible> {
+//!         self.process(text)
+//!     }
+//! }
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let tokenizer = HuggingFaceTokenizer::from_json(r#"{
+//!     "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+//!     "decoder": {"type": "ByteLevel"},
+//!     "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "Ġ": 2}, "merges": []}
+//! }"#)?;
+//!
+//! let mut stream = tokenizer.decoder(SpecialTokenDecoding::Keep).then(CollapseSpaces::default());
+//! assert_eq!(stream.process(&[0, 2])?, "a ");
+//! assert_eq!(stream.process(&[2, 1])?, "b");
+//! assert_eq!(stream.finish(&[])?, "");
+//! # Ok(())
+//! # }
+//! ```
+
+use std::borrow::Borrow;
+use std::marker::PhantomData;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{Alignment, AlignmentError};
 
-/// Error that resulted from composing two processors using [`Processor::then`].
+/// Error that resulted from composing two processors using [`Processor::then`] or [`StreamingProcessor::then`].
 ///
 /// [`Self::First`] and [`Self::Second`] hold the error of the processor that failed. [`Self::Alignment`] means that
 /// both processors succeeded, but the second one reported an input extent that differs from the output extent of the
-/// first.
+/// first. Only [`Processor::process_with_alignment`] returns it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum CompositionError<First, Second> {
     #[error(transparent)]
@@ -169,8 +232,10 @@ impl<Source, Target, Output> Processed<Source, Target, Output> {
 /// more than the sequence itself. For example, a renderer can take a request with a list of actions and a library that
 /// they refer to. The [module documentation](crate::processors) has an example.
 ///
-/// [`Self::process`] borrows its input, so a single processor can handle inputs with separate lifetimes.
-/// For any processor `P`, `&P` forwards to `P`, so several pipelines can share a step.
+/// A processor borrows its input, so a single processor can handle inputs with separate lifetimes. For any processor
+/// `P`, `&P` forwards to `P`, so several pipelines can share a step. Use a [`StreamingProcessor`] to transform a
+/// sequence whose chunks arrive over time. Do not implement both traits for the same type, because calls to `then`
+/// would be ambiguous.
 pub trait Processor<Input: ?Sized> {
     /// Unit of the positions in the input (e.g., [`Bytes`](crate::Bytes)).
     type Source;
@@ -181,19 +246,36 @@ pub trait Processor<Input: ?Sized> {
     /// Type of the transformed sequence.
     type Output;
 
-    /// Type of the errors that [`Self::process`] returns.
+    /// Type of the errors that this [`Processor`] returns.
     type Error;
 
     /// Transforms `input`.
     ///
+    /// The default implementation calls [`Self::process_with_alignment`] and drops the alignment. Processors override
+    /// this function to avoid the work of recording it.
+    ///
     /// # Errors
     ///
     /// Returns an error if the processor does not support `input`.
-    fn process(&self, input: &Input) -> Result<Processed<Self::Source, Self::Target, Self::Output>, Self::Error>;
+    #[inline]
+    fn process(&self, input: &Input) -> Result<Self::Output, Self::Error> {
+        Ok(self.process_with_alignment(input)?.into_parts().0)
+    }
+
+    /// Transforms `input` like [`Self::process`] and aligns the output with the input.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::process`], or an error if the processor cannot align its output with `input`.
+    fn process_with_alignment(
+        &self,
+        input: &Input,
+    ) -> Result<Processed<Self::Source, Self::Target, Self::Output>, Self::Error>;
 
     /// Returns a processor that applies this one and passes its output to `next`. The composed processor aligns the
     /// output of `next` with the input of this processor and drops the intermediate sequence. To inspect or annotate
-    /// that sequence, call [`Self::process`] on each processor instead.
+    /// that sequence, call each processor yourself instead. If you only need the output, [`Self::process`] on the
+    /// composed processor calls [`Self::process`] on both and does not join any alignments.
     ///
     /// The composed processor stops at the first failure and returns it as a [`CompositionError`]. It accepts a single
     /// type of input. If that type contains references (e.g., `Request<'o>`), they must outlive the composed processor.
@@ -211,20 +293,15 @@ pub trait Processor<Input: ?Sized> {
     ///     first.then(second)
     /// }
     /// ```
+    #[inline]
     fn then<Next: Processor<Self::Output, Source = Self::Target>>(
         self,
         next: Next,
-    ) -> impl Processor<
-        Input,
-        Source = Self::Source,
-        Target = Next::Target,
-        Output = Next::Output,
-        Error = CompositionError<Self::Error, Next::Error>,
-    >
+    ) -> ComposedProcessor<Input, Self, Next>
     where
         Self: Sized,
     {
-        ComposedProcessor { first: self, second: next }
+        ComposedProcessor { first: self, second: next, input: PhantomData }
     }
 }
 
@@ -235,32 +312,143 @@ impl<Input: ?Sized, P: Processor<Input> + ?Sized> Processor<Input> for &P {
     type Error = P::Error;
 
     #[inline]
-    fn process(&self, input: &Input) -> Result<Processed<Self::Source, Self::Target, Self::Output>, Self::Error> {
+    fn process(&self, input: &Input) -> Result<Self::Output, Self::Error> {
         (**self).process(input)
+    }
+
+    #[inline]
+    fn process_with_alignment(
+        &self,
+        input: &Input,
+    ) -> Result<Processed<Self::Source, Self::Target, Self::Output>, Self::Error> {
+        (**self).process_with_alignment(input)
     }
 }
 
-/// [`Processor`] that [`Processor::then`] returns.
-struct ComposedProcessor<First, Second> {
+/// [`Processor`] that applies two processors in sequence. Create one with [`Processor::then`].
+pub struct ComposedProcessor<Input: ?Sized, First, Second> {
     /// Processor of the original input.
     first: First,
 
     /// Processor of the output of `first`.
     second: Second,
+
+    /// Type of the original input. Without it, the compiler could not infer which input a processor that accepts
+    /// several types takes.
+    input: PhantomData<fn(&Input)>,
 }
 
 impl<Input: ?Sized, First: Processor<Input>, Second: Processor<First::Output, Source = First::Target>> Processor<Input>
-    for ComposedProcessor<First, Second>
+    for ComposedProcessor<Input, First, Second>
 {
     type Source = First::Source;
     type Target = Second::Target;
     type Output = Second::Output;
     type Error = CompositionError<First::Error, Second::Error>;
 
-    fn process(&self, input: &Input) -> Result<Processed<Self::Source, Self::Target, Self::Output>, Self::Error> {
-        let first = self.first.process(input).map_err(CompositionError::First)?;
-        let second = self.second.process(&first.output).map_err(CompositionError::Second)?;
+    fn process(&self, input: &Input) -> Result<Self::Output, Self::Error> {
+        let output = self.first.process(input).map_err(CompositionError::First)?;
+        self.second.process(&output).map_err(CompositionError::Second)
+    }
+
+    fn process_with_alignment(
+        &self,
+        input: &Input,
+    ) -> Result<Processed<Self::Source, Self::Target, Self::Output>, Self::Error> {
+        let first = self.first.process_with_alignment(input).map_err(CompositionError::First)?;
+        let second = self.second.process_with_alignment(&first.output).map_err(CompositionError::Second)?;
         Ok(Processed { output: second.output, alignment: first.alignment.then(&second.alignment)? })
+    }
+}
+
+/// Processor that transforms a sequence as its chunks arrive. Concatenate the outputs of all chunks to get the output
+/// for the entire sequence.
+///
+/// Later chunks can change the output at the end of a chunk, so the output for a chunk can be empty or belong to
+/// earlier chunks. Unlike a [`Processor`], which can transform any number of sequences, a streaming processor holds
+/// the state of a single stream. It does not return an [`Alignment`], since that relates entire sequences. The
+/// [module documentation](crate::processors) has an example.
+///
+/// Any chunk can be empty and does not end the stream. For example, the previous step of a composed processor may have
+/// no output yet. `Chunk` is therefore a type with an empty value, such as [`str`] or as a slice.
+pub trait StreamingProcessor<Chunk: ?Sized> {
+    /// Type of the output for a chunk.
+    type Output;
+
+    /// Type of the errors that this processor returns.
+    type Error;
+
+    /// Consumes the next `chunk` and returns the output determined so far.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the processor does not support the sequence. Do not continue the stream after an error,
+    /// unless the documentation of the processor states that the error leaves it unchanged.
+    fn process(&mut self, chunk: &Chunk) -> Result<Self::Output, Self::Error>;
+
+    /// Consumes the last `chunk` and returns the remaining output. Pass an empty chunk if the stream has already ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the processor does not support the sequence.
+    fn finish(self, chunk: &Chunk) -> Result<Self::Output, Self::Error>;
+
+    /// Returns a streaming processor that applies this one and passes its output for each chunk to `next`. The output
+    /// can own the chunk that `next` takes. For example, a processor that takes a [`str`] can follow one that returns
+    /// a [`String`].
+    ///
+    /// The composed processor stops at the first failure and returns it as a [`CompositionError`]. If `next` fails,
+    /// this processor has already consumed the chunk, so the stream cannot continue.
+    ///
+    /// The composed processor accepts a single type of chunk. If that type contains references (e.g., `[&str]`), they
+    /// must outlive the composed processor. If `next` accepts several types of chunks, specify the one to use (e.g.,
+    /// `then::<str, _>(next)`).
+    #[inline]
+    fn then<NextChunk: ?Sized, Next: StreamingProcessor<NextChunk>>(
+        self,
+        next: Next,
+    ) -> ComposedStreamingProcessor<Chunk, NextChunk, Self, Next>
+    where
+        Self: Sized,
+        Self::Output: Borrow<NextChunk>,
+    {
+        ComposedStreamingProcessor { first: self, second: next, chunks: PhantomData }
+    }
+}
+
+/// [`StreamingProcessor`] that applies two streaming processors in sequence. Create one with
+/// [`StreamingProcessor::then`].
+pub struct ComposedStreamingProcessor<FirstChunk: ?Sized, SecondChunk: ?Sized, First, Second> {
+    /// Processor of the original stream.
+    first: First,
+
+    /// Processor of the outputs of `first`.
+    second: Second,
+
+    /// Types of the chunks that `first` and `second` take. `second` borrows its chunks from the outputs of `first`.
+    chunks: PhantomData<fn(&FirstChunk, &SecondChunk)>,
+}
+
+impl<
+    FirstChunk: ?Sized,
+    SecondChunk: ?Sized,
+    First: StreamingProcessor<FirstChunk>,
+    Second: StreamingProcessor<SecondChunk>,
+> StreamingProcessor<FirstChunk> for ComposedStreamingProcessor<FirstChunk, SecondChunk, First, Second>
+where
+    First::Output: Borrow<SecondChunk>,
+{
+    type Output = Second::Output;
+    type Error = CompositionError<First::Error, Second::Error>;
+
+    fn process(&mut self, chunk: &FirstChunk) -> Result<Self::Output, Self::Error> {
+        let output = self.first.process(chunk).map_err(CompositionError::First)?;
+        self.second.process(output.borrow()).map_err(CompositionError::Second)
+    }
+
+    fn finish(self, chunk: &FirstChunk) -> Result<Self::Output, Self::Error> {
+        let output = self.first.finish(chunk).map_err(CompositionError::First)?;
+        self.second.finish(output.borrow()).map_err(CompositionError::Second)
     }
 }
 
@@ -268,6 +456,7 @@ impl<Input: ?Sized, First: Processor<Input>, Second: Processor<First::Output, So
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::convert::Infallible;
     use std::error::Error;
     use std::ops::Range;
 
@@ -275,8 +464,8 @@ mod tests {
     use serde_json::{from_value, json, to_value};
 
     use crate::{
-        AlignmentBuilder, Annotations, Bytes, HuggingFaceTokenizer, Projection, SpecialTokenEncoding, TokenId,
-        Tokenizer, Tokens,
+        AlignmentBuilder, Annotations, Bytes, HuggingFaceTokenizer, Projection, SpecialTokenDecoding,
+        SpecialTokenEncoding, TokenId, Tokenizer, TokenizerError, Tokens,
     };
 
     use super::*;
@@ -291,7 +480,7 @@ mod tests {
         type Output = String;
         type Error = usize;
 
-        fn process(&self, text: &Text) -> Result<Processed<Bytes, Bytes, String>, usize> {
+        fn process_with_alignment(&self, text: &Text) -> Result<Processed<Bytes, Bytes, String>, usize> {
             let text = text.as_ref();
             let mut output = String::new();
             let mut builder = AlignmentBuilder::new();
@@ -342,7 +531,10 @@ mod tests {
         type Output = String;
         type Error = AlignmentError;
 
-        fn process(&self, request: &Request) -> Result<Processed<Actions, Bytes, String>, AlignmentError> {
+        fn process_with_alignment(
+            &self,
+            request: &Request,
+        ) -> Result<Processed<Actions, Bytes, String>, AlignmentError> {
             let mut text = String::new();
             let mut builder = AlignmentBuilder::new();
             let mut programs = BTreeMap::new();
@@ -386,7 +578,7 @@ mod tests {
         type Output = String;
         type Error = AlignmentError;
 
-        fn process(&self, text: &String) -> Result<Processed<Bytes, Bytes, String>, AlignmentError> {
+        fn process_with_alignment(&self, text: &String) -> Result<Processed<Bytes, Bytes, String>, AlignmentError> {
             let mut output = String::new();
             let mut builder = AlignmentBuilder::new();
             for (position, character) in text.char_indices() {
@@ -399,6 +591,33 @@ mod tests {
 
             let alignment = builder.build(text.len(), output.len())?;
             Processed::new(text.len(), output.len(), output, alignment)
+        }
+    }
+
+    /// Replaces each run of spaces in a stream with its first space.
+    #[derive(Default)]
+    struct CollapseSpacesStream {
+        /// Whether the last character of the stream is a space.
+        after_space: bool,
+    }
+
+    impl StreamingProcessor<str> for CollapseSpacesStream {
+        type Output = String;
+        type Error = Infallible;
+
+        fn process(&mut self, text: &str) -> Result<String, Infallible> {
+            let mut output = String::new();
+            for character in text.chars() {
+                if character != ' ' || !self.after_space {
+                    output.push(character);
+                }
+                self.after_space = character == ' ';
+            }
+            Ok(output)
+        }
+
+        fn finish(mut self, text: &str) -> Result<String, Infallible> {
+            self.process(text)
         }
     }
 
@@ -440,7 +659,10 @@ mod tests {
         type Output = (Vec<TokenId>, Vec<(Range<usize>, &'static str)>);
         type Error = Box<dyn Error>;
 
-        fn process(&self, segment: &Segment) -> Result<Processed<Leaves, Tokens, Self::Output>, Self::Error> {
+        fn process_with_alignment(
+            &self,
+            segment: &Segment,
+        ) -> Result<Processed<Leaves, Tokens, Self::Output>, Self::Error> {
             let (mut runs, mut groups) = (vec![Vec::new()], Vec::new());
             Self::visit(segment, &mut runs, &mut groups);
             let (mut tokens, mut leaf_count) = (Vec::new(), 0);
@@ -457,7 +679,8 @@ mod tests {
                 }
 
                 let rendered = run_builder.build::<Leaves, Bytes>(run.len(), text.len())?;
-                let encoded = self.0.encoding_processor(SpecialTokenEncoding::Literal).process(text.as_str())?;
+                let encoded =
+                    self.0.encoding_processor(SpecialTokenEncoding::Literal).process_with_alignment(text.as_str())?;
                 builder.add_alignment(&rendered.then(encoded.alignment())?, leaf_count, tokens.len());
                 leaf_count += run.len();
                 tokens.extend(encoded.into_parts().0);
@@ -468,10 +691,14 @@ mod tests {
         }
     }
 
-    /// Returns a byte level tokenizer that merges `foot`, `ball` and `football`. The token `Ġ` represents a space.
+    /// Returns a byte level tokenizer that splits text into words and merges `foot`, `ball` and `football`. The token
+    /// `Ġ` represents a space.
     fn tokenizer() -> HuggingFaceTokenizer {
         let definition = json!({
-            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": "\\w+|\\s+"}, "behavior": "Isolated", "invert": false},
+                {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+            ]},
             "decoder": {"type": "ByteLevel"},
             "model": {
                 "type": "BPE",
@@ -557,9 +784,11 @@ mod tests {
         let first = Select(vec![2, 0, 0, 1]);
         let second = Select(vec![2, 3]);
         let third = Select(vec![1, 0, 1]);
-        let left = first.clone().then(second.clone()).then(third.clone()).process("abc").unwrap();
-        let right = first.then(second.then(third)).process("abc").unwrap();
-        for processed in [left, right] {
+        let left = first.clone().then(second.clone()).then(third.clone());
+        let right = first.then(second.then(third));
+        assert_eq!(left.process("abc"), Ok("bab".to_string()));
+        assert_eq!(right.process("abc"), Ok("bab".to_string()));
+        for processed in [left.process_with_alignment("abc").unwrap(), right.process_with_alignment("abc").unwrap()] {
             assert_eq!(processed.output(), "bab");
             assert_eq!(processed.alignment().source_extent(), 3);
             assert_eq!(processed.alignment().sources(&[0..1]), Ok(vec![1..2]));
@@ -575,7 +804,7 @@ mod tests {
         let pipeline = Select(vec![1, 0]).then(Select(vec![1]));
         for length in 2..4 {
             let text = "abc"[..length].to_string();
-            let processed = pipeline.process(&text).unwrap();
+            let processed = pipeline.process_with_alignment(&text).unwrap();
             assert_eq!(processed.output(), "a");
             assert_eq!(processed.alignment().source_extent(), length);
         }
@@ -592,22 +821,73 @@ mod tests {
             type Output = String;
             type Error = AlignmentError;
 
-            fn process(&self, _text: &String) -> Result<Processed<Bytes, Bytes, String>, AlignmentError> {
+            fn process_with_alignment(
+                &self,
+                _text: &String,
+            ) -> Result<Processed<Bytes, Bytes, String>, AlignmentError> {
                 Processed::new(0, 0, String::new(), Alignment::identity(0))
             }
         }
 
         // The first failure wins, and each level of the composition keeps the error of its step.
         let pipeline = Select(vec![0, 3]).then(Select(vec![5])).then(Select(vec![7]));
-        assert_eq!(pipeline.process("abc").unwrap_err(), CompositionError::First(CompositionError::First(3)));
-        assert_eq!(pipeline.process("abcd").unwrap_err(), CompositionError::First(CompositionError::Second(5)));
-        let pipeline = Select(vec![0]).then(Select(vec![7]));
-        assert_eq!(pipeline.process("abc").unwrap_err(), CompositionError::Second(7));
-
         assert_eq!(
-            Select(vec![0]).then(Discard).process("abc").unwrap_err(),
+            pipeline.process_with_alignment("abc").unwrap_err(),
+            CompositionError::First(CompositionError::First(3)),
+        );
+        assert_eq!(
+            pipeline.process_with_alignment("abcd").unwrap_err(),
+            CompositionError::First(CompositionError::Second(5)),
+        );
+        let pipeline = Select(vec![0]).then(Select(vec![7]));
+        assert_eq!(pipeline.process_with_alignment("abc").unwrap_err(), CompositionError::Second(7));
+        assert_eq!(pipeline.process("abc"), Err(CompositionError::Second(7)));
+
+        // The output alone does not depend on the extents that the steps report.
+        let pipeline = Select(vec![0]).then(Discard);
+        assert_eq!(
+            pipeline.process_with_alignment("abc").unwrap_err(),
             CompositionError::Alignment(AlignmentError::ExtentMismatch { expected: 1, actual: 0 }),
         );
+        assert_eq!(pipeline.process("abc"), Ok(String::new()));
+        assert_eq!(pipeline.process(""), Err(CompositionError::First(0)));
+    }
+
+    #[test]
+    fn test_processor_then_without_alignment() {
+        /// Repeats its input but cannot align its output.
+        struct Repeat;
+
+        impl Processor<String> for Repeat {
+            type Source = Bytes;
+            type Target = Bytes;
+            type Output = String;
+            type Error = AlignmentError;
+
+            fn process(&self, text: &String) -> Result<String, AlignmentError> {
+                Ok(text.repeat(2))
+            }
+
+            fn process_with_alignment(
+                &self,
+                _text: &String,
+            ) -> Result<Processed<Bytes, Bytes, String>, AlignmentError> {
+                unimplemented!()
+            }
+        }
+
+        // The composition and the reference to a processor both avoid the alignment.
+        assert_eq!(Select(vec![1]).then(&Repeat).then(Repeat).process("abc"), Ok("bbbb".to_string()));
+    }
+
+    #[test]
+    fn test_processor_then_send() {
+        fn assert_send(_: impl Send) {}
+
+        // The compiler checks each step, including those that an earlier call to `then` composed.
+        let tokenizer = tokenizer();
+        let encoder = tokenizer.encoding_processor(SpecialTokenEncoding::Literal);
+        assert_send(CollapseSpaces.then(CollapseSpaces).then(encoder));
     }
 
     #[test]
@@ -617,7 +897,7 @@ mod tests {
         let actions =
             vec![Action::Say("ball"), Action::Program("kick"), Action::Note, Action::Note, Action::Execute("kick")];
         let request = Request { actions, library: BTreeMap::from([("kick", "foot  ")]) };
-        let processed = RenderActions.then(CollapseSpaces).then(processor).process(&request).unwrap();
+        let processed = RenderActions.then(CollapseSpaces).then(processor).process_with_alignment(&request).unwrap();
         assert_eq!(processed.output(), &[9, 0, 12, 9, 0]);
 
         // The program moves to the front, and its text appears again in the execution. The two notes have no text, but
@@ -644,7 +924,7 @@ mod tests {
         let tokenizer = tokenizer();
         let request = Request { actions: vec![Action::Say("foot"), Action::Say("ball")], library: BTreeMap::new() };
         let pipeline = RenderActions.then(tokenizer.encoding_processor(SpecialTokenEncoding::Literal));
-        let (tokens, alignment) = pipeline.process(&request).unwrap().into_parts();
+        let (tokens, alignment) = pipeline.process_with_alignment(&request).unwrap().into_parts();
         assert_eq!(tokens, vec![13]);
         assert_eq!(alignment.sources(&[0..1]), Ok(vec![0..2]));
         assert_eq!(alignment.targets(&[0..1], Projection::Overlapping), Ok(vec![0..1]));
@@ -662,7 +942,7 @@ mod tests {
             ("foot  ball", 4, vec![9, 0, 12], vec![0..1], vec![1..1]),
             ("football", 4, vec![13], vec![], vec![]),
         ] {
-            let (tokens, alignment) = pipeline.process(&text.to_string()).unwrap().into_parts();
+            let (tokens, alignment) = pipeline.process_with_alignment(&text.to_string()).unwrap().into_parts();
             let labels = [(0..length, "prefix"), (length..length, "end")];
             let annotations = Annotations::<Bytes, _>::new(text.len(), labels).unwrap();
             let projected = annotations.project(&alignment, Projection::Contained).unwrap();
@@ -673,7 +953,7 @@ mod tests {
     }
 
     #[test]
-    fn test_processor_process_segment_tree() {
+    fn test_processor_process_with_alignment_segment_tree() {
         // Two alternative replies follow the same instruction, which contains a policy.
         //
         //                              root
@@ -698,7 +978,8 @@ mod tests {
                 Segment::Group("reply", vec![Segment::Text("ball")]),
             ],
         );
-        let ((tokens, groups), alignment) = EncodeSegments(tokenizer()).process(&tree).unwrap().into_parts();
+        let ((tokens, groups), alignment) =
+            EncodeSegments(tokenizer()).process_with_alignment(&tree).unwrap().into_parts();
         assert_eq!(tokens, vec![9, 12, 0, 13, 12]);
 
         // Each group covers consecutive leaves, so its label projects to its tokens.
@@ -730,8 +1011,77 @@ mod tests {
     fn test_processor_forwarding() {
         // Both steps of the pipeline borrow the same processor.
         let rotate = Select(vec![1, 2, 0]);
-        let processed = (&rotate).then(&rotate).process("abc").unwrap();
+        let processed = (&rotate).then(&rotate).process_with_alignment("abc").unwrap();
         assert_eq!(processed.output(), "cab");
         assert_eq!(processed.alignment().sources(&[0..1]), Ok(vec![2..3]));
+    }
+
+    #[test]
+    fn test_streaming_processor_then() {
+        // The second step sees the spaces at the end of the first chunk and at the start of the second one.
+        let tokenizer = tokenizer();
+        let mut stream = tokenizer.decoder(SpecialTokenDecoding::Keep).then(CollapseSpacesStream::default());
+        assert_eq!(stream.process(&[9, 0]), Ok("foot ".to_string()));
+        assert_eq!(stream.process(&[0, 12]), Ok("ball".to_string()));
+        assert_eq!(stream.finish(&[0, 0]), Ok(" ".to_string()));
+
+        // The end of the stream reaches the encoder, which holds back the last space until then, through both steps
+        // before it.
+        let stream = || {
+            let decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
+            decoder.then(CollapseSpacesStream::default().then(tokenizer.encoder(SpecialTokenEncoding::Literal)))
+        };
+        let mut last_chunk = stream();
+        assert_eq!(last_chunk.process(&[9, 0]), Ok(vec![9]));
+        assert_eq!(last_chunk.finish(&[0, 12]), Ok(vec![0, 12]));
+
+        // The first step holds back `foot` until the end of the stream, because more letters can follow.
+        let encoder = tokenizer.encoder(SpecialTokenEncoding::Literal);
+        let mut held_back = encoder.then(tokenizer.decoder(SpecialTokenDecoding::Keep));
+        assert_eq!(held_back.process("foot"), Ok(String::new()));
+        assert_eq!(held_back.finish("ball"), Ok("football".to_string()));
+
+        // For every chunk length, the stream returns the same tokens as the pipeline for complete sequences.
+        let input = [0, 0, 9, 12, 0, 0, 0, 3, 5, 0, 13, 0, 0];
+        let pipeline = tokenizer
+            .decoding_processor(SpecialTokenDecoding::Keep)
+            .then(CollapseSpaces)
+            .then(tokenizer.encoding_processor(SpecialTokenEncoding::Literal));
+        let expected = pipeline.process(&input).unwrap();
+        assert_eq!(expected, [0, 13, 0, 7, 0, 13, 0]);
+        for chunk_length in 1..=input.len() {
+            let mut stream = stream();
+            let mut tokens = Vec::new();
+            for chunk in input.chunks(chunk_length) {
+                tokens.extend(stream.process(chunk).unwrap());
+            }
+            tokens.extend(stream.finish(&[]).unwrap());
+            assert_eq!(tokens, expected, "chunks of {chunk_length}");
+        }
+    }
+
+    #[test]
+    fn test_streaming_processor_then_send() {
+        fn assert_send(_: impl Send) {}
+
+        // The compiler checks each step, including the opaque types that the tokenizer returns.
+        let tokenizer = tokenizer();
+        let decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
+        let encoder = tokenizer.encoder(SpecialTokenEncoding::Literal);
+        assert_send(decoder.then(CollapseSpacesStream::default()).then(encoder));
+    }
+
+    #[test]
+    fn test_streaming_processor_then_errors() {
+        let tokenizer = tokenizer();
+        let error = TokenizerError::Decoding { message: "unknown token identifier 99".to_string() };
+        let mut stream = tokenizer.decoder(SpecialTokenDecoding::Keep).then(CollapseSpacesStream::default());
+        assert_eq!(stream.process(&[99]), Err(CompositionError::First(error.clone())));
+        assert_eq!(stream.finish(&[99]), Err(CompositionError::First(error)));
+
+        let error = TokenizerError::Encoding { message: "the vocabulary has no token for the byte `0x78`".to_string() };
+        let mut stream = CollapseSpacesStream::default().then(tokenizer.encoder(SpecialTokenEncoding::Literal));
+        assert_eq!(stream.process("x"), Ok(vec![]));
+        assert_eq!(stream.finish(""), Err(CompositionError::Second(error)));
     }
 }

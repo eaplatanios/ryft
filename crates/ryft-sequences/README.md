@@ -24,13 +24,15 @@
 </p>
 
 `ryft-sequences` prepares the token sequences that language models read and interprets the tokens that they sample.
-Its two main modules are:
+Its three main modules are:
 
 - [`tokenizers`](#encoding-and-decoding-text) encodes text as a sequence of token identifiers (i.e., `TokenId`, an alias
   for `usize`) and decodes the identifiers back into text.
 - [`renderers`](#rendering-a-conversation) turns a conversation into the token sequence that a chat model was trained on
   and turns the tokens that a model samples back into a message. Each renderer uses a tokenizer for the text in its
   format.
+- [`trees`](#joining-sequences-with-a-common-start) joins sequences that start with the same tokens, so that a model
+  processes those tokens only once.
 
 The crate also defines `Processor`, a transformation that can return its output with an `Alignment` between the
 positions of the output and the input. `Processor::then` joins several transformations, such as your own text formatting
@@ -443,6 +445,67 @@ for example.
 [ryft-models]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-models/README.md
 [scoring-example]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-models/README.md#scoring-a-document-with-gemma-4
+
+## Joining Sequences With a Common Start
+
+You may want to train a model on several responses to the same prompt, or on conversations that branch off from one
+another. A `TokenTree` lays out such sequences as a single one that contains the common tokens once. Split each sequence
+into segments, which are runs of tokens with a label, and add them to a `TokenTreeBuilder`. The builder returns the
+existing segment if an earlier sequence starts with the same segments.
+
+### Tree Example
+
+This example joins two responses to a prompt with three tokens. The labels tell the application which tokens to learn.
+
+```rust
+use ryft::sequences::TokenTreeBuilder;
+
+#[derive(PartialEq)]
+enum Label {
+    Prompt,
+    Response,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut builder = TokenTreeBuilder::new();
+    for response in [vec![20, 21], vec![30]] {
+        let prompt = builder.insert(None, Label::Prompt, vec![10, 11, 12])?;
+        builder.insert(Some(prompt), Label::Response, response)?;
+    }
+
+    // The prompt appears once. Both responses continue at position 3, right after the prompt.
+    let tree = builder.build();
+    assert_eq!(tree.tokens(), [10, 11, 12, 20, 21, 30]);
+    assert_eq!(tree.positions(), [0, 1, 2, 3, 4, 3]);
+
+    // The model predicts each token from its output at the index of the token before it. Both responses start after
+    // the last token of the prompt, which is at index 2.
+    let mut targets = Vec::new();
+    for (range, label) in tree.segments().entries() {
+        if *label == Label::Response {
+            targets.extend(range.clone().map(|index| (tree.predecessors()[index], tree.tokens()[index])));
+        }
+    }
+    assert_eq!(targets, [(Some(2), 20), (Some(3), 21), (Some(2), 30)]);
+
+    // The subtree of the prompt covers both responses, and each response covers only itself.
+    let subtrees = tree.blocks().iter().map(|block| block.subtree()).collect::<Vec<_>>();
+    assert_eq!(subtrees, [0..6, 3..5, 5..6]);
+
+    Ok(())
+}
+```
+
+Pass `positions` to the model and let the token at index `q` attend to the token at index `p` if `p <= q` and the
+subtree of the block that contains `p` also contains `q`. The token 30 then sees the prompt and itself but neither 20
+nor 21, although they come before it in the layout. The model computes the same outputs as for each sequence on its own.
+
+Change the second response to `vec![20, 31]` and the tree contains the token 20 twice, because the builder compares
+whole segments. Split a response into smaller segments if you expect its parts to repeat.
+
+`TokenTreeBuilder::with_maximum_length` limits the number of tokens. A segment that does not fit is left out together
+with everything that continues it, and `TokenTree::is_truncated` reports that this happened. With a limit of 5 tokens,
+the tree above keeps the prompt and the first response. With a limit of 4, it keeps the prompt and the second one.
 
 #### License
 
