@@ -1,7 +1,7 @@
 //! A [`Renderer`] turns a structured conversation into the tokens that a chat model expects and parses the tokens that
 //! the model samples into an assistant message.
 //!
-//! A [`Conversation`] holds [`Message`]s, the [`Tool`]s that the model may call and an optional [`ReasoningEffort`].
+//! A [`Conversation`] holds [`Message`]s, ordered [`ToolDeclaration`]s and an optional [`ReasoningEffort`].
 //! Each message has a [`Role`] and a list of [`MessagePart`]s, such as text, reasoning and [`ToolCall`]s, in the order
 //! in which its author wrote them. Tool arguments and parameter schemas are [`JsonValue`]s, which retain the key order
 //! and number types that determine how the template spells JSON.
@@ -48,8 +48,103 @@
 //! Tool messages hold [`ToolResult`]s, whose output is text in every format. Inkling 2, Kimi K2.6 and Muse Glimmer 1.5
 //! also accept images in it, and Gemma 4 also accepts JSON. None of the formats marks failed results. Kimi K2.6
 //! requires [identifiers](ToolCall::with_id) for calls and results, which the other formats do not. The identifier of a
-//! call has the form `functions.{name}:{index}`. Rendering returns [`RendererError::InvalidConversation`] for
-//! everything that the format of the model cannot represent.
+//! call has the form `functions.{name}:{index}`.
+//!
+//! # Declaring Tools
+//!
+//! A [`Tool`] declares a function. Its parameter schema describes the arguments the model should supply. Its optional
+//! [return schema](Tool::with_return_schema) describes what the caller expects back. A [`ToolResult`] holds the
+//! actual result. Each template chooses which fields to show the model.
+//!
+//! For example, declare a weather function on its own for Gemma or group it with other travel functions in a
+//! [`ToolNamespace`] for Muse. Use the qualified name `travel.weather` for the call in Muse.
+//!
+//! ```rust
+//! use ryft_sequences::{Conversation, JsonError, JsonValue, Tool, ToolDeclaration, ToolNamespace};
+//!
+//! # fn main() -> Result<(), JsonError> {
+//! let weather = Tool::new("weather")
+//!     .with_description("Look up the temperature.")
+//!     .with_parameters(JsonValue::parse(r#"{"type":"object","properties":{"city":{"type":"string"}}}"#)?)
+//!     .with_return_schema(JsonValue::parse(r#"{"type":"object","description":"Temperature in Celsius."}"#)?);
+//! let standalone = Conversation::default().with_tool(weather.clone());
+//! let grouped = Conversation::default().with_tool(ToolNamespace::new("travel").with_tool(weather));
+//!
+//! assert!(matches!(standalone.tools(), [ToolDeclaration::Function(_)]));
+//! assert!(matches!(grouped.tools(), [ToolDeclaration::Namespace(namespace)] if namespace.name() == "travel"));
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Tool Arguments
+//!
+//! Use [`ToolCall::new`] to let the template format an object. If the client supplied JSON text and its spelling
+//! matters, [`ToolCall::from_json`] keeps both the original string and the parsed object. Kimi K2.6 writes the
+//! string verbatim. The other renderers use the parsed object.
+//!
+//! ```rust
+//! use ryft_sequences::{RendererError, ToolCall};
+//!
+//! # fn main() -> Result<(), RendererError> {
+//! let source = r#"{ "city": "Z\u00fcrich" }"#;
+//! let verbatim = ToolCall::from_json("weather", source)?;
+//! let structured = ToolCall::new("weather", verbatim.arguments().clone())?;
+//! assert_eq!(verbatim.arguments(), structured.arguments());
+//! assert_eq!(verbatim.arguments_json(), Some(source));
+//! assert_eq!(structured.arguments_json(), None);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Validation
+//!
+//! [`Conversation::validate`] checks the role and parts of each message. Rendering also checks the model's format.
+//! Unsupported parts and failed tool results produce [`RendererError::InvalidConversation`]. A template can omit
+//! metadata or change the order of parts. For example, Gemma 4 writes calls before the answer, and several formats
+//! omit earlier reasoning. The renderer documentation describes these rules and the supported media.
+//!
+//! | Format           | Developer instructions    | Message names      | Tool results                         |
+//! | ---------------- | ------------------------- | ------------------ | ------------------------------------ |
+//! | Gemma 4          | leading system block      | omitted            | names or matching calls              |
+//! | GLM 5.2          | rejected                  | omitted            | names and identifiers omitted        |
+//! | Inkling 2        | rejected                  | assistant only     | name or all matches by identifier    |
+//! | Kimi K2.6        | system token with author  | retained           | identifier required                  |
+//! | Mistral 5        | rejected                  | omitted            | names and identifiers omitted        |
+//! | Muse Glimmer 1.5 | system if first, else own | omitted            | name or last match by identifier     |
+//!
+//! A partial history can reference calls outside the conversation. To check a complete history, use
+//! [`Conversation::validate_tool_history`]. For GLM and Mistral, use [`Conversation::validate_tool_result_order`]
+//! before rendering. Supply results in call order because those models cannot recover their order from identifiers.
+//!
+//! # Media
+//!
+//! Pass the number of features produced by the media encoder to the renderer. Each [image](ContentPart::Image)
+//! occupies one contiguous span. A Mistral [grid](ContentPart::ImageGrid) occupies one span per row. Iterate over
+//! [`RenderedConversation::image_groups`] to place one image at a time. Replace only the embeddings at those positions
+//! so that the row separators and the image terminator retain their token embeddings.
+//!
+//! ```rust
+//! use ryft_sequences::{RenderedConversation, RendererError};
+//!
+//! # fn main() -> Result<(), RendererError> {
+//! // Two rows of three patches each, with a row separator and a final image terminator.
+//! let rendered = RenderedConversation::new(vec![10, 10, 10, 12, 10, 10, 10, 13], vec![false; 8])?
+//!     .with_image_groups(vec![vec![0..3, 4..7]])?;
+//! let rows = rendered.image_groups().next().unwrap();
+//! let features = [1, 2, 3, 4, 5, 6];
+//! let mut embeddings = [0; 8];
+//! let mut offset = 0;
+//! for row in rows {
+//!     embeddings[row.clone()].copy_from_slice(&features[offset..offset + row.len()]);
+//!     offset += row.len();
+//! }
+//! assert_eq!(embeddings, [1, 2, 3, 0, 4, 5, 6, 0]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! For Gemma 4, use [`ContentPart::video`] for equally sized frames or supply [`VideoFrame`]s with individual counts.
+//! Each [video span](RenderedConversation::video_spans) covers one frame, excluding timestamps and delimiters.
 //!
 //! # Sampled Tokens
 //!
@@ -60,7 +155,7 @@
 //! tokens that the model did not sample. Reinforcement learning needs the sampled tokens themselves, since the rewards
 //! and log probabilities of a rollout belong to them.
 //!
-//! Append an assistant message with [`Message::with_sampled_tokens`] after sampling from [`Renderer::render_prompt`].
+//! Attach a fully sampled response to an assistant message with [`Message::with_sampled_tokens`].
 //! Every renderer supervises those exact tokens and records their range in [`RenderedConversation::sampled_spans`]. If
 //! sampling reached a stop token, the next rendering starts with the original prompt followed by the response, even
 //! when more messages follow.
@@ -77,6 +172,12 @@
 //! exactly these tokens, so the model continues where it stopped. Collect the tokens of all rounds in one list. Once
 //! the model samples a stop token, store the whole list in one complete message.
 //!
+//! For an authored start, use [`RecordedResponse::from_prompts`] to preserve both its tokens and its supervision.
+//! Replace the incomplete message with the recorded reply. To recover earlier parts when the format has already
+//! opened a new block, parse the entire recording with the parser for the prompt *before* the incomplete message.
+//! The parser for the continued prompt only sees the block being continued. For further rounds, append each new
+//! sample to the same recording with [`RecordedResponse::append_sampled_tokens`].
+//!
 //! You can also leave the response unfinished in a complete message. When another message follows, the renderer
 //! supplies the missing terminators as context. Neither a prompt nor another sampled response can follow the unfinished
 //! tokens directly. Muse Glimmer 1.5 permits both after `<|eom|>` because the model continues its turn after that
@@ -88,7 +189,8 @@
 //!
 //! ```rust
 //! use ryft_sequences::{
-//!     Conversation, HuggingFaceTokenizer, Message, Mistral5Renderer, Renderer, Role, SpecialTokenDecoding, Tokenizer,
+//!     Conversation, HuggingFaceTokenizer, Message, Mistral5Renderer, RecordedResponse, Renderer, Role,
+//!     SpecialTokenDecoding, Tokenizer,
 //! };
 //!
 //! const DEFINITION: &str = r#"{
@@ -153,6 +255,26 @@
 //! assert_eq!(&next_prompt.tokens()[sampled_span.clone()], sampled);
 //! assert_eq!(next_prompt.sampled_spans(), &[sampled_span.clone()]);
 //!
+//! // This time the caller supplies `h` and the model samples `i` and the end token.
+//! let start = Message::text(Role::Assistant, "h").with_is_complete(false);
+//! let continued = renderer.render_prompt(&conversation.clone().with_message(start))?;
+//! let suffix = vec![12, 20];
+//! let (reply, regions) = renderer.response_parser(&continued)?.parse(&suffix)?;
+//! assert_eq!(reply, Message::text(Role::Assistant, "hi"));
+//! assert_eq!(regions.extent(), 2);
+//!
+//! // Replace the incomplete message. Re-encoding "hi" would merge across the sampling boundary.
+//! let recording = RecordedResponse::from_prompts(&prompt, &continued, suffix)?;
+//! let reply = reply.with_recorded_response(recording);
+//! let replay = renderer.render(&conversation.clone().with_message(reply.clone()))?;
+//! let offset = prompt.tokens().len();
+//! assert_eq!(&replay.tokens()[offset..], &[11, 12, 20]);
+//! assert_eq!(replay.sampled_spans(), &[offset + 1..offset + 3]);
+//!
+//! // To edit the answer, let the template render its parts again.
+//! let edited = reply.without_recording().with_text(" there");
+//! assert_eq!(edited.sampled_tokens(), None);
+//!
 //! // Without the sampled tokens, the renderer encodes `hi there` again, which merges `h` and `i`.
 //! let rendered = renderer.render(&conversation.with_message(response))?;
 //! assert_eq!(&rendered.tokens()[sampled_span.start..], &[18, 5, 17, 11, 8, 15, 8, 20]);
@@ -166,8 +288,10 @@
 //! `RYFT_GLM_5_2_RELEASE_DIRECTORY`, `RYFT_INKLING_2_RELEASE_DIRECTORY`, `RYFT_KIMI_K2_6_RELEASE_DIRECTORY` and
 //! `RYFT_MUSE_GLIMMER_1_5_RELEASE_DIRECTORY` to the directories containing `tokenizer.json` for Gemma 4 31B-IT, GLM
 //! 5.2, Inkling 2 Mini, Kimi K2.6 and Muse Glimmer 1.5 30B, respectively. The documentation of [`KimiK2_6Renderer`]
-//! shows how to create that file. Run the release tests with `cargo test -p ryft-sequences --lib -- --ignored`.
+//! shows how to create that file. Set `RYFT_MISTRAL_5_RELEASE_DIRECTORY` to the directory containing `tekken.json`
+//! for Mistral 5 Nano. Run the release tests with `cargo test -p ryft-sequences --lib -- --ignored renderers::`.
 
+pub mod conversations;
 pub mod gemma_4;
 pub mod glm_5_2;
 pub mod inkling_2;
@@ -178,6 +302,10 @@ pub mod muse_glimmer_1_5;
 pub mod responses;
 mod typescript;
 
+pub use conversations::{
+    ContentPart, Conversation, Message, MessagePart, ReasoningEffort, RecordedResponse, Role, Tool, ToolCall,
+    ToolDeclaration, ToolNamespace, ToolOutput, ToolResult, VideoFrame,
+};
 pub use gemma_4::{Gemma4Renderer, Gemma4ResponseFormat, Gemma4Template};
 pub use glm_5_2::{Glm5_2Renderer, Glm5_2ResponseFormat};
 pub use inkling_2::{Inkling2Renderer, Inkling2ResponseFormat};
@@ -190,7 +318,6 @@ pub use responses::{
     ResponseTextParser,
 };
 
-use std::fmt::{Display, Formatter, Result as FormatResult};
 use std::mem::take;
 use std::ops::Range;
 use std::rc::Rc;
@@ -246,7 +373,7 @@ pub struct Messages;
 /// [`Self::render_prompt`], which skip the work of recording this information.
 ///
 /// In the [`Alignment`] that these functions return, a token comes from every message whose text it encodes, so
-/// adjacent messages can share a token. [Sampled tokens](Message::with_sampled_tokens) and media placeholders come from
+/// adjacent messages can share a token. Supervised tokens in a [`RecordedResponse`] and media placeholders come from
 /// the message that contains them. The formatted arguments of a tool call come from its message, including their
 /// punctuation and markup but not special tokens. If a format repeats the name of a function in a tool result, the name
 /// comes from the message that supplied it. Everything else is generated, including special tokens, tool declarations
@@ -336,8 +463,9 @@ pub trait Renderer {
     /// Returns the number of tokens that fit in the context, including media placeholders and the generation prefix.
     fn maximum_sequence_length(&self) -> usize;
 
-    /// Renders `conversation` with supervision and media placeholder spans. The renderer uses each assistant message's
-    /// [sampled tokens](Message::with_sampled_tokens) verbatim if present.
+    /// Renders `conversation` with supervision and media placeholder spans. For an assistant message with a
+    /// [recording](Message::recorded_response), the renderer preserves the prefix and its supervision and marks
+    /// only the tokens the model sampled in [`RenderedConversation::sampled_spans`].
     ///
     /// If the last message is [incomplete](Message::with_is_complete), the tokens end after its last part or sampled
     /// token, without the tokens that end the message. Training on them teaches the model the start of the response but
@@ -350,7 +478,8 @@ pub trait Renderer {
     ///
     /// Returns [`RendererError::InvalidConversation`] for unsupported inputs, invalid sampled tokens or a conversation
     /// that exceeds [`Self::maximum_sequence_length`]. Encoding text or serializing tool data can return
-    /// [`RendererError::Tokenizer`] or [`RendererError::Json`], respectively.
+    /// [`RendererError::Tokenizer`] or [`RendererError::Json`], respectively. A Mistral image grid requires the
+    /// image tokens in the vocabulary and otherwise returns [`RendererError::MissingSpecialToken`].
     #[inline]
     fn render(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
         Ok(self.render_with_alignment(conversation)?.into_parts().0.into_rendered())
@@ -372,7 +501,7 @@ pub trait Renderer {
     ///
     /// If the last message is [incomplete](Message::with_is_complete), the model continues that message instead. The
     /// prompt consists of the prompt for the messages before it, followed by its
-    /// [sampled tokens](crate::renderers#sampled-tokens) or, if it has none, by its parts. The last part stays open if
+    /// [recorded response](Message::recorded_response) or, if it has none, by its parts. The last part stays open if
     /// it is text, commentary or reasoning, so the model continues it in the middle. A tool call is always complete, so
     /// the model continues after it with another part or ends the message. If the format has a prefix for the next part
     /// (e.g., `<|start|>assistant` in Muse Glimmer 1.5), the prompt then ends with that prefix. Mistral 5 prompts end
@@ -475,8 +604,10 @@ pub trait Renderer {
     /// overview.
     ///
     /// The parser starts where the prompt ends. The generation prefix can already open a thought channel, and the
-    /// prompt can continue an [incomplete](Message::with_is_complete) message. The final message contains the parts of
-    /// that message that follow the generation prefix, but the parser returns no events for them.
+    /// prompt can continue an [incomplete](Message::with_is_complete) message. The parser includes the
+    /// [continued tokens](RenderedConversation::continued_tokens) in the final message without emitting events for
+    /// them. Earlier blocks before the last Muse assistant opener are outside this range. To recover those blocks,
+    /// parse the [full recording](RecordedResponse::tokens) from the prompt preceding the incomplete message.
     ///
     /// # Errors
     ///
@@ -584,644 +715,6 @@ impl_renderer_for_pointer!(Box<R>);
 impl_renderer_for_pointer!(Rc<R>);
 impl_renderer_for_pointer!(Arc<R>);
 
-/// Author of a [`Message`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Role {
-    /// Instructions that configure the behavior of the model.
-    System,
-
-    /// Input of the user.
-    User,
-
-    /// Output of the model.
-    Assistant,
-
-    /// Tools that the model called. The parts of these messages are [`ToolResult`]s.
-    Tool,
-}
-
-impl Display for Role {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
-        match self {
-            Self::System => write!(formatter, "system"),
-            Self::User => write!(formatter, "user"),
-            Self::Assistant => write!(formatter, "assistant"),
-            Self::Tool => write!(formatter, "tool"),
-        }
-    }
-}
-
-/// Part of the content of a [`Message`] or a [`ToolResult`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ContentPart {
-    /// Text.
-    Text(String),
-
-    /// Image, which occupies placeholder tokens that the embeddings of a vision encoder later replace.
-    Image {
-        /// Number of placeholder tokens that the image occupies.
-        token_count: usize,
-    },
-
-    /// Audio clip occupying one placeholder per feature from the audio processor.
-    Audio {
-        /// Number of unpadded features of the clip.
-        token_count: usize,
-    },
-
-    /// Video sampled at frame boundaries, with one timestamp and one placeholder span per frame.
-    Video {
-        /// Number of features per sampled frame.
-        token_count: usize,
-
-        /// Frame timestamps in whole seconds, in presentation order.
-        timestamps: Vec<u64>,
-    },
-}
-
-/// Call of a [`Tool`] by the model.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolCall {
-    /// Optional identifier that the [`ToolResult`] uses to refer to this call.
-    id: Option<String>,
-
-    /// Name of the called function.
-    name: String,
-
-    /// Arguments of the call, which form a JSON object.
-    arguments: JsonValue,
-}
-
-impl ToolCall {
-    /// Creates a call to function `name` with the argument object `arguments`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RendererError::InvalidConversation`] if `arguments` is not a [`JsonValue::Object`] or any object in it
-    /// contains a repeated key.
-    pub fn new(name: impl Into<String>, arguments: JsonValue) -> Result<Self, RendererError> {
-        let name = name.into();
-        if !matches!(arguments, JsonValue::Object(_)) {
-            return Err(RendererError::InvalidConversation {
-                message: format!("the arguments of the tool call of `{name}` must be a JSON object"),
-            });
-        }
-        if let Some(key) = arguments.duplicate_key() {
-            return Err(RendererError::InvalidConversation {
-                message: format!("the arguments of the tool call of `{name}` contain the repeated key `{key}`"),
-            });
-        }
-
-        Ok(Self { id: None, name, arguments })
-    }
-
-    /// Returns this [`ToolCall`] with the identifier `id`.
-    #[inline]
-    pub fn with_id(mut self, id: impl Into<String>) -> Self {
-        self.id = Some(id.into());
-        self
-    }
-
-    /// Returns the identifier of this call, if it has one.
-    #[inline]
-    pub fn id(&self) -> Option<&str> {
-        self.id.as_deref()
-    }
-
-    /// Returns the name of the called function.
-    #[inline]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Returns the arguments of this call, which form a [`JsonValue::Object`].
-    #[inline]
-    pub fn arguments(&self) -> &JsonValue {
-        &self.arguments
-    }
-}
-
-/// Output of a [`ToolResult`].
-#[derive(Clone, Debug, PartialEq)]
-pub enum ToolOutput {
-    /// Text and media, in order.
-    Content(Vec<ContentPart>),
-
-    /// JSON value, which the format spells in its own way (e.g., Gemma 4 writes object keys without quotes).
-    Json(JsonValue),
-}
-
-impl From<&str> for ToolOutput {
-    #[inline]
-    fn from(text: &str) -> Self {
-        Self::from(text.to_string())
-    }
-}
-
-impl From<String> for ToolOutput {
-    #[inline]
-    fn from(text: String) -> Self {
-        Self::Content(vec![ContentPart::Text(text)])
-    }
-}
-
-impl From<Vec<ContentPart>> for ToolOutput {
-    #[inline]
-    fn from(content: Vec<ContentPart>) -> Self {
-        Self::Content(content)
-    }
-}
-
-impl From<JsonValue> for ToolOutput {
-    #[inline]
-    fn from(value: JsonValue) -> Self {
-        Self::Json(value)
-    }
-}
-
-/// Result of a [`ToolCall`], which is a part of a [`Role::Tool`] message.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolResult {
-    /// Optional identifier of the call.
-    call_id: Option<String>,
-
-    /// Optional name of the called function.
-    name: Option<String>,
-
-    /// Output of the function.
-    output: ToolOutput,
-
-    /// Whether the call failed.
-    is_error: bool,
-}
-
-impl ToolResult {
-    /// Creates the result of a successful call from its `output`, which can be a string, a list of [`ContentPart`]s or
-    /// a [`JsonValue`].
-    #[inline]
-    pub fn new(output: impl Into<ToolOutput>) -> Self {
-        Self { call_id: None, name: None, output: output.into(), is_error: false }
-    }
-
-    /// Returns this [`ToolResult`] with `call_id`, the [identifier](ToolCall::with_id) of the call.
-    #[inline]
-    pub fn with_call_id(mut self, call_id: impl Into<String>) -> Self {
-        self.call_id = Some(call_id.into());
-        self
-    }
-
-    /// Returns this [`ToolResult`] with the function name `name`. Use a non-empty name to prevent a later call with the
-    /// same identifier from changing the rendered name in Inkling 2 or Muse Glimmer 1.5.
-    #[inline]
-    pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
-        self
-    }
-
-    /// Returns this [`ToolResult`] with `is_error`, which determines whether the call failed.
-    #[inline]
-    pub fn with_is_error(mut self, is_error: bool) -> Self {
-        self.is_error = is_error;
-        self
-    }
-
-    /// Returns the identifier of the call, if this result has one.
-    #[inline]
-    pub fn call_id(&self) -> Option<&str> {
-        self.call_id.as_deref()
-    }
-
-    /// Returns the name of the called function, if this result has one.
-    #[inline]
-    pub fn name(&self) -> Option<&str> {
-        self.name.as_deref()
-    }
-
-    /// Returns the output of the function.
-    #[inline]
-    pub fn output(&self) -> &ToolOutput {
-        &self.output
-    }
-
-    /// Returns whether the call failed.
-    #[inline]
-    pub fn is_error(&self) -> bool {
-        self.is_error
-    }
-}
-
-/// Tool that a [`Conversation`] declares to the model, which can call it with [`ToolCall`]s.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Tool {
-    /// Name of the function.
-    name: String,
-
-    /// Description of the function for the model.
-    description: String,
-
-    /// JSON schema of the arguments of the function.
-    parameters: JsonValue,
-
-    /// Type of the tool.
-    r#type: String,
-}
-
-impl Tool {
-    /// Creates a [`Tool`] for function `name` with an empty description, an empty object as its parameter schema, and
-    /// the type `function`.
-    #[inline]
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            description: String::new(),
-            parameters: JsonValue::Object(Vec::new()),
-            r#type: "function".to_string(),
-        }
-    }
-
-    /// Returns this [`Tool`] with the description `description`.
-    #[inline]
-    pub fn with_description(mut self, description: impl Into<String>) -> Self {
-        self.description = description.into();
-        self
-    }
-
-    /// Returns this [`Tool`] with the JSON schema `parameters` for the arguments of its function.
-    #[inline]
-    pub fn with_parameters(mut self, parameters: JsonValue) -> Self {
-        self.parameters = parameters;
-        self
-    }
-
-    /// Returns this [`Tool`] with the type `type`.
-    #[inline]
-    pub fn with_type(mut self, r#type: impl Into<String>) -> Self {
-        self.r#type = r#type.into();
-        self
-    }
-
-    /// Returns the name of the function of this tool.
-    #[inline]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Returns the description of this tool.
-    #[inline]
-    pub fn description(&self) -> &str {
-        &self.description
-    }
-
-    /// Returns the JSON schema of the arguments of the function of this tool.
-    #[inline]
-    pub fn parameters(&self) -> &JsonValue {
-        &self.parameters
-    }
-
-    /// Returns the type of this tool.
-    #[inline]
-    pub fn r#type(&self) -> &str {
-        &self.r#type
-    }
-}
-
-/// Part of a [`Message`].
-#[derive(Clone, Debug, PartialEq)]
-pub enum MessagePart {
-    /// Text or media that the message is about, such as the question of a user or the answer of the model.
-    Content(ContentPart),
-
-    /// Update for the user that the model writes while it is still working (e.g., before a tool call).
-    Commentary(String),
-
-    /// Reasoning of the model, which is not meant for the user.
-    Reasoning(String),
-
-    /// Call of a tool by the model.
-    ToolCall(ToolCall),
-
-    /// Result of a tool call.
-    ToolResult(ToolResult),
-}
-
-/// A message in a [`Conversation`].
-///
-/// A message is a list of [`MessagePart`]s. Each `with_*` function for a part appends it, so the message has its parts
-/// in the order in which you append them. System and user messages contain only content, tool messages contain only
-/// tool results, and assistant messages can contain every part except tool results:
-///
-/// ```rust
-/// # use ryft_sequences::{JsonValue, Message, MessagePart, RendererError, Role, ToolCall, ToolResult};
-/// #
-/// # fn main() -> Result<(), RendererError> {
-/// let call = ToolCall::new("weather", JsonValue::parse(r#"{"city": "Paris"}"#)?)?.with_id("call_1");
-/// let messages = [
-///     Message::text(Role::User, "Do I need an umbrella in Paris?"),
-///     Message::new(Role::Assistant)
-///         .with_reasoning("The weather decides that.")
-///         .with_commentary("Let me check the weather.")
-///         .with_tool_call(call),
-///     Message::new(Role::Tool).with_tool_result(ToolResult::new("Rain").with_call_id("call_1")),
-///     Message::text(Role::Assistant, "Yes."),
-/// ];
-/// assert_eq!(messages[1].parts()[0], MessagePart::Reasoning("The weather decides that.".to_string()));
-/// assert_eq!(messages[1].tool_calls().next().unwrap().name(), "weather");
-/// # Ok(())
-/// # }
-/// ```
-///
-/// Equality distinguishes [scalar strings](Self::string_content) from lists of content parts because the two can render
-/// differently.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Message {
-    /// Author of this message.
-    role: Role,
-
-    /// Optional name of the author.
-    name: Option<String>,
-
-    /// Parts of this message, in order.
-    parts: Vec<MessagePart>,
-
-    /// Whether the template receives the content as a string instead of a list of parts.
-    string_content: bool,
-
-    /// Whether this message is finished, as opposed to one that the model continues.
-    is_complete: bool,
-
-    /// Tokens that a model sampled for an assistant message, which a [`Renderer`] renders in place of its parts.
-    sampled_tokens: Option<Vec<TokenId>>,
-}
-
-impl Message {
-    /// Creates an empty [`Message`] with `role`.
-    #[inline]
-    pub fn new(role: Role) -> Self {
-        Self { role, name: None, parts: Vec::new(), string_content: false, is_complete: true, sampled_tokens: None }
-    }
-
-    /// Creates a [`Message`] whose only part is `text`, like [`Self::with_text`].
-    #[inline]
-    pub fn text(role: Role, text: impl Into<String>) -> Self {
-        Self::new(role).with_text(text)
-    }
-
-    /// Returns this [`Message`] with the author name `name`. Tool messages have no name because each [`ToolResult`] has
-    /// [its own](ToolResult::with_name).
-    #[inline]
-    pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
-        self
-    }
-
-    /// Appends `text` to this [`Message`]. If the message has no other content, its content is a single
-    /// [string](Self::string_content), which some templates omit if it is empty and accompanies other parts. Use
-    /// [`Self::with_content_part`] to request an explicit empty text part instead.
-    #[inline]
-    pub fn with_text(mut self, text: impl Into<String>) -> Self {
-        let is_only_content = self.content().next().is_none();
-        self.string_content = is_only_content;
-        self.parts.push(MessagePart::Content(ContentPart::Text(text.into())));
-        self
-    }
-
-    /// Appends the content `part` to this [`Message`]. The resulting content is a list, even if it has one part.
-    #[inline]
-    pub fn with_content_part(mut self, part: ContentPart) -> Self {
-        self.string_content = false;
-        self.parts.push(MessagePart::Content(part));
-        self
-    }
-
-    /// Appends `commentary` to this [`Message`].
-    #[inline]
-    pub fn with_commentary(mut self, commentary: impl Into<String>) -> Self {
-        self.parts.push(MessagePart::Commentary(commentary.into()));
-        self
-    }
-
-    /// Appends `reasoning` to this [`Message`].
-    #[inline]
-    pub fn with_reasoning(mut self, reasoning: impl Into<String>) -> Self {
-        self.parts.push(MessagePart::Reasoning(reasoning.into()));
-        self
-    }
-
-    /// Appends `tool_call` to this [`Message`].
-    #[inline]
-    pub fn with_tool_call(mut self, tool_call: ToolCall) -> Self {
-        self.parts.push(MessagePart::ToolCall(tool_call));
-        self
-    }
-
-    /// Appends `tool_result` to this [`Message`]. A message can hold the results of several calls.
-    #[inline]
-    pub fn with_tool_result(mut self, tool_result: ToolResult) -> Self {
-        self.parts.push(MessagePart::ToolResult(tool_result));
-        self
-    }
-
-    /// Returns this [`Message`] with `is_complete`, which is `true` by default. Set it to `false` for the start of a
-    /// response that the model should continue. An incomplete message must be the last one of its conversation, come
-    /// from the assistant, and have at least one part or [sampled tokens](Self::with_sampled_tokens) without a stop
-    /// token. See [`Renderer::render_prompt`] for where the model continues it.
-    #[inline]
-    pub fn with_is_complete(mut self, is_complete: bool) -> Self {
-        self.is_complete = is_complete;
-        self
-    }
-
-    /// Returns this [`Message`] with `sampled_tokens`, the tokens that a model sampled for it from the context that
-    /// [`Renderer::render_prompt`] returns for the preceding messages, including their stop token if sampling reached
-    /// one. A [`Renderer`] then renders exactly these tokens for this message in place of its parts. Only assistant
-    /// messages can have sampled tokens. Rendering checks that the tokens are non-empty, belong to the renderer's
-    /// vocabulary and end at the first stop token if present. It does not require successful parsing. See the
-    /// [module documentation](crate::renderers#sampled-tokens) for the guarantee that this gives.
-    #[inline]
-    pub fn with_sampled_tokens(mut self, sampled_tokens: Vec<TokenId>) -> Self {
-        self.sampled_tokens = Some(sampled_tokens);
-        self
-    }
-
-    /// Returns the author of this message.
-    #[inline]
-    pub fn role(&self) -> Role {
-        self.role
-    }
-
-    /// Returns the name of the author of this message, if it has one.
-    #[inline]
-    pub fn name(&self) -> Option<&str> {
-        self.name.as_deref()
-    }
-
-    /// Returns the parts of this message.
-    #[inline]
-    pub fn parts(&self) -> &[MessagePart] {
-        &self.parts
-    }
-
-    /// Returns the content among the [parts](Self::parts) of this message.
-    #[inline]
-    pub fn content(&self) -> impl Iterator<Item = &ContentPart> {
-        self.parts
-            .iter()
-            .filter_map(|part| if let MessagePart::Content(content) = part { Some(content) } else { None })
-    }
-
-    /// Returns the string set by [`Self::text`] or [`Self::with_text`] if it is the only content of this message, or
-    /// [`None`] for a list of content parts, even a single text part. Some templates distinguish these forms when
-    /// spacing system instructions or omitting an empty assistant block.
-    #[inline]
-    pub fn string_content(&self) -> Option<&str> {
-        match self.content().next() {
-            Some(ContentPart::Text(text)) if self.string_content => Some(text),
-            _ => None,
-        }
-    }
-
-    /// Returns the commentary among the [parts](Self::parts) of this message.
-    #[inline]
-    pub fn commentary(&self) -> impl Iterator<Item = &str> {
-        self.parts
-            .iter()
-            .filter_map(|part| if let MessagePart::Commentary(text) = part { Some(&**text) } else { None })
-    }
-
-    /// Returns the reasoning among the [parts](Self::parts) of this message.
-    #[inline]
-    pub fn reasoning(&self) -> impl Iterator<Item = &str> {
-        self.parts
-            .iter()
-            .filter_map(|part| if let MessagePart::Reasoning(text) = part { Some(&**text) } else { None })
-    }
-
-    /// Returns the tool calls among the [parts](Self::parts) of this message.
-    #[inline]
-    pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCall> {
-        self.parts
-            .iter()
-            .filter_map(|part| if let MessagePart::ToolCall(call) = part { Some(call) } else { None })
-    }
-
-    /// Returns the tool results among the [parts](Self::parts) of this message.
-    #[inline]
-    pub fn tool_results(&self) -> impl Iterator<Item = &ToolResult> {
-        self.parts
-            .iter()
-            .filter_map(|part| if let MessagePart::ToolResult(result) = part { Some(result) } else { None })
-    }
-
-    /// Returns whether this message is finished, as opposed to one that the model [continues](Self::with_is_complete).
-    #[inline]
-    pub fn is_complete(&self) -> bool {
-        self.is_complete
-    }
-
-    /// Returns the tokens that a model sampled for this message, if it has any.
-    #[inline]
-    pub fn sampled_tokens(&self) -> Option<&[TokenId]> {
-        self.sampled_tokens.as_deref()
-    }
-
-    /// Returns whether the model wrote this message, or its start, in response to a prompt. The tokens of such a
-    /// message follow the exact prompt for the messages before it.
-    fn is_response(&self) -> bool {
-        self.sampled_tokens.is_some() || !self.is_complete
-    }
-
-    /// Returns the index of the part that the model continues, which is the last part of an incomplete message, or
-    /// [`None`] if the message is complete or that part is a tool call, which has no open form.
-    fn open_part(&self) -> Option<usize> {
-        match self.parts.last() {
-            None | Some(MessagePart::ToolCall(_)) => None,
-            Some(_) => (!self.is_complete).then(|| self.parts.len() - 1),
-        }
-    }
-
-    /// Returns this parsed [`Message`] with its content marked as a [string](Self::string_content) if it is a single
-    /// text, because the tokens do not record whether it was a string or a list with one part. An empty text next to
-    /// other parts stays a list, because a template would omit an empty string there.
-    fn into_parsed(mut self) -> Self {
-        let content = self.content().collect::<Vec<_>>();
-        self.string_content = matches!(
-            content.as_slice(),
-            [ContentPart::Text(text)] if !text.is_empty() || self.parts.len() == 1,
-        );
-        self
-    }
-}
-
-/// Amount of reasoning that a model should do before it answers.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ReasoningEffort {
-    /// Named level (e.g., `low` or `high`), whose meaning depends on the [`Renderer`].
-    Named(String),
-
-    /// Numeric level, whose valid range depends on the [`Renderer`].
-    Value(f64),
-}
-
-/// Conversation that a [`Renderer`] renders, consisting of messages, declared tools, and a reasoning effort.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Conversation {
-    /// Messages of this conversation, in order.
-    messages: Vec<Message>,
-
-    /// Tools that this conversation declares to the model.
-    tools: Vec<Tool>,
-
-    /// Optional reasoning effort, where [`None`] selects the default effort of the [`Renderer`].
-    reasoning_effort: Option<ReasoningEffort>,
-}
-
-impl Conversation {
-    /// Creates a [`Conversation`] with `messages`, no tools, and the default reasoning effort.
-    #[inline]
-    pub fn new(messages: Vec<Message>) -> Self {
-        Self { messages, ..Self::default() }
-    }
-
-    /// Returns this [`Conversation`] with `message` appended to its messages.
-    #[inline]
-    pub fn with_message(mut self, message: Message) -> Self {
-        self.messages.push(message);
-        self
-    }
-
-    /// Returns this [`Conversation`] with `tool` appended to its declared tools.
-    #[inline]
-    pub fn with_tool(mut self, tool: Tool) -> Self {
-        self.tools.push(tool);
-        self
-    }
-
-    /// Returns this [`Conversation`] with the reasoning effort `reasoning_effort`.
-    #[inline]
-    pub fn with_reasoning_effort(mut self, reasoning_effort: ReasoningEffort) -> Self {
-        self.reasoning_effort = Some(reasoning_effort);
-        self
-    }
-
-    /// Returns the messages of this conversation.
-    #[inline]
-    pub fn messages(&self) -> &[Message] {
-        &self.messages
-    }
-
-    /// Returns the tools that this conversation declares.
-    #[inline]
-    pub fn tools(&self) -> &[Tool] {
-        &self.tools
-    }
-
-    /// Returns the reasoning effort of this conversation, where [`None`] selects the default of the [`Renderer`].
-    #[inline]
-    pub fn reasoning_effort(&self) -> Option<&ReasoningEffort> {
-        self.reasoning_effort.as_ref()
-    }
-}
-
 /// Output of [`Renderer::render`], which holds the tokens of a [`Conversation`] together with their supervision mask,
 /// the token ranges of media placeholders and the token ranges of sampled responses. Each media span excludes the
 /// surrounding delimiters and timestamps.
@@ -1238,6 +731,9 @@ pub struct RenderedConversation {
 
     /// Ranges of [`Self::tokens`] that image placeholders occupy, in order.
     image_spans: Vec<Range<usize>>,
+
+    /// Exclusive ends of the groups in [`Self::image_spans`]. Empty when each image occupies one span.
+    image_ends: Vec<usize>,
 
     /// Ranges of audio features, one per clip.
     audio_spans: Vec<Range<usize>>,
@@ -1269,7 +765,8 @@ impl RenderedConversation {
         Ok(Self { tokens, supervision, ..Self::default() })
     }
 
-    /// Sets the placeholder ranges of the images in presentation order.
+    /// Sets the placeholder ranges of the images in presentation order, with one range per image. This replaces
+    /// any previous grouping. Use [`Self::with_image_groups`] for images whose rows have separate ranges.
     ///
     /// # Errors
     ///
@@ -1277,6 +774,32 @@ impl RenderedConversation {
     pub fn with_image_spans(mut self, spans: Vec<Range<usize>>) -> Result<Self, RendererError> {
         self.validate_spans(&spans, Some(MediaKind::Image))?;
         self.image_spans = spans;
+        self.image_ends.clear();
+        Ok(self)
+    }
+
+    /// Sets the placeholder ranges grouped by image in presentation order. Each group contains the rows of one
+    /// image, excluding separators. Use [`Self::with_image_spans`] when every image occupies a single range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::InvalidRenderedConversation`] for an empty group or ranges that violate the
+    /// [span requirements](Self).
+    pub fn with_image_groups(mut self, groups: Vec<Vec<Range<usize>>>) -> Result<Self, RendererError> {
+        self.image_spans.clear();
+        self.image_ends.clear();
+        for (index, group) in groups.into_iter().enumerate() {
+            if group.is_empty() {
+                return Err(RendererError::InvalidRenderedConversation {
+                    message: format!("image {index} must have at least one span"),
+                });
+            }
+
+            let start = self.image_spans.len();
+            self.image_spans.extend(group);
+            self.end_image(start);
+        }
+        self.validate_spans(self.image_spans(), Some(MediaKind::Image))?;
         Ok(self)
     }
 
@@ -1326,10 +849,25 @@ impl RenderedConversation {
         &self.supervision
     }
 
-    /// Returns the token ranges that image placeholders occupy, in order.
+    /// Returns the contiguous ranges of image placeholders in order. Each row of an image with row separators
+    /// occupies a separate range. Use [`Self::image_groups`] to find which rows belong to the same image.
     #[inline]
     pub fn image_spans(&self) -> &[Range<usize>] {
         &self.image_spans
+    }
+
+    /// Iterates over the placeholder ranges of each image in order. A contiguous image has a single range. For a
+    /// grid, write the features in row order, skipping the separators between ranges.
+    pub fn image_groups(&self) -> impl ExactSizeIterator<Item = &[Range<usize>]> {
+        let count = if self.image_ends.is_empty() { self.image_spans.len() } else { self.image_ends.len() };
+        (0..count).map(|index| {
+            if self.image_ends.is_empty() {
+                return from_ref(&self.image_spans[index]);
+            }
+
+            let start = if index == 0 { 0 } else { self.image_ends[index - 1] };
+            &self.image_spans[start..self.image_ends[index]]
+        })
     }
 
     /// Returns the token ranges that audio placeholders occupy, one per clip in presentation order.
@@ -1345,8 +883,8 @@ impl RenderedConversation {
     }
 
     /// Returns the token ranges of the [sampled tokens](Message::sampled_tokens) of the conversation, one per message
-    /// that has them, in order. Each range holds exactly the tokens of its message, all of which are supervised. The
-    /// context that a renderer adds around them (e.g., a generation prefix) is outside every range.
+    /// that has them, in order. Each range includes only the supervised tokens that the model sampled. An authored
+    /// prefix and any context the renderer supplies are outside the range, even if the prefix is supervised.
     #[inline]
     pub fn sampled_spans(&self) -> &[Range<usize>] {
         &self.sampled_spans
@@ -1359,6 +897,19 @@ impl RenderedConversation {
         let is_context = |(token, supervised): (&TokenId, &bool)| !supervised || stop_tokens.contains(token);
         let context = self.tokens.iter().zip(&self.supervision).rposition(is_context);
         &self.tokens[context.map_or(0, |position| position + 1)..]
+    }
+
+    /// Finishes the image starting at span `start`. The first image with several rows makes the boundaries of
+    /// earlier images explicit. Formats with only contiguous images never allocate the index.
+    fn end_image(&mut self, start: usize) {
+        let end = self.image_spans.len();
+        if self.image_ends.is_empty() {
+            if end == start + 1 {
+                return;
+            }
+            self.image_ends.extend(1..=start);
+        }
+        self.image_ends.push(end);
     }
 
     /// Validates replacement spans for one kind of media or, for [`None`], for sampled responses. The supervision check
@@ -1764,40 +1315,94 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
         }
         self.validate_capacity(count)?;
 
-        let end = start + count;
-        self.output.tokens.resize(end, placeholder);
-        self.output.supervision.resize(end, false);
-        let spans = match media {
-            MediaKind::Image => &mut self.output.image_spans,
-            MediaKind::Audio => &mut self.output.audio_spans,
-            MediaKind::Video => &mut self.output.video_spans,
-        };
-        spans.push(start..end);
-        if let Some(recording) = &mut self.recording {
-            recording.origins.add_shared(message..message + 1, start..end);
+        let span = self.append_placeholders(placeholder, count, message);
+        match media {
+            MediaKind::Image => {
+                let start = self.output.image_spans.len();
+                self.output.image_spans.push(span);
+                self.output.end_image(start);
+            }
+            MediaKind::Audio => self.output.audio_spans.push(span),
+            MediaKind::Video => self.output.video_spans.push(span),
         }
         Ok(())
     }
 
-    /// Appends the sampled `tokens` of the message at `index` verbatim, supervises them and records their span. Returns
-    /// the terminating stop token or [`None`] if sampling ended before one. A response can be malformed even when every
-    /// token belongs to the vocabulary, so replay checks the identifiers and stop position without parsing. The model
-    /// continues after the tokens if `is_complete` is `false`, in which case they cannot have a stop token.
-    fn push_sampled_tokens(
+    /// Appends the rows of one image. Each row ends with a generated separator except the last, which ends with
+    /// the image terminator. Check the whole grid before allocating or appending the first row.
+    fn push_image_grid(
         &mut self,
-        tokens: &[TokenId],
+        [placeholder, separator, terminator]: [TokenId; 3],
+        rows: usize,
+        columns: usize,
+        message: usize,
+    ) -> Result<(), RendererError> {
+        self.end_fragment()?;
+        if rows == 0 || columns == 0 {
+            return Err(RendererError::InvalidConversation {
+                message: "image grids must have non-zero rows and columns".to_string(),
+            });
+        }
+        let count = columns.checked_add(1).and_then(|width| width.checked_mul(rows)).ok_or_else(|| {
+            RendererError::InvalidConversation { message: "the image grid token count overflows usize".to_string() }
+        })?;
+        self.validate_capacity(count)?;
+
+        let start = self.output.image_spans.len();
+        for row in 0..rows {
+            let span = self.append_placeholders(placeholder, columns, message);
+            self.output.image_spans.push(span);
+            let position = self.output.tokens.len();
+            self.output.tokens.push(if row + 1 == rows { terminator } else { separator });
+            self.output.supervision.push(false);
+            if let Some(recording) = &mut self.recording {
+                recording.origins.add_generated(position..position + 1);
+            }
+        }
+        self.output.end_image(start);
+        Ok(())
+    }
+
+    /// Appends one contiguous run of unsupervised features after its caller has checked the remaining capacity.
+    fn append_placeholders(&mut self, placeholder: TokenId, count: usize, message: usize) -> Range<usize> {
+        let start = self.output.tokens.len();
+        let end = start + count;
+        self.output.tokens.resize(end, placeholder);
+        self.output.supervision.resize(end, false);
+        if let Some(recording) = &mut self.recording {
+            recording.origins.add_shared(message..message + 1, start..end);
+        }
+        start..end
+    }
+
+    /// Replays the recorded response of the assistant message at `index`, including the supervision of the authored
+    /// prefix. Only the sampled suffix contributes to the sampled span. A sample can be malformed, so check its
+    /// vocabulary and stop position without parsing. Returns the stop token if the model reached one.
+    fn push_recorded_response(
+        &mut self,
+        response: &RecordedResponse,
         stop_tokens: &[TokenId],
         index: usize,
         is_complete: bool,
     ) -> Result<Option<TokenId>, RendererError> {
         self.end_fragment()?;
+        let tokens = response.sampled_tokens();
         let Some(last) = tokens.last() else {
             return Err(RendererError::InvalidConversation {
                 message: format!("the sampled tokens of the `assistant` message at index {index} must not be empty"),
             });
         };
-        self.validate_capacity(tokens.len())?;
+        self.validate_capacity(response.tokens().len())?;
 
+        // A prefix can contain a delimiter followed by another block. Only sampled stops end the response.
+        let prefix = response.prefix_supervision();
+        for (position, &token) in response.tokens()[..prefix.len()].iter().enumerate() {
+            if self.tokenizer.token_bytes(token).is_none() {
+                return Err(RendererError::InvalidConversation {
+                    message: format!("unknown token `{token}` at prefix position {position} of message {index}"),
+                });
+            }
+        }
         for (position, &token) in tokens.iter().enumerate() {
             if self.tokenizer.token_bytes(token).is_none() {
                 return Err(RendererError::InvalidConversation {
@@ -1829,11 +1434,27 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
         }
 
         let start = self.output.tokens.len();
-        self.output.tokens.extend_from_slice(tokens);
-        self.output.supervision.resize(self.output.tokens.len(), true);
-        self.output.sampled_spans.push(start..self.output.tokens.len());
+        self.output.tokens.extend_from_slice(response.tokens());
+        let end = self.output.tokens.len();
+        self.output.supervision.extend_from_slice(prefix);
+        self.output.supervision.resize(end, true);
+        self.output.sampled_spans.push(start + prefix.len()..end);
+
         if let Some(recording) = &mut self.recording {
-            recording.origins.add_shared(index..index + 1, start..self.output.tokens.len());
+            // A template can reopen the assistant block between an authored call and the sample. Retain these
+            // generated tokens as context without attributing them to the model.
+            let mut position = start;
+            for run in prefix.chunk_by(|left, right| left == right) {
+                let range = position..position + run.len();
+                if run[0] {
+                    recording.origins.add_shared(index..index + 1, range);
+                } else {
+                    recording.origins.add_generated(range.clone());
+                    recording.closed_regions.push((range, Region::GenerationPrefix));
+                }
+                position += run.len();
+            }
+            recording.origins.add_shared(index..index + 1, position..end);
         }
         Ok(stop_token)
     }
@@ -1980,66 +1601,6 @@ fn describe_token(tokenizer: &impl Tokenizer, token: TokenId) -> String {
     }
 }
 
-/// Validates the rules for `messages` that every format shares. The role of a message determines which parts it can
-/// have, only assistant messages have sampled tokens, and only the last one of all messages can be incomplete.
-fn validate_messages(messages: &[Message]) -> Result<(), RendererError> {
-    for (index, message) in messages.iter().enumerate() {
-        let role = message.role();
-        for part in message.parts() {
-            let (kind, is_valid) = match part {
-                MessagePart::Content(_) => ("content outside a tool result", role != Role::Tool),
-                MessagePart::Commentary(_) => ("commentary", role == Role::Assistant),
-                MessagePart::Reasoning(_) => ("reasoning", role == Role::Assistant),
-                MessagePart::ToolCall(_) => ("tool calls", role == Role::Assistant),
-                MessagePart::ToolResult(_) => ("tool results", role == Role::Tool),
-            };
-            if !is_valid {
-                return Err(RendererError::InvalidConversation {
-                    message: format!("the `{role}` message at index {index} cannot have {kind}"),
-                });
-            }
-        }
-
-        if message.sampled_tokens().is_some() && role != Role::Assistant {
-            return Err(RendererError::InvalidConversation {
-                message: format!("the `{role}` message at index {index} cannot have sampled tokens"),
-            });
-        }
-
-        if role == Role::Tool {
-            if message.parts().is_empty() {
-                return Err(RendererError::InvalidConversation {
-                    message: format!("the `tool` message at index {index} must have tool results"),
-                });
-            }
-
-            // The formats would ignore the name, although it looks like the name of the function.
-            if message.name().is_some() {
-                return Err(RendererError::InvalidConversation {
-                    message: format!(
-                        "the `tool` message at index {index} cannot have a name, because each tool result has its own",
-                    ),
-                });
-            }
-        }
-
-        if !message.is_complete()
-            && (role != Role::Assistant
-                || index + 1 != messages.len()
-                || (message.parts().is_empty() && message.sampled_tokens().is_none()))
-        {
-            return Err(RendererError::InvalidConversation {
-                message: format!(
-                    "the incomplete message at index {index} must be the last one, come from the assistant, and have \
-                    parts or sampled tokens",
-                ),
-            });
-        }
-    }
-
-    Ok(())
-}
-
 /// Returns the content of `result` for `format`, the name of a format that represents neither failed nor JSON results.
 fn content_output<'o>(result: &'o ToolResult, format: &str) -> Result<&'o [ContentPart], RendererError> {
     if result.is_error() {
@@ -2056,7 +1617,10 @@ fn content_output<'o>(result: &'o ToolResult, format: &str) -> Result<&'o [Conte
 fn require_text<'c>(content: &'c ContentPart, format: &str) -> Result<&'c str, RendererError> {
     match content {
         ContentPart::Text(text) => Ok(text),
-        ContentPart::Image { .. } | ContentPart::Audio { .. } | ContentPart::Video { .. } => {
+        ContentPart::Image { .. }
+        | ContentPart::ImageGrid { .. }
+        | ContentPart::Audio { .. }
+        | ContentPart::Video { .. } => {
             Err(RendererError::InvalidConversation { message: format!("the {format} renderer accepts only text") })
         }
     }
@@ -2506,15 +2070,38 @@ mod tests {
         let expected = tokens(tokenizer, expected);
         let expected_supervision = [prompt.supervision(), &vec![true; expected.len()]].concat();
 
-        let conversation = conversation.clone().with_message(message.with_is_complete(false));
-        let rendered = renderer.render(&conversation).unwrap();
+        let continued = conversation.clone().with_message(message.with_is_complete(false));
+        let rendered = renderer.render(&continued).unwrap();
         assert_eq!(rendered.tokens(), [prompt.tokens(), &expected].concat());
         assert_eq!(rendered.supervision(), expected_supervision);
         assert_eq!(
             final_message(&renderer.response_parser(&rendered).unwrap().finish(&[]).unwrap()),
             final_message(&renderer.response_parser(&prompt).unwrap().finish(&expected).unwrap()),
         );
-        assert_eq!(renderer.render_prompt(&conversation), Ok(rendered));
+        assert_eq!(renderer.render_prompt(&continued).unwrap(), rendered);
+
+        // An interrupted sample after an authored prefix still belongs to this message. Only the new tokens
+        // contribute to the rollout, even when all of the authored tokens are supervised.
+        let suffix = tokens(tokenizer, "Hi");
+        let mut response = RecordedResponse::from_prompts(&prompt, &rendered, suffix[..1].to_vec()).unwrap();
+        for end in 1..=suffix.len() {
+            let reply = Message::new(Role::Assistant).with_recorded_response(response.clone()).with_is_complete(false);
+            let resumed = conversation.clone().with_message(reply);
+            let aligned = renderer.render_prompt_with_alignment(&resumed).unwrap();
+            let replay = aligned.output().rendered();
+            assert_eq!(&renderer.render_prompt(&resumed).unwrap(), replay);
+            assert_sampled_response(replay, &rendered, &suffix[..end], rendered.sampled_spans().len());
+            assert_eq!(&replay.supervision()[..rendered.tokens().len()], rendered.supervision());
+            assert_eq!(replay.tokens().len(), rendered.tokens().len() + end);
+
+            let index = conversation.messages().len();
+            let range = prompt.tokens().len()..replay.tokens().len();
+            assert_eq!(aligned.alignment().sources(from_ref(&range)).unwrap(), vec![index..index + 1]);
+
+            if end < suffix.len() {
+                response.append_sampled_tokens(&suffix[end..end + 1]);
+            }
+        }
     }
 
     /// Checks that a prompt for `conversation` can resume `response`, whose last token is a stop token, after each of
@@ -2734,391 +2321,6 @@ mod tests {
     }
 
     #[test]
-    fn test_role_display() {
-        assert_eq!(Role::System.to_string(), "system");
-        assert_eq!(Role::User.to_string(), "user");
-        assert_eq!(Role::Assistant.to_string(), "assistant");
-        assert_eq!(Role::Tool.to_string(), "tool");
-    }
-
-    #[test]
-    fn test_tool_call_new() {
-        let tool_call = ToolCall::new("get_weather", object(Vec::new())).unwrap();
-        assert_eq!(tool_call.id(), None);
-
-        assert!(matches!(
-            ToolCall::new("get_weather", JsonValue::Array(Vec::new())),
-            Err(RendererError::InvalidConversation { message })
-                if message == "the arguments of the tool call of `get_weather` must be a JSON object",
-        ));
-
-        // Repeated keys in nested arguments would let lookup and replay disagree on the value.
-        let nested = object(vec![("x", JsonValue::Integer(1)), ("x", JsonValue::Integer(2))]);
-        assert!(matches!(
-            ToolCall::new("f", object(vec![("items", JsonValue::Array(vec![nested]))])),
-            Err(RendererError::InvalidConversation { message })
-                if message == "the arguments of the tool call of `f` contain the repeated key `x`",
-        ));
-    }
-
-    #[test]
-    fn test_tool_call_with_id() {
-        let tool_call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap().with_id("call_1");
-        assert_eq!(tool_call.with_id("call_2").id(), Some("call_2"));
-    }
-
-    #[test]
-    fn test_tool_call_id() {
-        let tool_call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
-        assert_eq!(tool_call.with_id("call_1").id(), Some("call_1"));
-    }
-
-    #[test]
-    fn test_tool_call_name() {
-        assert_eq!(ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap().name(), "f");
-    }
-
-    #[test]
-    fn test_tool_call_arguments() {
-        let arguments = JsonValue::Object(vec![("x".to_string(), JsonValue::Integer(1))]);
-        assert_eq!(ToolCall::new("f", arguments.clone()).unwrap().arguments(), &arguments);
-    }
-
-    #[test]
-    fn test_tool_output_from() {
-        let content = vec![ContentPart::Text("Hi".to_string())];
-        assert_eq!(ToolOutput::from("Hi"), ToolOutput::Content(content.clone()));
-        assert_eq!(ToolOutput::from("Hi".to_string()), ToolOutput::Content(content.clone()));
-        assert_eq!(ToolOutput::from(content.clone()), ToolOutput::Content(content));
-
-        // A JSON string is not the same as text, because formats can quote it.
-        let value = JsonValue::String("Hi".to_string());
-        assert_eq!(ToolOutput::from(value.clone()), ToolOutput::Json(value));
-    }
-
-    #[test]
-    fn test_tool_result_new() {
-        let result = ToolResult::new("Sunny");
-        assert_eq!(result.call_id(), None);
-        assert_eq!(result.name(), None);
-        assert_eq!(result.output(), &ToolOutput::from("Sunny"));
-        assert!(!result.is_error());
-    }
-
-    #[test]
-    fn test_tool_result_with_call_id() {
-        assert_eq!(ToolResult::new("A").with_call_id("call_1").with_call_id("call_2").call_id(), Some("call_2"));
-    }
-
-    #[test]
-    fn test_tool_result_with_name() {
-        assert_eq!(ToolResult::new("A").with_name("f").with_name("search").name(), Some("search"));
-    }
-
-    #[test]
-    fn test_tool_result_with_is_error() {
-        assert!(ToolResult::new("A").with_is_error(true).is_error());
-    }
-
-    #[test]
-    fn test_tool_result_call_id() {
-        assert_eq!(ToolResult::new("A").call_id(), None);
-        assert_eq!(ToolResult::new("A").with_call_id("call_1").call_id(), Some("call_1"));
-    }
-
-    #[test]
-    fn test_tool_result_name() {
-        assert_eq!(ToolResult::new("A").name(), None);
-        assert_eq!(ToolResult::new("A").with_name("search").name(), Some("search"));
-    }
-
-    #[test]
-    fn test_tool_result_output() {
-        let content = vec![ContentPart::Image { token_count: 4 }];
-        assert_eq!(ToolResult::new(content.clone()).output(), &ToolOutput::Content(content));
-        assert_eq!(ToolResult::new(JsonValue::Null).output(), &ToolOutput::Json(JsonValue::Null));
-    }
-
-    #[test]
-    fn test_tool_result_is_error() {
-        assert!(!ToolResult::new("A").is_error());
-        assert!(!ToolResult::new("A").with_is_error(true).with_is_error(false).is_error());
-    }
-
-    #[test]
-    fn test_tool_new() {
-        let tool = Tool::new("search");
-        assert_eq!(tool.description(), "");
-        assert_eq!(tool.parameters(), &JsonValue::Object(Vec::new()));
-        assert_eq!(tool.r#type(), "function");
-    }
-
-    #[test]
-    fn test_tool_with_description() {
-        let tool = Tool::new("search").with_description("Old").with_description("Searches the web.");
-        assert_eq!(tool.description(), "Searches the web.");
-    }
-
-    #[test]
-    fn test_tool_with_parameters() {
-        let parameters = JsonValue::Object(vec![("type".to_string(), JsonValue::String("object".to_string()))]);
-        assert_eq!(Tool::new("search").with_parameters(parameters.clone()).parameters(), &parameters);
-    }
-
-    #[test]
-    fn test_tool_with_type() {
-        let tool = Tool::new("search").with_type("custom").with_type("function");
-        assert_eq!(tool, Tool::new("search"));
-    }
-
-    #[test]
-    fn test_tool_name() {
-        assert_eq!(Tool::new("get_weather").name(), "get_weather");
-    }
-
-    #[test]
-    fn test_tool_description() {
-        assert_eq!(Tool::new("f").with_description("Description").description(), "Description");
-    }
-
-    #[test]
-    fn test_tool_parameters() {
-        assert_eq!(Tool::new("f").with_parameters(JsonValue::Null).parameters(), &JsonValue::Null);
-    }
-
-    #[test]
-    fn test_tool_type() {
-        assert_eq!(Tool::new("f").with_type("computer").r#type(), "computer");
-    }
-
-    #[test]
-    fn test_message_new() {
-        let message = Message::new(Role::User);
-        assert_eq!(message.name(), None);
-        assert_eq!(message.parts(), &[]);
-        assert!(message.is_complete());
-        assert_eq!(message.sampled_tokens(), None);
-    }
-
-    #[test]
-    fn test_message_text() {
-        let message = Message::text(Role::Assistant, "Hello!");
-        assert_eq!(message.role(), Role::Assistant);
-        assert_eq!(message.parts(), &[MessagePart::Content(ContentPart::Text("Hello!".to_string()))]);
-    }
-
-    #[test]
-    fn test_message_with_name() {
-        let message = Message::new(Role::Assistant).with_name("helper").with_name("critic");
-        assert_eq!(message.name(), Some("critic"));
-    }
-
-    #[test]
-    fn test_message_with_text() {
-        let message = Message::new(Role::Assistant).with_text("A").with_reasoning("Hm").with_text("B");
-        let expected_parts = [
-            MessagePart::Content(ContentPart::Text("A".to_string())),
-            MessagePart::Reasoning("Hm".to_string()),
-            MessagePart::Content(ContentPart::Text("B".to_string())),
-        ];
-        assert_eq!(message.parts(), &expected_parts);
-    }
-
-    #[test]
-    fn test_message_with_content_part() {
-        let message = Message::text(Role::User, "Look.").with_content_part(ContentPart::Image { token_count: 4 });
-        let expected_parts = [
-            MessagePart::Content(ContentPart::Text("Look.".to_string())),
-            MessagePart::Content(ContentPart::Image { token_count: 4 }),
-        ];
-        assert_eq!(message.parts(), &expected_parts);
-    }
-
-    #[test]
-    fn test_message_with_commentary() {
-        let message = Message::new(Role::Assistant).with_commentary("Searching.");
-        assert_eq!(message.parts(), &[MessagePart::Commentary("Searching.".to_string())]);
-    }
-
-    #[test]
-    fn test_message_with_reasoning() {
-        let message = Message::new(Role::Assistant).with_reasoning("First").with_reasoning("Second");
-        let expected_parts =
-            [MessagePart::Reasoning("First".to_string()), MessagePart::Reasoning("Second".to_string())];
-        assert_eq!(message.parts(), &expected_parts);
-    }
-
-    #[test]
-    fn test_message_with_tool_call() {
-        let tool_call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
-        let message = Message::new(Role::Assistant).with_tool_call(tool_call.clone());
-        assert_eq!(message.parts(), &[MessagePart::ToolCall(tool_call)]);
-    }
-
-    #[test]
-    fn test_message_with_tool_result() {
-        let message = Message::new(Role::Tool).with_tool_result(ToolResult::new("Sunny"));
-        assert_eq!(message.parts(), &[MessagePart::ToolResult(ToolResult::new("Sunny"))]);
-    }
-
-    #[test]
-    fn test_message_with_is_complete() {
-        let message = Message::text(Role::Assistant, "The answer is").with_is_complete(false);
-        assert!(!message.is_complete());
-        assert!(message.with_is_complete(true).is_complete());
-    }
-
-    #[test]
-    fn test_message_with_sampled_tokens() {
-        // Sampled tokens leave the parts as the caller set them.
-        let message = Message::text(Role::Assistant, "Hi").with_sampled_tokens(vec![72, 105, 256]);
-        assert_eq!(message.sampled_tokens(), Some([72, 105, 256].as_slice()));
-        assert_eq!(message.parts(), &[MessagePart::Content(ContentPart::Text("Hi".to_string()))]);
-    }
-
-    #[test]
-    fn test_message_role() {
-        assert_eq!(Message::new(Role::System).role(), Role::System);
-    }
-
-    #[test]
-    fn test_message_name() {
-        assert_eq!(Message::new(Role::Assistant).name(), None);
-        assert_eq!(Message::new(Role::Assistant).with_name("helper").name(), Some("helper"));
-    }
-
-    #[test]
-    fn test_message_parts() {
-        let message = Message::new(Role::Assistant).with_commentary("A").with_text("B").with_reasoning("C");
-        let expected_parts = [
-            MessagePart::Commentary("A".to_string()),
-            MessagePart::Content(ContentPart::Text("B".to_string())),
-            MessagePart::Reasoning("C".to_string()),
-        ];
-        assert_eq!(message.parts(), &expected_parts);
-    }
-
-    #[test]
-    fn test_message_content() {
-        let message = Message::new(Role::Assistant).with_text("A").with_commentary("B").with_text("C");
-        let expected_content = [ContentPart::Text("A".to_string()), ContentPart::Text("C".to_string())];
-        assert_eq!(message.content().cloned().collect::<Vec<_>>(), expected_content);
-    }
-
-    #[test]
-    fn test_message_string_content() {
-        // Templates can give a single text part different spacing from a scalar with the same text.
-        let scalar = Message::text(Role::System, "Hi");
-        let list = Message::new(Role::System).with_content_part(ContentPart::Text("Hi".to_string()));
-        assert_eq!(scalar.parts(), list.parts());
-        assert_eq!(scalar.string_content(), Some("Hi"));
-        assert_eq!(list.string_content(), None);
-        assert_eq!(scalar.clone().with_content_part(ContentPart::Text("!".to_string())).string_content(), None);
-        assert_eq!(scalar.with_text("!").string_content(), None);
-        assert_eq!(list.with_text("!").string_content(), None);
-        assert_eq!(Message::new(Role::Assistant).with_reasoning("Hm").with_text("").string_content(), Some(""));
-    }
-
-    #[test]
-    fn test_message_commentary() {
-        let message = Message::new(Role::Assistant).with_commentary("A").with_reasoning("B").with_commentary("C");
-        assert_eq!(message.commentary().collect::<Vec<_>>(), ["A", "C"]);
-    }
-
-    #[test]
-    fn test_message_reasoning() {
-        let message = Message::new(Role::Assistant).with_reasoning("A").with_text("B").with_reasoning("");
-        assert_eq!(message.reasoning().collect::<Vec<_>>(), ["A", ""]);
-    }
-
-    #[test]
-    fn test_message_tool_calls() {
-        let first = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
-        let second = ToolCall::new("g", JsonValue::Object(Vec::new())).unwrap();
-        let message = Message::new(Role::Assistant)
-            .with_tool_call(first.clone())
-            .with_text("A")
-            .with_tool_call(second.clone());
-        assert_eq!(message.tool_calls().collect::<Vec<_>>(), [&first, &second]);
-    }
-
-    #[test]
-    fn test_message_tool_results() {
-        let message = Message::new(Role::Tool)
-            .with_tool_result(ToolResult::new("A"))
-            .with_tool_result(ToolResult::new("B"));
-        assert_eq!(message.tool_results().collect::<Vec<_>>(), [&ToolResult::new("A"), &ToolResult::new("B")]);
-    }
-
-    #[test]
-    fn test_message_is_complete() {
-        // Sampled tokens do not determine whether the model continues the message.
-        let message = Message::new(Role::Assistant).with_sampled_tokens(vec![72]);
-        assert!(message.is_complete());
-        assert!(!message.with_is_complete(false).is_complete());
-    }
-
-    #[test]
-    fn test_message_sampled_tokens() {
-        let message = Message::new(Role::Assistant).with_sampled_tokens(Vec::new());
-        assert_eq!(message.sampled_tokens(), Some([].as_slice()));
-    }
-
-    #[test]
-    fn test_conversation_new() {
-        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
-        assert_eq!(conversation.messages(), &[Message::text(Role::User, "Hi")]);
-        assert_eq!(Conversation::new(Vec::new()), Conversation::default());
-    }
-
-    #[test]
-    fn test_conversation_with_message() {
-        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")])
-            .with_message(Message::text(Role::Assistant, "Hello"))
-            .with_message(Message::text(Role::User, "Bye"));
-        assert_eq!(
-            conversation.messages(),
-            &[
-                Message::text(Role::User, "Hi"),
-                Message::text(Role::Assistant, "Hello"),
-                Message::text(Role::User, "Bye"),
-            ],
-        );
-    }
-
-    #[test]
-    fn test_conversation_with_tool() {
-        let conversation = Conversation::default().with_tool(Tool::new("f")).with_tool(Tool::new("g"));
-        assert_eq!(conversation.tools(), &[Tool::new("f"), Tool::new("g")]);
-    }
-
-    #[test]
-    fn test_conversation_with_reasoning_effort() {
-        let conversation = Conversation::default()
-            .with_reasoning_effort(ReasoningEffort::Named("low".to_string()))
-            .with_reasoning_effort(ReasoningEffort::Value(0.5));
-        assert_eq!(conversation.reasoning_effort(), Some(&ReasoningEffort::Value(0.5)));
-    }
-
-    #[test]
-    fn test_conversation_messages() {
-        assert_eq!(Conversation::default().messages(), &[]);
-    }
-
-    #[test]
-    fn test_conversation_tools() {
-        assert_eq!(Conversation::default().tools(), &[]);
-    }
-
-    #[test]
-    fn test_conversation_reasoning_effort() {
-        assert_eq!(Conversation::default().reasoning_effort(), None);
-        let effort = ReasoningEffort::Named("low".to_string());
-        let conversation = Conversation::default().with_reasoning_effort(effort.clone());
-        assert_eq!(conversation.reasoning_effort(), Some(&effort));
-    }
-
-    #[test]
     fn test_rendered_conversation_new() {
         let rendered = RenderedConversation::new(vec![1, 2], vec![false, true]).unwrap();
         assert!(rendered.image_spans().is_empty());
@@ -3154,6 +2356,32 @@ mod tests {
             rendered.with_image_spans(vec![0..0, 0..1]),
             Err(RendererError::InvalidRenderedConversation { message })
                 if message == "expected a non-empty image span within `0..2`, got `0..0`",
+        ));
+    }
+
+    #[test]
+    fn test_rendered_conversation_with_image_groups() {
+        let rendered = RenderedConversation::new(vec![1; 8], vec![false; 8]).unwrap();
+        let grouped = rendered.clone().with_image_groups(vec![vec![0..2, 3..5], vec![6..7, 7..8]]).unwrap();
+        assert_eq!(grouped.image_spans(), &[0..2, 3..5, 6..7, 7..8]);
+        assert_eq!(grouped.image_groups().len(), 2);
+
+        // Replacing the spans resets the grouping, including for a list of contiguous images.
+        let spans = vec![0..2, 3..5];
+        let flat = grouped.with_image_spans(spans.clone()).unwrap();
+        assert_eq!(flat.image_groups().len(), 2);
+        let groups = spans.into_iter().map(|span| vec![span]).collect();
+        assert_eq!(rendered.clone().with_image_groups(groups), Ok(flat));
+        assert_eq!(
+            rendered.clone().with_image_groups(vec![Vec::new()]),
+            Err(RendererError::InvalidRenderedConversation {
+                message: "image 0 must have at least one span".to_string(),
+            }),
+        );
+        assert!(matches!(
+            rendered.with_image_groups(vec![vec![0..2, 3..5], vec![4..6, 7..8]]),
+            Err(RendererError::InvalidRenderedConversation { message })
+                if message == "expected a non-empty image span within `5..8`, got `4..6`",
         ));
     }
 
@@ -3206,6 +2434,16 @@ mod tests {
     fn test_rendered_conversation_image_spans() {
         let rendered = RenderedConversation::new(vec![7, 8, 9], vec![false; 3]).unwrap();
         assert_eq!(rendered.with_image_spans(vec![0..1, 1..3]).unwrap().image_spans(), &[0..1, 1..3]);
+    }
+
+    #[test]
+    fn test_rendered_conversation_image_groups() {
+        let rendered = RenderedConversation::new(vec![1; 10], vec![false; 10]).unwrap();
+        assert_eq!(rendered.image_groups().len(), 0);
+
+        let groups = vec![vec![0..1], vec![2..4, 5..7], vec![8..10]];
+        let rendered = rendered.with_image_groups(groups.clone()).unwrap();
+        assert!(rendered.image_groups().eq(groups));
     }
 
     #[test]
@@ -3340,7 +2578,10 @@ mod tests {
         rendering.end_fragment().unwrap();
         rendering.resume_turn();
         rendering.add_message(2);
-        assert_eq!(rendering.push_sampled_tokens(&[105, 257], &[257], 2, true), Ok(Some(257)));
+        assert_eq!(
+            rendering.push_recorded_response(&RecordedResponse::new(vec![105, 257]), &[257], 2, true),
+            Ok(Some(257))
+        );
         rendering.begin_region(Region::Setting);
         rendering.end_region();
         rendering.push_text("j", None);
@@ -3503,24 +2744,72 @@ mod tests {
     }
 
     #[test]
-    fn test_rendered_conversation_builder_push_sampled_tokens() {
+    fn test_rendered_conversation_builder_push_image_grid() {
+        let tokenizer = TestTokenizer::new(&[]);
+        let mut rendering = RenderedConversationBuilder::new(&tokenizer, 10);
+        rendering.set_supervised(true).unwrap();
+        rendering.push_media(MediaKind::Image, 1, 1, 0).unwrap();
+
+        // Check both the row width and the product before reserving any placeholders.
+        for (rows, columns, expected) in [
+            (1, 0, "image grids must have non-zero rows and columns"),
+            (0, 1, "image grids must have non-zero rows and columns"),
+            (1, usize::MAX, "the image grid token count overflows usize"),
+            (usize::MAX, 1, "the image grid token count overflows usize"),
+            (2, 4, "cannot append `10` tokens at position 1 for capacity `10`"),
+        ] {
+            assert_eq!(
+                rendering.push_image_grid([2, 3, 4], rows, columns, 0),
+                Err(RendererError::InvalidConversation { message: expected.to_string() }),
+            );
+        }
+
+        rendering.push_image_grid([2, 3, 4], 2, 3, 0).unwrap();
+        rendering.push_media(MediaKind::Image, 5, 1, 0).unwrap();
+        let rendered = rendering.finish().unwrap();
+        assert_eq!(rendered.tokens(), &[1, 2, 2, 2, 3, 2, 2, 2, 4, 5]);
+        assert_eq!(rendered.supervision(), &[false; 10]);
+        let spans = rendered.image_spans();
+        assert_eq!(spans, &[0..1, 1..4, 5..8, 9..10]);
+        assert!(rendered.image_groups().eq([&spans[..1], &spans[1..3], &spans[3..]]));
+
+        // Replacing the features of the middle image must leave the two row markers and neighboring images intact.
+        let mut tokens = rendered.tokens().to_vec();
+        let rows = rendered.image_groups().nth(1).unwrap();
+        for (position, feature) in rows.iter().cloned().flatten().zip(10..) {
+            tokens[position] = feature;
+        }
+        assert_eq!(tokens, [1, 10, 11, 12, 3, 13, 14, 15, 4, 5]);
+    }
+
+    #[test]
+    fn test_rendered_conversation_builder_push_recorded_response() {
         let tokenizer = TestTokenizer::new(&["</s>", "<eos>"]);
         let mut rendering = RenderedConversationBuilder::new(&tokenizer, 8);
         rendering.push_tokens(&[1]).unwrap();
 
         // The stop token that ends the sampled tokens is returned, and nothing if sampling ended before one.
-        assert_eq!(rendering.push_sampled_tokens(&[2, 257], &[256, 257], 1, true), Ok(Some(257)));
-        assert_eq!(rendering.push_sampled_tokens(&[256], &[256, 257], 3, true), Ok(Some(256)));
-        assert_eq!(rendering.push_sampled_tokens(&[3, 4], &[256, 257], 5, true), Ok(None));
+        assert_eq!(
+            rendering.push_recorded_response(&RecordedResponse::new(vec![2, 257]), &[256, 257], 1, true),
+            Ok(Some(257))
+        );
+        assert_eq!(
+            rendering.push_recorded_response(&RecordedResponse::new(vec![256]), &[256, 257], 3, true),
+            Ok(Some(256))
+        );
+        assert_eq!(
+            rendering.push_recorded_response(&RecordedResponse::new(vec![3, 4]), &[256, 257], 5, true),
+            Ok(None)
+        );
 
         // Empty tokens and a stop token before the last sampled token are rejected without changing the rendering.
         assert!(matches!(
-            rendering.push_sampled_tokens(&[], &[256, 257], 7, true),
+            rendering.push_recorded_response(&RecordedResponse::new(vec![]), &[256, 257], 7, true),
             Err(RendererError::InvalidConversation { message })
                 if message == "the sampled tokens of the `assistant` message at index 7 must not be empty",
         ));
         assert!(matches!(
-            rendering.push_sampled_tokens(&[256, 6], &[256, 257], 7, true),
+            rendering.push_recorded_response(&RecordedResponse::new(vec![256, 6]), &[256, 257], 7, true),
             Err(RendererError::InvalidConversation { message })
                 if message == "the sampled tokens of the `assistant` message at index 7 continue after the stop token \
                     `</s>` at position 0",
@@ -3528,19 +2817,19 @@ mod tests {
 
         // The model cannot continue after a stop token.
         assert!(matches!(
-            rendering.push_sampled_tokens(&[6, 256], &[256, 257], 7, false),
+            rendering.push_recorded_response(&RecordedResponse::new(vec![6, 256]), &[256, 257], 7, false),
             Err(RendererError::InvalidConversation { message })
                 if message == "the incomplete message at index 7 cannot end with the stop token `</s>`",
         ));
 
         // An unknown identifier is invalid even if a recognized stop token follows it.
         assert!(matches!(
-            rendering.push_sampled_tokens(&[999, 256], &[256, 257], 7, true),
+            rendering.push_recorded_response(&RecordedResponse::new(vec![999, 256]), &[256, 257], 7, true),
             Err(RendererError::InvalidConversation { message })
                 if message == "unknown sampled token `999` at position 0 of the `assistant` message at index 7",
         ));
         assert!(matches!(
-            rendering.push_sampled_tokens(&[5, 6, 256], &[256, 257], 7, true),
+            rendering.push_recorded_response(&RecordedResponse::new(vec![5, 6, 256]), &[256, 257], 7, true),
             Err(RendererError::InvalidConversation { message })
                 if message == "cannot append `3` tokens at position 6 for capacity `8`",
         ));
@@ -3587,88 +2876,11 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_messages() {
-        let tool_call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
-        let mut messages = vec![
-            Message::new(Role::System),
-            Message::text(Role::User, "Hi"),
-            Message::new(Role::Assistant)
-                .with_text("A")
-                .with_commentary("B")
-                .with_reasoning("C")
-                .with_tool_call(tool_call.clone()),
-            Message::new(Role::Tool).with_tool_result(ToolResult::new("D")),
-        ];
-        assert_eq!(validate_messages(&messages), Ok(()));
-
-        // Rendering the tokens is what rejects empty ones.
-        messages.push(Message::new(Role::Assistant).with_sampled_tokens(Vec::new()));
-        assert_eq!(validate_messages(&messages), Ok(()));
-
-        let result = ToolResult::new("A");
-        let cases = [
-            (Message::text(Role::Tool, "A"), "the `tool` message at index 1 cannot have content outside a tool result"),
-            (Message::new(Role::System).with_commentary("A"), "the `system` message at index 1 cannot have commentary"),
-            (Message::new(Role::User).with_reasoning("A"), "the `user` message at index 1 cannot have reasoning"),
-            (
-                Message::new(Role::Tool).with_tool_call(tool_call),
-                "the `tool` message at index 1 cannot have tool calls",
-            ),
-            (
-                Message::new(Role::Assistant).with_tool_result(result.clone()),
-                "the `assistant` message at index 1 cannot have tool results",
-            ),
-            (
-                Message::new(Role::User).with_sampled_tokens(vec![1]),
-                "the `user` message at index 1 cannot have sampled tokens",
-            ),
-            (Message::new(Role::Tool), "the `tool` message at index 1 must have tool results"),
-            (
-                Message::new(Role::Tool).with_name("f").with_tool_result(result),
-                "the `tool` message at index 1 cannot have a name, because each tool result has its own",
-            ),
-        ];
-        for (message, expected) in cases {
-            assert!(matches!(
-                validate_messages(&[Message::text(Role::User, "Hi"), message]),
-                Err(RendererError::InvalidConversation { message }) if message == expected,
-            ));
-        }
-    }
-
-    #[test]
-    fn test_validate_messages_incomplete() {
-        let user = Message::text(Role::User, "Hi");
-        let incomplete = Message::text(Role::Assistant, "A").with_is_complete(false);
-        assert_eq!(validate_messages(&[user.clone(), incomplete.clone()]), Ok(()));
-        let sampled = Message::new(Role::Assistant).with_sampled_tokens(vec![1]).with_is_complete(false);
-        assert_eq!(validate_messages(&[user.clone(), sampled]), Ok(()));
-
-        let cases = [
-            (vec![user.clone(), user.clone().with_is_complete(false)], 1),
-            (vec![incomplete.clone(), user.clone()], 0),
-            (vec![user, Message::new(Role::Assistant).with_is_complete(false)], 1),
-        ];
-        for (messages, index) in cases {
-            let expected = format!(
-                "the incomplete message at index {index} must be the last one, come from the assistant, and have parts \
-                or sampled tokens",
-            );
-            assert!(matches!(
-                validate_messages(&messages),
-                Err(RendererError::InvalidConversation { message }) if message == expected,
-            ));
-        }
-    }
-
-    #[test]
     fn test_require_text() {
         assert_eq!(require_text(&ContentPart::Text("A".to_string()), "Test"), Ok("A"));
-        for content in [
-            ContentPart::Image { token_count: 1 },
-            ContentPart::Audio { token_count: 1 },
-            ContentPart::Video { token_count: 1, timestamps: vec![0] },
-        ] {
+        for content in
+            [ContentPart::Image { token_count: 1 }, ContentPart::Audio { token_count: 1 }, ContentPart::video(1, [0])]
+        {
             assert!(matches!(
                 require_text(&content, "Test"),
                 Err(RendererError::InvalidConversation { message })

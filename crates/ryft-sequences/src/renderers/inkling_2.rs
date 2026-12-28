@@ -4,15 +4,17 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::slice::from_ref;
 
+use crate::renderers::conversations::{
+    ContentPart, Conversation, Message, MessagePart, ReasoningEffort, Role, Tool, ToolCall, ToolResult,
+};
 use crate::renderers::json::{JsonError, JsonFormat, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
     ResponseBuilder, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, malformed, unexpected_marker,
 };
 use crate::renderers::{
-    AnnotatedConversation, ContentPart, Conversation, EncodedFragment, MediaKind, Message, MessagePart, Messages,
-    ReasoningEffort, Region, RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool,
-    ToolCall, ToolResult, content_output, special_token, unsupported, validate_messages,
+    AnnotatedConversation, EncodedFragment, MediaKind, Messages, Region, RenderedConversation,
+    RenderedConversationBuilder, Renderer, RendererError, content_output, special_token, unsupported,
 };
 use crate::{AlignedOutput, TokenId, Tokenizer, Tokens};
 
@@ -38,12 +40,14 @@ pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
 ///   - If the conversation declares tools, it starts with the block `<|message_system|>tool_declare<|content_xml|>`
 ///     whose payload is the JSON array of the tool specifications (i.e., objects with the keys `description`, `name`,
 ///     `parameters`, and `type`), serialized compactly with all object keys sorted. The template uses `{}` for a
-///     parameter schema that Jinja treats as false and `function` for an empty tool type.
+///     parameter schema that Jinja treats as false and `function` for an empty tool type. It omits return schemas
+///     and deferral flags. The renderer rejects namespaces.
 ///   - The block `<|message_system|><|content_text|>Thinking effort level: {effort}<|end_message|>` immediately
 ///     precedes the first message that is not a system message, or ends the conversation if there is no such message.
 ///     The effort is `0.9` by default, and the named efforts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and
 ///     `max` are `0`, `0.1`, `0.2`, `0.7`, `0.9`, `0.99`, and `0.99`, respectively. Numeric efforts must be within
 ///     `[0.0, 0.99]` and are spelled like Python floats, except that zero is spelled `0`.
+///   - The template rejects developer messages because there is no role token for them.
 ///   - Each part of a message has its own blocks, in the order of the parts. A block header contains the role token
 ///     and, for tool results and named assistant messages, the author name. When a tool result has a missing or empty
 ///     name, the template looks up its non-empty call identifier and concatenates the function names of all matching
@@ -146,15 +150,16 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
     ) -> Result<(), RendererError> {
         let special_tokens = &self.special_tokens;
         let effort = format_thinking_effort(conversation.reasoning_effort())?;
+        conversation.validate()?;
         let messages = conversation.messages();
-        validate_messages(messages)?;
 
         if !conversation.tools().is_empty() {
             rendering.push_text("tool_declare", None);
             let author = rendering.encode_fragment()?;
             self.render_header(rendering, special_tokens.message_system, &author, special_tokens.content_xml)?;
             rendering.push_text("[", None);
-            for (tool_index, tool) in conversation.tools().iter().enumerate() {
+            for (tool_index, declaration) in conversation.tools().iter().enumerate() {
+                let tool = declaration.function("Inkling 2")?;
                 if tool_index > 0 {
                     rendering.push_text(",", None);
                 }
@@ -170,6 +175,9 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
         let stop_token = special_tokens.content_model_end_sampling;
         let tool_authors = tool_authors(messages);
         for (index, message) in messages.iter().enumerate() {
+            if message.role() == Role::Developer {
+                return Err(unsupported("Inkling 2", "developer messages"));
+            }
             if !effort_rendered && message.role() != Role::System {
                 self.render_effort(rendering, &effort)?;
                 effort_rendered = true;
@@ -188,13 +196,13 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
 
             rendering.begin_turn();
             rendering.add_message(index);
-            match message.sampled_tokens() {
-                Some(tokens) => {
+            match message.recorded_response() {
+                Some(response) => {
                     // A response that sampling left unfinished gets its end as context before a later message.
                     let stop =
-                        rendering.push_sampled_tokens(tokens, self.stop_tokens(), index, message.is_complete())?;
+                        rendering.push_recorded_response(response, self.stop_tokens(), index, message.is_complete())?;
                     if stop.is_none() && index + 1 < messages.len() {
-                        if tokens.last() != Some(&special_tokens.end_message) {
+                        if response.sampled_tokens().last() != Some(&special_tokens.end_message) {
                             rendering.push_tokens(&[special_tokens.end_message])?;
                         }
                         rendering.push_tokens(&[stop_token])?;
@@ -327,6 +335,7 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
         let special_tokens = &self.special_tokens;
         let role_token = match role {
             Role::System => special_tokens.message_system,
+            Role::Developer => unreachable!("developer messages are rejected before rendering their parts"),
             Role::User => special_tokens.message_user,
             Role::Assistant => special_tokens.message_model,
             Role::Tool => special_tokens.message_tool,
@@ -350,6 +359,7 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
                 self.render_header(rendering, role_token, author, special_tokens.content_image)?;
                 rendering.push_media(MediaKind::Image, special_tokens.image_placeholder, *token_count, index)
             }
+            ContentPart::ImageGrid { .. } => Err(unsupported("Inkling 2", "image grids")),
             ContentPart::Audio { .. } | ContentPart::Video { .. } => Err(RendererError::InvalidConversation {
                 message: "the Inkling 2 format accepts only text and images".to_string(),
             }),
@@ -730,6 +740,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::renderers::Turn;
+    use crate::renderers::conversations::ToolNamespace;
     use crate::renderers::responses::ResponseEvent;
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
@@ -939,7 +950,12 @@ mod tests {
         // The template replaces every false-valued schema with an empty object, even the Boolean schema `false`.
         let conversation = Conversation::default()
             .with_tool(Tool::new("f").with_type("").with_parameters(JsonValue::Null))
-            .with_tool(Tool::new("g").with_parameters(JsonValue::Boolean(false)));
+            .with_tool(
+                Tool::new("g")
+                    .with_parameters(JsonValue::Boolean(false))
+                    .with_return_schema(object(vec![]))
+                    .with_defer_loading(true),
+            );
         assert_eq!(
             renderer().render(&conversation),
             rendered(
@@ -1257,6 +1273,23 @@ mod tests {
 
     #[test]
     fn test_inkling_2_renderer_render_errors() {
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")])
+            .with_tool(ToolNamespace::new("files").with_tool(Tool::new("read")));
+        assert_eq!(
+            renderer().render(&conversation),
+            Err(RendererError::InvalidConversation {
+                message: "the Inkling 2 format has no tool namespaces".to_string(),
+            }),
+        );
+
+        for message in [Message::new(Role::Developer), Message::text(Role::Developer, "A")] {
+            assert!(matches!(
+                renderer().render(&Conversation::new(vec![message])),
+                Err(RendererError::InvalidConversation { message })
+                    if message == "the Inkling 2 format has no developer messages",
+            ));
+        }
+
         // Images belong to user and tool messages.
         let message = Message::new(Role::Assistant).with_content_part(ContentPart::Image { token_count: 1 });
         assert!(matches!(
@@ -1271,6 +1304,9 @@ mod tests {
                 if message == "images are only supported in `user` and `tool` messages, not in `system` messages",
         ));
 
+        let message = Message::new(Role::User).with_content_part(ContentPart::ImageGrid { rows: 2, columns: 3 });
+        assert_eq!(renderer().render(&Conversation::new(vec![message])), Err(unsupported("Inkling 2", "image grids")),);
+
         // Audio and video are unsupported even for the roles that can send images.
         let message = Message::new(Role::User).with_content_part(ContentPart::Audio { token_count: 1 });
         assert!(matches!(
@@ -1278,7 +1314,7 @@ mod tests {
             Err(RendererError::InvalidConversation { message })
                 if message == "the Inkling 2 format accepts only text and images",
         ));
-        let video = ContentPart::Video { token_count: 1, timestamps: vec![0] };
+        let video = ContentPart::video(1, [0]);
         let message = Message::new(Role::Tool).with_tool_result(ToolResult::new(vec![video]));
         assert!(matches!(
             renderer().render(&Conversation::new(vec![message])),

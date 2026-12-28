@@ -75,7 +75,8 @@ use std::collections::HashMap;
 use std::mem::{replace, take};
 use std::ops::Range;
 
-use crate::renderers::{ContentPart, Message, MessagePart, Region, RendererError, Role, ToolCall, is_special_token};
+use crate::renderers::conversations::{ContentPart, Message, MessagePart, ToolCall};
+use crate::renderers::{Region, RendererError, is_special_token};
 use crate::{Annotations, SpecialTokenDecoding, StreamingProcessor, TokenId, Tokenizer, TokenizerError, Tokens};
 
 // TODO(eaplatanios): Review this module.
@@ -201,8 +202,8 @@ pub struct ResponseBuilder {
     /// Events that the parser has not returned yet.
     events: Vec<ResponseEvent>,
 
-    /// Message with the finished parts.
-    message: Message,
+    /// Finished parts in the order in which the model produced them.
+    parts: Vec<MessagePart>,
 
     /// Ranges of the finished parts, which exclude the start of the response that comes from the prompt.
     regions: Vec<(Range<usize>, Region)>,
@@ -228,7 +229,7 @@ impl ResponseBuilder {
     fn new() -> Self {
         Self {
             events: Vec::new(),
-            message: Message::new(Role::Assistant),
+            parts: Vec::new(),
             regions: Vec::new(),
             continued_length: 0,
             open_part: None,
@@ -333,21 +334,20 @@ impl ResponseBuilder {
 
     /// Adds `part`, which ends at the position `end`, to the message.
     fn push_part(&mut self, part: MessagePart, end: usize) {
-        let region = Region::Part { message: 0, part: self.message.parts.len() };
+        let region = Region::Part { message: 0, part: self.parts.len() };
         let range = self.part_start.saturating_sub(self.continued_length)..end.saturating_sub(self.continued_length);
         if !range.is_empty() {
             self.regions.push((range, region));
         }
         self.open_part = None;
-        self.message.parts.push(part.clone());
+        self.parts.push(part.clone());
         self.events.push(ResponseEvent::PartEnd { part });
     }
 
     /// Ends the response with a message that is complete if `is_complete` is `true`.
     fn end(&mut self, is_complete: bool) {
         self.is_ended = true;
-        let message = replace(&mut self.message, Message::new(Role::Assistant));
-        let message = message.into_parsed().with_is_complete(is_complete);
+        let message = Message::from_parsed_parts(take(&mut self.parts), is_complete);
         self.events.push(ResponseEvent::End { message });
     }
 
@@ -742,6 +742,7 @@ pub(super) fn unexpected_marker(position: usize) -> RendererError {
 mod tests {
     use pretty_assertions::assert_eq;
 
+    use crate::renderers::conversations::Role;
     use crate::renderers::json::JsonValue;
     use crate::renderers::mistral_5::Mistral5ResponseFormat;
     use crate::renderers::tests::{TestTokenizer, final_message, parse_chunks, tokens};
@@ -903,8 +904,14 @@ mod tests {
         builder.start_part(ResponsePartKind::Text, 0);
         builder.push_text("A");
         builder.end_part(1);
+
+        // The final message keeps the parts whose events the parser has already returned.
+        builder.events.clear();
+        builder.start_part(ResponsePartKind::Text, 1);
+        builder.push_text("B");
+        builder.end_part(2);
         builder.end_response();
-        assert_eq!(final_message(&builder.events), Message::text(Role::Assistant, "A"));
+        assert_eq!(final_message(&builder.events), Message::text(Role::Assistant, "A").with_text("B"));
     }
 
     #[test]

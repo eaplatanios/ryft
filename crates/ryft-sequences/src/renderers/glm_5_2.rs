@@ -4,15 +4,17 @@ use std::borrow::Cow;
 use std::mem::take;
 use std::ops::Range;
 
+use crate::renderers::conversations::{
+    ContentPart, Conversation, Message, MessagePart, ReasoningEffort, Role, Tool, ToolCall, ToolDeclaration,
+};
 use crate::renderers::json::{JsonError, JsonFormat, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
     ResponseBuilder, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, malformed, unexpected_marker,
 };
 use crate::renderers::{
-    AnnotatedConversation, ContentPart, Conversation, Message, MessagePart, Messages, ReasoningEffort, Region,
-    RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall, content_output,
-    require_text, special_token, unsupported, validate_messages,
+    AnnotatedConversation, Messages, Region, RenderedConversation, RenderedConversationBuilder, Renderer,
+    RendererError, content_output, require_text, special_token, unsupported,
 };
 use crate::{AlignedOutput, Annotations, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, Tokens};
 
@@ -84,9 +86,12 @@ const TOOL_CALL_EXAMPLE: &str = concat!(
 ///
 ///   - The reasoning effort is `max` by default. The only other level is `high`, and `none` disables thinking, which
 ///     omits this turn. The renderer rejects all other efforts, which the template would treat like `max`.
-///   - The tool declarations have one line per tool with a JSON object with the keys `name`, `description` and
-///     `parameters`, spelled with [`JsonFormat::Spaced`]. The template omits the type of a tool.
-///   - System and user messages consist of their text.
+///   - The tool declarations have one JSON object per line with the keys `name`, `description`, `parameters` and,
+///     for a [return schema](Tool::with_return_schema), `response`, spelled with [`JsonFormat::Spaced`]. The template
+///     omits the type of a tool and skips deferred functions, retaining the tools block even if every function is
+///     deferred. The renderer rejects namespaces.
+///   - System and user messages consist of their text. The renderer rejects developer messages, which the template
+///     would silently omit.
 ///   - An assistant message has its reasoning between `<think>` and `</think>`, which are also there if it has none.
 ///     The template trims the text at both ends but not the reasoning. An argument of a tool call that is a string is
 ///     written as it is, and every other value is written as JSON with [`JsonFormat::Spaced`].
@@ -251,7 +256,7 @@ impl<T: Tokenizer> Glm5_2Renderer<T> {
         let text = self.tokenizer.decode(&prompt[start..end], SpecialTokenDecoding::Keep)?;
         let declarations = text.strip_prefix(TOOLS_START).unwrap_or_default().lines();
         let parse_tool = |line: &str| {
-            let tool = JsonValue::parse(line).ok()?;
+            let tool = JsonValue::parse_envelope(line).ok()?;
             let JsonValue::String(name) = tool.get("name")? else { return None };
             Some(Tool::new(name).with_parameters(tool.get("parameters")?.clone()))
         };
@@ -280,8 +285,8 @@ impl<T: Tokenizer> Glm5_2Renderer<T> {
         };
         let thinking = effort.is_some();
 
+        conversation.validate()?;
         let messages = conversation.messages();
-        validate_messages(messages)?;
 
         rendering.push_tokens(&[special_tokens.mask, special_tokens.sequence_start])?;
         if let Some(effort) = effort {
@@ -320,6 +325,7 @@ impl<T: Tokenizer> Glm5_2Renderer<T> {
 
             let role = match message.role() {
                 Role::System => special_tokens.system,
+                Role::Developer => return Err(unsupported("GLM 5.2", "developer messages")),
                 Role::User => special_tokens.user,
                 Role::Assistant => special_tokens.assistant,
                 Role::Tool => special_tokens.observation,
@@ -337,14 +343,19 @@ impl<T: Tokenizer> Glm5_2Renderer<T> {
                     }
                     TurnState::Closed
                 }
-                Role::Assistant => match message.sampled_tokens() {
-                    Some(tokens) => {
+                Role::Developer => unreachable!("developer messages have no role token"),
+                Role::Assistant => match message.recorded_response() {
+                    Some(response) => {
                         self.render_think_prefix(rendering, thinking)?;
-                        let stop_token =
-                            rendering.push_sampled_tokens(tokens, &self.stop_tokens, index, message.is_complete())?;
+                        let stop_token = rendering.push_recorded_response(
+                            response,
+                            &self.stop_tokens,
+                            index,
+                            message.is_complete(),
+                        )?;
 
                         // Before a later message, close an unfinished thought with unsupervised context.
-                        let in_thought = thinking && !tokens.contains(&special_tokens.think_end);
+                        let in_thought = thinking && !response.tokens().contains(&special_tokens.think_end);
                         if in_thought && stop_token.is_none() && index + 1 < messages.len() {
                             rendering.push_tokens(&[special_tokens.think_end])?;
                         }
@@ -438,10 +449,15 @@ impl<T: Tokenizer> Glm5_2Renderer<T> {
     fn render_tools(
         &self,
         rendering: &mut RenderedConversationBuilder<'_, T>,
-        tools: &[Tool],
+        tools: &[ToolDeclaration],
     ) -> Result<(), RendererError> {
         rendering.push_text(TOOLS_START, None);
-        for (index, tool) in tools.iter().enumerate() {
+        for (index, declaration) in tools.iter().enumerate() {
+            let tool = declaration.function("GLM 5.2")?;
+            if tool.defer_loading() == Some(true) {
+                continue;
+            }
+
             rendering.begin_region(Region::ToolDeclaration { tool: index });
             rendering.push_text(&format_tool(tool)?, None);
             rendering.end_region();
@@ -870,7 +886,7 @@ fn is_visible_text(part: &MessagePart) -> bool {
     matches!(part, MessagePart::Content(ContentPart::Text(text)) if !text.trim().is_empty())
 }
 
-/// Formats the declaration of `tool`, preserving the key order in the parameter schema.
+/// Formats the declaration of `tool`, preserving the key order in each schema.
 fn format_tool(tool: &Tool) -> Result<String, JsonError> {
     let mut json = String::from(r#"{"name": "#);
     write_string(tool.name(), &mut json);
@@ -878,6 +894,10 @@ fn format_tool(tool: &Tool) -> Result<String, JsonError> {
     write_string(tool.description(), &mut json);
     json.push_str(r#", "parameters": "#);
     tool.parameters().write_json(JsonFormat::Spaced, &mut json)?;
+    if let Some(schema) = tool.return_schema() {
+        json.push_str(r#", "response": "#);
+        schema.write_json(JsonFormat::Spaced, &mut json)?;
+    }
     json.push('}');
     Ok(json)
 }
@@ -929,13 +949,14 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
+    use crate::renderers::Turn;
+    use crate::renderers::conversations::{RecordedResponse, ToolNamespace, ToolResult};
     use crate::renderers::responses::{ResponseEvent, ResponseTextParser};
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
         assert_response_regions, assert_resumed, assert_sampled_response, assert_streamed, final_message, object,
         rendered, supervised_tokens, tokens,
     };
-    use crate::renderers::{ToolResult, Turn};
     use crate::{HuggingFaceTokenizer, StreamingProcessor, TokenizerError};
 
     use super::*;
@@ -1346,6 +1367,28 @@ mod tests {
     }
 
     #[test]
+    fn test_glm_5_2_renderer_render_recorded_response_unfinished() {
+        let renderer = renderer();
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        let base = renderer.render_prompt(&conversation).unwrap();
+        let prefix = Message::text(Role::Assistant, "A").with_is_complete(false);
+        let prompt = renderer.render_prompt(&conversation.clone().with_message(prefix)).unwrap();
+
+        // Only the authored prefix closes the thought. The next user turn must not close it again.
+        let sampled = tokens(renderer.tokenizer(), "B");
+        let recording = RecordedResponse::from_prompts(&base, &prompt, sampled.clone()).unwrap();
+        let conversation = conversation
+            .with_message(Message::new(Role::Assistant).with_recorded_response(recording))
+            .with_message(Message::text(Role::User, "Go on"));
+        let rendered = renderer.render(&conversation).unwrap();
+        assert_sampled_response(&rendered, &prompt, &sampled, 0);
+        assert_eq!(
+            &rendered.tokens()[rendered.sampled_spans()[0].end..],
+            tokens(renderer.tokenizer(), "<|user|>Go on"),
+        );
+    }
+
+    #[test]
     fn test_glm_5_2_renderer_render_sampled_tokens_unfinished() {
         let renderer = renderer();
         let tokenizer = renderer.tokenizer();
@@ -1451,12 +1494,24 @@ mod tests {
     #[test]
     fn test_glm_5_2_renderer_render_errors() {
         let renderer = renderer();
+        let namespace = ToolNamespace::new("files").with_tool(Tool::new("read"));
+        assert_eq!(
+            renderer.render(&Conversation::default().with_tool(namespace)),
+            Err(unsupported("GLM 5.2", "tool namespaces")),
+        );
+
         let assistant = Message::new(Role::Assistant);
         let call = ToolCall::new("f", object(vec![])).unwrap();
         let infinity = object(vec![("x", JsonValue::Float(f64::INFINITY))]);
         for (message, expected) in [
+            (Message::new(Role::Developer), "the GLM 5.2 format has no developer messages"),
+            (Message::text(Role::Developer, "A"), "the GLM 5.2 format has no developer messages"),
             (
                 Message::text(Role::User, "A").with_content_part(ContentPart::Image { token_count: 1 }),
+                "the GLM 5.2 renderer accepts only text",
+            ),
+            (
+                Message::new(Role::User).with_content_part(ContentPart::ImageGrid { rows: 2, columns: 3 }),
                 "the GLM 5.2 renderer accepts only text",
             ),
             (
@@ -1464,10 +1519,7 @@ mod tests {
                 "the GLM 5.2 renderer accepts only text",
             ),
             (
-                Message::new(Role::Tool).with_tool_result(ToolResult::new(vec![ContentPart::Video {
-                    token_count: 1,
-                    timestamps: vec![0],
-                }])),
+                Message::new(Role::Tool).with_tool_result(ToolResult::new(vec![ContentPart::video(1, [0])])),
                 "the GLM 5.2 renderer accepts only text",
             ),
             (Message::text(Role::User, "A").with_reasoning("B"), "the `user` message at index 0 cannot have reasoning"),
@@ -1578,12 +1630,13 @@ mod tests {
             Message::text(Role::Assistant, "E"),
         ])
         .with_tool(Tool::new("f"))
-        .with_tool(Tool::new("g"));
+        .with_tool(Tool::new("hidden").with_defer_loading(true))
+        .with_tool(Tool::new("g").with_defer_loading(false).with_return_schema(object(vec![])));
         let aligned = renderer.render_with_alignment(&conversation).unwrap();
         assert_eq!(aligned.output().rendered(), &renderer.render(&conversation).unwrap());
 
         let f = r#"{"name": "f", "description": "", "parameters": {}}"#;
-        let g = r#"{"name": "g", "description": "", "parameters": {}}"#;
+        let g = r#"{"name": "g", "description": "", "parameters": {}, "response": {}}"#;
         let tools = format!("<|system|>{TOOLS_START}{f}\n{g}\n{TOOLS_END}{TOOL_CALL_EXAMPLE}");
         assert_origins(
             renderer.tokenizer(),
@@ -1648,7 +1701,7 @@ mod tests {
             &[
                 ("<|system|>Reasoning Effort: Max", Region::Setting),
                 (f, Region::ToolDeclaration { tool: 0 }),
-                (g, Region::ToolDeclaration { tool: 1 }),
+                (g, Region::ToolDeclaration { tool: 2 }),
                 ("a", Region::Part { message: 0, part: 0 }),
                 ("b", Region::Part { message: 0, part: 1 }),
                 ("Hi", Region::Part { message: 1, part: 0 }),
@@ -1755,6 +1808,35 @@ mod tests {
     #[ignore = "requires a GLM 5.2 tokenizer in `RYFT_GLM_5_2_RELEASE_DIRECTORY`"]
     fn test_glm_5_2_renderer_render_prompt_release_parity() {
         let renderer = release_renderer();
+        // At revision `cf457fa734ab`, deferral removes the entire declaration but leaves the tools block in place.
+        let tool = Tool::new("weather")
+            .with_description("Look up the weather.")
+            .with_parameters(JsonValue::parse(r#"{"type":"object"}"#).unwrap())
+            .with_return_schema(
+                JsonValue::parse(r#"{"type":"object","description":"Weather at the requested city."}"#).unwrap(),
+            );
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        let start: &[TokenId] = &[
+            154822, 154824, 154826, 25062, 287, 29905, 371, 25, 7487, 154826, 198, 2, 13843, 271, 2610, 1231, 1618,
+            825, 476, 803, 5746, 311, 7789, 448, 279, 1196, 3239, 382, 2610, 525, 3897, 448, 729, 32479, 2878, 366,
+            15906, 1472, 15906, 29, 11868, 9488, 510, 27, 15906, 397,
+        ];
+        let declaration: &[TokenId] = &[
+            4913, 606, 788, 330, 15194, 497, 330, 4684, 788, 330, 10375, 705, 279, 9101, 10460, 330, 13777, 788, 5212,
+            1313, 788, 330, 1700, 14335, 330, 2322, 788, 5212, 1313, 788, 330, 1700, 497, 330, 4684, 788, 330, 28876,
+            518, 279, 11218, 3283, 1189, 11243,
+        ];
+        let end: &[TokenId] = &[
+            522, 15906, 1339, 2461, 1817, 729, 1618, 11, 2550, 279, 729, 829, 323, 5977, 2878, 279, 2701, 11868, 3561,
+            510, 154843, 90, 1688, 11489, 92, 154847, 90, 858, 16159, 12, 16, 92, 154848, 154849, 90, 858, 19048, 12,
+            16, 92, 154850, 154847, 90, 858, 16159, 12, 17, 92, 154848, 154849, 90, 858, 19048, 12, 17, 92, 154850,
+            1112, 154844, 154827, 13041, 154828, 154841,
+        ];
+        let prompt = renderer.render_prompt(&conversation.clone().with_tool(tool.clone())).unwrap();
+        assert_eq!(prompt.tokens(), [start, declaration, end].concat());
+        let prompt = renderer.render_prompt(&conversation.with_tool(tool.with_defer_loading(true))).unwrap();
+        assert_eq!(prompt.tokens(), [start, end].concat());
+
         let conversation = Conversation::new(vec![Message::text(Role::User, " Paris? ")]);
         let prompt = renderer.render_prompt(&conversation).unwrap();
         assert_eq!(
@@ -1956,17 +2038,26 @@ mod tests {
                 .with_tool_call(ToolCall::new("f", object(vec![("city", three)])).unwrap())
         };
 
-        // Only the schema of the called tool in the prompt shows that the city is a string.
+        // Only the parameters of the called tool show that the city is a string. Its return type can differ.
+        let schema = JsonValue::parse(r#"{"type":"object","properties":{"city":{"type":"integer"}}}"#).unwrap();
+        let weather = weather_tool().with_return_schema(schema);
         for (effort, response) in [("max", response.as_slice()), ("none", &response[1..])] {
             let effort = ReasoningEffort::Named(effort.to_string());
             let conversation = conversation.clone().with_reasoning_effort(effort);
             let prompt = renderer.render_prompt(&conversation).unwrap();
             let (parsed, _) = renderer.response_parser(&prompt).unwrap().parse(response).unwrap();
             assert_eq!(parsed, message(JsonValue::Integer(3)));
-            let prompt = renderer.render_prompt(&conversation.with_tool(weather_tool())).unwrap();
+            let prompt = renderer.render_prompt(&conversation.with_tool(weather.clone())).unwrap();
             let (parsed, _) = renderer.response_parser(&prompt).unwrap().parse(response).unwrap();
             assert_eq!(parsed, message(JsonValue::String("3".to_string())));
         }
+
+        // The surrounding declaration adds one level to a return schema at the JSON nesting limit.
+        let nested = format!("{}{}", "[".repeat(127), "]".repeat(127));
+        let schema = JsonValue::parse(&format!(r#"{{"type":"array","examples":{nested}}}"#)).unwrap();
+        let prompt = renderer.render_prompt(&conversation.with_tool(weather.with_return_schema(schema))).unwrap();
+        let (parsed, _) = renderer.response_parser(&prompt).unwrap().parse(&response).unwrap();
+        assert_eq!(parsed, message(JsonValue::String("3".to_string())));
 
         // Neither an earlier call nor text with the same words declares a tool.
         let declaration = format!("{TOOLS_START}{}\n{TOOLS_END}", format_tool(&weather_tool()).unwrap());

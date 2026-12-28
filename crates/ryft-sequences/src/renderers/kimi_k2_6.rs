@@ -4,16 +4,18 @@ use std::mem::take;
 use std::ops::Range;
 use std::slice::from_ref;
 
+use crate::renderers::conversations::{
+    ContentPart, Conversation, Message, MessagePart, ReasoningEffort, Role, Tool, ToolCall, ToolDeclaration, ToolResult,
+};
 use crate::renderers::json::{JsonError, JsonFormat, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
     ResponseBuilder, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, malformed, unexpected_marker,
 };
-use crate::renderers::typescript::format_declarations;
+use crate::renderers::typescript::format_declaration;
 use crate::renderers::{
-    AnnotatedConversation, ContentPart, Conversation, MediaKind, Message, MessagePart, Messages, ReasoningEffort,
-    Region, RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall,
-    ToolResult, content_output, special_token, unsupported, validate_messages,
+    AnnotatedConversation, MediaKind, Messages, Region, RenderedConversation, RenderedConversationBuilder, Renderer,
+    RendererError, content_output, special_token, unsupported,
 };
 use crate::{AlignedOutput, Annotations, TokenId, Tokenizer, Tokens};
 
@@ -50,12 +52,16 @@ pub const SPECIAL_TOKENS: &[&str] = &[
 ///   - If the conversation declares tools, it starts with the block `<|im_system|>tool_declare<|im_middle|>`, whose
 ///     content describes the tools as explained [below](#tool-declarations).
 ///   - The name in a block is the name of its message. Without a name or with an empty one, it is the role.
-///   - The content of a system or user message consists of its text and images. An image is `<|media_begin|>image`,
-///     `<|media_content|>`, `token_count` `<|media_pad|>` placeholder tokens, `<|media_end|>` and a line break.
+///   - System and developer messages both start with `<|im_system|>`. Their content and that of user messages consists
+///     of text and images. An image is `<|media_begin|>image`, `<|media_content|>`, `token_count` `<|media_pad|>`
+///     placeholder tokens, `<|media_end|>` and a line break.
 ///   - The content of an assistant message is `<think>` reasoning `</think>`, text, and `<|tool_calls_section_begin|>`
 ///     calls `<|tool_calls_section_end|>` if it has tool calls. The two tokens around the reasoning are present even if
 ///     there is none. Each call is `<|tool_call_begin|>` identifier `<|tool_call_argument_begin|>` arguments
-///     `<|tool_call_end|>`, with the arguments in [`JsonFormat::Spaced`].
+///     `<|tool_call_end|>`. Calls built with [`ToolCall::from_json`] retain the exact argument string, including
+///     whitespace. Calls built with [`ToolCall::new`] use [`JsonFormat::Spaced`]. Both forms encode the arguments
+///     as literal text. Tokenizing the entire template with special tokens enabled can interpret a string such as
+///     `"<|tool_call_end|>"` inside the arguments as the end of the call.
 ///   - Each result in a tool message has its own block. The role token is `<|im_system|>`, the name is that of the
 ///     [result](ToolResult::with_name) or `tool`, and the content is `## Return of ` identifier, a line break, and the
 ///     text and images of the result.
@@ -111,7 +117,10 @@ pub const SPECIAL_TOKENS: &[&str] = &[
 /// [`JsonFormat::SortedCompact`]. The renderer does the same. It also uses JSON if an `enum` contains arrays or
 /// objects, which the release writes in the syntax of Python.
 ///
-/// The TypeScript form omits tools whose type is not `function`, so the renderer rejects them.
+/// The TypeScript form always declares the return type as `any` and ignores deferred loading. The JSON form
+/// retains the [return schema](Tool::return_schema) as `function.response` and the [loading
+/// flag](Tool::defer_loading) as `function.defer_loading` when supplied. The TypeScript form omits namespaces and
+/// tools whose type is not `function`, so the renderer rejects them in both forms.
 ///
 /// # Tool Call Identifiers
 ///
@@ -151,7 +160,8 @@ pub const SPECIAL_TOKENS: &[&str] = &[
 /// The prompt opens the thought if thinking is enabled, so use [`Renderer::response_parser`] with the prompt to parse a
 /// response. Without the prompt, [`Renderer::parse`] recognizes reasoning by its `</think>` and treats an unfinished
 /// thought as text. An empty thought is not a part. Text and an optional section with tool calls follow the thought.
-/// The identifier of each call must have the form above, and its arguments must be a JSON object.
+/// The identifier of each call must have the form above, and its arguments must be a JSON object. Parsing returns
+/// structured arguments. Keep the [recording](Message::with_recorded_response) to replay the original tokens.
 ///
 /// # Tokenizer
 ///
@@ -256,7 +266,7 @@ impl<T: Tokenizer> KimiK2_6Renderer<T> {
         };
 
         let messages = conversation.messages();
-        validate_messages(messages)?;
+        conversation.validate()?;
 
         if !conversation.tools().is_empty() {
             self.render_tools(rendering, conversation.tools())?;
@@ -278,7 +288,7 @@ impl<T: Tokenizer> KimiK2_6Renderer<T> {
             rendering.add_message(index);
             is_unfinished = false;
             match message.role() {
-                Role::System | Role::User => {
+                Role::System | Role::Developer | Role::User => {
                     self.render_header(rendering, message.role(), message.name(), Some(index))?;
                     for (part, content) in message.content().enumerate() {
                         rendering.begin_region(Region::Part { message: index, part });
@@ -289,15 +299,15 @@ impl<T: Tokenizer> KimiK2_6Renderer<T> {
                 }
                 Role::Assistant => {
                     self.render_header(rendering, Role::Assistant, message.name(), Some(index))?;
-                    if let Some(tokens) = message.sampled_tokens() {
+                    if let Some(response) = message.recorded_response() {
                         self.render_think_prefix(rendering, thinking)?;
                         let is_complete = message.is_complete();
                         let stop_token =
-                            rendering.push_sampled_tokens(tokens, self.stop_tokens(), index, is_complete)?;
+                            rendering.push_recorded_response(response, self.stop_tokens(), index, is_complete)?;
                         is_unfinished = stop_token.is_none();
                         if is_unfinished && index + 1 < messages.len() {
                             // Before a later message, end the response with unsupervised context.
-                            if thinking && !tokens.contains(&self.special_tokens.think_end) {
+                            if thinking && !response.tokens().contains(&self.special_tokens.think_end) {
                                 rendering.push_tokens(&[self.special_tokens.think_end])?;
                             }
                             rendering.push_tokens(&[self.special_tokens.end])?;
@@ -340,15 +350,28 @@ impl<T: Tokenizer> KimiK2_6Renderer<T> {
     fn render_tools(
         &self,
         rendering: &mut RenderedConversationBuilder<'_, T>,
-        tools: &[Tool],
+        tools: &[ToolDeclaration],
     ) -> Result<(), RendererError> {
-        if tools.iter().any(|tool| tool.r#type() != "function") {
-            return Err(unsupported("Kimi K2.6", "tools with a type other than `function`"));
+        // Check all declaration kinds before formatting any parameter schema.
+        for declaration in tools {
+            if declaration.function("Kimi K2.6")?.r#type() != "function" {
+                return Err(unsupported("Kimi K2.6", "tools with a type other than `function`"));
+            }
         }
 
-        let (start, separator, end, declarations) = match format_declarations(tools)? {
+        // One unsupported parameter schema switches the whole list to JSON, including any preceding functions.
+        let functions = tools.iter().map(|declaration| declaration.function("Kimi K2.6"));
+        let declarations = functions
+            .clone()
+            .map(|function| Ok(format_declaration(function?)?))
+            .collect::<Result<Option<Vec<_>>, RendererError>>()?;
+        let (start, separator, end, declarations) = match declarations {
             Some(declarations) => ("# Tools\n\n## functions\nnamespace functions {\n", "\n", "\n}\n", declarations),
-            None => ("[", ",", "]", tools.iter().map(format_tool).collect::<Result<_, _>>()?),
+            None => {
+                let declarations =
+                    functions.map(|function| Ok(format_tool(function?)?)).collect::<Result<_, RendererError>>()?;
+                ("[", ",", "]", declarations)
+            }
         };
 
         rendering.begin_turn();
@@ -384,7 +407,7 @@ impl<T: Tokenizer> KimiK2_6Renderer<T> {
         source: Option<usize>,
     ) -> Result<(), RendererError> {
         rendering.push_tokens(&[match role {
-            Role::System | Role::Tool => self.special_tokens.system,
+            Role::System | Role::Developer | Role::Tool => self.special_tokens.system,
             Role::User => self.special_tokens.user,
             Role::Assistant => self.special_tokens.assistant,
         }])?;
@@ -428,6 +451,7 @@ impl<T: Tokenizer> KimiK2_6Renderer<T> {
                 rendering.push_tokens(&[special_tokens.media_end])?;
                 rendering.push_text("\n", None);
             }
+            ContentPart::ImageGrid { .. } => return Err(unsupported("Kimi K2.6", "image grids")),
             ContentPart::Audio { .. } | ContentPart::Video { .. } => {
                 return Err(RendererError::InvalidConversation {
                     message: "the Kimi K2.6 format accepts only text and images".to_string(),
@@ -509,7 +533,10 @@ impl<T: Tokenizer> KimiK2_6Renderer<T> {
                     rendering.push_tokens(&[special_tokens.tool_call_start])?;
                     rendering.push_text(id, Some(index));
                     rendering.push_tokens(&[special_tokens.tool_call_arguments])?;
-                    rendering.push_text(&tool_call.arguments().to_json(JsonFormat::Spaced)?, Some(index));
+                    match tool_call.arguments_json() {
+                        Some(json) => rendering.push_text(json, Some(index)),
+                        None => rendering.push_text(&tool_call.arguments().to_json(JsonFormat::Spaced)?, Some(index)),
+                    }
                     rendering.push_tokens(&[special_tokens.tool_call_end])?;
                     rendering.end_region();
                 }
@@ -847,12 +874,21 @@ fn function_name(id: &str) -> Option<&str> {
 
 /// Formats the declaration of `tool`, whose type is `function`, with sorted keys and without spaces.
 fn format_tool(tool: &Tool) -> Result<String, JsonError> {
-    let mut json = String::from(r#"{"function":{"description":"#);
+    let mut json = String::from(r#"{"function":{"#);
+    if let Some(defer_loading) = tool.defer_loading() {
+        json.push_str(r#""defer_loading":"#);
+        json.push_str(if defer_loading { "true," } else { "false," });
+    }
+    json.push_str(r#""description":"#);
     write_string(tool.description(), &mut json);
     json.push_str(r#","name":"#);
     write_string(tool.name(), &mut json);
     json.push_str(r#","parameters":"#);
     tool.parameters().write_json(JsonFormat::SortedCompact, &mut json)?;
+    if let Some(schema) = tool.return_schema() {
+        json.push_str(r#","response":"#);
+        schema.write_json(JsonFormat::SortedCompact, &mut json)?;
+    }
     json.push_str(r#"},"type":"function"}"#);
     Ok(json)
 }
@@ -867,11 +903,12 @@ mod tests {
 
     use crate::HuggingFaceTokenizer;
     use crate::renderers::Turn;
-    use crate::renderers::responses::ResponseEvent;
+    use crate::renderers::conversations::{RecordedResponse, ToolNamespace};
+    use crate::renderers::responses::{ResponseEvent, ResponseTextParser};
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
-        assert_response_regions, assert_resumed, assert_sampled_response, assert_streamed, object, rendered,
-        supervised_tokens, tokens,
+        assert_response_regions, assert_resumed, assert_sampled_response, assert_streamed, final_message, object,
+        parse_chunks, rendered, supervised_tokens, tokens,
     };
 
     use super::*;
@@ -1083,6 +1120,8 @@ mod tests {
         let renderer = renderer();
         let conversation = Conversation::new(vec![
             Message::text(Role::System, "S").with_name("rules"),
+            Message::text(Role::Developer, "D").with_name("policy"),
+            Message::text(Role::Developer, "E"),
             Message::text(Role::User, "U").with_name("ann"),
             Message::text(Role::User, "U").with_name(""),
             Message::text(Role::Assistant, "A").with_name("bob"),
@@ -1096,6 +1135,8 @@ mod tests {
                 renderer.tokenizer(),
                 &[
                     ("<|im_system|>rules<|im_middle|>S<|im_end|>", false),
+                    ("<|im_system|>policy<|im_middle|>D<|im_end|>", false),
+                    ("<|im_system|>developer<|im_middle|>E<|im_end|>", false),
                     ("<|im_user|>ann<|im_middle|>U<|im_end|><|im_user|>user<|im_middle|>U<|im_end|>", false),
                     ("<|im_assistant|>bob<|im_middle|><think>", false),
                     ("</think>A<|im_end|>", true),
@@ -1163,13 +1204,84 @@ mod tests {
     }
 
     #[test]
+    fn test_kimi_k2_6_renderer_render_verbatim_arguments() {
+        let renderer = renderer();
+        let tokenizer = renderer.tokenizer();
+        let source = r#" { "value" : ["<|tool_call_end|>", "\u00e9", 1e2] } "#;
+        let verbatim = ToolCall::from_json("f", source).unwrap().with_id("functions.f:0");
+        let structured = ToolCall::new("f", verbatim.arguments().clone()).unwrap().with_id("functions.f:0");
+        let message = Message::new(Role::Assistant).with_tool_call(verbatim);
+        let conversation = Conversation::new(vec![message]);
+        let aligned = renderer.render_with_alignment(&conversation).unwrap();
+        let rendered = aligned.output().rendered();
+
+        // A delimiter inside the JSON string occupies ordinary tokens. Only the following marker ends the call.
+        let start = "<|tool_call_begin|>functions.f:0<|tool_call_argument_begin|>";
+        let expected = [
+            tokens(tokenizer, &format!("</think><|tool_calls_section_begin|>{start}")),
+            source.bytes().map(TokenId::from).collect(),
+            tokens(tokenizer, "<|tool_call_end|><|tool_calls_section_end|><|im_end|>"),
+        ];
+        let sampled = supervised_tokens(rendered);
+        assert_eq!(sampled, expected.concat());
+        let parsed = Message::new(Role::Assistant).with_tool_call(structured);
+        assert_eq!(renderer.parse(&sampled), Ok(parsed.clone()));
+
+        // The literal delimiter and the Unicode escape can both span several chunks.
+        let prompt = renderer.render_prompt(&Conversation::new(vec![Message::text(Role::User, "Hi")])).unwrap();
+        for end in 0..=sampled.len() {
+            let parser = renderer.response_parser(&prompt).unwrap();
+            let events = parse_chunks(parser, &[&sampled[..end], &sampled[end..]]).unwrap();
+            assert_eq!(final_message(&events), parsed);
+        }
+
+        // A text stream has no token IDs to distinguish literal markers. Escape the opening angle bracket in JSON.
+        let source_text = source.replace('<', r"\u003c");
+        let text = format!(
+            "</think><|tool_calls_section_begin|>{start}{source_text}<|tool_call_end|><|tool_calls_section_end|>\
+            <|im_end|>",
+        );
+        for end in 0..=text.len() {
+            let parser = ResponseTextParser::new(KimiK2_6ResponseFormat::new(true));
+            let events = parse_chunks(parser, &[&text[..end], &text[end..]]).unwrap();
+            assert_eq!(final_message(&events), parsed);
+        }
+
+        assert_labels(
+            tokenizer,
+            rendered,
+            aligned.output().regions(),
+            &[(&format!("{start}{source}<|tool_call_end|>"), Region::Part { message: 0, part: 0 })],
+        );
+        assert_origins(
+            tokenizer,
+            &aligned,
+            &[
+                (
+                    "<|im_assistant|>assistant<|im_middle|><think></think><|tool_calls_section_begin|>\
+                    <|tool_call_begin|>",
+                    &[],
+                ),
+                ("functions.f:0", &[0]),
+                ("<|tool_call_argument_begin|>", &[]),
+                (source, &[0]),
+                ("<|tool_call_end|><|tool_calls_section_end|><|im_end|>", &[]),
+            ],
+        );
+    }
+
+    #[test]
     fn test_kimi_k2_6_renderer_render_tools_json() {
         // The first schema has no TypeScript form, so both tools are declared in JSON with sorted keys and no spaces.
         let renderer = renderer();
         let parameters = JsonValue::parse(r#"{"type": "object", "properties": {"x": {"oneOf": [1.0]}, "a": {}}}"#);
         let conversation = Conversation::default()
             .with_tool(Tool::new("get").with_description("A \"quote\" — é.").with_parameters(parameters.unwrap()))
-            .with_tool(Tool::new("f"));
+            .with_tool(
+                Tool::new("f")
+                    .with_return_schema(JsonValue::parse(r#"{"type":"object","description":"Result"}"#).unwrap())
+                    .with_defer_loading(false),
+            );
         assert_eq!(
             renderer.render(&conversation),
             rendered(
@@ -1178,8 +1290,9 @@ mod tests {
                     concat!(
                         r#"<|im_system|>tool_declare<|im_middle|>[{"function":{"description":"A \"quote\" — é.","#,
                         r#""name":"get","parameters":{"properties":{"a":{},"x":{"oneOf":[1.0]}},"type":"object"}},"#,
-                        r#""type":"function"},{"function":{"description":"","name":"f","parameters":{}},"#,
-                        r#""type":"function"}]<|im_end|>"#,
+                        r#""type":"function"},{"function":{"defer_loading":false,"description":"","name":"f","#,
+                        r#""parameters":{},"response":{"description":"Result","type":"object"}},"type":"function"}]"#,
+                        "<|im_end|>",
                     ),
                     false,
                 )],
@@ -1374,6 +1487,28 @@ mod tests {
     }
 
     #[test]
+    fn test_kimi_k2_6_renderer_render_recorded_response_unfinished() {
+        let renderer = renderer();
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        let base = renderer.render_prompt(&conversation).unwrap();
+        let prefix = Message::text(Role::Assistant, "A").with_is_complete(false);
+        let prompt = renderer.render_prompt(&conversation.clone().with_message(prefix)).unwrap();
+
+        // Only the authored prefix closes the thought. The next user turn must not close it again.
+        let sampled = tokens(renderer.tokenizer(), "B");
+        let recording = RecordedResponse::from_prompts(&base, &prompt, sampled.clone()).unwrap();
+        let conversation = conversation
+            .with_message(Message::new(Role::Assistant).with_recorded_response(recording))
+            .with_message(Message::text(Role::User, "Go on"));
+        let rendered = renderer.render(&conversation).unwrap();
+        assert_sampled_response(&rendered, &prompt, &sampled, 0);
+        assert_eq!(
+            &rendered.tokens()[rendered.sampled_spans()[0].end..],
+            tokens(renderer.tokenizer(), "<|im_end|><|im_user|>user<|im_middle|>Go on<|im_end|>"),
+        );
+    }
+
+    #[test]
     fn test_kimi_k2_6_renderer_render_sampled_tokens_unfinished() {
         let renderer = renderer();
         let tokenizer = renderer.tokenizer();
@@ -1468,11 +1603,15 @@ mod tests {
         let output = ToolResult::new("x").with_call_id("functions.f:0");
         for (message, expected) in [
             (
+                Message::new(Role::User).with_content_part(ContentPart::ImageGrid { rows: 2, columns: 3 }),
+                "the Kimi K2.6 format has no image grids",
+            ),
+            (
                 Message::new(Role::User).with_content_part(ContentPart::Audio { token_count: 1 }),
                 "the Kimi K2.6 format accepts only text and images",
             ),
             (
-                Message::new(Role::User).with_content_part(ContentPart::Video { token_count: 1, timestamps: vec![0] }),
+                Message::new(Role::User).with_content_part(ContentPart::video(1, [0])),
                 "the Kimi K2.6 format accepts only text and images",
             ),
             (assistant.clone().with_content_part(image), "the Kimi K2.6 format has no media in `assistant` messages"),
@@ -1539,13 +1678,20 @@ mod tests {
         ));
 
         // The TypeScript declarations would omit the tool.
-        let conversation =
-            Conversation::default().with_tool(Tool::new("f")).with_tool(Tool::new("g").with_type("custom"));
+        let conversation = Conversation::default()
+            .with_tool(Tool::new("f").with_parameters(JsonValue::Float(f64::NAN)))
+            .with_tool(Tool::new("g").with_type("custom"));
         assert!(matches!(
             renderer.render(&conversation),
             Err(RendererError::InvalidConversation { message })
                 if message == "the Kimi K2.6 format has no tools with a type other than `function`",
         ));
+
+        // A namespace after an unsupported schema is still invalid in the JSON fallback.
+        let conversation = Conversation::default()
+            .with_tool(Tool::new("f").with_parameters(JsonValue::Integer(1)))
+            .with_tool(ToolNamespace::new("files").with_tool(Tool::new("read")));
+        assert_eq!(renderer.render(&conversation), Err(unsupported("Kimi K2.6", "tool namespaces")));
     }
 
     #[test]
@@ -1564,6 +1710,54 @@ mod tests {
                 163599, 163596, 163586, 163594, 20960, 163601, 798, 6014, 318, 8271, 31848, 2800, 25, 15, 198, 50,
                 38975, 198, 1453, 16245, 163586
             ]
+        );
+
+        // The release template at `7eb5002f6aad` writes a string verbatim and serializes an object through its JSON
+        // filter. Both calls describe the same values. Recorded with Jinja 3.1.6 and tiktoken 0.14.0.
+        let source = r#" { "city" : "\u0050aris", "scale": -0.0, "a":1e2 } "#;
+        let verbatim = ToolCall::from_json("weather", source).unwrap();
+        let structured = ToolCall::new("weather", verbatim.arguments().clone()).unwrap();
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        let message = Message::new(Role::Assistant).with_tool_call(verbatim.with_id("functions.weather:0"));
+        assert_eq!(
+            renderer.render(&conversation.clone().with_message(message)).unwrap().tokens(),
+            &[
+                163587, 2482, 163601, 18699, 163586, 163588, 69702, 163601, 163606, 163607, 163595, 163597, 41937,
+                31848, 2800, 25, 15, 163598, 384, 414, 37666, 1, 704, 5331, 84, 15088, 15, 45696, 665, 414, 17671,
+                1289, 635, 15, 13, 15, 11, 414, 64, 1289, 16, 68, 17, 457, 220, 163599, 163596, 163586,
+            ],
+        );
+
+        let message = Message::new(Role::Assistant).with_tool_call(structured.with_id("functions.weather:0"));
+        assert_eq!(
+            renderer.render(&conversation.with_message(message)).unwrap().tokens(),
+            &[
+                163587, 2482, 163601, 18699, 163586, 163588, 69702, 163601, 163606, 163607, 163595, 163597, 41937,
+                31848, 2800, 25, 15, 163598, 8264, 37666, 1289, 414, 113476, 665, 414, 17671, 1289, 635, 15, 13, 15,
+                11, 414, 64, 1289, 220, 1570, 13, 15, 92, 163599, 163596, 163586,
+            ],
+        );
+
+        // The missing reference forces both tools into the sorted JSON form, which preserves the return schemas
+        // and loading flags. Recorded with revision `7eb5002f6aad`, Jinja 3.1.6 and tiktoken 0.14.0.
+        let first = Tool::new("f")
+            .with_return_schema(JsonValue::parse(r#"{"type":"integer"}"#).unwrap())
+            .with_defer_loading(false);
+        let second = Tool::new("g")
+            .with_parameters(JsonValue::parse(r##"{"properties":{"a":{"$ref":"#/$defs/Missing"}}}"##).unwrap())
+            .with_return_schema(JsonValue::parse(r#"{"type":"array","items":{"type":"integer"}}"#).unwrap())
+            .with_defer_loading(true);
+        let tools = Conversation::default().with_tool(first).with_tool(second);
+        assert_eq!(
+            renderer.render(&tools).unwrap().tokens(),
+            &[
+                163594, 20960, 35556, 677, 163601, 81103, 3879, 22849, 141184, 121486, 1289, 8092, 2020, 11031, 98990,
+                1152, 7471, 69, 3923, 24453, 1289, 13071, 2020, 12092, 22849, 2217, 7471, 28641, 60336, 2020, 2217,
+                7471, 3879, 69622, 3879, 22849, 141184, 121486, 1289, 4130, 2020, 11031, 98990, 1152, 7471, 70, 3923,
+                24453, 22849, 27129, 22849, 64, 22849, 3, 2113, 7471, 2, 28443, 62760, 10167, 14847, 60336, 38131,
+                12092, 22849, 7989, 22849, 2217, 7471, 28641, 60027, 2217, 7471, 4392, 60336, 2020, 2217, 7471, 3879,
+                16934, 60, 163586,
+            ],
         );
 
         // The recording has one placeholder for each token of the image.
@@ -1771,6 +1965,18 @@ mod tests {
         // Recorded with the release template, Jinja 3.1.6 and tiktoken 0.12.0.
         let renderer = release_renderer();
         let tokenizer = renderer.tokenizer();
+
+        // The template at `7eb5002f6aad` keeps the developer role as the name in a system block.
+        let conversation =
+            Conversation::new(vec![Message::text(Role::Developer, "Be brief."), Message::text(Role::User, "Hi")]);
+        assert_eq!(
+            renderer.render_prompt(&conversation).unwrap().tokens(),
+            &[
+                163594, 35802, 163601, 4396, 15533, 13, 163586, 163587, 2482, 163601, 18699, 163586, 163588, 69702,
+                163601, 163606
+            ],
+        );
+
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
         let prompt = renderer.render_prompt(&conversation).unwrap();
         assert_eq!(prompt.tokens(), &[163587, 2482, 163601, 18699, 163586, 163588, 69702, 163601, 163606]);
@@ -1966,12 +2172,13 @@ mod tests {
             renderer().tokenizer(),
             KimiK2_6ResponseFormat::new(true),
             "é q</think>qé<|tool_calls_section_begin|><|tool_call_begin|>functions.q:0\
-            <|tool_call_argument_begin|>{\"é\": \"q\"}<|tool_call_end|><|tool_call_begin|>functions.q:1\
-            <|tool_call_argument_begin|>{\"é\": \"q\"}<|tool_call_end|><|tool_calls_section_end|><|im_end|>",
+            <|tool_call_argument_begin|> { \"é\" : \"q\" } <|tool_call_end|><|tool_call_begin|>functions.q:1\
+            <|tool_call_argument_begin|> { \"é\" : \"q\" } <|tool_call_end|><|tool_calls_section_end|>\
+            <|im_end|>",
             &message,
             &[
                 ResponseEvent::ToolName { name: "q".to_string() },
-                ResponseEvent::Delta { kind: ResponsePartKind::ToolCall, text: "{\"é\": \"q\"}".to_string() },
+                ResponseEvent::Delta { kind: ResponsePartKind::ToolCall, text: " { \"é\" : \"q\" } ".to_string() },
             ],
         );
 

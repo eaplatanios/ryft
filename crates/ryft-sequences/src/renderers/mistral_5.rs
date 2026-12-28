@@ -4,15 +4,17 @@ use std::mem::take;
 use std::ops::Range;
 use std::slice::from_ref;
 
+use crate::renderers::conversations::{
+    ContentPart, Conversation, Message, MessagePart, ReasoningEffort, Role, Tool, ToolCall,
+};
 use crate::renderers::json::{JsonError, JsonFormat, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
     ResponseBuilder, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, malformed, unexpected_marker,
 };
 use crate::renderers::{
-    AnnotatedConversation, Conversation, Message, MessagePart, Messages, ReasoningEffort, Region, RenderedConversation,
-    RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall, content_output, require_text,
-    special_token, unsupported, validate_messages,
+    AnnotatedConversation, Messages, Region, RenderedConversation, RenderedConversationBuilder, Renderer,
+    RendererError, content_output, special_token, unsupported,
 };
 use crate::{AlignedOutput, TokenId, Tokenizer, Tokens};
 
@@ -34,24 +36,24 @@ pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
 /// [`SpecialTokenEncoding::Literal`](crate::SpecialTokenEncoding::Literal), so text that spells a special
 /// token cannot inject that token.
 ///
-///   - A system message is `[SYSTEM_PROMPT]` text `[/SYSTEM_PROMPT]`.
+///   - A system message is `[SYSTEM_PROMPT]` text `[/SYSTEM_PROMPT]`. The format has no developer role.
 ///   - The first user message is preceded by `[AVAILABLE_TOOLS]` tools `[/AVAILABLE_TOOLS]` if the conversation
 ///     declares tools, and then by `[MODEL_SETTINGS]{"reasoning_effort": "{effort}"}[/MODEL_SETTINGS]`. The tools are a
 ///     JSON array of objects with the keys `type` and `function`, whose value has the keys `name`, `description` and
 ///     `parameters`. The effort is `high` by default, and the other named efforts are `low` and `max`. Numeric efforts
-///     are not supported. A conversation without user messages has neither block.
-///   - Every user message is `[INST]` text `[/INST]`.
+///     are not supported. A conversation without user messages has neither block. The format omits return schemas
+///     and deferral flags. The renderer rejects namespaces.
+///   - Every user message is `[INST]` text and image grids `[/INST]`.
 ///   - An assistant message starts with its text and its reasoning in any order, where non-empty reasoning is `[THINK]`
 ///     reasoning `[/THINK]`. It continues with `[TOOL_CALLS]` name `[ARGS]` arguments for each tool call and ends with
 ///     `</s>`, which is also the stop token. It must have reasoning, content or tool calls. An empty [`Message::text`]
-///     string counts as absent, but an explicit empty [`ContentPart::Text`](crate::ContentPart::Text) counts as a part
-///     and can produce just `</s>`.
+///     string counts as absent, but an explicit empty [`ContentPart::Text`] counts as a part and can produce just
+///     `</s>`.
 ///   - Each result in a tool message is `[TOOL_RESULTS]` text `[/TOOL_RESULTS]`.
 ///
 /// The format omits author names and tool call identifiers. The renderer accepts calls without identifiers and
 /// preserves the order and boundaries of messages. Apply any `mistral-common` normalization (e.g., merging consecutive
-/// messages of the same role or reordering tool results) before rendering. The renderer rejects media parts because
-/// Mistral images need row break tokens that [`ContentPart::Image`](crate::ContentPart::Image) cannot express.
+/// messages of the same role or reordering tool results) before rendering.
 /// [`JsonFormat::Spaced`] preserves the insertion order of keys and uses the default separators of Python's
 /// `json.dumps` with `ensure_ascii=False`.
 ///
@@ -60,6 +62,11 @@ pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
 /// or tool message, optionally followed by an incomplete message.
 ///
 /// # Message Parts
+///
+/// A user message can interleave text with [image grids](ContentPart::ImageGrid). Each row has one `[IMG]` token per
+/// column of image features followed by `[IMG_BREAK]` or, for the last row, `[IMG_END]`. Each image contributes one
+/// [group](RenderedConversation::image_groups) of feature spans, one span per row excluding the marker. The renderer
+/// rejects [flat images](ContentPart::Image) because their token counts do not specify row boundaries.
 ///
 /// An assistant message can have text and reasoning in any order before its tool calls. Nothing marks the end of the
 /// arguments of a tool call, so only another call can follow it in the same message. The renderer rejects text and
@@ -103,8 +110,17 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`RendererError::MissingSpecialToken`] if `tokenizer` lacks a special token of the format.
+    /// Returns [`RendererError::MissingSpecialToken`] if `tokenizer` lacks a special token of the text format.
+    /// The renderer only requires the three image tokens when rendering an [image grid](ContentPart::ImageGrid).
     pub fn new(tokenizer: T) -> Result<Self, RendererError> {
+        // Some text-only vocabularies omit the image tokens. Report the missing token only for a grid.
+        let image_tokens = || {
+            Ok([
+                special_token(&tokenizer, "[IMG]")?,
+                special_token(&tokenizer, "[IMG_BREAK]")?,
+                special_token(&tokenizer, "[IMG_END]")?,
+            ])
+        };
         let special_tokens = Mistral5SpecialTokens {
             sequence_start: special_token(&tokenizer, "<s>")?,
             sequence_end: special_token(&tokenizer, "</s>")?,
@@ -122,6 +138,7 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
             think_end: special_token(&tokenizer, "[/THINK]")?,
             model_settings_start: special_token(&tokenizer, "[MODEL_SETTINGS]")?,
             model_settings_end: special_token(&tokenizer, "[/MODEL_SETTINGS]")?,
+            image: image_tokens(),
         };
 
         Ok(Self { tokenizer, special_tokens })
@@ -157,8 +174,8 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
             }
         };
 
+        conversation.validate()?;
         let messages = conversation.messages();
-        validate_messages(messages)?;
 
         rendering.push_tokens(&[special_tokens.sequence_start])?;
 
@@ -169,7 +186,8 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
                 if !conversation.tools().is_empty() {
                     rendering.push_tokens(&[special_tokens.available_tools_start])?;
                     rendering.push_text("[", None);
-                    for (tool_index, tool) in conversation.tools().iter().enumerate() {
+                    for (tool_index, declaration) in conversation.tools().iter().enumerate() {
+                        let tool = declaration.function("Mistral 5")?;
                         if tool_index > 0 {
                             rendering.push_text(", ", None);
                         }
@@ -212,6 +230,7 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
                         special_tokens.system_prompt_end,
                     )?;
                 }
+                Role::Developer => return Err(unsupported("Mistral 5", "developer messages")),
                 Role::User => {
                     self.render_block(
                         rendering,
@@ -221,11 +240,15 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
                         special_tokens.instruction_end,
                     )?;
                 }
-                Role::Assistant => match message.sampled_tokens() {
-                    Some(tokens) => {
+                Role::Assistant => match message.recorded_response() {
+                    Some(response) => {
                         // A response that sampling left unfinished gets its end as context before a later message.
-                        let stop_token =
-                            rendering.push_sampled_tokens(tokens, self.stop_tokens(), index, message.is_complete())?;
+                        let stop_token = rendering.push_recorded_response(
+                            response,
+                            self.stop_tokens(),
+                            index,
+                            message.is_complete(),
+                        )?;
                         if stop_token.is_none() && index + 1 < messages.len() {
                             rendering.push_tokens(&[special_tokens.sequence_end])?;
                         }
@@ -237,7 +260,10 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
                         rendering.begin_region(Region::Part { message: index, part });
                         rendering.push_tokens(&[special_tokens.tool_results_start])?;
                         for content in content_output(result, "Mistral 5")? {
-                            rendering.push_text(require_text(content, "Mistral 5")?, Some(index));
+                            let ContentPart::Text(text) = content else {
+                                return Err(unsupported("Mistral 5", "media in tool results"));
+                            };
+                            rendering.push_text(text, Some(index));
                             rendering.end_fragment()?;
                         }
                         rendering.push_tokens(&[special_tokens.tool_results_end])?;
@@ -246,6 +272,13 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
                 }
             }
             rendering.end_turn();
+        }
+
+        // Without a user turn there was no declaration block in which to check the tools.
+        if settings_pending {
+            for declaration in conversation.tools() {
+                declaration.function("Mistral 5")?;
+            }
         }
 
         let last = messages.last();
@@ -257,7 +290,7 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
         Ok(())
     }
 
-    /// Appends `start`, the text parts of the system or user `message`, whose index is `index`, and `end` to
+    /// Appends `start`, the parts of the system or user `message`, whose index is `index`, and `end` to
     /// `rendering`, encoding each part on its own.
     fn render_block(
         &self,
@@ -269,8 +302,29 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
     ) -> Result<(), RendererError> {
         rendering.push_tokens(&[start])?;
         for (part, content) in message.content().enumerate() {
-            rendering.push_part(require_text(content, "Mistral 5")?, index, part);
-            rendering.end_fragment()?;
+            match content {
+                ContentPart::Text(text) => {
+                    rendering.push_part(text, index, part);
+                    rendering.end_fragment()?;
+                }
+                ContentPart::ImageGrid { rows, columns } if message.role() == Role::User => {
+                    let tokens = self.special_tokens.image.clone()?;
+                    rendering.begin_region(Region::Part { message: index, part });
+                    rendering.push_image_grid(tokens, *rows, *columns, index)?;
+                    rendering.end_region();
+                }
+                ContentPart::ImageGrid { .. }
+                | ContentPart::Image { .. }
+                | ContentPart::Audio { .. }
+                | ContentPart::Video { .. } => {
+                    if message.role() == Role::User {
+                        return Err(RendererError::InvalidConversation {
+                            message: "Mistral 5 user messages accept only text and image grids".to_string(),
+                        });
+                    }
+                    return Err(unsupported("Mistral 5", "media in system messages"));
+                }
+            }
         }
         rendering.push_tokens(&[end])
     }
@@ -304,14 +358,15 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
 
             let is_open = message.open_part() == Some(part_index);
             match part {
-                MessagePart::Content(content) => {
-                    let mut text = require_text(content, "Mistral 5")?;
+                MessagePart::Content(ContentPart::Text(text)) => {
+                    let mut text = text.as_str();
                     if is_open && message.parts().len() == 1 && message.string_content().is_some() {
                         text = text.trim_end_matches(' ');
                     }
                     rendering.push_part(text, index, part_index);
                     rendering.end_fragment()?;
                 }
+                MessagePart::Content(_) => return Err(unsupported("Mistral 5", "media in assistant messages")),
                 MessagePart::Commentary(_) => return Err(unsupported("Mistral 5", "commentary")),
                 MessagePart::Reasoning(reasoning) => {
                     if reasoning.is_empty() && !is_open {
@@ -481,7 +536,7 @@ impl ResponseFormat for Mistral5ResponseFormat {
 }
 
 /// Identifiers of the special tokens of the Mistral 5 format.
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 struct Mistral5SpecialTokens {
     /// Token that starts every conversation, `<s>`.
     sequence_start: TokenId,
@@ -530,6 +585,9 @@ struct Mistral5SpecialTokens {
 
     /// Token that ends the model settings, `[/MODEL_SETTINGS]`.
     model_settings_end: TokenId,
+
+    /// Tokens for an image patch, the end of a row and the end of an image, in that order.
+    image: Result<[TokenId; 3], RendererError>,
 }
 
 /// State of a [`Mistral5ResponseFormat`].
@@ -566,17 +624,21 @@ fn format_tool(tool: &Tool) -> Result<String, JsonError> {
 
 #[cfg(test)]
 mod tests {
+    use std::env::var;
+    use std::path::Path;
+
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
+    use crate::renderers::Turn;
+    use crate::renderers::conversations::{ToolNamespace, ToolResult};
     use crate::renderers::responses::ResponseEvent;
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
         assert_response_regions, assert_resumed, assert_sampled_response, assert_streamed, object, rendered,
         supervised_tokens, tokens,
     };
-    use crate::renderers::{ContentPart, ToolResult, Turn};
-    use crate::{HuggingFaceTokenizer, TokenizerError};
+    use crate::{HuggingFaceTokenizer, TekkenTokenizer, TokenizerError};
 
     use super::*;
 
@@ -667,6 +729,35 @@ mod tests {
     }
 
     #[test]
+    fn test_mistral_5_renderer_render_message_order() {
+        // The V15 chat API merges the users and orders the results before encoding. The renderer accepts the
+        // caller's order and boundaries, like the instruct encoder when given the same messages directly.
+        let renderer = renderer();
+        let call = |id| ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap().with_id(id);
+        let conversation = Conversation::new(vec![
+            Message::text(Role::User, "A"),
+            Message::text(Role::User, "B"),
+            Message::new(Role::Assistant).with_tool_call(call("1")).with_tool_call(call("2")),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("second").with_call_id("2")),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("first").with_call_id("1")),
+        ]);
+
+        let expected = rendered(
+            renderer.tokenizer(),
+            &[
+                ("<s>", false),
+                (DEFAULT_SETTINGS, false),
+                ("[INST]A[/INST][INST]B[/INST]", false),
+                ("[TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]f[ARGS]{}</s>", true),
+                ("[TOOL_RESULTS]second[/TOOL_RESULTS][TOOL_RESULTS]first[/TOOL_RESULTS]", false),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(renderer.render(&conversation), expected);
+        assert_eq!(renderer.render_prompt(&conversation), expected);
+    }
+
+    #[test]
     fn test_mistral_5_renderer_render_text_parts() {
         // Keep just the Mistral 5 Nano tokens needed to see the merge of `h` and `i` within a single part.
         let special_tokens = SPECIAL_TOKENS
@@ -720,7 +811,13 @@ mod tests {
             Message::text(Role::User, "Thanks."),
         ])
         .with_tool(Tool::new("get_weather").with_description("Weather — précis.").with_parameters(parameters))
-        .with_tool(Tool::new("f").with_description("A \"quote\".").with_type("custom"));
+        .with_tool(
+            Tool::new("f")
+                .with_description("A \"quote\".")
+                .with_type("custom")
+                .with_return_schema(object(vec![]))
+                .with_defer_loading(true),
+        );
 
         // Tools and settings precede only the first user message, and JSON keeps its key order and Python's spacing.
         assert_eq!(
@@ -951,20 +1048,116 @@ mod tests {
     }
 
     #[test]
+    fn test_mistral_5_renderer_render_image_grids() {
+        let mut special_tokens = SPECIAL_TOKENS.to_vec();
+        special_tokens.extend(["[IMG]", "[IMG_BREAK]", "[IMG_END]"]);
+        let renderer = CheckedRenderer(Mistral5Renderer::new(TestTokenizer::new(&special_tokens)).unwrap());
+        let message = Message::text(Role::User, "A")
+            .with_content_part(ContentPart::ImageGrid { rows: 2, columns: 3 })
+            .with_content_part(ContentPart::ImageGrid { rows: 1, columns: 1 })
+            .with_text("B");
+        let conversation = Conversation::new(vec![message]);
+        let aligned = renderer.render_prompt_with_alignment(&conversation).unwrap();
+        let rendered = aligned.output().rendered();
+        assert_eq!(rendered, &renderer.render(&conversation).unwrap());
+        assert!(supervised_tokens(rendered).is_empty());
+
+        // The first image has two rows and the second has one. Each row excludes its trailing marker.
+        let start = tokens(renderer.tokenizer(), &format!("<s>{DEFAULT_SETTINGS}[INST]A")).len();
+        assert_eq!(rendered.image_spans(), &[start..start + 3, start + 4..start + 7, start + 8..start + 9]);
+        assert_eq!(
+            rendered.image_groups().collect::<Vec<_>>(),
+            vec![&rendered.image_spans()[..2], &rendered.image_spans()[2..]],
+        );
+
+        // The markers belong to the image regions but are generated by the renderer.
+        assert_labels(
+            renderer.tokenizer(),
+            rendered,
+            aligned.output().regions(),
+            &[
+                (DEFAULT_SETTINGS, Region::Setting),
+                ("A", Region::Part { message: 0, part: 0 }),
+                ("[IMG][IMG][IMG][IMG_BREAK][IMG][IMG][IMG][IMG_END]", Region::Part { message: 0, part: 1 }),
+                ("[IMG][IMG_END]", Region::Part { message: 0, part: 2 }),
+                ("B", Region::Part { message: 0, part: 3 }),
+            ],
+        );
+        assert_origins(
+            renderer.tokenizer(),
+            &aligned,
+            &[
+                (&format!("<s>{DEFAULT_SETTINGS}[INST]"), &[]),
+                ("A[IMG][IMG][IMG]", &[0]),
+                ("[IMG_BREAK]", &[]),
+                ("[IMG][IMG][IMG]", &[0]),
+                ("[IMG_END]", &[]),
+                ("[IMG]", &[0]),
+                ("[IMG_END]", &[]),
+                ("B", &[0]),
+                ("[/INST]", &[]),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_mistral_5_renderer_render_missing_image_tokens() {
+        // Even a single row requires a tokenizer with all three image tokens.
+        let image = ContentPart::ImageGrid { rows: 1, columns: 1 };
+        let conversation = Conversation::new(vec![Message::new(Role::User).with_content_part(image)]);
+        let mut special_tokens = SPECIAL_TOKENS.to_vec();
+        for token in ["[IMG]", "[IMG_BREAK]", "[IMG_END]"] {
+            let renderer = Mistral5Renderer::new(TestTokenizer::new(&special_tokens)).unwrap();
+            assert_eq!(
+                renderer.render(&conversation),
+                Err(RendererError::MissingSpecialToken { token: token.to_string() }),
+            );
+            special_tokens.push(token);
+        }
+    }
+
+    #[test]
     fn test_mistral_5_renderer_render_errors() {
         let renderer = renderer();
 
-        // The text format has no representation for media.
-        for part in [
-            ContentPart::Image { token_count: 1 },
-            ContentPart::Audio { token_count: 1 },
-            ContentPart::Video { token_count: 1, timestamps: vec![0] },
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")])
+            .with_tool(ToolNamespace::new("files").with_tool(Tool::new("read")));
+        assert_eq!(
+            renderer.render(&conversation),
+            Err(RendererError::InvalidConversation {
+                message: "the Mistral 5 format has no tool namespaces".to_string(),
+            }),
+        );
+
+        for message in [Message::new(Role::Developer), Message::text(Role::Developer, "A")] {
+            assert!(matches!(
+                renderer.render(&Conversation::new(vec![message])),
+                Err(RendererError::InvalidConversation { message })
+                    if message == "the Mistral 5 format has no developer messages",
+            ));
+        }
+
+        // Only image grids have a representation, and only in user messages.
+        let image = ContentPart::ImageGrid { rows: 1, columns: 1 };
+        for (message, position) in [
+            (Message::new(Role::System).with_content_part(image.clone()), "system messages"),
+            (Message::new(Role::Assistant).with_content_part(image.clone()), "assistant messages"),
+            (Message::new(Role::Tool).with_tool_result(ToolResult::new(vec![image])), "tool results"),
         ] {
+            assert_eq!(
+                renderer.render(&Conversation::new(vec![message])),
+                Err(RendererError::InvalidConversation {
+                    message: format!("the Mistral 5 format has no media in {position}"),
+                }),
+            );
+        }
+        let flat_image = ContentPart::Image { token_count: 1 };
+        for part in [flat_image, ContentPart::Audio { token_count: 1 }, ContentPart::video(1, [0])] {
             let message = Message::text(Role::User, "Look.").with_content_part(part);
             assert!(matches!(
                 renderer.render(&Conversation::new(vec![message])),
                 Err(RendererError::InvalidConversation { message })
-                    if message == "the Mistral 5 renderer accepts only text",
+                    if message == "Mistral 5 user messages accept only text and image grids",
             ));
         }
 
@@ -1105,6 +1298,35 @@ mod tests {
             .with_message(Message::new(Role::Assistant).with_tool_call(ToolCall::new("f", object(vec![])).unwrap()))
             .with_message(Message::new(Role::Tool).with_tool_result(ToolResult::new("done")));
         assert_eq!(renderer.render_prompt(&conversation), Ok(renderer.render(&conversation).unwrap()));
+    }
+
+    #[test]
+    #[ignore = "requires a Mistral 5 Nano tokenizer in `RYFT_MISTRAL_5_RELEASE_DIRECTORY`"]
+    fn test_mistral_5_renderer_render_prompt_release_parity() {
+        let directory = var("RYFT_MISTRAL_5_RELEASE_DIRECTORY").unwrap();
+        let tokenizer = TekkenTokenizer::from_file(Path::new(&directory).join("tekken.json")).unwrap();
+        let renderer = CheckedRenderer(Mistral5Renderer::new(tokenizer).unwrap());
+
+        // V15 prompts from `mistral-common` 1.13.1 with the release at `001e8a39c5a0` and high reasoning effort.
+        let prefix = &[1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3][..];
+        for (rows, columns, expected) in [
+            (1, 1, &[10, 13][..]),
+            (1, 3, &[10, 10, 10, 13]),
+            (3, 1, &[10, 12, 10, 12, 10, 13]),
+            (2, 3, &[10, 10, 10, 12, 10, 10, 10, 13]),
+            (3, 2, &[10, 10, 12, 10, 10, 12, 10, 10, 13]),
+        ] {
+            let image = ContentPart::ImageGrid { rows, columns };
+            let conversation = Conversation::new(vec![Message::new(Role::User).with_content_part(image.clone())]);
+            assert_eq!(renderer.render_prompt(&conversation).unwrap().tokens(), [prefix, expected, &[4]].concat());
+
+            let message = Message::text(Role::User, "A").with_content_part(image).with_text("B");
+            let conversation = Conversation::new(vec![message]);
+            assert_eq!(
+                renderer.render_prompt(&conversation).unwrap().tokens(),
+                [prefix, &[1065], expected, &[1066, 4]].concat(),
+            );
+        }
     }
 
     #[test]

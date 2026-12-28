@@ -2,28 +2,22 @@
 
 use std::slice::from_ref;
 
-use crate::renderers::Tool;
+use crate::renderers::conversations::Tool;
 use crate::renderers::json::{JsonError, JsonFormat, JsonValue};
 
 // TODO(eaplatanios): Review this module.
 
-/// Returns the TypeScript declaration of each of `tools`, or [`None`] if a schema has no TypeScript form. The
-/// declarations are the same as those of `encode_tools_to_typescript_style` in the release of Kimi K2.6, which raises
-/// an exception instead of returning [`None`]. The result is also [`None`] if the release would write an array or an
-/// object in the syntax of Python (e.g., as a value of an `enum`).
+/// Returns the TypeScript declaration of `tool`, or [`None`] if its parameter schema has no TypeScript form.
+/// The Kimi K2.6 release then switches to JSON for all tools. Also return [`None`] if the release would write an
+/// array or an object in the syntax of Python (e.g., as a value of an `enum`).
 ///
 /// # Errors
 ///
-/// Returns [`JsonError::Invalid`] if a schema has no JSON form.
-pub(super) fn format_declarations(tools: &[Tool]) -> Result<Option<Vec<String>>, JsonError> {
-    let mut declarations = Vec::with_capacity(tools.len());
-    for tool in tools {
-        // The release sorts the keys first, which determines the order of definitions and properties.
-        let parameters = JsonValue::parse(&tool.parameters().to_json(JsonFormat::SortedCompact)?)?;
-        let Some(declaration) = format_declaration(tool, &parameters) else { return Ok(None) };
-        declarations.push(declaration);
-    }
-    Ok(Some(declarations))
+/// Returns [`JsonError::Invalid`] if the parameters have no JSON form.
+pub(super) fn format_declaration(tool: &Tool) -> Result<Option<String>, JsonError> {
+    // The release sorts the keys first, which determines the order of definitions and properties.
+    let parameters = JsonValue::parse(&tool.parameters().to_json(JsonFormat::SortedCompact)?)?;
+    Ok(format_function(tool, &parameters))
 }
 
 /// Formatter for the types in the schema of one tool. It collects the definitions that these types refer to. Its
@@ -151,7 +145,7 @@ impl<'o> TypeFormatter<'o> {
 
 /// Returns the declaration of `tool`, whose parameter schema with sorted keys is `parameters`, or [`None`] if the
 /// schema has no TypeScript form.
-fn format_declaration(tool: &Tool, parameters: &JsonValue) -> Option<String> {
+fn format_function(tool: &Tool, parameters: &JsonValue) -> Option<String> {
     if parameters.is_truthy() && !matches!(parameters, JsonValue::Object(_)) {
         return None;
     }
@@ -307,11 +301,11 @@ mod tests {
     /// Returns the declaration of a tool `f` with the parameter schema `parameters`, which is JSON.
     fn declaration(parameters: &str) -> Result<Option<String>, JsonError> {
         let tool = Tool::new("f").with_parameters(JsonValue::parse(parameters).unwrap());
-        Ok(format_declarations(&[tool])?.map(|declarations| declarations.concat()))
+        format_declaration(&tool)
     }
 
     #[test]
-    fn test_format_declarations() {
+    fn test_format_declaration() {
         // Recorded with `encode_tools_to_typescript_style` of the release.
         let parameters = r##"{
             "type": "object",
@@ -415,15 +409,18 @@ mod tests {
                 string
               >
             }) => any;"#};
-        assert_eq!(
-            format_declarations(&[plan, Tool::new("now").with_parameters(JsonValue::Null)]),
-            Ok(Some(vec![expected.to_string(), "type now = (_: {}) => any;".to_string()])),
-        );
-        assert_eq!(format_declarations(&[]), Ok(Some(Vec::new())));
+        assert_eq!(format_declaration(&plan), Ok(Some(expected.to_string())));
+
+        // The release always declares the return type as `any`, even with an explicit return schema.
+        let now = Tool::new("now")
+            .with_parameters(JsonValue::Null)
+            .with_return_schema(JsonValue::parse(r#"{"type":"integer"}"#).unwrap())
+            .with_defer_loading(true);
+        assert_eq!(format_declaration(&now), Ok(Some("type now = (_: {}) => any;".to_string())));
     }
 
     #[test]
-    fn test_format_declarations_root_reference() {
+    fn test_format_declaration_root_reference() {
         // The interface has all properties in order and omits `additionalProperties`.
         assert_eq!(
             declaration(
@@ -441,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn test_format_declarations_nested_definitions() {
+    fn test_format_declaration_nested_definitions() {
         // A later definition replaces an earlier one with the same name, and definitions in definitions are omitted.
         assert_eq!(
             declaration(
@@ -463,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn test_format_declarations_properties() {
+    fn test_format_declaration_properties() {
         for (schema, expected) in [
             (r#"{"type": "string", "default": null, "description": null}"#, "x?: string"),
             (r#"{"type": "number", "minimum": 0.5}"#, "// minimum: 0.5\n  x?: number"),
@@ -495,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn test_format_declarations_unsupported() {
+    fn test_format_declaration_unsupported() {
         for parameters in [
             "[1]",
             r#"{"$defs": {"a": true}}"#,
@@ -529,17 +526,13 @@ mod tests {
         ] {
             assert_eq!(declaration(&format!(r#"{{"properties": {{"x": {schema}}}}}"#)), Ok(None), "{schema}");
         }
-
-        // One such schema affects all tools.
-        let unsupported = Tool::new("f").with_parameters(JsonValue::Integer(1));
-        assert_eq!(format_declarations(&[Tool::new("now"), unsupported]), Ok(None));
     }
 
     #[test]
-    fn test_format_declarations_errors() {
+    fn test_format_declaration_errors() {
         let duplicate_keys = JsonValue::Object(vec![("a".to_string(), JsonValue::Null); 2]);
         assert!(matches!(
-            format_declarations(&[Tool::new("f").with_parameters(duplicate_keys)]),
+            format_declaration(&Tool::new("f").with_parameters(duplicate_keys)),
             Err(JsonError::Invalid { .. }),
         ));
     }

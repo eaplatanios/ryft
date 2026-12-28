@@ -3,20 +3,23 @@
 
 use std::borrow::Cow;
 use std::cell::LazyCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::ops::Range;
 use std::slice::from_ref;
 
+use crate::renderers::conversations::{
+    ContentPart, Conversation, Message, MessagePart, ReasoningEffort, Role, Tool, ToolCall, ToolDeclaration,
+    ToolNamespace, ToolResult,
+};
 use crate::renderers::json::{JsonFormat, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
     ResponseBuilder, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, malformed, unexpected_marker,
 };
 use crate::renderers::{
-    AnnotatedConversation, ContentPart, Conversation, MediaKind, Message, MessagePart, Messages, ReasoningEffort,
-    Region, RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall,
-    ToolResult, content_output, special_token, validate_messages,
+    AnnotatedConversation, MediaKind, Messages, Region, RenderedConversation, RenderedConversationBuilder, Renderer,
+    RendererError, content_output, special_token, unsupported,
 };
 use crate::{AlignedOutput, TokenId, Tokenizer, Tokens};
 
@@ -48,7 +51,7 @@ const TOOL_DEFINITIONS_PREFIX: &str = concat!(
     "Note that spaces for string values are not stripped. ",
     "The output is not expected to be valid XML and is parsed with regular expressions.\n",
     "Here are the functions available in JSONSchema format:\n",
-    "// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n",
+    "// Tool metadata",
 );
 
 /// Examples and constraints that follow the JSON lines of the tool definitions.
@@ -88,19 +91,24 @@ const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
 ///   - The first block has the header `system`. Blank lines separate its paragraphs. It starts with `You are an open
 ///     source large language model trained by Meta Superintelligence Labs` and `Knowledge cutoff: 2026-02-28.`. If
 ///     [`Self::with_current_date`] sets a date, `Current date: {date}.` follows with the date inserted verbatim. A
-///     leading system message follows with `reasoning effort` renamed to `reasoning strength` in four capitalizations.
-///     The block then gives the tool definitions if present, `Reasoning strength: {strength}.` unless the leading
-///     message states a strength, and the valid recipients.
+///     leading system or developer message follows with `reasoning effort` renamed to `reasoning strength` in four
+///     capitalizations. The block then gives the tool definitions if present, `Reasoning strength: {strength}.` unless
+///     the leading message states a strength, and the valid recipients.
 ///   - The named efforts `low`, `medium`, `high`, and `xhigh` select `8`, `32`, `256`, and `512`, respectively. A
 ///     missing or empty name selects `512`. The renderer requires named efforts, even though the template treats
-///     numeric zero as a missing effort. To set a custom strength, state it in the leading system message.
+///     numeric zero as a missing effort. To set a custom strength, state it in the leading instructions.
 ///   - The tool definitions contain one JSON object per tool with its name, description, and parameter schema, spelled
 ///     like Python's `json.dumps` with its default separators `, ` and `: `. A parameter schema without the key
 ///     `additionalProperties` gains `"additionalProperties": false`, and an empty schema becomes `{"type": "object",
-///     "properties": {}, "additionalProperties": false}`. Tools of type `namespace` are rejected because a [`Tool`]
-///     cannot declare the member functions of a namespace. The recipients `self`, `commentary`, and `user` are reserved
-///     and cannot be tool names.
-///   - Later system messages and user messages are blocks with the headers `system` and `user`. A tool result is a
+///     "properties": {}, "additionalProperties": false}`. The template omits return schemas. The recipients `self`,
+///     `commentary`, and `user` are reserved and cannot be tool names.
+///   - A [`ToolNamespace`] contributes one metadata entry and qualifies the names of its functions with the namespace
+///     name and a period. Use the full name (e.g., `travel.weather`) in calls and results. The valid recipients include
+///     one wildcard per namespace and the first standalone function as an example.
+///   - Deferred functions omit their parameter schemas. In a deferred namespace the default template only lists a
+///     function if it explicitly opts out of deferral and at least one other member does not. Use
+///     [`Self::with_deferred_tool_names_only`] to also list the deferred members without their descriptions.
+///   - Later system, developer and user messages have their role as the header of their block. A tool result is a
 ///     block with the header `tool {name}` and the body `<tool_output name="{name}">\n{content}\n</tool_output>`, in
 ///     which the name is escaped like an XML attribute. If the name is absent or empty, the renderer looks up the
 ///     function name of the last call in the conversation with the same identifier, falling back to the identifier
@@ -157,7 +165,7 @@ const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
 ///
 /// # Sampled Tokens
 ///
-/// [Sampled tokens](Message::with_sampled_tokens) replace all the assistant blocks of a message, including their last
+/// A [recording](Message::with_recorded_response) replaces all the assistant blocks of a message, including their last
 /// `<|eot|>`. The renderer supplies the generation prompt `<|start|>assistant` as context. If the preceding assistant
 /// message contains authored tool calls, the last call ends with `<|eot|>` as it would at the end of the prompt.
 ///
@@ -173,8 +181,8 @@ const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
 /// `<|start|>assistant` that the prompt supplies, in which case it starts with ` to={recipient}`. Each block becomes
 /// one part of the message, in order. Blocks to `self` become reasoning, blocks to `commentary` become commentary,
 /// blocks to `user` become text, and blocks to other recipients become tool calls whose function names and arguments
-/// come from their `<atem:invoke>` markup. Like the response template of the release, argument values that are valid
-/// JSON become the corresponding values, and other values become strings. For example, an argument written as `true`
+/// come from their `<atem:invoke>` markup, even if the header names another function. The template parses arguments
+/// as JSON when possible and keeps other values as strings. For example, an argument written as `true`
 /// parses as a boolean even if the caller supplied a string. The parser decodes XML entities in tool and parameter
 /// names, rejects duplicate parameters, and preserves the template's escaping (e.g., `< |`).
 #[derive(Clone, Debug)]
@@ -184,6 +192,9 @@ pub struct MuseGlimmer1_5Renderer<T: Tokenizer> {
 
     /// Optional current date that the system block states, where [`None`] omits it.
     current_date: Option<String>,
+
+    /// Whether the system block names deferred functions without giving their descriptions.
+    deferred_tool_names_only: bool,
 
     /// Identifiers of the special tokens of the format.
     special_tokens: MuseGlimmer1_5SpecialTokens,
@@ -213,7 +224,7 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
         };
         let stop_tokens = [special_tokens.end_of_text, special_tokens.end_of_turn];
 
-        Ok(Self { tokenizer, current_date: None, special_tokens, stop_tokens })
+        Ok(Self { tokenizer, current_date: None, deferred_tool_names_only: false, special_tokens, stop_tokens })
     }
 
     /// Returns this renderer with the current date `current_date` (e.g., `2026-12-19`), which the system block states
@@ -223,6 +234,14 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
     pub fn with_current_date(mut self, current_date: impl Into<String>) -> Self {
         let current_date = current_date.into();
         self.current_date = (!current_date.is_empty()).then_some(current_date);
+        self
+    }
+
+    /// Selects the template's `tool_name_only` mode when `enabled` is true. The system block then names deferred
+    /// members of a deferred namespace and omits the descriptions of deferred functions and namespaces. The default
+    /// `tool_name_and_description` mode preserves their descriptions but hides deferred members of deferred namespaces.
+    pub fn with_deferred_tool_names_only(mut self, enabled: bool) -> Self {
+        self.deferred_tool_names_only = enabled;
         self
     }
 
@@ -238,6 +257,11 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
         self.current_date.as_deref()
     }
 
+    /// Returns whether the template uses [name-only mode](Self::with_deferred_tool_names_only) for deferred tools.
+    pub fn deferred_tool_names_only(&self) -> bool {
+        self.deferred_tool_names_only
+    }
+
     /// Appends the blocks of `conversation` to `rendering`, followed by the generation prompt `<|start|>assistant` if
     /// `prompt` is `true` and no block is open. A prompt cannot follow sampled tokens that end the conversation or that
     /// end inside a block.
@@ -250,12 +274,12 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
         let special_tokens = &self.special_tokens;
         let strength = reasoning_strength(conversation.reasoning_effort())?;
         let messages = conversation.messages();
-        validate_messages(messages)?;
+        conversation.validate()?;
 
         rendering.push_tokens(&[special_tokens.begin_of_text])?;
 
-        // A leading system message joins the system block.
-        let system = messages.first().filter(|message| message.role() == Role::System);
+        // A leading system or developer message joins the system block.
+        let system = messages.first().filter(|message| matches!(message.role(), Role::System | Role::Developer));
         self.render_system_block(rendering, system, conversation.tools(), strength)?;
 
         // The model samples the opener of an assistant message only when the previous message ended with `<|eom|>`.
@@ -310,6 +334,10 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
                     self.render_block(rendering, "system", message, index)?;
                     false
                 }
+                Role::Developer => {
+                    self.render_block(rendering, "developer", message, index)?;
+                    false
+                }
                 Role::User => {
                     self.render_block(rendering, "user", message, index)?;
                     false
@@ -337,12 +365,17 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
                     }
                     false
                 }
-                Role::Assistant => match message.sampled_tokens() {
-                    Some(tokens) => {
+                Role::Assistant => match message.recorded_response() {
+                    Some(response) => {
                         self.render_generation_prompt(rendering)?;
-                        let stop_token =
-                            rendering.push_sampled_tokens(tokens, &self.stop_tokens, index, message.is_complete())?;
-                        let ends_with_message = tokens.last() == Some(&special_tokens.end_of_message);
+                        let stop_token = rendering.push_recorded_response(
+                            response,
+                            &self.stop_tokens,
+                            index,
+                            message.is_complete(),
+                        )?;
+                        let ends_with_message =
+                            response.sampled_tokens().last() == Some(&special_tokens.end_of_message);
                         ended = stop_token == Some(special_tokens.end_of_text);
                         unfinished = stop_token.is_none() && !ends_with_message;
 
@@ -364,9 +397,9 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
         }
 
         // The model continues sampled tokens or an open part right where they end.
-        let is_open = messages
-            .last()
-            .is_some_and(|last| !last.is_complete() && (last.sampled_tokens().is_some() || last.open_part().is_some()));
+        let is_open = messages.last().is_some_and(|last| {
+            !last.is_complete() && (last.recorded_response().is_some() || last.open_part().is_some())
+        });
         if prompt && !is_open {
             if ended {
                 return Err(RendererError::InvalidConversation {
@@ -395,14 +428,14 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
     /// # Parameters
     ///
     ///   - `rendering`: Conversation under construction.
-    ///   - `system`: System message at the start of the conversation, if there is one.
+    ///   - `system`: System or developer message at the start of the conversation, if there is one.
     ///   - `tools`: Tools that the block defines.
     ///   - `strength`: Reasoning strength, which the block states unless `system` does.
     fn render_system_block(
         &self,
         rendering: &mut RenderedConversationBuilder<'_, T>,
         system: Option<&Message>,
-        tools: &[Tool],
+        tools: &[ToolDeclaration],
         strength: &str,
     ) -> Result<(), RendererError> {
         let mut instructions = String::new();
@@ -439,14 +472,7 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
 
         if !tools.is_empty() {
             rendering.push_text("\n\n", None);
-            rendering.push_text(TOOL_DEFINITIONS_PREFIX, None);
-            for (index, tool) in tools.iter().enumerate() {
-                rendering.begin_region(Region::ToolDeclaration { tool: index });
-                rendering.push_text(&format_tool(tool)?, None);
-                rendering.end_region();
-                rendering.push_text("\n", None);
-            }
-            rendering.push_text("\n", None);
+            self.render_tools(rendering, tools)?;
             rendering.push_text(TOOL_DEFINITIONS_SUFFIX, None);
         }
 
@@ -460,6 +486,89 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
         rendering.push_text("\n\n", None);
         rendering.push_text(&format_valid_recipients(tools), None);
         rendering.push_tokens(&[self.special_tokens.end_of_turn])
+    }
+
+    /// Writes metadata first, then schemas in declaration order. The shared metadata entry for standalone tools
+    /// belongs to the template. A namespace's entry and all its member schemas belong to the same declaration.
+    fn render_tools(
+        &self,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+        tools: &[ToolDeclaration],
+    ) -> Result<(), RendererError> {
+        rendering.push_text(TOOL_DEFINITIONS_PREFIX, None);
+        let mut standalone = false;
+        let mut names = None;
+        for (index, declaration) in tools.iter().enumerate() {
+            match declaration {
+                ToolDeclaration::Function(_) => {
+                    if !standalone {
+                        rendering.push_text("\n{\"name\": \"\", \"description\": \"\"}", None);
+                        standalone = true;
+                    }
+                }
+                ToolDeclaration::Namespace(namespace) => {
+                    names.get_or_insert_with(HashSet::new);
+                    rendering.push_text("\n", None);
+                    rendering.begin_region(Region::ToolDeclaration { tool: index });
+                    rendering.push_text(&format_namespace(namespace, self.deferred_tool_names_only), None);
+                    rendering.end_region();
+                }
+            }
+        }
+
+        rendering.push_text("\n// Function schemas", None);
+        for (index, declaration) in tools.iter().enumerate() {
+            let (namespace, functions) = match declaration {
+                ToolDeclaration::Function(tool) => (None, from_ref(tool)),
+                ToolDeclaration::Namespace(namespace) => (Some(namespace), namespace.tools()),
+            };
+            let deferred_namespace = namespace.is_some_and(ToolNamespace::defer_loading);
+
+            // If every member opts out, the template still defers the entire namespace. An explicit false takes
+            // effect only when at least one member inherits deferral or explicitly requests it.
+            let has_deferred_member =
+                deferred_namespace && functions.iter().any(|tool| tool.defer_loading() != Some(false));
+            for tool in functions {
+                let name = match namespace {
+                    Some(namespace) => Cow::Owned(format!("{}.{}", namespace.name(), tool.name())),
+                    None => Cow::Borrowed(tool.name()),
+                };
+                validate_tool_name(&name)?;
+                if tool.r#type() == "namespace" {
+                    return Err(RendererError::InvalidConversation {
+                        message: format!(
+                            "tool `{name}` has the type `namespace`, whose member functions a `Tool` cannot declare",
+                        ),
+                    });
+                }
+
+                // A qualified name can collide with a standalone name or with another dotted declaration.
+                if let Some(names) = &mut names
+                    && !names.insert(escape_header(&name).into_owned())
+                {
+                    return Err(RendererError::InvalidConversation {
+                        message: format!("the Muse Glimmer 1.5 recipient `{name}` names more than one function"),
+                    });
+                }
+
+                let deferred = if deferred_namespace {
+                    !has_deferred_member || tool.defer_loading() != Some(false)
+                } else {
+                    tool.defer_loading().unwrap_or(false)
+                };
+                if deferred_namespace && deferred && !self.deferred_tool_names_only {
+                    continue;
+                }
+
+                let json = format_tool(&name, tool, deferred, self.deferred_tool_names_only)?;
+                rendering.push_text("\n", None);
+                rendering.begin_region(Region::ToolDeclaration { tool: index });
+                rendering.push_text(&json, None);
+                rendering.end_region();
+            }
+        }
+        rendering.push_text("\n\n", None);
+        Ok(())
     }
 
     /// Appends the generation prompt `<|start|>assistant` to `rendering`. The model samples the text after it, so it is
@@ -544,9 +653,10 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
                 rendering.push_media(MediaKind::Image, special_tokens.image_placeholder, *token_count, index)?;
                 rendering.push_tokens(&[special_tokens.image_end])
             }
-            ContentPart::Image { .. } | ContentPart::Audio { .. } | ContentPart::Video { .. } => {
-                Err(unsupported_media(role, content))
-            }
+            ContentPart::Image { .. }
+            | ContentPart::ImageGrid { .. }
+            | ContentPart::Audio { .. }
+            | ContentPart::Video { .. } => Err(unsupported_media(role, content)),
         }
     }
 
@@ -920,6 +1030,9 @@ fn reasoning_strength(reasoning_effort: Option<&ReasoningEffort>) -> Result<&'st
 
 /// Returns the error for `content`, which is media that messages with the role `role` cannot have.
 fn unsupported_media(role: Role, content: &ContentPart) -> RendererError {
+    if matches!(content, ContentPart::ImageGrid { .. }) {
+        return unsupported("Muse Glimmer 1.5", "image grids");
+    }
     let message = if matches!(content, ContentPart::Image { .. }) {
         format!("images are unsupported in `{role}` messages")
     } else {
@@ -928,14 +1041,14 @@ fn unsupported_media(role: Role, content: &ContentPart) -> RendererError {
     RendererError::InvalidConversation { message }
 }
 
-/// Returns the escaped text of `system`, the leading system message, and the position at which each of its content
+/// Returns the escaped text of `system`, the leading instructions, and the position at which each of its content
 /// parts ends. Only in this message does the template rename reasoning effort to strength.
 fn format_instructions(system: &Message) -> Result<(String, Vec<usize>), RendererError> {
     let mut text = String::new();
     let mut ends = Vec::new();
     for part in system.content() {
         let ContentPart::Text(value) = part else {
-            return Err(unsupported_media(Role::System, part));
+            return Err(unsupported_media(system.role(), part));
         };
 
         // The template renames the phrase in the joined text, so its first bytes can be in earlier parts.
@@ -963,21 +1076,41 @@ fn validate_tool_name(name: &str) -> Result<(), RendererError> {
     Ok(())
 }
 
-/// Returns the JSON object that defines `tool` in the system block.
-fn format_tool(tool: &Tool) -> Result<String, RendererError> {
-    validate_tool_name(tool.name())?;
-    if tool.r#type() == "namespace" {
-        return Err(RendererError::InvalidConversation {
-            message: format!(
-                "tool `{}` has the type `namespace`, whose member functions a `Tool` cannot declare",
-                tool.name(),
-            ),
-        });
-    }
-
+/// Returns the metadata line for a namespace. Deferred namespaces advertise the lookup mechanism even if the
+/// template hides every member.
+fn format_namespace(namespace: &ToolNamespace, names_only: bool) -> String {
     let mut json = String::from(r#"{"name": "#);
-    write_string(&escape(tool.name()), &mut json);
+    write_string(&escape(namespace.name()), &mut json);
     json.push_str(r#", "description": "#);
+    let description = escape(namespace.description());
+    if namespace.defer_loading() {
+        let description = match (names_only, description.is_empty()) {
+            (true, _) => "[deferred: use tool_search to load descriptions and schemas]".to_string(),
+            (false, true) => "[deferred: use tool_search to discover functions]".to_string(),
+            (false, false) => format!("{description} [deferred: use tool_search to discover functions]"),
+        };
+        write_string(&description, &mut json);
+        json.push_str(r#", "has_deferred_functions": true"#);
+    } else {
+        write_string(&description, &mut json);
+    }
+    json.push('}');
+    json
+}
+
+/// Returns the JSON object that defines `tool` under its possibly qualified `name`.
+fn format_tool(name: &str, tool: &Tool, deferred: bool, names_only: bool) -> Result<String, RendererError> {
+    let mut json = String::from(r#"{"name": "#);
+    write_string(&escape(name), &mut json);
+    json.push_str(r#", "description": "#);
+    if deferred {
+        // The space before the annotation is present even for an empty description in the default mode.
+        let mut description = if names_only { String::new() } else { format!("{} ", escape(tool.description())) };
+        description.push_str("[deferred: use tool_search to load full schema]");
+        write_string(&description, &mut json);
+        json.push_str(r#", "defer_loading": true}"#);
+        return Ok(json);
+    }
     write_string(&escape(tool.description()), &mut json);
     json.push_str(r#", "parameters": "#);
 
@@ -997,8 +1130,9 @@ fn format_tool(tool: &Tool) -> Result<String, RendererError> {
     Ok(json)
 }
 
-/// Returns the valid recipients paragraph of the system block, which names the first of `tools` as an example.
-fn format_valid_recipients(tools: &[Tool]) -> String {
+/// Returns the recipient list with namespace wildcards and an example of a standalone function. The template sorts
+/// the unescaped names by Unicode code point before escaping them for the header.
+fn format_valid_recipients(tools: &[ToolDeclaration]) -> String {
     let mut text = String::from(concat!(
         "Use the appropriate recipient for each message:\n\n",
         "- \"self\": private reasoning and tool planning.\n",
@@ -1006,9 +1140,26 @@ fn format_valid_recipients(tools: &[Tool]) -> String {
         "messages sent to the user before or between tool calls.\n",
     ));
     let mut recipients = "\"self\", \"commentary\"".to_string();
-    if let Some(tool) = tools.first() {
+    if !tools.is_empty() {
         text.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
-        write!(recipients, ", \"[func_name] (e.g., {})\"", escape_header(tool.name())).unwrap();
+        let mut names = Vec::new();
+        let mut standalone = false;
+        for declaration in tools {
+            match declaration {
+                ToolDeclaration::Function(tool) => {
+                    if !standalone {
+                        names.push(format!("[func_name] (e.g., {})", tool.name()));
+                        standalone = true;
+                    }
+                }
+                ToolDeclaration::Namespace(namespace) => names.push(format!("{}.*", namespace.name())),
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            write!(recipients, ", \"{}\"", escape_header(&name)).unwrap();
+        }
     }
     text.push_str(concat!(
         "- \"user\": messages that end the assistant turn, such as a completed response or clarification question ",
@@ -1126,8 +1277,10 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+    use sha2::{Digest, Sha256};
 
     use crate::renderers::Turn;
+    use crate::renderers::conversations::RecordedResponse;
     use crate::renderers::json::JsonError;
     use crate::renderers::responses::{ResponseEvent, ResponseTextParser};
     use crate::renderers::tests::{
@@ -1135,7 +1288,10 @@ mod tests {
         assert_response_regions, assert_resumed, assert_sampled_response, assert_streamed, object, rendered,
         supervised_tokens, tokens,
     };
-    use crate::{Annotations, HuggingFaceTokenizer, SpecialTokenEncoding, StreamingProcessor, TokenizerError};
+    use crate::{
+        Annotations, HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, StreamingProcessor,
+        TokenizerError,
+    };
 
     use super::*;
 
@@ -1346,6 +1502,42 @@ mod tests {
     }
 
     #[test]
+    fn test_muse_glimmer_1_5_renderer_with_deferred_tool_names_only() {
+        let files = ToolNamespace::new("files")
+            .with_description("Files")
+            .with_defer_loading(true)
+            .with_tool(Tool::new("read").with_defer_loading(false));
+        let conversation = Conversation::default().with_tool(files);
+        let renderer = renderer();
+        let rendered = renderer.render(&conversation).unwrap();
+        let text = renderer.tokenizer().decode(rendered.tokens(), SpecialTokenDecoding::Keep).unwrap();
+
+        // Even an explicit false inherits deferral if every member supplied false.
+        let (_, declarations) = text.split_once("// Tool metadata\n").unwrap();
+        assert_eq!(
+            declarations.split_once("\n\nHere are examples").unwrap().0,
+            concat!(
+                "{\"name\": \"files\", \"description\": \"Files [deferred: use tool_search to discover functions]\", ",
+                "\"has_deferred_functions\": true}\n// Function schemas",
+            ),
+        );
+
+        let renderer = CheckedRenderer(renderer.0.with_deferred_tool_names_only(true));
+        let rendered = renderer.render(&conversation).unwrap();
+        let text = renderer.tokenizer().decode(rendered.tokens(), SpecialTokenDecoding::Keep).unwrap();
+        let (_, declarations) = text.split_once("// Tool metadata\n").unwrap();
+        assert_eq!(
+            declarations.split_once("\n\nHere are examples").unwrap().0,
+            concat!(
+                r#"{"name": "files", "description": "[deferred: use tool_search to load descriptions and schemas]", "#,
+                "\"has_deferred_functions\": true}\n// Function schemas\n",
+                "{\"name\": \"files.read\", \"description\": \"[deferred: use tool_search to load full schema]\", ",
+                "\"defer_loading\": true}",
+            ),
+        );
+    }
+
+    #[test]
     fn test_muse_glimmer_1_5_renderer_tokenizer() {
         assert_eq!(renderer().tokenizer().vocabulary_size(), 265);
     }
@@ -1354,6 +1546,12 @@ mod tests {
     fn test_muse_glimmer_1_5_renderer_current_date() {
         assert_eq!(renderer().current_date(), None);
         assert_eq!(renderer().0.with_current_date("2026-12-19").current_date(), Some("2026-12-19"));
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_deferred_tool_names_only() {
+        assert!(!renderer().deferred_tool_names_only());
+        assert!(renderer().0.with_deferred_tool_names_only(true).deferred_tool_names_only());
     }
 
     #[test]
@@ -1382,6 +1580,25 @@ mod tests {
                     (" to=user<|message|>Hello!<|eot|>", true),
                     ("<|start|>system<|message|>Reasoning effort is not renamed here.<|eot|>", false),
                     ("<|start|>user<|message|>Bye<|eot|>", false),
+                ],
+                Vec::new(),
+            ),
+        );
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_developer() {
+        let conversation = Conversation::new(vec![
+            Message::text(Role::Developer, "Reasoning effort: 7."),
+            Message::text(Role::Developer, "Reasoning effort: 8."),
+        ]);
+        assert_eq!(
+            renderer().render(&conversation),
+            rendered(
+                renderer().tokenizer(),
+                &[
+                    (&system_block("Reasoning strength: 7."), false),
+                    ("<|start|>developer<|message|>Reasoning effort: 8.<|eot|>", false),
                 ],
                 Vec::new(),
             ),
@@ -1438,6 +1655,81 @@ mod tests {
         assert_eq!(
             CheckedRenderer(renderer().0.with_current_date("2026-12-19")).render(&tool_conversation()),
             rendered(renderer().tokenizer(), TOOL_SEGMENTS, Vec::new()),
+        );
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_namespaces() {
+        let renderer = renderer();
+        let conversation = Conversation::default()
+            .with_tool(ToolNamespace::new("z").with_tool(Tool::new("find").with_defer_loading(true)))
+            .with_tool(Tool::new("lookup"))
+            .with_tool(ToolNamespace::new("a").with_tool(Tool::new("find")))
+            .with_tool(ToolNamespace::new("a"));
+        let aligned = renderer.render_with_alignment(&conversation).unwrap();
+        let rendered = aligned.output().rendered();
+        let text = renderer.tokenizer().decode(rendered.tokens(), SpecialTokenDecoding::Keep).unwrap();
+        assert_eq!(
+            text.lines().last().unwrap(),
+            r#"# Valid recipients: "self", "commentary", "[func_name] (e.g., lookup)", "a.*", "z.*", "user".<|eot|>"#,
+        );
+
+        // Metadata and function lines retain declaration order and the index of the enclosing namespace.
+        let regions = aligned.output().regions();
+        let entries = regions.entries().iter().filter(|(_, region)| matches!(region, Region::ToolDeclaration { .. }));
+        assert_labels(
+            renderer.tokenizer(),
+            rendered,
+            &Annotations::new(regions.extent(), entries.cloned()).unwrap(),
+            &[
+                (r#"{"name": "z", "description": ""}"#, Region::ToolDeclaration { tool: 0 }),
+                (r#"{"name": "a", "description": ""}"#, Region::ToolDeclaration { tool: 2 }),
+                (r#"{"name": "a", "description": ""}"#, Region::ToolDeclaration { tool: 3 }),
+                (
+                    "{\"name\": \"z.find\", \"description\": \" [deferred: use tool_search to load full schema]\", \
+                    \"defer_loading\": true}",
+                    Region::ToolDeclaration { tool: 0 },
+                ),
+                (
+                    &format!("{{\"name\": \"lookup\", \"description\": \"\", \"parameters\": {EMPTY_PARAMETERS}}}"),
+                    Region::ToolDeclaration { tool: 1 },
+                ),
+                (
+                    &format!("{{\"name\": \"a.find\", \"description\": \"\", \"parameters\": {EMPTY_PARAMETERS}}}"),
+                    Region::ToolDeclaration { tool: 2 },
+                ),
+            ],
+        );
+
+        let ambiguous = conversation.with_tool(Tool::new("a.find"));
+        assert!(matches!(
+            renderer.render(&ambiguous),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the Muse Glimmer 1.5 recipient `a.find` names more than one function",
+        ));
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_qualified_call() {
+        let renderer = renderer();
+        let call = ToolCall::new("a&b.search", object(vec![])).unwrap();
+        let conversation = Conversation::default()
+            .with_tool(ToolNamespace::new("a&b").with_tool(Tool::new("search")))
+            .with_message(Message::new(Role::Assistant).with_tool_call(call.clone().with_id("lookup")))
+            .with_message(Message::new(Role::Tool).with_tool_result(ToolResult::new("ok").with_call_id("lookup")));
+        let rendered = renderer.render(&conversation).unwrap();
+        let text = renderer.tokenizer().decode(rendered.tokens(), SpecialTokenDecoding::Keep).unwrap();
+        assert_eq!(
+            text.split_once("<|eot|>").unwrap().1,
+            concat!(
+                "<|start|>assistant to=a&b.search<|message|><atem:function_calls>\n",
+                "<atem:invoke name=\"a&amp;b.search\">\n</atem:invoke>\n</atem:function_calls><|eot|>",
+                "<|start|>tool a&b.search<|message|><tool_output name=\"a&amp;b.search\">\nok\n</tool_output><|eot|>",
+            ),
+        );
+        assert_eq!(
+            renderer.parse(&supervised_tokens(&rendered)),
+            Ok(Message::new(Role::Assistant).with_tool_call(call)),
         );
     }
 
@@ -1594,6 +1886,48 @@ mod tests {
         assert_eq!(&prompt.tokens()[start..], ending);
         assert!(prompt.supervision()[start]);
         assert_eq!(&prompt.supervision()[start + 1..], vec![false; ending.len() - 1]);
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_recorded_response_after_tool_call() {
+        let renderer = renderer();
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        let base = renderer.render_prompt(&conversation).unwrap();
+        let call = ToolCall::new("f", object(vec![])).unwrap();
+        let assistant = Message::new(Role::Assistant).with_tool_call(call);
+        let incomplete = assistant.clone().with_is_complete(false);
+        let prompt = renderer.render_prompt(&conversation.clone().with_message(incomplete)).unwrap();
+
+        // The unsupervised opener after the authored call starts a new block. The parser for this prompt sees
+        // just the new answer. Parsing the recording from the original prompt recovers both parts exactly once.
+        let sampled = tokens(renderer.tokenizer(), " to=user<|message|>A<|eot|>");
+        let (answer, _) = renderer.response_parser(&prompt).unwrap().parse(&sampled).unwrap();
+        assert_eq!(answer, Message::text(Role::Assistant, "A"));
+
+        // Pause just before the stop marker. Resuming keeps the same boundary after the opener.
+        let (first, last) = sampled.split_at(sampled.len() - 1);
+        let mut recording = RecordedResponse::from_prompts(&base, &prompt, first.to_vec()).unwrap();
+        let partial = assistant.clone().with_recorded_response(recording.clone()).with_is_complete(false);
+        let history = conversation.clone().with_message(partial);
+        let resumed = renderer.render_prompt(&history).unwrap();
+        let aligned = renderer.render_prompt_with_alignment(&history).unwrap();
+        assert_eq!(aligned.output().rendered(), &resumed);
+        assert!(aligned.alignment().has_generated_part(prompt.tokens().len() - 1).unwrap());
+        assert_sampled_response(&resumed, &prompt, first, 0);
+        assert_eq!(renderer.response_parser(&resumed).unwrap().parse(last).unwrap().0, answer);
+
+        recording.append_sampled_tokens(last);
+        let (response, _) = renderer.response_parser(&base).unwrap().parse(recording.tokens()).unwrap();
+        assert_eq!(response, assistant.with_text("A"));
+
+        let history = conversation.with_message(response.with_recorded_response(recording));
+        let rendered = renderer.render(&history).unwrap();
+        let aligned = renderer.render_with_alignment(&history).unwrap();
+        assert_eq!(aligned.output().rendered(), &rendered);
+        assert!(aligned.alignment().has_generated_part(prompt.tokens().len() - 1).unwrap());
+        assert_sampled_response(&rendered, &prompt, &sampled, 0);
+        assert_eq!(&rendered.supervision()[..prompt.tokens().len()], prompt.supervision());
+        assert_eq!(rendered.tokens().len(), prompt.tokens().len() + sampled.len());
     }
 
     #[test]
@@ -1826,7 +2160,7 @@ mod tests {
             ));
         }
 
-        // The renderer cannot express tool namespaces or non-finite argument values.
+        // A type tag alone cannot declare a namespace. Argument values must be finite.
         let conversation = Conversation::default().with_tool(Tool::new("files").with_type("namespace"));
         assert!(matches!(
             renderer().render(&conversation),
@@ -1858,6 +2192,12 @@ mod tests {
                 if message == "images are unsupported in `system` messages",
         ));
 
+        let message = Message::new(Role::User).with_content_part(ContentPart::ImageGrid { rows: 2, columns: 3 });
+        assert_eq!(
+            renderer().render(&Conversation::new(vec![message])),
+            Err(unsupported("Muse Glimmer 1.5", "image grids")),
+        );
+
         // Both the text and image paths reject audio and video.
         let message = Message::new(Role::User).with_content_part(ContentPart::Audio { token_count: 1 });
         assert!(matches!(
@@ -1865,8 +2205,7 @@ mod tests {
             Err(RendererError::InvalidConversation { message })
                 if message == "the Muse Glimmer 1.5 renderer accepts only text and images",
         ));
-        let message =
-            Message::new(Role::Assistant).with_content_part(ContentPart::Video { token_count: 1, timestamps: vec![0] });
+        let message = Message::new(Role::Assistant).with_content_part(ContentPart::video(1, [0]));
         assert!(matches!(
             renderer().render(&Conversation::new(vec![message])),
             Err(RendererError::InvalidConversation { message })
@@ -2110,12 +2449,77 @@ mod tests {
         let renderer = MuseGlimmer1_5Renderer::new(&tokenizer).unwrap().with_current_date("2026-12-19");
         let renderer = CheckedRenderer(renderer);
 
+        // At `4bc2b4050e6e`, a developer message after the initial instructions keeps its own header.
+        let conversation = Conversation::new(vec![
+            Message::text(Role::System, "System."),
+            Message::text(Role::Developer, "Be brief."),
+            Message::text(Role::User, "Hi"),
+        ]);
+        let system = system_block("Current date: 2026-12-19.\n\nSystem.\n\nReasoning strength: 512.");
+        let text = format!(
+            "{system}<|start|>developer<|message|>Be brief.<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant",
+        );
+        let expected = tokenizer.encode(&text, SpecialTokenEncoding::Parse).unwrap();
+        assert_eq!(expected.len(), 162);
+        assert_eq!(renderer.render_prompt(&conversation).unwrap().tokens(), expected);
+
         // The release encodes the whole rendered template at once. `tokenizers` 0.23.3 gives 843 tokens here.
         let mut text = TOOL_SEGMENTS.iter().map(|(text, _)| *text).collect::<String>();
         text.push_str("<|start|>assistant");
         let expected = tokenizer.encode(&text, SpecialTokenEncoding::Parse).unwrap();
         assert_eq!(expected.len(), 843);
         assert_eq!(renderer.render_prompt(&tool_conversation()).unwrap().tokens(), expected);
+
+        // SHA-256 of all little-endian u32 token IDs from the release template at `4bc2b4050e6e`, Jinja 3.1.6
+        // and tokenizers 0.23.3. The template omits return schemas in both standalone and qualified declarations.
+        let weather = Tool::new("weather")
+            .with_description("Look up the weather.")
+            .with_parameters(JsonValue::parse(r#"{"type":"object"}"#).unwrap())
+            .with_return_schema(
+                JsonValue::parse(r#"{"type":"object","description":"Weather at the requested city."}"#).unwrap(),
+            );
+        let namespace = ToolNamespace::new("travel").with_description("Travel").with_tool(weather.clone());
+        let lookup = Tool::new("lookup").with_description("Look things up.");
+        let deferred =
+            namespace.clone().with_defer_loading(true).with_tool(Tool::new("search").with_defer_loading(false));
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        let cases = [
+            (
+                conversation.clone().with_tool(weather),
+                false,
+                "ec895b6008e8245a6dcf085250447332f2911afa1120fbde5028636537542c23",
+            ),
+            (
+                conversation.clone().with_tool(namespace.clone()),
+                false,
+                "8fef4d68317f77844b36c7ff457f2971a579339b88a703ca173d5c573acbd09e",
+            ),
+            (
+                conversation.clone().with_tool(lookup).with_tool(namespace),
+                false,
+                "5f0d1acbff31a6d0bd718e832ea25bcbc188829c18c52f62c24866e7d36c5e67",
+            ),
+            (
+                conversation.clone().with_tool(deferred.clone()),
+                false,
+                "53aae75bb8a7572adb7a0b0f6cd7a826a14a708232f2f4d84c29221a37ac07b2",
+            ),
+            (
+                conversation.with_tool(deferred),
+                true,
+                "8302e24de2fd546277786d66cb2732dc476d650a37c41bc60fe88d388081df9f",
+            ),
+        ];
+        for (conversation, names_only, expected) in cases {
+            let renderer = CheckedRenderer(renderer.0.clone().with_deferred_tool_names_only(names_only));
+            let rendered = renderer.render_prompt(&conversation).unwrap();
+            let mut digest = Sha256::new();
+            for &token in rendered.tokens() {
+                digest.update(u32::try_from(token).unwrap().to_le_bytes());
+            }
+            let actual = digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            assert_eq!(actual, expected, "{conversation:?}");
+        }
     }
 
     #[test]
@@ -2211,6 +2615,15 @@ mod tests {
         let message = Message::new(Role::Assistant).with_reasoning("Think.").with_text("Hello!");
         let rendered = renderer.render(&Conversation::new(vec![message.clone()])).unwrap();
         assert_eq!(renderer.parse(&supervised_tokens(&rendered)), Ok(message));
+
+        // The invocation determines the function name even if the recipient names another namespace.
+        let response = tokens(
+            renderer.tokenizer(),
+            " to=a.find<|message|><atem:function_calls><atem:invoke name=\"b.find\"></atem:invoke>\
+            </atem:function_calls><|eot|>",
+        );
+        let call = ToolCall::new("b.find", object(vec![])).unwrap();
+        assert_eq!(renderer.parse(&response), Ok(Message::new(Role::Assistant).with_tool_call(call)));
 
         // The parser accepts the opener that the prompt supplies.
         assert_eq!(

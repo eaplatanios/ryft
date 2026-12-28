@@ -6,15 +6,18 @@ use std::collections::HashMap;
 use std::mem::take;
 use std::ops::Range;
 
+use crate::renderers::conversations::{
+    ContentPart, Conversation, Message, MessagePart, ReasoningEffort, RecordedResponse, Role, Tool, ToolCall,
+    ToolOutput, ToolResult,
+};
 use crate::renderers::json::{JsonFormat, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
     ResponseBuilder, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, malformed, unexpected_marker,
 };
 use crate::renderers::{
-    AnnotatedConversation, ContentPart, Conversation, MediaKind, Message, MessagePart, Messages, ReasoningEffort,
-    Region, RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall,
-    ToolOutput, ToolResult, is_special_token, special_token, unsupported, validate_messages,
+    AnnotatedConversation, MediaKind, Messages, Region, RenderedConversation, RenderedConversationBuilder, Renderer,
+    RendererError, is_special_token, special_token, unsupported,
 };
 use crate::{AlignedOutput, Annotations, TokenId, Tokenizer, Tokens};
 
@@ -64,6 +67,9 @@ impl Gemma4Template {
 ///
 /// [chat template]: https://huggingface.co/google/gemma-4-31B-it/blob/68abe48010cb/chat_template.jinja
 ///
+/// A leading system or developer message supplies the instructions of the system turn. The renderer accepts
+/// instructions only at the beginning of the conversation.
+///
 /// The generation prompt supplies the model header except after tool calls, where it appends nothing or opens only the
 /// thought channel if the calls have results and thinking is enabled. This rule also applies when the assistant
 /// supplied text alongside calls and the template closed the turn after that text. [`Gemma4Template::E2B`] and
@@ -75,13 +81,20 @@ impl Gemma4Template {
 /// message, and [`Self::with_preserve_reasoning`] also retains it for earlier tool calls.
 ///
 /// The supervision mask marks model output, including the stop token. Turn headers, observations, media features and
-/// newlines after completed turns are context. A video occupies one timestamped span per sampled frame. Audio is
-/// supported on E2B, E4B and Unified 12B. Supply counts from the corresponding processor before rendering.
+/// newlines after completed turns are context. Supply feature counts from the corresponding processor. Images occupy
+/// a single contiguous span. Audio is supported on E2B, E4B and Unified 12B.
 ///
-/// Tool declarations use typed parameter schemas. The literal string delimiter `<|"|>` cannot be escaped in a tool
-/// payload, and a `null` argument is spelled as in JSON. Consecutive assistant messages, with the tool results between
-/// them, form one model turn that only the last of them ends. That turn stays open if it ends with tool results and no
-/// content at the end of the conversation.
+/// Each sampled video frame occupies one span preceded by its timestamp in minutes and seconds. Provide frames in
+/// presentation order, allowing multiple frames within the same second. Use [`ContentPart::video`] for the uniform
+/// frame size of the release processor. Ryft also supports [`ContentPart::Video`] with different counts per frame.
+///
+/// Tool declarations use typed parameter schemas. A [return schema](Tool::with_return_schema) must declare an object.
+/// The template includes its description and type but omits its properties. It declares deferred functions too. The
+/// renderer rejects namespaces. The literal string delimiter `<|"|>` cannot be escaped in a tool payload, and a `null`
+/// argument is spelled as in JSON.
+///
+/// Consecutive assistant messages, with the tool results between them, form one model turn that only the last of them
+/// ends. That turn stays open if it ends with tool results and no content at the end of the conversation.
 ///
 /// # Message Parts
 ///
@@ -243,12 +256,12 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
         };
 
         let messages = conversation.messages();
-        validate_messages(messages)?;
+        conversation.validate()?;
 
         rendering.push_tokens(&[special_tokens.sequence_start])?;
 
         let mut index = 0;
-        let system = messages.first().filter(|message| message.role() == Role::System);
+        let system = messages.first().filter(|message| matches!(message.role(), Role::System | Role::Developer));
         if thinking || system.is_some() || !conversation.tools().is_empty() {
             rendering.begin_turn();
             rendering.push_tokens(&[special_tokens.turn_start])?;
@@ -266,7 +279,8 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                 index += 1;
             }
 
-            for (tool_index, tool) in conversation.tools().iter().enumerate() {
+            for (tool_index, declaration) in conversation.tools().iter().enumerate() {
+                let tool = declaration.function("Gemma 4")?;
                 rendering.begin_region(Region::ToolDeclaration { tool: tool_index });
                 rendering.push_tokens(&[special_tokens.tool_start])?;
                 self.render_payload(rendering, &format_tool_declaration(tool)?, None)?;
@@ -323,15 +337,15 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                         rendering.push_text("model\n", None);
                     }
 
-                    (index, state) = if let Some(tokens) = message.sampled_tokens() {
-                        self.render_sampled_message(rendering, messages, index, tokens, channel_open)?
+                    (index, state) = if let Some(response) = message.recorded_response() {
+                        self.render_recorded_message(rendering, messages, index, response, channel_open)?
                     } else {
                         validate_parts(message, thinking)?;
                         let after_last_user = last_user.is_none_or(|last| index > last);
                         self.render_assistant_message(rendering, messages, index, channel_open, after_last_user)?
                     };
                 }
-                Role::System | Role::Tool => {
+                Role::System | Role::Developer | Role::Tool => {
                     return Err(RendererError::InvalidConversation {
                         message: format!("unexpected `{}` turn at index {index}", message.role()),
                     });
@@ -452,21 +466,21 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
         Ok((next, state))
     }
 
-    /// Renders the sampled `tokens` of the assistant message at `index` and its tool results, returning the index of
-    /// the next message and the state of the turn. `channel_open` is whether the generation prefix opened the thought
-    /// channel.
-    fn render_sampled_message(
+    /// Replays the recorded `response` of the assistant message at `index` and renders its tool results. Returns the
+    /// index of the next message and the state of the turn. `channel_open` is whether the generation prefix opened
+    /// the thought channel.
+    fn render_recorded_message(
         &self,
         rendering: &mut RenderedConversationBuilder<'_, T>,
         messages: &[Message],
         index: usize,
-        tokens: &[TokenId],
+        response: &RecordedResponse,
         channel_open: bool,
     ) -> Result<(usize, TurnState), RendererError> {
         let special_tokens = &self.special_tokens;
         let is_complete = messages[index].is_complete();
         rendering.add_message(index);
-        let stop = rendering.push_sampled_tokens(tokens, &self.stop_tokens, index, is_complete)?;
+        let stop = rendering.push_recorded_response(response, &self.stop_tokens, index, is_complete)?;
         let next = index + 1;
         if stop == Some(special_tokens.sequence_end) {
             return Ok((next, TurnState::Ended));
@@ -492,7 +506,7 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
         // Before a later message, close any unfinished thought and the turn with unsupervised context.
         if next < messages.len() {
             let channel = [special_tokens.channel_start, special_tokens.channel_end];
-            let channel_open = match tokens.iter().rev().find(|token| channel.contains(token)) {
+            let channel_open = match response.tokens().iter().rev().find(|token| channel.contains(token)) {
                 Some(token) => *token == special_tokens.channel_start,
                 None => channel_open,
             };
@@ -582,7 +596,7 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                     has_content |= !text.is_empty();
 
                     // System text in a list gets a trailing space even if the list has only one part.
-                    if message.role() == Role::System && message.string_content().is_none() {
+                    if matches!(message.role(), Role::System | Role::Developer) && message.string_content().is_none() {
                         rendering.push_text(" ", None);
                     }
                     continue;
@@ -601,6 +615,7 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                     rendering.push_tokens(&[special_tokens.image_end])?;
                     rendering.end_region();
                 }
+                ContentPart::ImageGrid { .. } => return Err(unsupported("Gemma 4", "image grids")),
                 ContentPart::Audio { token_count } => {
                     if matches!(self.template, Gemma4Template::Dense31B | Gemma4Template::Moe26BA4B) {
                         return Err(RendererError::InvalidConversation {
@@ -614,22 +629,23 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                     rendering.push_tokens(&[special_tokens.audio_end])?;
                     rendering.end_region();
                 }
-                ContentPart::Video { token_count, timestamps } => {
-                    if timestamps.is_empty() || !timestamps.is_sorted() {
+                ContentPart::Video { frames } => {
+                    if frames.is_empty() || !frames.is_sorted_by_key(|frame| frame.timestamp()) {
                         return Err(RendererError::InvalidConversation {
                             message: "video timestamps must be non-empty and in presentation order".to_string(),
                         });
                     }
 
                     rendering.begin_region(region);
-                    for (frame, &seconds) in timestamps.iter().enumerate() {
-                        let separator = if frame == 0 { "" } else { " " };
+                    for (position, frame) in frames.iter().enumerate() {
+                        let separator = if position == 0 { "" } else { " " };
+                        let seconds = frame.timestamp();
                         rendering.push_text(&format!("{separator}{:02}:{:02} ", seconds / 60, seconds % 60), None);
                         rendering.push_tokens(&[special_tokens.image_start])?;
                         rendering.push_media(
                             MediaKind::Video,
                             special_tokens.video_placeholder,
-                            *token_count,
+                            frame.token_count(),
                             index,
                         )?;
                         rendering.push_tokens(&[special_tokens.image_end])?;
@@ -684,7 +700,7 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
 
         // Parsed calls have no identifiers. Positions are reliable only when all results are anonymous and ordered.
         let calls = messages[index].tool_calls().collect::<Vec<_>>();
-        let sampled = messages[index].sampled_tokens().is_some();
+        let sampled = messages[index].recorded_response().is_some();
         let positional = sampled
             && results.len() == calls.len()
             && results
@@ -1239,6 +1255,29 @@ fn format_tool_declaration(tool: &Tool) -> Result<String, RendererError> {
         text.push_str(",parameters:");
         write_schema(parameters, true, &mut text)?;
     }
+
+    if let Some(schema) = tool.return_schema() {
+        // The template closes the response block only for object types.
+        if !matches!(schema.get("type"), Some(JsonValue::String(kind)) if kind.eq_ignore_ascii_case("object")) {
+            return Err(RendererError::InvalidConversation {
+                message: format!("the Gemma 4 return schema of `{}` must declare an object", tool.name()),
+            });
+        }
+        text.push_str(",response:{");
+        if let Some(description) = schema.get("description").filter(|value| value.is_truthy()) {
+            let JsonValue::String(description) = description else {
+                return Err(RendererError::InvalidConversation {
+                    message: format!("the Gemma 4 return description of `{}` must be a string", tool.name()),
+                });
+            };
+            text.push_str("description:");
+            write_quoted(description, &mut text)?;
+            text.push(',');
+        }
+        text.push_str("type:");
+        write_quoted("OBJECT", &mut text)?;
+        text.push('}');
+    }
     text.push('}');
     Ok(text)
 }
@@ -1455,6 +1494,7 @@ mod tests {
     use serde_json::json;
 
     use crate::renderers::Turn;
+    use crate::renderers::conversations::{ToolNamespace, VideoFrame};
     use crate::renderers::responses::{ResponseEvent, ResponseTextParser};
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
@@ -1642,6 +1682,13 @@ mod tests {
         let sampled = supervised_tokens(rendered_conversation.as_ref().unwrap());
         assert_eq!(renderer.parse(&sampled), Ok(Message::text(Role::Assistant, "Visible.")));
 
+        // Developer instructions join the system turn. A scalar has no trailing space.
+        let conversation = Conversation::new(vec![Message::text(Role::Developer, " Be brief. ")]);
+        assert_eq!(
+            renderer.render(&conversation),
+            rendered(renderer.tokenizer(), &[("<bos><|turn>system\nBe brief.<turn|>\n", false)], Vec::new()),
+        );
+
         // Each part of system content with several parts is followed by a space.
         let system = Message::text(Role::System, " Be ").with_content_part(ContentPart::Text("brief. ".to_string()));
         assert_eq!(
@@ -1803,6 +1850,24 @@ mod tests {
         assert_eq!(
             renderer.render(&schema_conversation()),
             rendered(renderer.tokenizer(), &[(expected, false)], Vec::new()),
+        );
+    }
+
+    #[test]
+    fn test_gemma_4_renderer_render_return_schema() {
+        let renderer = renderer(Gemma4Template::Dense31B);
+        let schema = JsonValue::parse(r#"{"type":"Object","properties":{"x":{"type":"number"}}}"#).unwrap();
+        let tool = Tool::new("f").with_return_schema(schema).with_defer_loading(true);
+        let conversation = Conversation::default().with_tool(tool);
+
+        // The template declares deferred functions but drops the properties of the return schema.
+        let declaration = r#"<|tool>declaration:f{description:<|"|><|"|>,response:{type:<|"|>OBJECT<|"|>}}<tool|>"#;
+        let aligned = renderer.render_with_alignment(&conversation).unwrap();
+        assert_labels(
+            renderer.tokenizer(),
+            aligned.output().rendered(),
+            aligned.output().regions(),
+            &[(declaration, Region::ToolDeclaration { tool: 0 })],
         );
     }
 
@@ -2284,6 +2349,29 @@ mod tests {
     }
 
     #[test]
+    fn test_gemma_4_renderer_render_recorded_response_unfinished() {
+        let renderer = renderer(Gemma4Template::E2B);
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")])
+            .with_reasoning_effort(ReasoningEffort::Named("enabled".to_string()));
+        let base = renderer.render_prompt(&conversation).unwrap();
+        let prefix = Message::new(Role::Assistant).with_reasoning("Hm").with_is_complete(false);
+        let prompt = renderer.render_prompt(&conversation.clone().with_message(prefix)).unwrap();
+
+        // Only the authored prefix opens the thought. The next user turn must close it.
+        let sampled = tokens(renderer.tokenizer(), "B");
+        let recording = RecordedResponse::from_prompts(&base, &prompt, sampled.clone()).unwrap();
+        let conversation = conversation
+            .with_message(Message::new(Role::Assistant).with_recorded_response(recording))
+            .with_message(Message::text(Role::User, "Go on"));
+        let rendered = renderer.render(&conversation).unwrap();
+        assert_sampled_response(&rendered, &prompt, &sampled, 0);
+        assert_eq!(
+            &rendered.tokens()[rendered.sampled_spans()[0].end..],
+            tokens(renderer.tokenizer(), "<channel|><turn|>\n<|turn>user\nGo on<turn|>\n"),
+        );
+    }
+
+    #[test]
     fn test_gemma_4_renderer_render_sampled_tokens_unfinished() {
         let renderer = renderer(Gemma4Template::E2B);
         let tokenizer = renderer.tokenizer();
@@ -2477,7 +2565,7 @@ mod tests {
         let renderer = renderer(Gemma4Template::E4B);
         let message = Message::new(Role::User)
             .with_content_part(ContentPart::Image { token_count: 2 })
-            .with_content_part(ContentPart::Video { token_count: 1, timestamps: vec![1, 65] })
+            .with_content_part(ContentPart::video(1, [1, 65]))
             .with_content_part(ContentPart::Audio { token_count: 3 });
         let rendered_conversation = renderer.render(&Conversation::new(vec![message])).unwrap();
         let expected_tokens = tokens(
@@ -2490,6 +2578,44 @@ mod tests {
         assert_eq!(rendered_conversation.image_spans(), from_ref(&(8..10)));
         assert_eq!(rendered_conversation.video_spans(), &[18..19, 28..29]);
         assert_eq!(rendered_conversation.audio_spans(), from_ref(&(31..34)));
+    }
+
+    #[test]
+    fn test_gemma_4_renderer_render_video_frames() {
+        let renderer = renderer(Gemma4Template::Dense31B);
+        let frames = vec![VideoFrame::new(0, 2), VideoFrame::new(9, 5), VideoFrame::new(65, 1)];
+        let message = Message::text(Role::User, "A")
+            .with_content_part(ContentPart::Video { frames })
+            .with_content_part(ContentPart::Image { token_count: 2 })
+            .with_content_part(ContentPart::video(1, [0, 0]))
+            .with_text("B");
+        let aligned = renderer.render_with_alignment(&Conversation::new(vec![message])).unwrap();
+        let rendered = aligned.output().rendered();
+
+        // The first video uses Ryft's variable frame sizes. Timestamps and delimiters belong to the video part
+        // but fall outside the feature spans.
+        assert_labels(
+            renderer.tokenizer(),
+            rendered,
+            aligned.output().regions(),
+            &[
+                ("A", Region::Part { message: 0, part: 0 }),
+                (
+                    "00:00 <|image><|video|><|video|><image|> \
+                    00:09 <|image><|video|><|video|><|video|><|video|><|video|><image|> \
+                    01:05 <|image><|video|><image|>",
+                    Region::Part { message: 0, part: 1 },
+                ),
+                ("<|image><|image|><|image|><image|>", Region::Part { message: 0, part: 2 }),
+                (
+                    "00:00 <|image><|video|><image|> 00:00 <|image><|video|><image|>",
+                    Region::Part { message: 0, part: 3 },
+                ),
+                ("B", Region::Part { message: 0, part: 4 }),
+            ],
+        );
+        assert_eq!(rendered.video_spans(), &[15..17, 26..31, 40..41, 53..54, 63..64]);
+        assert_eq!(rendered.image_spans(), from_ref(&(43..45)));
     }
 
     #[test]
@@ -2513,6 +2639,12 @@ mod tests {
         assert!(matches!(
             renderer.render(&conversation),
             Err(RendererError::InvalidConversation { message }) if message == "unexpected `system` turn at index 2",
+        ));
+        let conversation =
+            Conversation::new(vec![Message::text(Role::System, "A"), Message::text(Role::Developer, "B")]);
+        assert!(matches!(
+            renderer.render(&conversation),
+            Err(RendererError::InvalidConversation { message }) if message == "unexpected `developer` turn at index 1",
         ));
         let conversation = Conversation::new(vec![
             Message::text(Role::User, "A"),
@@ -2587,26 +2719,48 @@ mod tests {
                 if message == "the Gemma 4 31B and 26B-A4B models do not accept audio",
         ));
 
+        let message = Message::new(Role::User).with_content_part(ContentPart::ImageGrid { rows: 2, columns: 3 });
+        assert_eq!(renderer.render(&Conversation::new(vec![message])), Err(unsupported("Gemma 4", "image grids")));
+
         // Each video needs at least one frame, in presentation order.
-        let message =
-            Message::new(Role::User).with_content_part(ContentPart::Video { token_count: 1, timestamps: Vec::new() });
+        let message = Message::new(Role::User).with_content_part(ContentPart::video(1, []));
         assert!(matches!(
             renderer.render(&Conversation::new(vec![message])),
             Err(RendererError::InvalidConversation { message })
                 if message == "video timestamps must be non-empty and in presentation order",
         ));
-        let message =
-            Message::new(Role::User).with_content_part(ContentPart::Video { token_count: 1, timestamps: vec![2, 1] });
+        let message = Message::new(Role::User).with_content_part(ContentPart::video(1, [2, 1]));
         assert!(matches!(
             renderer.render(&Conversation::new(vec![message])),
             Err(RendererError::InvalidConversation { message })
                 if message == "video timestamps must be non-empty and in presentation order",
+        ));
+
+        // Each frame needs a nonempty feature span that fits in the remaining context.
+        let frames = vec![VideoFrame::new(0, 1), VideoFrame::new(1, 0)];
+        let message = Message::new(Role::User).with_content_part(ContentPart::Video { frames });
+        assert!(matches!(
+            renderer.render(&Conversation::new(vec![message])),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the media span at position 24 must not be empty",
+        ));
+        let message = Message::new(Role::User).with_content_part(ContentPart::video(usize::MAX, [0]));
+        assert!(matches!(
+            renderer.render(&Conversation::new(vec![message])),
+            Err(RendererError::InvalidConversation { message })
+                if message == format!("cannot append `{}` tokens at position 14 for capacity `262144`", usize::MAX),
         ));
     }
 
     #[test]
     fn test_gemma_4_renderer_render_tool_errors() {
         let renderer = renderer(Gemma4Template::Dense31B);
+
+        let namespace = ToolNamespace::new("files").with_tool(Tool::new("read"));
+        assert_eq!(
+            renderer.render(&Conversation::default().with_tool(namespace)),
+            Err(unsupported("Gemma 4", "tool namespaces")),
+        );
 
         // Literal delimiters in a description and punctuation in a bare key would change the grammar.
         let conversation = Conversation::default().with_tool(Tool::new("f").with_description(QUOTE));
@@ -2622,6 +2776,23 @@ mod tests {
         ));
 
         // Every schema needs an unambiguous type.
+        for schema in ["{}", r#"{"type":"null"}"#, r#"{"type":"array"}"#, r#"{"type":"string"}"#] {
+            let tool = Tool::new("f").with_return_schema(JsonValue::parse(schema).unwrap());
+            assert!(matches!(
+                renderer.render(&Conversation::default().with_tool(tool)),
+                Err(RendererError::InvalidConversation { message })
+                    if message == "the Gemma 4 return schema of `f` must declare an object",
+            ));
+        }
+
+        let schema = JsonValue::parse(r#"{"type":"object","description":1}"#).unwrap();
+        let conversation = Conversation::default().with_tool(Tool::new("f").with_return_schema(schema));
+        assert!(matches!(
+            renderer.render(&conversation),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the Gemma 4 return description of `f` must be a string",
+        ));
+
         let parameters = JsonValue::parse(r#"{"properties":{"x":{"type":"string"}}}"#).unwrap();
         let conversation = Conversation::default().with_tool(Tool::new("f").with_parameters(parameters));
         assert!(matches!(
@@ -2718,6 +2889,19 @@ mod tests {
                 60688, 52, 1807, 47, 106, 107,
             ],
         );
+
+        // Gemma4Processor in Transformers 5.27.1 repeats the same number of features for each sampled frame.
+        let message = Message::new(Role::User).with_content_part(ContentPart::video(2, [0, 9, 65]));
+        let rendered = renderer.render(&Conversation::new(vec![message])).unwrap();
+        assert_eq!(
+            rendered.tokens(),
+            &[
+                2, 105, 2364, 107, 236771, 236771, 236787, 236771, 236771, 236743, 255999, 258884, 258884, 258882,
+                236743, 236771, 236771, 236787, 236771, 236819, 236743, 255999, 258884, 258884, 258882, 236743, 236771,
+                236770, 236787, 236771, 236810, 236743, 255999, 258884, 258884, 258882, 106, 107,
+            ],
+        );
+        assert_eq!(rendered.video_spans(), &[11..13, 22..24, 33..35]);
     }
 
     #[test]
@@ -2729,7 +2913,7 @@ mod tests {
             Message::text(Role::User, "See ")
                 .with_content_part(ContentPart::Text(" ".to_string()))
                 .with_content_part(ContentPart::Image { token_count: 2 })
-                .with_content_part(ContentPart::Video { token_count: 1, timestamps: vec![1, 65] }),
+                .with_content_part(ContentPart::video(1, [1, 65])),
             Message::new(Role::Assistant)
                 .with_reasoning("Hm")
                 .with_text("Done")
@@ -2966,6 +3150,37 @@ mod tests {
         // The release template at `68abe48010cb` supplies the empty thought channel before sampling.
         let renderer = release_renderer();
         let tokenizer = renderer.tokenizer();
+
+        // A list with one developer text retains the space after the text.
+        let instructions = Message::new(Role::Developer).with_content_part(ContentPart::Text(" Hi ".to_string()));
+        let conversation = Conversation::new(vec![instructions, Message::text(Role::User, "Hi")]);
+        assert_eq!(
+            renderer.render_prompt(&conversation).unwrap().tokens(),
+            &[
+                2, 105, 9731, 107, 10979, 236743, 106, 107, 105, 2364, 107, 10979, 106, 107, 105, 4368, 107, 100,
+                45518, 107, 101
+            ],
+        );
+
+        // With thinking enabled, the return schema follows the parameters in the same declaration.
+        let weather = Tool::new("weather")
+            .with_description("Forecast.")
+            .with_parameters(JsonValue::parse(r#"{"type":"object"}"#).unwrap())
+            .with_return_schema(JsonValue::parse(r#"{"type":"object","description":"Weather."}"#).unwrap());
+        let conversation =
+            Conversation::new(vec![Message::text(Role::Developer, " Be brief. "), Message::text(Role::User, "Hi")])
+                .with_tool(weather)
+                .with_reasoning_effort(ReasoningEffort::Named("enabled".to_string()));
+        assert_eq!(
+            renderer.render_prompt(&conversation).unwrap().tokens(),
+            &[
+                2, 105, 9731, 107, 98, 107, 3912, 8652, 236761, 46, 163688, 236787, 19323, 236782, 7777, 236787, 52,
+                101170, 236761, 52, 236764, 19031, 29616, 2084, 236787, 52, 60688, 52, 1263, 6275, 29616, 7777, 236787,
+                52, 26588, 236761, 52, 236764, 2084, 236787, 52, 60688, 52, 1807, 47, 106, 107, 105, 2364, 107, 10979,
+                106, 107, 105, 4368, 107,
+            ],
+        );
+
         let conversation = Conversation::new(vec![Message::text(Role::User, " Paris? ")]);
         let prompt = renderer.render_prompt(&conversation).unwrap();
         assert_eq!(
