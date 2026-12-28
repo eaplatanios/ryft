@@ -1570,6 +1570,12 @@ impl KernelCodeGenerator {
             syn::Pat::Tuple(tuple) if local.attrs.is_empty() => {
                 return self.generate_tuple_local(tuple, &initializer.expr, scope);
             }
+            _ if !local.attrs.is_empty() => {
+                return Err(syn::Error::new_spanned(
+                    &local.pat,
+                    "`#[specialize]` requires a named local initialized by an `if` expression",
+                ));
+            }
             _ => return Err(syn::Error::new_spanned(&local.pat, "unsupported kernel local pattern")),
         };
 
@@ -1985,8 +1991,8 @@ impl KernelCodeGenerator {
         scope: &Scope,
         dimension: bool,
     ) -> syn::Result<GeneratedValue> {
-        // A declared dimension fixes both operands. Otherwise, a static expression becomes a constant dimension
-        // only if the other input is a dimension.
+        // A declared dimension fixes both inputs. Otherwise, a static expression becomes a constant dimension only if
+        // the other input is a dimension.
         let generate_static = |input: &syn::Expr, other: ValueKind| match (binary, other) {
             (BinaryFunction::ArrayOrDimension(_), ValueKind::Dimension) => self.generate_dimension(input, scope),
             _ => self.generate_value(input, scope),
@@ -5101,6 +5107,10 @@ mod tests {
         for (statement, message) in [
             (parse_quote!(let other: Array = accumulator;), "kernel locals only accept the type `Dimension`"),
             (parse_quote!(let (a, b): (Dimension, Dimension) = f(size);), "unsupported kernel local pattern"),
+            (
+                parse_quote!(#[specialize] let (a, b) = if true { f(size) } else { g(size) };),
+                "`#[specialize]` requires a named local initialized by an `if` expression",
+            ),
             (parse_quote!(let storage: Dimension = scratch::<i32>([]);), "expected a kernel dimension"),
             (parse_quote!(size = left;), "expected a kernel dimension"),
         ] {

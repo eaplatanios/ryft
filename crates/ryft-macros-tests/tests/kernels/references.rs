@@ -8,15 +8,15 @@ use core_alias::{
 };
 use kernels_alias::{
     KernelContextExtension, KernelDefinition, KernelError, KernelInitializationError, KernelRead,
-    KernelReferenceTarget, KernelWrite,
+    KernelReferenceTarget, KernelWrite, TileRead, TileWrite,
 };
 
 use super::views::update_cache;
 
 /// Copies one tile with the declared padding and clipping. The two indices need not select the same tile.
 fn copy_tile<V, I>(
-    source: &impl KernelRead<V, I>,
-    destination: &mut impl KernelWrite<V, I>,
+    source: &impl TileRead<V, I>,
+    destination: &mut impl TileWrite<V, I>,
     write_index: &I,
     read_index: &I,
 ) -> Result<(), ProgramError> {

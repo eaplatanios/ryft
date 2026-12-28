@@ -720,7 +720,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// assignments, including tuple assignments. For example, `tile = 1;` assigns a constant dimension to a mutable
 /// `tile`. Tracing fails if the assigned value is an array.
 ///
-/// A declared dimension also determines the operands of dimension arithmetic and the result of each `if` branch.
+/// A declared dimension also determines the inputs of dimension arithmetic and the result of each `if` branch.
 /// For example, `let tile: Dimension = start(group) + N;` checks that `start` returned a dimension. With
 /// `#[specialize] let tile: Dimension = if N > 1 { group } else { 0 };` only the selected branch is traced.
 /// A runtime `if` requires both branches to return the same dimension type.
@@ -982,9 +982,9 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// A helper can compute a dimension for `tiles.load([helper(group)])` or `input.dynamic_index(0, helper(group))`.
 /// The macro cannot see the helper's return type. To use it in dimension arithmetic or as a dimension argument, bind
-/// it with `let tile: Dimension = helper(group);`. For a helper that borrows tile views, use `KernelRead<V, I>` and
-/// `KernelWrite<V, I>` with a separate index type `I` to accept dimensions as well as scalar arrays. The shorter
-/// `KernelRead<V>` and `KernelWrite<V>` take array indices.
+/// it with `let tile: Dimension = helper(group);`. For a helper that borrows tile views, use `TileRead<V, I>` and
+/// `TileWrite<V, I>` with a separate index type `I` to accept dimensions as well as scalar arrays. The shorter
+/// `TileRead<V>` and `TileWrite<V>` take array indices.
 ///
 /// A standalone call such as `record(value);` can return `Result<(), ProgramError>` or `Result<V, ProgramError>`, with
 /// or without reference arguments. Use the call in an expression to keep a single result. To return several values,
@@ -996,8 +996,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// A helper can also borrow references and views. In `update(&source, &mut destination, value)`, use
 /// `&impl KernelRead<V>` and `&mut impl KernelWrite<V>` from the [kernel namespace](#kernel-namespace) for the first
 /// two parameters and `&V` for the array value. Each borrow preserves the selected view and its access restrictions.
-/// Use `tile_load`, `tile_store`, `tile_atomic_accumulate` and `tile_reduce_sum` on borrowed tile views. References
-/// and copy tokens cannot be returned.
+/// For tile views, use `TileRead` and `TileWrite`, whose functions are `tile_load`, `tile_store`,
+/// `tile_atomic_accumulate`, and `tile_reduce_sum`. References and copy tokens cannot be returned.
 ///
 /// To pass a fixed number of shared borrows together, use a non-empty array literal such as
 /// `combine([&first, &second], &mut output)`. The helper takes the array by value as `[&impl KernelRead<V>; 2]`.

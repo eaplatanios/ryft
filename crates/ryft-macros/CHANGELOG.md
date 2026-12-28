@@ -21,8 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - Added support for `tiles.load([indices])` without `pad` in `#[kernel]` when every index selects a complete tile.
 - Kernel dimensions now support arithmetic and comparisons with constants, const parameters, array extents and unrolled
   indices, as in `group * N + window`. Tracing reports negative or overflowing static expressions.
-- A `Dimension` declaration now applies inside branch results and arithmetic on helper results. The `dynamic_index`
-  method also accepts dimensions.
+- A `Dimension` declaration now applies inside branch results and arithmetic on helper results. Later assignments
+  preserve it, including when assigning a tuple. The `dynamic_index` method also accepts dimensions.
 - Specialized branches and unrolled iterations can now update dimensions in the enclosing scope.
 - Rust helpers and inline kernels now accept and return dimensions. Use `let tile: Dimension = value;` to declare the
   result of a helper or a static expression as a dimension.
@@ -38,10 +38,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 - Static tile indices such as `tiles.load([0, N])` now stage constant dimensions instead of scalar arrays, so compilers
   can prove that they select complete tiles. This changes the semantic keys of kernels with literal tile indices.
-
-### Fixed
-
-- Assignments in `#[kernel]` now preserve an explicit `Dimension` declaration, including when assigning a tuple.
+- The `inline_helpers(...)` argument of `#[kernel]` is now `inline(...)`. It accepts the same helper paths and
+  `extension(...)` entries. Without a list, `inline` still declares an inline helper.
 
 ## [0.0.4] - 2026-12-21
 

@@ -452,10 +452,11 @@ Rust resolves the helper name, so you can import a function or qualify its path.
 Ryft builds the definition. A host side effect such as printing a message can occur while tracing a branch that will
 never execute.
 
-A helper can also borrow storage. For example, `update(&source, &mut destination, value);` passes a readable view, a
-writable view and an array. Use `KernelRead` and `KernelWrite` from `ryft::kernels` to work with those views. A helper
-called as a statement can return unit, an array or a dimension in its `Result`. The macro checks even discarded results.
-For multiple results, use a tuple pattern such as `let (_, total) = energy(samples.load());`.
+A helper can also borrow storage. For example, `update(&source, &mut destination, value);` passes a readable view,
+a writable view and an array. Use `KernelRead` and `KernelWrite` from `ryft::kernels` to work with those views, or
+`TileRead` and `TileWrite` for tile views. A helper called as a statement can return unit, an array or a dimension
+in its `Result`. The macro checks even discarded results. For multiple results, use a tuple pattern such as
+`let (_, total) = energy(samples.load());`.
 
 ### Writing an Inline Helper
 
@@ -619,10 +620,10 @@ to three iterations, so the result is `4 + 1 + 9 = 14`. There is no fourth predi
 check fails and the kernel stores the initial zero. A bound must be positive, so the specialized branch omits the loop
 for an empty buffer.
 
-`inline(power)` supplies the inferred staging context and operation family at `power::<2>`. Without that option,
-use `power::<2, _, _>`. Paths match exactly, so list an alias if you call through that alias. Ordinary generic Rust
-functions keep their own argument lists. For an inline helper with `extension = E`, use
-`inline(extension(product))` on the caller. The family is fixed and only the context needs inference.
+`inline(power)` supplies the inferred staging context and operation family at `power::<2>`. Without that option, use
+`power::<2, _, _>`. Paths match exactly, so list an alias if you call through that alias. Ordinary generic Rust
+functions keep their own argument lists. For an inline helper with `extension = E`, use `inline(extension(product))`
+on the caller. The family is fixed and only the context needs inference.
 
 Here `dynamic_index` takes its index from a staged scalar. For a grid coordinate `i`, pass `i as i64` to a helper that
 expects a rank-0 array or `i` to one that expects a dimension. If the helper returns a dimension, you can use its result

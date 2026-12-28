@@ -96,3 +96,9 @@ error: only staged arrays and dimensions can leave a specialized branch or unrol
     |
 131 |     let value = if true { input } else { input.load() };
     |                           ^^^^^
+
+error: `#[specialize]` requires a named local initialized by an `if` expression
+   --> tests/kernels/error_specialization.rs:138:9
+    |
+138 |     let (x, y) = if true { (1, 2) } else { (2, 1) };
+    |         ^^^^^^
