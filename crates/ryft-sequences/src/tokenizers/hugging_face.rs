@@ -12,11 +12,11 @@ use std::str::from_utf8;
 use bitcannon::regexes::{CL100K, GPT2, KIMI_K2, O200K, TEKKEN};
 use serde_json::{Map, Value, from_str, json};
 use tk_convert::canonicalize_value;
-use tokenizers::{EncodeOptions, Tokenizer as Encoder, from_json as load_encoder};
+use tokenizers::{EncodeOptions, Token, Tokenizer as Encoder, from_json as load_encoder};
 
-use crate::tokenizers::byte_pair_encoding::{
-    LiteralTokenMatcher, OriginCursor, PendingBytes, SplitPattern, TokenOrigins, align_text, align_tokens,
-};
+use crate::tokenizers::alignment::{OriginCursor, TokenOrigins, align_text, align_tokens};
+use crate::tokenizers::decoding::PendingBytes;
+use crate::tokenizers::matching::{LiteralTokenMatcher, MAXIMUM_NATIVE_SPLIT_BYTES, SplitPattern};
 use crate::tokenizers::{
     Bytes, PendingTextEncoder, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, TokenizerError, Tokens,
 };
@@ -77,8 +77,11 @@ pub struct HuggingFaceTokenizer {
     /// Hugging Face pipeline for the supported tokenization steps.
     encoder: Encoder,
 
-    /// Original identifier or missing byte for each dense identifier in the encoder.
-    token_ids: Vec<Result<TokenId, u8>>,
+    /// Original identifiers and byte spellings indexed by the dense identifiers that the encoder emits.
+    encoder_vocabulary: EncoderVocabulary,
+
+    /// Whether each ASCII input character has an ordinary Unicode symbol after space replacement.
+    ascii_symbols: [bool; 128],
 
     /// Last character of the first token and first character of the second token for every merge of a Unicode BPE. No
     /// token contains both characters of any other pair of neighbors in the text.
@@ -225,7 +228,17 @@ impl HuggingFaceTokenizer {
             })
             .collect();
 
-        let (encoder, token_ids) = alphabet.encoder(definition, &mut vocabulary, &mut entries)?;
+        let (encoder, encoder_vocabulary) = alphabet.encoder(definition, &mut vocabulary, &mut entries)?;
+        let mut ascii_symbols = [false; 128];
+        if let Alphabet::Unicode(marker) = alphabet {
+            // Only the filtered model determines which symbols can start a merge. A special token or a spelling in
+            // `added_tokens` alone cannot prevent byte fallback.
+            for (byte, present) in ascii_symbols.iter_mut().enumerate() {
+                let symbol = if byte == b' ' as usize { marker } else { char::from(byte as u8) };
+                *present = encoder.token_to_id(symbol.encode_utf8(&mut [0; 4])).is_some();
+            }
+        }
+
         let vocabulary_size = match entries.keys().max() {
             None => 0,
             Some(&id) => id.checked_add(1).ok_or_else(|| TokenizerError::Serialization {
@@ -240,7 +253,8 @@ impl HuggingFaceTokenizer {
             entries,
             vocabulary_size,
             encoder,
-            token_ids,
+            encoder_vocabulary,
+            ascii_symbols,
             merged_characters,
             unnormalized_matcher: LiteralTokenMatcher::new(&unnormalized, "added_tokens")?,
             literal_matcher: LiteralTokenMatcher::new(&literal, "added_tokens")?,
@@ -325,7 +339,7 @@ impl HuggingFaceTokenizer {
     ) -> Result<usize, TokenizerError> {
         let mut pieces = Vec::new();
         let encoded_length = match &self.alphabet {
-            Alphabet::ByteLevel { delegated: true, .. } if finish => {
+            Alphabet::ByteLevel { delegation_limit: Some(limit), .. } if finish && segment.len() <= *limit => {
                 pieces.push(segment);
                 segment.len()
             }
@@ -351,20 +365,62 @@ impl HuggingFaceTokenizer {
                 .map_err(|error| TokenizerError::Encoding { message: error.to_string() })?;
         }
 
+        self.append_tokens(&segment[..encoded_length], offset, &encoded, tokens, origins)?;
+        Ok(encoded_length)
+    }
+
+    /// Translates the dense identifiers in `encoded` to the original ones and appends them to `tokens`. When requested,
+    /// also records each token's byte range in the original text, where `segment` starts at `offset`.
+    // Inlining this into the split and added-token loops spills the vocabulary and output pointers on ARM64.
+    #[inline(never)]
+    fn append_tokens(
+        &self,
+        segment: &str,
+        offset: usize,
+        encoded: &[Token],
+        tokens: &mut Vec<TokenId>,
+        mut origins: Option<&mut TokenOrigins>,
+    ) -> Result<(), TokenizerError> {
         let start = tokens.len();
         tokens.reserve(encoded.len());
+        if let Some(origins) = origins.as_deref_mut()
+            && matches!(self.alphabet, Alphabet::ByteLevel { .. })
+        {
+            // A byte-level merge concatenates the original bytes. Check the actual spelling because two tokens of
+            // equal length can cover the same range even when one of them is wrong.
+            let mut remaining = segment.as_bytes();
+            let mut position = offset;
+            let first = origins.len();
+            origins.reserve(encoded.len());
+            for token in encoded {
+                let index = token.id() as usize;
+                tokens.push(self.encoder_vocabulary.id(index)?);
+                let bytes = self.encoder_vocabulary.spelling(index);
+                let Some(rest) = remaining.strip_prefix(bytes) else { break };
+                if bytes.is_empty() {
+                    break;
+                }
+                origins.push(position..position + bytes.len());
+                position += bytes.len();
+                remaining = rest;
+            }
+            if remaining.is_empty() && origins.len() - first == encoded.len() {
+                return Ok(());
+            }
+
+            // Recover the precise mismatch position with the symbol cursor. Translate all identifiers first so
+            // that a missing byte anywhere in the segment still takes precedence over a spelling mismatch.
+            origins.truncate(first);
+            tokens.truncate(start);
+        }
+
         for token in encoded {
-            let id = self.token_ids[token.id() as usize].map_err(|byte| TokenizerError::Encoding {
-                message: format!("the vocabulary has no token for the byte `{byte:#04x}`"),
-            })?;
-            tokens.push(id);
+            tokens.push(self.encoder_vocabulary.id(token.id() as usize)?);
         }
-
         if let Some(origins) = origins {
-            self.record_origins(&segment[..encoded_length], offset, &tokens[start..], origins)?;
+            self.record_origins(segment, offset, &tokens[start..], origins)?;
         }
-
-        Ok(encoded_length)
+        Ok(())
     }
 
     /// Splits `segment` with `patterns` in order, appends the non-empty pieces to `pieces` and returns the number of
@@ -398,6 +454,15 @@ impl HuggingFaceTokenizer {
         Ok(start + Self::split_segment(&segment[start..end], remaining, finish, pieces)?)
     }
 
+    /// Returns whether the Unicode model encodes `character` as `symbol` without byte fallback. The ASCII table
+    /// includes the result for a space even when its replacement is outside ASCII.
+    fn has_symbol(&self, character: char, symbol: &str) -> bool {
+        match self.ascii_symbols.get(character as usize) {
+            Some(&present) => present,
+            None => self.encoder.token_to_id(symbol).is_some(),
+        }
+    }
+
     /// Returns the last position inside `segment` that no merge of a Unicode BPE can cross, or zero if there is none.
     /// The tokens before this position do not depend on the text after it.
     fn merge_boundary(&self, segment: &str, space_marker: char) -> usize {
@@ -405,10 +470,7 @@ impl HuggingFaceTokenizer {
         // such as `<0xC3>` if the character has no token.
         let symbol_characters = |character: char| {
             let symbol = if character == ' ' { space_marker } else { character };
-            match self.encoder.token_to_id(symbol.encode_utf8(&mut [0; 4])) {
-                Some(_) => (symbol, symbol),
-                None => ('<', '>'),
-            }
+            if self.has_symbol(character, symbol.encode_utf8(&mut [0; 4])) { (symbol, symbol) } else { ('<', '>') }
         };
 
         let mut characters = segment.char_indices().rev().map(|(position, character)| {
@@ -451,9 +513,7 @@ impl HuggingFaceTokenizer {
                     let symbol = if character == ' ' { space_marker } else { character };
                     let symbol = symbol.encode_utf8(&mut buffer);
 
-                    // The encoder contains only the ordinary tokens of the model. `self.vocabulary` also has special
-                    // tokens and tokens that occur only in `added_tokens`, which cannot be initial symbols.
-                    if self.encoder.token_to_id(symbol).is_some() {
+                    if self.has_symbol(character, symbol) {
                         cursor.advance(symbol.as_bytes(), position..position + character.len_utf8())?;
                         continue;
                     }
@@ -579,11 +639,8 @@ impl<'o> HuggingFaceTokenDecoder<'o> {
     /// Appends the text of all pending bytes to `text` according to the decoder's invalid UTF-8 policy and adds its
     /// origins to `alignment`, if present.
     fn flush(&mut self, text: &mut String, mut alignment: Option<&mut AlignmentBuilder>) {
-        if matches!(self.tokenizer.alphabet, Alphabet::Unicode(_)) && from_utf8(&self.pending.bytes).is_err() {
-            for _ in 0..self.pending.bytes.len() {
-                self.pending.push_text(1, "\u{fffd}", text, alignment.as_deref_mut());
-            }
-            self.pending.bytes.clear();
+        if matches!(self.tokenizer.alphabet, Alphabet::Unicode(_)) && from_utf8(self.pending.bytes()).is_err() {
+            self.pending.replace_bytes(text, alignment.as_deref_mut());
         }
         self.pending.decode_utf8(true, text, alignment);
     }
@@ -605,7 +662,7 @@ impl<'o> HuggingFaceTokenDecoder<'o> {
         for id in tokens {
             let entry = &self.tokenizer.entries[id];
             if self.special_tokens == SpecialTokenDecoding::Skip && entry.special {
-                self.pending.end_token(alignment.is_some());
+                self.pending.add_byte_token(&[], alignment.is_some());
                 continue;
             }
 
@@ -613,26 +670,18 @@ impl<'o> HuggingFaceTokenDecoder<'o> {
                 Alphabet::ByteLevel { .. } => {
                     // Added tokens can share model identifiers. Apply `ByteLevel` to both, falling back to the entire
                     // UTF-8 spelling if any character is outside the byte level alphabet.
-                    let bytes = &mut self.pending.bytes;
-                    let start = bytes.len();
-                    for character in entry.content.chars() {
-                        if let Some(byte) = CHARACTER_BYTES.get(character as usize).copied().flatten() {
-                            bytes.push(byte);
-                        } else {
-                            bytes.truncate(start);
-                            bytes.extend_from_slice(entry.content.as_bytes());
-                            break;
-                        }
-                    }
-                    self.pending.end_token(alignment.is_some());
+                    let bytes = entry
+                        .content
+                        .chars()
+                        .map(|character| CHARACTER_BYTES.get(character as usize).copied().flatten());
+                    self.pending.add_byte_token_with_fallback(bytes, entry.content.as_bytes(), alignment.is_some());
                 }
                 Alphabet::Unicode(space_marker) => {
                     // `Replace` runs before `ByteFallback`. A marker in `<0xHH>` changes it into ordinary text.
                     if let Some(byte) = fallback_byte(&entry.content)
                         && !entry.content.contains(space_marker)
                     {
-                        self.pending.bytes.push(byte);
-                        self.pending.end_token(alignment.is_some());
+                        self.pending.add_byte_token(&[byte], alignment.is_some());
                     } else {
                         self.flush(&mut text, alignment.as_deref_mut());
                         let start = text.len();
@@ -676,8 +725,9 @@ enum Alphabet {
         /// Patterns of the `Split` steps, which apply in order.
         split_patterns: Vec<SplitPattern>,
 
-        /// Whether the encoder splits text itself. Ryft then only applies the pattern to text that is incomplete.
-        delegated: bool,
+        /// Maximum length in bytes of a complete segment that the encoder splits itself, or [`None`] if Ryft always
+        /// splits the text. Incomplete segments still need the patterns to locate the unsettled suffix.
+        delegation_limit: Option<usize>,
     },
 
     /// Unicode characters with a replacement for spaces and complete byte fallback.
@@ -707,7 +757,7 @@ impl Alphabet {
             validate_boolean(model.get("byte_fallback"), Some(false), false, "model.byte_fallback")?;
             validate_boolean(model.get("fuse_unk"), Some(false), false, "model.fuse_unk")?;
             parse_boolean(model.get("ignore_merges"), Some(false), "model.ignore_merges")?;
-            return Self::from_byte_level(pre_tokenizer);
+            return Self::from_byte_level(definition);
         }
 
         validate_component(normalizer, "normalizer", "Replace")?;
@@ -763,7 +813,8 @@ impl Alphabet {
     }
 
     /// Extracts the isolated regular expression splits that precede the byte level alphabet.
-    fn from_byte_level(pre_tokenizer: &Value) -> Result<Self, TokenizerError> {
+    fn from_byte_level(definition: &Value) -> Result<Self, TokenizerError> {
+        let pre_tokenizer = &definition["pre_tokenizer"];
         let (byte_level, splits, path) = if pre_tokenizer["type"] == "Sequence" {
             let (last, splits) = pre_tokenizer["pretokenizers"]
                 .as_array()
@@ -781,19 +832,28 @@ impl Alphabet {
         }
 
         let mut split_patterns = Vec::with_capacity(splits.len());
-        let mut delegated = false;
+        let mut delegation_limit = None;
         for (index, split) in splits.iter().enumerate() {
             let path = format!("pre_tokenizer.pretokenizers[{index}]");
             let pattern = parse_split(split, &path, "Regex")?;
 
-            // Only delegate exact built-in patterns. Variants can group digits differently. Custom patterns
-            // retain Ryft's regular expression syntax and backtracking limit regardless of Cargo features.
-            delegated = splits.len() == 1 && matches!(pattern, GPT2 | CL100K | O200K | TEKKEN | KIMI_K2);
+            // The encoder recognizes several CL100K digit limits but groups digits in threes for all of them
+            // except the bare `\p{N}`. Keep two-digit and unbounded runs on Ryft's splitter.
+            if splits.len() == 1 {
+                if matches!(pattern, GPT2 | CL100K | O200K | TEKKEN | KIMI_K2) {
+                    delegation_limit = Some(usize::MAX);
+                } else if definition["version"] != "2.0" && pattern == CL100K.replace(r"\p{N}{1,3}", r"\p{N}") {
+                    // Only version 1 (including an omitted version) converts the string to the regex object the
+                    // encoder requires. Keep accepting version 2 files with this string on Ryft's path.
+                    delegation_limit = Some(MAXIMUM_NATIVE_SPLIT_BYTES);
+                }
+            }
+
             split_patterns.push(SplitPattern::new(pattern).map_err(|error| TokenizerError::Serialization {
                 message: format!("`{path}.pattern` is not a valid regular expression: {error}"),
             })?);
         }
-        Ok(Self::ByteLevel { split_patterns, delegated })
+        Ok(Self::ByteLevel { split_patterns, delegation_limit })
     }
 
     /// Builds the ordinary encoder and maps its dense identifiers back to the original vocabulary.
@@ -802,8 +862,8 @@ impl Alphabet {
         mut definition: Value,
         vocabulary: &mut HashMap<String, TokenId>,
         entries: &mut HashMap<TokenId, VocabularyEntry>,
-    ) -> Result<(Encoder, Vec<Result<TokenId, u8>>), TokenizerError> {
-        if matches!(self, Self::ByteLevel { split_patterns, delegated: false } if !split_patterns.is_empty()) {
+    ) -> Result<(Encoder, EncoderVocabulary), TokenizerError> {
+        if matches!(self, Self::ByteLevel { split_patterns, delegation_limit: None } if !split_patterns.is_empty()) {
             definition["pre_tokenizer"] = Value::Null;
         }
 
@@ -817,7 +877,12 @@ impl Alphabet {
         // Keep identifiers dense inside the encoder. Sparse public identifiers must cost space proportional to
         // the number of tokens. Only ordinary tokens can participate in a direct lookup or a merge.
         let byte_level = matches!(self, Self::ByteLevel { .. });
-        let mut token_ids = Vec::with_capacity(ordinary.len());
+        let mut dense = EncoderVocabulary {
+            ids: Vec::with_capacity(ordinary.len()),
+            missing_bytes: Vec::new(),
+            offsets: if byte_level { Vec::with_capacity(ordinary.len() + 1) } else { Vec::new() },
+            bytes: Vec::new(),
+        };
         let mut excluded = HashMap::new();
         for (token, value) in &mut ordinary {
             let id = token_id_from_value(value).ok_or_else(|| TokenizerError::Serialization {
@@ -848,13 +913,22 @@ impl Alphabet {
                 });
             }
 
-            *value = Value::from(token_ids.len());
-            token_ids.push(Ok(id));
+            *value = Value::from(dense.ids.len());
+            dense.ids.push(id);
+            if byte_level {
+                dense.offsets.push(dense.bytes.len());
+
+                // Every character passed the byte alphabet check above.
+                dense.bytes.extend(token.chars().map(|character| CHARACTER_BYTES[character as usize].unwrap()));
+            }
         }
 
-        // The encoder silently skips absent bytes. Give each one a private identifier so we can report it
-        // at encoding time, even when a special token shares its spelling.
         if byte_level {
+            dense.offsets.push(dense.bytes.len());
+            dense.bytes.shrink_to_fit();
+
+            // The encoder silently skips absent bytes. Give each one a private identifier so we can report it
+            // at encoding time, even when a special token shares its spelling.
             for (byte, character) in BYTE_CHARACTERS.into_iter().enumerate() {
                 let token = character.to_string();
                 if !ordinary.contains_key(&token) || excluded.contains_key(&token) {
@@ -892,8 +966,8 @@ impl Alphabet {
 
         for (token, byte) in excluded {
             if let Some(byte) = byte {
-                ordinary.insert(token, Value::from(token_ids.len()));
-                token_ids.push(Err(byte));
+                ordinary.insert(token, Value::from(dense.ids.len() + dense.missing_bytes.len()));
+                dense.missing_bytes.push(byte);
             } else {
                 ordinary.remove(&token);
             }
@@ -923,7 +997,39 @@ impl Alphabet {
             })?
             .map_err(|error| TokenizerError::Serialization { message: error.to_string() })?;
 
-        Ok((encoder, token_ids))
+        Ok((encoder, dense))
+    }
+}
+
+/// Vocabulary of the ordinary encoder. Missing byte placeholders follow the ordinary identifiers and have no
+/// spellings. Unicode token origins depend on the input characters, so only byte-level models store original bytes.
+#[derive(Clone)]
+struct EncoderVocabulary {
+    /// Original identifiers in dense order. Only ordinary tokens have entries here.
+    ids: Vec<TokenId>,
+
+    /// At most 256 placeholders, indexed from the end of `ids`. Keeping them separate saves a tag per ordinary token.
+    missing_bytes: Vec<u8>,
+
+    /// Start of each byte-level token in `bytes`, followed by the end of the final token.
+    offsets: Vec<usize>,
+
+    /// Concatenated byte-level spellings after undoing the GPT-2 byte mapping.
+    bytes: Vec<u8>,
+}
+
+impl EncoderVocabulary {
+    /// Returns the original identifier of the encoder's token at `index`, or reports a missing byte.
+    fn id(&self, index: usize) -> Result<TokenId, TokenizerError> {
+        self.ids.get(index).copied().ok_or_else(|| {
+            let byte = self.missing_bytes[index - self.ids.len()];
+            TokenizerError::Encoding { message: format!("the vocabulary has no token for the byte `{byte:#04x}`") }
+        })
+    }
+
+    /// Returns the bytes of a byte-level token after [`Self::id`] has excluded missing byte placeholders.
+    fn spelling(&self, index: usize) -> &[u8] {
+        &self.bytes[self.offsets[index]..self.offsets[index + 1]]
     }
 }
 
@@ -1154,12 +1260,25 @@ mod tests {
     use std::fs::write;
     use std::ops::Range;
 
+    use bitcannon::classify::classify;
+    use bitcannon::{Span, bitcannon_qwen};
     use pretty_assertions::assert_eq;
     use tempfile::tempdir;
 
     use crate::tokenizers::tests::assert_streamed_encoding;
 
     use super::*;
+
+    /// Returns the byte ranges of the single-digit CL100K splitter used by the encoder.
+    fn single_digit_ranges(text: &str) -> Vec<Range<usize>> {
+        let mut tags = vec![0; text.len()];
+        classify(text.as_bytes(), &mut tags);
+        let mut starts = vec![0; text.len().div_ceil(64)];
+        let mut flags = vec![0; starts.len()];
+        let mut spans = vec![Span::default(); text.len() + 1];
+        let count = bitcannon_qwen(text.as_bytes(), &tags, &mut starts, &mut flags, &mut spans);
+        spans[..count].iter().map(|span| span.range()).collect()
+    }
 
     /// Returns a small synthetic tokenizer definition with byte level BPE, three merges, and three added tokens.
     fn definition() -> Value {
@@ -1832,6 +1951,32 @@ mod tests {
     }
 
     #[test]
+    fn test_hugging_face_tokenizer_append_tokens_mismatched_spelling() {
+        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
+        let mut encoded = Vec::new();
+        tokenizer.encoder.encode_into("!ab", &EncodeOptions::no_specials(), &mut encoded).unwrap();
+
+        // Substitute an equal-width token after an exact match. Replaying the segment must keep earlier origins
+        // and record the matching prefix only once, even when the mismatch falls inside a merged token.
+        let mut tokens = vec![0, 7];
+        let mut origins = vec![0..1, 1..3];
+        assert!(matches!(
+            tokenizer.append_tokens("!ac", 3, &encoded, &mut tokens, Some(&mut origins)),
+            Err(TokenizerError::Encoding { message })
+                if message == "the tokens of `!ac` do not match the input at byte `5`",
+        ));
+        assert_eq!(tokens, vec![0, 7, 4, 7]);
+        assert_eq!(origins, vec![0..1, 1..3, 3..4]);
+
+        // Even a later missing byte takes precedence over the mismatch.
+        tokenizer.encoder.encode_into("x", &EncodeOptions::no_specials(), &mut encoded).unwrap();
+        assert!(matches!(
+            tokenizer.append_tokens("!acx", 3, &encoded, &mut Vec::new(), Some(&mut Vec::new())),
+            Err(TokenizerError::Encoding { message }) if message == "the vocabulary has no token for the byte `0x78`",
+        ));
+    }
+
+    #[test]
     fn test_hugging_face_tokenizer_vocabulary_size() {
         let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
         assert_eq!(tokenizer.vocabulary_size(), 18);
@@ -2001,17 +2146,55 @@ mod tests {
         })
         .unwrap();
         assert_eq!(tokenizer.encode("ab ab", SpecialTokenEncoding::Parse), Ok(vec![7, 9]));
+    }
 
-        // A custom digit limit must survive even when the rest of the pattern matches a built-in splitter.
+    #[test]
+    fn test_hugging_face_tokenizer_encode_digit_limits() {
+        // With direct matches, each group of digits becomes a single token. A custom digit limit must survive even
+        // when the rest of the pattern matches a built-in splitter.
+        for (version, limit, text, expected, delegated) in [
+            ("1.0", "", "111", vec![18, 18, 18], true),
+            ("1.0", "{1,2}", "111", vec![19, 18], false),
+            ("1.0", "{1,3}", "1111", vec![20, 18], true),
+            ("1.0", "+", "1111", vec![21], false),
+            ("2.0", "", "111", vec![18, 18, 18], false),
+        ] {
+            let tokenizer = modified_tokenizer(|definition| {
+                definition["version"] = json!(version);
+                let split = &mut definition["pre_tokenizer"]["pretokenizers"][0];
+                split["pattern"]["Regex"] = json!(CL100K.replace("{1,3}", limit));
+                for count in 1..=4 {
+                    definition["model"]["vocab"]["1".repeat(count)] = json!(17 + count);
+                }
+            })
+            .unwrap();
+            let Alphabet::ByteLevel { delegation_limit, .. } = tokenizer.alphabet else { unreachable!() };
+            assert_eq!(delegation_limit.is_some(), delegated);
+            assert_eq!(tokenizer.encode(text, SpecialTokenEncoding::Literal), Ok(expected));
+            assert_streamed_encoding(&tokenizer, "11<c>111", SpecialTokenEncoding::Literal);
+            assert_streamed_encoding(&tokenizer, "11<c>111", SpecialTokenEncoding::Parse);
+        }
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_encode_long_whitespace() {
         let tokenizer = modified_tokenizer(|definition| {
-            definition["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] =
-                json!(CL100K.replace("{1,3}", "{1,2}"));
-            definition["model"]["vocab"]["1"] = json!(18);
-            definition["model"]["vocab"]["11"] = json!(19);
-            definition["model"]["vocab"]["111"] = json!(20);
+            definition["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(CL100K.replace("{1,3}", ""));
         })
         .unwrap();
-        assert_eq!(tokenizer.encode("111", SpecialTokenEncoding::Literal), Ok(vec![19, 18]));
+        for length in [MAXIMUM_NATIVE_SPLIT_BYTES, MAXIMUM_NATIVE_SPLIT_BYTES + 1] {
+            let tokens = tokenizer.encode(&" ".repeat(length), SpecialTokenEncoding::Literal).unwrap();
+            assert_eq!(tokens.len(), length);
+            assert!(tokens.iter().all(|&id| id == 3));
+        }
+
+        // A complete segment can exceed the stack limit even though its individual characters are easy to encode.
+        assert!(matches!(
+            tokenizer.encode(&" ".repeat(1_000_100), SpecialTokenEncoding::Literal),
+            Err(TokenizerError::Encoding { message })
+                if message == "the `Split` pre-tokenizer pattern failed: Error executing regex: \
+                               Max stack size exceeded for backtracking",
+        ));
     }
 
     #[test]
@@ -2213,6 +2396,17 @@ mod tests {
         assert!(matches!(
             tokenizer.encode_with_alignment("abx", SpecialTokenEncoding::Parse),
             Err(TokenizerError::Encoding { message }) if message == "the vocabulary has no token for the byte `0x78`",
+        ));
+
+        // Excluding a model token that is also special leaves a missing byte in literal text.
+        let tokenizer = modified_tokenizer(|definition| {
+            definition["added_tokens"][0] = json!({"id": 0, "content": "a", "special": true});
+        })
+        .unwrap();
+        assert_eq!(encode_with_origins(&tokenizer, "a", SpecialTokenEncoding::Parse), vec![(0, 0..1)]);
+        assert!(matches!(
+            tokenizer.encode_with_alignment("a", SpecialTokenEncoding::Literal),
+            Err(TokenizerError::Encoding { message }) if message == "the vocabulary has no token for the byte `0x61`",
         ));
     }
 
@@ -2584,6 +2778,59 @@ mod tests {
         // Every byte of an invalid run becomes a separate replacement character.
         let decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
         assert_eq!(decoder.finish(&[0xe2, 0x82]), Ok("\u{fffd}\u{fffd}".to_string()));
+    }
+
+    #[test]
+    fn test_alphabet_from_byte_level_single_digits() {
+        let pattern = CL100K.replace("{1,3}", "");
+        let mut original = definition();
+        original["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(pattern);
+        let mut converted = original.clone();
+        canonicalize_value(&mut converted).unwrap();
+        let split = &converted["pre_tokenizer"]["pretokenizers"][0];
+        assert_eq!(split["pattern"]["Regex"]["pattern"], json!(pattern));
+
+        // A similar spelling or an extra step can change which bytes belong to a piece.
+        for other in [
+            pattern.replace("(?i:", "(?:"),
+            pattern.replace(r"\p{N}", r"\p{Nd}"),
+            pattern.replace("'s|'t", "'t|'s"),
+            pattern.replace(r"\p{L}+", r"\p{L}{1,2}"),
+        ] {
+            let mut modified = original.clone();
+            modified["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(other);
+            let alphabet = Alphabet::from_byte_level(&modified).unwrap();
+            assert!(matches!(alphabet, Alphabet::ByteLevel { delegation_limit: None, .. }));
+        }
+
+        let steps = original["pre_tokenizer"]["pretokenizers"].as_array_mut().unwrap();
+        steps.insert(0, steps[0].clone());
+        let alphabet = Alphabet::from_byte_level(&original).unwrap();
+        assert!(matches!(alphabet, Alphabet::ByteLevel { delegation_limit: None, .. }));
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_alphabet_from_byte_level_single_digit_ranges() {
+        let pattern = SplitPattern::new(&CL100K.replace("{1,3}", "")).unwrap();
+        for prefix in [0, 62, 63, 64, 65, 127] {
+            for digits in 0..=12 {
+                let text = format!(
+                    "{}{}Ⅳ٢９ we're I'LL 'ſa é中\u{301}!\r\n  \u{2003}a  ",
+                    "a".repeat(prefix),
+                    "1".repeat(digits),
+                );
+                let (ranges, end) = pattern.find_matches(&text, true).unwrap();
+                assert_eq!(end, text.len());
+                assert_eq!(single_digit_ranges(&text), ranges, "{text:?}");
+
+                // In a stream, Ryft passes each settled piece separately to the same splitter.
+                for range in ranges {
+                    let piece = &text[range];
+                    assert_eq!(single_digit_ranges(piece), vec![0..piece.len()], "{piece:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -49,9 +49,15 @@ and run `cargo run`.
 
 ## Encoding and Decoding Text
 
-The `tokenizers` module implements byte pair encoding (BPE) for two file formats. `HuggingFaceTokenizer` reads
-`tokenizer.json` and `TekkenTokenizer` reads `tekken.json`. Both implement `Tokenizer`, so the same code can encode
-text, look up vocabulary entries and decode a stream of tokens with either format.
+Use `HuggingFaceTokenizer` to load a release with a `tokenizer.json` file and `TekkenTokenizer` to load one with a
+`tekken.json` file. If you already have the vocabulary in memory, `BytePairEncodingTokenizer::from_ranks` takes the
+ordinary token bytes in rank order, a regular expression and the special token strings in identifier order. It uses the
+same byte pair encoding (BPE) rules as Tekken. All three implement `Tokenizer`, so the same code can encode text, look
+up vocabulary entries and decode a stream of tokens.
+
+The ranked tokenizer encodes each match of the regular expression separately and drops text between matches. For
+example, `[a-z]+` splits `ab-cd` into `ab` and `cd`. The second piece still starts at byte 3 in the alignment. Use
+`(?s).+` to keep each entire run of ordinary text together, including newlines.
 
 `Tokenizer::encode` takes a `SpecialTokenEncoding` argument. Pass `SpecialTokenEncoding::Literal` for user input so that
 a string spelling a special token stays ordinary text. Pass `SpecialTokenEncoding::Parse` to recognize special tokens in
@@ -150,6 +156,21 @@ just the first byte of a character, in which case `token` returns `None` and `to
 `token_ids_for_bytes` returns every identifier with exactly those bytes. For example, in a Unicode BPE vocabulary with
 byte fallback, both `A` and `<0x41>` represent the byte `0x41`. Looking up `b"A"` returns both identifiers. Use
 `token_id("<0x41>")` if you need the fallback token specifically.
+
+### Encoding Independent Documents
+
+Use `BatchEncoder::new(&tokenizer)` to prepare documents that must stay separate. For example, encoding the documents
+`["ab", "", "c"]` with the tokenizer above gives `tokens() == [4, 2]` and `offsets() == [0, 1, 1, 2]`. The equal offsets
+mark the empty document. Encoding the same strings as chunks of one stream gives the single token `5` for `abc`.
+
+`encode_with_alignment` returns the batch and one alignment per document. Each alignment starts at byte and token zero.
+For example, token zero of the third document comes from its bytes `0..1`. Its position in the flat buffer is
+`offsets()[2]`. If encoding fails, the error identifies the first failing document in input order.
+
+The default encoder runs serially. For large batches, enable the `parallel` feature of `ryft-sequences` and call
+`with_workers` with a `NonZeroUsize` to start a private pool. Reuse the encoder across batches. Workers share a
+thread-safe tokenizer and handle whole documents. Small batches run serially. If the caller already parallelizes
+data preparation, use the serial encoder to avoid competing pools.
 
 ### Encoding a Stream
 

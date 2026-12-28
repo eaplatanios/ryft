@@ -16,6 +16,7 @@ license.workspace = true
 include.workspace = true
 
 [package.metadata.docs.rs]
+features = ["parallel"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
@@ -29,6 +30,7 @@ pre-release-replacements = [
 aho-corasick.workspace = true
 bitcannon.workspace = true
 fancy-regex.workspace = true
+rayon = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -36,12 +38,16 @@ tk-convert.workspace = true
 tokenizers.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 indoc.workspace = true
 pretty_assertions.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 
 [features]
 default = []
+benchmark-allocations = []
+parallel = ["dep:rayon"]
 
 [[bench]]
 name = "sequences"

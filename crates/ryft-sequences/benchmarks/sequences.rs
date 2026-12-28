@@ -1,27 +1,25 @@
-//! Time and memory benchmark for encoding, rendering and querying sequences, with and without alignments.
+//! Time and memory benchmarks for encoding, rendering and querying sequences.
 //!
-//! The ordinary, aligned and streamed cases of an operation process the same input, and a stream receives one word at
-//! a time. All inputs are synthetic, so the benchmark needs no release files. Each row of the report has the following
-//! columns:
-//!
-//!   - `cold`: Median time of the first call with a new tokenizer, whose caches are still empty. The cases without a
-//!     tokenizer have no caches to fill.
-//!   - `repeated`: Median time of the calls after that.
-//!   - `allocations`: Number of allocations of a repeated call.
-//!   - `peak`: Most memory that a repeated call holds at once.
-//!   - `retained`: Memory that the result of the call keeps, which includes the tables of its alignment.
-//!
-//! Use `cargo bench -p ryft-sequences --bench sequences` to run it, which takes about ten seconds.
+//! Run `cargo bench -p ryft-sequences --bench sequences` for first and repeated calls on synthetic data. Add
+//! `--features benchmark-allocations` for a separate memory report on repeated calls. See `benchmarks/USAGE.md` for
+//! selecting a tokenizer, corpus and cache state.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+mod tokenizers;
+
+#[cfg(feature = "benchmark-allocations")]
+mod allocations;
+
 use std::collections::BTreeMap;
-use std::hint::black_box;
+use std::env::args;
 use std::ops::Range;
 use std::slice::from_ref;
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[cfg(not(feature = "benchmark-allocations"))]
+use std::hint::black_box;
+#[cfg(not(feature = "benchmark-allocations"))]
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use ryft_sequences::{
     AlignmentBuilder, Annotations, Bytes, ContentPart, Conversation, HuggingFaceTokenizer, Inkling2Renderer, JsonValue,
@@ -51,50 +49,9 @@ const SPECIAL_TOKENS: [&str; 14] = [
 const MULTILINGUAL_TEXT: &str =
     "The weather is nice today. Сегодня хорошая погода. 今日は 天気が いいです。 الطقس جميل اليوم 🌤\n";
 
-/// Allocator that counts the memory in use, for the memory columns of the report.
-struct CountingAllocator;
-
-/// Number of allocations so far.
-static ALLOCATION_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-/// Number of allocated bytes.
-static ALLOCATED_SIZE: AtomicUsize = AtomicUsize::new(0);
-
-/// Largest value of [`ALLOCATED_SIZE`] since [`measure`] last reset it.
-static PEAK_ALLOCATED_SIZE: AtomicUsize = AtomicUsize::new(0);
-
-#[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
-
-// SAFETY: Every function forwards its arguments to `System`, which upholds the contract of `GlobalAlloc`. The counters
-// do not allocate.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count_allocation(layout.size());
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        ALLOCATED_SIZE.fetch_sub(layout.size(), Ordering::Relaxed);
-        unsafe { System.dealloc(pointer, layout) }
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATED_SIZE.fetch_sub(layout.size(), Ordering::Relaxed);
-        count_allocation(new_size);
-        unsafe { System.realloc(pointer, layout, new_size) }
-    }
-}
-
-/// Counts an allocation of `size` bytes.
-fn count_allocation(size: usize) {
-    ALLOCATION_COUNT.fetch_add(1, Ordering::Relaxed);
-    let allocated = ALLOCATED_SIZE.fetch_add(size, Ordering::Relaxed) + size;
-    PEAK_ALLOCATED_SIZE.fetch_max(allocated, Ordering::Relaxed);
-}
-
 /// Measures `call` and prints a row of the report. Each cold call gets a new value from `prepare`, and the repeated
 /// calls share one.
+#[cfg(not(feature = "benchmark-allocations"))]
 fn measure<V, O>(name: &str, prepare: impl Fn() -> V, call: impl Fn(&V) -> O) {
     let time = |value: &V| {
         let start = Instant::now();
@@ -122,30 +79,21 @@ fn measure<V, O>(name: &str, prepare: impl Fn() -> V, call: impl Fn(&V) -> O) {
         times.push(time(&value));
     }
 
-    let count = ALLOCATION_COUNT.load(Ordering::Relaxed);
-    let size = ALLOCATED_SIZE.load(Ordering::Relaxed);
-    PEAK_ALLOCATED_SIZE.store(size, Ordering::Relaxed);
-
-    let output = black_box(call(&value));
-    let count = ALLOCATION_COUNT.load(Ordering::Relaxed) - count;
-    let peak = PEAK_ALLOCATED_SIZE.load(Ordering::Relaxed) - size;
-    let retained = ALLOCATED_SIZE.load(Ordering::Relaxed) - size;
-
-    // The output has to stay alive until its memory is counted.
-    drop(output);
-
-    println!(
-        "{name:<40} {:>9.3} ms {:>9.3} ms {count:>11} {:>9.1} KiB {:>9.1} KiB",
-        cold.as_secs_f64() * 1e3,
-        median(times).as_secs_f64() * 1e3,
-        peak as f64 / 1024.0,
-        retained as f64 / 1024.0,
-    );
+    println!("{name:<40} {:>9.3} ms {:>9.3} ms", cold.as_secs_f64() * 1e3, median(times).as_secs_f64() * 1e3);
 }
 
-/// Returns a byte-level tokenizer with a token for every byte, for every prefix of the words of the inputs and for the
+/// Warms the tokenizer before measuring memory use for the repeated case.
+#[cfg(feature = "benchmark-allocations")]
+fn measure<V, O>(name: &str, prepare: impl Fn() -> V, call: impl Fn(&V) -> O) {
+    let value = prepare();
+    call(&value);
+    let memory = allocations::measure(|| call(&value));
+    println!("{name:<40} {memory}");
+}
+
+/// Returns a byte-level definition with a token for every byte, for every prefix of the words of the inputs and for the
 /// [`SPECIAL_TOKENS`].
-fn tokenizer() -> HuggingFaceTokenizer {
+fn definition() -> Value {
     let mut remapped = (256..).filter_map(char::from_u32);
     let spellings = (0..=u8::MAX)
         .map(|byte| match byte {
@@ -175,7 +123,7 @@ fn tokenizer() -> HuggingFaceTokenizer {
         .zip(vocabulary.len()..)
         .map(|(content, id)| json!({"id": id, "content": content, "special": true}))
         .collect::<Vec<_>>();
-    let definition = json!({
+    json!({
         "added_tokens": added_tokens,
         "pre_tokenizer": {
             "type": "Sequence",
@@ -191,8 +139,12 @@ fn tokenizer() -> HuggingFaceTokenizer {
         },
         "decoder": {"type": "ByteLevel"},
         "model": {"type": "BPE", "vocab": vocabulary, "merges": merges},
-    });
-    HuggingFaceTokenizer::from_json(&definition.to_string()).unwrap()
+    })
+}
+
+/// Loads the synthetic byte-level tokenizer for the default suite.
+fn tokenizer() -> HuggingFaceTokenizer {
+    HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap()
 }
 
 /// Returns a renderer with a new [`tokenizer`].
@@ -242,11 +194,15 @@ fn positions(extent: usize) -> impl Iterator<Item = Range<usize>> {
     (0..extent).map(|position| position..position + 1)
 }
 
+/// Runs a selected corpus measurement or the full synthetic suite.
 fn main() {
-    println!(
-        "{:<40} {:>12} {:>12} {:>11} {:>13} {:>13}",
-        "case", "cold", "repeated", "allocations", "peak", "retained",
-    );
+    let arguments = args().skip(1).filter(|argument| argument != "--bench").collect::<Vec<_>>();
+    if !arguments.is_empty() {
+        return tokenizers::run(&arguments);
+    }
+
+    #[cfg(not(feature = "benchmark-allocations"))]
+    println!("{:<40} {:>12} {:>12}", "case", "cold", "repeated");
 
     let text = MULTILINGUAL_TEXT.repeat(2_000);
     measure("encode / multilingual", tokenizer, |tokenizer| {

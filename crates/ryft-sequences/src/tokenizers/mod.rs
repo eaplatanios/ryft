@@ -1,5 +1,10 @@
 //! Encode text as a sequence of [token identifiers](TokenId) and decode it, one chunk at a time or all at once.
 //!
+//! Use [`BytePairEncodingTokenizer::from_ranks`] if you have the bytes of each token in rank order. To load a model
+//! release, use [`HuggingFaceTokenizer::from_file`] for `tokenizer.json` or [`TekkenTokenizer::from_file`] for
+//! `tekken.json`. All three implement [`Tokenizer`]. Use [`BatchEncoder`] to encode independent documents together
+//! and [`Tokenizer::encoder`] for chunks of a single document.
+//!
 //! [`Tokenizer::encode`] takes a [`SpecialTokenEncoding`] argument. Use [`SpecialTokenEncoding::Literal`] if you want
 //! text that spells a special token (e.g., the "begin of sequence" token) to be treated as ordinary text, and use
 //! [`SpecialTokenEncoding::Parse`] to recognize special tokens instead of treating them as ordinary text. Encoding
@@ -15,25 +20,20 @@
 //!
 //! Each call to [`Tokenizer::encoder`] creates a [`StreamingProcessor`] that borrows the tokenizer. Separate streams
 //! can share a vocabulary while keeping their own pending text. The tokenizer in this example splits text into words
-//! and spaces. The encoder waits for the end of a word before it emits any tokens, because the next chunk can continue
-//! that word.
+//! and spaces. The first 256 tokens each represent a single byte. Token 256 represents `ab`. The encoder waits for the
+//! end of a word because the next chunk can continue it.
 //!
 //! ```rust
-//! # use ryft_sequences::{HuggingFaceTokenizer, SpecialTokenEncoding, StreamingProcessor, Tokenizer};
-//! # fn main() -> Result<(), ryft_sequences::TokenizerError> {
-//! let tokenizer = HuggingFaceTokenizer::from_json(r#"{
-//!     "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-//!         {"type": "Split", "pattern": {"Regex": "\\w+|\\s"}, "behavior": "Isolated", "invert": false},
-//!         {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false}
-//!     ]},
-//!     "decoder": {"type": "ByteLevel"},
-//!     "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2, "Ġ": 3}, "merges": [["a", "b"]]}
-//! }"#)?;
+//! # use ryft_sequences::{BytePairEncodingTokenizer, SpecialTokenEncoding, StreamingProcessor, Tokenizer};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut ranks = (0..=u8::MAX).map(|byte| vec![byte]).collect::<Vec<_>>();
+//! ranks.push(b"ab".to_vec());
+//! let tokenizer = BytePairEncodingTokenizer::from_ranks(ranks, r"\w+|\s", vec![])?;
 //!
 //! let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Literal);
 //! assert!(encoder.process("a")?.is_empty());
-//! assert_eq!(encoder.process("b a")?, [2, 3]);
-//! assert_eq!(encoder.finish("b")?, [2]);
+//! assert_eq!(encoder.process("b a")?, [256, 32]);
+//! assert_eq!(encoder.finish("b")?, [256]);
 //! # Ok(())
 //! # }
 //! ```
@@ -107,13 +107,22 @@
 //! [`Processor`]. Use [`StreamingProcessor::then`] to combine an encoder or a decoder with other steps of a stream,
 //! which does not return an alignment.
 
+pub mod batch;
+pub mod byte_pair_encoding;
 pub mod hugging_face;
 pub mod tekken;
 
-mod byte_pair_encoding;
+mod alignment;
+mod decoding;
+mod matching;
 
+pub use batch::{BatchEncoder, BatchEncodingError, TokenBatch};
+pub use byte_pair_encoding::{BytePairEncodingError, BytePairEncodingTokenizer};
 pub use hugging_face::HuggingFaceTokenizer;
 pub use tekken::TekkenTokenizer;
+
+#[cfg(feature = "parallel")]
+pub use batch::ParallelBatchEncoder;
 
 use std::rc::Rc;
 use std::str::from_utf8;
@@ -561,9 +570,17 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    use crate::AlignmentBuilder;
+    use crate::alignments::tests::Contributors;
+    use crate::{AlignmentBuilder, AlignmentError, Annotations, Projection};
 
     use super::*;
+
+    /// Splitting pattern of the Mistral 5 release, which needs lookahead to group digits in threes from the right.
+    pub(super) const MISTRAL_5_PATTERN: &str = concat!(
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+",
+        r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*",
+        r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+    );
 
     /// Returns a byte level tokenizer with the tokens `a`, `b` and the byte `0xc3`, and with the special token `<s>`.
     fn tokenizer() -> HuggingFaceTokenizer {
@@ -576,9 +593,20 @@ mod tests {
         HuggingFaceTokenizer::from_json(&definition.to_string()).unwrap()
     }
 
+    /// Returns a tokenizer where parsing the special token `ba` breaks the ordinary merge `ab` on either side.
+    fn overlapping_tokenizer() -> HuggingFaceTokenizer {
+        let definition = json!({
+            "added_tokens": [{"id": 3, "content": "ba", "special": true}],
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+            "decoder": {"type": "ByteLevel"},
+            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": [["a", "b"]]},
+        });
+        HuggingFaceTokenizer::from_json(&definition.to_string()).unwrap()
+    }
+
     /// [`Tokenizer`] with only the required functions. It has one token for each ASCII character, whose identifier is
     /// the value of that character, and aligns its entire input with its entire output.
-    struct CharacterTokenizer;
+    pub(super) struct CharacterTokenizer;
 
     impl CharacterTokenizer {
         /// Pairs `output` with the alignment of its `target_extent` elements with `source_extent` elements.
@@ -631,25 +659,51 @@ mod tests {
         }
     }
 
-    /// Checks that encoding `text` as a stream gives the same result as encoding it at once, for every number of
-    /// characters per chunk.
+    /// Checks streamed encoding against whole-text encoding for every partition of short inputs and for fixed and
+    /// irregular chunk sizes on longer ones.
     pub(super) fn assert_streamed_encoding(
         tokenizer: &impl Tokenizer,
         text: &str,
         special_tokens: SpecialTokenEncoding,
     ) {
-        let characters = text.chars().collect::<Vec<_>>();
-        for chunk_length in 1..=characters.len() {
+        let expected = tokenizer.encode(text, special_tokens);
+        let ends = text.char_indices().map(|(start, character)| start + character.len_utf8()).collect::<Vec<_>>();
+        let check = |cuts: &[usize]| {
             let encode = || {
                 let mut encoder = tokenizer.encoder(special_tokens);
-                let mut tokens = Vec::new();
-                for chunk in characters.chunks(chunk_length) {
-                    tokens.extend(encoder.process(&chunk.iter().collect::<String>())?);
+                let mut tokens = encoder.process("")?;
+                let mut start = 0;
+                for &end in cuts {
+                    tokens.extend(encoder.process(&text[start..end])?);
+                    tokens.extend(encoder.process("")?);
+                    start = end;
                 }
-                tokens.extend(encoder.finish("")?);
+                tokens.extend(encoder.finish(&text[start..])?);
                 Ok(tokens)
             };
-            assert_eq!(encode(), tokenizer.encode(text, special_tokens), "{text:?} in chunks of {chunk_length}");
+            assert_eq!(encode(), expected, "{text:?} split at byte offsets {cuts:?}");
+        };
+
+        if ends.len() <= 8 {
+            // The last bit decides whether the final chunk goes to `process` or `finish`.
+            for mask in 0..1usize << ends.len() {
+                let cuts = ends.iter().enumerate().filter(|(index, _)| mask >> index & 1 == 1);
+                check(&cuts.map(|(_, &end)| end).collect::<Vec<_>>());
+            }
+        } else {
+            for length in 1..=ends.len() {
+                check(&ends.chunks(length).map(|chunk| *chunk.last().unwrap()).collect::<Vec<_>>());
+            }
+
+            // Sample reproducible irregular cuts, leaving at least the last character for `finish`.
+            let mut state = 1u32;
+            for _ in 0..8 {
+                let cuts = ends[..ends.len() - 1].iter().copied().filter(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    state >> 31 == 1
+                });
+                check(&cuts.collect::<Vec<_>>());
+            }
         }
     }
 
@@ -746,6 +800,110 @@ mod tests {
         let error = TokenizerError::Encoding { message: "the vocabulary has no token for the byte `0x3c`".to_string() };
         assert_eq!(processor.process("<s>"), Err(error.clone()));
         assert_eq!(processor.process_with_alignment("<s>").unwrap_err(), error);
+    }
+
+    #[test]
+    fn test_tokenizer_encoding_processor_annotations() {
+        let tokenizer = overlapping_tokenizer();
+        let labels = [(0..2, "half"), (0..4, "all"), (2..2, "end"), (2..2, "start"), (2..4, "half")];
+        let annotations = Annotations::new(4, labels).unwrap();
+        let entries = annotations.entries();
+
+        // Parsing `ba` moves both points inside a token. Neither half contains that token.
+        let parsed = tokenizer.encoding_processor(SpecialTokenEncoding::Parse).process_with_alignment("abab").unwrap();
+        let projected = annotations.project(parsed.alignment(), Projection::Contained).unwrap();
+        assert_eq!(
+            projected.groups(),
+            &[
+                (&entries[0], vec![0..1]),
+                (&entries[1], vec![0..3]),
+                (&entries[2], vec![]),
+                (&entries[3], vec![]),
+                (&entries[4], vec![2..3]),
+            ],
+        );
+        let indexed = projected.indexed();
+        assert_eq!(indexed.spans_at(1).unwrap().collect::<Vec<_>>(), vec![&(0..3, &entries[1])]);
+        assert_eq!(indexed.points_at(1).unwrap().next(), None);
+
+        // With literal text, both points survive between the two copies of `ab`.
+        let processor = tokenizer.encoding_processor(SpecialTokenEncoding::Literal);
+        let literal = processor.process_with_alignment("abab").unwrap();
+        let indexed = annotations.project(literal.alignment(), Projection::Contained).unwrap().indexed();
+        let points = indexed.points_at(1).unwrap().collect::<Vec<_>>();
+        assert_eq!(points, vec![&(1..1, &entries[2]), &(1..1, &entries[3])]);
+    }
+
+    #[test]
+    fn test_tokenizer_encoding_processor_composition() {
+        /// Unit of positions in the input to [`RenderActions`].
+        struct Actions;
+
+        /// Renders selected actions out of order with a generated prefix.
+        struct RenderActions;
+
+        impl Processor<[char; 4]> for RenderActions {
+            type Source = Actions;
+            type Target = Bytes;
+            type Output = String;
+            type Error = AlignmentError;
+
+            fn process_with_alignment(
+                &self,
+                actions: &[char; 4],
+            ) -> Result<Processed<Actions, Bytes, String>, AlignmentError> {
+                let mut text = String::from("a");
+                let mut builder = AlignmentBuilder::new();
+                builder.add_generated(0..1);
+                for action in [2, 0, 1, 0, 2] {
+                    let start = text.len();
+                    text.push(actions[action]);
+                    builder.add_shared(action..action + 1, start..text.len());
+                    builder.add_boundary(action, start);
+                    builder.add_boundary(action + 1, text.len());
+                }
+
+                let alignment = builder.build(actions.len(), text.len())?;
+                Processed::new(actions.len(), text.len(), text, alignment)
+            }
+        }
+
+        // The first and third actions appear twice, the fourth disappears and the prefix has no source.
+        let actions = ['a', 'b', 'b', 'x'];
+        let (text, rendering) = RenderActions.process_with_alignment(&actions).unwrap().into_parts();
+        assert_eq!(text, "ababab");
+        let mut builder = AlignmentBuilder::new();
+        builder.add_generated(0..1);
+        builder.add_consecutive(2, 1..2);
+        builder.add_consecutive(0, 2..4);
+        builder.add_consecutive(0, 4..5);
+        builder.add_consecutive(2, 5..6);
+        let contributors = Contributors::new(&builder, actions.len(), text.len());
+
+        // The generated prefix shares a token with the third action only in literal mode.
+        let tokenizer = overlapping_tokenizer();
+        for (mode, tokens, origins) in [
+            (SpecialTokenEncoding::Literal, vec![2, 2, 2], vec![0..2, 2..4, 4..6]),
+            (SpecialTokenEncoding::Parse, vec![0, 3, 3, 1], vec![0..1, 1..3, 3..5, 5..6]),
+        ] {
+            let mut builder = AlignmentBuilder::new();
+            for (position, range) in origins.into_iter().enumerate() {
+                builder.add_boundary(range.start, position);
+                builder.add_shared(range, position..position + 1);
+            }
+            builder.add_boundary(text.len(), tokens.len());
+            let expected = Contributors::new(&builder, text.len(), tokens.len());
+            let encoded = tokenizer.encode_with_alignment(&text, mode).unwrap();
+            assert_eq!(encoded.output(), &tokens);
+            expected.assert_matches(encoded.alignment());
+
+            let composed = contributors.then(&expected);
+            composed.assert_matches(&rendering.then(encoded.alignment()).unwrap());
+            let pipeline = RenderActions.then(tokenizer.encoding_processor(mode));
+            let processed = pipeline.process_with_alignment(&actions).unwrap();
+            assert_eq!(processed.output(), &tokens);
+            composed.assert_matches(processed.alignment());
+        }
     }
 
     #[test]

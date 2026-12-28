@@ -1,24 +1,541 @@
-//! Match literal token strings, split text, recover the origins of tokens and decode UTF-8 incrementally for both byte
-//! pair encoding (BPE) tokenizers. The Tekken tokenizer also uses this module to merge symbols by rank.
+//! Encode and decode text with [`BytePairEncodingTokenizer`] using a vocabulary of ranked byte strings.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
-use std::mem::take;
-use std::ops::Range;
+use std::collections::{BinaryHeap, HashMap};
 use std::str::from_utf8;
-use std::sync::Arc;
 
-use aho_corasick::{AhoCorasick, MatchKind};
-use fancy_regex::{Assertion, Error as RegexError, Expr, LookAround, Regex};
+use thiserror::Error;
 
-use crate::tokenizers::{Bytes, TokenId, TokenizerError, Tokens};
-use crate::{AlignmentBuilder, Processed};
+use crate::tokenizers::alignment::{TokenOrigins, align_text, align_tokens};
+use crate::tokenizers::decoding::PendingBytes;
+use crate::tokenizers::matching::{LiteralTokenMatcher, SplitPattern};
+use crate::tokenizers::{
+    Bytes, PendingTextEncoder, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, TokenizerError, Tokens,
+};
+use crate::{AlignmentBuilder, Processed, StreamingProcessor};
 
 // TODO(eaplatanios): Review this module.
 
+/// Error constructing a [`BytePairEncodingTokenizer`] from ranked byte strings and special tokens.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
+#[error("{message}")]
+pub struct BytePairEncodingError {
+    /// Description of the invalid input, including the rank or special token identifier when applicable.
+    message: String,
+}
+
+/// Number of single-byte tokens that precede the longer ordinary tokens in rank order.
+pub(super) const BYTE_TOKEN_COUNT: usize = 256;
+
+/// A [`Tokenizer`] that merges adjacent bytes according to the ranks in a vocabulary.
+///
+/// Each special token has its position in the special token list as its identifier. Each ordinary token has its rank
+/// plus the number of special tokens as its identifier. To load these lists from a `tekken.json` file, use
+/// [`TekkenTokenizer`](crate::TekkenTokenizer).
+///
+/// [`Tokenizer::encode`] encodes each non-empty match of the splitting pattern independently and **drops unmatched
+/// text**. A piece in the vocabulary becomes that token directly. Otherwise, the pair of adjacent tokens whose joined
+/// bytes have the lowest rank merges first, with ties going to the leftmost pair. [`SpecialTokenEncoding::Parse`]
+/// recognizes special tokens before splitting, preferring the longest spelling at the earliest position.
+///
+/// [`Tokenizer::encoder`] holds back text that can still become a special token or that the pattern can still split
+/// differently. It holds back all ordinary text up to the next special token if the pattern depends on the text before
+/// its matches (e.g., through a look-behind) or has a construct that Ryft cannot analyze (e.g., a backreference). Every
+/// chunk goes over the text that is held back again, so prefer larger chunks for such a pattern.
+///
+/// [`Tokenizer::decode`] and [`Tokenizer::decoder`] replace invalid UTF-8 as in [`String::from_utf8_lossy`]. A special
+/// token ends a run of ordinary bytes even when [`SpecialTokenDecoding::Skip`] omits its spelling.
+///
+/// [`Tokenizer::token_bytes`] returns the original bytes of an ordinary token, even when [`Tokenizer::token`] returns
+/// [`None`] because those bytes are invalid UTF-8. If an ordinary token has the same bytes as a special token's string,
+/// [`Tokenizer::token_ids_for_bytes`] returns both identifiers and [`Tokenizer::token_id`] prefers the special token.
+#[derive(Clone, Debug)]
+pub struct BytePairEncodingTokenizer {
+    /// Regular expression that splits text into the pieces that are merged independently.
+    pattern: SplitPattern,
+
+    /// Name of the splitting pattern in diagnostics.
+    pattern_name: &'static str,
+
+    /// Strings of the special tokens, indexed by identifier.
+    special_tokens: Vec<String>,
+
+    /// Identifiers of the special tokens, keyed by their strings.
+    special_token_ids: HashMap<String, TokenId>,
+
+    /// Matcher for the special token strings in [`SpecialTokenEncoding::Parse`], or [`None`] if there are none.
+    special_token_matcher: Option<LiteralTokenMatcher>,
+
+    /// Ordinary tokens and the merges derived from them.
+    model: BytePairEncoding,
+}
+
+impl BytePairEncodingTokenizer {
+    /// Creates a tokenizer from ordinary tokens in rank order, a regular expression and special strings in identifier
+    /// order. The tokenizer takes ownership of both lists and compiles `pattern` once.
+    ///
+    /// The first 256 entries of `vocab` must be single bytes in ascending order. Each remaining entry can be any
+    /// distinct non-empty byte string, including invalid UTF-8. The entries of `special_tokens` must be non-empty and
+    /// distinct from one another. The list itself can be empty.
+    ///
+    /// **Text outside the matches of `pattern` is dropped.** Use `(?s).+` to treat a whole run of ordinary text,
+    /// including newlines, as a single piece. With the pattern below the tokenizer drops the hyphen. Both sides of the
+    /// gap correspond to the token boundary before `<end>`. The special token takes identifier 0, so rank 256 has
+    /// identifier 257.
+    ///
+    /// ```rust
+    /// use ryft_sequences::{BytePairEncodingTokenizer, SpecialTokenEncoding, Tokenizer};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut ranks = (0..=u8::MAX).map(|byte| vec![byte]).collect::<Vec<_>>();
+    /// ranks.push(b"ab".to_vec());
+    /// let tokenizer = BytePairEncodingTokenizer::from_ranks(ranks, "[a-z]+", vec!["<end>".to_owned()])?;
+    ///
+    /// let (ids, map) = tokenizer.encode_with_alignment("ab-<end>ab", SpecialTokenEncoding::Parse)?.into_parts();
+    /// assert_eq!(ids, [257, 0, 257]);
+    /// assert_eq!(map.sources(&[1..2])?, [3..8]);
+    /// assert_eq!(map.source_boundaries(1)?, [2, 3]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BytePairEncodingError`] if the pattern is invalid, the vocabulary violates the requirements above,
+    /// the combined size exceeds [`usize::MAX`] or the special token matcher cannot be built.
+    pub fn from_ranks(
+        vocab: Vec<Vec<u8>>,
+        pattern: &str,
+        special_tokens: Vec<String>,
+    ) -> Result<Self, BytePairEncodingError> {
+        let pattern = SplitPattern::new(pattern).map_err(|error| BytePairEncodingError {
+            message: format!("`pattern` is not a valid regular expression: {error}"),
+        })?;
+        let mut vocabulary = RankedVocabulary::new(special_tokens)?;
+        vocabulary.index(vocab)?;
+        vocabulary.finish(pattern, "pattern")
+    }
+
+    /// Encodes `text` and returns the tokens with the number of bytes that they encode. If `finish` is `true`, no more
+    /// text follows, and the tokens encode the entire text. Otherwise, they encode the part whose tokens later text
+    /// cannot change. If `origins` is present, this function also appends the origin of each token to `origins`.
+    fn encode_text(
+        &self,
+        text: &str,
+        special_tokens: SpecialTokenEncoding,
+        finish: bool,
+        mut origins: Option<&mut TokenOrigins>,
+    ) -> Result<(Vec<TokenId>, usize), TokenizerError> {
+        let (matches, end) = match &self.special_token_matcher {
+            Some(matcher) if special_tokens == SpecialTokenEncoding::Parse => matcher.find_matches(text, finish),
+            _ => (Vec::new(), text.len()),
+        };
+
+        let mut tokens = Vec::new();
+        let mut buffer = MergeBuffer::default();
+        let mut start = 0;
+        for found in matches {
+            self.encode_segment(
+                &text[start..found.start],
+                start,
+                true,
+                &mut tokens,
+                &mut buffer,
+                origins.as_deref_mut(),
+            )?;
+
+            tokens.push(self.special_token_ids[&text[found.clone()]]);
+            start = found.end;
+            if let Some(origins) = origins.as_deref_mut() {
+                origins.push(found);
+            }
+        }
+
+        let encoded_length =
+            self.encode_segment(&text[start..end], start, finish, &mut tokens, &mut buffer, origins)?;
+
+        Ok((tokens, start + encoded_length))
+    }
+
+    /// Appends the ordinary tokens of `segment`, a span of text that contains no parsed special tokens, to `tokens` and
+    /// returns the number of bytes that they encode. If `finish` is `false`, later text can continue the segment, as in
+    /// [`Self::encode_text`]. If `origins` is present, this function also appends the origin of each token to
+    /// `origins`. The segment starts at byte `offset` of the original text.
+    fn encode_segment(
+        &self,
+        segment: &str,
+        offset: usize,
+        finish: bool,
+        tokens: &mut Vec<TokenId>,
+        buffer: &mut MergeBuffer,
+        mut origins: Option<&mut TokenOrigins>,
+    ) -> Result<usize, TokenizerError> {
+        let special_token_count = self.special_tokens.len();
+        let (matches, end) = self.pattern.find_matches(segment, finish).map_err(|error| TokenizerError::Encoding {
+            message: format!("the `{}` regular expression failed: {error}", self.pattern_name),
+        })?;
+        for found in matches {
+            let piece = &segment[found.clone()];
+
+            // An empty match has no bytes to merge.
+            if piece.is_empty() {
+                continue;
+            }
+
+            let start = tokens.len();
+            self.model.encode_piece(piece.as_bytes(), tokens, buffer);
+
+            if let Some(origins) = origins.as_deref_mut() {
+                // Each match starts a new run of raw bytes. A gap in the pattern has no token.
+                let mismatch = |position| TokenizerError::Encoding {
+                    message: format!("the tokens of `{piece}` do not match the input at byte `{position}`"),
+                };
+                let mut position = offset + found.start;
+                let mut remaining = piece.as_bytes();
+                for &id in &tokens[start..] {
+                    let bytes = self.model.tokens[id - special_token_count].as_slice();
+                    remaining = remaining.strip_prefix(bytes).ok_or_else(|| mismatch(position))?;
+                    origins.push(position..position + bytes.len());
+                    position += bytes.len();
+                }
+
+                if !remaining.is_empty() {
+                    return Err(mismatch(position));
+                }
+            }
+        }
+
+        Ok(end)
+    }
+}
+
+impl Tokenizer for BytePairEncodingTokenizer {
+    fn vocabulary_size(&self) -> usize {
+        self.special_tokens.len() + self.model.tokens.len()
+    }
+
+    fn token_id(&self, token: &str) -> Option<TokenId> {
+        self.special_token_ids.get(token).or_else(|| self.model.token_ids.get(token.as_bytes())).copied()
+    }
+
+    fn token_ids_for_bytes(&self, bytes: &[u8]) -> impl Iterator<Item = TokenId> {
+        let special = from_utf8(bytes).ok().and_then(|token| self.special_token_ids.get(token));
+        special.into_iter().chain(self.model.token_ids.get(bytes)).copied()
+    }
+
+    fn token(&self, id: TokenId) -> Option<&str> {
+        match self.special_tokens.get(id) {
+            Some(token) => Some(token),
+            None => from_utf8(self.model.tokens.get(id - self.special_tokens.len())?).ok(),
+        }
+    }
+
+    fn token_bytes(&self, id: TokenId) -> Option<&[u8]> {
+        match self.special_tokens.get(id) {
+            Some(token) => Some(token.as_bytes()),
+            None => self.model.tokens.get(id - self.special_tokens.len()).map(Vec::as_slice),
+        }
+    }
+
+    fn encode(&self, text: &str, special_tokens: SpecialTokenEncoding) -> Result<Vec<TokenId>, TokenizerError> {
+        Ok(self.encode_text(text, special_tokens, true, None)?.0)
+    }
+
+    fn encode_with_alignment(
+        &self,
+        text: &str,
+        special_tokens: SpecialTokenEncoding,
+    ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
+        let mut origins = Vec::new();
+        let (tokens, _) = self.encode_text(text, special_tokens, true, Some(&mut origins))?;
+        Ok(align_tokens(text, tokens, origins))
+    }
+
+    fn encoder(
+        &self,
+        special_tokens: SpecialTokenEncoding,
+    ) -> impl StreamingProcessor<str, Output = Vec<TokenId>, Error = TokenizerError> {
+        PendingTextEncoder::new(move |text, finish| self.encode_text(text, special_tokens, finish, None))
+    }
+
+    fn decode(&self, tokens: &[TokenId], special_tokens: SpecialTokenDecoding) -> Result<String, TokenizerError> {
+        BytePairEncodingTokenDecoder::new(self, special_tokens).decode_chunk(tokens, true, None)
+    }
+
+    fn decode_with_alignment(
+        &self,
+        tokens: &[TokenId],
+        special_tokens: SpecialTokenDecoding,
+    ) -> Result<Processed<Tokens, Bytes, String>, TokenizerError> {
+        let mut builder = AlignmentBuilder::new();
+        let mut decoder = BytePairEncodingTokenDecoder::new(self, special_tokens);
+        let text = decoder.decode_chunk(tokens, true, Some(&mut builder))?;
+        Ok(align_text(tokens.len(), text, builder))
+    }
+
+    fn decoder(
+        &self,
+        special_tokens: SpecialTokenDecoding,
+    ) -> impl StreamingProcessor<[TokenId], Output = String, Error = TokenizerError> {
+        BytePairEncodingTokenDecoder::new(self, special_tokens)
+    }
+}
+
+/// [`StreamingProcessor`] that decodes the tokens of a [`BytePairEncodingTokenizer`].
+///
+/// The decoder holds back an incomplete UTF-8 character at the end of a chunk until later tokens complete it. A special
+/// token ends the run of ordinary tokens, so a character that is still incomplete before it decodes to replacement
+/// characters.
+struct BytePairEncodingTokenDecoder<'o> {
+    /// Vocabulary of the decoded tokens.
+    tokenizer: &'o BytePairEncodingTokenizer,
+
+    /// Whether special tokens contribute their strings to the decoded text.
+    special_tokens: SpecialTokenDecoding,
+
+    /// Pending bytes of an incomplete UTF-8 character at the end of the current run of ordinary tokens.
+    pending: PendingBytes,
+}
+
+impl<'o> BytePairEncodingTokenDecoder<'o> {
+    /// Creates a [`BytePairEncodingTokenDecoder`] for a new stream.
+    fn new(tokenizer: &'o BytePairEncodingTokenizer, special_tokens: SpecialTokenDecoding) -> Self {
+        Self { tokenizer, special_tokens, pending: PendingBytes::default() }
+    }
+
+    /// Consumes the next chunk of `tokens` and returns the text determined so far. If `finish` is `true`, this is the
+    /// last chunk, and no bytes stay pending. If `alignment` is present, this function also adds the origins of the
+    /// returned text to it, unless it fails.
+    fn decode_chunk(
+        &mut self,
+        tokens: &[TokenId],
+        finish: bool,
+        mut alignment: Option<&mut AlignmentBuilder>,
+    ) -> Result<String, TokenizerError> {
+        let vocabulary_size = self.tokenizer.vocabulary_size();
+        if let Some(id) = tokens.iter().find(|&&id| id >= vocabulary_size) {
+            return Err(TokenizerError::Decoding { message: format!("unknown token identifier {id}") });
+        }
+
+        let special_token_count = self.tokenizer.special_tokens.len();
+        let mut text = String::new();
+        for &id in tokens {
+            match self.tokenizer.special_tokens.get(id) {
+                Some(token) => {
+                    // A special token ends the run of ordinary tokens, so an incomplete character before it is invalid.
+                    self.pending.decode_utf8(true, &mut text, alignment.as_deref_mut());
+                    let token = if self.special_tokens == SpecialTokenDecoding::Keep { token } else { "" };
+                    text.push_str(token);
+                    self.pending.add_text_token(token, alignment.as_deref_mut());
+                }
+                None => {
+                    let bytes = &self.tokenizer.model.tokens[id - special_token_count];
+                    self.pending.add_byte_token(bytes, alignment.is_some());
+                }
+            }
+        }
+
+        self.pending.decode_utf8(finish, &mut text, alignment);
+        Ok(text)
+    }
+}
+
+impl StreamingProcessor<[TokenId]> for BytePairEncodingTokenDecoder<'_> {
+    type Output = String;
+    type Error = TokenizerError;
+
+    fn process(&mut self, tokens: &[TokenId]) -> Result<String, TokenizerError> {
+        self.decode_chunk(tokens, false, None)
+    }
+
+    fn finish(mut self, tokens: &[TokenId]) -> Result<String, TokenizerError> {
+        self.decode_chunk(tokens, true, None)
+    }
+}
+
+/// Indexes tokens in rank order so a file loader can report a bad entry before parsing the next one.
+pub(super) struct RankedVocabulary {
+    /// Strings of the special tokens, indexed by identifier.
+    special_tokens: Vec<String>,
+
+    /// Identifiers of special tokens by spelling.
+    special_token_ids: HashMap<String, TokenId>,
+
+    /// Ordinary byte strings in rank order.
+    tokens: Vec<Vec<u8>>,
+
+    /// Ordinary token identifiers by byte string.
+    token_ids: HashMap<Vec<u8>, TokenId>,
+}
+
+impl RankedVocabulary {
+    /// Validates the special strings, including any generated by the file loader.
+    pub(super) fn new(special_tokens: Vec<String>) -> Result<Self, BytePairEncodingError> {
+        let mut special_token_ids = HashMap::with_capacity(special_tokens.len());
+        for (id, token) in special_tokens.iter().enumerate() {
+            if token.is_empty() {
+                return Err(BytePairEncodingError {
+                    message: format!("special token `{id}` must be a non-empty string"),
+                });
+            }
+
+            if let Some(earlier_id) = special_token_ids.insert(token.clone(), id) {
+                return Err(BytePairEncodingError {
+                    message: format!("special tokens `{earlier_id}` and `{id}` share the string `{token}`"),
+                });
+            }
+        }
+
+        Ok(Self { special_tokens, special_token_ids, tokens: Vec::new(), token_ids: HashMap::new() })
+    }
+
+    /// Validates the number of ordinary entries before reserving space for the reverse index.
+    fn reserve_ids(&mut self, count: usize) -> Result<(), BytePairEncodingError> {
+        if count < BYTE_TOKEN_COUNT {
+            return Err(BytePairEncodingError {
+                message: format!("`vocab` must have at least `{BYTE_TOKEN_COUNT}` entries but has `{count}`"),
+            });
+        }
+        if count.checked_add(self.special_tokens.len()).is_none() {
+            return Err(BytePairEncodingError { message: "the vocabulary size exceeds `usize::MAX`".to_string() });
+        }
+
+        self.token_ids.reserve(count);
+        Ok(())
+    }
+
+    /// Indexes the caller's vocabulary in place.
+    fn index(&mut self, tokens: Vec<Vec<u8>>) -> Result<(), BytePairEncodingError> {
+        self.reserve_ids(tokens.len())?;
+        for bytes in &tokens {
+            self.index_token(bytes)?;
+        }
+        self.tokens = tokens;
+        Ok(())
+    }
+
+    /// Reserves space for entries decoded by a file loader after it validates their count.
+    pub(super) fn reserve(&mut self, count: usize) -> Result<(), BytePairEncodingError> {
+        self.reserve_ids(count)?;
+        self.tokens.reserve(count);
+        Ok(())
+    }
+
+    /// Validates and stores one entry before the loader reads the next.
+    pub(super) fn push(&mut self, bytes: Vec<u8>) -> Result<(), BytePairEncodingError> {
+        self.index_token(&bytes)?;
+        self.tokens.push(bytes);
+        Ok(())
+    }
+
+    /// Validates a byte string and assigns it the next rank.
+    fn index_token(&mut self, bytes: &[u8]) -> Result<(), BytePairEncodingError> {
+        let rank = self.token_ids.len();
+        let special_token_count = self.special_tokens.len();
+        if bytes.is_empty() {
+            return Err(BytePairEncodingError { message: format!("`vocab[{rank}]` must be a non-empty byte string") });
+        }
+
+        if rank < BYTE_TOKEN_COUNT && bytes != [rank as u8] {
+            return Err(BytePairEncodingError {
+                message: format!("`vocab[{rank}]` must be the single byte `{rank:#04x}`"),
+            });
+        }
+
+        if let Some(earlier_id) = self.token_ids.insert(bytes.to_vec(), special_token_count + rank) {
+            return Err(BytePairEncodingError {
+                message: format!("`vocab[{rank}]` repeats the bytes of `vocab[{}]`", earlier_id - special_token_count),
+            });
+        }
+        Ok(())
+    }
+
+    /// Builds the merge table and literal matcher after validating every entry.
+    pub(super) fn finish(
+        self,
+        pattern: SplitPattern,
+        pattern_name: &'static str,
+    ) -> Result<BytePairEncodingTokenizer, BytePairEncodingError> {
+        let Self { special_tokens, special_token_ids, tokens, token_ids } = self;
+        let special_token_matcher =
+            LiteralTokenMatcher::from_strings(&special_tokens).map_err(|error| BytePairEncodingError {
+                message: format!("failed to build the literal token matcher for `special_tokens`: {error}"),
+            })?;
+        let model = BytePairEncoding::new(tokens, token_ids, special_tokens.len());
+        Ok(BytePairEncodingTokenizer {
+            pattern,
+            pattern_name,
+            special_tokens,
+            special_token_ids,
+            special_token_matcher,
+            model,
+        })
+    }
+}
+
+/// The ordinary vocabulary and the pair merges it permits, independent of how text splits into pieces.
+#[derive(Clone, Debug)]
+struct BytePairEncoding {
+    /// Identifier of the ordinary token of rank zero.
+    offset: usize,
+
+    /// Bytes of the ordinary tokens, indexed by rank.
+    tokens: Vec<Vec<u8>>,
+
+    /// Identifiers of the ordinary tokens, keyed by their bytes.
+    token_ids: HashMap<Vec<u8>, TokenId>,
+
+    /// BPE merges keyed by the pair of token identifiers that they merge. Every split of an ordinary token into two
+    /// ordinary tokens is a merge with the rank of the joined token.
+    merges: HashMap<(TokenId, TokenId), Merge>,
+}
+
+impl BytePairEncoding {
+    /// Derives a merge for every split of a token into two tokens in the ordinary vocabulary.
+    fn new(tokens: Vec<Vec<u8>>, token_ids: HashMap<Vec<u8>, TokenId>, offset: usize) -> Self {
+        let mut merges = HashMap::new();
+        for (rank, bytes) in tokens.iter().enumerate().skip(BYTE_TOKEN_COUNT) {
+            for split in 1..bytes.len() {
+                if let (Some(&left), Some(&right)) = (token_ids.get(&bytes[..split]), token_ids.get(&bytes[split..])) {
+                    merges.insert((left, right), Merge::new(rank, offset + rank));
+                }
+            }
+        }
+
+        Self { offset, tokens, token_ids, merges }
+    }
+
+    /// Appends the identifiers for one piece. A whole token takes precedence even if no pair can produce it.
+    fn encode_piece(&self, piece: &[u8], tokens: &mut Vec<TokenId>, buffer: &mut MergeBuffer) {
+        if let Some(&id) = self.token_ids.get(piece) {
+            tokens.push(id);
+            return;
+        }
+
+        let symbols = piece.iter().map(|&byte| self.offset + TokenId::from(byte));
+        if piece.len() <= SHORT_PIECE_LENGTH {
+            // Only the suffix for this piece participates. Earlier pieces and parsed special tokens are final.
+            let start = tokens.len();
+            tokens.extend(symbols);
+            merge_short_piece(&self.merges, tokens, start);
+        } else if piece.len() > MAXIMUM_RETAINED_PIECE_LENGTH {
+            // Release unusually large buffers immediately, even when the input has many more pieces.
+            MergeBuffer::default().apply_merges(&self.merges, symbols, tokens);
+        } else {
+            buffer.apply_merges(&self.merges, symbols, tokens);
+        }
+    }
+}
+
+/// Maximum piece length in bytes for which a linear scan replaces the heap.
+const SHORT_PIECE_LENGTH: usize = 5;
+
+/// Bound on the size of pieces that share temporary storage during one encoding call.
+const MAXIMUM_RETAINED_PIECE_LENGTH: usize = 4096;
+
 /// BPE merge of a pair of adjacent tokens.
 #[derive(Copy, Clone, Debug)]
-pub(super) struct Merge {
+struct Merge {
     /// Priority of this merge, where lower ranks merge first.
     rank: usize,
 
@@ -28,619 +545,506 @@ pub(super) struct Merge {
 
 impl Merge {
     /// Creates a [`Merge`] with priority `rank` that produces the token with identifier `id`.
-    pub(super) fn new(rank: usize, id: TokenId) -> Self {
+    fn new(rank: usize, id: TokenId) -> Self {
         Self { rank, id }
     }
 }
 
-/// Origin of each token, i.e., the range of bytes in the original text that the token comes from.
-///
-/// An origin can start or end inside a character. If the origins of two neighboring tokens overlap, the tokens split
-/// the replacement of one space, and the boundary between them has no position in the original text. Any other boundary
-/// corresponds to the end of the first origin and to the start of the second. These positions differ if the tokenizer
-/// dropped the text between them.
-pub(super) type TokenOrigins = Vec<Range<usize>>;
+/// A surviving token in the linked list for a piece. Positions in the buffer never change.
+struct Symbol {
+    /// Identifier of this token after the merges so far.
+    id: TokenId,
 
-/// Cursor that recovers the origins of tokens from the symbols that BPE merged into them.
-///
-/// Merging only concatenates symbols. The spellings of the tokens therefore consume the initial symbols of the text in
-/// order, and each token comes from the bytes of its symbols. The cursor reports an error if a token does not consist
-/// of whole symbols, or if the tokens and symbols do not end together.
-pub(super) struct OriginCursor<'o, I: Iterator<Item = &'o [u8]>> {
-    /// Text that the tokens encode, which can be part of the original text.
-    text: &'o str,
+    /// Position of the preceding token, if any.
+    previous: Option<usize>,
 
-    /// Position of `text` in the original text.
-    offset: usize,
-
-    /// Spellings of the tokens after the current one.
-    spellings: I,
-
-    /// Part of the current token's spelling that its next symbols must match. It is empty between tokens.
-    remaining: &'o [u8],
-
-    /// Position of the current token's first symbol in the original text.
-    start: usize,
-
-    /// Origins of the completed tokens.
-    origins: &'o mut TokenOrigins,
+    /// Position of the next token. A consumed token also has no successor and cannot start another merge.
+    next: Option<usize>,
 }
 
-impl<'o, I: Iterator<Item = &'o [u8]>> OriginCursor<'o, I> {
-    /// Creates an [`OriginCursor`] that appends the origins of the tokens with the given `spellings` to `origins`. The
-    /// tokens encode `text`, which starts at byte `offset` of the original text.
-    pub(super) fn new(text: &'o str, offset: usize, spellings: I, origins: &'o mut TokenOrigins) -> Self {
-        Self { text, offset, spellings, remaining: &[], start: offset, origins }
-    }
+/// Temporary storage shared by the pieces of one encoding call.
+#[derive(Default)]
+struct MergeBuffer {
+    /// Doubly linked list of tokens, indexed by their original byte positions.
+    symbols: Vec<Symbol>,
 
-    /// Matches the next initial `symbol`, which comes from the bytes in `range` of the text. Several symbols can come
-    /// from the same bytes.
-    pub(super) fn advance(&mut self, symbol: &[u8], range: Range<usize>) -> Result<(), TokenizerError> {
-        if self.remaining.is_empty() {
-            self.remaining = self.spellings.next().unwrap_or_default();
-            self.start = self.offset + range.start;
-        }
-
-        self.remaining = self.remaining.strip_prefix(symbol).ok_or_else(|| TokenizerError::Encoding {
-            message: format!(
-                "the tokens of `{}` do not match the input at byte `{}`",
-                self.text,
-                self.offset + range.start,
-            ),
-        })?;
-
-        if self.remaining.is_empty() {
-            self.origins.push(self.start..self.offset + range.end);
-        }
-
-        Ok(())
-    }
-
-    /// Checks that the tokens end with the last symbol of the text.
-    pub(super) fn finish(mut self) -> Result<(), TokenizerError> {
-        if !self.remaining.is_empty() || self.spellings.next().is_some() {
-            return Err(TokenizerError::Encoding {
-                message: format!(
-                    "the tokens of `{}` continue after its end at byte `{}`",
-                    self.text,
-                    self.offset + self.text.len(),
-                ),
-            });
-        }
-        Ok(())
-    }
+    /// Candidate merges ordered by rank and then by the position of the left token.
+    queue: BinaryHeap<Reverse<(usize, usize, TokenId)>>,
 }
 
-/// Aligns `tokens` with the bytes of `text` according to the `origins` of the tokens.
-pub(super) fn align_tokens(
-    text: &str,
-    tokens: Vec<TokenId>,
-    origins: TokenOrigins,
-) -> Processed<Bytes, Tokens, Vec<TokenId>> {
-    let mut builder = AlignmentBuilder::new();
-    let mut end = 0;
-    for (position, source) in origins.into_iter().enumerate() {
-        // Overlapping origins split the replacement of one space, and the text has no boundary there. If the tokenizer
-        // dropped the text between two origins, both ends of that text correspond to the boundary between the tokens.
-        if end <= source.start {
-            builder.add_boundary(end, position);
-        }
-        if end < source.start {
-            builder.add_boundary(source.start, position);
-        }
-
-        end = source.end;
-        builder.add_shared(source, position..position + 1);
-    }
-
-    builder.add_boundary(end, tokens.len());
-    builder.add_boundary(text.len(), tokens.len());
-
-    // The encoder records one entry per token, which is a non-empty range of `text`.
-    let alignment = builder.build(text.len(), tokens.len()).unwrap();
-    Processed::new(text.len(), tokens.len(), tokens, alignment).unwrap()
-}
-
-/// Aligns `text` with the `token_count` tokens that it was decoded from according to the origins in `builder`.
-pub(super) fn align_text(
-    token_count: usize,
-    text: String,
-    builder: AlignmentBuilder,
-) -> Processed<Tokens, Bytes, String> {
-    // The decoder adds the origins in order, and each one is within the tokens and the text.
-    let alignment = builder.build(token_count, text.len()).unwrap();
-    Processed::new(token_count, text.len(), text, alignment).unwrap()
-}
-
-/// Applies `merges`, keyed by the pair of token identifiers that they merge, to the symbols of a piece and appends its
-/// final identifiers to `tokens`. The adjacent pair with the lowest rank merges first, and the leftmost pair wins ties.
-pub(super) fn apply_merges(
-    merges: &HashMap<(TokenId, TokenId), Merge>,
-    mut symbols: Vec<TokenId>,
-    tokens: &mut Vec<TokenId>,
-) {
-    // Fewer than two symbols have no pair to merge, which is the common case of a piece that is a single character.
-    if symbols.len() < 2 {
-        tokens.extend(symbols);
-        return;
-    }
-
-    // The symbols form a doubly linked list so that merging two of them takes constant time, and a heap orders the
-    // candidate merges by rank and then by position. Entries whose pair changed after they were queued are stale and
-    // skipped, which is detected by looking the current pair up again.
-    let count = symbols.len();
-    let mut previous = (0..count).map(|position| position.checked_sub(1)).collect::<Vec<_>>();
-    let mut next = (0..count).map(|position| Some(position + 1).filter(|next| *next < count)).collect::<Vec<_>>();
-    let mut consumed = vec![false; count];
-    let mut queue = BinaryHeap::new();
-    for position in 1..count {
-        if let Some(merge) = merges.get(&(symbols[position - 1], symbols[position])) {
-            queue.push(Reverse((merge.rank, position - 1, merge.id)));
-        }
-    }
-
-    while let Some(Reverse((rank, position, id))) = queue.pop() {
-        if consumed[position] {
-            continue;
-        }
-
-        let Some(right) = next[position] else {
-            continue;
-        };
-
-        match merges.get(&(symbols[position], symbols[right])) {
-            Some(merge) if merge.rank == rank && merge.id == id => {}
-            _ => continue,
-        }
-
-        symbols[position] = id;
-        consumed[right] = true;
-        next[position] = next[right];
-        if let Some(following) = next[right] {
-            previous[following] = Some(position);
-        }
-
-        if let Some(left) = previous[position]
-            && let Some(merge) = merges.get(&(symbols[left], symbols[position]))
-        {
-            queue.push(Reverse((merge.rank, left, merge.id)));
-        }
-
-        if let Some(following) = next[position]
-            && let Some(merge) = merges.get(&(symbols[position], symbols[following]))
-        {
-            queue.push(Reverse((merge.rank, position, merge.id)));
-        }
-    }
-
-    // The first symbol is never merged into its left neighbor, so the list always starts at position 0.
-    let mut position = Some(0);
-    while let Some(current) = position {
-        tokens.push(symbols[current]);
-        position = next[current];
-    }
-}
-
-/// Bytes of tokens that are not decoded yet, together with the positions that align the decoded text with the tokens.
-/// All positions count from the start of the stream.
-#[derive(Clone, Debug, Default)]
-pub(super) struct PendingBytes {
-    /// Bytes that are not part of the text yet.
-    pub(super) bytes: Vec<u8>,
-
-    /// Positions of the tokens that are not fully decoded yet, each with the number of bytes in the stream up to its
-    /// end. This is empty if the decoder does not record an alignment.
-    tokens: VecDeque<(usize, usize)>,
-
-    /// Number of tokens that the decoder received.
-    token_count: usize,
-
-    /// Number of bytes that were already decoded.
-    decoded_count: usize,
-
-    /// Number of bytes of the decoded text.
-    text_length: usize,
-}
-
-impl PendingBytes {
-    /// Ends the next token, whose bytes are the last ones in [`Self::bytes`]. A token without bytes has no text. If
-    /// `aligned` is `true`, the token becomes an origin of the text that its bytes decode to.
-    #[inline]
-    pub(super) fn end_token(&mut self, aligned: bool) {
-        if aligned {
-            self.tokens.push_back((self.token_count, self.decoded_count + self.bytes.len()));
-        }
-        self.token_count += 1;
-    }
-
-    /// Records the next token, whose entire text is `token_text`. The caller appends that text to the output itself.
-    /// There must be no pending bytes.
-    #[inline]
-    pub(super) fn add_text_token(&mut self, token_text: &str, alignment: Option<&mut AlignmentBuilder>) {
-        debug_assert!(self.bytes.is_empty(), "a token with text cannot follow pending bytes");
-        if alignment.is_some() {
-            self.tokens.push_back((self.token_count, self.decoded_count + token_text.len()));
-        }
-        self.token_count += 1;
-        self.align(token_text.len(), token_text, alignment);
-    }
-
-    /// Appends the text of the pending bytes to `text` and adds its origins to `alignment`, if present. Invalid
-    /// sequences become `U+FFFD` as in [`String::from_utf8_lossy`]. An incomplete character at the end stays pending
-    /// unless `finish` is `true`, so decoding a stream in chunks yields the lossy decoding of all of its bytes.
-    pub(super) fn decode_utf8(
+impl MergeBuffer {
+    /// Applies the lowest-ranked remaining merge, preferring the leftmost pair on ties, and appends the result.
+    fn apply_merges(
         &mut self,
-        finish: bool,
-        text: &mut String,
-        mut alignment: Option<&mut AlignmentBuilder>,
+        merges: &HashMap<(TokenId, TokenId), Merge>,
+        ids: impl ExactSizeIterator<Item = TokenId>,
+        tokens: &mut Vec<TokenId>,
     ) {
-        let mut bytes = take(&mut self.bytes);
-        let mut remaining = bytes.as_slice();
-        loop {
-            match from_utf8(remaining) {
-                Ok(valid) => {
-                    self.push_text(valid.len(), valid, text, alignment);
-                    remaining = &[];
-                    break;
-                }
-                Err(error) => {
-                    let (valid, invalid) = remaining.split_at(error.valid_up_to());
-                    self.push_text(valid.len(), from_utf8(valid).unwrap(), text, alignment.as_deref_mut());
-                    remaining = invalid;
-                    let length = match error.error_len() {
-                        Some(length) => length,
-                        None if finish => invalid.len(),
-                        None => break,
-                    };
-                    self.push_text(length, "\u{fffd}", text, alignment.as_deref_mut());
-                    remaining = &remaining[length..];
-                }
+        self.symbols.clear();
+        self.queue.clear();
+        let count = ids.len();
+        self.symbols.extend(ids.enumerate().map(|(position, id)| Symbol {
+            id,
+            previous: position.checked_sub(1),
+            next: (position + 1 < count).then_some(position + 1),
+        }));
+
+        for (position, pair) in self.symbols.windows(2).enumerate() {
+            if let Some(merge) = merges.get(&(pair[0].id, pair[1].id)) {
+                self.queue.push(Reverse((merge.rank, position, merge.id)));
             }
         }
 
-        let decoded = bytes.len() - remaining.len();
-        bytes.drain(..decoded);
-        self.bytes = bytes;
-    }
+        while let Some(Reverse((rank, position, id))) = self.queue.pop() {
+            // A neighbor may have changed since the pair was queued, or consumed the left token entirely.
+            let Some(right) = self.symbols[position].next else {
+                continue;
+            };
+            match merges.get(&(self.symbols[position].id, self.symbols[right].id)) {
+                Some(merge) if merge.rank == rank && merge.id == id => {}
+                _ => continue,
+            }
 
-    /// Appends `decoded`, the text of the next `length` bytes, to `text` and adds its origins to `alignment`, if
-    /// present. The caller removes these bytes from [`Self::bytes`].
-    #[inline]
-    pub(super) fn push_text(
-        &mut self,
-        length: usize,
-        decoded: &str,
-        text: &mut String,
-        alignment: Option<&mut AlignmentBuilder>,
-    ) {
-        text.push_str(decoded);
-        self.align(length, decoded, alignment);
-    }
+            self.symbols[position].id = id;
+            let next = self.symbols[right].next.take();
+            self.symbols[position].next = next;
+            if let Some(following) = next {
+                self.symbols[following].previous = Some(position);
+                if let Some(merge) = merges.get(&(id, self.symbols[following].id)) {
+                    self.queue.push(Reverse((merge.rank, position, merge.id)));
+                }
+            }
+            if let Some(left) = self.symbols[position].previous
+                && let Some(merge) = merges.get(&(self.symbols[left].id, id))
+            {
+                self.queue.push(Reverse((merge.rank, left, merge.id)));
+            }
+        }
 
-    /// Advances past the next `length` bytes, which decode to `decoded`, and adds the origins of that text to
-    /// `alignment`, if present. `decoded` either equals these bytes or is a single character that replaces them.
-    fn align(&mut self, length: usize, decoded: &str, alignment: Option<&mut AlignmentBuilder>) {
-        let start = self.decoded_count;
-        let text_start = self.text_length;
-        self.decoded_count += length;
-        self.text_length += decoded.len();
-        let Some(alignment) = alignment else {
-            self.tokens.clear();
+        // Each merge consumes the right token, so the first symbol always survives.
+        let mut position = (count > 0).then_some(0);
+        while let Some(current) = position {
+            tokens.push(self.symbols[current].id);
+            position = self.symbols[current].next;
+        }
+    }
+}
+
+/// Merges a short piece in the output buffer. Scanning from the start after each merge also checks both new pairs.
+fn merge_short_piece(merges: &HashMap<(TokenId, TokenId), Merge>, tokens: &mut Vec<TokenId>, start: usize) {
+    loop {
+        let pairs = tokens[start..].windows(2).enumerate();
+        let candidates = pairs.filter_map(|(index, pair)| merges.get(&(pair[0], pair[1])).map(|merge| (index, merge)));
+        let Some((index, merge)) = candidates.min_by_key(|(_, merge)| merge.rank) else {
             return;
         };
 
-        if text_start == 0 {
-            alignment.add_boundary(0, 0);
-        }
-
-        let mut token_start = start;
-        while let Some(&(token, token_end)) = self.tokens.front() {
-            let end = token_end.min(self.decoded_count);
-
-            // A token contributes to every character that contains one of its bytes.
-            let (text_end, is_boundary) = if end == self.decoded_count {
-                (decoded.len(), true)
-            } else {
-                (decoded.ceil_char_boundary(end - start), decoded.is_char_boundary(end - start))
-            };
-            if token_start < end {
-                let origin = decoded.floor_char_boundary(token_start - start);
-                alignment.add_shared(token..token + 1, text_start + origin..text_start + text_end);
-            }
-
-            // The remaining bytes of the token are not decoded yet.
-            if token_end > self.decoded_count {
-                break;
-            }
-
-            if is_boundary {
-                alignment.add_boundary(token + 1, text_start + text_end);
-            }
-            self.tokens.pop_front();
-            token_start = end;
-        }
+        tokens[start + index] = merge.id;
+        tokens.remove(start + index + 1);
     }
 }
 
-/// Matcher for literal token strings.
-///
-/// The tokenizer matches the longest token at the earliest position and applies BPE to the gaps between matches.
-/// For example, with tokens `<a>` and `<a>!`, the matcher finds `<a>!` and then `<a>` in `x<a>!<a>`.
-#[derive(Clone, Debug)]
-pub(super) struct LiteralTokenMatcher {
-    /// Automaton that finds the tokens.
-    matcher: AhoCorasick,
-
-    /// Token strings in lexicographic order.
-    contents: Vec<String>,
-
-    /// Number of bytes of the longest token.
-    maximum_length: usize,
-}
-
-impl LiteralTokenMatcher {
-    /// Creates a [`LiteralTokenMatcher`] for the token strings in `contents`, or returns [`None`] for an empty list. If
-    /// construction fails, `path` identifies the field of the serialized tokenizer that supplied the strings.
-    pub(super) fn new(contents: &[impl AsRef<str>], path: &str) -> Result<Option<Self>, TokenizerError> {
-        let Some(maximum_length) = contents.iter().map(|content| content.as_ref().len()).max() else {
-            return Ok(None);
-        };
-
-        let matcher = AhoCorasick::builder()
-            .match_kind(MatchKind::LeftmostLongest)
-            .build(contents.iter().map(AsRef::as_ref))
-            .map_err(|error| TokenizerError::Serialization {
-                message: format!("failed to build the literal token matcher for `{path}`: {error}"),
-            })?;
-
-        let mut contents = contents.iter().map(|content| content.as_ref().to_string()).collect::<Vec<_>>();
-        contents.sort_unstable();
-        Ok(Some(Self { matcher, contents, maximum_length }))
-    }
-
-    /// Returns the ranges of the tokens in `text` from left to right and the position up to which they are final. If
-    /// `finish` is `true`, no more text follows, and this position is the end of `text`. Otherwise, later text can
-    /// complete a token that starts at this position, but it cannot change anything earlier.
-    pub(super) fn find_matches(&self, text: &str, finish: bool) -> (Vec<Range<usize>>, usize) {
-        let mut matches = Vec::new();
-        let mut end = if finish { text.len() } else { self.unsettled_start(text, 0) };
-        for found in self.matcher.find_iter(text).map(|found| found.range()) {
-            if found.start >= end {
-                break;
-            }
-            if found.end > end {
-                end = self.unsettled_start(text, found.end);
-            }
-            matches.push(found);
-        }
-        (matches, end)
-    }
-
-    /// Returns the first position at or after `start` where text that follows `text` can complete a token, or the
-    /// length of `text` if there is none.
-    fn unsettled_start(&self, text: &str, start: usize) -> usize {
-        // Only the start of a token that is longer than the rest of `text` can match that rest.
-        let start = text.ceil_char_boundary(start.max((text.len() + 1).saturating_sub(self.maximum_length)));
-        let is_incomplete = |remaining: &str| {
-            let index = self.contents.partition_point(|content| content.as_str() <= remaining);
-            self.contents.get(index).is_some_and(|content| content.starts_with(remaining))
-        };
-        text[start..]
-            .char_indices()
-            .map(|(offset, _)| start + offset)
-            .find(|&position| is_incomplete(&text[position..]))
-            .unwrap_or(text.len())
-    }
-}
-
-/// Regular expression that splits text into the pieces that BPE encodes independently.
-#[derive(Clone, Debug)]
-pub(super) struct SplitPattern {
-    /// Regular expression that matches the pieces.
-    pattern: Regex,
-
-    /// Regular expression that matches from any position where `pattern` can read up to the end of the text, or
-    /// [`None`] if Ryft cannot derive it from `pattern`.
-    unsettled_pattern: Option<Regex>,
-}
-
-impl SplitPattern {
-    /// Creates a [`SplitPattern`] from the regular expression `pattern`.
-    pub(super) fn new(pattern: &str) -> Result<Self, RegexError> {
-        let expression = Expr::parse_tree(pattern).ok().and_then(|tree| Self::read_past_end(&tree.expr));
-        let unsettled_pattern = expression.and_then(|expression| {
-            let mut pattern = String::new();
-            Expr::Concat(vec![expression, Expr::Assertion(Assertion::EndText)]).to_str(&mut pattern, 0);
-            Regex::new(&pattern).ok()
-        });
-        Ok(Self { pattern: Regex::new(pattern)?, unsettled_pattern })
-    }
-
-    /// Returns the ranges of the matches in `text` from left to right and the position up to which they are final. If
-    /// `finish` is `true`, no more text follows, and this position is the end of `text`. Otherwise, later text can
-    /// affect whether and how the pattern matches from this position, but it cannot change anything earlier.
-    pub(super) fn find_matches(&self, text: &str, finish: bool) -> Result<(Vec<Range<usize>>, usize), RegexError> {
-        let mut matches = Vec::<Range<usize>>::new();
-        let mut end = if finish { text.len() } else { self.unsettled_start(text, 0) };
-        for found in self.pattern.find_iter(text) {
-            let found = match found {
-                Ok(found) => found.range(),
-                Err(error) if finish => return Err(error),
-                Err(_) => {
-                    // The same search can succeed on a longer text.
-                    end = matches.last().map_or(0, |found| found.end);
-                    break;
-                }
-            };
-            if found.start >= end {
-                break;
-            }
-            if found.end > end {
-                end = self.unsettled_start(text, found.end);
-            }
-            matches.push(found);
-        }
-        Ok((matches, end))
-    }
-
-    /// Returns the first position at or after `start` from which the pattern can read up to the end of `text`, or the
-    /// length of `text` if there is none. This function returns `start` if the pattern has a construct that
-    /// [`Self::read_past_end`] does not support.
-    fn unsettled_start(&self, text: &str, start: usize) -> usize {
-        let Some(pattern) = &self.unsettled_pattern else {
-            return start;
-        };
-        match pattern.find_from_pos(text, start) {
-            Ok(Some(found)) => found.start(),
-            Ok(None) => text.len(),
-            Err(_) => start,
-        }
-    }
-
-    /// Returns an expression in which every character of `expression` can also match the end of the text. Whenever
-    /// `expression` reads up to the end of the text, whether it matches or not, the result matches all of that text.
-    /// A lookahead reads text without consuming it, so the result either matches the text that it reads or skips it.
-    ///
-    /// Returns [`None`] if `expression` depends on the text before its match, which is no longer available when
-    /// encoding resumes after a piece, or if it has any other construct without an equivalent, such as a backreference.
-    fn read_past_end(expression: &Expr) -> Option<Expr> {
-        let or_end = |expression| Expr::Alt(vec![expression, Expr::Assertion(Assertion::EndText)]);
-        Some(match expression {
-            Expr::Empty => Expr::Empty,
-            Expr::Any { .. } | Expr::Delegate { .. } => or_end(expression.clone()),
-            Expr::Literal { val, casei } => Expr::Concat(
-                val.chars()
-                    .map(|character| or_end(Expr::Literal { val: character.to_string(), casei: *casei }))
-                    .collect(),
-            ),
-            Expr::Concat(children) => Expr::Concat(children.iter().map(Self::read_past_end).collect::<Option<_>>()?),
-            Expr::Alt(children) => Expr::Alt(children.iter().map(Self::read_past_end).collect::<Option<_>>()?),
-            // Keep the group around an empty expression, or its quantifier would apply to the previous expression.
-            Expr::Group(child) => Expr::Group(Arc::new(Self::read_past_end(child)?)),
-            Expr::AtomicGroup(child) => Expr::Group(Arc::new(Self::read_past_end(child)?)),
-            Expr::Repeat { child, lo, hi, greedy } => {
-                Expr::Repeat { child: Box::new(Self::read_past_end(child)?), lo: *lo, hi: *hi, greedy: *greedy }
-            }
-            Expr::LookAround(child, LookAround::LookAhead | LookAround::LookAheadNeg) => Expr::Alt(vec![
-                Expr::Concat(vec![Self::read_past_end(child)?, Expr::Assertion(Assertion::EndText)]),
-                Expr::Empty,
-            ]),
-            _ => return None,
-        })
-    }
-}
-
-#[allow(clippy::single_range_in_vec_init)]
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use pretty_assertions::assert_eq;
+
+    use crate::Projection;
+    use crate::tokenizers::tests::{MISTRAL_5_PATTERN, assert_streamed_encoding};
 
     use super::*;
 
-    #[test]
-    fn test_origin_cursor_advance() {
-        // The text starts at byte 5. The first token covers one byte of `é`, and the second covers the other and `a`.
-        let mut origins = vec![0..5];
-        let spellings = [b"\xc3".as_slice(), b"\xa9a", b" b"];
-        let mut cursor = OriginCursor::new("éa b", 5, spellings.into_iter(), &mut origins);
-        for (position, byte) in "éa b".bytes().enumerate() {
-            assert_eq!(cursor.advance(&[byte], position..position + 1), Ok(()));
+    /// Ordinary byte strings in increasing rank order, including overlapping merges and digit groups.
+    fn ranks() -> Vec<Vec<u8>> {
+        let mut tokens = (0..=u8::MAX).map(|byte| vec![byte]).collect::<Vec<_>>();
+        tokens.extend(["bc", "ab", " ab", "é", "12", "34", "345"].map(|text| text.as_bytes().to_vec()));
+        tokens
+    }
+
+    /// Special strings including two reserved spellings, in identifier order.
+    fn special_tokens() -> Vec<String> {
+        ["<unk>", "<s>", "</s>", "[INST]", "<SPECIAL_4>", "<SPECIAL_5>"].map(String::from).to_vec()
+    }
+
+    /// Creates a tokenizer with the standard test vocabulary and the given splitting pattern.
+    fn with_pattern(pattern: &str) -> BytePairEncodingTokenizer {
+        BytePairEncodingTokenizer::from_ranks(ranks(), pattern, special_tokens()).unwrap()
+    }
+
+    /// Returns the tokens of `text` with their origins. Checks that neither recording origins nor encoding a stream
+    /// with any chunk length changes the tokens.
+    #[allow(clippy::single_range_in_vec_init)]
+    fn encode_with_origins(
+        tokenizer: &BytePairEncodingTokenizer,
+        text: &str,
+        special_tokens: SpecialTokenEncoding,
+    ) -> Vec<(TokenId, Range<usize>)> {
+        let (tokens, alignment) = tokenizer.encode_with_alignment(text, special_tokens).unwrap().into_parts();
+        assert_eq!(tokenizer.encode(text, special_tokens), Ok(tokens.clone()));
+        assert_streamed_encoding(tokenizer, text, special_tokens);
+        let origins = (0..tokens.len()).map(|position| alignment.sources(&[position..position + 1]).unwrap().remove(0));
+        tokens.into_iter().zip(origins).collect()
+    }
+
+    /// Repeatedly scans adjacent byte ranges and looks up their concatenation in the original vocabulary. This
+    /// reference uses neither the derived merge table nor the heap. Identifiers increase with rank.
+    fn assert_piece_merges(model: &BytePairEncoding, piece: &[u8], buffer: &mut MergeBuffer) {
+        let mut spans = (0..piece.len()).map(|i| i..i + 1).collect::<Vec<_>>();
+        loop {
+            let mut best = None;
+            for (position, pair) in spans.windows(2).enumerate() {
+                let bytes = &piece[pair[0].start..pair[1].end];
+                if let Some(&id) = model.token_ids.get(bytes)
+                    && best.is_none_or(|(rank, _)| id < rank)
+                {
+                    best = Some((id, position));
+                }
+            }
+            let Some((_, position)) = best else {
+                break;
+            };
+            let right = spans.remove(position + 1);
+            spans[position].end = right.end;
         }
-        assert_eq!(cursor.finish(), Ok(()));
-        assert_eq!(origins, vec![0..5, 5..6, 6..8, 8..10]);
 
-        // Several symbols can come from the same space, even if they belong to different tokens.
-        let mut origins = Vec::new();
-        let spellings = [b"<0xE2>".as_slice(), b"<0x96><0x81>a"];
-        let mut cursor = OriginCursor::new(" a", 0, spellings.into_iter(), &mut origins);
-        for symbol in ["<0xE2>", "<0x96>", "<0x81>"] {
-            assert_eq!(cursor.advance(symbol.as_bytes(), 0..1), Ok(()));
+        // A preceding token could also merge with the piece, but a match boundary prevents that merge.
+        let prefix = model.token_ids[b"a".as_slice()];
+        let mut expected = vec![prefix];
+        expected.extend(spans.into_iter().map(|span| model.token_ids[&piece[span]]));
+        let symbols = piece.iter().map(|byte| model.token_ids[&[*byte][..]]);
+        let mut tokens = vec![prefix];
+        buffer.apply_merges(&model.merges, symbols.clone(), &mut tokens);
+        assert_eq!(tokens, expected, "heap on {piece:?}");
+
+        tokens.truncate(1);
+        tokens.extend(symbols);
+        merge_short_piece(&model.merges, &mut tokens, 1);
+        assert_eq!(tokens, expected, "linear scan on {piece:?}");
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_tokenizer_from_ranks() {
+        // No pair in the vocabulary can merge to form `xyz`, but a direct match still wins.
+        let mut vocab = ranks();
+        vocab.push(b"xyz".to_vec());
+        let tokenizer = BytePairEncodingTokenizer::from_ranks(vocab, "(?s).+", Vec::new()).unwrap();
+        assert_eq!(tokenizer.token_bytes(0), Some([0].as_slice()));
+        assert_eq!(tokenizer.encode("xyz", SpecialTokenEncoding::Parse), Ok(vec![263]));
+        assert_eq!(tokenizer.encode("xyz!", SpecialTokenEncoding::Parse), Ok(vec![120, 121, 122, 33]));
+
+        let tokenizer =
+            BytePairEncodingTokenizer::from_ranks(ranks(), "(?s).+", vec!["<s>".into(), "<s>!".into()]).unwrap();
+        assert_eq!(tokenizer.encode("<s>!<s>", SpecialTokenEncoding::Parse), Ok(vec![1, 0]));
+        assert_streamed_encoding(&tokenizer, "<s>!<s>", SpecialTokenEncoding::Parse);
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_tokenizer_from_ranks_errors() {
+        let invalid = |vocab, pattern: &str, special| {
+            BytePairEncodingTokenizer::from_ranks(vocab, pattern, special).unwrap_err().to_string()
+        };
+        assert_eq!(
+            invalid(ranks(), "(", vec![]),
+            "`pattern` is not a valid regular expression: Parsing error at position 1: Opening parenthesis \
+            without closing parenthesis"
+        );
+        assert_eq!(invalid(ranks(), ".", vec![String::new()]), "special token `0` must be a non-empty string");
+        assert_eq!(invalid(ranks(), ".", vec!["ab".into(); 2]), "special tokens `0` and `1` share the string `ab`");
+
+        assert_eq!(invalid(Vec::new(), ".", vec![]), "`vocab` must have at least `256` entries but has `0`");
+        let mut vocab = ranks();
+        vocab.swap(3, 4);
+        assert_eq!(invalid(vocab, ".", vec![]), "`vocab[3]` must be the single byte `0x03`");
+
+        let mut vocab = ranks();
+        vocab.push(Vec::new());
+        assert_eq!(invalid(vocab, ".", vec![]), "`vocab[263]` must be a non-empty byte string");
+        let mut vocab = ranks();
+        vocab.push(b"ab".to_vec());
+        assert_eq!(invalid(vocab, ".", vec![]), "`vocab[263]` repeats the bytes of `vocab[257]`");
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_tokenizer_vocabulary_size() {
+        let tokenizer = with_pattern(MISTRAL_5_PATTERN);
+        assert_eq!(tokenizer.vocabulary_size(), 269);
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_tokenizer_token_id() {
+        let tokenizer = with_pattern(MISTRAL_5_PATTERN);
+        assert_eq!(tokenizer.token_id("<s>"), Some(1));
+        assert_eq!(tokenizer.token_id("<SPECIAL_4>"), Some(4));
+        assert_eq!(tokenizer.token_id("ab"), Some(263));
+        assert_eq!(tokenizer.token_id("é"), Some(265));
+        assert_eq!(tokenizer.token_id("zz"), None);
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_tokenizer_token_ids_for_bytes() {
+        let mut special = special_tokens();
+        special[1] = "ab".to_string();
+        let tokenizer = BytePairEncodingTokenizer::from_ranks(ranks(), MISTRAL_5_PATTERN, special).unwrap();
+        assert_eq!(tokenizer.token_ids_for_bytes(&[0xc3]).collect::<Vec<_>>(), vec![201]);
+        assert_eq!(tokenizer.token_ids_for_bytes(b"zz").next(), None);
+
+        // String lookup prefers the special token. Both identifiers have the same bytes.
+        let mut ids = tokenizer.token_ids_for_bytes(b"ab").collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 263]);
+        assert_eq!(tokenizer.token_id("ab"), Some(1));
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_tokenizer_token() {
+        let tokenizer = with_pattern(MISTRAL_5_PATTERN);
+        assert_eq!(tokenizer.token(1), Some("<s>"));
+        assert_eq!(tokenizer.token(263), Some("ab"));
+        assert_eq!(tokenizer.token(201), None);
+        assert_eq!(tokenizer.token(269), None);
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_tokenizer_token_bytes() {
+        let tokenizer = with_pattern(MISTRAL_5_PATTERN);
+        assert_eq!(tokenizer.token_bytes(1), Some(b"<s>".as_slice()));
+        assert_eq!(tokenizer.token_bytes(201), Some([0xc3].as_slice()));
+        assert_eq!(tokenizer.token_bytes(265), Some("é".as_bytes()));
+        assert_eq!(tokenizer.token_bytes(269), None);
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_tokenizer_encode() {
+        let tokenizer = with_pattern(MISTRAL_5_PATTERN);
+        assert_eq!(tokenizer.encode("", SpecialTokenEncoding::Literal), Ok(vec![]));
+
+        // `bc` has a lower rank than `ab`, so it merges first and leaves `a` alone.
+        assert_eq!(tokenizer.encode("abc", SpecialTokenEncoding::Literal), Ok(vec![103, 262]));
+
+        // ` ab` merges from ` ` and `ab`, a split derived from the vocabulary, after `ab` forms.
+        assert_eq!(tokenizer.encode(" abab", SpecialTokenEncoding::Literal), Ok(vec![264, 263]));
+
+        // A piece that is a vocabulary token maps to it directly, and other characters fall back to their bytes.
+        assert_eq!(tokenizer.encode("é", SpecialTokenEncoding::Literal), Ok(vec![265]));
+        assert_eq!(tokenizer.encode("è", SpecialTokenEncoding::Literal), Ok(vec![201, 174]));
+
+        // The pattern groups digits in threes from the right and splits runs of spaces before a word.
+        assert_eq!(tokenizer.encode("12345", SpecialTokenEncoding::Literal), Ok(vec![266, 268]));
+        assert_eq!(tokenizer.encode("a  b", SpecialTokenEncoding::Literal), Ok(vec![103, 38, 38, 104]));
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_tokenizer_encode_special_tokens() {
+        let tokenizer = with_pattern(MISTRAL_5_PATTERN);
+        assert_eq!(tokenizer.encode("<s>a", SpecialTokenEncoding::Parse), Ok(vec![1, 103]));
+        assert_eq!(tokenizer.encode("<SPECIAL_5>", SpecialTokenEncoding::Parse), Ok(vec![5]));
+
+        // Literal handling encodes special token strings as ordinary text, which the pattern splits into `<s` and `>a`.
+        assert_eq!(tokenizer.encode("<s>a", SpecialTokenEncoding::Literal), Ok(vec![66, 121, 68, 103]));
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_tokenizer_encode_errors() {
+        // Patterns that backtrack excessively fail instead of running for an unbounded amount of time.
+        let tokenizer = with_pattern("(?:a(?=a)|a)*c");
+        assert!(matches!(
+            tokenizer.encode(&"a".repeat(64), SpecialTokenEncoding::Literal),
+            Err(TokenizerError::Encoding { message })
+                if message == "the `pattern` regular expression failed: Error executing regex: Max limit for \
+                    backtracking count exceeded",
+        ));
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_tokenizer_encode_with_alignment() {
+        let tokenizer = with_pattern(MISTRAL_5_PATTERN);
+        assert_eq!(encode_with_origins(&tokenizer, "", SpecialTokenEncoding::Literal), vec![]);
+
+        // A direct match covers its entire piece. The boundary between the byte tokens of `è` is inside the character.
+        assert_eq!(encode_with_origins(&tokenizer, "é", SpecialTokenEncoding::Literal), vec![(265, 0..2)]);
+        assert_eq!(encode_with_origins(&tokenizer, "è", SpecialTokenEncoding::Literal), vec![(201, 0..1), (174, 1..2)]);
+
+        // A merged token covers the bytes of its symbols, and a repeated piece keeps its own position.
+        assert_eq!(
+            encode_with_origins(&tokenizer, "abc abab abab", SpecialTokenEncoding::Literal),
+            vec![(103, 0..1), (262, 1..3), (264, 3..6), (263, 6..8), (264, 8..11), (263, 11..13)],
+        );
+
+        // The pattern groups digits in threes from the right and splits runs of spaces before a word.
+        assert_eq!(
+            encode_with_origins(&tokenizer, "12345", SpecialTokenEncoding::Literal),
+            vec![(266, 0..2), (268, 2..5)],
+        );
+        assert_eq!(
+            encode_with_origins(&tokenizer, "a  b", SpecialTokenEncoding::Literal),
+            vec![(103, 0..1), (38, 1..2), (38, 2..3), (104, 3..4)],
+        );
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_tokenizer_encode_with_alignment_special_tokens() {
+        let tokenizer = with_pattern(MISTRAL_5_PATTERN);
+        assert_eq!(
+            encode_with_origins(&tokenizer, "<s>é<SPECIAL_5>ab</s>", SpecialTokenEncoding::Parse),
+            vec![(1, 0..3), (265, 3..5), (5, 5..16), (263, 16..18), (2, 18..22)],
+        );
+        assert_eq!(
+            encode_with_origins(&tokenizer, "<s>a", SpecialTokenEncoding::Literal),
+            vec![(66, 0..1), (121, 1..2), (68, 2..3), (103, 3..4)],
+        );
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_tokenizer_encode_with_alignment_unmatched_text() {
+        // The pattern drops the dashes and also has empty matches next to them.
+        let tokenizer = with_pattern("[a-z]*");
+        assert_eq!(encode_with_origins(&tokenizer, "--", SpecialTokenEncoding::Literal), vec![]);
+        assert_eq!(
+            encode_with_origins(&tokenizer, "--ab-bc-", SpecialTokenEncoding::Literal),
+            vec![(263, 2..4), (262, 5..7)],
+        );
+        assert_eq!(
+            encode_with_origins(&tokenizer, "-<s>-ab", SpecialTokenEncoding::Parse),
+            vec![(1, 1..4), (263, 5..7)],
+        );
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_tokenizer_encoder() {
+        let tokenizer = with_pattern(MISTRAL_5_PATTERN);
+        let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Parse);
+
+        // More text can continue a word, complete a special token and change how the pattern groups digits.
+        assert_eq!(encoder.process("abc"), Ok(vec![]));
+        assert_eq!(encoder.process(" ab<"), Ok(vec![103, 262]));
+        assert_eq!(encoder.process("s>12"), Ok(vec![264, 1]));
+        assert_eq!(encoder.process("345"), Ok(vec![]));
+        assert_eq!(encoder.process(" "), Ok(vec![266, 268]));
+        assert_eq!(encoder.finish(""), Ok(vec![38]));
+
+        for text in ["1234567 12a<s>123", "a  b\n\n <s>é[INST", "<s<s></s>  </s"] {
+            assert_streamed_encoding(&tokenizer, text, SpecialTokenEncoding::Parse);
+            assert_streamed_encoding(&tokenizer, text, SpecialTokenEncoding::Literal);
         }
-        assert_eq!(cursor.advance(b"a", 1..2), Ok(()));
-        assert_eq!(cursor.finish(), Ok(()));
-        assert_eq!(origins, vec![0..1, 0..2]);
+
+        // The encoder does not hold back text that the pattern drops.
+        let tokenizer = with_pattern("[ab]+");
+        let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Literal);
+        assert_eq!(encoder.process("abcc"), Ok(vec![263]));
+        assert_eq!(encoder.finish("ab"), Ok(vec![263]));
     }
 
     #[test]
-    fn test_origin_cursor_advance_errors() {
-        // The second token does not start with the next symbol.
-        let mut origins = Vec::new();
-        let mut cursor = OriginCursor::new("ab", 3, [b"a".as_slice(), b"c"].into_iter(), &mut origins);
-        assert_eq!(cursor.advance(b"a", 0..1), Ok(()));
-        assert!(matches!(
-            cursor.advance(b"b", 1..2),
-            Err(TokenizerError::Encoding { message })
-                if message == "the tokens of `ab` do not match the input at byte `4`",
-        ));
+    fn test_byte_pair_encoding_tokenizer_decode() {
+        let tokenizer = with_pattern(MISTRAL_5_PATTERN);
+        assert_eq!(tokenizer.decode(&[], SpecialTokenDecoding::Keep), Ok(String::new()));
+        assert_eq!(tokenizer.decode(&[1, 264, 263, 2], SpecialTokenDecoding::Keep), Ok("<s> abab</s>".to_string()));
+        assert_eq!(tokenizer.decode(&[1, 264, 263, 2], SpecialTokenDecoding::Skip), Ok(" abab".to_string()));
 
-        // A token cannot end inside a symbol.
-        let mut origins = Vec::new();
-        let mut cursor = OriginCursor::new("é", 0, [b"<0x".as_slice()].into_iter(), &mut origins);
-        assert!(matches!(
-            cursor.advance(b"<0xC3>", 0..1),
-            Err(TokenizerError::Encoding { message })
-                if message == "the tokens of `é` do not match the input at byte `0`",
-        ));
+        let text = "abc abab 12345\n\téè <s>";
+        let tokens = tokenizer.encode(text, SpecialTokenEncoding::Literal).unwrap();
+        assert_eq!(tokenizer.decode(&tokens, SpecialTokenDecoding::Keep), Ok(text.to_string()));
 
-        // The tokens end before the symbols do.
-        let mut origins = Vec::new();
-        let mut cursor = OriginCursor::new("ab", 0, [b"a".as_slice()].into_iter(), &mut origins);
-        assert_eq!(cursor.advance(b"a", 0..1), Ok(()));
+        // Characters may span tokens, but a special token ends a run even when skipped, and invalid UTF-8 becomes
+        // replacement characters.
+        assert_eq!(tokenizer.decode(&[201, 175], SpecialTokenDecoding::Keep), Ok("é".to_string()));
+        assert_eq!(tokenizer.decode(&[201, 1, 175], SpecialTokenDecoding::Keep), Ok("\u{fffd}<s>\u{fffd}".to_string()));
+        assert_eq!(tokenizer.decode(&[201, 1, 175], SpecialTokenDecoding::Skip), Ok("\u{fffd}\u{fffd}".to_string()));
+        assert_eq!(tokenizer.decode(&[261], SpecialTokenDecoding::Keep), Ok("\u{fffd}".to_string()));
+
         assert!(matches!(
-            cursor.advance(b"b", 1..2),
-            Err(TokenizerError::Encoding { message })
-                if message == "the tokens of `ab` do not match the input at byte `1`",
+            tokenizer.decode(&[0, 269], SpecialTokenDecoding::Keep),
+            Err(TokenizerError::Decoding { message }) if message == "unknown token identifier 269",
         ));
     }
 
+    #[allow(clippy::single_range_in_vec_init)]
     #[test]
-    fn test_origin_cursor_finish() {
-        // The symbols end inside a token.
-        let mut origins = Vec::new();
-        let mut cursor = OriginCursor::new("a", 3, [b"ab".as_slice()].into_iter(), &mut origins);
-        assert_eq!(cursor.advance(b"a", 0..1), Ok(()));
-        assert!(matches!(
-            cursor.finish(),
-            Err(TokenizerError::Encoding { message })
-                if message == "the tokens of `a` continue after its end at byte `4`",
-        ));
-
-        // The symbols end before another token.
-        let mut origins = Vec::new();
-        let mut cursor = OriginCursor::new("a", 3, [b"a".as_slice(), b"b"].into_iter(), &mut origins);
-        assert_eq!(cursor.advance(b"a", 0..1), Ok(()));
-        assert!(matches!(
-            cursor.finish(),
-            Err(TokenizerError::Encoding { message })
-                if message == "the tokens of `a` continue after its end at byte `4`",
-        ));
+    fn test_byte_pair_encoding_tokenizer_decode_with_alignment() {
+        // Tokens 201 and 175 are the bytes of `é`. The special token between 201 and 263 ends the first character.
+        let tokenizer = with_pattern(MISTRAL_5_PATTERN);
+        let tokens = [201, 175, 201, 1, 263];
+        for (special_tokens, text, special_origins) in [
+            (SpecialTokenDecoding::Keep, "é\u{fffd}<s>ab", vec![5..8]),
+            (SpecialTokenDecoding::Skip, "é\u{fffd}ab", vec![]),
+        ] {
+            let (decoded, alignment) = tokenizer.decode_with_alignment(&tokens, special_tokens).unwrap().into_parts();
+            assert_eq!(decoded, text);
+            assert_eq!(alignment.sources(&[0..2]), Ok(vec![0..2]));
+            assert_eq!(alignment.sources(&[2..5]), Ok(vec![2..3]));
+            assert_eq!(alignment.targets(&[3..4], Projection::Overlapping), Ok(special_origins));
+            assert_eq!(alignment.sources(&[text.len() - 2..text.len()]), Ok(vec![4..5]));
+            assert_eq!(alignment.target_boundaries(1), Ok(vec![]));
+            assert_eq!(alignment.target_boundaries(3), Ok(vec![5]));
+        }
     }
 
     #[test]
-    fn test_align_tokens() {
-        // The text consists of a dropped byte, a token, two dropped bytes, two tokens that split the replacement of a
-        // space, and a dropped byte.
-        let (tokens, alignment) = align_tokens("-ab-- c-", vec![4, 5, 6], vec![1..3, 5..6, 5..7]).into_parts();
-        assert_eq!(tokens, vec![4, 5, 6]);
-        assert_eq!((alignment.source_extent(), alignment.target_extent()), (8, 3));
-        assert_eq!(alignment.sources(&[0..1]), Ok(vec![1..3]));
-        assert_eq!(alignment.sources(&[1..2]), Ok(vec![5..6]));
-        assert_eq!(alignment.sources(&[2..3]), Ok(vec![5..7]));
-
-        // The boundaries inside a token or inside dropped text have no position between the tokens. Neither does the
-        // boundary between the tokens that split the space.
-        let boundaries = (0..=8).map(|boundary| alignment.target_boundaries(boundary).unwrap()).collect::<Vec<_>>();
-        assert_eq!(boundaries, vec![vec![0], vec![0], vec![], vec![1], vec![], vec![1], vec![], vec![3], vec![3]]);
-
-        // Without tokens, both ends of the text correspond to the only boundary of the output.
-        let (tokens, alignment) = align_tokens("--", vec![], vec![]).into_parts();
-        assert!(tokens.is_empty());
-        assert_eq!(alignment.target_boundaries(0), Ok(vec![0]));
-        assert_eq!(alignment.target_boundaries(2), Ok(vec![0]));
+    fn test_byte_pair_encoding_tokenizer_decoder() {
+        let tokenizer = with_pattern(MISTRAL_5_PATTERN);
+        assert_eq!(tokenizer.decoder(SpecialTokenDecoding::Keep).process(&[1, 263]), Ok("<s>ab".to_string()));
+        assert_eq!(tokenizer.decoder(SpecialTokenDecoding::Skip).process(&[1, 263]), Ok("ab".to_string()));
     }
 
     #[test]
-    fn test_apply_merges() {
+    fn test_byte_pair_encoding_token_decoder_process() {
+        let tokenizer = with_pattern(MISTRAL_5_PATTERN);
+        let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Skip);
+        assert_eq!(decoder.process(&[103, 201]), Ok("a".to_string()));
+        assert!(matches!(
+            decoder.process(&[175, 269]),
+            Err(TokenizerError::Decoding { message }) if message == "unknown token identifier 269",
+        ));
+        assert_eq!(decoder.process(&[175, 263]), Ok("éab".to_string()));
+
+        // A special token emits the pending incomplete character as a replacement character.
+        let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
+        assert_eq!(decoder.process(&[201]), Ok(String::new()));
+        assert_eq!(decoder.process(&[2]), Ok("\u{fffd}</s>".to_string()));
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_token_decoder_finish() {
+        let tokenizer = with_pattern(MISTRAL_5_PATTERN);
+        let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
+        assert_eq!(decoder.process(&[103, 201]), Ok("a".to_string()));
+        assert_eq!(decoder.finish(&[175, 201]), Ok("é\u{fffd}".to_string()));
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_encode_piece_buffer_reuse() {
+        let model = with_pattern("(?s).+").model;
+        let mut buffer = MergeBuffer::default();
+        let mut tokens = Vec::new();
+        model.encode_piece(b"ab", &mut tokens, &mut buffer);
+        assert_eq!(tokens, vec![263]);
+        assert_eq!(buffer.symbols.capacity(), 0);
+
+        // An outlier leaves the buffer for ordinary heap merges intact.
+        let count = SHORT_PIECE_LENGTH + 1;
+        tokens.clear();
+        model.encode_piece(&b"ab".repeat(count), &mut tokens, &mut buffer);
+        assert_eq!(tokens, vec![263; count]);
+        let capacities = (buffer.symbols.capacity(), buffer.queue.capacity());
+        assert!(capacities.0 >= 2 * count && capacities.1 >= count);
+
+        for length in [MAXIMUM_RETAINED_PIECE_LENGTH + 1, 2 * count] {
+            let mut piece = b"ab".repeat(length / 2);
+            let mut expected = vec![263; length / 2];
+            if length % 2 == 1 {
+                piece.push(b'a');
+                expected.push(103);
+            }
+            tokens.clear();
+            model.encode_piece(&piece, &mut tokens, &mut buffer);
+            assert_eq!(tokens, expected);
+            assert_eq!((buffer.symbols.capacity(), buffer.queue.capacity()), capacities);
+        }
+    }
+
+    #[test]
+    fn test_merge_buffer_apply_merges() {
         // Tokens 0 and 1 are `a` and `b`. Token 2 is `ab`, token 3 is `aa`, and token 4 is `aab`.
         let merges = HashMap::from([
             ((0, 1), Merge::new(0, 2)),
@@ -650,174 +1054,71 @@ mod tests {
         ]);
 
         // A piece of fewer than two symbols has nothing to merge.
+        let mut buffer = MergeBuffer::default();
         let mut tokens = Vec::new();
-        apply_merges(&merges, Vec::new(), &mut tokens);
-        apply_merges(&merges, vec![0], &mut tokens);
+        buffer.apply_merges(&merges, [].into_iter(), &mut tokens);
+        buffer.apply_merges(&merges, [0].into_iter(), &mut tokens);
         assert_eq!(tokens, vec![0]);
 
         // The lowest rank merges first, so `aab` becomes `a ab` and then `aab` through the second split.
         let mut tokens = Vec::new();
-        apply_merges(&merges, vec![0, 0, 1], &mut tokens);
+        buffer.apply_merges(&merges, [0, 0, 1].into_iter(), &mut tokens);
         assert_eq!(tokens, vec![4]);
 
         // The leftmost pair wins ties, and merged symbols cannot merge again with a consumed neighbor.
         let mut tokens = vec![7];
-        apply_merges(&merges, vec![0, 0, 0], &mut tokens);
+        buffer.apply_merges(&merges, [0, 0, 0].into_iter(), &mut tokens);
         assert_eq!(tokens, vec![7, 3, 0]);
     }
 
     #[test]
-    fn test_pending_bytes_add_text_token() {
-        // The first token is skipped, so both boundaries around it correspond to the start of the text.
-        let mut pending = PendingBytes::default();
-        let mut builder = AlignmentBuilder::new();
-        pending.end_token(true);
-        pending.add_text_token("é", Some(&mut builder));
-        pending.add_text_token("ab", Some(&mut builder));
-        let alignment = builder.build::<Tokens, Bytes>(3, 4).unwrap();
-        assert_eq!(alignment.sources(&[0..1]), Ok(vec![1..2]));
-        assert_eq!(alignment.sources(&[2..4]), Ok(vec![2..3]));
-        let boundaries = (0..=3).map(|boundary| alignment.target_boundaries(boundary).unwrap()).collect::<Vec<_>>();
-        assert_eq!(boundaries, vec![vec![0], vec![0], vec![2], vec![4]]);
-    }
-
-    #[test]
-    fn test_pending_bytes_decode_utf8() {
-        let mut pending = PendingBytes { bytes: "aé".as_bytes().to_vec(), ..PendingBytes::default() };
-        let mut text = String::new();
-        pending.decode_utf8(false, &mut text, None);
-        assert_eq!((text.as_str(), pending.bytes.as_slice()), ("aé", [].as_slice()));
-
-        // An incomplete trailing character stays pending, and invalid bytes become replacement characters.
-        let mut pending = PendingBytes { bytes: vec![b'a', 0xff, b'b', 0xc3], ..PendingBytes::default() };
-        let mut text = String::new();
-        pending.decode_utf8(false, &mut text, None);
-        assert_eq!((text.as_str(), pending.bytes.as_slice()), ("a\u{fffd}b", [0xc3].as_slice()));
-
-        // Complete the pending character and leave the start of the next one for the following chunk.
-        pending.bytes.extend_from_slice(&[0xa9, 0xe2]);
-        pending.decode_utf8(false, &mut text, None);
-        assert_eq!((text.as_str(), pending.bytes.as_slice()), ("a\u{fffd}bé", [0xe2].as_slice()));
-
-        // Finishing the stream replaces the incomplete character.
-        pending.decode_utf8(true, &mut text, None);
-        assert_eq!((text.as_str(), pending.bytes.as_slice()), ("a\u{fffd}bé\u{fffd}", [].as_slice()));
-    }
-
-    #[test]
-    fn test_pending_bytes_decode_utf8_with_alignment() {
-        // The tokens split `é` and the invalid sequence `0xe2 0x96`. The token without bytes is inside `é`.
-        let tokens = [b"a\xc3".as_slice(), b"", b"\xa9b", b"\xe2", b"\x96", b"c"];
-        let text = "aéb\u{fffd}c";
-        for chunk_length in 1..=tokens.len() {
-            let mut pending = PendingBytes::default();
-            let mut builder = AlignmentBuilder::new();
-            let mut decoded = String::new();
-            for chunk in tokens.chunks(chunk_length) {
-                for token in chunk {
-                    pending.bytes.extend_from_slice(token);
-                    pending.end_token(true);
+    fn test_merge_buffer_apply_merges_exhaustive() {
+        // All 65 ordered subsets of the four pairs over the alphabet {a, b}.
+        let mut tables = vec![Vec::new()];
+        let mut index = 0;
+        while index < tables.len() {
+            for pair in [b"aa", b"ab", b"ba", b"bb"] {
+                if !tables[index].contains(pair) {
+                    let mut table = tables[index].clone();
+                    table.push(*pair);
+                    tables.push(table);
                 }
-                pending.decode_utf8(false, &mut decoded, Some(&mut builder));
             }
-            pending.decode_utf8(true, &mut decoded, Some(&mut builder));
-            assert_eq!(decoded, text);
+            index += 1;
+        }
 
-            // Both tokens of a split character are origins of all of its bytes.
-            let alignment = builder.build::<Tokens, Bytes>(tokens.len(), text.len()).unwrap();
-            let origins = text.char_indices().map(|(start, character)| {
-                let bytes = (start..start + character.len_utf8())
-                    .map(|byte| alignment.sources(&[byte..byte + 1]).unwrap())
+        let mut buffer = MergeBuffer::default();
+        for table in tables {
+            let mut vocab = (0..=u8::MAX).map(|byte| vec![byte]).collect::<Vec<_>>();
+            vocab.extend(table.into_iter().map(|pair| pair.to_vec()));
+            let tokenizer = BytePairEncodingTokenizer::from_ranks(vocab, ".", special_tokens()).unwrap();
+            for length in 0..=6 {
+                for mask in 0..1 << length {
+                    let piece = (0..length).map(|i| if mask & (1 << i) == 0 { b'a' } else { b'b' }).collect::<Vec<_>>();
+                    assert_piece_merges(&tokenizer.model, &piece, &mut buffer);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_merge_buffer_apply_merges_overlapping_pairs() {
+        // Both splits of aaa and aab are legal. Repeated bytes create ties and leave stale candidates in the heap.
+        let mut vocab = ranks();
+        vocab.extend(["aa", "aaa", "aab", "ba", "bb", "abab", "aabb"].map(|word| word.as_bytes().to_vec()));
+        let tokenizer = BytePairEncodingTokenizer::from_ranks(vocab, ".", special_tokens()).unwrap();
+        let mut state = 17u32;
+        let mut buffer = MergeBuffer::default();
+        for length in [SHORT_PIECE_LENGTH - 1, SHORT_PIECE_LENGTH, SHORT_PIECE_LENGTH + 1, 37, 101] {
+            for _ in 0..16 {
+                let piece = (0..length)
+                    .map(|_| {
+                        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        b'a' + (state >> 31) as u8
+                    })
                     .collect::<Vec<_>>();
-                assert!(bytes.iter().all(|sources| sources == &bytes[0]));
-                bytes[0].clone()
-            });
-            assert_eq!(
-                origins.collect::<Vec<_>>(),
-                vec![vec![0..1], vec![0..1, 2..3], vec![2..3], vec![3..5], vec![5..6]],
-            );
-
-            // Only the boundaries inside a character have no counterpart.
-            let boundaries = (0..=6).map(|boundary| alignment.target_boundaries(boundary).unwrap());
-            assert_eq!(
-                boundaries.collect::<Vec<_>>(),
-                vec![vec![0], vec![], vec![], vec![4], vec![], vec![7], vec![8]],
-            );
+                assert_piece_merges(&tokenizer.model, &piece, &mut buffer);
+            }
         }
-    }
-
-    #[test]
-    fn test_literal_token_matcher_find_matches() {
-        let contents = ["<a>", "<a>!", "[a]", "<|é|>"];
-        assert!(matches!(LiteralTokenMatcher::new(&contents[..0], "tokens"), Ok(None)));
-
-        // The contents match literally, so `[a]` is not a character class and `|` does not separate alternatives.
-        let matcher = LiteralTokenMatcher::new(&contents, "tokens").unwrap().unwrap();
-        let text = "x<a>!<a>a[a]<|é|>";
-        assert_eq!(matcher.find_matches(text, true), (vec![1..5, 5..8, 9..12, 12..18], text.len()));
-
-        // More text can complete `<|é|>`, or turn `<a>` into `<a>!`. No longer token starts with `[a]`.
-        assert_eq!(matcher.find_matches("x[a]", false), (vec![1..4], 4));
-        assert_eq!(matcher.find_matches("[a]x<|é", false), (vec![0..3], 4));
-        assert_eq!(matcher.find_matches("x<a>", false), (vec![], 1));
-        assert_eq!(matcher.find_matches("x<a>[", false), (vec![1..4], 4));
-
-        // The first match contains the start of another token, which can therefore not match.
-        let matcher = LiteralTokenMatcher::new(&["ab", "bc"], "tokens").unwrap().unwrap();
-        assert_eq!(matcher.find_matches("ab", false), (vec![0..2], 2));
-        assert_eq!(matcher.find_matches("abb", false), (vec![0..2], 2));
-    }
-
-    #[test]
-    fn test_split_pattern_find_matches() {
-        let pattern = SplitPattern::new(r" ?\p{L}+|\p{N}{1,2}(?=\p{N}*!)|\s+(?!\S)|\s+").unwrap();
-        assert_eq!(pattern.find_matches("ab  cd12!", true).unwrap(), (vec![0..2, 2..3, 3..6, 6..8], 9));
-
-        // More text can continue a word. The first space only depends on the character that follows the spaces, but the
-        // pattern reads up to the end of the text if that character is the last one.
-        assert_eq!(pattern.find_matches("ab", false).unwrap(), (vec![], 0));
-        assert_eq!(pattern.find_matches("ab  c", false).unwrap(), (vec![0..2], 2));
-        assert_eq!(pattern.find_matches("ab  cd", false).unwrap(), (vec![0..2, 2..3], 3));
-
-        // The lookahead reads past its match, so the digits depend on whether `!` follows all of them.
-        assert_eq!(pattern.find_matches("123", false).unwrap(), (vec![], 0));
-        assert_eq!(pattern.find_matches("123! ", false).unwrap(), (vec![0..2, 2..3], 4));
-        assert_eq!(pattern.find_matches("123 ", false).unwrap(), (vec![], 3));
-
-        // Every kind of expression that can read past the end of the text.
-        for (pattern, text, expected) in [
-            ("(?i:a're)|.", "a'x", (vec![0..1, 1..2], 2)),
-            ("(?i:a're)|.", "xA'R", (vec![0..1], 1)),
-            ("(a(?>bc)?)|b|c", "ab", (vec![], 0)),
-            ("(a(?>bc)?)|b|c", "aba", (vec![0..1, 1..2], 2)),
-            ("a(){2}bc|.", "ab", (vec![], 0)),
-            ("a(?>){2}bc|.", "ab", (vec![], 0)),
-            ("a(?>()()){2}bc|.", "abca", (vec![0..3], 3)),
-            ("a*+b|a|", "aac", (vec![0..1, 1..2], 3)),
-            ("a*+b|a|", "caa", (vec![0..0], 1)),
-        ] {
-            assert_eq!(
-                SplitPattern::new(pattern).unwrap().find_matches(text, false).unwrap(),
-                expected,
-                "{pattern} {text}"
-            );
-        }
-
-        // Ryft cannot tell how far these patterns read, or they depend on the text before their matches.
-        for pattern in ["(?<=a)b|.", "(?<!a)b|.", "^a|.", r"a\b|.", r"(a)\1|.", r"a\Kb|."] {
-            let pattern = SplitPattern::new(pattern).unwrap();
-            assert_eq!(pattern.find_matches("xyz", false).unwrap(), (vec![], 0));
-            assert_eq!(pattern.find_matches("xyz", true).unwrap(), (vec![0..1, 1..2, 2..3], 3));
-        }
-
-        // The search for `c` fails after backtracking too often, but it can succeed once more text arrives. The text
-        // that it did not match is not final, even if the pattern does not read up to the end of the text.
-        let pattern = SplitPattern::new("b|(?:a(?=a)|a)*c").unwrap();
-        for text in [format!("b{}", "a".repeat(64)), format!("b{}x", "a".repeat(64))] {
-            assert!(pattern.find_matches(&text, true).is_err());
-            assert_eq!(pattern.find_matches(&text, false).unwrap(), (vec![0..1], 1));
-        }
-        let text = format!("b{}c", "a".repeat(64));
-        assert_eq!(pattern.find_matches(&text, true).unwrap(), (vec![0..1, 1..66], 66));
     }
 }

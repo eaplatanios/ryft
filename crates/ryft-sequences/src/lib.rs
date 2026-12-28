@@ -9,9 +9,10 @@
 //! and depends on no other Ryft crate, so data preparation and serving code can use it without array operations or a
 //! native runtime.
 //!
-//!   - [`tokenizers`] encodes text as token identifiers and decodes them all at once or as they arrive.
-//!     A [`HuggingFaceTokenizer`] reads the `tokenizer.json` file of a release and a [`TekkenTokenizer`] reads
-//!     `tekken.json`.
+//!   - [`tokenizers`] encodes text as token identifiers and decodes them all at once or as they arrive. Build a
+//!     [`BytePairEncodingTokenizer`] from ranked byte strings or load a model release with [`HuggingFaceTokenizer`]
+//!     (i.e., a `tokenizer.json`) or [`TekkenTokenizer`] (i.e., a `tekken.json`). [`BatchEncoder`] packs the tokens of
+//!     independent documents into one buffer.
 //!   - [`renderers`] turns a conversation into the tokens and supervision mask that a chat model expects and parses its
 //!     responses. A [`Renderer`] implements the format of one model family with the tokenizer that you supply. It can
 //!     also report the message, turn and region that each token belongs to.
@@ -51,6 +52,10 @@ pub use trees::{NodeId, Tree, TreeBlock, TreeError, TreeLayout, TreeNode};
 
 // The path starts with `self` because the external `tokenizers` crate has the same name as the module.
 pub use self::tokenizers::{
-    Bytes, HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, TekkenTokenizer, TokenId,
-    TokenizationDecodingProcessor, TokenizationEncodingProcessor, Tokenizer, TokenizerError, Tokens,
+    BatchEncoder, BatchEncodingError, BytePairEncodingError, BytePairEncodingTokenizer, Bytes, HuggingFaceTokenizer,
+    SpecialTokenDecoding, SpecialTokenEncoding, TekkenTokenizer, TokenBatch, TokenId, TokenizationDecodingProcessor,
+    TokenizationEncodingProcessor, Tokenizer, TokenizerError, Tokens,
 };
+
+#[cfg(feature = "parallel")]
+pub use self::tokenizers::ParallelBatchEncoder;
