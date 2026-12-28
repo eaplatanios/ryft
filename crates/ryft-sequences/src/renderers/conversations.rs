@@ -1,14 +1,26 @@
-//! Inputs to a [renderer](crate::Renderer). A [`Conversation`] keeps the original order of the [`MessagePart`]s
-//! in each [`Message`], including calls and results of the [`Tool`]s it declares.
+//! A [`Conversation`] supplies the messages, tool declarations and reasoning effort to a [renderer](crate::Renderer).
+//! Each [`Message`] keeps its [parts](Message::parts) in order, including calls to [tools](Tool) and their results.
+//!
+//! The renderer produces a [`RenderedConversation`] with tokens, a supervision mask and the spans of media and sampled
+//! responses. To trace tokens back to the input, use
+//! [`Renderer::render_with_alignment`](crate::Renderer::render_with_alignment). It returns an [`AnnotatedConversation`]
+//! with [turns](Turn) and [regions](Region) together with the [`Alignment`] from [`Messages`] to [`Tokens`].
 
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter, Result as FormatResult};
 use std::iter::repeat_n;
+use std::mem::take;
+use std::ops::Range;
 use std::slice::from_ref;
 
-use crate::TokenId;
+use serde::{Deserialize, Serialize};
+
 use crate::renderers::json::{JsonError, JsonValue};
-use crate::renderers::{RenderedConversation, RendererError, unsupported};
+use crate::renderers::{RendererError, describe_token, unsupported};
+use crate::{
+    AlignedOutput, Alignment, AlignmentBuilder, AlignmentError, Annotations, Bytes, Projection, SpecialTokenEncoding,
+    TokenId, Tokenizer, Tokens,
+};
 
 /// Role of the author of a [`Message`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -507,7 +519,7 @@ impl ToolNamespace {
 }
 
 /// One entry in [`Conversation::tools`]. Every member of a namespace shares the index of its declaration in
-/// [`Region::ToolDeclaration`](crate::renderers::Region::ToolDeclaration).
+/// [`Region::ToolDeclaration`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToolDeclaration {
     /// A standalone function.
@@ -960,6 +972,10 @@ pub enum ReasoningEffort {
     Value(f64),
 }
 
+/// Unit of positions that count the messages of a [`Conversation`], including those that a format merges or omits.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Messages;
+
 /// Messages, tool declarations and reasoning effort supplied to a [`Renderer`](crate::Renderer).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Conversation {
@@ -1205,14 +1221,910 @@ impl Conversation {
     }
 }
 
+/// Output of [`Renderer::render`](crate::Renderer::render), which holds the tokens of a [`Conversation`] together with
+/// their supervision mask, the token ranges of media placeholders and the token ranges of sampled responses. Each media
+/// span excludes the surrounding delimiters and timestamps.
+///
+/// Each list of spans must be in token order. All spans must be non-empty, within the conversation and disjoint,
+/// including across media kinds. Media placeholders must be unsupervised and sampled tokens must be supervised.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RenderedConversation {
+    /// Tokens of the conversation.
+    tokens: Vec<TokenId>,
+
+    /// Supervision mask with one entry per token, which is `true` for the tokens that a model is trained to predict.
+    supervision: Vec<bool>,
+
+    /// Ranges of [`Self::tokens`] that image placeholders occupy, in order.
+    image_spans: Vec<Range<usize>>,
+
+    /// Exclusive ends of the groups in [`Self::image_spans`]. Empty when each image occupies one span.
+    image_ends: Vec<usize>,
+
+    /// Ranges of audio features, one per clip.
+    audio_spans: Vec<Range<usize>>,
+
+    /// Ranges of video features, one per sampled frame.
+    video_spans: Vec<Range<usize>>,
+
+    /// Ranges of the [sampled tokens](Message::sampled_tokens) of the messages that have them, in order.
+    sampled_spans: Vec<Range<usize>>,
+}
+
+impl RenderedConversation {
+    /// Creates a [`RenderedConversation`] with no media or sampled spans.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::InvalidRenderedConversation`] unless `supervision` has one entry per token.
+    pub fn new(tokens: Vec<TokenId>, supervision: Vec<bool>) -> Result<Self, RendererError> {
+        if supervision.len() != tokens.len() {
+            return Err(RendererError::InvalidRenderedConversation {
+                message: format!(
+                    "supervision length `{}` differs from token count `{}`",
+                    supervision.len(),
+                    tokens.len(),
+                ),
+            });
+        }
+        Ok(Self { tokens, supervision, ..Self::default() })
+    }
+
+    /// Sets the placeholder ranges of the images in presentation order, with one range per image. This replaces
+    /// any previous grouping. Use [`Self::with_image_groups`] for images whose rows have separate ranges.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::InvalidRenderedConversation`] if the spans violate the [span requirements](Self).
+    pub fn with_image_spans(mut self, spans: Vec<Range<usize>>) -> Result<Self, RendererError> {
+        self.validate_spans(&spans, Some(MediaKind::Image))?;
+        self.image_spans = spans;
+        self.image_ends.clear();
+        Ok(self)
+    }
+
+    /// Sets the placeholder ranges grouped by image in presentation order. Each group contains the rows of one
+    /// image, excluding separators. Use [`Self::with_image_spans`] when every image occupies a single range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::InvalidRenderedConversation`] for an empty group or ranges that violate the
+    /// [span requirements](Self).
+    pub fn with_image_groups(mut self, groups: Vec<Vec<Range<usize>>>) -> Result<Self, RendererError> {
+        self.image_spans.clear();
+        self.image_ends.clear();
+        for (index, group) in groups.into_iter().enumerate() {
+            if group.is_empty() {
+                return Err(RendererError::InvalidRenderedConversation {
+                    message: format!("image {index} must have at least one span"),
+                });
+            }
+            let start = self.image_spans.len();
+            self.image_spans.extend(group);
+            self.end_image(start);
+        }
+        self.validate_spans(self.image_spans(), Some(MediaKind::Image))?;
+        Ok(self)
+    }
+
+    /// Sets the placeholder ranges of the audio clips in presentation order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::InvalidRenderedConversation`] if the spans violate the [span requirements](Self).
+    pub fn with_audio_spans(mut self, spans: Vec<Range<usize>>) -> Result<Self, RendererError> {
+        self.validate_spans(&spans, Some(MediaKind::Audio))?;
+        self.audio_spans = spans;
+        Ok(self)
+    }
+
+    /// Sets the placeholder ranges of the video frames in presentation order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::InvalidRenderedConversation`] if the spans violate the [span requirements](Self).
+    pub fn with_video_spans(mut self, spans: Vec<Range<usize>>) -> Result<Self, RendererError> {
+        self.validate_spans(&spans, Some(MediaKind::Video))?;
+        self.video_spans = spans;
+        Ok(self)
+    }
+
+    /// Sets the token ranges of the sampled responses in message order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::InvalidRenderedConversation`] if the spans violate the [span requirements](Self).
+    pub fn with_sampled_spans(mut self, spans: Vec<Range<usize>>) -> Result<Self, RendererError> {
+        self.validate_spans(&spans, None)?;
+        self.sampled_spans = spans;
+        Ok(self)
+    }
+
+    /// Returns the tokens of the conversation.
+    #[inline]
+    pub fn tokens(&self) -> &[TokenId] {
+        &self.tokens
+    }
+
+    /// Returns the supervision mask, which has one entry per token and is `true` for the tokens that a model is trained
+    /// to predict.
+    #[inline]
+    pub fn supervision(&self) -> &[bool] {
+        &self.supervision
+    }
+
+    /// Returns the contiguous ranges of image placeholders in order. Each row of an image with row separators
+    /// occupies a separate range. Use [`Self::image_groups`] to find which rows belong to the same image.
+    #[inline]
+    pub fn image_spans(&self) -> &[Range<usize>] {
+        &self.image_spans
+    }
+
+    /// Iterates over the placeholder ranges of each image in order. A contiguous image has a single range.
+    /// For a grid, write the features in row order, skipping the separators between ranges.
+    pub fn image_groups(&self) -> impl ExactSizeIterator<Item = &[Range<usize>]> {
+        let count = if self.image_ends.is_empty() { self.image_spans.len() } else { self.image_ends.len() };
+        (0..count).map(|index| {
+            if self.image_ends.is_empty() {
+                return from_ref(&self.image_spans[index]);
+            }
+            let start = if index == 0 { 0 } else { self.image_ends[index - 1] };
+            &self.image_spans[start..self.image_ends[index]]
+        })
+    }
+
+    /// Returns the token ranges that audio placeholders occupy, one per clip in presentation order.
+    #[inline]
+    pub fn audio_spans(&self) -> &[Range<usize>] {
+        &self.audio_spans
+    }
+
+    /// Returns the token ranges that video placeholders occupy, one per frame in presentation order.
+    #[inline]
+    pub fn video_spans(&self) -> &[Range<usize>] {
+        &self.video_spans
+    }
+
+    /// Returns the token ranges of the [sampled tokens](Message::sampled_tokens) of the conversation, one per message
+    /// that has them, in order. Each range includes only the supervised tokens that the model sampled. An authored
+    /// prefix and any context the renderer supplies are outside the range, even if the prefix is supervised.
+    #[inline]
+    pub fn sampled_spans(&self) -> &[Range<usize>] {
+        &self.sampled_spans
+    }
+
+    /// Returns the tokens at the end of this prompt that belong to the response that the model continues. These are the
+    /// supervised tokens after the generation prefix and after the last of `stop_tokens`. There are none if the prompt
+    /// does not continue an [incomplete](Message::with_is_complete) message.
+    pub fn continued_tokens(&self, stop_tokens: &[TokenId]) -> &[TokenId] {
+        let is_context = |(token, supervised): (&TokenId, &bool)| !supervised || stop_tokens.contains(token);
+        let context = self.tokens.iter().zip(&self.supervision).rposition(is_context);
+        &self.tokens[context.map_or(0, |position| position + 1)..]
+    }
+
+    /// Finishes the image starting at span `start`. The first image with several rows makes the boundaries of
+    /// earlier images explicit. Formats with only contiguous images never allocate the index.
+    fn end_image(&mut self, start: usize) {
+        let end = self.image_spans.len();
+        if self.image_ends.is_empty() {
+            if end == start + 1 {
+                return;
+            }
+            self.image_ends.extend(1..=start);
+        }
+        self.image_ends.push(end);
+    }
+
+    /// Validates replacement spans for one kind of media or, for [`None`], for sampled responses. The supervision check
+    /// separates sampled tokens from media, so only spans of other media kinds need an overlap check.
+    fn validate_spans(&self, spans: &[Range<usize>], media: Option<MediaKind>) -> Result<(), RendererError> {
+        let supervised = media.is_none();
+        let (kind, others): (_, &[&[Range<usize>]]) = match media {
+            Some(MediaKind::Image) => ("image", &[self.audio_spans(), self.video_spans()]),
+            Some(MediaKind::Audio) => ("audio", &[self.image_spans(), self.video_spans()]),
+            Some(MediaKind::Video) => ("video", &[self.image_spans(), self.audio_spans()]),
+            None => ("sampled", &[]),
+        };
+
+        let mut end = 0;
+        for span in spans {
+            if span.start < end || span.start >= span.end || span.end > self.tokens.len() {
+                return Err(RendererError::InvalidRenderedConversation {
+                    message: format!(
+                        "expected a non-empty {kind} span within `{end}..{}`, got `{span:?}`",
+                        self.tokens.len(),
+                    ),
+                });
+            }
+
+            if self.supervision[span.clone()].iter().any(|&value| value != supervised) {
+                return Err(RendererError::InvalidRenderedConversation {
+                    message: format!("inconsistent supervision for {kind} span `{span:?}`"),
+                });
+            }
+
+            for other in others {
+                let index = other.partition_point(|range| range.end <= span.start);
+                if let Some(range) = other.get(index)
+                    && range.start < span.end
+                {
+                    return Err(RendererError::InvalidRenderedConversation {
+                        message: format!("{kind} span `{span:?}` overlaps the media span `{range:?}`"),
+                    });
+                }
+            }
+            end = span.end;
+        }
+
+        Ok(())
+    }
+}
+
+/// [`RenderedConversation`] with labels for its turns and for the parts of the conversation that its tokens represent.
+///
+/// [`Renderer::render_with_alignment`](crate::Renderer::render_with_alignment) returns this type together with the
+/// [`Alignment`] from the messages to the tokens. The labels and the alignment answer different questions. For example,
+/// the tokens of a tool result can include the name of a function that comes from an earlier message.
+///
+/// To train on an entire turn, combine its ranges with [`RenderedConversation::supervision`], which marks the tokens
+/// that the model learns to predict, including the closing delimiter of the turn. To score a response that the model
+/// sampled, use [`RenderedConversation::sampled_spans`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnnotatedConversation {
+    /// Conversation that the labels refer to.
+    rendered: RenderedConversation,
+
+    /// Labels of the tokens in each turn.
+    turns: Annotations<Tokens, Turn>,
+
+    /// Labels of the tokens in each region.
+    regions: Annotations<Tokens, Region>,
+}
+
+impl AnnotatedConversation {
+    /// Creates an [`AnnotatedConversation`] from `rendered` and the labels of its tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::InvalidRenderedConversation`] if `turns` or `regions` are for a sequence whose extent
+    /// differs from the number of tokens.
+    pub fn new(
+        rendered: RenderedConversation,
+        turns: Annotations<Tokens, Turn>,
+        regions: Annotations<Tokens, Region>,
+    ) -> Result<Self, RendererError> {
+        for (name, extent) in [("turns", turns.extent()), ("regions", regions.extent())] {
+            if extent != rendered.tokens().len() {
+                return Err(RendererError::InvalidRenderedConversation {
+                    message: format!(
+                        "the extent `{}` of the {} differs from token count `{}`",
+                        extent,
+                        name,
+                        rendered.tokens().len(),
+                    ),
+                });
+            }
+        }
+        Ok(Self { rendered, turns, regions })
+    }
+
+    /// Returns the conversation, which equals the output of [`Renderer::render`](crate::Renderer::render) or
+    /// [`Renderer::render_prompt`](crate::Renderer::render_prompt).
+    #[inline]
+    pub fn rendered(&self) -> &RenderedConversation {
+        &self.rendered
+    }
+
+    /// Returns the turns of the conversation.
+    ///
+    /// The range of a turn includes its role header and its closing delimiter, if it has them. Text that only separates
+    /// turns, such as the line break after a Gemma 4 turn, belongs to none. If a format continues a turn after such
+    /// text, the turn has several ranges with the same [index](Turn::index).
+    #[inline]
+    pub fn turns(&self) -> &Annotations<Tokens, Turn> {
+        &self.turns
+    }
+
+    /// Returns the regions of the conversation. Adjacent regions can share a token. An item that the format omits or
+    /// renders without tokens has no region.
+    #[inline]
+    pub fn regions(&self) -> &Annotations<Tokens, Region> {
+        &self.regions
+    }
+
+    /// Returns the conversation without its labels.
+    #[inline]
+    pub fn into_rendered(self) -> RenderedConversation {
+        self.rendered
+    }
+}
+
+/// Turn in a [`RenderedConversation`]. The format decides which messages form a turn. For example, in Inkling 2 and
+/// Mistral 5, every message has its own turn. Gemma 4 joins consecutive assistant messages and their tool results.
+/// GLM 5.2 joins consecutive tool messages. Muse Glimmer 1.5 joins an assistant message with the next one if the first
+/// ends with `<|eom|>`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Turn {
+    /// Position of this turn among the turns of the conversation.
+    index: usize,
+
+    /// Indices of the messages in this turn.
+    messages: Vec<usize>,
+}
+
+impl Turn {
+    /// Creates the [`Turn`] at position `index` among the turns of a conversation, with the messages at the indices
+    /// `messages` of [`Conversation::messages`].
+    #[inline]
+    pub fn new(index: usize, messages: Vec<usize>) -> Self {
+        Self { index, messages }
+    }
+
+    /// Returns the position of this turn among the turns of the conversation, including turns without tokens. Ranges
+    /// whose labels have the same index belong to the same turn.
+    #[inline]
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Returns the indices in [`Conversation::messages`] of the messages in this turn, in the order in which the format
+    /// renders them. There are none if the format adds the turn itself, such as a system turn that only declares tools
+    /// or a new turn that so far consists of the generation prefix.
+    #[inline]
+    pub fn messages(&self) -> &[usize] {
+        &self.messages
+    }
+}
+
+/// Label for a range of tokens in a [`RenderedConversation`] or a parsed response.
+///
+/// A region covers everything the format renders for a single item, including delimiters. For example, the region of a
+/// tool call starts at the token that announces the call.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Region {
+    /// Tokens that represent one [`MessagePart`].
+    Part {
+        /// Index in [`Conversation::messages`]. [`Renderer::parse_with_regions`](crate::Renderer::parse_with_regions)
+        /// assigns index 0 to the assistant message it returns.
+        message: usize,
+
+        /// Index in [`Message::parts`] of that message, including any parts continued from the prompt.
+        part: usize,
+    },
+
+    /// Tokens that declare a function or namespace.
+    ToolDeclaration {
+        /// Index in [`Conversation::tools`]. All functions in a [`ToolNamespace`] share the namespace's index.
+        tool: usize,
+    },
+
+    /// Setting of the conversation or the renderer, such as the reasoning effort.
+    Setting,
+
+    /// Tokens at the end of a prompt that start the next response.
+    GenerationPrefix,
+}
+
+/// Media feature group that replaces one contiguous span of placeholders.
+pub(super) enum MediaKind {
+    /// Features of one image or one row of an image grid.
+    Image,
+
+    /// Features of one audio clip.
+    Audio,
+
+    /// Features of one sampled video frame.
+    Video,
+}
+
+/// Text that [`RenderedConversationBuilder::encode_fragment`] encoded.
+#[derive(Default)]
+pub(super) struct EncodedFragment {
+    /// Tokens of the text.
+    tokens: Vec<TokenId>,
+
+    /// Relation between the messages and the tokens, or [`None`] if the text is empty or the builder does not record.
+    alignment: Option<Alignment<Messages, Tokens>>,
+}
+
+/// Accumulates tokens and their aligned metadata for one model context.
+///
+/// [`Self::push_text`] extends the open fragment, whose text is encoded as a whole when the fragment ends. Tokens and
+/// media end it because they follow its text, and so does a change of supervision, because each token has a single
+/// supervision value. A format calls [`Self::end_fragment`] to encode adjacent text separately (e.g., because a prompt
+/// can end there).
+pub(super) struct RenderedConversationBuilder<'o, T> {
+    /// Tokenizer of the text.
+    tokenizer: &'o T,
+
+    /// Conversation under construction.
+    output: RenderedConversation,
+
+    /// Text of the open fragment, which is empty if there is none.
+    fragment: String,
+
+    /// Whether subsequent tokens come from the model.
+    supervised: bool,
+
+    /// Maximum number of tokens, including expanded media.
+    capacity: usize,
+
+    /// Origins and labels of the tokens, or [`None`] if the caller only needs the conversation.
+    recording: Option<ConversationRecording>,
+}
+
+impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
+    /// Starts a new rendering with no supervision.
+    pub(super) fn new(tokenizer: &'o T, capacity: usize) -> Self {
+        Self {
+            tokenizer,
+            output: RenderedConversation::default(),
+            fragment: String::new(),
+            supervised: false,
+            capacity,
+            recording: None,
+        }
+    }
+
+    /// Starts a new rendering of `conversation` like [`Self::new`] that also records the origins and labels of its
+    /// tokens. Finish it with [`Self::finish_with_alignment`].
+    pub(super) fn with_alignment(tokenizer: &'o T, capacity: usize, conversation: &Conversation) -> Self {
+        let recording = ConversationRecording {
+            message_count: conversation.messages().len(),
+            origins: AlignmentBuilder::new(),
+            fragment_origins: AlignmentBuilder::new(),
+            turns: Vec::new(),
+            turn_spans: Vec::new(),
+            open_turn: None,
+            regions: Vec::new(),
+            closed_regions: Vec::new(),
+            open_region: None,
+        };
+        Self { recording: Some(recording), ..Self::new(tokenizer, capacity) }
+    }
+
+    /// Sets whether the text and the tokens appended next are supervised. A change first ends the open fragment, whose
+    /// text keeps its supervision.
+    pub(super) fn set_supervised(&mut self, supervised: bool) -> Result<(), RendererError> {
+        if supervised != self.supervised {
+            self.end_fragment()?;
+            self.supervised = supervised;
+        }
+        Ok(())
+    }
+
+    /// Starts a turn at the next token and ends the previous one, if it is still open.
+    pub(super) fn begin_turn(&mut self) {
+        self.end_turn();
+        if let Some(recording) = &mut self.recording {
+            recording.turns.push(Vec::new());
+            recording.open_turn = Some(self.output.tokens.len());
+        }
+    }
+
+    /// Continues the last turn at the next token if it ended.
+    pub(super) fn resume_turn(&mut self) {
+        if let Some(recording) = &mut self.recording {
+            recording.open_turn.get_or_insert(self.output.tokens.len());
+        }
+    }
+
+    /// Adds the message at index `message` to the last turn.
+    pub(super) fn add_message(&mut self, message: usize) {
+        if let Some(turn) = self.recording.as_mut().and_then(|recording| recording.turns.last_mut()) {
+            turn.push(message);
+        }
+    }
+
+    /// Ends the open turn after the last token.
+    pub(super) fn end_turn(&mut self) {
+        debug_assert!(self.fragment.is_empty(), "a turn cannot start or end inside a fragment");
+        if let Some(recording) = &mut self.recording
+            && let Some(start) = recording.open_turn.take()
+        {
+            recording.turn_spans.push((start..self.output.tokens.len(), recording.turns.len() - 1));
+        }
+    }
+
+    /// Starts `region` at the current position, which can be inside the open fragment. The previous region must have
+    /// ended.
+    pub(super) fn begin_region(&mut self, region: Region) {
+        if let Some(recording) = &mut self.recording {
+            debug_assert!(recording.open_region.is_none(), "a region cannot start inside another one");
+            recording.open_region = Some((self.output.tokens.len() + self.fragment.len(), region));
+        }
+    }
+
+    /// Ends the open region at the current position, which can be inside the open fragment.
+    pub(super) fn end_region(&mut self) {
+        if let Some(recording) = &mut self.recording
+            && let Some((start, region)) = recording.open_region.take()
+        {
+            let end = self.output.tokens.len() + self.fragment.len();
+            if start < end {
+                recording.closed_regions.push((start..end, region));
+            }
+        }
+    }
+
+    /// Adds `text` to the open fragment without interpreting control strings. `message` is the index of the message
+    /// that supplied the text, or [`None`] if the format generated it.
+    pub(super) fn push_text(&mut self, text: &str, message: Option<usize>) {
+        let start = self.fragment.len();
+        self.fragment.push_str(text);
+        if let Some(recording) = &mut self.recording
+            && !text.is_empty()
+        {
+            let bytes = start..self.fragment.len();
+            match message {
+                Some(message) => recording.fragment_origins.add_shared(message..message + 1, bytes),
+                None => recording.fragment_origins.add_generated(bytes),
+            }
+        }
+    }
+
+    /// Adds `text`, the part at index `part` of the message at index `message`, to the open fragment and labels it.
+    pub(super) fn push_part(&mut self, text: &str, message: usize, part: usize) {
+        self.begin_region(Region::Part { message, part });
+        self.push_text(text, Some(message));
+        self.end_region();
+    }
+
+    /// Encodes the open fragment and appends its tokens.
+    pub(super) fn end_fragment(&mut self) -> Result<(), RendererError> {
+        let fragment = self.encode_fragment()?;
+        self.push_fragment(&fragment)
+    }
+
+    /// Encodes the open fragment without appending its tokens, so that a format can use them several times.
+    pub(super) fn encode_fragment(&mut self) -> Result<EncodedFragment, RendererError> {
+        if self.fragment.is_empty() {
+            return Ok(EncodedFragment::default());
+        }
+        let fragment = match &mut self.recording {
+            Some(recording) => recording.encode_fragment(self.tokenizer, &self.fragment, self.output.tokens.len()),
+            None => self
+                .tokenizer
+                .encode(&self.fragment, SpecialTokenEncoding::Literal)
+                .map(|tokens| EncodedFragment { tokens, alignment: None })
+                .map_err(RendererError::from),
+        };
+        self.fragment.clear();
+        fragment
+    }
+
+    /// Appends the tokens of `fragment` if they fit in the remaining context.
+    pub(super) fn push_fragment(&mut self, fragment: &EncodedFragment) -> Result<(), RendererError> {
+        let start = self.output.tokens.len();
+        self.append_tokens(&fragment.tokens)?;
+        if let Some(recording) = &mut self.recording
+            && let Some(alignment) = &fragment.alignment
+        {
+            recording.origins.add_alignment(alignment, 0, start);
+        }
+        Ok(())
+    }
+
+    /// Appends `tokens` that the format inserts, such as special tokens, if they fit in the remaining context.
+    pub(super) fn push_tokens(&mut self, tokens: &[TokenId]) -> Result<(), RendererError> {
+        self.end_fragment()?;
+        let start = self.output.tokens.len();
+        self.append_tokens(tokens)?;
+        if let Some(recording) = &mut self.recording {
+            recording.origins.add_generated(start..self.output.tokens.len());
+        }
+        Ok(())
+    }
+
+    /// Reserves a contiguous span for the features from one image, audio clip or video frame in the message at index
+    /// `message`.
+    pub(super) fn push_media(
+        &mut self,
+        media: MediaKind,
+        placeholder: TokenId,
+        count: usize,
+        message: usize,
+    ) -> Result<(), RendererError> {
+        self.end_fragment()?;
+        let start = self.output.tokens.len();
+        if count == 0 {
+            return Err(RendererError::InvalidConversation {
+                message: format!("the media span at position {start} must not be empty"),
+            });
+        }
+
+        self.validate_capacity(count)?;
+
+        let span = self.append_placeholders(placeholder, count, message);
+        match media {
+            MediaKind::Image => {
+                let start = self.output.image_spans.len();
+                self.output.image_spans.push(span);
+                self.output.end_image(start);
+            }
+            MediaKind::Audio => self.output.audio_spans.push(span),
+            MediaKind::Video => self.output.video_spans.push(span),
+        }
+
+        Ok(())
+    }
+
+    /// Appends the rows of one image. Each row ends with a generated separator except the last, which ends with
+    /// the image terminator. Check the whole grid before allocating or appending the first row.
+    pub(super) fn push_image_grid(
+        &mut self,
+        [placeholder, separator, terminator]: [TokenId; 3],
+        rows: usize,
+        columns: usize,
+        message: usize,
+    ) -> Result<(), RendererError> {
+        self.end_fragment()?;
+        if rows == 0 || columns == 0 {
+            return Err(RendererError::InvalidConversation {
+                message: "image grids must have non-zero rows and columns".to_string(),
+            });
+        }
+
+        let count = columns.checked_add(1).and_then(|width| width.checked_mul(rows)).ok_or_else(|| {
+            RendererError::InvalidConversation { message: "the image grid token count overflows usize".to_string() }
+        })?;
+
+        self.validate_capacity(count)?;
+
+        let start = self.output.image_spans.len();
+        for row in 0..rows {
+            let span = self.append_placeholders(placeholder, columns, message);
+            self.output.image_spans.push(span);
+            let position = self.output.tokens.len();
+            self.output.tokens.push(if row + 1 == rows { terminator } else { separator });
+            self.output.supervision.push(false);
+            if let Some(recording) = &mut self.recording {
+                recording.origins.add_generated(position..position + 1);
+            }
+        }
+
+        self.output.end_image(start);
+
+        Ok(())
+    }
+
+    /// Appends one contiguous run of unsupervised features after its caller has checked the remaining capacity.
+    fn append_placeholders(&mut self, placeholder: TokenId, count: usize, message: usize) -> Range<usize> {
+        let start = self.output.tokens.len();
+        let end = start + count;
+        self.output.tokens.resize(end, placeholder);
+        self.output.supervision.resize(end, false);
+        if let Some(recording) = &mut self.recording {
+            recording.origins.add_shared(message..message + 1, start..end);
+        }
+        start..end
+    }
+
+    /// Replays the response tokens of the assistant message at `index`, including the supervision of the authored
+    /// prefix. Only the sampled suffix contributes to the sampled span. A sample can be malformed, so check its
+    /// vocabulary and stop position without parsing. Returns the stop token if the model reached one.
+    pub(super) fn push_response_tokens(
+        &mut self,
+        response_tokens: &ResponseTokens,
+        stop_tokens: &[TokenId],
+        index: usize,
+        is_complete: bool,
+    ) -> Result<Option<TokenId>, RendererError> {
+        self.end_fragment()?;
+        let tokens = response_tokens.sampled_tokens();
+        let Some(last) = tokens.last() else {
+            return Err(RendererError::InvalidConversation {
+                message: format!("the sampled tokens of the `assistant` message at index {index} must not be empty"),
+            });
+        };
+        self.validate_capacity(response_tokens.tokens().len())?;
+
+        // A prefix can contain a delimiter followed by another block. Only sampled stops end the response.
+        let prefix = response_tokens.prefix_tokens();
+        for (position, &token) in prefix.iter().enumerate() {
+            if self.tokenizer.token_bytes(token).is_none() {
+                return Err(RendererError::InvalidConversation {
+                    message: format!("unknown token `{token}` at prefix position {position} of message {index}"),
+                });
+            }
+        }
+        for (position, &token) in tokens.iter().enumerate() {
+            if self.tokenizer.token_bytes(token).is_none() {
+                return Err(RendererError::InvalidConversation {
+                    message: format!(
+                        "unknown sampled token `{token}` at position {position} of the `assistant` message at index \
+                        {index}",
+                    ),
+                });
+            }
+            if position + 1 < tokens.len() && stop_tokens.contains(&token) {
+                return Err(RendererError::InvalidConversation {
+                    message: format!(
+                        "the sampled tokens of the `assistant` message at index {} continue after the stop token \
+                        {} at position {}",
+                        index,
+                        describe_token(self.tokenizer, token),
+                        position,
+                    ),
+                });
+            }
+        }
+
+        let stop_token = Some(*last).filter(|token| stop_tokens.contains(token));
+        if !is_complete && let Some(token) = stop_token {
+            return Err(RendererError::InvalidConversation {
+                message: format!(
+                    "the incomplete message at index {} cannot end with the stop token {}",
+                    index,
+                    describe_token(self.tokenizer, token),
+                ),
+            });
+        }
+
+        let start = self.output.tokens.len();
+        let sample_start = start + prefix.len();
+
+        self.output.tokens.extend_from_slice(response_tokens.tokens());
+        self.output.supervision.extend(response_tokens.supervision());
+        let end = self.output.tokens.len();
+        self.output.sampled_spans.push(sample_start..end);
+
+        if let Some(recording) = &mut self.recording {
+            // A template can reopen the assistant block between an authored call and the sample. Retain these
+            // generated tokens as context without attributing them to the model.
+            let mut position = start;
+            let supervision = &self.output.supervision[start..sample_start];
+            for run in supervision.chunk_by(|left, right| left == right) {
+                let range = position..position + run.len();
+                if run[0] {
+                    recording.origins.add_shared(index..index + 1, range);
+                } else {
+                    recording.origins.add_generated(range.clone());
+                    recording.closed_regions.push((range, Region::GenerationPrefix));
+                }
+
+                position += run.len();
+            }
+
+            recording.origins.add_shared(index..index + 1, position..end);
+        }
+
+        Ok(stop_token)
+    }
+
+    /// Returns the completed conversation.
+    pub(super) fn finish(mut self) -> Result<RenderedConversation, RendererError> {
+        self.end_fragment()?;
+        Ok(self.output)
+    }
+
+    /// Returns the completed conversation with everything that [`Self::with_alignment`] recorded.
+    pub(super) fn finish_with_alignment(
+        mut self,
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        self.end_fragment()?;
+        self.end_turn();
+        let recording = self.recording.expect("the builder should have been created with an alignment");
+        let extent = self.output.tokens.len();
+        let alignment = recording.origins.build(recording.message_count, extent)?;
+        let spans = recording.turn_spans.into_iter().filter(|(span, _)| !span.is_empty());
+        let turns = spans.map(|(span, index)| (span, Turn::new(index, recording.turns[index].clone())));
+        let turns = Annotations::new(extent, turns).unwrap();
+        let regions = recording.regions.into_iter().chain(recording.closed_regions);
+        let regions = Annotations::new(extent, regions).unwrap();
+        let conversation = AnnotatedConversation::new(self.output, turns, regions)?;
+        Ok(AlignedOutput::new(recording.message_count, extent, conversation, alignment)?)
+    }
+
+    /// Appends `tokens` with the current supervision if they fit in the remaining context.
+    fn append_tokens(&mut self, tokens: &[TokenId]) -> Result<(), RendererError> {
+        self.validate_capacity(tokens.len())?;
+        self.output.tokens.extend_from_slice(tokens);
+        self.output.supervision.resize(self.output.tokens.len(), self.supervised);
+        Ok(())
+    }
+
+    /// Checks the remaining context before growing the token and supervision buffers.
+    fn validate_capacity(&self, count: usize) -> Result<(), RendererError> {
+        let start = self.output.tokens.len();
+        if count > self.capacity - start {
+            return Err(RendererError::InvalidConversation {
+                message: format!(
+                    "cannot append `{}` tokens at position {} for capacity `{}`",
+                    count, start, self.capacity
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+// TODO(eaplatanios): Is this appropriately named?
+/// Origins and labels that a [`RenderedConversationBuilder`] records for
+/// [`Renderer::render_with_alignment`](crate::Renderer::render_with_alignment).
+///
+/// Regions can start and end inside the open fragment, whose tokens are unknown until it ends. Until then, a position
+/// inside it is the number of tokens before the fragment plus the number of bytes before the position.
+struct ConversationRecording {
+    /// Number of messages in the conversation.
+    message_count: usize,
+
+    /// Messages that the tokens come from.
+    origins: AlignmentBuilder,
+
+    /// Messages that the bytes of the open fragment come from.
+    fragment_origins: AlignmentBuilder,
+
+    /// Indices of the messages in each turn.
+    turns: Vec<Vec<usize>>,
+
+    /// Ranges of tokens with the index of their turn in [`Self::turns`].
+    turn_spans: Vec<(Range<usize>, usize)>,
+
+    /// First token of the last turn since it started or resumed, or [`None`] if it ended.
+    open_turn: Option<usize>,
+
+    /// Ranges of tokens with their regions.
+    regions: Vec<(Range<usize>, Region)>,
+
+    /// Regions that ended after the last fragment. They can start and end inside the open fragment.
+    closed_regions: Vec<(Range<usize>, Region)>,
+
+    /// Region that has not ended with the position at which it starts, or [`None`] if there is none.
+    open_region: Option<(usize, Region)>,
+}
+
+impl ConversationRecording {
+    /// Encodes the open fragment `text`, whose first token will be at position `offset`, and moves the regions that
+    /// start or end inside it to its tokens. A token at the edge of a region belongs to the region.
+    fn encode_fragment(
+        &mut self,
+        tokenizer: &impl Tokenizer,
+        text: &str,
+        offset: usize,
+    ) -> Result<EncodedFragment, RendererError> {
+        let encoded = tokenizer.encode_with_alignment(text, SpecialTokenEncoding::Literal)?;
+        let (tokens, alignment) = encoded.into_parts();
+        let origins = take(&mut self.fragment_origins).build::<Messages, Bytes>(self.message_count, text.len())?;
+        let origins = origins.then(&alignment)?;
+
+        // Only the part of a region inside the text needs a lookup, so the cost of a region grows with its own length.
+        let token_range = |range: Range<usize>| {
+            let bytes = range.start.saturating_sub(offset)..range.end.saturating_sub(offset);
+            let ranges = alignment.targets(from_ref(&bytes), Projection::Overlapping)?;
+            let start = ranges.first().map_or(tokens.len(), |range| range.start);
+            let end = ranges.last().map_or(0, |range| range.end);
+            Ok::<_, AlignmentError>(Range {
+                start: if range.start > offset { offset + start } else { range.start },
+                end: if range.end > offset { offset + end } else { range.end },
+            })
+        };
+
+        if let Some((start, _)) = &mut self.open_region {
+            *start = token_range(*start..offset + text.len())?.start;
+        }
+
+        for (range, region) in self.closed_regions.drain(..) {
+            let range = token_range(range)?;
+            if !range.is_empty() {
+                self.regions.push((range, region));
+            }
+        }
+
+        Ok(EncodedFragment { tokens, alignment: Some(origins) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::iter::once;
 
     use pretty_assertions::assert_eq;
+    use serde_json::{from_str, to_string};
 
     use crate::renderers::json::JsonError;
-    use crate::renderers::tests::object;
+    use crate::renderers::tests::{TestTokenizer, assert_labels, assert_origins, object};
+    use crate::{SpecialTokenDecoding, TokenizerError};
 
     use super::*;
 
@@ -1221,6 +2133,14 @@ mod tests {
         let base = RenderedConversation::new(vec![1], vec![false]).unwrap();
         let prompt = RenderedConversation::new(vec![1, 2, 3], vec![false, true, false]).unwrap();
         ResponseTokens::from_prompts(&base, &prompt, vec![4]).unwrap()
+    }
+
+    /// Returns a conversation of two tokens, which form a turn. The second token is a region.
+    fn annotated_conversation() -> AnnotatedConversation {
+        let rendered = RenderedConversation::new(vec![1, 2], vec![false, true]).unwrap();
+        let turns = Annotations::new(2, [(0..2, Turn::new(0, vec![0]))]).unwrap();
+        let regions = Annotations::new(2, [(1..2, Region::Part { message: 0, part: 0 })]).unwrap();
+        AnnotatedConversation::new(rendered, turns, regions).unwrap()
     }
 
     #[test]
@@ -2095,5 +3015,524 @@ mod tests {
         let reversed = reversed.with_message(Message::new(Role::Tool).with_tool_result(first));
         assert_eq!(reversed.validate_tool_history(), Ok(()));
         assert_eq!(reversed.validate_tool_result_order(), Err(error));
+    }
+
+    #[test]
+    fn test_rendered_conversation_new() {
+        let rendered = RenderedConversation::new(vec![1, 2], vec![false, true]).unwrap();
+        assert!(rendered.image_spans().is_empty());
+        assert!(rendered.audio_spans().is_empty());
+        assert!(rendered.video_spans().is_empty());
+        assert!(rendered.sampled_spans().is_empty());
+
+        assert!(matches!(
+            RenderedConversation::new(vec![1, 2], vec![false]),
+            Err(RendererError::InvalidRenderedConversation { message })
+                if message == "supervision length `1` differs from token count `2`",
+        ));
+    }
+
+    #[test]
+    fn test_rendered_conversation_with_image_spans() {
+        let rendered = RenderedConversation::new(vec![1, 2], vec![false; 2]).unwrap();
+        let images = rendered.clone().with_image_spans(vec![0..1, 1..2]).unwrap();
+        assert_eq!(images.with_image_spans(Vec::new()), Ok(rendered.clone()));
+
+        // All span lists must be in bounds, ordered and non-empty at each entry.
+        assert!(matches!(
+            rendered.clone().with_image_spans(vec![0..1, 1..3]),
+            Err(RendererError::InvalidRenderedConversation { message })
+                if message == "expected a non-empty image span within `1..2`, got `1..3`",
+        ));
+        assert!(matches!(
+            rendered.clone().with_image_spans(vec![0..2, 1..2]),
+            Err(RendererError::InvalidRenderedConversation { message })
+                if message == "expected a non-empty image span within `2..2`, got `1..2`",
+        ));
+        assert!(matches!(
+            rendered.with_image_spans(vec![0..0, 0..1]),
+            Err(RendererError::InvalidRenderedConversation { message })
+                if message == "expected a non-empty image span within `0..2`, got `0..0`",
+        ));
+    }
+
+    #[test]
+    fn test_rendered_conversation_with_image_groups() {
+        let rendered = RenderedConversation::new(vec![1; 8], vec![false; 8]).unwrap();
+        let grouped = rendered.clone().with_image_groups(vec![vec![0..2, 3..5], vec![6..7, 7..8]]).unwrap();
+        assert_eq!(grouped.image_spans(), &[0..2, 3..5, 6..7, 7..8]);
+        assert_eq!(grouped.image_groups().len(), 2);
+
+        // Replacing the spans resets the grouping, including for a list of contiguous images.
+        let spans = vec![0..2, 3..5];
+        let flat = grouped.with_image_spans(spans.clone()).unwrap();
+        assert_eq!(flat.image_groups().len(), 2);
+        let groups = spans.into_iter().map(|span| vec![span]).collect();
+        assert_eq!(rendered.clone().with_image_groups(groups), Ok(flat));
+        assert_eq!(
+            rendered.clone().with_image_groups(vec![Vec::new()]),
+            Err(RendererError::InvalidRenderedConversation {
+                message: "image 0 must have at least one span".to_string(),
+            }),
+        );
+        assert!(matches!(
+            rendered.with_image_groups(vec![vec![0..2, 3..5], vec![4..6, 7..8]]),
+            Err(RendererError::InvalidRenderedConversation { message })
+                if message == "expected a non-empty image span within `5..8`, got `4..6`",
+        ));
+    }
+
+    #[test]
+    fn test_rendered_conversation_with_audio_spans() {
+        let rendered = RenderedConversation::new(vec![1, 2, 3], vec![false, false, true]).unwrap();
+        assert!(matches!(
+            rendered.with_audio_spans(vec![0..1, 1..3]),
+            Err(RendererError::InvalidRenderedConversation { message })
+                if message == "inconsistent supervision for audio span `1..3`",
+        ));
+    }
+
+    #[test]
+    fn test_rendered_conversation_with_video_spans() {
+        let rendered = RenderedConversation::new(vec![1; 5], vec![false; 5])
+            .unwrap()
+            .with_image_spans(vec![0..1, 3..5])
+            .unwrap();
+        assert!(matches!(
+            rendered.with_video_spans(vec![1..2, 2..4]),
+            Err(RendererError::InvalidRenderedConversation { message })
+                if message == "video span `2..4` overlaps the media span `3..5`",
+        ));
+    }
+
+    #[test]
+    fn test_rendered_conversation_with_sampled_spans() {
+        let rendered = RenderedConversation::new(vec![1, 2, 3], vec![true, false, true]).unwrap();
+        assert!(matches!(
+            rendered.with_sampled_spans(once(0..3).collect()),
+            Err(RendererError::InvalidRenderedConversation { message })
+                if message == "inconsistent supervision for sampled span `0..3`",
+        ));
+    }
+
+    #[test]
+    fn test_rendered_conversation_tokens() {
+        let rendered = RenderedConversation::new(vec![7, 8], vec![true; 2]).unwrap();
+        assert_eq!(rendered.tokens(), &[7, 8]);
+    }
+
+    #[test]
+    fn test_rendered_conversation_supervision() {
+        let rendered = RenderedConversation::new(vec![7, 8], vec![false, true]).unwrap();
+        assert_eq!(rendered.supervision(), &[false, true]);
+    }
+
+    #[test]
+    fn test_rendered_conversation_image_spans() {
+        let rendered = RenderedConversation::new(vec![7, 8, 9], vec![false; 3]).unwrap();
+        assert_eq!(rendered.with_image_spans(vec![0..1, 1..3]).unwrap().image_spans(), &[0..1, 1..3]);
+    }
+
+    #[test]
+    fn test_rendered_conversation_image_groups() {
+        let rendered = RenderedConversation::new(vec![1; 10], vec![false; 10]).unwrap();
+        assert_eq!(rendered.image_groups().len(), 0);
+
+        let groups = vec![vec![0..1], vec![2..4, 5..7], vec![8..10]];
+        let rendered = rendered.with_image_groups(groups.clone()).unwrap();
+        assert!(rendered.image_groups().eq(groups));
+    }
+
+    #[test]
+    fn test_rendered_conversation_audio_spans() {
+        let rendered = RenderedConversation::new(vec![7; 4], vec![false; 4]).unwrap();
+        assert_eq!(rendered.with_audio_spans(vec![0..2, 3..4]).unwrap().audio_spans(), &[0..2, 3..4]);
+    }
+
+    #[test]
+    fn test_rendered_conversation_video_spans() {
+        let rendered = RenderedConversation::new(vec![7; 5], vec![false; 5])
+            .unwrap()
+            .with_image_spans(once(0..1).collect())
+            .unwrap();
+        assert_eq!(rendered.with_video_spans(vec![1..3, 3..5]).unwrap().video_spans(), &[1..3, 3..5]);
+    }
+
+    #[test]
+    fn test_rendered_conversation_sampled_spans() {
+        let rendered = RenderedConversation::new(vec![7; 5], vec![false, true, true, false, true]).unwrap();
+        assert_eq!(rendered.with_sampled_spans(vec![1..3, 4..5]).unwrap().sampled_spans(), &[1..3, 4..5]);
+    }
+
+    #[test]
+    fn test_rendered_conversation_continued_tokens() {
+        let rendered = RenderedConversation::new(vec![1, 2, 3, 2, 4], vec![true, false, true, true, true]).unwrap();
+        assert_eq!(rendered.continued_tokens(&[]), &[3, 2, 4]);
+        assert_eq!(rendered.continued_tokens(&[1, 2]), &[4]);
+
+        // A prompt for a new response ends with context, and an empty one has no tokens.
+        let rendered = RenderedConversation::new(vec![1, 2], vec![true, false]).unwrap();
+        assert!(rendered.continued_tokens(&[]).is_empty());
+        assert!(RenderedConversation::default().continued_tokens(&[]).is_empty());
+    }
+
+    #[test]
+    fn test_annotated_conversation_new() {
+        let AnnotatedConversation { rendered, turns, regions } = annotated_conversation();
+        assert!(matches!(
+            AnnotatedConversation::new(rendered.clone(), Annotations::new(3, []).unwrap(), regions),
+            Err(RendererError::InvalidRenderedConversation { message })
+                if message == "the extent `3` of the turns differs from token count `2`",
+        ));
+        assert!(matches!(
+            AnnotatedConversation::new(rendered, turns, Annotations::new(1, []).unwrap()),
+            Err(RendererError::InvalidRenderedConversation { message })
+                if message == "the extent `1` of the regions differs from token count `2`",
+        ));
+    }
+
+    #[test]
+    fn test_annotated_conversation_rendered() {
+        assert_eq!(annotated_conversation().rendered().tokens(), &[1, 2]);
+    }
+
+    #[test]
+    fn test_annotated_conversation_turns() {
+        assert_eq!(annotated_conversation().turns().entries(), &[(0..2, Turn::new(0, vec![0]))]);
+    }
+
+    #[test]
+    fn test_annotated_conversation_regions() {
+        let region = Region::Part { message: 0, part: 0 };
+        assert_eq!(annotated_conversation().regions().entries(), &[(1..2, region)]);
+    }
+
+    #[test]
+    fn test_annotated_conversation_into_rendered() {
+        assert_eq!(annotated_conversation().into_rendered().supervision(), &[false, true]);
+    }
+
+    #[test]
+    fn test_annotated_conversation_serialization() {
+        // The labels of a rendered data set can be stored next to its tokens.
+        let turns = Annotations::<Tokens, _>::new(3, [(0..3, Turn::new(0, vec![1, 2]))]).unwrap();
+        assert_eq!(from_str::<Annotations<Tokens, Turn>>(&to_string(&turns).unwrap()).unwrap(), turns);
+        let regions = [(0..1, Region::Part { message: 1, part: 0 }), (1..3, Region::GenerationPrefix)];
+        let regions = Annotations::<Tokens, _>::new(3, regions).unwrap();
+        assert_eq!(from_str::<Annotations<Tokens, Region>>(&to_string(&regions).unwrap()).unwrap(), regions);
+    }
+
+    #[test]
+    fn test_turn_index() {
+        assert_eq!(Turn::new(3, vec![4, 5]).index(), 3);
+    }
+
+    #[test]
+    fn test_turn_messages() {
+        assert_eq!(Turn::new(3, vec![4, 5]).messages(), &[4, 5]);
+    }
+
+    #[test]
+    fn test_rendered_conversation_builder_with_alignment() {
+        let tokenizer = TestTokenizer::new(&["<s>", "</s>"]);
+        let conversation = Conversation::new(vec![Message::new(Role::User); 3]);
+        let mut rendering = RenderedConversationBuilder::with_alignment(&tokenizer, 64, &conversation);
+
+        // A region can start and end inside a fragment, and the fragment has the origins of all its texts. A region
+        // that starts at the end of a fragment does not contain its last token.
+        rendering.begin_turn();
+        rendering.add_message(1);
+        rendering.push_tokens(&[256]).unwrap();
+        rendering.push_text("a:", None);
+        rendering.push_part("bc", 1, 0);
+        rendering.push_text("d", None);
+        rendering.begin_region(Region::Part { message: 0, part: 0 });
+        rendering.push_tokens(&[257]).unwrap();
+        rendering.push_text("e", Some(0));
+        rendering.end_region();
+        rendering.push_part("", 0, 1);
+        rendering.push_text("f", None);
+        rendering.push_media(MediaKind::Image, 7, 2, 2).unwrap();
+        rendering.end_turn();
+
+        // Text between turns belongs to neither, and a turn without tokens has an index but no range.
+        rendering.push_text("-", None);
+        rendering.end_fragment().unwrap();
+        rendering.begin_turn();
+
+        // An encoded fragment keeps its origins wherever it is used.
+        rendering.push_text("g", Some(0));
+        rendering.push_text("h", Some(1));
+        let fragment = rendering.encode_fragment().unwrap();
+        rendering.begin_turn();
+        rendering.push_fragment(&fragment).unwrap();
+        rendering.push_tokens(&[257]).unwrap();
+        rendering.push_fragment(&fragment).unwrap();
+        rendering.end_turn();
+
+        // A turn can continue after it ended. The stop token of a sampled response comes from its message.
+        rendering.push_text("-", None);
+        rendering.end_fragment().unwrap();
+        rendering.resume_turn();
+        rendering.add_message(2);
+        assert_eq!(
+            rendering.push_response_tokens(&ResponseTokens::new(vec![105, 257]), &[257], 2, true),
+            Ok(Some(257))
+        );
+        rendering.begin_region(Region::Setting);
+        rendering.end_region();
+        rendering.push_text("j", None);
+
+        let aligned = rendering.finish_with_alignment().unwrap();
+        assert_origins(
+            &tokenizer,
+            &aligned,
+            &[
+                ("<s>a:", &[]),
+                ("bc", &[1]),
+                ("d</s>", &[]),
+                ("e", &[0]),
+                ("f", &[]),
+                ("\u{7}\u{7}", &[2]),
+                ("-", &[]),
+                ("g", &[0]),
+                ("h", &[1]),
+                ("</s>", &[]),
+                ("g", &[0]),
+                ("h", &[1]),
+                ("-", &[]),
+                ("i</s>", &[2]),
+                ("j", &[]),
+            ],
+        );
+        assert_labels(
+            &tokenizer,
+            aligned.output().rendered(),
+            aligned.output().turns(),
+            &[
+                ("<s>a:bcd</s>ef\u{7}\u{7}", Turn::new(0, vec![1])),
+                ("gh</s>gh", Turn::new(2, vec![2])),
+                ("i</s>j", Turn::new(2, vec![2])),
+            ],
+        );
+        assert_labels(
+            &tokenizer,
+            aligned.output().rendered(),
+            aligned.output().regions(),
+            &[("bc", Region::Part { message: 1, part: 0 }), ("</s>e", Region::Part { message: 0, part: 0 })],
+        );
+    }
+
+    #[test]
+    fn test_rendered_conversation_builder_with_alignment_errors() {
+        /// [`Tokenizer`] that encodes `abc` instead of its input.
+        struct MisalignedTokenizer(TestTokenizer);
+
+        impl Tokenizer for MisalignedTokenizer {
+            fn vocabulary_size(&self) -> usize {
+                self.0.vocabulary_size()
+            }
+
+            fn token_id(&self, token: &str) -> Option<TokenId> {
+                self.0.token_id(token)
+            }
+
+            fn token(&self, id: TokenId) -> Option<&str> {
+                self.0.token(id)
+            }
+
+            fn encode_with_alignment(
+                &self,
+                _text: &str,
+                special_tokens: SpecialTokenEncoding,
+            ) -> Result<AlignedOutput<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
+                self.0.encode_with_alignment("abc", special_tokens)
+            }
+
+            fn decode_with_alignment(
+                &self,
+                tokens: &[TokenId],
+                special_tokens: SpecialTokenDecoding,
+            ) -> Result<AlignedOutput<Tokens, Bytes, String>, TokenizerError> {
+                self.0.decode_with_alignment(tokens, special_tokens)
+            }
+        }
+
+        let tokenizer = MisalignedTokenizer(TestTokenizer::new(&[]));
+        let conversation = Conversation::new(vec![Message::new(Role::User)]);
+        let mut rendering = RenderedConversationBuilder::with_alignment(&tokenizer, 64, &conversation);
+        rendering.push_text("ab", Some(0));
+        let error = rendering.end_fragment().unwrap_err();
+        assert_eq!(error, RendererError::Alignment(AlignmentError::ExtentMismatch { expected: 2, actual: 3 }));
+        assert_eq!(
+            error.to_string(),
+            "the tokenizer reported an invalid alignment: expected an alignment for a sequence of extent 2 but got 3",
+        );
+    }
+
+    #[test]
+    fn test_rendered_conversation_builder_set_supervised() {
+        let tokenizer = TestTokenizer::new(&[]);
+        let mut rendering = RenderedConversationBuilder::new(&tokenizer, 8);
+
+        // Text keeps the supervision with which it was added, even if the supervision changes before its fragment ends.
+        rendering.push_text("a", None);
+        rendering.set_supervised(true).unwrap();
+        rendering.push_text("b", None);
+
+        // Without a change, the text before and after the call stays in one fragment.
+        rendering.set_supervised(true).unwrap();
+        rendering.push_text("c", None);
+        assert_eq!(rendering.fragment, "bc");
+        rendering.set_supervised(false).unwrap();
+        rendering.push_text("d", None);
+        assert_eq!(
+            rendering.finish(),
+            RenderedConversation::new(vec![97, 98, 99, 100], vec![false, true, true, false]),
+        );
+    }
+
+    #[test]
+    fn test_rendered_conversation_builder_push_tokens() {
+        let tokenizer = TestTokenizer::new(&[]);
+        let mut rendering = RenderedConversationBuilder::new(&tokenizer, 2);
+        rendering.push_tokens(&[1]).unwrap();
+        rendering.push_text("ab", None);
+        assert!(matches!(
+            rendering.end_fragment(),
+            Err(RendererError::InvalidConversation { message })
+                if message == "cannot append `2` tokens at position 1 for capacity `2`",
+        ));
+
+        // The rejected text left room for the last token.
+        rendering.push_tokens(&[2]).unwrap();
+        assert_eq!(rendering.finish().unwrap().tokens(), &[1, 2]);
+    }
+
+    #[test]
+    fn test_rendered_conversation_builder_push_media() {
+        let tokenizer = TestTokenizer::new(&[]);
+        let mut rendering = RenderedConversationBuilder::new(&tokenizer, 6);
+        rendering.set_supervised(true).unwrap();
+        rendering.push_tokens(&[1]).unwrap();
+        rendering.push_media(MediaKind::Image, 2, 1, 0).unwrap();
+        rendering.push_media(MediaKind::Audio, 3, 2, 0).unwrap();
+        rendering.push_media(MediaKind::Video, 4, 1, 0).unwrap();
+
+        // Empty spans and spans past the capacity are rejected without changing the rendering.
+        assert!(matches!(
+            rendering.push_media(MediaKind::Image, 2, 0, 0),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the media span at position 5 must not be empty",
+        ));
+        assert!(matches!(
+            rendering.push_media(MediaKind::Image, 2, usize::MAX, 0),
+            Err(RendererError::InvalidConversation { message })
+                if message == format!("cannot append `{}` tokens at position 5 for capacity `6`", usize::MAX),
+        ));
+
+        // Media features are never supervised.
+        let rendered = rendering.finish().unwrap();
+        assert_eq!(rendered.tokens(), &[1, 2, 3, 3, 4]);
+        assert_eq!(rendered.supervision(), &[true, false, false, false, false]);
+        assert_eq!(rendered.image_spans(), from_ref(&(1..2)));
+        assert_eq!(rendered.audio_spans(), from_ref(&(2..4)));
+        assert_eq!(rendered.video_spans(), from_ref(&(4..5)));
+    }
+
+    #[test]
+    fn test_rendered_conversation_builder_push_image_grid() {
+        let tokenizer = TestTokenizer::new(&[]);
+        let mut rendering = RenderedConversationBuilder::new(&tokenizer, 10);
+        rendering.set_supervised(true).unwrap();
+        rendering.push_media(MediaKind::Image, 1, 1, 0).unwrap();
+
+        // Check both the row width and the product before reserving any placeholders.
+        for (rows, columns, expected) in [
+            (1, 0, "image grids must have non-zero rows and columns"),
+            (0, 1, "image grids must have non-zero rows and columns"),
+            (1, usize::MAX, "the image grid token count overflows usize"),
+            (usize::MAX, 1, "the image grid token count overflows usize"),
+            (2, 4, "cannot append `10` tokens at position 1 for capacity `10`"),
+        ] {
+            assert_eq!(
+                rendering.push_image_grid([2, 3, 4], rows, columns, 0),
+                Err(RendererError::InvalidConversation { message: expected.to_string() }),
+            );
+        }
+
+        rendering.push_image_grid([2, 3, 4], 2, 3, 0).unwrap();
+        rendering.push_media(MediaKind::Image, 5, 1, 0).unwrap();
+        let rendered = rendering.finish().unwrap();
+        assert_eq!(rendered.tokens(), &[1, 2, 2, 2, 3, 2, 2, 2, 4, 5]);
+        assert_eq!(rendered.supervision(), &[false; 10]);
+        let spans = rendered.image_spans();
+        assert_eq!(spans, &[0..1, 1..4, 5..8, 9..10]);
+        assert!(rendered.image_groups().eq([&spans[..1], &spans[1..3], &spans[3..]]));
+
+        // Replacing the features of the middle image must leave the two row markers and neighboring images intact.
+        let mut tokens = rendered.tokens().to_vec();
+        let rows = rendered.image_groups().nth(1).unwrap();
+        for (position, feature) in rows.iter().cloned().flatten().zip(10..) {
+            tokens[position] = feature;
+        }
+        assert_eq!(tokens, [1, 10, 11, 12, 3, 13, 14, 15, 4, 5]);
+    }
+
+    #[test]
+    fn test_rendered_conversation_builder_push_response_tokens() {
+        let tokenizer = TestTokenizer::new(&["</s>", "<eos>"]);
+        let mut rendering = RenderedConversationBuilder::new(&tokenizer, 8);
+        rendering.push_tokens(&[1]).unwrap();
+
+        // The stop token that ends the sampled tokens is returned, and nothing if sampling ended before one.
+        assert_eq!(
+            rendering.push_response_tokens(&ResponseTokens::new(vec![2, 257]), &[256, 257], 1, true),
+            Ok(Some(257))
+        );
+        assert_eq!(
+            rendering.push_response_tokens(&ResponseTokens::new(vec![256]), &[256, 257], 3, true),
+            Ok(Some(256))
+        );
+        assert_eq!(rendering.push_response_tokens(&ResponseTokens::new(vec![3, 4]), &[256, 257], 5, true), Ok(None));
+
+        // Empty tokens and a stop token before the last sampled token are rejected without changing the rendering.
+        assert!(matches!(
+            rendering.push_response_tokens(&ResponseTokens::new(vec![]), &[256, 257], 7, true),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the sampled tokens of the `assistant` message at index 7 must not be empty",
+        ));
+        assert!(matches!(
+            rendering.push_response_tokens(&ResponseTokens::new(vec![256, 6]), &[256, 257], 7, true),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the sampled tokens of the `assistant` message at index 7 continue after the stop token \
+                    `</s>` at position 0",
+        ));
+
+        // The model cannot continue after a stop token.
+        assert!(matches!(
+            rendering.push_response_tokens(&ResponseTokens::new(vec![6, 256]), &[256, 257], 7, false),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the incomplete message at index 7 cannot end with the stop token `</s>`",
+        ));
+
+        // An unknown identifier is invalid even if a recognized stop token follows it.
+        assert!(matches!(
+            rendering.push_response_tokens(&ResponseTokens::new(vec![999, 256]), &[256, 257], 7, true),
+            Err(RendererError::InvalidConversation { message })
+                if message == "unknown sampled token `999` at position 0 of the `assistant` message at index 7",
+        ));
+        assert!(matches!(
+            rendering.push_response_tokens(&ResponseTokens::new(vec![5, 6, 256]), &[256, 257], 7, true),
+            Err(RendererError::InvalidConversation { message })
+                if message == "cannot append `3` tokens at position 6 for capacity `8`",
+        ));
+
+        // Sampled tokens are supervised whatever the supervision of the tokens around them is.
+        rendering.push_tokens(&[7]).unwrap();
+        let rendered = rendering.finish().unwrap();
+        assert_eq!(rendered.tokens(), &[1, 2, 257, 256, 3, 4, 7]);
+        assert_eq!(rendered.supervision(), &[false, true, true, true, true, true, false]);
+        assert_eq!(rendered.sampled_spans(), &[1..3, 3..4, 4..6]);
     }
 }
