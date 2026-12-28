@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, from_str};
 
 use crate::tokenizers::byte_pair_encoding::{
-    BYTE_TOKEN_COUNT, BytePairEncodingError, BytePairEncodingTokenizer, BytePairEncodingTokenizerBuilder,
+    BYTE_TOKEN_COUNT, BytePairEncodingTokenizer, BytePairEncodingTokenizerBuilder,
 };
 use crate::tokenizers::matching::SplitPattern;
 use crate::tokenizers::{
@@ -18,12 +18,40 @@ use crate::{AlignedOutput, StreamingProcessor};
 /// listing, so this bound keeps a malformed count from exhausting memory.
 const MAXIMUM_SPECIAL_TOKEN_COUNT: usize = 65_536;
 
+/// Special tokens in identifier order for Tekken files that predate explicit special token lists. These spellings
+/// follow `Tekkenizer.DEPRECATED_SPECIAL_TOKENS` in `mistral-common`.
+const LEGACY_SPECIAL_TOKENS: [&str; 20] = [
+    "<unk>",
+    "<s>",
+    "</s>",
+    "[INST]",
+    "[/INST]",
+    "[AVAILABLE_TOOLS]",
+    "[/AVAILABLE_TOOLS]",
+    "[TOOL_RESULTS]",
+    "[/TOOL_RESULTS]",
+    "[TOOL_CALLS]",
+    "[IMG]",
+    "<pad>",
+    "[IMG_BREAK]",
+    "[IMG_END]",
+    "[PREFIX]",
+    "[MIDDLE]",
+    "[SUFFIX]",
+    "[SYSTEM_PROMPT]",
+    "[/SYSTEM_PROMPT]",
+    "[TOOL_CONTENT]",
+];
+
 /// [`Tokenizer`] for Byte Pair Encoding (BPE) with a [Tekken] vocabulary of ranked byte strings.
 ///
 /// The first `config.default_num_special_tokens` identifiers belong to special tokens. An ordinary token of rank `r`
 /// has identifier `r` plus the number of special tokens. The first 256 ranks are the single bytes in increasing order.
-/// Like `mistral-common`, the tokenizer keeps only the tokens that fit in `config.default_vocab_size` and names each
-/// unlisted special token `<SPECIAL_n>` after its identifier `n`. Generating these names costs memory even for a small
+/// The tokenizer keeps only the tokens that fit in `config.default_vocab_size`.
+///
+/// An explicit `special_tokens` array defines the special tokens for any version. If the array is missing or `null`,
+/// versions `v1`, `v2`, `v3` and `v7` use the 20 legacy special tokens from `mistral-common`. In either case, each
+/// remaining reserved identifier `n` gets the name `<SPECIAL_n>`. Generating these names costs memory even for a small
 /// file, so Ryft limits the number of special tokens to 65,536.
 ///
 /// The [`BytePairEncodingTokenizer`] it wraps encodes each match of `config.pattern` independently and drops unmatched
@@ -45,8 +73,9 @@ impl TekkenTokenizer {
     ///
     /// # Errors
     ///
-    /// Returns [`TokenizerError::Serialization`] if `json` is malformed, omits `special_tokens`, declares more than
-    /// 65,536 special tokens or requires a larger matcher than the tokenizer can build.
+    /// Returns [`TokenizerError::Serialization`] if `json` is malformed, supplies neither an explicit `special_tokens`
+    /// array nor a recognized legacy version, declares more than 65,536 special tokens or requires a larger matcher
+    /// than the tokenizer can build.
     pub fn from_json(json: &str) -> Result<Self, TokenizerError> {
         let definition =
             from_str::<Value>(json).map_err(|error| TokenizerError::Serialization { message: error.to_string() })?;
@@ -121,59 +150,54 @@ impl TekkenTokenizer {
             });
         }
 
-        let special_token_entries = match definition.get("special_tokens") {
-            None | Some(Value::Null) => {
-                return Err(TokenizerError::Serialization {
-                    message: "tokenizers without `special_tokens` are not supported".to_string(),
-                });
-            }
-            Some(Value::Array(entries)) => entries,
-            Some(_) => {
-                return Err(TokenizerError::Serialization { message: "`special_tokens` must be an array".to_string() });
-            }
-        };
-
-        if special_token_entries.len() > special_token_count {
-            return Err(TokenizerError::Serialization {
-                message: format!(
-                    "`special_tokens` must have at most `{}` entries but has `{}`",
-                    special_token_count,
-                    special_token_entries.len(),
-                ),
-            });
-        }
-
         let mut special_tokens = Vec::with_capacity(special_token_count);
-        for (index, entry) in special_token_entries.iter().enumerate() {
-            let Value::Object(entry) = entry else {
-                return Err(TokenizerError::Serialization {
-                    message: format!("`special_tokens[{index}]` must be an object"),
-                });
-            };
-
-            let rank = entry.get("rank").unwrap_or(&Value::Null);
-            if rank.as_u64() != Some(index as u64) {
-                return Err(TokenizerError::Serialization {
-                    message: format!("`special_tokens[{index}].rank` must be `{index}` but is `{rank}`"),
-                });
-            }
-
-            match entry.get("token_str") {
-                Some(Value::String(token)) if !token.is_empty() => special_tokens.push(token.clone()),
-                _ => {
+        match definition.get("special_tokens") {
+            Some(Value::Array(entries)) => {
+                if entries.len() > special_token_count {
                     return Err(TokenizerError::Serialization {
-                        message: format!("`special_tokens[{index}].token_str` must be a non-empty string"),
+                        message: format!(
+                            "`special_tokens` must have at most `{}` entries but has `{}`",
+                            special_token_count,
+                            entries.len(),
+                        ),
                     });
                 }
+
+                for (index, entry) in entries.iter().enumerate() {
+                    special_tokens.push(parse_special_token(entry, index)?);
+                }
+            }
+            None | Some(Value::Null) => {
+                let version = configuration.get("version").and_then(Value::as_str);
+                if !matches!(version, Some("v1" | "v2" | "v3" | "v7")) {
+                    return Err(TokenizerError::Serialization {
+                        message: "`special_tokens` is required unless `config.version` is `v1`, `v2`, `v3` or `v7`"
+                            .to_string(),
+                    });
+                }
+
+                if special_token_count < LEGACY_SPECIAL_TOKENS.len() {
+                    return Err(TokenizerError::Serialization {
+                        message: format!(
+                            "`config.default_num_special_tokens` must be at least `{}` for the legacy special tokens \
+                             but is `{}`",
+                            LEGACY_SPECIAL_TOKENS.len(),
+                            special_token_count,
+                        ),
+                    });
+                }
+
+                special_tokens.extend(LEGACY_SPECIAL_TOKENS.map(str::to_owned));
+            }
+            Some(_) => {
+                return Err(TokenizerError::Serialization { message: "`special_tokens` must be an array".to_string() });
             }
         }
 
         special_tokens.extend((special_tokens.len()..special_token_count).map(|id| format!("<SPECIAL_{id}>")));
 
-        // TODO(eaplatanios): Inline this closure.
-        let serialization_error =
-            |error: BytePairEncodingError| TokenizerError::Serialization { message: error.to_string() };
-        let mut builder = BytePairEncodingTokenizerBuilder::new(special_tokens).map_err(serialization_error)?;
+        let mut builder = BytePairEncodingTokenizerBuilder::new(special_tokens)
+            .map_err(|error| TokenizerError::Serialization { message: error.to_string() })?;
 
         let Some(Value::Array(token_entries)) = definition.get("vocab") else {
             return Err(TokenizerError::Serialization { message: "`vocab` must be an array".to_string() });
@@ -208,10 +232,12 @@ impl TekkenTokenizer {
             .ok_or_else(|| TokenizerError::Serialization {
                 message: format!("`vocab[{rank}].token_bytes` must be a non-empty base64 string"),
             })?;
-            builder.push(bytes).map_err(serialization_error)?;
+            builder.push(bytes).map_err(|error| TokenizerError::Serialization { message: error.to_string() })?;
         }
 
-        let tokenizer = builder.build(pattern, "config.pattern").map_err(serialization_error)?;
+        let tokenizer = builder
+            .build(pattern, "config.pattern")
+            .map_err(|error| TokenizerError::Serialization { message: error.to_string() })?;
         Ok(Self { tokenizer })
     }
 }
@@ -276,8 +302,30 @@ impl Tokenizer for TekkenTokenizer {
     }
 }
 
+/// Returns the spelling of an explicit special token after checking that its rank matches its array index.
+fn parse_special_token(entry: &Value, index: usize) -> Result<String, TokenizerError> {
+    let Value::Object(entry) = entry else {
+        return Err(TokenizerError::Serialization { message: format!("`special_tokens[{index}]` must be an object") });
+    };
+
+    let rank = entry.get("rank").unwrap_or(&Value::Null);
+    if rank.as_u64() != Some(index as u64) {
+        return Err(TokenizerError::Serialization {
+            message: format!("`special_tokens[{index}].rank` must be `{index}` but is `{rank}`"),
+        });
+    }
+
+    match entry.get("token_str") {
+        Some(Value::String(token)) if !token.is_empty() => Ok(token.clone()),
+        _ => Err(TokenizerError::Serialization {
+            message: format!("`special_tokens[{index}].token_str` must be a non-empty string"),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::env::var;
     use std::fs::write;
 
     use pretty_assertions::assert_eq;
@@ -325,6 +373,28 @@ mod tests {
         TekkenTokenizer::from_json(&definition.to_string())
     }
 
+    /// Checks the vocabulary and sample identifiers shared by Mistral NeMo Instruct 2407 and Mistral Small 3.1
+    /// Instruct 2503, recorded with `mistral-common` 1.12.0.
+    fn check_legacy_release(directory: &str) {
+        let tokenizer = TekkenTokenizer::from_file(Path::new(directory).join("tekken.json")).unwrap();
+        assert_eq!(tokenizer.vocabulary_size(), 131_072);
+        assert_eq!(tokenizer.token(19), Some("[TOOL_CONTENT]"));
+        assert_eq!(tokenizer.token(999), Some("<SPECIAL_999>"));
+        assert_eq!(tokenizer.token_bytes(1000), Some([0].as_slice()));
+
+        // The reference encodes control strings literally. A caller can also insert their identifiers explicitly.
+        let text = "[INST]Hello, 世界![/INST]";
+        assert_eq!(
+            tokenizer.encode(text, SpecialTokenEncoding::Literal),
+            Ok(vec![1091, 3174, 3074, 1093, 22177, 1044, 1032, 29659, 10614, 1047, 3174, 3074, 1093]),
+        );
+
+        // In literal mode the token 10614 spans "![", but a control token starts at the bracket in parse mode.
+        let tokens = vec![3, 22177, 1044, 1032, 29659, 1033, 4];
+        assert_eq!(tokenizer.decode(&tokens, SpecialTokenDecoding::Keep), Ok(text.to_owned()));
+        assert_eq!(tokenizer.encode(text, SpecialTokenEncoding::Parse), Ok(tokens));
+    }
+
     #[test]
     fn test_tekken_tokenizer_from_json() {
         let tokenizer = TekkenTokenizer::from_json(&definition().to_string()).unwrap();
@@ -350,18 +420,60 @@ mod tests {
     }
 
     #[test]
+    fn test_tekken_tokenizer_from_json_legacy_special_tokens() {
+        let mut definition = definition();
+        definition["config"]["default_vocab_size"] = json!(284);
+        definition["config"]["default_num_special_tokens"] = json!(21);
+        definition.as_object_mut().unwrap().remove("special_tokens");
+
+        // Each version uses the same identifiers. The next reserved identifier gets a placeholder and the ordinary
+        // token "ab" has rank 257, offset by all 21 reserved identifiers.
+        let text = "<unk><s></s>[INST][/INST][AVAILABLE_TOOLS][/AVAILABLE_TOOLS][TOOL_RESULTS][/TOOL_RESULTS]\
+                    [TOOL_CALLS][IMG]<pad>[IMG_BREAK][IMG_END][PREFIX][MIDDLE][SUFFIX][SYSTEM_PROMPT]\
+                    [/SYSTEM_PROMPT][TOOL_CONTENT]<SPECIAL_20>ab";
+        for version in ["v1", "v2", "v3", "v7"] {
+            definition["config"]["version"] = json!(version);
+            let tokenizer = TekkenTokenizer::from_json(&definition.to_string()).unwrap();
+            assert_eq!(tokenizer.encode(text, SpecialTokenEncoding::Parse), Ok((0..=20).chain([278]).collect()));
+        }
+
+        // A null list also selects the legacy vocabulary. An explicit empty list reserves only placeholders.
+        definition["special_tokens"] = Value::Null;
+        definition["config"]["default_vocab_size"] = json!(283);
+        definition["config"]["default_num_special_tokens"] = json!(20);
+        let tokenizer = TekkenTokenizer::from_json(&definition.to_string()).unwrap();
+        assert_eq!(tokenizer.token_id("[TOOL_CONTENT]"), Some(19));
+
+        definition["special_tokens"] = json!([]);
+        let tokenizer = TekkenTokenizer::from_json(&definition.to_string()).unwrap();
+        assert_eq!(tokenizer.token(0), Some("<SPECIAL_0>"));
+        assert_eq!(tokenizer.token_id("[INST]"), None);
+    }
+
+    #[test]
     fn test_tekken_tokenizer_from_json_unsupported_definitions() {
+        // An absent list needs a known legacy version. A version number below seven alone is insufficient.
+        for version in [json!("v15"), json!("v4"), Value::Null] {
+            assert!(matches!(
+                modified_tokenizer(|definition| {
+                    definition["config"]["version"] = version;
+                    definition.as_object_mut().unwrap().remove("special_tokens");
+                }),
+                Err(TokenizerError::Serialization { message })
+                    if message == "`special_tokens` is required unless `config.version` is `v1`, `v2`, `v3` or `v7`",
+            ));
+        }
+
         assert!(matches!(
             modified_tokenizer(|definition| {
-                definition.as_object_mut().unwrap().remove("special_tokens");
+                definition["config"]["version"] = json!("v3");
+                definition["config"]["default_vocab_size"] = json!(282);
+                definition["config"]["default_num_special_tokens"] = json!(19);
+                definition["special_tokens"] = Value::Null;
             }),
             Err(TokenizerError::Serialization { message })
-                if message == "tokenizers without `special_tokens` are not supported",
-        ));
-        assert!(matches!(
-            modified_tokenizer(|definition| definition["special_tokens"] = Value::Null),
-            Err(TokenizerError::Serialization { message })
-                if message == "tokenizers without `special_tokens` are not supported",
+                if message == "`config.default_num_special_tokens` must be at least `20` for the legacy special tokens \
+                    but is `19`",
         ));
 
         // The vocabulary still has room for the 263 ordinary tokens, but the special token count exceeds the limit.
@@ -554,6 +666,18 @@ mod tests {
             Err(TokenizerError::Io { path: error_path, message })
                 if error_path == path.display().to_string() && message == error.to_string(),
         ));
+    }
+
+    #[test]
+    #[ignore = "requires the Mistral NeMo Instruct 2407 release directory in `RYFT_MISTRAL_NEMO_RELEASE_DIRECTORY`"]
+    fn test_tekken_tokenizer_mistral_nemo_release_parity() {
+        check_legacy_release(&var("RYFT_MISTRAL_NEMO_RELEASE_DIRECTORY").unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires Mistral Small 3.1 Instruct 2503 in `RYFT_MISTRAL_SMALL_3_1_RELEASE_DIRECTORY`"]
+    fn test_tekken_tokenizer_mistral_small_3_1_release_parity() {
+        check_legacy_release(&var("RYFT_MISTRAL_SMALL_3_1_RELEASE_DIRECTORY").unwrap());
     }
 
     #[test]

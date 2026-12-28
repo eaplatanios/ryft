@@ -1,5 +1,3 @@
-//! Encode and decode text with the byte pair encoding rules that [`HuggingFaceTokenizer`] reads from `tokenizer.json`.
-
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter, Result as FormattingResult};
@@ -26,19 +24,19 @@ use crate::tokenizers::{
 };
 use crate::{AlignedOutput, AlignmentBuilder, StreamingProcessor};
 
-// TODO(eaplatanios): Review this module.
+// TODO(eaplatanios): Review from here onwards.
 
-/// A byte pair encoding (BPE) [`Tokenizer`] defined by a Hugging Face `tokenizer.json` file.
+/// A Byte Pair Encoding (BPE) [`Tokenizer`] defined by a Hugging Face `tokenizer.json` file.
 ///
 /// The Hugging Face `tokenizers` crate encodes ordinary text. Ryft preserves the identifiers declared in the file,
 /// even when they have gaps or exceed the range of `u32`.
 ///
-/// [`Tokenizer::encode`] first matches unnormalized added tokens, then normalized added tokens in the
-/// remaining spans. Each pass proceeds from left to right, preferring the longest match at a position. The tokenizer
-/// merges the remaining symbols by rank, preferring the leftmost pair on ties. [`SpecialTokenEncoding::Literal`]
-/// excludes special tokens from matching, direct vocabulary lookups and merges.
+/// [`Tokenizer::encode`] first matches unnormalized added tokens, then normalized added tokens in the remaining
+/// spans. Each pass proceeds from left to right, preferring the longest match at a position. The tokenizer merges the
+/// remaining symbols by rank, preferring the leftmost pair on ties. [`SpecialTokenEncoding::Literal`] excludes special
+/// tokens from matching, direct vocabulary lookups and merges.
 ///
-/// The file determines how the tokenizer splits text into symbols and decodes the result.
+/// The file determines how the tokenizer splits text into symbols and decodes the result:
 ///
 ///   - `ByteLevel` represents each byte by a character. Optional `Split` steps isolate regular expression matches
 ///     before `ByteLevel`, which must disable `add_prefix_space` and `use_regex`. A piece in the vocabulary bypasses
@@ -49,10 +47,10 @@ use crate::{AlignedOutput, AlignmentBuilder, StreamingProcessor};
 ///     the vocabulary. Decoding replaces the marker with a space before `ByteFallback` and `Fuse`, so the marker itself
 ///     need not round trip. An invalid run of fallback tokens decodes to one `U+FFFD` per byte.
 ///
-/// With Unicode BPE, the tokenizer can encode parts of a segment together as independent pieces. It starts a new
-/// piece at a space only when the model's merge rules guarantee that no token can cross that boundary. This lets
-/// the encoder reuse pieces across documents. For inputs that repeat entire segments, [`Self::with_segment_cache`]
-/// can also reuse the identifiers of those segments.
+/// With Unicode BPE, the tokenizer can encode parts of a segment together as independent pieces. It starts a new piece
+/// at a space only when the model's merge rules guarantee that no token can cross that boundary. This lets the encoder
+/// reuse pieces across documents. For inputs that repeat entire segments, [`Self::with_segment_cache`] can also reuse
+/// the identifiers of those segments.
 ///
 /// [`Tokenizer::encoder`] holds back text that can still become an added token. With a `ByteLevel` alphabet, it also
 /// holds back the last piece. It holds back all ordinary text up to the next added token if there is no `Split` step,
@@ -63,8 +61,8 @@ use crate::{AlignedOutput, AlignmentBuilder, StreamingProcessor};
 /// that a piece ends between characters that normalization replaced together. Every chunk goes over the text that is
 /// held back again, so prefer larger chunks for a tokenizer that holds back all ordinary text.
 ///
-/// [`Tokenizer::token_bytes`] preserves the UTF-8 spelling of each vocabulary entry, including space markers. The
-/// exception is a Unicode BPE fallback token such as `<0xC3>`, which contributes the single byte `0xc3`.
+/// [`Tokenizer::token_bytes`] preserves the UTF-8 spelling of each vocabulary entry, including space markers.
+/// The exception is a Unicode BPE fallback token such as `<0xC3>`, which contributes the single byte `0xc3`.
 ///
 /// Encoding does not apply the `TemplateProcessing` post-processor, which can only prepend one special token to
 /// sequence `A` and can follow a `ByteLevel` step in a `Sequence`. Insert [`Self::start_token`] before a complete input
@@ -115,17 +113,6 @@ pub struct HuggingFaceTokenizer {
 
     /// Second pass matcher for added tokens with `normalized: true`.
     normalized_matcher: Option<LiteralTokenMatcher>,
-}
-
-impl Debug for HuggingFaceTokenizer {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormattingResult {
-        formatter
-            .debug_struct("HuggingFaceTokenizer")
-            .field("alphabet", &self.alphabet)
-            .field("start_token", &self.start_token)
-            .field("vocabulary_size", &self.vocabulary_size)
-            .finish_non_exhaustive()
-    }
 }
 
 impl HuggingFaceTokenizer {
@@ -703,6 +690,17 @@ impl HuggingFaceTokenizer {
         }
 
         cursor.finish()
+    }
+}
+
+impl Debug for HuggingFaceTokenizer {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormattingResult {
+        formatter
+            .debug_struct("HuggingFaceTokenizer")
+            .field("alphabet", &self.alphabet)
+            .field("start_token", &self.start_token)
+            .field("vocabulary_size", &self.vocabulary_size)
+            .finish_non_exhaustive()
     }
 }
 
