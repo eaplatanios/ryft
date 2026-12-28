@@ -109,7 +109,25 @@ impl<'o, I: Iterator<Item = &'o [u8]>> OriginCursor<'o, I> {
     }
 }
 
-/// Aligns `tokens` with the bytes of `text` according to the `origins` of the tokens.
+/// Aligns the bytes of `text` with the output `tokens`. Each entry in `origins` gives the range of input bytes that
+/// produced the token at the same position.
+///
+/// For example, suppose that the tokenizer drops the hyphens in `"-ab-- c-"` and replaces the space with `▁`. The
+/// last two tokens split the UTF-8 bytes of `▁`, so both origins include the space at byte `5`. The last token also
+/// covers `c`.
+///
+/// ```text
+/// Token Position       0       1       2
+/// Token ID             4       5       6
+/// Byte Origin        1..3    5..6    5..7
+///
+/// Token Boundary       0       1       2       3
+/// Byte Boundaries   [0, 1]  [3, 5]    []    [7, 8]
+/// ```
+///
+/// When neighboring origins meet, their common endpoint corresponds to the boundary between the tokens. Here, the gap
+/// `3..5` gives token boundary `1` two corresponding byte boundaries, one on each side of the dropped hyphens. The
+/// overlap at `5..6` leaves token boundary `2` without a corresponding byte boundary.
 pub(super) fn align_tokens(
     text: &str,
     tokens: Vec<TokenId>,
@@ -140,7 +158,24 @@ pub(super) fn align_tokens(
     Processed::new(text.len(), tokens.len(), tokens, alignment).unwrap()
 }
 
-/// Aligns `text` with the `token_count` tokens that it was decoded from according to the origins in `builder`.
+/// Aligns the `token_count` input tokens with the bytes of the decoded `text`. The decoder has already recorded the
+/// origins and exact boundaries in `builder`. The token count includes skipped tokens.
+///
+/// For example, suppose that the first two tokens supply the UTF-8 bytes `0xC3` and `0xA9` of `é`, the decoder skips a
+/// special token, and the last token supplies `!`. The result is `"é!"`.
+///
+/// ```text
+/// Token Position       0       1       2       3
+/// Token Bytes         0xC3    0xA9  Skipped   0x21
+/// Output Byte Range   0..2    0..2     -      2..3
+///
+/// Token Boundary       0       1       2       3       4
+/// Byte Boundaries     [0]     []      [2]     [2]     [3]
+/// ```
+///
+/// The decoder attributes both bytes of `é` to both tokens. Token boundary `1` falls inside the character, so the
+/// decoder records no corresponding byte boundary. The skipped token contributes no text, so token boundaries `2`
+/// and `3` both correspond to byte boundary `2`.
 pub(super) fn align_text(
     token_count: usize,
     text: String,
