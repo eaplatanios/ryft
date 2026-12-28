@@ -18,10 +18,9 @@ use crate::tokenizers::byte_pair_encoding::{
     LiteralTokenMatcher, OriginCursor, PendingBytes, SplitPattern, TokenOrigins, align_text, align_tokens,
 };
 use crate::tokenizers::{
-    Bytes, PendingTextEncoder, SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, TokenEncoder, TokenId,
-    Tokenizer, TokenizerError, Tokens,
+    Bytes, PendingTextEncoder, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, TokenizerError, Tokens,
 };
-use crate::{AlignmentBuilder, Processed};
+use crate::{AlignmentBuilder, Processed, StreamingProcessor};
 
 // TODO(eaplatanios): Review this module.
 
@@ -45,10 +44,11 @@ use crate::{AlignmentBuilder, Processed};
 ///     need not round trip. An invalid run of fallback tokens decodes to one `U+FFFD` per byte.
 ///
 /// [`Tokenizer::encoder`] holds back text that can still become an added token. With a `ByteLevel` alphabet, it also
-/// holds back the last piece. It holds back all ordinary text up to the next added token if there is no `Split` step or
-/// if a pattern depends on the text before its matches (e.g., through a look-behind). With Unicode BPE, it holds back
-/// the last characters for as long as merges can join them with the next ones. Every chunk goes over the text that is
-/// held back again, so prefer larger chunks for a tokenizer that holds back all ordinary text.
+/// holds back the last piece. It holds back all ordinary text up to the next added token if there is no `Split` step,
+/// if a pattern depends on the text before its matches (e.g., through a look-behind), or if a pattern has a construct
+/// that Ryft cannot analyze (e.g., a backreference). With Unicode BPE, it holds back the last characters for as long as
+/// merges can join them with the next ones. Every chunk goes over the text that is held back again, so prefer larger
+/// chunks for a tokenizer that holds back all ordinary text.
 ///
 /// [`Tokenizer::token_bytes`] preserves the UTF-8 spelling of each vocabulary entry, including space markers. The
 /// exception is a Unicode BPE fallback token such as `<0xC3>`, which contributes the single byte `0xc3`.
@@ -271,10 +271,10 @@ impl HuggingFaceTokenizer {
         Ok((tokens, encoded_length))
     }
 
-    /// Matches added tokens in pass order, appends all tokens of `text` to `tokens` and returns the number of bytes that
-    /// they encode. Only unmatched spans reach the next pass or the BPE model. If `finish` is `false`, later text can
-    /// continue `text`, as in [`Self::encode_text`]. If `origins` is present, this function also appends the origin of
-    /// each token to `origins`. The input `text` starts at byte `offset` of the original text.
+    /// Matches added tokens in pass order, appends all tokens of `text` to `tokens` and returns the number of bytes
+    /// that they encode. Only unmatched spans reach the next pass or the BPE model. If `finish` is `false`, later text
+    /// can continue `text`, as in [`Self::encode_text`]. If `origins` is present, this function also appends the origin
+    /// of each token to `origins`. The input `text` starts at byte `offset` of the original text.
     fn encode_added_tokens(
         &self,
         text: &str,
@@ -311,10 +311,10 @@ impl HuggingFaceTokenizer {
         Ok(start + self.encode_added_tokens(segment, offset + start, remaining, finish, tokens, origins)?)
     }
 
-    /// Appends the tokens of `segment`, a span of text that contains no added token matches, to `tokens` and returns the
-    /// number of bytes that they encode. If `finish` is `false`, later text can continue the segment, as in
-    /// [`Self::encode_text`]. If `origins` is present, this function also appends the origin of each token to `origins`.
-    /// The segment starts at byte `offset` of the original text.
+    /// Appends the tokens of `segment`, a span of text that contains no added token matches, to `tokens` and returns
+    /// the number of bytes that they encode. If `finish` is `false`, later text can continue the segment, as in
+    /// [`Self::encode_text`]. If `origins` is present, this function also appends the origin of each token to
+    /// `origins`. The segment starts at byte `offset` of the original text.
     fn encode_segment(
         &self,
         segment: &str,
@@ -401,8 +401,8 @@ impl HuggingFaceTokenizer {
     /// Returns the last position inside `segment` that no merge of a Unicode BPE can cross, or zero if there is none.
     /// The tokens before this position do not depend on the text after it.
     fn merge_boundary(&self, segment: &str, space_marker: char) -> usize {
-        // Returns the first and last characters of the symbols that represent `character`, which are fallback tokens such
-        // as `<0xC3>` if the character has no token.
+        // Returns the first and last characters of the symbols that represent `character`, which are fallback tokens
+        // such as `<0xC3>` if the character has no token.
         let symbol_characters = |character: char| {
             let symbol = if character == ' ' { space_marker } else { character };
             match self.encoder.token_to_id(symbol.encode_utf8(&mut [0; 4])) {
@@ -470,19 +470,6 @@ impl HuggingFaceTokenizer {
 
         cursor.finish()
     }
-
-    /// Decodes `tokens`. If `alignment` is present, this function also adds the origins of the text to it.
-    fn decode_tokens(
-        &self,
-        tokens: &[TokenId],
-        special_tokens: SpecialTokenDecoding,
-        mut alignment: Option<&mut AlignmentBuilder>,
-    ) -> Result<String, TokenizerError> {
-        let mut decoder = HuggingFaceTokenDecoder { tokenizer: self, special_tokens, pending: PendingBytes::default() };
-        let mut text = decoder.decode_chunk(tokens, alignment.as_deref_mut())?;
-        decoder.flush(&mut text, alignment);
-        Ok(text)
-    }
 }
 
 impl Tokenizer for HuggingFaceTokenizer {
@@ -538,12 +525,15 @@ impl Tokenizer for HuggingFaceTokenizer {
         Ok(align_tokens(text, tokens, origins))
     }
 
-    fn encoder(&self, special_tokens: SpecialTokenEncoding) -> impl TokenEncoder {
+    fn encoder(
+        &self,
+        special_tokens: SpecialTokenEncoding,
+    ) -> impl StreamingProcessor<str, Output = Vec<TokenId>, Error = TokenizerError> {
         PendingTextEncoder::new(move |text, finish| self.encode_text(text, special_tokens, finish, None))
     }
 
     fn decode(&self, tokens: &[TokenId], special_tokens: SpecialTokenDecoding) -> Result<String, TokenizerError> {
-        self.decode_tokens(tokens, special_tokens, None)
+        HuggingFaceTokenDecoder::new(self, special_tokens).decode_chunk(tokens, true, None)
     }
 
     fn decode_with_alignment(
@@ -552,16 +542,20 @@ impl Tokenizer for HuggingFaceTokenizer {
         special_tokens: SpecialTokenDecoding,
     ) -> Result<Processed<Tokens, Bytes, String>, TokenizerError> {
         let mut builder = AlignmentBuilder::new();
-        let text = self.decode_tokens(tokens, special_tokens, Some(&mut builder))?;
+        let mut decoder = HuggingFaceTokenDecoder::new(self, special_tokens);
+        let text = decoder.decode_chunk(tokens, true, Some(&mut builder))?;
         Ok(align_text(tokens.len(), text, builder))
     }
 
-    fn decoder(&self, special_tokens: SpecialTokenDecoding) -> impl TokenDecoder {
-        HuggingFaceTokenDecoder { tokenizer: self, special_tokens, pending: PendingBytes::default() }
+    fn decoder(
+        &self,
+        special_tokens: SpecialTokenDecoding,
+    ) -> impl StreamingProcessor<[TokenId], Output = String, Error = TokenizerError> {
+        HuggingFaceTokenDecoder::new(self, special_tokens)
     }
 }
 
-/// [`TokenDecoder`] of a [`HuggingFaceTokenizer`].
+/// [`StreamingProcessor`] that decodes the tokens of a [`HuggingFaceTokenizer`].
 ///
 /// The byte level alphabet holds back an incomplete UTF-8 character. Unicode fallback holds back a run of byte tokens
 /// until its end because an invalid byte changes how the entire run decodes.
@@ -576,7 +570,12 @@ struct HuggingFaceTokenDecoder<'o> {
     pending: PendingBytes,
 }
 
-impl HuggingFaceTokenDecoder<'_> {
+impl<'o> HuggingFaceTokenDecoder<'o> {
+    /// Creates a [`HuggingFaceTokenDecoder`] for a new stream.
+    fn new(tokenizer: &'o HuggingFaceTokenizer, special_tokens: SpecialTokenDecoding) -> Self {
+        Self { tokenizer, special_tokens, pending: PendingBytes::default() }
+    }
+
     /// Appends the text of all pending bytes to `text` according to the decoder's invalid UTF-8 policy and adds its
     /// origins to `alignment`, if present.
     fn flush(&mut self, text: &mut String, mut alignment: Option<&mut AlignmentBuilder>) {
@@ -589,11 +588,13 @@ impl HuggingFaceTokenDecoder<'_> {
         self.pending.decode_utf8(true, text, alignment);
     }
 
-    /// Consumes the next chunk of `tokens` as in [`TokenDecoder::decode`]. If `alignment` is present, this function
-    /// also adds the origins of the returned text to it, unless it fails.
+    /// Consumes the next chunk of `tokens` and returns the text determined so far. If `finish` is `true`, this is the
+    /// last chunk, and no bytes stay pending. If `alignment` is present, this function also adds the origins of the
+    /// returned text to it, unless it fails.
     fn decode_chunk(
         &mut self,
         tokens: &[TokenId],
+        finish: bool,
         mut alignment: Option<&mut AlignmentBuilder>,
     ) -> Result<String, TokenizerError> {
         if let Some(id) = tokens.iter().find(|id| !self.tokenizer.entries.contains_key(id)) {
@@ -644,7 +645,9 @@ impl HuggingFaceTokenDecoder<'_> {
             }
         }
 
-        if matches!(self.tokenizer.alphabet, Alphabet::ByteLevel { .. }) {
+        if finish {
+            self.flush(&mut text, alignment);
+        } else if matches!(self.tokenizer.alphabet, Alphabet::ByteLevel { .. }) {
             self.pending.decode_utf8(false, &mut text, alignment);
         }
 
@@ -652,15 +655,16 @@ impl HuggingFaceTokenDecoder<'_> {
     }
 }
 
-impl TokenDecoder for HuggingFaceTokenDecoder<'_> {
-    fn decode(&mut self, tokens: &[TokenId]) -> Result<String, TokenizerError> {
-        self.decode_chunk(tokens, None)
+impl StreamingProcessor<[TokenId]> for HuggingFaceTokenDecoder<'_> {
+    type Output = String;
+    type Error = TokenizerError;
+
+    fn process(&mut self, tokens: &[TokenId]) -> Result<String, TokenizerError> {
+        self.decode_chunk(tokens, false, None)
     }
 
-    fn finish(mut self) -> Result<String, TokenizerError> {
-        let mut text = String::new();
-        self.flush(&mut text, None);
-        Ok(text)
+    fn finish(mut self, tokens: &[TokenId]) -> Result<String, TokenizerError> {
+        self.decode_chunk(tokens, true, None)
     }
 }
 
@@ -1316,9 +1320,9 @@ mod tests {
             let mut decoder = tokenizer.decoder(special_tokens);
             let mut streamed = String::new();
             for chunk in tokens.chunks(chunk_length) {
-                streamed.push_str(&decoder.decode(chunk).unwrap());
+                streamed.push_str(&decoder.process(chunk).unwrap());
             }
-            streamed.push_str(&decoder.finish().unwrap());
+            streamed.push_str(&decoder.finish(&[]).unwrap());
             assert_eq!(streamed, text);
         }
 
@@ -2218,24 +2222,23 @@ mod tests {
         let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Parse);
 
         // More text can continue a word, turn `<c>` into `<c>!` and complete the normalized token `<b>`.
-        assert_eq!(encoder.encode("ab"), Ok(vec![]));
-        assert_eq!(encoder.encode("c ab"), Ok(vec![8]));
-        assert_eq!(encoder.encode("<c>"), Ok(vec![]));
-        assert_eq!(encoder.encode("a<b"), Ok(vec![9, 15]));
-        assert_eq!(encoder.encode(">"), Ok(vec![0, 17]));
-        assert_eq!(encoder.encode("ca"), Ok(vec![]));
-        assert_eq!(encoder.finish(), Ok(vec![13]));
+        assert_eq!(encoder.process("ab"), Ok(vec![]));
+        assert_eq!(encoder.process("c ab"), Ok(vec![8]));
+        assert_eq!(encoder.process("<c>"), Ok(vec![]));
+        assert_eq!(encoder.process("a<b"), Ok(vec![9, 15]));
+        assert_eq!(encoder.process(">"), Ok(vec![0, 17]));
+        assert_eq!(encoder.finish("ca"), Ok(vec![13]));
 
         // An error leaves the encoder unchanged.
         let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Parse);
-        assert_eq!(encoder.encode("a"), Ok(vec![]));
+        assert_eq!(encoder.process("a"), Ok(vec![]));
         assert!(matches!(
-            encoder.encode("bx "),
+            encoder.process("bx "),
             Err(TokenizerError::Encoding { message }) if message == "the vocabulary has no token for the byte `0x78`",
         ));
-        assert_eq!(encoder.encode("bc "), Ok(vec![8]));
-        assert_eq!(encoder.encode("x"), Ok(vec![]));
-        assert!(encoder.finish().is_err());
+        assert_eq!(encoder.process("bc "), Ok(vec![8]));
+        assert_eq!(encoder.process("x"), Ok(vec![]));
+        assert!(encoder.finish("").is_err());
 
         for text in ["abc<c>! ab<b>é", "<c><c>! <<c", "ab  !ca\n<b", " a <b <b>", "abx a"] {
             assert_streamed_encoding(&tokenizer, text, SpecialTokenEncoding::Parse);
@@ -2256,9 +2259,9 @@ mod tests {
         })
         .unwrap();
         let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Parse);
-        assert_eq!(encoder.encode("abc ab"), Ok(vec![0, 1, 2]));
-        assert_eq!(encoder.encode("! "), Ok(vec![9, 4]));
-        assert_eq!(encoder.finish(), Ok(vec![3]));
+        assert_eq!(encoder.process("abc ab"), Ok(vec![0, 1, 2]));
+        assert_eq!(encoder.process("! "), Ok(vec![9, 4]));
+        assert_eq!(encoder.finish(""), Ok(vec![3]));
         assert_streamed_encoding(&tokenizer, "abc! abc!!ab c", SpecialTokenEncoding::Parse);
 
         // The encoder applies the patterns that it recognizes to complete text and Ryft applies them to streams.
@@ -2268,8 +2271,8 @@ mod tests {
             })
             .unwrap();
             let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Parse);
-            assert_eq!(encoder.encode("abc ab"), Ok(vec![8]));
-            assert_eq!(encoder.finish(), Ok(vec![9]));
+            assert_eq!(encoder.process("abc ab"), Ok(vec![8]));
+            assert_eq!(encoder.finish(""), Ok(vec![9]));
             assert_streamed_encoding(&tokenizer, "abc  ab!!   ca é", SpecialTokenEncoding::Parse);
         }
 
@@ -2286,7 +2289,7 @@ mod tests {
         ] {
             let tokenizer = modified_tokenizer(modify).unwrap();
             let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Parse);
-            assert_eq!(encoder.encode("ca ca "), Ok(vec![]));
+            assert_eq!(encoder.process("ca ca "), Ok(vec![]));
             assert_streamed_encoding(&tokenizer, "abc ab<c>ab c", SpecialTokenEncoding::Parse);
         }
     }
@@ -2296,12 +2299,12 @@ mod tests {
         // `▁` and `a` can merge, so the encoder holds back a space until it knows the next character.
         let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
         let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Parse);
-        assert_eq!(encoder.encode("a "), Ok(vec![257]));
-        assert_eq!(encoder.encode("a"), Ok(vec![]));
-        assert_eq!(encoder.encode("é"), Ok(vec![258]));
-        assert_eq!(encoder.encode("<bos"), Ok(vec![]));
-        assert_eq!(encoder.encode(">▁"), Ok(vec![0xc3, 0xa9, 259]));
-        assert_eq!(encoder.finish(), Ok(vec![256]));
+        assert_eq!(encoder.process("a "), Ok(vec![257]));
+        assert_eq!(encoder.process("a"), Ok(vec![]));
+        assert_eq!(encoder.process("é"), Ok(vec![258]));
+        assert_eq!(encoder.process("<bos"), Ok(vec![]));
+        assert_eq!(encoder.process(">▁"), Ok(vec![0xc3, 0xa9, 259]));
+        assert_eq!(encoder.finish(""), Ok(vec![256]));
         for text in ["a a  a▁a", "<bos> a<bos><bo é a", "aé éa\u{10ffff} "] {
             assert_streamed_encoding(&tokenizer, text, SpecialTokenEncoding::Parse);
             assert_streamed_encoding(&tokenizer, text, SpecialTokenEncoding::Literal);
@@ -2314,9 +2317,9 @@ mod tests {
         })
         .unwrap();
         let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Parse);
-        assert_eq!(encoder.encode("aéé"), Ok(vec![257]));
-        assert_eq!(encoder.encode("a"), Ok(vec![0xc3, 261, 0xa9]));
-        assert_eq!(encoder.finish(), Ok(vec![257]));
+        assert_eq!(encoder.process("aéé"), Ok(vec![257]));
+        assert_eq!(encoder.process("a"), Ok(vec![0xc3, 261, 0xa9]));
+        assert_eq!(encoder.finish(""), Ok(vec![257]));
     }
 
     #[test]
@@ -2394,8 +2397,8 @@ mod tests {
     #[test]
     fn test_hugging_face_tokenizer_decoder() {
         let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
-        assert_eq!(tokenizer.decoder(SpecialTokenDecoding::Keep).decode(&[259, 257]), Ok("<bos>a".to_string()));
-        assert_eq!(tokenizer.decoder(SpecialTokenDecoding::Skip).decode(&[259, 257]), Ok("a".to_string()));
+        assert_eq!(tokenizer.decoder(SpecialTokenDecoding::Keep).process(&[259, 257]), Ok("<bos>a".to_string()));
+        assert_eq!(tokenizer.decoder(SpecialTokenDecoding::Skip).process(&[259, 257]), Ok("a".to_string()));
     }
 
     #[test]
@@ -2547,36 +2550,40 @@ mod tests {
     }
 
     #[test]
-    fn test_hugging_face_token_decoder_decode() {
+    fn test_hugging_face_token_decoder_process() {
         let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Skip);
-        assert_eq!(decoder.decode(&[0, 10]), Ok("a".to_string()));
+        assert_eq!(decoder.process(&[0, 10]), Ok("a".to_string()));
         assert!(matches!(
-            decoder.decode(&[1, 18]),
+            decoder.process(&[1, 18]),
             Err(TokenizerError::Decoding { message }) if message == "unknown token identifier 18",
         ));
-        assert_eq!(decoder.decode(&[15, 11, 2]), Ok("éc".to_string()));
+        assert_eq!(decoder.process(&[15, 11, 2]), Ok("éc".to_string()));
 
         // The fallback decoder defers even a complete character until it knows the whole run is valid.
         let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
-        assert_eq!(decoder.decode(&[0xc3]), Ok(String::new()));
-        assert_eq!(decoder.decode(&[0xa9]), Ok(String::new()));
-        assert_eq!(decoder.decode(&[256]), Ok("é ".to_string()));
-        assert_eq!(decoder.decode(&[0xc3, 0xa9, 0xff, 256]), Ok("\u{fffd}\u{fffd}\u{fffd} ".to_string()));
+        assert_eq!(decoder.process(&[0xc3]), Ok(String::new()));
+        assert_eq!(decoder.process(&[0xa9]), Ok(String::new()));
+        assert_eq!(decoder.process(&[256]), Ok("é ".to_string()));
+        assert_eq!(decoder.process(&[0xc3, 0xa9, 0xff, 256]), Ok("\u{fffd}\u{fffd}\u{fffd} ".to_string()));
     }
 
     #[test]
     fn test_hugging_face_token_decoder_finish() {
         let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
-        assert_eq!(decoder.decode(&[10]), Ok(String::new()));
-        assert_eq!(decoder.finish(), Ok("\u{fffd}".to_string()));
+        assert_eq!(decoder.process(&[10]), Ok(String::new()));
+        assert_eq!(decoder.finish(&[]), Ok("\u{fffd}".to_string()));
 
         let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
-        assert_eq!(decoder.decode(&[0xc3, 0xa9]), Ok(String::new()));
-        assert_eq!(decoder.finish(), Ok("é".to_string()));
+        assert_eq!(decoder.process(&[0xc3]), Ok(String::new()));
+        assert_eq!(decoder.finish(&[0xa9]), Ok("é".to_string()));
+
+        // Every byte of an invalid run becomes a separate replacement character.
+        let decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
+        assert_eq!(decoder.finish(&[0xe2, 0x82]), Ok("\u{fffd}\u{fffd}".to_string()));
     }
 
     #[test]

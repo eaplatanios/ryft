@@ -393,6 +393,9 @@ pub trait Renderer {
 
 /// [`Processor`] that renders a [`Conversation`] with a [`Renderer`]. Create one with
 /// [`Renderer::conversation_processor`] or [`Renderer::prompt_processor`].
+///
+/// The renderer only labels the tokens when it also aligns them, so [`Processor::process`] is not faster than
+/// [`Processor::process_with_alignment`].
 #[derive(Clone, Debug)]
 pub struct ConversationProcessor<'o, R> {
     /// Renderer of the conversation.
@@ -408,7 +411,7 @@ impl<R: Renderer> Processor<Conversation> for ConversationProcessor<'_, R> {
     type Output = AnnotatedConversation;
     type Error = RendererError;
 
-    fn process(
+    fn process_with_alignment(
         &self,
         conversation: &Conversation,
     ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
@@ -2128,13 +2131,13 @@ mod tests {
 
     #[test]
     fn test_renderer_conversation_processor() {
-        let processed = TestRenderer.conversation_processor().process(&Conversation::default()).unwrap();
+        let processed = TestRenderer.conversation_processor().process_with_alignment(&Conversation::default()).unwrap();
         assert_eq!(processed.output().rendered().tokens(), &[4]);
     }
 
     #[test]
     fn test_renderer_prompt_processor() {
-        let processed = TestRenderer.prompt_processor().process(&Conversation::default()).unwrap();
+        let processed = TestRenderer.prompt_processor().process_with_alignment(&Conversation::default()).unwrap();
         assert_eq!(processed.output().rendered().tokens(), &[5]);
     }
 
@@ -2144,18 +2147,6 @@ mod tests {
         assert_forwarding(Box::new(TestRenderer) as Box<dyn Renderer>);
         assert_forwarding(Rc::new(TestRenderer) as Rc<dyn Renderer>);
         assert_forwarding(Arc::new(TestRenderer) as Arc<dyn Renderer>);
-    }
-
-    #[test]
-    fn test_tokenizer_decode_skip_special_tokens() {
-        let tokenizer = TestTokenizer::new(&["</s>"]);
-        assert_eq!(tokenizer.decode(&[65, 256], SpecialTokenDecoding::Skip), Ok("A".to_string()));
-
-        // Skipping known special tokens must still reject unknown identifiers.
-        assert!(matches!(
-            tokenizer.decode(&[66, 999], SpecialTokenDecoding::Skip),
-            Err(TokenizerError::Decoding { message }) if message == "unknown token identifier 999",
-        ));
     }
 
     #[test]

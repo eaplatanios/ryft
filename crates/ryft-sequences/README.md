@@ -32,11 +32,12 @@ Its two main modules are:
   and turns the tokens that a model samples back into a message. Each renderer uses a tokenizer for the text in its
   format.
 
-The crate also defines `Processor`, a transformation that returns its output with an `Alignment` between the positions
-of the output and the input. `Processor::then` joins several transformations, such as your own text formatting and
-normalization followed by a tokenizer. The result tells you which of your values each token came from. `Annotations`
-attaches labels to parts of a sequence and finds the corresponding parts of the output. The
-[API documentation](https://docs.rs/ryft-sequences) has an example.
+The crate also defines `Processor`, a transformation that can return its output with an `Alignment` between the
+positions of the output and the input. `Processor::then` joins several transformations, such as your own text formatting
+and normalization followed by a tokenizer. The result of `process_with_alignment` tells you which of your values each
+token came from. `Annotations` attaches labels to parts of a sequence and finds the corresponding parts of the output. A
+`StreamingProcessor` transforms a sequence as its chunks arrive. The [API documentation](https://docs.rs/ryft-sequences)
+has examples.
 
 The crate runs on the host and depends on no other Ryft crate. Add it on its own with `cargo add ryft-sequences` and
 import its types from `ryft_sequences`, or enable the `sequences` feature of `ryft` and import the same types from
@@ -128,8 +129,8 @@ when skipping special tokens, because none of these identifiers is special. Remo
 
 Use `HuggingFaceTokenizer::from_file` for a `tokenizer.json` with a byte level alphabet or Unicode characters with
 byte fallback. The Hugging Face [`tokenizers` crate](https://crates.io/crates/tokenizers) encodes ordinary text. Ryft
-preserves the identifiers in the file, including gaps, and handles added tokens and streams. Load a tokenizer once
-and reuse it across inputs to share its vocabulary, merge tables and encoding cache.
+preserves the identifiers in the file, including gaps, and handles added tokens and streams. Load a tokenizer once and
+reuse it across inputs to share its vocabulary, merge tables and encoding cache.
 
 Use `TekkenTokenizer::from_file` for a `tekken.json` that assigns a rank to each ordinary byte string. Both loaders
 return `TokenizerError::Serialization` if the file is malformed or requires an unsupported feature, such as dropout in
@@ -150,18 +151,22 @@ byte fallback, both `A` and `<0x41>` represent the byte `0x41`. Looking up `b"A"
 
 ### Encoding a Stream
 
-Call `Tokenizer::encoder` once per stream and pass each new chunk of text to `TokenEncoder::encode`. Later text can
-continue a word or complete an added token, so a chunk can yield no tokens. Append the result of `TokenEncoder::finish`
-after the last chunk. Together, the chunks give the same tokens as `Tokenizer::encode` on the complete text.
+Call `Tokenizer::encoder` once per stream and pass each new chunk of text to `process`. Later text can continue a word
+or complete an added token, so a chunk can yield no tokens. Pass the last chunk to `finish`, or an empty one if the
+stream has already ended. Together, the chunks give the same tokens as `Tokenizer::encode` on the complete text.
 
-The encoder returns tokens as soon as later text cannot change them. If a tokenizer does not split text into pieces, or
-if its pattern depends on earlier text, the encoder waits for an added token or the end of the stream instead.
+The encoder returns tokens once it can tell that later text cannot change them. If a byte level tokenizer does not split
+text into pieces, or if its pattern depends on earlier text or has a construct that Ryft cannot analyze (e.g., a
+backreference), the encoder waits for an added token or the end of the stream instead.
 
 ### Decoding a Stream
 
-Call `Tokenizer::decoder` once per stream and pass each new chunk of identifiers to `TokenDecoder::decode`. A character
-can span several tokens, so a chunk can yield no text. Append the result of `TokenDecoder::finish` after the last chunk.
-Together, the chunks give the same text as `Tokenizer::decode` on the complete sequence.
+Call `Tokenizer::decoder` once per stream and pass each new chunk of identifiers to `process`. A character can span
+several tokens, so a chunk can yield no text. Pass the last chunk to `finish` as for an encoder. Together, the chunks
+give the same text as `Tokenizer::decode` on the complete sequence.
+
+The encoder and the decoder both implement `StreamingProcessor`. Use `StreamingProcessor::then` to pass the output for
+each chunk to a step of your own, such as one that filters the decoded text.
 
 ### Tracing Tokens to Text
 

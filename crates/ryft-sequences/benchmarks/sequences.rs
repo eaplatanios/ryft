@@ -25,8 +25,8 @@ use serde_json::json;
 
 use ryft_sequences::{
     AlignmentBuilder, Annotations, Bytes, ContentPart, Conversation, HuggingFaceTokenizer, Inkling2Renderer, JsonValue,
-    Message, Projection, Renderer, Role, SpecialTokenDecoding, SpecialTokenEncoding, TokenEncoder, Tokenizer, Tokens,
-    Tool, ToolCall,
+    Message, Projection, Renderer, Role, SpecialTokenDecoding, SpecialTokenEncoding, StreamingProcessor, Tokenizer,
+    Tokens, Tool, ToolCall,
 };
 
 /// Special tokens that [`Inkling2Renderer`] needs.
@@ -259,9 +259,9 @@ fn main() {
         let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Literal);
         let mut tokens = Vec::new();
         for chunk in text.split_inclusive(' ') {
-            tokens.extend(encoder.encode(chunk).unwrap());
+            tokens.extend(encoder.process(chunk).unwrap());
         }
-        tokens.extend(encoder.finish().unwrap());
+        tokens.extend(encoder.finish("").unwrap());
         tokens
     });
 

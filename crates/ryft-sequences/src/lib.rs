@@ -19,8 +19,9 @@
 //!     which bytes a token came from and which tokens a byte ended up in.
 //!   - [`annotations`] attaches labels to spans and points of a sequence. [`Annotations`] finds the labels
 //!     at a position and projects them through an [`Alignment`].
-//!   - [`processors`] composes transformations. A [`Processor`] returns the transformed sequence with its
-//!     [`Alignment`], and [`Processor::then`] joins the alignments of consecutive processors.
+//!   - [`processors`] composes transformations. A [`Processor`] can return the transformed sequence with its
+//!     [`Alignment`], and [`Processor::then`] joins the alignments of consecutive processors. A [`StreamingProcessor`]
+//!     transforms a sequence as its chunks arrive.
 
 pub mod alignments;
 pub mod annotations;
@@ -30,7 +31,9 @@ pub mod tokenizers;
 
 pub use alignments::{Alignment, AlignmentBuilder, AlignmentError, Projection};
 pub use annotations::{AnnotationError, Annotations, ProjectedAnnotations};
-pub use processors::{CompositionError, Processed, Processor};
+pub use processors::{
+    ComposedProcessor, ComposedStreamingProcessor, CompositionError, Processed, Processor, StreamingProcessor,
+};
 pub use renderers::{
     AnnotatedConversation, ContentPart, Conversation, ConversationProcessor, Gemma4Renderer, Gemma4Template,
     Inkling2Renderer, JsonError, JsonFormat, JsonValue, Message, Messages, Mistral5Renderer, MuseGlimmer1_5Renderer,
@@ -39,7 +42,6 @@ pub use renderers::{
 
 // The path starts with `self` because the external `tokenizers` crate has the same name as the module.
 pub use self::tokenizers::{
-    Bytes, HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, TekkenTokenizer, TokenDecoder,
-    TokenEncoder, TokenId, TokenizationDecodingProcessor, TokenizationEncodingProcessor, Tokenizer, TokenizerError,
-    Tokens,
+    Bytes, HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, TekkenTokenizer, TokenId,
+    TokenizationDecodingProcessor, TokenizationEncodingProcessor, Tokenizer, TokenizerError, Tokens,
 };

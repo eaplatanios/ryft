@@ -6,6 +6,7 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::mem::take;
 use std::ops::Range;
 use std::str::from_utf8;
+use std::sync::Arc;
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use fancy_regex::{Assertion, Error as RegexError, Expr, LookAround, Regex};
@@ -500,8 +501,8 @@ impl SplitPattern {
     /// `expression` reads up to the end of the text, whether it matches or not, the result matches all of that text.
     /// A lookahead reads text without consuming it, so the result either matches the text that it reads or skips it.
     ///
-    /// Returns [`None`] if `expression` depends on the text before its match, which is no longer available when encoding
-    /// resumes after a piece, or if it has any other construct without an equivalent, such as a backreference.
+    /// Returns [`None`] if `expression` depends on the text before its match, which is no longer available when
+    /// encoding resumes after a piece, or if it has any other construct without an equivalent, such as a backreference.
     fn read_past_end(expression: &Expr) -> Option<Expr> {
         let or_end = |expression| Expr::Alt(vec![expression, Expr::Assertion(Assertion::EndText)]);
         Some(match expression {
@@ -514,8 +515,9 @@ impl SplitPattern {
             ),
             Expr::Concat(children) => Expr::Concat(children.iter().map(Self::read_past_end).collect::<Option<_>>()?),
             Expr::Alt(children) => Expr::Alt(children.iter().map(Self::read_past_end).collect::<Option<_>>()?),
-            Expr::Group(child) => Self::read_past_end(child)?,
-            Expr::AtomicGroup(child) => Self::read_past_end(child)?,
+            // Keep the group around an empty expression, or its quantifier would apply to the previous expression.
+            Expr::Group(child) => Expr::Group(Arc::new(Self::read_past_end(child)?)),
+            Expr::AtomicGroup(child) => Expr::Group(Arc::new(Self::read_past_end(child)?)),
             Expr::Repeat { child, lo, hi, greedy } => {
                 Expr::Repeat { child: Box::new(Self::read_past_end(child)?), lo: *lo, hi: *hi, greedy: *greedy }
             }
@@ -788,6 +790,9 @@ mod tests {
             ("(?i:a're)|.", "xA'R", (vec![0..1], 1)),
             ("(a(?>bc)?)|b|c", "ab", (vec![], 0)),
             ("(a(?>bc)?)|b|c", "aba", (vec![0..1, 1..2], 2)),
+            ("a(){2}bc|.", "ab", (vec![], 0)),
+            ("a(?>){2}bc|.", "ab", (vec![], 0)),
+            ("a(?>()()){2}bc|.", "abca", (vec![0..3], 3)),
             ("a*+b|a|", "aac", (vec![0..1, 1..2], 3)),
             ("a*+b|a|", "caa", (vec![0..0], 1)),
         ] {
