@@ -450,15 +450,15 @@ for example.
 
 You may want to train a model on several responses to the same prompt, or on conversations that branch off from one
 another. A `TokenTree` lays out such sequences as a single one that contains the common tokens once. Split each sequence
-into segments, which are runs of tokens with a label, and add them to a `TokenTreeBuilder`. The builder returns the
-existing segment if an earlier sequence starts with the same segments.
+into segments, which are runs of tokens with a label, and add them to a `Tree`. The tree returns the existing node if an
+earlier sequence starts with the same segments. Its nodes can hold values of any type, but a `TokenTree` needs segments.
 
 ### Tree Example
 
 This example joins two responses to a prompt with three tokens. The labels tell the application which tokens to learn.
 
 ```rust
-use ryft::sequences::TokenTreeBuilder;
+use ryft::sequences::{Segment, TokenTree, Tree};
 
 #[derive(PartialEq)]
 enum Label {
@@ -467,14 +467,14 @@ enum Label {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut builder = TokenTreeBuilder::new();
+    let mut tree = Tree::new();
     for response in [vec![20, 21], vec![30]] {
-        let prompt = builder.insert(None, Label::Prompt, vec![10, 11, 12])?;
-        builder.insert(Some(prompt), Label::Response, response)?;
+        let prompt = tree.insert(None, Segment::new(Label::Prompt, vec![10, 11, 12]))?;
+        tree.insert(Some(prompt), Segment::new(Label::Response, response))?;
     }
 
     // The prompt appears once. Both responses continue at position 3, right after the prompt.
-    let tree = builder.build();
+    let tree = TokenTree::new(tree, None);
     assert_eq!(tree.tokens(), [10, 11, 12, 20, 21, 30]);
     assert_eq!(tree.positions(), [0, 1, 2, 3, 4, 3]);
 
@@ -500,12 +500,12 @@ Pass `positions` to the model and let the token at index `q` attend to the token
 subtree of the block that contains `p` also contains `q`. The token 30 then sees the prompt and itself but neither 20
 nor 21, although they come before it in the layout. The model computes the same outputs as for each sequence on its own.
 
-Change the second response to `vec![20, 31]` and the tree contains the token 20 twice, because the builder compares
+Change the second response to `vec![20, 31]` and the tree contains the token 20 twice, because `insert` compares
 whole segments. Split a response into smaller segments if you expect its parts to repeat.
 
-`TokenTreeBuilder::with_maximum_length` limits the number of tokens. A segment that does not fit is left out together
-with everything that continues it, and `TokenTree::is_truncated` reports that this happened. With a limit of 5 tokens,
-the tree above keeps the prompt and the first response. With a limit of 4, it keeps the prompt and the second one.
+The second argument of `TokenTree::new` limits the number of tokens. A segment that does not fit is left out together
+with everything that continues it, and `TokenTree::is_truncated` reports that this happened. With `Some(5)`, the tree
+above keeps the prompt and the first response. With `Some(4)`, it keeps the prompt and the second one.
 
 #### License
 

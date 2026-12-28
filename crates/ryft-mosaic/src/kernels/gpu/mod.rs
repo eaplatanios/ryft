@@ -1132,7 +1132,7 @@ impl Compiler {
                 });
                 launch
                     .map_or_else(
-                        || lowering::validation::ordinary_launch(kernel, options).map(|inferred| inferred.launch()),
+                        || lowering::validation::OrdinaryLaunch::new(kernel, options).map(|inferred| inferred.launch()),
                         Ok,
                     )
                     .and_then(|launch| target.validate_wgmma(launch, schedule, None))

@@ -135,8 +135,8 @@ impl Plan {
     ///
     ///   1. [`ProductSchedule::SplitProducts`], [`ProductSchedule::WholeProducts`] and [`ProductSchedule::SingleBlock`]
     ///      if a loop contains tensor memory products. The first two need at least five products.
-    ///   2. The ordinary launch of [`ordinary_launch`], or the pinned launch if there is one.
-    ///   3. The alternative launch of [`ordinary_launch`], if it has one and there is no pin.
+    ///   2. The ordinary launch of [`OrdinaryLaunch::new`], or the pinned launch if there is one.
+    ///   3. The alternative launch of [`OrdinaryLaunch::new`], if it has one and there is no pin.
     ///
     /// Kernels with a peer protocol use only the second step. A pin is a launch required by the options or by an
     /// explicit schedule. It excludes every candidate with different dimensions.
@@ -219,7 +219,7 @@ impl Plan {
             }
         }
 
-        let OrdinaryLaunch { launch: ordinary, products, alternative } = ordinary_launch(kernel, options)?;
+        let OrdinaryLaunch { launch: ordinary, products, alternative } = OrdinaryLaunch::new(kernel, options)?;
         let mut ordinary = pin.unwrap_or(ordinary);
 
         // A second warpgroup can store the previous program's output. First plan the ordinary computation with its own
@@ -4262,7 +4262,7 @@ fn checked_work(work: usize, additional: usize, maximum: usize) -> Result<usize,
     })
 }
 
-/// Dimensions that [`ordinary_launch`] infers for a kernel without a product schedule.
+/// Dimensions that [`Self::new`] infers for a kernel without a product schedule.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OrdinaryLaunch {
     /// Launch to plan first.
@@ -4277,174 +4277,176 @@ pub(crate) struct OrdinaryLaunch {
 }
 
 impl OrdinaryLaunch {
+    /// Infers the ordinary launch and counts managed products outside the entry region.
+    ///
+    /// Portable warp products can use one warp per output fragment. Pointwise kernels can spread a window over up to
+    /// four warps. WGMMA and tensor memory use four. Only 256-row matrices require a second block. Scale allocations
+    /// alone cannot establish this requirement because right scales have one row per output column. When the first
+    /// launch can fail a placement or capacity check, the result suggests an alternative. The ordinary planner checks
+    /// the compatibility of every allocation and instruction for both launches.
+    pub(crate) fn new<Extension: GpuExtension>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        options: &Options,
+    ) -> Result<Self, Error> {
+        let body = kernel.definition().body();
+        let entry = body.entry_region_ref();
+        let managed = options.mma() == Some(Mma::Tmem);
+        let mut threads = if options.mma() == Some(Mma::Wgmma) { 128 } else { 32 };
+        let mut blocks = 1;
+        let mut products = 0;
+        let mut can_split = false;
+        let mut fragments = 0;
+        let mut loads_rows_or_pixels = false;
+
+        for (id, instruction) in entry.instructions_in_closure() {
+            let product = match instruction.operation() {
+                KernelOperation::TileLoad(load) => {
+                    loads_rows_or_pixels |= matches!(load.block_shape(), [1, _] | [_, _, _, ..]);
+                    continue;
+                }
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_))) if managed => true,
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_)))
+                    if options.mma() == Some(Mma::Warp) =>
+                {
+                    let region = body.region_ref(id.region())?;
+                    if let Some(shape) = array_type(region, instruction.outputs()[0]).static_shape()
+                        && let [rows, columns] = shape.dimensions()
+                    {
+                        fragments = fragments.max(rows.div_ceil(16).saturating_mul(columns / 8));
+                    }
+                    continue;
+                }
+                KernelOperation::Extension(extension) => {
+                    let operation = extension.operation();
+                    match operation {
+                        GpuOperation::Tmem(access) => {
+                            if let TmemOperation::Allocate { rows: 128, columns, .. } = access.operation() {
+                                can_split |= columns.is_multiple_of(32);
+                            } else if let TmemOperation::Allocate { rows: 256, .. }
+                            | TmemOperation::AllocateInput { rows: 256, .. }
+                            | TmemOperation::AllocateSparseMetadata { rows: 256, .. } = access.operation()
+                            {
+                                blocks = 2;
+                            }
+                            false
+                        }
+                        GpuOperation::Wgmma { .. } => false,
+                        GpuOperation::BlockScaledMatmul => {
+                            let region = body.region_ref(id.region())?;
+                            let left = region.atoms()[instruction.inputs()[0].index()].r#type();
+                            if left.as_array_type()?.dimension(0).value() == Some(256) {
+                                blocks = 2;
+                            }
+                            managed
+                        }
+                        GpuOperation::Quantization(_)
+                        | GpuOperation::Atomic(_)
+                        | GpuOperation::Trace { .. }
+                        | GpuOperation::Native(_)
+                        | GpuOperation::Swizzle { .. }
+                        | GpuOperation::WarpMma
+                        | GpuOperation::Nvfp4 { .. }
+                        | GpuOperation::Nvfp4Sparse { .. }
+                        | GpuOperation::Exchange(_) => continue,
+                    }
+                }
+                KernelOperation::Portable(_)
+                | KernelOperation::Call(_)
+                | KernelOperation::Scratch(_)
+                | KernelOperation::TileStore(_)
+                | KernelOperation::AsyncCopy(_)
+                | KernelOperation::Wait(_)
+                | KernelOperation::MaskedLoad(_)
+                | KernelOperation::MaskedStore(_)
+                | KernelOperation::MaskedSwap(_)
+                | KernelOperation::MaskedAtomicAddUpdate(_)
+                | KernelOperation::WindowMask(_) => continue,
+            };
+
+            threads = 128;
+            products += usize::from(product && id.region() != entry.id());
+        }
+
+        // Keep explicit participants and pinned launches on their own paths.
+        if threads == 32
+            && !options.has_peers()
+            && options.launch().is_none()
+            && matches!(options.loop_schedule(), LoopSchedule::Auto)
+        {
+            // The largest product determines how many warps can work independently. Limit the block to 16 warps to
+            // leave room for 128 registers per thread on devices with 65,536 registers per multiprocessor.
+            if fragments > 1 {
+                return Ok(Self {
+                    launch: Launch::new(32 * fragments.min(16) as u32)?,
+                    products,
+                    alternative: Some(Launch::new(32)?),
+                });
+            }
+
+            // Assign one thread per output element up to a warpgroup. Use the per-program window, since a larger grid
+            // creates more independent blocks.
+            let mut elements = 0;
+            let mut compute = false;
+            for instruction in entry.instructions() {
+                match instruction.operation() {
+                    KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_)) => {
+                        let output = array_type(entry, instruction.inputs()[1]);
+                        elements = elements.max(output.element_count()?.unwrap_or_default());
+                    }
+                    KernelOperation::Portable(ArrayIrOperation::Array(operation))
+                        if arrays::is_pointwise(operation) =>
+                    {
+                        compute = true;
+                    }
+                    KernelOperation::TileLoad(_) => compute = true,
+                    // Image and gather coordinates can involve several bounds. The final concatenation of the rows
+                    // still leaves each thread free to process one element of the destination.
+                    KernelOperation::Portable(
+                        ArrayIrOperation::Dimension(_)
+                        | ArrayIrOperation::Concatenate(_)
+                        | ArrayIrOperation::Array(ArrayOperation::Concatenate(_)),
+                    ) if loads_rows_or_pixels && options.tma() => {}
+                    KernelOperation::Extension(operation)
+                        if matches!(operation.operation(), GpuOperation::Trace { .. }) => {}
+                    KernelOperation::Portable(
+                        ArrayIrOperation::ReferenceRead(_)
+                        | ArrayIrOperation::Dimension(DimensionOperation::Constant(_))
+                        | ArrayIrOperation::DimensionFromScalar(_)
+                        | ArrayIrOperation::Iota(_)
+                        | ArrayIrOperation::Array(
+                            ArrayOperation::Broadcast(_)
+                            | ArrayOperation::Constant(_)
+                            | ArrayOperation::Iota(_)
+                            | ArrayOperation::Reshape(_)
+                            | ArrayOperation::Zero(_),
+                        ),
+                    ) => {}
+                    _ => {
+                        compute = false;
+                        break;
+                    }
+                }
+            }
+            if compute {
+                threads = (elements.clamp(32, 128) as u32).next_power_of_two();
+            }
+        }
+
+        // Register redistribution assigns limits to two complete warpgroups.
+        if options.loop_schedule().ordinary_choices().and_then(OrdinaryChoices::register_limits).is_some() {
+            threads = 256;
+        }
+
+        let launch = Launch::new(threads)?.with_blocks_per_cluster(blocks)?;
+        let alternative =
+            if can_split && threads == 128 && blocks == 1 { Some(launch.with_blocks_per_cluster(2)?) } else { None };
+        Ok(Self { launch, products, alternative })
+    }
+
     /// Returns the launch to plan first.
     pub(crate) fn launch(&self) -> Launch {
         self.launch
     }
-}
-
-/// Infers the ordinary launch and counts managed products outside the entry region.
-///
-/// Portable warp products can use one warp per output fragment. Pointwise kernels can spread a window over
-/// up to four warps. WGMMA and tensor memory use four. Only 256-row matrices require a second block. Scale
-/// allocations alone cannot establish this requirement because right scales have one row per output column.
-/// When the first launch can fail a placement or capacity check, the result suggests an alternative.
-/// The ordinary planner checks the compatibility of every allocation and instruction for both launches.
-pub(crate) fn ordinary_launch<Extension: GpuExtension>(
-    kernel: &VerifiedKernel<'_, Extension>,
-    options: &Options,
-) -> Result<OrdinaryLaunch, Error> {
-    let body = kernel.definition().body();
-    let entry = body.entry_region_ref();
-    let managed = options.mma() == Some(Mma::Tmem);
-    let mut threads = if options.mma() == Some(Mma::Wgmma) { 128 } else { 32 };
-    let mut blocks = 1;
-    let mut products = 0;
-    let mut can_split = false;
-    let mut fragments = 0;
-    let mut loads_rows_or_pixels = false;
-
-    for (id, instruction) in entry.instructions_in_closure() {
-        let product = match instruction.operation() {
-            KernelOperation::TileLoad(load) => {
-                loads_rows_or_pixels |= matches!(load.block_shape(), [1, _] | [_, _, _, ..]);
-                continue;
-            }
-            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_))) if managed => true,
-            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_)))
-                if options.mma() == Some(Mma::Warp) =>
-            {
-                let region = body.region_ref(id.region())?;
-                if let Some(shape) = array_type(region, instruction.outputs()[0]).static_shape()
-                    && let [rows, columns] = shape.dimensions()
-                {
-                    fragments = fragments.max(rows.div_ceil(16).saturating_mul(columns / 8));
-                }
-                continue;
-            }
-            KernelOperation::Extension(extension) => {
-                let operation = extension.operation();
-                match operation {
-                    GpuOperation::Tmem(access) => {
-                        if let TmemOperation::Allocate { rows: 128, columns, .. } = access.operation() {
-                            can_split |= columns.is_multiple_of(32);
-                        } else if let TmemOperation::Allocate { rows: 256, .. }
-                        | TmemOperation::AllocateInput { rows: 256, .. }
-                        | TmemOperation::AllocateSparseMetadata { rows: 256, .. } = access.operation()
-                        {
-                            blocks = 2;
-                        }
-                        false
-                    }
-                    GpuOperation::Wgmma { .. } => false,
-                    GpuOperation::BlockScaledMatmul => {
-                        let region = body.region_ref(id.region())?;
-                        let left = region.atoms()[instruction.inputs()[0].index()].r#type();
-                        if left.as_array_type()?.dimension(0).value() == Some(256) {
-                            blocks = 2;
-                        }
-                        managed
-                    }
-                    GpuOperation::Quantization(_)
-                    | GpuOperation::Atomic(_)
-                    | GpuOperation::Trace { .. }
-                    | GpuOperation::Native(_)
-                    | GpuOperation::Swizzle { .. }
-                    | GpuOperation::WarpMma
-                    | GpuOperation::Nvfp4 { .. }
-                    | GpuOperation::Nvfp4Sparse { .. }
-                    | GpuOperation::Exchange(_) => continue,
-                }
-            }
-            KernelOperation::Portable(_)
-            | KernelOperation::Call(_)
-            | KernelOperation::Scratch(_)
-            | KernelOperation::TileStore(_)
-            | KernelOperation::AsyncCopy(_)
-            | KernelOperation::Wait(_)
-            | KernelOperation::MaskedLoad(_)
-            | KernelOperation::MaskedStore(_)
-            | KernelOperation::MaskedSwap(_)
-            | KernelOperation::MaskedAtomicAddUpdate(_)
-            | KernelOperation::WindowMask(_) => continue,
-        };
-
-        threads = 128;
-        products += usize::from(product && id.region() != entry.id());
-    }
-
-    // Keep explicit participants and pinned launches on their own paths.
-    if threads == 32
-        && !options.has_peers()
-        && options.launch().is_none()
-        && matches!(options.loop_schedule(), LoopSchedule::Auto)
-    {
-        // The largest product determines how many warps can work independently. Limit the block to 16 warps
-        // to leave room for 128 registers per thread on devices with 65,536 registers per multiprocessor.
-        if fragments > 1 {
-            return Ok(OrdinaryLaunch {
-                launch: Launch::new(32 * fragments.min(16) as u32)?,
-                products,
-                alternative: Some(Launch::new(32)?),
-            });
-        }
-
-        // Assign one thread per output element up to a warpgroup. Use the per-program window, since a larger
-        // grid creates more independent blocks.
-        let mut elements = 0;
-        let mut compute = false;
-        for instruction in entry.instructions() {
-            match instruction.operation() {
-                KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_)) => {
-                    let output = array_type(entry, instruction.inputs()[1]);
-                    elements = elements.max(output.element_count()?.unwrap_or_default());
-                }
-                KernelOperation::Portable(ArrayIrOperation::Array(operation)) if arrays::is_pointwise(operation) => {
-                    compute = true;
-                }
-                KernelOperation::TileLoad(_) => compute = true,
-                // Image and gather coordinates can involve several bounds. The final concatenation of the
-                // rows still leaves each thread free to process one element of the destination.
-                KernelOperation::Portable(
-                    ArrayIrOperation::Dimension(_)
-                    | ArrayIrOperation::Concatenate(_)
-                    | ArrayIrOperation::Array(ArrayOperation::Concatenate(_)),
-                ) if loads_rows_or_pixels && options.tma() => {}
-                KernelOperation::Extension(operation)
-                    if matches!(operation.operation(), GpuOperation::Trace { .. }) => {}
-                KernelOperation::Portable(
-                    ArrayIrOperation::ReferenceRead(_)
-                    | ArrayIrOperation::Dimension(DimensionOperation::Constant(_))
-                    | ArrayIrOperation::DimensionFromScalar(_)
-                    | ArrayIrOperation::Iota(_)
-                    | ArrayIrOperation::Array(
-                        ArrayOperation::Broadcast(_)
-                        | ArrayOperation::Constant(_)
-                        | ArrayOperation::Iota(_)
-                        | ArrayOperation::Reshape(_)
-                        | ArrayOperation::Zero(_),
-                    ),
-                ) => {}
-                _ => {
-                    compute = false;
-                    break;
-                }
-            }
-        }
-        if compute {
-            threads = (elements.clamp(32, 128) as u32).next_power_of_two();
-        }
-    }
-
-    // Register redistribution assigns limits to two complete warpgroups.
-    if options.loop_schedule().ordinary_choices().and_then(OrdinaryChoices::register_limits).is_some() {
-        threads = 256;
-    }
-
-    let launch = Launch::new(threads)?.with_blocks_per_cluster(blocks)?;
-    let alternative =
-        if can_split && threads == 128 && blocks == 1 { Some(launch.with_blocks_per_cluster(2)?) } else { None };
-    Ok(OrdinaryLaunch { launch, products, alternative })
 }
 
 #[cfg(test)]
@@ -5198,7 +5200,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ordinary_launch() {
+    fn test_ordinary_launch_new() {
         let warp = Launch::new(32).unwrap();
         let warpgroup = Launch::new(128).unwrap();
         let target = Target::new(9, 0).unwrap().with_maximum_shared_memory_bytes(96 * 1024).unwrap();
@@ -5244,12 +5246,12 @@ mod tests {
         let definition = product_loops::<128>();
         let kernel = definition.verify().unwrap();
         assert_eq!(
-            ordinary_launch(&kernel, &options).unwrap(),
+            OrdinaryLaunch::new(&kernel, &options).unwrap(),
             OrdinaryLaunch { launch: warp, products: 0, alternative: None }
         );
         let ordinary = options.with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Ordinary);
         assert_eq!(
-            ordinary_launch(&kernel, &ordinary).unwrap(),
+            OrdinaryLaunch::new(&kernel, &ordinary).unwrap(),
             OrdinaryLaunch { launch: warpgroup, products: 2, alternative: None }
         );
 
@@ -5289,7 +5291,7 @@ mod tests {
         let options = Options::default().with_mma(Mma::Warp);
         let schedule = KernelSchedule::new();
         let wide = Launch::new(64).unwrap();
-        assert_eq!(ordinary_launch(&kernel, &options).unwrap().launch, wide);
+        assert_eq!(OrdinaryLaunch::new(&kernel, &options).unwrap().launch, wide);
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
         assert_eq!(plan.launch, Launch::new(32).unwrap());
 
