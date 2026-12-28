@@ -138,17 +138,18 @@ use ryft_kernels::{KernelExtension, KernelOperation, KernelParameterAccess, Veri
 use ryft_mlir::DetachedBlock;
 use ryft_mlir::dialects::arith;
 
+use crate::kernels::gpu::lowering::allocations::tmem_operation;
 use crate::kernels::gpu::lowering::epilogue::{Epilogue, Initializer};
 use crate::kernels::gpu::lowering::mma::MAX_DESCRIPTOR_STRIDE;
 use crate::kernels::gpu::lowering::pipeline::swizzle_columns;
 use crate::kernels::gpu::lowering::scaled::ScaleLayout;
 use crate::kernels::gpu::lowering::tmem::{RowOperation, ScaleCopy, Tmem, Transport};
-use crate::kernels::gpu::lowering::validation::{atom_use_counts, read_only, tmem_operation};
+use crate::kernels::gpu::lowering::validation::{atom_use_counts, read_only};
 use crate::kernels::gpu::lowering::{
     Buffer, IndependentArray, KernelValue, Lowered, Lowering, MatrixPlan, Plan, Reference, ScalarView, Storage, append,
     arrays, shape, tmem,
 };
-use crate::kernels::gpu::operations::GpuOperation;
+use crate::kernels::gpu::operations::{GpuExtension, GpuOperation};
 use crate::kernels::gpu::quantization::QuantizationOperation;
 use crate::kernels::gpu::scheduling::single_block::{SingleBlockLayout, SingleBlockOrder};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
@@ -1344,7 +1345,7 @@ impl MatrixPlan {
     /// Returns `None` if the kernel has explicit allocations, the loop does not match or its columns exceed the budget.
     /// The caller then lowers the kernel without a product pipeline. This function does not check everything a pipeline
     /// needs. The copy pipeline checks the staged tiles and the row planner checks the intervening operations.
-    pub(super) fn pair<Extension: KernelExtension + Into<GpuOperation>>(
+    pub(super) fn pair<Extension: GpuExtension>(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
         id: InstructionId,
@@ -1378,7 +1379,7 @@ impl MatrixPlan {
         let mut encoding = None;
         for instruction in body.instructions() {
             match instruction.operation() {
-                KernelOperation::Extension(extension) if scaled => match extension.clone().into() {
+                KernelOperation::Extension(extension) if scaled => match extension.operation() {
                     GpuOperation::BlockScaledMatmul => {}
                     GpuOperation::Quantization(QuantizationOperation::Mxfp8Quantize) if encoding.is_none() => {
                         encoding = Some(instruction);
@@ -2248,7 +2249,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     /// The caller must hold the allocations until the block has finished its last program. The barrier between two
     /// programs joins the last readers of one program before the next one overwrites the columns.
-    pub(super) fn allocate_launch_tmem<Extension: KernelExtension + Into<GpuOperation>>(
+    pub(super) fn allocate_launch_tmem<Extension: GpuExtension>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         plan: &Plan,
@@ -2857,7 +2858,7 @@ mod tests {
             let mut allocations = Vec::new();
             for &columns in fixed {
                 let allocate = TmemOperation::Allocate { rows: 128, columns, data_type: DataType::F32 };
-                allocations.push(context.bind(Extension(GpuOperation::Tmem(allocate)), vec![], &[])?.remove(0));
+                allocations.push(context.bind(Extension(GpuOperation::Tmem(allocate.into())), vec![], &[])?.remove(0));
             }
 
             let (output, inputs) = references.split_last().unwrap();
@@ -2866,7 +2867,7 @@ mod tests {
             output.write(&result[0])?;
 
             for allocation in allocations {
-                context.bind(Extension(GpuOperation::Tmem(TmemOperation::Release)), vec![], &[allocation])?;
+                context.bind(Extension(GpuOperation::Tmem(TmemOperation::Release.into())), vec![], &[allocation])?;
             }
             Ok(())
         })

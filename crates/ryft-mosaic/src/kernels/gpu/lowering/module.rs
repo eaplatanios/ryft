@@ -62,7 +62,7 @@
 //! descriptors into the launch before outlining, so the kernel can capture the underlying buffer pointers.
 
 use ryft_core::{ArrayType, DataType};
-use ryft_kernels::{GridExecution, KernelExtension, VerifiedKernel};
+use ryft_kernels::{GridExecution, VerifiedKernel};
 use ryft_mlir::dialects::gpu::{Dim3, LaunchProperties};
 use ryft_mlir::dialects::llvm::Linkage;
 use ryft_mlir::dialects::mosaic::gpu::{mosaic_gpu_serde_pass_manager, mosaic_gpu_serde_version};
@@ -77,7 +77,8 @@ use crate::kernels::gpu::lowering::memory::validate_tma_type;
 use crate::kernels::gpu::lowering::pipeline::panel_columns;
 use crate::kernels::gpu::lowering::validation::validate_array;
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, Participants, Plan, SharedMemory, append};
-use crate::kernels::gpu::operations::GpuOperation;
+use crate::kernels::gpu::operations::GpuExtension;
+use crate::kernels::gpu::synchronization::StoreAction;
 use crate::kernels::gpu::{Error, Launch, Target};
 
 /// Size in bytes of one CUDA tensor map (i.e., one TMA descriptor) passed by value to the outlined kernel. The
@@ -662,7 +663,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Decodes the logical program assigned to one block or pair of blocks.
-    pub(super) fn program<Extension: KernelExtension + Into<GpuOperation>>(
+    pub(super) fn program<Extension: GpuExtension>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -670,6 +671,8 @@ impl<'c, 't> Lowering<'c, 't> {
         globals: &[KernelValue<'c, 't>],
         mut remaining: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
+        self.record_store(StoreAction::BeginProgram);
+
         let location = self.location;
         if let Some((count, width)) = plan.channel_groups {
             let count = self.index(block, count)?;
@@ -1150,18 +1153,22 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Layout, StridedLayout, TiledLayout};
+    use ryft_core::{InstructionId, Layout, StridedLayout, TiledLayout, ValueId};
     use ryft_kernels::{
         Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelCompilerConfiguration, KernelDefinition,
-        KernelSchedule, KernelSetting,
+        KernelParameter, KernelParameterAccess, KernelSchedule, KernelSetting,
     };
-    use ryft_mlir::BlockArgumentRef;
     use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
     use ryft_mlir::dialects::nvgpu;
+    use ryft_mlir::{BlockArgumentRef, Region};
 
-    use crate::kernels::gpu::lowering::module;
-    use crate::kernels::gpu::lowering::tests::{assert_serializes, deserialize, integer_constant, producer};
+    use crate::kernels::gpu::lowering::pipeline::MatrixCopy;
+    use crate::kernels::gpu::lowering::tests::{
+        assert_serializes, deserialize, evaluate, integer_constant, lowering, producer,
+    };
+    use crate::kernels::gpu::lowering::{Buffer, DeferredStore, Reference, Storage, module};
     use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, Schedule};
+    use crate::kernels::gpu::synchronization::StoreSynchronization;
     use crate::kernels::gpu::tests::{copy_definition, named_operations, operations};
     use crate::kernels::gpu::{Compiler, DEFAULT_SHARED_MEMORY_BYTES, Options};
 
@@ -1426,6 +1433,75 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_persistent_grid() {
+        let context = Context::new();
+        let location = context.unknown_location();
+        let index = context.index_type().as_ref();
+        let word = context.signless_integer_type(32).as_ref();
+        let mut block = context.block(&[(index, location), (index, location), (word, location), (index, location)]);
+        let [worker, stride, phase, empty] = [0, 1, 2, 3].map(|i| block.argument(i).unwrap().as_ref());
+
+        let array = ArrayType::new_static(DataType::BF16, [128, 64]);
+        let parameter = KernelParameter::whole_array(array.clone(), KernelParameterAccess::ReadOnly).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
+        let entry = definition.body().entry_region_ref();
+        let owner = ValueId::new(entry.id(), entry.input_ids()[0]);
+        let mut lowering = lowering(&context, worker, stride);
+        lowering.deferred_store = Some(DeferredStore {
+            owner,
+            slab: MatrixCopy::entry(&definition.verify().unwrap(), owner).unwrap(),
+            slots: empty,
+            destination: Reference {
+                static_transform: None,
+                predicate: None,
+                buffer: Buffer { owner, storage: Storage::Global(empty), r#type: array },
+                shape: vec![128, 64],
+                offset: empty,
+                strides: vec![64, 1],
+                valid_extents: vec![empty; 2],
+            },
+            empty,
+            offset: empty,
+            phase,
+            synchronization: StoreSynchronization::new(InstructionId::new(entry.id(), 0), false),
+        });
+
+        // Each program sees the phase and offset of its iteration and leaves the offset of its own output behind.
+        let mut state = None;
+        lowering
+            .persistent_grid(&mut block, worker, 7, stride, |lowering, _, program| {
+                let store = lowering.deferred_store.as_mut().unwrap();
+                state = Some([program, store.phase, store.offset]);
+                store.offset = program;
+                Ok(())
+            })
+            .unwrap();
+        let programs = block.operations().unwrap().last().unwrap().unwrap();
+        assert_eq!(programs.name().as_str(), Ok("scf.for"));
+        let body = programs.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let arguments = [0, 1, 2].map(|i| body.argument(i).unwrap().as_ref());
+        assert_eq!(state, Some(arguments));
+
+        // A worker without programs returns the initial state, whose offset says that there is nothing to store.
+        assert_eq!(programs.operand_value(0).unwrap(), worker);
+        assert_eq!(integer_constant(programs.operand_value(1).unwrap()), 7);
+        assert_eq!([2, 3, 4].map(|i| programs.operand_value(i).unwrap()), [stride, phase, empty]);
+
+        // Every program passes on the other phase and its own offset, so one program already flips the phase.
+        let next = body.operations().unwrap().last().unwrap().unwrap();
+        assert_eq!(next.name().as_str(), Ok("scf.yield"));
+        for phase in [0, 1] {
+            assert_eq!(evaluate(next.operand_value(0).unwrap(), vec![(arguments[1], phase)]), 1 - phase);
+        }
+        assert_eq!(next.operand_value(1).unwrap(), arguments[0]);
+
+        // The final drain uses the state after the last program.
+        let store = lowering.deferred_store.as_ref().unwrap();
+        assert_eq!([store.phase, store.offset], [0, 1].map(|i| programs.result(i).unwrap().as_ref()));
+    }
+
+    #[test]
     fn test_lowering_dynamic_grid() {
         let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::sequential(3), GridAxis::parallel(4)]).unwrap();
         let definition: KernelDefinition =
@@ -1444,7 +1520,9 @@ mod tests {
         );
 
         let context = Context::new();
-        let (module, _, _, bytes, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let lowered = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let bytes = lowered.shared_memory_bytes();
+        let module = lowered.into_module();
         assert_eq!(bytes, 24);
         let [request] = named_operations(&module, "nvvm.clusterlaunchcontrol.try.cancel");
         assert!(request.attribute("multicast").unwrap().is_none());
@@ -1555,6 +1633,7 @@ mod tests {
             Target::new(10, 3).unwrap().with_ptx_version(8, 7),
             Target::new(10, 7).unwrap().with_ptx_version(9, 3),
             Target::new(11, 0).unwrap().with_ptx_version(8, 8),
+            Target::new(12, 1).unwrap().with_ptx_version(8, 7),
             Target::new(12, 9).unwrap(),
         ] {
             assert!(matches!(

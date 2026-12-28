@@ -51,10 +51,10 @@ use ryft_core::{
 use ryft_kernels::{KernelExtension, KernelOperation};
 
 use crate::kernels::gpu::lowering::MatrixPlan;
+use crate::kernels::gpu::lowering::allocations::tmem_operation;
 use crate::kernels::gpu::lowering::mma::MAX_DESCRIPTOR_STRIDE;
 use crate::kernels::gpu::lowering::pipeline::{panel_columns, swizzle_columns};
-use crate::kernels::gpu::lowering::validation::tmem_operation;
-use crate::kernels::gpu::operations::GpuOperation;
+use crate::kernels::gpu::operations::GpuExtension;
 use crate::kernels::gpu::tmem::TmemOperation;
 
 #[cfg(doc)]
@@ -319,7 +319,7 @@ pub(super) fn transpose_input<Extension: KernelExtension>(
 ///   - `depths`: Number of deferred operations behind each atom, where zero requires storage. When an ordinary product
 ///     reads its tile directly, the function gives storage to the tile alone and defers the shape changes after it. It
 ///     does the same for a plain tile whose only transpose becomes a view.
-pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
+pub(super) fn plan_tiles<Extension: GpuExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     uses: &[usize],
     matrix: &mut MatrixPlan,
@@ -498,7 +498,7 @@ mod tests {
     use crate::kernels::gpu::lowering::Plan;
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, producer};
     use crate::kernels::gpu::tests::operations;
-    use crate::kernels::gpu::{Compiler, Launch, Mma, Options, Target};
+    use crate::kernels::gpu::{Compiler, GpuOperation, Launch, Mma, Options, Target};
 
     use super::*;
 

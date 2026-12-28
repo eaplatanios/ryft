@@ -113,7 +113,7 @@ impl Plan {
                     report = stream.report(self.shared_memory.offsets[slot], report);
                 }
 
-                if self.pipeline_stages() > 0 || !self.transfers.loads.is_empty() {
+                if self.pipeline_stages() > 0 || !self.transfers.loads().is_empty() {
                     // An image or gather transfer can fall back even if another copy still uses TMA.
                     // Two identical ring layouts can leave different gaps for the other live buffers. Include their
                     // resolved locations too, in storage order, so tuning trials distinguish the generated addresses.
@@ -261,12 +261,12 @@ mod tests {
 
     use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, ProductSchedule, Schedule};
     use crate::kernels::gpu::tests::{copy_definition, projection_definition};
-    use crate::kernels::gpu::{GpuOperation, Launch, Mma, Options, Target};
+    use crate::kernels::gpu::{GpuExtension, Launch, Mma, Options, Target};
 
     use super::*;
 
     /// Plans `kernel` and returns the settings that the plan records in a report without other settings.
-    fn settings<Extension: KernelExtension + Into<GpuOperation>>(
+    fn settings<Extension: GpuExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
         target: &Target,
         options: &Options,

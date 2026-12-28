@@ -26,29 +26,54 @@ use crate::kernels::gpu::{Error, Target};
 #[derive(Default)]
 pub(super) struct Transfers {
     /// Native transfer that produces each result, either an image window or a concatenation of gathered rows.
-    pub(super) loads: BTreeMap<ValueId, Transfer>,
+    loads: BTreeMap<ValueId, Transfer>,
 
     /// Row loads that a gather subsumes, so they need neither storage nor a copy of their own.
-    pub(super) rows: HashSet<ValueId>,
+    rows: HashSet<ValueId>,
+
+    /// Instruction whose scratch storage holds the transaction barrier that all transfers share, or `None` if there are
+    /// no transfers.
+    barrier: Option<InstructionId>,
+}
+
+impl Transfers {
+    /// Returns the native transfer that produces each result.
+    pub(super) fn loads(&self) -> &BTreeMap<ValueId, Transfer> {
+        &self.loads
+    }
+
+    /// Returns the results of the row loads that a gather subsumes.
+    pub(super) fn rows(&self) -> &HashSet<ValueId> {
+        &self.rows
+    }
 }
 
 /// A tensor map window and the coordinates of its origin in logical axis order. For a gather the last
 /// coordinate is the common column and the preceding coordinates select one row each.
 pub(super) struct Transfer {
     /// Position of the read-only kernel parameter that the transfer reads.
-    pub(super) parameter: usize,
+    parameter: usize,
 
     /// Kind and extents of the window, which select the tensor map descriptor.
-    pub(super) window: TmaWindow,
+    window: TmaWindow,
 
     /// Run-time coordinates of the origin of the window.
     indices: Vec<AtomId>,
 
     /// Shape of the whole parameter, used to keep masked coordinates out of bounds.
     shape: Vec<usize>,
+}
 
-    /// Instruction whose scratch storage holds the transaction barrier of the transfer.
-    barrier: InstructionId,
+impl Transfer {
+    /// Returns the position of the read-only kernel parameter that the transfer reads.
+    pub(super) fn parameter(&self) -> usize {
+        self.parameter
+    }
+
+    /// Returns the kind and extents of the window.
+    pub(super) fn window(&self) -> TmaWindow {
+        self.window
+    }
 }
 
 impl Plan {
@@ -65,6 +90,10 @@ impl Plan {
 
     /// Tries the native layout before charging the ordinary row buffers against the budget. Only a flat entry
     /// with no other scratch can renumber its buffers. Reserve the descriptor of a pending bulk reduction too.
+    ///
+    /// On success, this function records the final shared memory layout and returns `true`, and the caller skips the
+    /// rest of its layout step. That step also records the slots of pair barriers, grid claims, streams and copy
+    /// pipelines, so this function must reject every plan whose `buffers` contain anything besides [`Self::storage`].
     pub(super) fn plan_transfers<Extension: KernelExtension>(
         &mut self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -149,7 +178,6 @@ impl Plan {
 
         let mut transfers = Transfers::default();
         let mut images = Vec::new();
-        let mut barrier = None;
         let mut first_row = 0;
         for (index, instruction) in instructions.iter().enumerate() {
             if transfers.loads.len() >= capacity {
@@ -238,9 +266,9 @@ impl Plan {
                 _ => continue,
             };
 
-            let barrier = *barrier.get_or_insert(InstructionId::new(entry.id(), index));
+            transfers.barrier.get_or_insert(InstructionId::new(entry.id(), index));
             let owner = ValueId::new(entry.id(), *output);
-            let transfer = Transfer { parameter, window, indices, shape, barrier };
+            let transfer = Transfer { parameter, window, indices, shape };
             if matches!(window, TmaWindow::Image(_)) {
                 if images.len() < capacity {
                     images.push((owner, transfer));
@@ -252,7 +280,7 @@ impl Plan {
 
         // A gather replaces the storage of its rows. Give it priority over an image when descriptors
         // are scarce, and retry without the image alignments if the two kinds do not fit together.
-        let Some(barrier) = barrier else { return Ok(false) };
+        let Some(barrier) = transfers.barrier else { return Ok(false) };
         let gathers = transfers.loads.len();
         transfers.loads.extend(images.into_iter().take(capacity - gathers));
         let counter = ArrayType::scalar(DataType::U64);
@@ -288,17 +316,19 @@ impl Plan {
 }
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Issues all rows against one byte count. Only the issuer waits and invalidates the barrier. The block
-    /// join publishes the result and retires the counter before another transfer can initialize it.
+    /// Issues the transfer that produces `output`, with all rows against one byte count. Only the issuer waits and
+    /// invalidates the barrier. The block join publishes the result and retires the counter before another transfer can
+    /// initialize it.
     pub(super) fn transfer(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
-        transfer: &Transfer,
+        transfers: &Transfers,
         values: &[Option<Lowered<'c, 't>>],
         output: &Buffer<'c, 't>,
     ) -> Result<(), Error> {
+        let transfer = &transfers.loads[&output.owner];
         let descriptor = self.tma_descriptors[&(output.owner, transfer.window)];
-        let barrier = self.shared_pointer(block, self.instruction_scratch[&transfer.barrier][0])?;
+        let barrier = self.shared_pointer(block, self.instruction_scratch[&transfers.barrier.unwrap()][0])?;
         self.initialize_barrier(block, barrier)?;
         self.with_participants(block, Participants::FirstThread, |lowering, body| {
             let location = lowering.location;
@@ -356,7 +386,9 @@ impl<'c, 't> Lowering<'c, 't> {
                         lowering.issue_tma(body, descriptor, &coordinates, destination, barrier, TmaLoad::Gather)?;
                     }
                 }
-                _ => unreachable!(),
+                TmaWindow::Whole | TmaWindow::Rows(_) | TmaWindow::Swizzled(_) | TmaWindow::Interleaved(_) => {
+                    unreachable!()
+                }
             }
 
             let phase = lowering.integer(body, 32, 0)?;
@@ -380,16 +412,16 @@ mod tests {
         KernelDefinition, KernelParameter, KernelSchedule,
     };
     use ryft_macros::kernel;
-    use ryft_mlir::Context as MlirContext;
+    use ryft_mlir::{Context as MlirContext, Module, Operation, Type, Value, ValueRef};
 
     #[cfg(feature = "xla")]
     use ryft_core::Array;
     #[cfg(feature = "xla")]
     use ryft_xla::KernelCompilerBinding;
 
-    use crate::kernels::gpu::lowering::module;
-    use crate::kernels::gpu::lowering::tests::assert_serializes;
-    use crate::kernels::gpu::{Compiler, GpuOperation, Options};
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, evaluate, integer_constant};
+    use crate::kernels::gpu::tests::{named_operations, operations};
+    use crate::kernels::gpu::{Compiler, GpuOperation, Options, trace_event};
 
     #[cfg(feature = "xla")]
     use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel};
@@ -398,13 +430,13 @@ mod tests {
 
     use super::*;
 
-    /// Adds one after either a horizontal run of four pixels or four independently selected rows.
-    fn definition(image: bool, padding: f32) -> KernelDefinition<GpuOperation> {
-        let shape = if image { vec![2, 4, 8, 32] } else { vec![16, 32] };
+    /// Adds one after either a horizontal run of `count` pixels or `count` independently selected rows.
+    fn definition(image: bool, padding: f32, [count, width]: [usize; 2]) -> KernelDefinition<GpuOperation> {
+        let shape = if image { vec![2, 4, 8, width] } else { vec![16, width] };
         let parameters = [
             (ArrayType::new_static(DataType::F32, shape), KernelParameterAccess::ReadOnly),
             (ArrayType::scalar(DataType::U32), KernelParameterAccess::ReadOnly),
-            (ArrayType::new_static(DataType::F32, [4, 32]), KernelParameterAccess::WriteOnly),
+            (ArrayType::new_static(DataType::F32, [count, width]), KernelParameterAccess::WriteOnly),
         ]
         .map(|(array, access)| KernelParameter::whole_array(array, access).unwrap());
         let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
@@ -415,17 +447,30 @@ mod tests {
             let row = index.read()?;
             let tile = if image {
                 let indices = [zero.clone(), row, zero.clone(), zero];
-                context.tile_load(input, [1, 1, 4, 32], &indices, Some(padding))?.reshape([4, 32])?
+                context.tile_load(input, [1, 1, count, width], &indices, Some(padding))?.reshape([count, width])?
             } else {
                 let mut rows = Vec::new();
-                for index in [row.clone(), context.scalar::<u32>(1)?, row, context.scalar::<u32>(16)?] {
-                    rows.push(context.tile_load(input, [1, 32], &[index, zero.clone()], Some(padding))?);
+                for selected in [None, Some(1), None, Some(16), Some(2), Some(7), None, Some(0)].iter().take(count) {
+                    let index = selected.map_or(Ok(row.clone()), |index| context.scalar::<u32>(index))?;
+                    rows.push(context.tile_load(input, [1, width], &[index, zero.clone()], Some(padding))?);
                 }
                 Tracer::concatenate(&rows, 0)?
             };
-            output.write(&tile.add(&context.full([4, 32], 1f32)?)?)
+            output.write(&tile.add(&context.full([count, width], 1f32)?)?)
         })
         .unwrap()
+    }
+
+    /// Returns the row index that every thread of [`definition`] reads from its scalar parameter.
+    fn row_index<'o, 'c, 't>(module: &'o Module<'c, 't>) -> ValueRef<'o, 'c, 't> {
+        let word = module.context().signless_integer_type(32).as_ref();
+        let load = operations(module)
+            .into_iter()
+            .find(|operation| {
+                operation.name().as_str() == Ok("memref.load") && operation.result(0).unwrap().r#type().unwrap() == word
+            })
+            .unwrap();
+        load.parent_operation().unwrap().unwrap().result(0).unwrap().as_ref()
     }
 
     #[test]
@@ -438,7 +483,7 @@ mod tests {
             (false, Target::new(10, 0).unwrap(), 0.0, true),
             (false, Target::new(10, 0).unwrap(), 1.0, false),
         ] {
-            let definition = definition(image, padding);
+            let definition = definition(image, padding, [4, 32]);
             let kernel = definition.verify().unwrap();
             let options = Options::default().with_tma(true);
             let schedule = KernelSchedule::new();
@@ -457,7 +502,7 @@ mod tests {
             assert_eq!(report.require_applied("tma").is_ok(), native);
 
             let context = MlirContext::new();
-            let (module, ..) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
             let text = module.to_string();
             assert_eq!(text.contains("mosaic_gpu_init_tma_im2col_desc"), native && image);
             assert_eq!(text.contains("tile_gather4"), native && !image);
@@ -493,7 +538,7 @@ mod tests {
             }
 
             if trace {
-                crate::kernels::gpu::trace_event(log, 1)?;
+                trace_event(log, 1)?;
             }
             first.write(&pixel)?;
             second.write(&Tracer::concatenate(&rows, 0)?)
@@ -530,11 +575,12 @@ mod tests {
     #[test]
     fn test_plan_transfers_trace_event() {
         let definition = gather(true);
-        // A gather at the concatenation would move all four reads past the timestamp.
         let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap();
         let options = Options::default().with_tma(true);
         let plan = Plan::new(&kernel, &target, &options, &KernelSchedule::new()).unwrap();
+
+        // A gather at the concatenation would move all four reads past the timestamp.
         assert!(plan.transfers.rows.is_empty());
     }
 
@@ -603,13 +649,75 @@ mod tests {
         assert_ne!(key(schedule), key(limit));
     }
 
+    #[test]
+    fn test_lowering_transfer() {
+        let definition = definition(true, 0.0, [4, 32]);
+        let kernel = definition.verify().unwrap();
+        let context = MlirContext::new();
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default().with_tma(true);
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+        let [charge] = named_operations(&module, "nvvm.mbarrier.arrive.expect_tx");
+        assert_eq!(integer_constant(charge.operand_value(1).unwrap()), 4 * 32 * 4);
+        let row = row_index(&module);
+        let [copy] = named_operations(&module, "nvvm.cp.async.bulk.tensor.shared.cluster.global");
+
+        // The coordinates are the channel, column, row and batch. A row outside of the image selects the first row of a
+        // batch outside of the image, because the base pixel must stay inside the spatial bounding box.
+        for (index, expected) in [
+            (0, [0, 0, 0, 0]),
+            (1, [0, 0, 1, 0]),
+            (3, [0, 0, 3, 0]),
+            (4, [0, 0, 0, 2]),
+            (u32::MAX as usize, [0, 0, 0, 2]),
+        ] {
+            let coordinates = [2, 3, 4, 5].map(|i| evaluate(copy.operand_value(i).unwrap(), vec![(row, index)]));
+            assert_eq!(coordinates, expected);
+        }
+    }
+
+    #[test]
+    fn test_lowering_transfer_gather_groups() {
+        let context = MlirContext::new();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_tma(true);
+        let schedule = KernelSchedule::new();
+        let wide = definition(false, 0.0, [8, 32]);
+        let module = Compiler.module(&context, &wide.verify().unwrap(), &target, &options, &schedule).unwrap();
+
+        // Both groups share one byte count. The second one starts after the four rows of the first one.
+        let [charge] = named_operations(&module, "nvvm.mbarrier.arrive.expect_tx");
+        assert_eq!(integer_constant(charge.operand_value(1).unwrap()), 8 * 32 * 4);
+        let row = row_index(&module);
+        let copies = named_operations::<2>(&module, "nvvm.cp.async.bulk.tensor.shared.cluster.global");
+        let [first, second] = copies.map(|copy| evaluate(copy.operand_value(0).unwrap(), vec![]));
+        assert_eq!(second - first, 512);
+
+        // The common column precedes the four rows. A row outside of the table stops at its first invalid row.
+        for (index, selected) in [(5, 5), (15, 15), (16, 16), (u32::MAX as usize, 16)] {
+            let coordinates = copies.map(|copy| {
+                [2, 3, 4, 5, 6].map(|input| evaluate(copy.operand_value(input).unwrap(), vec![(row, index)]))
+            });
+            assert_eq!(coordinates, [[0, selected, 1, selected, 16], [0, 2, 7, selected, 0]]);
+        }
+        assert_serializes(&module);
+
+        // Four rows of 16 bytes would start the second group at an unaligned address.
+        let narrow = definition(false, 0.0, [8, 4]);
+        let plan = Plan::new(&narrow.verify().unwrap(), &target, &options, &schedule).unwrap();
+        assert!(plan.transfers.rows.is_empty());
+        let single = definition(false, 0.0, [4, 4]);
+        let plan = Plan::new(&single.verify().unwrap(), &target, &options, &schedule).unwrap();
+        assert_eq!(plan.transfers.rows.len(), 4);
+    }
+
     #[cfg(feature = "xla")]
     #[test]
     #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
     fn test_lowering_transfer_gpu() {
         let session = gpu_session();
-        for (image, row) in [(false, 5u32), (true, 1), (true, 4)] {
-            let definition = definition(image, 0.0);
+        for (image, count, row) in [(false, 4, 5u32), (false, 8, 5), (true, 4, 1), (true, 4, 4)] {
+            let definition = definition(image, 0.0, [count, 32]);
             let shape = if image { vec![2, 4, 8, 32] } else { vec![16, 32] };
             let input = Array::vector((0..shape.iter().product::<usize>()).map(|i| i as f32).collect()).unwrap();
             let inputs = [input.reshape(shape).unwrap(), Array::scalar(row).unwrap()];

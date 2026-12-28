@@ -84,12 +84,12 @@ use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::{arith, gpu, llvm, nvvm, scf};
 use ryft_mlir::{Block, DetachedBlock, Operation, Type, Value};
 
+use crate::kernels::gpu::lowering::allocations::{tmem_instruction, tmem_operation};
 use crate::kernels::gpu::lowering::arrays::is_pointwise;
 use crate::kernels::gpu::lowering::products::{ProductRing, is_dimension_arithmetic, ring_bytes, ring_destination};
 use crate::kernels::gpu::lowering::tmem::Tmem;
-use crate::kernels::gpu::lowering::validation::{tmem_instruction, tmem_operation};
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, Participants, Plan, StoreWindow, append};
-use crate::kernels::gpu::operations::GpuOperation;
+use crate::kernels::gpu::operations::GpuExtension;
 use crate::kernels::gpu::synchronization::{SynchronizationError, check_transaction};
 use crate::kernels::gpu::tmem::TmemOperation;
 use crate::kernels::gpu::{Error, Launch, SPECIALIZED_THREADS};
@@ -321,7 +321,7 @@ impl ProductStream {
     /// # Errors
     ///
     /// Returns [`Error::Unsupported`] with the first instruction that does not meet the requirements.
-    pub(super) fn new<Extension: KernelExtension + Into<GpuOperation>>(
+    pub(super) fn new<Extension: GpuExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
         plan: &Plan,
     ) -> Result<Self, Error> {
@@ -358,14 +358,15 @@ impl ProductStream {
 
         // A range or an accumulator of another type also keeps its loop from becoming a ring. Name the actual cause.
         for (id, instruction) in entry.instructions_in_closure() {
-            match tmem_instruction(instruction) {
-                Some((_, Some(_))) => {
-                    return Err(error(id, "the operation accesses a range of tensor memory columns"));
-                }
-                Some((TmemOperation::Allocate { data_type, .. }, None)) if data_type != DataType::F32 => {
-                    return Err(error(id, "the accumulator does not hold `F32` elements"));
-                }
-                _ => {}
+            let Some(access) = tmem_instruction(instruction) else { continue };
+            if access.is_sliced() {
+                return Err(error(id, "the operation accesses a range of tensor memory columns"));
+            }
+
+            if let TmemOperation::Allocate { data_type, .. } = access.operation()
+                && data_type != DataType::F32
+            {
+                return Err(error(id, "the accumulator does not hold `F32` elements"));
             }
         }
 
@@ -411,11 +412,7 @@ impl ProductStream {
     ///
     /// Loads of single elements read parameters that nothing writes, so their time does not matter. Each of them would
     /// otherwise delay the copies of every visit by a round trip to global memory.
-    fn plan_invariants<Extension: KernelExtension + Into<GpuOperation>>(
-        &mut self,
-        kernel: &VerifiedKernel<'_, Extension>,
-        plan: &Plan,
-    ) {
+    fn plan_invariants<Extension: GpuExtension>(&mut self, kernel: &VerifiedKernel<'_, Extension>, plan: &Plan) {
         let entry = kernel.definition().body().entry_region_ref();
         let mut invariant = entry.atoms().iter().map(|atom| matches!(atom, Atom::Constant(_))).collect::<Vec<_>>();
         for (input, parameter) in entry.input_ids().iter().zip(kernel.definition().operation().parameters()) {
@@ -448,7 +445,7 @@ impl ProductStream {
     ///   - `region`: Entry region or body of a loop.
     ///   - `plan`: Plan described in [`Self::new`].
     ///   - `transport`: Owner of the copies that all rings share. The first ring sets it.
-    fn visit<Extension: KernelExtension + Into<GpuOperation>>(
+    fn visit<Extension: GpuExtension>(
         &mut self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         plan: &Plan,
@@ -693,7 +690,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// # Errors
     ///
     /// Returns an error if the simulated protocol of the stream is invalid.
-    pub(super) fn product_stream<Extension: KernelExtension + Into<GpuOperation>>(
+    pub(super) fn product_stream<Extension: GpuExtension>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         plan: &Plan,
@@ -888,7 +885,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// The product starts in the accumulator that its number selects. Afterwards, the store warps have waited for it
     /// and can load it with [`Self::stream_accumulator`]. The issuing threads go on without waiting for its result.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn stream_ring<Extension: KernelExtension + Into<GpuOperation>>(
+    pub(super) fn stream_ring<Extension: GpuExtension>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         plan: &Plan,
@@ -1743,11 +1740,11 @@ mod tests {
         accumulating_loop, explicit_products, issue_product, runtime_product,
     };
     use crate::kernels::gpu::lowering::tests::assert_serializes;
-    use crate::kernels::gpu::operations::GpuOperation::{Tmem, TmemAccess};
+    use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
     use crate::kernels::gpu::tests::operations;
     use crate::kernels::gpu::tmem::TmemSlice;
-    use crate::kernels::gpu::{Accumulation, Compiler, LoopSchedule, Options, Target};
+    use crate::kernels::gpu::{Accumulation, Compiler, GpuOperation, LoopSchedule, Options, Target};
 
     use super::*;
 
@@ -1872,10 +1869,10 @@ mod tests {
         KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context().clone();
             let allocation = TmemOperation::Allocate { rows: 256, columns: 256, data_type: DataType::F32 };
-            let mut state = context.bind(Extension(Tmem(allocation)), vec![], &[])?;
+            let mut state = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?;
             state.extend(references);
             body(&state)?;
-            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &state[..1])?;
+            context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], &state[..1])?;
             Ok(())
         })
         .unwrap()
@@ -1901,7 +1898,7 @@ mod tests {
 
     /// Loads the sum.
     fn load(state: &[KernelTracer<GpuOperation>]) -> Result<KernelTracer<GpuOperation>, ProgramError> {
-        Ok(state[0].context().bind(Extension(Tmem(TmemOperation::Load)), vec![], &state[..1])?.remove(0))
+        Ok(state[0].context().bind(Extension(Tmem(TmemOperation::Load.into())), vec![], &state[..1])?.remove(0))
     }
 
     #[test]
@@ -1954,14 +1951,14 @@ mod tests {
                 let left = context.tile_load(&state[1], [256, 64], &[zero.clone(), index.clone()], None::<bf16>)?;
                 let right = context.tile_load(&state[2], [64, 128], &[index, zero.clone()], None::<bf16>)?;
                 let product = TmemOperation::Mma { accumulate: true.into(), left_in_tmem: false };
-                let product = TmemAccess(product.with_slice(2, slice)?);
+                let product = Tmem(product.with_slice(2, slice)?);
                 let mut inputs = vec![left, right, state[0].clone()];
                 if slice.index().is_some() {
                     inputs.push(context.scalar::<u32>(0)?);
                 }
                 let token = context.bind(Extension(product), vec![], &inputs)?;
                 for operation in commit {
-                    context.bind(Extension(Tmem(operation)), vec![], &token)?;
+                    context.bind(Extension(Tmem(operation.into())), vec![], &token)?;
                 }
                 Ok(())
             })
@@ -1969,7 +1966,7 @@ mod tests {
         let loaded = slices.map(|slice| {
             accumulating_loop_then(tile, 5, |state| {
                 let context = state[0].context();
-                let load = Extension(TmemAccess(TmemOperation::Load.with_slice(0, slice)?));
+                let load = Extension(Tmem(TmemOperation::Load.with_slice(0, slice)?));
                 let mut inputs = vec![state[0].clone()];
                 if slice.index().is_some() {
                     inputs.push(context.scalar::<u32>(0)?);
@@ -1998,14 +1995,14 @@ mod tests {
         });
         let reduced = accumulating_loop_then(tile, 5, |state| {
             let reduce = TmemOperation::LoadReduce { kind: ReductionKind::Max, absolute: false };
-            state[0].context().bind(Extension(Tmem(reduce)), vec![], &state[..1])?;
+            state[0].context().bind(Extension(Tmem(reduce.into())), vec![], &state[..1])?;
             Ok(())
         });
-        let separate = |allocate| {
+        let separate = |allocate: TmemOperation| {
             accumulating_loop_then(tile, 5, |state| {
                 let context = state[0].context();
-                let allocation = context.bind(Extension(Tmem(allocate)), vec![], &[])?;
-                context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &allocation)?;
+                let allocation = context.bind(Extension(Tmem(allocate.into())), vec![], &[])?;
+                context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], &allocation)?;
                 Ok(())
             })
         };
@@ -2016,15 +2013,15 @@ mod tests {
             references[0].context().for_loop(0..2, None, references.to_vec(), |index, references| {
                 let context = index.context();
                 let allocation = TmemOperation::Allocate { rows: 256, columns: 256, data_type: DataType::F32 };
-                let mut state = context.bind(Extension(Tmem(allocation)), vec![], &[])?;
+                let mut state = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?;
                 state.extend(references[..2].iter().cloned());
                 context.for_loop(0..5, None, state.clone(), |index, state| {
                     issue_product(&index, &state, tile, Accumulation::Runtime, &commit)?;
                     Ok(state)
                 })?;
-                let sum = context.bind(Extension(Tmem(TmemOperation::Load)), vec![], &state[..1])?.remove(0);
+                let sum = context.bind(Extension(Tmem(TmemOperation::Load.into())), vec![], &state[..1])?.remove(0);
                 references[2].write(&sum.convert_element_type(DataType::BF16)?)?;
-                context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &state[..1])?;
+                context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], &state[..1])?;
                 Ok(references)
             })?;
             Ok(())
@@ -2205,7 +2202,7 @@ mod tests {
         let definition = KernelDefinition::<GpuOperation>::trace(call, |(references, coordinates)| {
             let context = references[0].context().clone();
             let allocation = TmemOperation::Allocate { rows: 256, columns: 256, data_type: DataType::F32 };
-            let mut state = context.bind(Extension(Tmem(allocation)), vec![], &[])?;
+            let mut state = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?;
             state.extend(references);
             sum(&state, 64, 6)?;
             state[3].write(&load(&state)?.convert_element_type(DataType::BF16)?)?;
@@ -2222,13 +2219,14 @@ mod tests {
                     let rows = context.iota::<u32>([256, 1], 0)?;
                     let mask = rows.greater_than_or_equal(&state[0])?.broadcast_to([256, 256])?;
                     sum(&state[2..5], 64, 2)?;
-                    let product = context.bind(Extension(Tmem(TmemOperation::Load)), vec![], &state[2..3])?.remove(0);
+                    let product =
+                        context.bind(Extension(Tmem(TmemOperation::Load.into())), vec![], &state[2..3])?.remove(0);
                     context.masked_store(&state[5], &product.convert_element_type(DataType::BF16)?, &mask)?;
                     state[0] = state[0].add(&context.scalar::<u32>(1)?)?;
                     Ok(state)
                 },
             )?;
-            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &state[..1])?;
+            context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], &state[..1])?;
             Ok(())
         })
         .unwrap();
@@ -2354,9 +2352,10 @@ mod tests {
                     let context = state[0].context();
                     let [left, right] = [[256, 64], [64, 256]].map(|shape| context.full(shape, bf16::ZERO));
                     let product = TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false };
-                    let token = context.bind(Extension(Tmem(product)), vec![], &[left?, right?, state[0].clone()])?;
+                    let token =
+                        context.bind(Extension(Tmem(product.into())), vec![], &[left?, right?, state[0].clone()])?;
                     for operation in [TmemOperation::Commit, TmemOperation::Wait] {
-                        context.bind(Extension(Tmem(operation)), vec![], &token)?;
+                        context.bind(Extension(Tmem(operation.into())), vec![], &token)?;
                     }
                     sum(state, 64, 6)
                 }),

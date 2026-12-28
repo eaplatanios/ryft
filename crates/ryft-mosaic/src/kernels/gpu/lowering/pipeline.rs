@@ -122,12 +122,13 @@ use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::{arith, llvm, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Type, Value};
 
+use crate::kernels::gpu::lowering::allocations::tmem_operation;
 use crate::kernels::gpu::lowering::module::TmaWindow;
-use crate::kernels::gpu::lowering::validation::{atom_use_counts, tmem_operation};
+use crate::kernels::gpu::lowering::validation::atom_use_counts;
 use crate::kernels::gpu::lowering::{
     KernelValue, LoopLoad, Lowered, Lowering, Participants, Plan, Reference, append, arrays,
 };
-use crate::kernels::gpu::operations::GpuOperation;
+use crate::kernels::gpu::operations::GpuExtension;
 use crate::kernels::gpu::tmem::TmemOperation;
 use crate::kernels::gpu::{Error, Launch, MAXIMUM_COPY_GROUPS};
 
@@ -729,7 +730,7 @@ impl Plan {
     /// windows must be immutable and complete. Otherwise, the original loads retain padding and snapshot semantics.
     /// Each explicit issue must drain before another one or a loop boundary, so later issues with the same tensor
     /// maps can reuse the shared buffers.
-    pub(super) fn plan_matrix_transfers<Extension: KernelExtension + Into<GpuOperation>>(
+    pub(super) fn plan_matrix_transfers<Extension: GpuExtension>(
         &mut self,
         kernel: &VerifiedKernel<'_, Extension>,
         launch: Launch,
@@ -2614,7 +2615,7 @@ mod tests {
         let target = Target::new(10, 0).unwrap();
         let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
         let kernel = definition.verify().unwrap();
-        let (module, _, _, _, _) = module(&mlir_context, &kernel, &target, &Options::default(), &schedule).unwrap();
+        let module = module(&mlir_context, &kernel, &target, &Options::default(), &schedule).unwrap().into_module();
         let byte = mlir_context.signless_integer_type(8).as_ref();
         let operations = operations(&module);
         let lookups = operations
@@ -2711,7 +2712,9 @@ mod tests {
         let target = Target::new(10, 0).unwrap();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let options = Options::default().with_launch(Launch::new(32).unwrap());
-        let (bulk, _, _, bytes, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let lowered = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let bytes = lowered.shared_memory_bytes();
+        let bulk = lowered.into_module();
 
         // A transfer covers all 256 rows. Each local fill still writes 16 bytes, even with one element per row.
         for copy in named_operations::<2>(&bulk, "nvvm.cp.async.bulk.shared.cluster.global") {
@@ -2727,7 +2730,7 @@ mod tests {
 
         // Without space for the transaction barriers, invalid tiles must still skip the global load.
         let schedule = schedule.with_maximum_scratch_bytes(bytes - 1);
-        let (ordinary, _, _, _, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let ordinary = module(&context, &kernel, &target, &options, &schedule).unwrap().into_module();
         for copy in named_operations::<2>(&ordinary, "nvgpu.device_async_copy") {
             let group = copy.parent_operation().unwrap().unwrap();
             let valid = group.parent_operation().unwrap().unwrap();
@@ -2809,6 +2812,17 @@ mod tests {
         assert_eq!(
             pipeline.loads().iter().map(PipelineLoad::instruction).collect::<Vec<_>>(),
             [loads[0].1.0, loads[4].1.0]
+        );
+
+        let (ordinal, (id, load)) = loads[3];
+        let location = KernelInstructionLocation::new(id, load.provenance().clone());
+        let reason = "the tile needs a bulk transfer to run ahead in a cluster";
+        assert_eq!(
+            Compiler.report(&kernel, &target, &options, &schedule).settings()[&format!("instruction[{ordinal}]")],
+            KernelSetting::Emulated {
+                requested: "cp.async".into(),
+                effective: format!("ordinary tile load at {location} ({reason})"),
+            },
         );
     }
 
@@ -3164,7 +3178,7 @@ mod tests {
         let target = Target::new(10, 0).unwrap();
         let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-        let (module, _, _, _, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let module = module(&context, &kernel, &target, &options, &schedule).unwrap().into_module();
 
         // The same predicate must guard the indirect copy and remove its bytes from the expected transfer.
         let [arrival] = named_operations(&module, "nvvm.mbarrier.arrive.expect_tx");
@@ -3222,7 +3236,7 @@ mod tests {
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         let transfer = KernelSetting::Applied("cp.async.bulk.tensor".into());
         assert!(report.settings().values().any(|setting| *setting == transfer));
-        let (module, _, _, _, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let module = module(&context, &kernel, &target, &options, &schedule).unwrap().into_module();
         let [copy] = named_operations(&module, "nvvm.cp.async.bulk.tensor.shared.cluster.global");
         assert_eq!(copy.parent_operation().unwrap().unwrap().name().as_str(), Ok("scf.if"));
         assert_serializes(&module);

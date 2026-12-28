@@ -249,8 +249,8 @@ mod tests {
         // Evaluate the emitted arithmetic for every physical rank and both parities of both slots.
         for rank in 0..8 {
             for exchange in 0..8 {
-                let value = |operand| {
-                    evaluate(operand, vec![(base, rank & !1), (local, rank & 1), (scratch, 128), (step, exchange)])
+                let value = |input| {
+                    evaluate(input, vec![(base, rank & !1), (local, rank & 1), (scratch, 128), (step, exchange)])
                 };
                 assert_eq!(value(remote.operand_value(1).unwrap()), rank ^ 1);
                 assert_eq!(value(wait.operand_value(0).unwrap()), 128 + 8 * (exchange % 2));

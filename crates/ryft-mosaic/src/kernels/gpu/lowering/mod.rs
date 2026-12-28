@@ -18,7 +18,9 @@
 //! ┌─ planning ───────────────────────────────────────────────────────────────────────────┐
 //! │  admit each instruction             `validation`, with checks from other modules     │
 //! │  choose a schedule for each loop    `pipeline`, `products`, `dual`                   │
+//! │  size explicit tensor memory        `allocations`                                    │
 //! │  place and read matrix products     `placement`, `tiles`                             │
+//! │  store results without a copy       `stores`                                         │
 //! │  give each value its storage        `validation`                                     │
 //! └──────────────────────────────────────────────────────────────────────────────────────┘
 //!          │ plan ┄┄┄┄▶ admission and the compiler report stop here
@@ -31,7 +33,7 @@
 //! │  matrix products                    `mma`, `nvfp4`, `tmem`, `packing`                │
 //! │  block quantization                 `quantization`                                   │
 //! │  scheduled loops                    `products`, `rows`, `epilogue`, `scaled`, `dual` │
-//! │  overlapping programs               `streams`                                        │
+//! │  overlapping programs               `stores`, `streams`                              │
 //! └──────────────────────────────────────────────────────────────────────────────────────┘
 //!          │ MLIR module and the recorded communication of each block
 //!          ▼
@@ -173,9 +175,11 @@
 //!   | [`mma`]           | Emits warp and WGMMA products and the shared layout and descriptors of their inputs  |
 //!   | [`nvfp4`]         | Emits native `NVFP4` products in one Blackwell warp                                  |
 //!   | [`tmem`]          | Emits tensor memory allocation, products, loads, stores and scale copies             |
+//!   | `allocations`     | Plans explicit tensor memory allocations and checks the operations that access them  |
 //!   | `placement`       | Assigns tensor memory columns to the products that the compiler manages              |
 //!   | `tiles`           | Finds shared tiles that tensor cores can read without packing them again             |
 //!   | `products`        | Plans and emits the product pipeline and product rings                               |
+//!   | `stores`          | Plans the stores of results and overlaps a stored tile with the next product         |
 //!   | `streams`         | Plans and emits the overlap of explicit products with the stores of earlier ones     |
 //!   | `rows`            | Plans and emits the arithmetic of each computation thread on its own row             |
 //!   | `epilogue`        | Supplies the initial values of a product loop and the stores after it                |
@@ -235,9 +239,11 @@ use crate::kernels::gpu::lowering::products::{ProductPipeline, ProductRing};
 use crate::kernels::gpu::lowering::streams::{ProductStream, Stream};
 use crate::kernels::gpu::lowering::tiles::TileLayout;
 use crate::kernels::gpu::lowering::tmem::{Accumulate, RowOperation, Tmem, TmemToken, Transport};
-use crate::kernels::gpu::operations::{AtomicOperation, GpuOperation};
+use crate::kernels::gpu::operations::{AtomicOperation, GpuExtension, GpuOperation};
 use crate::kernels::gpu::scheduling::explicit::{OrdinaryChoices, RowRole, ordered};
-use crate::kernels::gpu::synchronization::{CtaSynchronization, SynchronizationEvent};
+use crate::kernels::gpu::synchronization::{
+    CtaSynchronization, StoreAction, StoreSynchronization, SynchronizationEvent,
+};
 use crate::kernels::gpu::tmem::{Accumulation, TmemOperation};
 use crate::kernels::gpu::{Error, Launch, Options, SPECIALIZED_THREADS, Target, WGMMA_MAXIMUM_STAGES, tensor_issuer};
 
@@ -254,6 +260,7 @@ pub mod validation;
 #[cfg(feature = "xla")]
 pub(crate) mod peers;
 
+mod allocations;
 mod dual;
 mod epilogue;
 mod packing;
@@ -512,9 +519,9 @@ impl Plan {
 
         let loads = self
             .transfers
-            .loads
+            .loads()
             .iter()
-            .map(|(&owner, transfer)| (owner, self.buffer_indices[transfer.parameter], transfer.window));
+            .map(|(&owner, transfer)| (owner, self.buffer_indices[transfer.parameter()], transfer.window()));
         copies.chain(matrices).chain(reduction).chain(loads)
     }
 }
@@ -621,15 +628,57 @@ struct SharedMemory {
     bytes: usize,
 }
 
+/// A lowered kernel, which consists of its MLIR module and the facts about its launch that the adapter needs.
+pub(super) struct LoweredKernel<'c, 't> {
+    /// Module with the host entry point and the launch. It has not been serialized.
+    module: Module<'c, 't>,
+
+    /// Type of every native buffer, with the inputs before the outputs and without the assertion token.
+    buffer_types: Vec<ArrayType>,
+
+    /// Slot of each kernel parameter in the native buffer list, which does count the assertion token.
+    parameter_slots: Vec<usize>,
+
+    /// Shared memory requirement of one block in bytes, including alignment padding.
+    shared_memory_bytes: usize,
+
+    /// Launch dimensions used to emit the module.
+    launch: Launch,
+}
+
+impl<'c, 't> LoweredKernel<'c, 't> {
+    /// Returns the module with the host entry point and the launch.
+    pub(super) fn module(&self) -> &Module<'c, 't> {
+        &self.module
+    }
+
+    /// Returns the type of every native buffer, with the inputs before the outputs and without the assertion token.
+    pub(super) fn buffer_types(&self) -> &[ArrayType] {
+        &self.buffer_types
+    }
+
+    /// Returns the slot of each kernel parameter in the native buffer list, which does count the assertion token.
+    pub(super) fn parameter_slots(&self) -> &[usize] {
+        &self.parameter_slots
+    }
+
+    /// Returns the shared memory requirement of one block in bytes, including alignment padding.
+    pub(super) fn shared_memory_bytes(&self) -> usize {
+        self.shared_memory_bytes
+    }
+
+    /// Returns the launch dimensions used to emit the module.
+    pub(super) fn launch(&self) -> Launch {
+        self.launch
+    }
+
+    /// Returns the module and drops the other facts about the launch.
+    pub(super) fn into_module(self) -> Module<'c, 't> {
+        self.module
+    }
+}
+
 /// Plans a verified kernel, emits its MLIR module and checks the recorded synchronization.
-///
-/// The returned tuple contains the following elements in order.
-///
-///   1. The module with the host entry point and the launch. It has not been serialized.
-///   2. The type of every native buffer, with the inputs before the outputs and without the assertion token.
-///   3. The slot of each kernel parameter in the native buffer list, which does count the assertion token.
-///   4. The shared memory requirement of one block in bytes, including alignment padding.
-///   5. The launch dimensions used to emit the module.
 ///
 /// # Launch Arguments
 ///
@@ -659,21 +708,25 @@ struct SharedMemory {
 /// remaining       = remaining / extent[k]
 /// ```
 ///
+/// The first axis varies fastest instead if a [deferred store](Plan::deferred_store) or a
+/// [product stream](Plan::stream) writes a grid of product tiles with fewer rows than columns. Traversing the shorter
+/// axis first limits the number of distinct inputs in each pass.
+///
 /// A persistent worker starts at its launch index and advances by the worker count before decoding the next program.
 /// An empty parallel grid still produces a valid module. It launches one program with an empty body.
 ///
 /// # Errors
 ///
-/// Returns the error of [`Plan::new`] if the kernel is not admissible and any error from MLIR construction. A
-/// synchronization error means that the emitted protocol is unsafe. It carries the provenance of the instruction that
+/// Returns the error of [`Plan::new`] if the kernel is not admissible and any error from MLIR construction.
+/// A synchronization error means that the emitted protocol is unsafe. It carries the provenance of the instruction that
 /// emitted the failing event, if there is one.
-pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
+pub(super) fn module<'c, 't, Extension: GpuExtension>(
     mlir_context: &'c Context<'t>,
     kernel: &VerifiedKernel<'_, Extension>,
     target: &Target,
     options: &Options,
     schedule: &KernelSchedule,
-) -> Result<(Module<'c, 't>, Vec<ArrayType>, Vec<usize>, usize, Launch), Error> {
+) -> Result<LoweredKernel<'c, 't>, Error> {
     if let Some(result) =
         ordered(kernel, options, |ordered, options, _| module(mlir_context, ordered, target, options, schedule))
     {
@@ -954,10 +1007,10 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
 
             if shares_products {
                 if lowering.deferred_store.is_some() {
-                    lowering.store_previous(block)?;
-                    lowering.deferred_store = None;
+                    lowering.end_stores(block, &plan)?;
+                } else {
+                    lowering.release_launch_tmem(block, &plan)?;
                 }
-                lowering.release_launch_tmem(block, &plan)?;
                 lowering.release_products(block, &plan.matrix.placement)?;
             }
 
@@ -1009,7 +1062,13 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
         module.as_operation()?.set_attribute("mosaic_gpu.uses_pdl", mlir_context.unit_attribute());
     }
 
-    Ok((module, plan.buffer_types, parameter_slots, plan.shared_memory.bytes, launch))
+    Ok(LoweredKernel {
+        module,
+        buffer_types: plan.buffer_types,
+        parameter_slots,
+        shared_memory_bytes: plan.shared_memory.bytes,
+        launch,
+    })
 }
 
 /// An adjustment to the destination of a [direct](MatrixPlan::direct) tensor memory load.
@@ -1353,7 +1412,7 @@ struct DeferredStore<'c, 't> {
     /// Global window of the output. Only its offset changes between programs.
     destination: Reference<'c, 't>,
 
-    /// One past the end of the output. A valid, nonempty tile cannot start here.
+    /// One past the end of the output. A valid, non-empty tile cannot start here.
     empty: KernelValue<'c, 't>,
 
     /// Start of the pending tile in elements, or [`Self::empty`] when it has already been stored.
@@ -1361,6 +1420,9 @@ struct DeferredStore<'c, 't> {
 
     /// Zero or one, selecting the half that the next product writes.
     phase: KernelValue<'c, 't>,
+
+    /// Order in which the products and the stores use the two halves, for the replay at the end of the launch.
+    synchronization: StoreSynchronization,
 }
 
 /// The threads that execute a piece of emitted code, which [`Lowering::with_participants`] turns into a branch.
@@ -1449,7 +1511,7 @@ struct Lowering<'c, 't> {
     /// Whether the pinned compiler and target support `tcgen05.ld.red` on the same architecture.
     native_tmem_load_reduce: bool,
 
-    /// Whether a product can publish completion of its left operand reads separately.
+    /// Whether a product can publish completion of its left input reads separately.
     early_tmem_release: bool,
 
     /// Whether a program executes just one atomic instruction outside a role, with no loop or sequential grid step.
@@ -2035,6 +2097,7 @@ impl<'c, 't> Lowering<'c, 't> {
             self.next_barrier += 1;
         }
 
+        self.record_store(StoreAction::Join);
         self.join_threads(block)
     }
 
@@ -2063,6 +2126,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Checks that both blocks reach the same site after their local barriers.
     fn record_cluster_barrier(&mut self) -> Result<(), Error> {
         self.record_uniform_synchronization(SynchronizationEvent::ClusterBarrier { site: self.next_barrier })?;
+        self.record_store(StoreAction::JoinPair);
         self.next_barrier += 1;
         Ok(())
     }
@@ -2139,7 +2203,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     /// An ordinary program on a single pair, a bulk product store or a partitioned window store can supply
     /// the last two barriers when the entry region already ends with the same join.
-    fn grid<Extension: KernelExtension + Into<GpuOperation>>(
+    fn grid<Extension: GpuExtension>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -2826,7 +2890,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///      specialized schedule emits everything else, including all stores, so the region returns no outputs.
     ///
     /// Nested regions of conditions and loops recurse through [`Self::condition`] and [`Self::while_loop`].
-    fn region<Extension: KernelExtension + Into<GpuOperation>>(
+    fn region<Extension: GpuExtension>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         plan: &Plan,
@@ -2876,9 +2940,9 @@ impl<'c, 't> Lowering<'c, 't> {
             } else if let Some(transfers) = self.bulk_store_pair(plan, id, region.instructions(), &values) {
                 skip = true;
                 self.bulk_store(block, &transfers)
-            } else if let Some(pair) = self.tmem_store_pair(plan, id, region.instructions(), &values) {
+            } else if let Some((destination, tiles)) = self.tmem_store_pair(plan, id, region.instructions(), &values) {
                 skip = true;
-                self.tmem_store_slices(block, pair)
+                self.tmem_store_slices(block, destination, tiles)
             } else {
                 self.instruction(block, plan, region, index, &mut values, &mut independent)
             };
@@ -2908,7 +2972,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     /// The function first binds the inputs. In a loop body whose copies run ahead, it also loads forwarded scalars into
     /// registers. It then materializes the constants. Scalars and dimensions stay in registers.
-    fn region_values<Extension: KernelExtension + Into<GpuOperation>>(
+    fn region_values<Extension: GpuExtension>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         plan: &Plan,
@@ -3004,7 +3068,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Instructions that a neighbor already covers (e.g., the addition of an accumulating product or a prefetched tile
     /// load) emit nothing and only bind the buffer that holds their result. `independent` passes a deferred
     /// [`IndependentArray`] from one instruction to the next.
-    fn instruction<'o, Extension: KernelExtension + Into<GpuOperation>>(
+    fn instruction<'o, Extension: GpuExtension>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         plan: &Plan,
@@ -3016,13 +3080,13 @@ impl<'c, 't> Lowering<'c, 't> {
         let instruction = &region.instructions()[instruction_index];
         if let [atom] = instruction.outputs() {
             let owner = ValueId::new(region.id(), *atom);
-            if plan.transfers.rows.contains(&owner) {
+            if plan.transfers.rows().contains(&owner) {
                 // The only user gathers these rows directly into its output.
                 return Ok(());
             }
-            if let Some(load) = plan.transfers.loads.get(&owner) {
+            if plan.transfers.loads().contains_key(&owner) {
                 let output = self.storage[&owner].clone();
-                self.transfer(block, load, values, &output)?;
+                self.transfer(block, &plan.transfers, values, &output)?;
                 values[atom.index()] = Some(Lowered::Array(output));
                 return Ok(());
             }
@@ -3085,15 +3149,15 @@ impl<'c, 't> Lowering<'c, 't> {
         // A tensor memory slice selects columns of an allocation, leaving the original value intact for release.
         // Resolve its trailing selectors now so the native operation sees only its ordinary inputs.
         let native = if let KernelOperation::Extension(extension) = operation {
-            Some(match GpuOperation::for_lowering(extension)? {
-                GpuOperation::TmemAccess(access) => {
-                    self.tmem_inputs(block, &plan.matrix, access, &mut inputs, |input| {
-                        validation::tmem_index(region, instruction.inputs()[input], None)
-                    })?;
-                    GpuOperation::Tmem(access.operation())
-                }
-                native => native,
-            })
+            let native = extension.operation();
+            if let GpuOperation::Tmem(access) = native
+                && access.is_sliced()
+            {
+                self.tmem_inputs(block, &plan.matrix, access, &mut inputs, |input| {
+                    allocations::tmem_index(region, instruction.inputs()[input], None)
+                })?;
+            }
+            Some(native)
         } else {
             None
         };
@@ -3153,10 +3217,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 .get(&output_ids[0])
                 .into_iter()
                 .flatten()
-                .map(|operation| RowOperation {
-                    kind: operation.kind,
-                    column: operation.column.map(|input| values[input.index()].as_ref().unwrap().reference()),
-                })
+                .map(|operation| operation.map_column(|input| values[input.index()].as_ref().unwrap().reference()))
                 .collect::<Vec<_>>()
         };
 
@@ -3543,8 +3604,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 vec![Lowered::Array(output.clone())]
             }
             KernelOperation::Extension(_) => match native.unwrap() {
-                GpuOperation::TmemAccess(_) => unreachable!("tensor memory slices have already been resolved"),
-                GpuOperation::Tmem(operation) => match operation {
+                GpuOperation::Tmem(access) => match access.operation() {
                     TmemOperation::Allocate { .. } | TmemOperation::AllocateInput { .. }
                         if let Some(allocation) = self.launch_tmem.get(&output_ids[0]) =>
                     {
@@ -3559,7 +3619,9 @@ impl<'c, 't> Lowering<'c, 't> {
                     | TmemOperation::AllocateInput { .. }
                     | TmemOperation::AllocateScales { .. }
                     | TmemOperation::AllocateSparseMetadata { .. } => {
-                        let scales = if let TmemOperation::AllocateScales { rows, blocks, data_type } = operation {
+                        let scales = if let TmemOperation::AllocateScales { rows, blocks, data_type } =
+                            access.operation()
+                        {
                             let signs = (data_type == DataType::F8E4M3FN).then(|| Buffer {
                                 owner: output_ids[0],
                                 storage: Storage::Shared(self.instruction_scratch[&id][0]),
@@ -3572,7 +3634,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
                         vec![Lowered::Tmem(self.tmem_allocate_explicit(
                             block,
-                            operation,
+                            access.operation(),
                             output_ids[0],
                             plan.matrix.columns[&output_ids[0]],
                             output.unwrap().memref(),
@@ -3609,6 +3671,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     | TmemOperation::MmaSparseBlockScaled { accumulate }
                     | TmemOperation::MmaBlockScaled { accumulate, .. }
                     | TmemOperation::MmaNvfp4 { accumulate, .. } => {
+                        let operation = access.operation();
                         let index = operation.destination_index();
                         let Lowered::Tmem(destination) = &inputs[index] else { unreachable!() };
                         let metadata = if operation.sparse() {
@@ -3699,7 +3762,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             }
                             None => (self.reference(block, output.clone())?, None, None),
                         };
-                        let reduction = match operation {
+                        let reduction = match access.operation() {
                             TmemOperation::LoadReduce { kind, absolute } => {
                                 Some((kind, absolute, output_buffers[1].as_ref().unwrap()))
                             }
@@ -3709,6 +3772,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             // Check the logical read at the program's store. The physical read uses the other half
                             // of the allocation in the next iteration or the drain.
                             self.record_tmem_load(source)?;
+                            self.record_store(StoreAction::Defer);
                             self.deferred_store.as_mut().unwrap().offset = destination.offset;
                         } else if let Some(&slab) = plan.matrix.stores.get(&id) {
                             let (owner, _) = plan.matrix.stores.first_key_value().unwrap();
@@ -3881,7 +3945,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// The first region of the instruction is the branch for a true predicate and the second one is the branch for a
     /// false predicate. The SSA results of a branch are not visible after it, so each branch copies its results into
     /// the shared buffers of the outputs and publishes them there. Every output therefore needs an allocation.
-    fn condition<Extension: KernelExtension + Into<GpuOperation>>(
+    fn condition<Extension: GpuExtension>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         plan: &Plan,
@@ -3939,7 +4003,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///  read tile                   0      1      2      3      4
     ///  write slot      0  1        2      0      1      -      -
     /// ```
-    fn while_loop<Extension: KernelExtension + Into<GpuOperation>>(
+    fn while_loop<Extension: GpuExtension>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         plan: &Plan,
@@ -4197,7 +4261,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     /// The induction variable, unchanged carries and a sum that is resident in tensor memory need no copy. An exclusive
     /// accumulator needs none either, because it is the only update that can reuse the entering storage.
-    fn loop_body<Extension: KernelExtension + Into<GpuOperation>>(
+    fn loop_body<Extension: GpuExtension>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         plan: &Plan,
@@ -4426,6 +4490,7 @@ mod tests {
         ReferenceRead, ReferenceSwap, ReferenceWrite, ReferenceWriteOperation, Reshape, Shape, ValueProjection,
         WhileOperation, bf16, f16,
     };
+    use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelCompilerConfiguration,
         KernelContextExtension, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSetting,
@@ -4445,6 +4510,7 @@ mod tests {
     use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION;
 
     use crate::kernels::gpu::authoring::{tmem_matmul, tmem_scaled_matmul, trace_event};
+    use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::quantization::mxfp8_quantize;
     use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, Schedule, SharedOffset};
     use crate::kernels::gpu::tests::{copy_definition, named_operations, operations, trace_events};
@@ -4982,6 +5048,11 @@ mod tests {
             .is_some_and(|space| space.signless_value() == 3)
     }
 
+    /// Returns the slot of a global buffer in the native buffer list.
+    pub(super) fn global_slot(value: ValueRef<'_, '_, '_>) -> i64 {
+        producer(value).integer_attribute("mosaic_gpu.from_kernel_arg_idx").unwrap().signless_value()
+    }
+
     /// Returns the global loads and stores in the order emitted, ignoring copies between shared buffers.
     fn global_accesses(module: &Module<'_, '_>) -> Vec<&'static str> {
         let mut accesses = Vec::new();
@@ -5068,7 +5139,7 @@ mod tests {
         let verified = definition.verify().unwrap();
         module(mlir_context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap()
-            .0
+            .into_module()
     }
 
     /// Verifies serialization and returns the original lowering before serialization rewrites it in place.
@@ -5103,6 +5174,39 @@ mod tests {
                 let destination = context.scratch::<f32>(shape, 16)?;
                 let token = context.async_copy(&references[0], &destination)?;
                 context.wait(&token)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    }
+
+    /// Builds explicit allocations so compiler ownership and live column limits are tested independently of MMA.
+    pub(super) fn tmem_definition(grid: Grid, columns: &[u16]) -> KernelDefinition<GpuOperation> {
+        let operation = KernelCallOperation::from_windows(
+            grid,
+            vec![(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray)],
+            vec![],
+        )
+        .unwrap();
+        KernelDefinition::trace(operation, |(references, _)| {
+            let context = references[0].context();
+            let mut allocations = Vec::new();
+            for &columns in columns {
+                allocations.push(
+                    context
+                        .bind(
+                            Extension(Tmem(
+                                TmemOperation::Allocate { rows: 128, columns, data_type: DataType::F32 }.into(),
+                            )),
+                            vec![],
+                            &[],
+                        )?
+                        .remove(0),
+                );
+            }
+
+            for allocation in allocations {
+                context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], &[allocation])?;
             }
             Ok(())
         })
@@ -5228,7 +5332,7 @@ mod tests {
         assert_eq!(definition.interpret(vec![Array::scalar(7i32).unwrap()], 1), Ok(vec![Array::scalar(7i32).unwrap()]));
         let verified = definition.verify().unwrap();
         let mlir_context = Context::new();
-        let (module, buffer_types, slots, shared, _) = module(
+        let LoweredKernel { module, buffer_types, parameter_slots: slots, shared_memory_bytes: shared, .. } = module(
             &mlir_context,
             &verified,
             &Target::new(9, 0).unwrap(),
@@ -5285,14 +5389,15 @@ mod tests {
                 KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(())).unwrap();
             let verified = definition.verify().unwrap();
             let mlir_context = Context::new();
-            let (module, buffer_types, slots, shared, _) = module(
-                &mlir_context,
-                &verified,
-                &Target::new(9, 0).unwrap(),
-                &Options::default(),
-                &KernelSchedule::default(),
-            )
-            .unwrap();
+            let LoweredKernel { module, buffer_types, parameter_slots: slots, shared_memory_bytes: shared, .. } =
+                module(
+                    &mlir_context,
+                    &verified,
+                    &Target::new(9, 0).unwrap(),
+                    &Options::default(),
+                    &KernelSchedule::default(),
+                )
+                .unwrap();
             assert_eq!(buffer_types, Vec::<ArrayType>::new());
             assert_eq!(slots, Vec::<usize>::new());
             assert_eq!(shared, 0);
@@ -5430,7 +5535,7 @@ mod tests {
         for (blocks, index) in [(1, 0), (2, 12)] {
             let options =
                 Options::default().with_launch(Launch::new(32).unwrap().with_blocks_per_cluster(blocks).unwrap());
-            let (module, _, _, _, launch) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let LoweredKernel { module, launch, .. } = module(&context, &kernel, &target, &options, &schedule).unwrap();
             let [operation] = named_operations(&module, "gpu.launch");
             assert_eq!(launch.blocks_per_cluster(), blocks);
             assert_eq!(integer_constant(operation.operand_value(1).unwrap()), i64::from(3 * blocks));
@@ -5492,7 +5597,8 @@ mod tests {
                 for (options, schedule, loops) in
                     [(&ordinary, &schedule, 1), (&ordinary, &persistent, 2), (&dynamic, &schedule, 2)]
                 {
-                    let (module, .., resolved) = module(&context, &kernel, &target, options, schedule).unwrap();
+                    let LoweredKernel { module, launch: resolved, .. } =
+                        module(&context, &kernel, &target, options, schedule).unwrap();
                     assert_eq!(resolved, launch);
 
                     let mut widths = Vec::new();
@@ -5594,14 +5700,15 @@ mod tests {
             KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(())).unwrap();
         let verified = definition.verify().unwrap();
         let mlir_context = Context::new();
-        let (module, ..) = module(
+        let module = module(
             &mlir_context,
             &verified,
             &Target::new(9, 0).unwrap(),
             &Options::default().with_launch(Launch::new(32).unwrap().with_blocks_per_cluster(2).unwrap()),
             &KernelSchedule::default(),
         )
-        .unwrap();
+        .unwrap()
+        .into_module();
         let remainders: [_; 2] = named_operations(&module, "arith.remui");
         let divisions = remainders.map(|operation| {
             let numerator = operation.operand_value(0).unwrap().cast::<BlockArgumentRef>().unwrap().argument_index();
@@ -5625,7 +5732,7 @@ mod tests {
                 let kernel = definition.verify().unwrap();
                 for depth in [1, 2] {
                     let schedule = KernelSchedule::default().with_buffering_depth(NonZeroUsize::new(depth).unwrap());
-                    let (module, ..) = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
+                    let module = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap().into_module();
                     let mut copies = Vec::new();
                     let mut waits = Vec::new();
                     let mut groups = 0;
@@ -5692,7 +5799,8 @@ mod tests {
         let target = Target::new(10, 0).unwrap();
         let options = Options::default().with_launch(Launch::new(192).unwrap());
         let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
-        let (module, _, _, bytes, launch) = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
+        let LoweredKernel { module, shared_memory_bytes: bytes, launch, .. } =
+            module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
         let [operation] = named_operations(&module, "gpu.launch");
         assert_eq!(Some(launch), options.launch());
         assert_eq!(integer_constant(operation.operand_value(4).unwrap()), i64::from(launch.threads_per_block()));
@@ -5849,7 +5957,7 @@ mod tests {
                 .filter_map(|((tile, _), offset)| (tile.data_type() == DataType::U8).then_some(offset))
                 .collect::<HashSet<_>>();
             assert_eq!(rings.len(), 2);
-            let (automatic, _, _, bytes, _) =
+            let LoweredKernel { module: automatic, shared_memory_bytes: bytes, .. } =
                 module(&mlir_context, &kernel, &target, &Options::default(), &schedule).unwrap();
             sizes.push(bytes);
 
@@ -5863,7 +5971,8 @@ mod tests {
                 })
                 .unwrap();
             let options = Options::default().with_loop_schedule(LoopSchedule::Explicit(copies));
-            let (explicit, _, _, size, _) = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
+            let LoweredKernel { module: explicit, shared_memory_bytes: size, .. } =
+                module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
             assert_eq!(size, bytes);
             assert_eq!(explicit.to_string(), automatic.to_string());
 
@@ -5909,7 +6018,7 @@ mod tests {
                     KernelSetting::Applied("3 stages at byte 4096 via cp.async".into())
                 );
                 assert_ne!(key, Compiler.code_generation_key(&target, &pinned, &report).unwrap());
-                let (_, _, _, bytes, _) = module(&mlir_context, &kernel, &target, &pinned, &schedule).unwrap();
+                let bytes = module(&mlir_context, &kernel, &target, &pinned, &schedule).unwrap().shared_memory_bytes();
                 assert_eq!(bytes, 4096 + 48);
             } else {
                 let sibling = work.entry().loop_at(1).unwrap().body();
@@ -5984,7 +6093,7 @@ mod tests {
         assert_eq!(plan.shared_memory.buffers[barriers].0, ArrayType::new_static(DataType::U64, [5]));
 
         let context = Context::new();
-        let (bulk, ..) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let bulk = module(&context, &kernel, &target, &options, &schedule).unwrap().into_module();
         let [_, _, _, _, _, _, _, _] = named_operations(&bulk, "nvvm.mbarrier.init");
 
         let work = LoopWork::new(&kernel).unwrap();
@@ -6011,7 +6120,7 @@ mod tests {
             })
             .unwrap();
         let pinned = options.clone().with_loop_schedule(LoopSchedule::Explicit(copies));
-        let (explicit, ..) = module(&context, &kernel, &target, &pinned, &schedule).unwrap();
+        let explicit = module(&context, &kernel, &target, &pinned, &schedule).unwrap().into_module();
         assert_eq!(explicit.to_string(), bulk.to_string());
 
         // A single iteration is shorter than either ring. Every issue must check the clipped runtime limit.
@@ -6056,7 +6165,7 @@ mod tests {
 
         // Without room for transaction barriers the inner loop must first drain its parent's copy groups.
         let schedule = schedule.with_maximum_scratch_bytes(plan.shared_memory.bytes - 1);
-        let (ordinary, ..) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let ordinary = module(&context, &kernel, &target, &options, &schedule).unwrap().into_module();
         let [_, _, _, _, _, _, _] = named_operations(&ordinary, "nvvm.cp.async.wait.group");
         assert_serializes(&ordinary);
     }
@@ -6175,7 +6284,8 @@ mod tests {
             [(&singleton, 67), (&batched, 67), (&interleaved, 2), (&nested, 3 * 67), (&shared, 1)]
         {
             let kernel = definition.verify().unwrap();
-            let (module, _, _, bytes, _) = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
+            let LoweredKernel { module, shared_memory_bytes: bytes, .. } =
+                module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
 
             // Only the first of the two 67-element `F32` buffers needs trailing padding.
             assert_eq!(bytes, 272 + 268);
@@ -6204,7 +6314,7 @@ mod tests {
 
         let empty = definition.batched(0, &[Some(0), Some(0)], 10).unwrap();
         let kernel = empty.verify().unwrap();
-        let (module, ..) = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
+        let module = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap().into_module();
         assert_eq!(control_snapshot(&module), ["gpu.launch", "gpu.terminator"]);
         assert_serializes(&module);
     }
@@ -6259,7 +6369,8 @@ mod tests {
                     loop_copies::definition::<bf16>(&input).unwrap()
                 };
                 let kernel = definition.verify().unwrap();
-                let (module, _, _, shared, _) = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
+                let LoweredKernel { module, shared_memory_bytes: shared, .. } =
+                    module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
                 storage.push(shared);
                 let mut loops = 0;
                 let mut copies = Vec::new();
@@ -6452,6 +6563,58 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_write_partition() {
+        let tile = ArrayType::new_static(DataType::F32, [8, 64]);
+        let parameters =
+            [KernelParameterAccess::ReadOnly, KernelParameterAccess::ReadOnly, KernelParameterAccess::WriteOnly]
+                .map(|access| KernelParameter::whole_array(tile.clone(), access).unwrap());
+        let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let left = context.scratch::<f32>([8, 64], 16)?;
+            let right = context.scratch::<f32>([8, 64], 16)?;
+            for (source, destination) in references.iter().zip([&left, &right]) {
+                context.wait(&context.async_copy(source, destination)?)?;
+            }
+            references[2].write(&left.read()?.mul(&right.read()?)?)
+        })
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let launch = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let options = Options::default().with_launch(launch).with_tma(true);
+        let target = Target::new(10, 0).unwrap();
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+        let [launch] = named_operations(&module, "gpu.launch");
+        let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let [block, thread, threads] = [0, 3, 9].map(|index| body.argument(index).unwrap().as_ref());
+
+        // The threads of each block divide half of the 8 * 64 elements among themselves.
+        let [rows] = named_operations(&module, "scf.for");
+        assert_eq!(rows.operand_value(0).unwrap(), thread);
+        assert_eq!(integer_constant(rows.operand_value(1).unwrap()), 256);
+        assert_eq!(rows.operand_value(2).unwrap(), threads);
+
+        // The second block reads and writes the second half. Neither block is masked as in an ordinary paired write.
+        let index = rows.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap().argument(0).unwrap().as_ref();
+        let [store] = named_operations(&module, "memref.store");
+        assert_eq!(global_slot(store.operand_value(1).unwrap()), 2);
+        let valid = store.parent_operation().unwrap().unwrap().operand_value(0).unwrap();
+        let loads = named_operations::<2>(&module, "memref.load");
+        assert!(loads.iter().all(|load| is_shared(load.operand_value(0).unwrap())));
+        assert_ne!(loads[0].operand_value(0).unwrap(), loads[1].operand_value(0).unwrap());
+        for rank in 0..2 {
+            for element in [0, 1, 63, 64, 127, 128, 255] {
+                let value = |value| evaluate(value, vec![(block, rank), (index, element)]);
+                assert_eq!(value(store.operand_value(2).unwrap()), 256 * rank + element);
+                assert_eq!(loads.map(|load| value(load.operand_value(1).unwrap())), [256 * rank + element; 2]);
+                assert_eq!(value(valid), 1);
+            }
+        }
+        assert_serializes(&module);
+    }
+
+    #[test]
     fn test_lowering_write_pair() {
         let array = ArrayType::new_static(DataType::F32, [128]);
         let operation = KernelCallOperation::new(
@@ -6471,10 +6634,36 @@ mod tests {
         let verified = derivative.verify().unwrap();
         let context = Context::new();
         let target = Target::new(9, 0).unwrap();
-        let (module, ..) =
-            module(&context, &verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
-        let [_, _] = named_operations(&module, "memref.store");
-        assert_eq!(control_snapshot(&module).iter().filter(|name| *name == "gpu.barrier").count(), 1);
+        let module = module(&context, &verified, &target, &Options::default(), &KernelSchedule::default())
+            .unwrap()
+            .into_module();
+
+        // The first output receives `x * x` and the second one receives its tangent `x * dx + x * dx`.
+        let slot = |value| {
+            let read = producer(value);
+            let loads = named_operations::<6>(&module, "memref.load");
+            let load = loads.into_iter().find(|load| load.parent_operation().unwrap() == Some(read)).unwrap();
+            global_slot(load.operand_value(0).unwrap())
+        };
+        let factors = |value| {
+            let product = producer(value);
+            assert_eq!(product.name().as_str(), Ok("arith.mulf"));
+            [0, 1].map(|input| slot(product.operand_value(input).unwrap()))
+        };
+        let [primal, tangent] = named_operations(&module, "memref.store");
+        assert_eq!([primal, tangent].map(|store| global_slot(store.operand_value(1).unwrap())), [2, 3]);
+        assert_eq!(factors(primal.operand_value(0).unwrap()), [0, 0]);
+        let sum = producer(tangent.operand_value(0).unwrap());
+        assert_eq!(sum.name().as_str(), Ok("arith.addf"));
+        assert_eq!([0, 1].map(|input| factors(sum.operand_value(input).unwrap())), [[0, 1], [0, 1]]);
+
+        // Every load precedes both stores and one barrier publishes them together.
+        let events = operations(&module)
+            .into_iter()
+            .map(|operation| operation.name().as_str().unwrap().to_owned())
+            .filter(|name| matches!(name.as_str(), "memref.load" | "memref.store" | "gpu.barrier"))
+            .collect::<Vec<_>>();
+        assert_eq!(events, [&["memref.load"; 6][..], &["memref.store"; 2], &["gpu.barrier"]].concat());
         assert_serializes(&module);
     }
 
@@ -6507,7 +6696,9 @@ mod tests {
         let mlir_context = Context::new();
         let target = Target::new(9, 0).unwrap();
         let options = Options::default().with_launch(Launch::new(1024).unwrap());
-        let (module, ..) = module(&mlir_context, &verified, &target, &options, &KernelSchedule::default()).unwrap();
+        let module = module(&mlir_context, &verified, &target, &options, &KernelSchedule::default())
+            .unwrap()
+            .into_module();
         assert_eq!(control_snapshot(&module).iter().filter(|name| *name == "gpu.barrier").count(), 68);
     }
 
@@ -6563,7 +6754,8 @@ mod tests {
             let target = Target::new(9, 0).unwrap();
             let options =
                 Options::default().with_launch(Launch::new(32).unwrap().with_blocks_per_cluster(blocks).unwrap());
-            let (module, ..) = module(&mlir_context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
+            let module =
+                module(&mlir_context, &kernel, &target, &options, &KernelSchedule::default()).unwrap().into_module();
             let operations = operations(&module);
             let group = operations
                 .iter()
@@ -6713,7 +6905,7 @@ mod tests {
             let matrices = ArrayType::new_static(DataType::BF16, [2, rows, 16]);
             let definition = select_matrix::definition(&matrices).unwrap();
             let kernel = definition.verify().unwrap();
-            let (module, ..) = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
+            let module = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap().into_module();
             let mut memory = Vec::new();
             module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
                 match operation.name().as_str().unwrap() {
@@ -6841,7 +7033,7 @@ mod tests {
         );
         let verified = definition.verify().unwrap();
         let mlir_context = Context::new();
-        let (module, _, slots, ..) = module(
+        let LoweredKernel { module, parameter_slots: slots, .. } = module(
             &mlir_context,
             &verified,
             &Target::new(9, 0).unwrap(),
@@ -6911,7 +7103,9 @@ mod tests {
         let mlir_context = Context::new();
         let target = Target::new(9, 0).unwrap();
         let options = Options::default().with_launch(Launch::new(32).unwrap().with_blocks_per_cluster(2).unwrap());
-        let (module, ..) = module(&mlir_context, &verified, &target, &options, &KernelSchedule::default()).unwrap();
+        let module = module(&mlir_context, &verified, &target, &options, &KernelSchedule::default())
+            .unwrap()
+            .into_module();
 
         // The peer must skip both the destination load and the store.
         let mut accesses = Vec::new();
@@ -7057,7 +7251,7 @@ mod tests {
         .unwrap();
         let kernel = definition.verify().unwrap();
         let mlir_context = Context::new();
-        let (module, _, slots, bytes, _) = module(
+        let LoweredKernel { module, parameter_slots: slots, shared_memory_bytes: bytes, .. } = module(
             &mlir_context,
             &kernel,
             &Target::new(9, 0).unwrap(),
@@ -7199,7 +7393,7 @@ mod tests {
             let target = Target::new(9, 0).unwrap().with_ptx_version(9, version);
             let options =
                 Options::default().with_launch(Launch::new(32).unwrap().with_blocks_per_cluster(blocks).unwrap());
-            let (module, buffer_types, slots, ..) =
+            let LoweredKernel { module, buffer_types, parameter_slots: slots, .. } =
                 module(&mlir_context, &verified, &target, &options, &KernelSchedule::default()).unwrap();
             assert_eq!(buffer_types, vec![vector_type, scalar_type.clone(), scalar_type]);
             assert_eq!(slots, vec![0, 2]);
@@ -7340,7 +7534,7 @@ mod tests {
             let mlir_context = Context::new();
             let target = Target::new(9, 0).unwrap();
             let options = Options::default().with_launch(Launch::new(32).unwrap().with_blocks_per_cluster(2).unwrap());
-            let (module, _, slots, ..) =
+            let LoweredKernel { module, parameter_slots: slots, .. } =
                 module(&mlir_context, &verified, &target, &options, &KernelSchedule::default()).unwrap();
             assert_eq!(slots, vec![0, 2]);
             let guard = assert_atomic_update(&module, Some(code), false, (data_type.bit_width() / 8) as i64);
@@ -7407,7 +7601,8 @@ mod tests {
                 }
 
                 let kernel = definition.verify().unwrap();
-                let (module, ..) = module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+                let module =
+                    module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap().into_module();
                 let [atomic] = named_operations(&module, "llvm.inline_asm");
                 let assembly = atomic.string_attribute("asm_string").unwrap().string().as_str().unwrap();
                 assert!(assembly.contains(&format!("{scope}.gpu.global.{opcode}.noftz.v2.{name}")));
@@ -7456,7 +7651,7 @@ mod tests {
             assert_eq!(definition.interpret(vec![values, initial], 1), Ok(vec![vector(expected)]));
 
             let kernel = definition.verify().unwrap();
-            let (module, ..) = module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+            let module = module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap().into_module();
             let [atomic] = named_operations(&module, "llvm.inline_asm");
             let assembly = atomic.string_attribute("asm_string").unwrap().string().as_str().unwrap();
             let parent = atomic.parent_operation().unwrap().unwrap();
@@ -7508,7 +7703,7 @@ mod tests {
         let target = Target::new(9, 0).unwrap();
         let options = Options::default().with_launch(Launch::new(32).unwrap().with_blocks_per_cluster(2).unwrap());
         let kernel = definition.verify().unwrap();
-        let (module, ..) = module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+        let module = module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap().into_module();
         let [xor] = named_operations(&module, "llvm.atomicrmw");
         let [add] = named_operations(&module, "llvm.inline_asm");
         for atomic in [xor, add] {
@@ -7558,7 +7753,7 @@ mod tests {
             )
             .unwrap();
             let kernel = definition.verify().unwrap();
-            let (module, _, _, bytes, _) =
+            let LoweredKernel { module, shared_memory_bytes: bytes, .. } =
                 module(&mlir_context, &kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
             assert_eq!(bytes, expected_bytes);
 
@@ -7615,8 +7810,9 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let target = Target::new(12, 1).unwrap();
         let mlir_context = Context::new();
-        let (module, ..) =
-            module(&mlir_context, &kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+        let module = module(&mlir_context, &kernel, &target, &Options::default(), &KernelSchedule::default())
+            .unwrap()
+            .into_module();
         assert_eq!(global_accesses(&module), ["load", "store", "store"]);
         assert_serializes(&module);
     }
@@ -7646,7 +7842,7 @@ mod tests {
         for definition in [&definition, &batched] {
             let verified = definition.verify().unwrap();
             let mlir_context = Context::new();
-            let (module, _, slots, ..) = module(
+            let LoweredKernel { module, parameter_slots: slots, .. } = module(
                 &mlir_context,
                 &verified,
                 &Target::new(12, 1).unwrap(),
@@ -7707,7 +7903,7 @@ mod tests {
         {
             let verified = definition.verify().unwrap();
             let mlir_context = Context::new();
-            let (module, _, slots, ..) =
+            let LoweredKernel { module, parameter_slots: slots, .. } =
                 module(&mlir_context, &verified, target, &options, &KernelSchedule::default()).unwrap();
             assert_eq!(slots, vec![0, 1, 3]);
 
@@ -7762,7 +7958,9 @@ mod tests {
         let mlir_context = Context::new();
         let target = Target::new(9, 0).unwrap();
         let options = Options::default().with_launch(Launch::new(1024).unwrap());
-        let (module, ..) = module(&mlir_context, &verified, &target, &options, &KernelSchedule::default()).unwrap();
+        let module = module(&mlir_context, &verified, &target, &options, &KernelSchedule::default())
+            .unwrap()
+            .into_module();
 
         // Every thread reads slot zero. If a faster warp stores 4 first, a slower warp can take the trap.
         let mut carry = None;
@@ -7953,7 +8151,7 @@ mod tests {
         );
         let verified = definition.verify().unwrap();
         let mlir_context = Context::new();
-        let (module, _, _, bytes, _) = module(
+        let LoweredKernel { module, shared_memory_bytes: bytes, .. } = module(
             &mlir_context,
             &verified,
             &Target::new(9, 0).unwrap(),
@@ -8020,7 +8218,7 @@ mod tests {
 
             let kernel = definition.verify().unwrap();
             let mlir_context = Context::new();
-            let (module, _, _, bytes, _) = module(
+            let LoweredKernel { module, shared_memory_bytes: bytes, .. } = module(
                 &mlir_context,
                 &kernel,
                 &Target::new(9, 0).unwrap(),
@@ -8168,7 +8366,7 @@ mod tests {
         .unwrap();
         let verified = definition.verify().unwrap();
         let mlir_context = Context::new();
-        let (module, _, _, bytes, _) = module(
+        let LoweredKernel { module, shared_memory_bytes: bytes, .. } = module(
             &mlir_context,
             &verified,
             &Target::new(9, 0).unwrap(),
@@ -8267,7 +8465,7 @@ mod tests {
         );
         let verified = definition.verify().unwrap();
         let mlir_context = Context::new();
-        let (module, _, _, bytes, _) = module(
+        let LoweredKernel { module, shared_memory_bytes: bytes, .. } = module(
             &mlir_context,
             &verified,
             &Target::new(9, 0).unwrap(),
@@ -8330,7 +8528,7 @@ mod tests {
         assert_eq!(definition.interpret(inputs, 1), Ok(expected));
         let verified = definition.verify().unwrap();
         let mlir_context = Context::new();
-        let (module, _, _, bytes, _) = module(
+        let LoweredKernel { module, shared_memory_bytes: bytes, .. } = module(
             &mlir_context,
             &verified,
             &Target::new(9, 0).unwrap(),

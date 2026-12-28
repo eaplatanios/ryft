@@ -85,6 +85,8 @@
 //! [`Mma::Warp`]: crate::kernels::gpu::Mma::Warp
 //! [`Mma::Wgmma`]: crate::kernels::gpu::Mma::Wgmma
 //! [ptx]: https://docs.nvidia.com/cuda/parallel-thread-execution/#asynchronous-warpgroup-level-matrix-instructions
+//! [`GpuOperation::WarpMma`]: crate::kernels::gpu::operations::GpuOperation::WarpMma
+//! [`GpuOperation::Wgmma`]: crate::kernels::gpu::operations::GpuOperation::Wgmma
 
 use std::ops::Range;
 
@@ -92,14 +94,14 @@ use ryft_core::{
     Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId,
     DataType, DotOperation, InstructionId, Operation as CoreOperation, RegionRef, ScaledDotOperation, ValueId,
 };
-use ryft_kernels::{KernelExtension, KernelOperation};
+use ryft_kernels::KernelOperation;
 use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Operation as MlirOperation, Type, Value};
 
 use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::validation::array_type;
 use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowered, Lowering, Plan, append, shape};
-use crate::kernels::gpu::operations::{GpuOperation, supports_warp_mma};
+use crate::kernels::gpu::operations::{GpuExtension, supports_warp_mma};
 use crate::kernels::gpu::scheduling::wgmma::WgmmaStep;
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Launch, Options, wgmma_issue_width};
@@ -474,7 +476,7 @@ impl Plan {
     /// Gives two consecutive independent products a common final wait. Require private output storage and keep the
     /// combined accumulator footprint within that of a single 256-column product. A selected commit order always keeps
     /// its own final wait, even if it matched the default order before pairing.
-    pub(super) fn plan_wgmma_pairs<Extension: KernelExtension + Into<GpuOperation>>(
+    pub(super) fn plan_wgmma_pairs<Extension: GpuExtension>(
         &mut self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         options: &Options,
@@ -602,7 +604,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Packs and issues two adjacent independent products. Both results are available after the common wait.
-    pub(super) fn wgmma_pair<Extension: KernelExtension + Into<GpuOperation>>(
+    pub(super) fn wgmma_pair<Extension: GpuExtension>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         plan: &Plan,
@@ -1288,7 +1290,13 @@ mod tests {
                 ArrayType::new_static(DataType::BF16, [contraction, columns]),
             ];
             let output = ArrayType::new_static(DataType::F32, [rows, columns]);
-            assert!(matches!(validate_warp(launch, &dot, &inputs, &output), Err(Error::Unsupported { .. })));
+            assert!(matches!(
+                validate_warp(launch, &dot, &inputs, &output),
+                Err(Error::Unsupported { operation: "dot", reason })
+                    if reason == "`mma.sync` requires whole warps and ordinary `BF16` matmul with explicit `F32` \
+                                  accumulation and positive M, N and K. M must be at most 16 or divisible by 16, N \
+                                  divisible by 8 and K divisible by 16",
+            ));
         }
     }
 
@@ -1570,7 +1578,9 @@ mod tests {
             let kernel = definition.verify().unwrap();
             let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
             let mlir_context = Context::new();
-            let (module, _, _, shared, _) = module(&mlir_context, &kernel, &target, options, &schedule).unwrap();
+            let lowered = module(&mlir_context, &kernel, &target, options, &schedule).unwrap();
+            let shared = lowered.shared_memory_bytes();
+            let module = lowered.into_module();
             assert_eq!(shared, bytes);
 
             let mut issued = Vec::new();
@@ -1647,6 +1657,70 @@ mod tests {
                 let [first, second] = named_operations(&module, "llvm.inline_asm");
                 assert_eq!(producer(a.operand_value(0).unwrap()), first);
                 assert_eq!(producer(c.operand_value(0).unwrap()), second);
+
+                // Follows the copies between buffers from `buffer` to a kernel parameter, either back to the source or
+                // forward to the destination, and returns the position of that parameter.
+                let copies = operations(&module)
+                    .into_iter()
+                    .filter(|operation| operation.name().as_str() == Ok("memref.store"))
+                    .filter_map(|store| {
+                        let mut value = producer(store.operand_value(0).unwrap());
+                        if value.name().as_str() == Ok("scf.if") {
+                            let taken = value.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+                            value = producer(taken.terminator().unwrap().unwrap().operand_value(0).unwrap());
+                        }
+                        let copied = value.name().as_str() == Ok("memref.load");
+                        copied.then(|| [value.operand_value(0).unwrap(), store.operand_value(1).unwrap()])
+                    })
+                    .collect::<Vec<_>>();
+                let parameter = |mut buffer, forward: bool| loop {
+                    if let Ok(index) = producer(buffer).integer_attribute("mosaic_gpu.from_kernel_arg_idx") {
+                        return index.signless_value();
+                    }
+                    let [from, to] = if forward { [0, 1] } else { [1, 0] };
+                    buffer = copies.iter().find(|copy| copy[from] == buffer).unwrap()[to];
+                };
+
+                // Both products read the first parameter through one packed copy. Only the accumulating pair also
+                // shares the right matrix, and only its second product starts from the third parameter.
+                let packed = |mut descriptor| {
+                    while producer(descriptor).name().as_str() != Ok("memref.extract_aligned_pointer_as_index") {
+                        descriptor = producer(descriptor).operand_value(0).unwrap();
+                    }
+                    producer(descriptor).operand_value(0).unwrap()
+                };
+                let inputs =
+                    [a, b, c, d].map(|product| [1, 2].map(|input| packed(product.operand_value(input).unwrap())));
+                assert_eq!(inputs[0], inputs[1]);
+                assert_eq!(inputs[2], inputs[3]);
+                assert_eq!(inputs[0][0], inputs[2][0]);
+                assert_eq!(inputs[0][1] == inputs[2][1], shared);
+                assert_eq!(inputs[0].map(|buffer| parameter(buffer, false)), [0, 1]);
+                assert_eq!(inputs[2].map(|buffer| parameter(buffer, false)), [0, if shared { 1 } else { 2 }]);
+                for register in 0..8 {
+                    let initial = producer(first.operand_value(register).unwrap());
+                    assert_eq!(initial.name().as_str(), Ok("arith.constant"));
+                    let initial = producer(second.operand_value(register).unwrap());
+                    if shared {
+                        assert_eq!(initial.name().as_str(), Ok("memref.load"));
+                        assert_eq!(parameter(initial.operand_value(0).unwrap(), false), 2);
+                    } else {
+                        assert_eq!(initial.name().as_str(), Ok("arith.constant"));
+                    }
+                }
+
+                // The last issue of each product supplies the matching output.
+                let mut outputs = Vec::new();
+                for store in operations(&module) {
+                    if store.name().as_str() == Ok("memref.store") {
+                        let result = producer(store.operand_value(0).unwrap());
+                        if result.name().as_str() == Ok("llvm.extractvalue") {
+                            let product = producer(result.operand_value(0).unwrap());
+                            outputs.push((product, parameter(store.operand_value(1).unwrap(), true)));
+                        }
+                    }
+                }
+                assert_eq!(outputs, [[(b, 3); 8], [(d, 4); 8]].concat());
 
                 // A fence with no register operands cannot keep LLVM from moving register initialization
                 // into the middle of the issue sequence. Both tied tuples must precede the common fence.

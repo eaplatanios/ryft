@@ -637,7 +637,8 @@ impl<'c, 't> Lowering<'c, 't> {
                     (!project).into(),
                     Some(ProductScales::new(
                         scales,
-                        product.data_type == DataType::U8,
+                        if product.data_type == DataType::U8 { DataType::F8E4M3FN } else { DataType::F8E8M0FNU },
+                        ScaleCopy::Replicated,
                         [product.right.rows, product.left.blocks],
                     )),
                 )?;
@@ -707,7 +708,8 @@ impl<'c, 't> Lowering<'c, 't> {
         let right = self.tmem_descriptor_at(block, right, fields)?;
         let destination = self.tmem_address(block, destination, 0)?;
         let scales = [self.tmem_address(block, scales[0], 0)?, self.tmem_address(block, scales[1], 0)?];
-        let scales = ProductScales::new(scales, packed, [columns, bytes / if packed { 8 } else { 32 }]);
+        let (scale_type, group) = if packed { (DataType::F8E4M3FN, 8) } else { (DataType::F8E8M0FNU, 32) };
+        let scales = ProductScales::new(scales, scale_type, ScaleCopy::Replicated, [columns, bytes / group]);
         let data_type = if packed { DataType::U8 } else { DataType::F8E4M3FN };
         self.tmem_issue(
             block,
