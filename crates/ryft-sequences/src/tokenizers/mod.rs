@@ -2,8 +2,8 @@
 //!
 //! Use [`BytePairEncodingTokenizer::from_ranks`] if you have the bytes of each token in rank order. To load a model
 //! release, use [`HuggingFaceTokenizer::from_file`] for `tokenizer.json` or [`TekkenTokenizer::from_file`] for
-//! `tekken.json`. All three implement [`Tokenizer`]. Use [`BatchEncoder`] to encode independent documents together
-//! and [`Tokenizer::encoder`] for chunks of a single document.
+//! `tekken.json`. All three implement [`Tokenizer`]. Use [`BatchTokenEncoder`] to encode independent documents
+//! together and [`Tokenizer::encoder`] for chunks of a single document.
 //!
 //! [`Tokenizer::encode`] takes a [`SpecialTokenEncoding`] argument. Use [`SpecialTokenEncoding::Literal`] if you want
 //! text that spells a special token (e.g., the "begin of sequence" token) to be treated as ordinary text, and use
@@ -111,7 +111,7 @@
 //!
 //! A tokenizer can merge the end of one part of a text with the start of the next one, so a token does not always
 //! belong to a single part. To keep the parts apart, label them in an [`AnnotatedText`] and encode it with a
-//! [`SplitEncoder`], whose documentation has an example that follows the labels from the text to the tokens.
+//! [`SplitTokenEncoder`], whose documentation has an example that follows the labels from the text to the tokens.
 
 pub mod batch;
 pub mod byte_pair_encoding;
@@ -123,13 +123,13 @@ mod decoding;
 mod matching;
 mod normalization;
 
-pub use batch::{BatchEncoder, BatchEncodingError, TokenBatch};
+pub use batch::{BatchEncodingError, BatchTokenEncoder, TokenBatch};
 pub use byte_pair_encoding::{BytePairEncodingError, BytePairEncodingTokenizer};
 pub use hugging_face::HuggingFaceTokenizer;
 pub use tekken::TekkenTokenizer;
 
 #[cfg(feature = "parallel")]
-pub use batch::ParallelBatchEncoder;
+pub use batch::ParallelBatchTokenEncoder;
 
 use std::str::from_utf8;
 use std::sync::Arc;
@@ -578,7 +578,6 @@ impl<Ids: AsRef<[TokenId]> + ?Sized, T: Tokenizer + ?Sized> Processor<Ids> for T
     }
 }
 
-// TODO(eaplatanios): Should this be renamed to `SplitTokenizationEncodingProcessor`?
 /// [`Processor`] that encodes an [`AnnotatedText`] such that no token crosses the start or the end of the annotations
 /// that a function selects.
 ///
@@ -594,7 +593,7 @@ impl<Ids: AsRef<[TokenId]> + ?Sized, T: Tokenizer + ?Sized> Processor<Ids> for T
 ///
 /// ```rust
 /// # use ryft_sequences::{
-/// #     AnnotatedText, BytePairEncodingTokenizer, Processor, Projection, SpecialTokenEncoding, SplitEncoder,
+/// #     AnnotatedText, BytePairEncodingTokenizer, Processor, Projection, SpecialTokenEncoding, SplitTokenEncoder,
 /// #     Tokenizer,
 /// # };
 ///
@@ -646,7 +645,7 @@ impl<Ids: AsRef<[TokenId]> + ?Sized, T: Tokenizer + ?Sized> Processor<Ids> for T
 /// // Tokens:    | foot  | ball  |.|
 /// //            0       1       2 3
 /// let encoder =
-///     SplitEncoder::new(&tokenizer, SpecialTokenEncoding::Literal, |label| matches!(label, Label::Action(_)));
+///     SplitTokenEncoder::new(&tokenizer, SpecialTokenEncoding::Literal, |label| matches!(label, Label::Action(_)));
 /// let (tokens, alignment) = encoder.process_with_alignment(&text)?.into_parts();
 /// assert_eq!(tokens, [256, 257, 46]);
 ///
@@ -677,7 +676,7 @@ impl<Ids: AsRef<[TokenId]> + ?Sized, T: Tokenizer + ?Sized> Processor<Ids> for T
 /// [`AnnotatedText`] and pass this encoder to [`Processor::then`]. The documentation of the [`trees`](crate::trees)
 /// module has an example.
 #[derive(Clone, Debug)]
-pub struct SplitEncoder<'o, T: ?Sized, F> {
+pub struct SplitTokenEncoder<'o, T: ?Sized, F> {
     /// Tokenizer that encodes each piece of the text.
     tokenizer: &'o T,
 
@@ -691,8 +690,8 @@ pub struct SplitEncoder<'o, T: ?Sized, F> {
     exact_alignment: bool,
 }
 
-impl<'o, T: ?Sized, F> SplitEncoder<'o, T, F> {
-    /// Creates a [`SplitEncoder`].
+impl<'o, T: ?Sized, F> SplitTokenEncoder<'o, T, F> {
+    /// Creates a [`SplitTokenEncoder`].
     ///
     /// # Parameters
     ///
@@ -737,7 +736,7 @@ impl<'o, T: ?Sized, F> SplitEncoder<'o, T, F> {
     }
 }
 
-impl<A, T: Tokenizer + ?Sized, F: Fn(&A) -> bool> Processor<AnnotatedText<A>> for SplitEncoder<'_, T, F> {
+impl<A, T: Tokenizer + ?Sized, F: Fn(&A) -> bool> Processor<AnnotatedText<A>> for SplitTokenEncoder<'_, T, F> {
     type Source = Bytes;
     type Target = Tokens;
     type Output = Vec<TokenId>;
@@ -1244,12 +1243,12 @@ mod tests {
 
         assert_eq!(PlainTokenizer.encoding_processor(SpecialTokenEncoding::Literal).process("a"), Ok(vec![0]));
         assert_eq!(PlainTokenizer.decoding_processor(SpecialTokenDecoding::Keep).process(&[0]), Ok("a".to_string()));
-        let encoder = SplitEncoder::new(&PlainTokenizer, SpecialTokenEncoding::Literal, |_: &()| true);
+        let encoder = SplitTokenEncoder::new(&PlainTokenizer, SpecialTokenEncoding::Literal, |_: &()| true);
         assert_eq!(encoder.process(&AnnotatedText::from("a")), Ok(vec![0]));
     }
 
     #[test]
-    fn test_split_encoder_process() {
+    fn test_split_token_encoder_process() {
         // Two annotations overlap in `ababab`. The first one covers the bytes `1..4` and the second one `3..6`.
         let tokenizer = overlapping_tokenizer();
         let mut text = AnnotatedText::from("a");
@@ -1261,23 +1260,25 @@ mod tests {
         text.push_str("ab");
         text.extend(second);
 
-        let encoder = SplitEncoder::new(&tokenizer, SpecialTokenEncoding::Literal, |_: &&str| false);
+        let encoder = SplitTokenEncoder::new(&tokenizer, SpecialTokenEncoding::Literal, |_: &&str| false);
         assert_eq!(encoder.process(&text), Ok(vec![2, 2, 2]));
-        let encoder = SplitEncoder::new(&tokenizer, SpecialTokenEncoding::Literal, |label: &&str| *label == "first");
+        let encoder =
+            SplitTokenEncoder::new(&tokenizer, SpecialTokenEncoding::Literal, |label: &&str| *label == "first");
         assert_eq!(encoder.process(&text), Ok(vec![0, 1, 2, 2]));
-        let encoder = SplitEncoder::new(&tokenizer, SpecialTokenEncoding::Literal, |label: &&str| *label == "second");
+        let encoder =
+            SplitTokenEncoder::new(&tokenizer, SpecialTokenEncoding::Literal, |label: &&str| *label == "second");
         assert_eq!(encoder.process(&text), Ok(vec![2, 0, 1, 2]));
 
         // The encoder only finds the special token `ba` within a piece.
-        let encoder = SplitEncoder::new(&tokenizer, SpecialTokenEncoding::Parse, |_: &&str| false);
+        let encoder = SplitTokenEncoder::new(&tokenizer, SpecialTokenEncoding::Parse, |_: &&str| false);
         assert_eq!(encoder.process(&text), Ok(vec![0, 3, 3, 1]));
-        let encoder = SplitEncoder::new(&tokenizer, SpecialTokenEncoding::Parse, |label: &&str| *label == "first");
+        let encoder = SplitTokenEncoder::new(&tokenizer, SpecialTokenEncoding::Parse, |label: &&str| *label == "first");
         assert_eq!(encoder.process(&text), Ok(vec![0, 3, 1, 2]));
     }
 
     #[test]
-    fn test_split_encoder_process_errors() {
-        let encoder = SplitEncoder::new(&CharacterTokenizer, SpecialTokenEncoding::Literal, |_: &()| true);
+    fn test_split_token_encoder_process_errors() {
+        let encoder = SplitTokenEncoder::new(&CharacterTokenizer, SpecialTokenEncoding::Literal, |_: &()| true);
         let mut text = AnnotatedText::from("a");
         text.annotate(());
         text.push_str("é");
@@ -1287,12 +1288,12 @@ mod tests {
     }
 
     #[test]
-    fn test_split_encoder_process_with_alignment() {
+    fn test_split_token_encoder_process_with_alignment() {
         // The tokenizer drops `-`, and `é` has one token for each of its two bytes. Split a text at every range.
         let mut ranks = (0..=u8::MAX).map(|byte| vec![byte]).collect::<Vec<_>>();
         ranks.push(b"ab".to_vec());
         let tokenizer = BytePairEncodingTokenizer::from_ranks(ranks, "[^-]+", vec!["ba".to_string()]).unwrap();
-        let encoder = SplitEncoder::new(&tokenizer, SpecialTokenEncoding::Parse, |_: &()| true);
+        let encoder = SplitTokenEncoder::new(&tokenizer, SpecialTokenEncoding::Parse, |_: &()| true);
         let content = "ab-ébab";
         let boundaries = (0..=content.len()).filter(|boundary| content.is_char_boundary(*boundary)).collect::<Vec<_>>();
         for (index, &start) in boundaries.iter().enumerate() {
@@ -1318,7 +1319,7 @@ mod tests {
     }
 
     #[test]
-    fn test_split_encoder_process_with_alignment_nested_annotations() {
+    fn test_split_token_encoder_process_with_alignment_nested_annotations() {
         // The annotations `outer` and `inner` start together, and `point` is where `inner` ends. The encoder ignores
         // `part`, whose end is inside the last token.
         //
@@ -1344,7 +1345,8 @@ mod tests {
         text.extend(part);
         text.push_str("b");
 
-        let encoder = SplitEncoder::new(&tokenizer, SpecialTokenEncoding::Literal, |label: &&str| *label != "part");
+        let encoder =
+            SplitTokenEncoder::new(&tokenizer, SpecialTokenEncoding::Literal, |label: &&str| *label != "part");
         let (tokens, alignment) = encoder.process_with_alignment(&text).unwrap().into_parts();
         assert_eq!(tokens, [2, 0, 1, 2]);
 
@@ -1366,7 +1368,7 @@ mod tests {
     }
 
     #[test]
-    fn test_split_encoder_process_with_alignment_without_exact_alignment() {
+    fn test_split_token_encoder_process_with_alignment_without_exact_alignment() {
         // The encoder splits at `outer`. Only the piece in which `inner` starts has the origin of each token.
         //
         //            0 1 2 3 4 5 6 7 8
@@ -1384,7 +1386,8 @@ mod tests {
         text.extend(outer);
         text.push_str("aab");
 
-        let encoder = SplitEncoder::new(&tokenizer, SpecialTokenEncoding::Literal, |label: &&str| *label == "outer");
+        let encoder =
+            SplitTokenEncoder::new(&tokenizer, SpecialTokenEncoding::Literal, |label: &&str| *label == "outer");
         let exact = encoder.process_with_alignment(&text).unwrap();
         let encoder = encoder.with_exact_alignment(false);
         let (tokens, alignment) = encoder.process_with_alignment(&text).unwrap().into_parts();
@@ -1411,9 +1414,9 @@ mod tests {
     }
 
     #[test]
-    fn test_split_encoder_process_with_alignment_empty_text() {
+    fn test_split_token_encoder_process_with_alignment_empty_text() {
         // The tokenizer never sees an empty piece, for which its alignment would be invalid.
-        let encoder = SplitEncoder::new(&CharacterTokenizer, SpecialTokenEncoding::Literal, |_: &()| true);
+        let encoder = SplitTokenEncoder::new(&CharacterTokenizer, SpecialTokenEncoding::Literal, |_: &()| true);
         let mut text = AnnotatedText::new();
         text.annotate(());
         text.annotate(());

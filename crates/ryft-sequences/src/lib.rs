@@ -11,8 +11,8 @@
 //!
 //!   - [`tokenizers`] encodes text as token identifiers and decodes them all at once or as they arrive. Build a
 //!     [`BytePairEncodingTokenizer`] from ranked byte strings or load a model release with [`HuggingFaceTokenizer`]
-//!     (i.e., a `tokenizer.json`) or [`TekkenTokenizer`] (i.e., a `tekken.json`). [`BatchEncoder`] packs the tokens of
-//!     independent documents into one buffer. [`SplitEncoder`] keeps the tokens of labeled parts of a text apart.
+//!     (i.e., a `tokenizer.json`) or [`TekkenTokenizer`] (i.e., a `tekken.json`). [`BatchTokenEncoder`] packs tokens
+//!     from independent documents into one buffer. [`SplitTokenEncoder`] keeps tokens of labeled parts of a text apart.
 //!   - [`renderers`] turns a conversation into the tokens and supervision mask that a chat model expects and parses its
 //!     responses. A [`Renderer`] implements the format of one model family with the tokenizer that you supply. It can
 //!     also report the message, turn and region that each token belongs to. A [`ResponseParser`] returns the text and
@@ -54,14 +54,14 @@ pub use renderers::{
     ResponseParser, ResponsePartKind, ResponsePiece, ResponseTextParser, Role, Tool, ToolCall, ToolOutput, ToolResult,
     Turn,
 };
-pub use trees::{Nodes, ProcessedNode, Tree, TreeBlock, TreeError, TreeLayout, TreeNode, TreeNodeId};
+pub use trees::{PathNodes, ProcessedTreeNode, Tree, TreeBlock, TreeError, TreeLayout, TreeNode, TreeNodeId};
 
 // The path starts with `self` because the external `tokenizers` crate has the same name as the module.
 pub use self::tokenizers::{
-    BatchEncoder, BatchEncodingError, BytePairEncodingError, BytePairEncodingTokenizer, Bytes, HuggingFaceTokenizer,
-    SpecialTokenDecoding, SpecialTokenEncoding, SplitEncoder, TekkenTokenizer, TokenBatch, TokenId,
-    TokenizationDecodingProcessor, TokenizationEncodingProcessor, Tokenizer, TokenizerError, Tokens,
+    BatchEncodingError, BatchTokenEncoder, BytePairEncodingError, BytePairEncodingTokenizer, Bytes,
+    HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, SplitTokenEncoder, TekkenTokenizer, TokenBatch,
+    TokenId, TokenizationDecodingProcessor, TokenizationEncodingProcessor, Tokenizer, TokenizerError, Tokens,
 };
 
 #[cfg(feature = "parallel")]
-pub use self::tokenizers::ParallelBatchEncoder;
+pub use self::tokenizers::ParallelBatchTokenEncoder;

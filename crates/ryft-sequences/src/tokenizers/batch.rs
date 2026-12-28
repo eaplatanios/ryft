@@ -1,4 +1,4 @@
-//! Encode independent documents into one flat buffer. See [`BatchEncoder`].
+//! Encode independent documents into one flat buffer. See [`BatchTokenEncoder`].
 
 use std::collections::TryReserveError;
 #[cfg(feature = "parallel")]
@@ -72,13 +72,13 @@ impl TokenBatch {
 /// them separate.
 ///
 /// ```rust
-/// use ryft_sequences::{BatchEncoder, BytePairEncodingTokenizer, SpecialTokenEncoding};
+/// use ryft_sequences::{BatchTokenEncoder, BytePairEncodingTokenizer, SpecialTokenEncoding};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let mut ranks = (0..=u8::MAX).map(|byte| vec![byte]).collect::<Vec<_>>();
 /// ranks.extend([b"foot".to_vec(), b"ball".to_vec(), b"football".to_vec()]);
 /// let tokenizer = BytePairEncodingTokenizer::from_ranks(ranks, "(?s).+", Vec::new())?;
-/// let encoder = BatchEncoder::new(&tokenizer);
+/// let encoder = BatchTokenEncoder::new(&tokenizer);
 ///
 /// let texts = ["foot", "", "ball"];
 /// let (batch, maps) = encoder.encode_with_alignment(&texts, SpecialTokenEncoding::Literal)?;
@@ -90,12 +90,12 @@ impl TokenBatch {
 /// # }
 /// ```
 #[derive(Debug)]
-pub struct BatchEncoder<'t, T: ?Sized> {
+pub struct BatchTokenEncoder<'t, T: ?Sized> {
     /// Tokenizer that sees each input as a complete document.
     tokenizer: &'t T,
 }
 
-impl<'t, T: Tokenizer + ?Sized> BatchEncoder<'t, T> {
+impl<'t, T: Tokenizer + ?Sized> BatchTokenEncoder<'t, T> {
     /// Creates a serial encoder. Use this when the caller already distributes work across threads.
     pub fn new(tokenizer: &'t T) -> Self {
         Self { tokenizer }
@@ -104,12 +104,12 @@ impl<'t, T: Tokenizer + ?Sized> BatchEncoder<'t, T> {
     /// Starts a private pool for this encoder. Reuse it across batches to amortize worker startup. Requires the
     /// `parallel` feature.
     #[cfg(feature = "parallel")]
-    pub fn with_workers(self, count: NonZeroUsize) -> Result<ParallelBatchEncoder<'t, T>, BatchEncodingError> {
+    pub fn with_workers(self, count: NonZeroUsize) -> Result<ParallelBatchTokenEncoder<'t, T>, BatchEncodingError> {
         let pool = ThreadPoolBuilder::new()
             .num_threads(count.get())
             .build()
             .map_err(|error| BatchEncodingError::Workers { message: error.to_string() })?;
-        Ok(ParallelBatchEncoder { tokenizer: self.tokenizer, pool })
+        Ok(ParallelBatchTokenEncoder { tokenizer: self.tokenizer, pool })
     }
 
     /// Calls [`Tokenizer::encode`] once per document, stopping at the first error.
@@ -133,7 +133,7 @@ impl<'t, T: Tokenizer + ?Sized> BatchEncoder<'t, T> {
     }
 }
 
-/// A [`BatchEncoder`] with a fixed pool shared across calls. Construct it with [`BatchEncoder::with_workers`].
+/// A [`BatchTokenEncoder`] with a fixed pool shared across calls. Create it with [`BatchTokenEncoder::with_workers`].
 ///
 /// The pool processes groups of whole documents in parallel. The encoder runs serially when there is too little work
 /// outside the largest document. Only the tokenizer's own caches can persist between calls.
@@ -143,7 +143,7 @@ impl<'t, T: Tokenizer + ?Sized> BatchEncoder<'t, T> {
 /// in input order, even when a later document completes first. Other calls already in progress can finish on error.
 #[cfg(feature = "parallel")]
 #[derive(Debug)]
-pub struct ParallelBatchEncoder<'t, T: ?Sized> {
+pub struct ParallelBatchTokenEncoder<'t, T: ?Sized> {
     /// Shared tokenizer for all workers.
     tokenizer: &'t T,
 
@@ -152,8 +152,8 @@ pub struct ParallelBatchEncoder<'t, T: ?Sized> {
 }
 
 #[cfg(feature = "parallel")]
-impl<T: Tokenizer + ?Sized> ParallelBatchEncoder<'_, T> {
-    /// Encodes independent documents as in [`BatchEncoder::encode`].
+impl<T: Tokenizer + ?Sized> ParallelBatchTokenEncoder<'_, T> {
+    /// Encodes independent documents as in [`BatchTokenEncoder::encode`].
     pub fn encode(
         &self,
         documents: &[impl AsRef<str> + Sync],
@@ -163,7 +163,7 @@ impl<T: Tokenizer + ?Sized> ParallelBatchEncoder<'_, T> {
         Ok(batch)
     }
 
-    /// Returns the tokens and document-local alignments as in [`BatchEncoder::encode_with_alignment`].
+    /// Returns the tokens and document-local alignments as in [`BatchTokenEncoder::encode_with_alignment`].
     pub fn encode_with_alignment(
         &self,
         documents: &[impl AsRef<str> + Sync],
@@ -314,7 +314,7 @@ mod tests {
     /// of text that the tokenizer drops.
     fn assert_aligned_batch(tokenizer: &impl Tokenizer) {
         let texts = ["a", "b", "", "-", "ab", "ba", "--ab-b", "ab"];
-        let encoder = BatchEncoder::new(tokenizer);
+        let encoder = BatchTokenEncoder::new(tokenizer);
         for mode in [SpecialTokenEncoding::Literal, SpecialTokenEncoding::Parse] {
             let plain = encoder.encode(&texts, mode).unwrap();
             let (batch, maps) = encoder.encode_with_alignment(&texts, mode).unwrap();
@@ -348,13 +348,13 @@ mod tests {
             "model": {"type": "BPE", "vocab": {"a": usize::MAX - 1, "b": 0}, "merges": []},
         });
         let tokenizer = HuggingFaceTokenizer::from_json(&definition.to_string()).unwrap();
-        let batch = BatchEncoder::new(&tokenizer).encode(&["a", "ba"], SpecialTokenEncoding::Literal).unwrap();
+        let batch = BatchTokenEncoder::new(&tokenizer).encode(&["a", "ba"], SpecialTokenEncoding::Literal).unwrap();
         assert_eq!(batch.tokens(), &[usize::MAX - 1, 0, usize::MAX - 1]);
     }
 
     #[test]
     fn test_token_batch_offsets() {
-        let batch = BatchEncoder::new(&tokenizer())
+        let batch = BatchTokenEncoder::new(&tokenizer())
             .encode(&["", "aa", "", "", "b", ""], SpecialTokenEncoding::Literal)
             .unwrap();
         assert_eq!(batch.offsets(), &[0, 0, 2, 2, 2, 3, 3]);
@@ -362,7 +362,9 @@ mod tests {
 
     #[test]
     fn test_token_batch_document() {
-        let batch = BatchEncoder::new(&tokenizer()).encode(&["ba", "", "ab"], SpecialTokenEncoding::Literal).unwrap();
+        let batch = BatchTokenEncoder::new(&tokenizer())
+            .encode(&["ba", "", "ab"], SpecialTokenEncoding::Literal)
+            .unwrap();
         assert_eq!(batch.document(0), Some([99, 98].as_slice()));
         assert_eq!(batch.document(1), Some([].as_slice()));
         assert_eq!(batch.document(2), Some([257].as_slice()));
@@ -371,10 +373,10 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_encoder_new() {
+    fn test_batch_token_encoder_new() {
         // Serial encoding accepts a tokenizer that implements only the required functions.
         let tokenizer = CharacterTokenizer;
-        let encoder = BatchEncoder::new(&tokenizer);
+        let encoder = BatchTokenEncoder::new(&tokenizer);
         let texts: [&str; 0] = [];
         let (batch, maps) = encoder.encode_with_alignment(&texts, SpecialTokenEncoding::Parse).unwrap();
         assert!(batch.tokens().is_empty());
@@ -385,23 +387,23 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
-    fn test_batch_encoder_with_workers() {
-        let encoder = BatchEncoder::new(&CharacterTokenizer).with_workers(NonZeroUsize::new(2).unwrap()).unwrap();
+    fn test_batch_token_encoder_with_workers() {
+        let encoder = BatchTokenEncoder::new(&CharacterTokenizer).with_workers(NonZeroUsize::new(2).unwrap()).unwrap();
         assert_eq!(encoder.pool.current_num_threads(), 2);
     }
 
     #[test]
-    fn test_batch_encoder_encode() {
+    fn test_batch_token_encoder_encode() {
         // Neither the ordinary merge ab nor the parsed special ba crosses a document boundary.
         let texts = ["a", "b", "a", "ab", "ba"].map(String::from);
-        let batch = BatchEncoder::new(&tokenizer()).encode(&texts, SpecialTokenEncoding::Parse).unwrap();
+        let batch = BatchTokenEncoder::new(&tokenizer()).encode(&texts, SpecialTokenEncoding::Parse).unwrap();
         assert_eq!(batch.tokens(), &[98, 99, 98, 257, 0]);
         assert_eq!(batch.offsets(), &[0, 1, 2, 3, 4, 5]);
     }
 
     #[test]
-    fn test_batch_encoder_encode_errors() {
-        let encoder = BatchEncoder::new(&CharacterTokenizer);
+    fn test_batch_token_encoder_encode_errors() {
+        let encoder = BatchTokenEncoder::new(&CharacterTokenizer);
         let texts = ["ok", "abc", "é", "è"];
         let mode = SpecialTokenEncoding::Literal;
         for error in
@@ -420,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_encoder_encode_with_alignment() {
+    fn test_batch_token_encoder_encode_with_alignment() {
         let tokenizer = tokenizer();
         let vocab = (1..tokenizer.vocabulary_size())
             .map(|id| json!({"rank": id - 1, "token_bytes": STANDARD.encode(tokenizer.token_bytes(id).unwrap())}))
@@ -437,27 +439,27 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
-    fn test_parallel_batch_encoder_encode() {
+    fn test_parallel_batch_token_encoder_encode() {
         // Even excluding the largest document, there is enough work to distribute among several workers.
         let texts = ["ab".repeat(12_000), "ba".repeat(10_000), "a-b".repeat(6_000)];
         let tokenizer = tokenizer();
         let mode = SpecialTokenEncoding::Parse;
-        let expected = BatchEncoder::new(&tokenizer).encode(&texts, mode).unwrap();
+        let expected = BatchTokenEncoder::new(&tokenizer).encode(&texts, mode).unwrap();
         for workers in [1, 2, 4] {
-            let encoder = BatchEncoder::new(&tokenizer).with_workers(NonZeroUsize::new(workers).unwrap()).unwrap();
+            let encoder = BatchTokenEncoder::new(&tokenizer).with_workers(NonZeroUsize::new(workers).unwrap()).unwrap();
             assert_eq!(encoder.encode(&texts, mode).unwrap(), expected);
         }
     }
 
     #[cfg(feature = "parallel")]
     #[test]
-    fn test_parallel_batch_encoder_encode_errors() {
+    fn test_parallel_batch_token_encoder_encode_errors() {
         // The first group processes a long document before failing. A later group can fail immediately.
         let prefix = "a".repeat(16_200);
         let suffix = "b".repeat(32_768);
         let texts = [prefix.as_str(), "é", "è", &suffix, &suffix];
         let mode = SpecialTokenEncoding::Literal;
-        let encoder = BatchEncoder::new(&CharacterTokenizer).with_workers(NonZeroUsize::new(2).unwrap()).unwrap();
+        let encoder = BatchTokenEncoder::new(&CharacterTokenizer).with_workers(NonZeroUsize::new(2).unwrap()).unwrap();
         for error in
             [encoder.encode(&texts, mode).unwrap_err(), encoder.encode_with_alignment(&texts, mode).unwrap_err()]
         {
@@ -469,13 +471,13 @@ mod tests {
         }
 
         let retry = [prefix.as_str(), "x", "y", &suffix, &suffix];
-        let expected = BatchEncoder::new(&CharacterTokenizer).encode(&retry, mode).unwrap();
+        let expected = BatchTokenEncoder::new(&CharacterTokenizer).encode(&retry, mode).unwrap();
         assert_eq!(encoder.encode(&retry, mode).unwrap(), expected);
     }
 
     #[cfg(feature = "parallel")]
     #[test]
-    fn test_parallel_batch_encoder_encode_with_alignment() {
+    fn test_parallel_batch_token_encoder_encode_with_alignment() {
         let gap = "-".repeat(20_000);
         let texts = [format!("{gap}ba"), String::new(), format!("ab{gap}b"), gap];
         let mut reversed = texts.each_ref();
@@ -483,14 +485,14 @@ mod tests {
 
         // Both calls share the pool. Their order, special token policy and document-local origins are independent.
         let tokenizer = tokenizer();
-        let encoder = BatchEncoder::new(&tokenizer).with_workers(NonZeroUsize::new(3).unwrap()).unwrap();
+        let encoder = BatchTokenEncoder::new(&tokenizer).with_workers(NonZeroUsize::new(3).unwrap()).unwrap();
         let (plain, (batch, maps)) = scope(|scope| {
             let plain = scope.spawn(|| encoder.encode(&reversed, SpecialTokenEncoding::Literal).unwrap());
             let aligned = encoder.encode_with_alignment(&texts, SpecialTokenEncoding::Parse).unwrap();
             (plain.join().unwrap(), aligned)
         });
 
-        let serial = BatchEncoder::new(&tokenizer);
+        let serial = BatchTokenEncoder::new(&tokenizer);
         assert_eq!(plain, serial.encode(&reversed, SpecialTokenEncoding::Literal).unwrap());
         let (expected, expected_maps) = serial.encode_with_alignment(&texts, SpecialTokenEncoding::Parse).unwrap();
         assert_eq!(batch, expected);

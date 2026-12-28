@@ -18,13 +18,14 @@ use serde_json::{Value, from_str, json, to_vec};
 use sha2::{Digest, Sha256};
 
 use ryft_sequences::{
-    Alignment, BatchEncoder, BytePairEncodingTokenizer, Bytes, HuggingFaceTokenizer, Processed, SpecialTokenEncoding,
-    StreamingProcessor, TekkenTokenizer, TokenBatch, TokenId, Tokenizer, Tokens,
+    Alignment, BatchTokenEncoder, BytePairEncodingTokenizer, Bytes, HuggingFaceTokenizer, Processed,
+    SpecialTokenEncoding, StreamingProcessor, TekkenTokenizer, TokenBatch, TokenId, Tokenizer, Tokens,
 };
+
+use super::{MULTILINGUAL_TEXT, definition};
 
 #[cfg(feature = "benchmark-allocations")]
 use super::allocations;
-use super::{MULTILINGUAL_TEXT, definition};
 
 /// Configuration shared by the tokenizers. Input generation and splitting precede all trials.
 struct Case<'o> {
@@ -214,7 +215,7 @@ impl<'o> Case<'o> {
             }
             "batch" => {
                 let tokenizer = prepare();
-                let encoder = BatchEncoder::new(&tokenizer);
+                let encoder = BatchTokenEncoder::new(&tokenizer);
 
                 #[cfg(feature = "parallel")]
                 if let Some(workers) = self.workers {

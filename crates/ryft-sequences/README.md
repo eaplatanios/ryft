@@ -164,9 +164,10 @@ byte fallback, both `A` and `<0x41>` represent the byte `0x41`. Looking up `b"A"
 
 ### Encoding Independent Documents
 
-Use `BatchEncoder::new(&tokenizer)` to prepare documents that must stay separate. For example, encoding the documents
-`["ab", "", "c"]` with the tokenizer above gives `tokens() == [4, 2]` and `offsets() == [0, 1, 1, 2]`. The equal offsets
-mark the empty document. Encoding the same strings as chunks of one stream gives the single token `5` for `abc`.
+Use `BatchTokenEncoder::new(&tokenizer)` to prepare documents that must stay separate. For example, encoding the
+documents `["ab", "", "c"]` with the tokenizer above gives `tokens() == [4, 2]` and `offsets() == [0, 1, 1, 2]`. The
+equal offsets mark the empty document. Encoding the same strings as chunks of one stream gives the single token `5`
+for `abc`.
 
 `encode_with_alignment` returns the batch and one alignment per document. Each alignment starts at byte and token zero.
 For example, token zero of the third document comes from its bytes `0..1`. Its position in the flat buffer is
@@ -207,10 +208,11 @@ Use `Tokenizer::encoding_processor` and `Tokenizer::decoding_processor` to combi
 Both return a `Processor`. The encoder and the decoder of a stream do not record an alignment.
 
 A token can merge the end of one part of a text with the start of the next one. If you need separate tokens for each
-part, write the text and the labels of its parts to an `AnnotatedText` and encode it with a `SplitEncoder`. The encoder
-splits the text at the start and the end of the labels that you select and encodes each piece on its own. A label can
-also be empty to mark where your application left something out. It then keeps its place between two tokens. The
-[`SplitEncoder` documentation][split-encoder] has an example that follows labels from the text to the tokens.
+part, write the text and the labels of its parts to an `AnnotatedText` and encode it with a `SplitTokenEncoder`. The
+encoder splits the text at the start and the end of the labels that you select and encodes each piece on its own. A
+label can also be empty to mark where your application left something out. It then keeps its place between two tokens.
+The [`SplitTokenEncoder` documentation][split-token-encoder] has an example that follows labels from the text to the
+tokens.
 
 ## Rendering a Conversation
 
@@ -624,7 +626,7 @@ function finds the node that each token comes from, cuts the tokens where that n
 If the paths share a long context, insert it once and add the rest of each path below it.
 The [`trees` documentation][trees-module] has an example.
 
-[split-encoder]: https://docs.rs/ryft-sequences/latest/ryft_sequences/struct.SplitEncoder.html
+[split-token-encoder]: https://docs.rs/ryft-sequences/latest/ryft_sequences/tokenizers/struct.SplitTokenEncoder.html
 [message-parts]: https://docs.rs/ryft-sequences/latest/ryft_sequences/renderers/index.html#message-parts
 [sampled-tokens]: https://docs.rs/ryft-sequences/latest/ryft_sequences/renderers/index.html#sampled-tokens
 [responses]: https://docs.rs/ryft-sequences/latest/ryft_sequences/renderers/responses/index.html

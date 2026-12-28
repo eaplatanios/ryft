@@ -277,8 +277,8 @@ pub struct AnnotationId(usize);
 /// an action that the text leaves out.
 ///
 /// To start from existing text, convert a [`str`] or a [`String`], which gives a text without annotations. Use a
-/// [`SplitEncoder`](crate::SplitEncoder) to encode the text such that no token crosses the start or the end of the
-/// annotations that you select.
+/// [`SplitTokenEncoder`](crate::SplitTokenEncoder) to keep tokens from crossing the boundaries of the annotations
+/// that you select.
 ///
 /// # Example
 ///

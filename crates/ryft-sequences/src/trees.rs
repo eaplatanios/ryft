@@ -88,20 +88,20 @@
 //!
 //! The example turns each path through the graph into tokens in two steps. The first one renders the
 //! messages as an [`AnnotatedText`](crate::AnnotatedText) with an annotation for each message. The second one is a
-//! [`SplitEncoder`](crate::SplitEncoder), which keeps the tokens of different messages apart. Both paths start with the
-//! question, so the example processes it only once and inserts the rest of each path below it:
+//! [`SplitTokenEncoder`](crate::SplitTokenEncoder), which keeps the tokens of different messages apart. Both paths
+//! start with the question, so the example processes it only once and inserts the rest of each path below it:
 //!
 //! ```rust
 //! # use ryft_sequences::{
-//! #     AlignmentBuilder, AlignmentError, AnnotatedText, BytePairEncodingTokenizer, Bytes, Graph, GraphNodeId, Nodes,
-//! #     Processed, Processor, SpecialTokenEncoding, SplitEncoder, Tree,
+//! #     AlignmentBuilder, AlignmentError, AnnotatedText, BytePairEncodingTokenizer, Bytes, Graph, GraphNodeId,
+//! #     PathNodes, Processed, Processor, SpecialTokenEncoding, SplitTokenEncoder, Tree,
 //! # };
 //!
 //! /// Renders the messages on a path through a graph, which pairs the speaker of each message with its text.
 //! struct Render<'o>(&'o Graph<(&'static str, &'static str)>);
 //!
 //! impl Processor<[GraphNodeId]> for Render<'_> {
-//!     type Source = Nodes;
+//!     type Source = PathNodes;
 //!     type Target = Bytes;
 //!     type Output = AnnotatedText<GraphNodeId>;
 //!     type Error = AlignmentError;
@@ -109,7 +109,7 @@
 //!     fn process_with_alignment(
 //!         &self,
 //!         path: &[GraphNodeId],
-//!     ) -> Result<Processed<Nodes, Bytes, AnnotatedText<GraphNodeId>>, AlignmentError> {
+//!     ) -> Result<Processed<PathNodes, Bytes, AnnotatedText<GraphNodeId>>, AlignmentError> {
 //!         let mut text = AnnotatedText::new();
 //!         let mut builder = AlignmentBuilder::new();
 //!         let mut last_speaker = "user";
@@ -149,7 +149,7 @@
 //!
 //! // Process the question once, and then the rest of each path. `Render` starts with the user as the speaker,
 //! // so it renders the rest as it would after the question.
-//! let encoder = SplitEncoder::new(&tokenizer, SpecialTokenEncoding::Literal, |_: &GraphNodeId| true);
+//! let encoder = SplitTokenEncoder::new(&tokenizer, SpecialTokenEncoding::Literal, |_: &GraphNodeId| true);
 //! let processor = Render(&graph).then(encoder);
 //! let mut tree = Tree::new();
 //! let start = &[question][..];
@@ -196,16 +196,14 @@ pub enum TreeError {
     Alignment(#[from] AlignmentError),
 }
 
-// TODO(eaplatanios): Should this be moved to the beginning of `graphs.rs`?
 /// Unit of positions that count the nodes on a path, such as one of [`Graph::paths`](crate::Graph::paths).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Nodes;
+pub struct PathNodes;
 
-// TODO(eaplatanios): Should this be moved to the beginning of `graphs.rs`?
 /// Value of a node that [`Tree::insert_path`] adds. It pairs a node on a path with the elements (e.g., tokens) that a
 /// [`Processor`](crate::Processor) produced for it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ProcessedNode<N, T> {
+pub struct ProcessedTreeNode<N, T> {
     /// Original node on the path.
     node: N,
 
@@ -216,8 +214,7 @@ pub struct ProcessedNode<N, T> {
     content_range: Range<usize>,
 }
 
-// TODO(eaplatanios): Should this be moved to the beginning of `graphs.rs`?
-impl<N, T> ProcessedNode<N, T> {
+impl<N, T> ProcessedTreeNode<N, T> {
     /// Returns the original node on the path.
     #[inline]
     pub fn node(&self) -> &N {
@@ -471,7 +468,7 @@ impl<N> Tree<N> {
     }
 }
 
-impl<N: Clone + PartialEq, T: PartialEq> Tree<ProcessedNode<N, T>> {
+impl<N: Clone + PartialEq, T: PartialEq> Tree<ProcessedTreeNode<N, T>> {
     /// Adds the nodes of `path` with their elements in `output`, which a [`Processor`](crate::Processor) returned
     /// for that path. The first node continues `parent`, or starts a sequence if `parent` is [`None`]. This function
     /// returns the last node, or `parent` if the path is empty. The [module documentation](crate::trees) has an
@@ -516,7 +513,7 @@ impl<N: Clone + PartialEq, T: PartialEq> Tree<ProcessedNode<N, T>> {
         &mut self,
         mut parent: Option<TreeNodeId>,
         path: &[N],
-        output: Processed<Nodes, Target, Vec<T>>,
+        output: Processed<PathNodes, Target, Vec<T>>,
     ) -> Result<Option<TreeNodeId>, TreeError> {
         // Find all errors before adding the first node. The output can have another extent than its alignment,
         // because `Processed` relies on the extent that its creator states.
@@ -568,7 +565,7 @@ impl<N: Clone + PartialEq, T: PartialEq> Tree<ProcessedNode<N, T>> {
         let mut start = 0;
         for (index, (node, range)) in nodes.into_iter().enumerate() {
             let length = if index + 1 == node_count { elements.len() } else { range.end - start };
-            let node = ProcessedNode {
+            let node = ProcessedTreeNode {
                 node: path[node].clone(),
                 elements: elements.by_ref().take(length).collect(),
                 content_range: range.start - start..range.end - start,
@@ -694,7 +691,7 @@ mod tests {
 
     /// Returns the output of a processor for a path of `node_count` nodes. Each element comes with the positions of the
     /// nodes that it comes from. An element without any is generated.
-    fn processed(node_count: usize, elements: &[(char, &[usize])]) -> Processed<Nodes, Tokens, Vec<char>> {
+    fn processed(node_count: usize, elements: &[(char, &[usize])]) -> Processed<PathNodes, Tokens, Vec<char>> {
         let mut builder = AlignmentBuilder::new();
         for (position, (_, nodes)) in elements.iter().enumerate() {
             if nodes.is_empty() {
@@ -710,7 +707,9 @@ mod tests {
 
     /// Returns the nodes of `tree` in depth-first order, each with its elements and the range of those that come from
     /// the original node.
-    fn processed_nodes(tree: &Tree<ProcessedNode<&'static str, char>>) -> Vec<(&'static str, String, Range<usize>)> {
+    fn processed_nodes(
+        tree: &Tree<ProcessedTreeNode<&'static str, char>>,
+    ) -> Vec<(&'static str, String, Range<usize>)> {
         let layout = tree.layout(None, |node| node.elements().len());
         let nodes = layout.nodes().iter().map(|(_, node)| node);
         nodes.map(|node| (*node.node(), node.elements().iter().collect(), node.content_range())).collect()
@@ -768,18 +767,18 @@ mod tests {
     }
 
     #[test]
-    fn test_processed_node_node() {
-        assert_eq!(*ProcessedNode { node: "a", elements: vec![1, 2, 3], content_range: 1..3 }.node(), "a");
+    fn test_processed_tree_node_node() {
+        assert_eq!(*ProcessedTreeNode { node: "a", elements: vec![1, 2, 3], content_range: 1..3 }.node(), "a");
     }
 
     #[test]
-    fn test_processed_node_elements() {
-        assert_eq!(ProcessedNode { node: "a", elements: vec![1, 2, 3], content_range: 1..3 }.elements(), [1, 2, 3]);
+    fn test_processed_tree_node_elements() {
+        assert_eq!(ProcessedTreeNode { node: "a", elements: vec![1, 2, 3], content_range: 1..3 }.elements(), [1, 2, 3]);
     }
 
     #[test]
-    fn test_processed_node_content_range() {
-        assert_eq!(ProcessedNode { node: "a", elements: vec![1, 2, 3], content_range: 1..3 }.content_range(), 1..3);
+    fn test_processed_tree_node_content_range() {
+        assert_eq!(ProcessedTreeNode { node: "a", elements: vec![1, 2, 3], content_range: 1..3 }.content_range(), 1..3);
     }
 
     #[test]
