@@ -77,12 +77,15 @@ impl Transfer {
 }
 
 impl Plan {
-    /// Returns the instruction selected for a tile load, including rows issued by their concatenation.
+    /// Returns the instruction selected for a tile load, including rows issued by their concatenation, or for the read
+    /// or load of a matrix that a WGMMA product transfers.
     pub(crate) fn tile_transfer(&self, output: ValueId) -> Option<&'static str> {
         if self.transfers.rows.contains(&output) {
             Some("cp.async.bulk.tensor.tile::gather4")
         } else if self.transfers.loads.contains_key(&output) {
             Some("cp.async.bulk.tensor.im2col")
+        } else if self.matrix.wgmma_inputs.contains_key(&output) {
+            Some("cp.async.bulk.tensor")
         } else {
             None
         }

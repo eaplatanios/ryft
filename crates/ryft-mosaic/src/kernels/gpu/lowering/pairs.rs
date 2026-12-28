@@ -34,7 +34,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Converts a mask relative to the current pair into physical cluster ranks. Both transfer and
     /// completion multicasts must select just this pair, even when other pairs share the same cluster.
     pub(super) fn pair_mask(&self, block: &mut DetachedBlock<'c, 't>, mask: u16) -> Result<KernelValue<'c, 't>, Error> {
-        debug_assert!(self.pair_rank.is_some());
+        debug_assert!(self.pair_rank.or(self.cluster_rank).is_some());
         let mut mask = self.integer(block, 16, mask.into())?;
         if let Some(base) = self.pair_base {
             let bits = self.mlir_context.signless_integer_type(16);

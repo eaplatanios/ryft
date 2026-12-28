@@ -161,7 +161,7 @@ use ryft_mlir::{Attribute, Block, DetachedBlock, Operation, TypeRef, UnknownLoca
 use crate::kernels::gpu::lowering::allocations::tmem_operation;
 use crate::kernels::gpu::lowering::arrays::one_bits;
 use crate::kernels::gpu::lowering::epilogue::{Epilogue, Initializer};
-use crate::kernels::gpu::lowering::memory::descriptor_capacity;
+use crate::kernels::gpu::lowering::memory::{TmaLoad, descriptor_capacity};
 use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::pipeline::{
     MATRIX_ALIGNMENT, MatrixCopy, Pipeline, PipelineStore, array_literal, capture_starts, literals, matrix_transfers,
@@ -2692,7 +2692,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let starts = self.matrix_origin(block, &window)?;
         let slot = self.product_slot(block, slots[axis], iteration, stages, matrix.bytes())?;
         let slot = self.shared_pointer_at(block, slot)?;
-        self.copy_matrix(block, matrix, &starts, slot, barrier, self.tmem_group())
+        self.copy_matrix(block, matrix, &starts, slot, barrier, TmaLoad::Matrix(self.tmem_group()))
     }
 
     /// Issues the product of one iteration of a [`ProductRing`] without a commit. Only the tensor issuer runs the

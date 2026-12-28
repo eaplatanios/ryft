@@ -113,7 +113,7 @@ use ryft_mlir::{Attribute, Block, DetachedBlock, Type, TypeRef, UnknownLocationR
 
 use crate::kernels::gpu::lowering::dual::split_products::SplitProductBarriers;
 use crate::kernels::gpu::lowering::module::{TMA_DESCRIPTOR_BYTES, TmaWindow, memref_type};
-use crate::kernels::gpu::lowering::pipeline::{self, MatrixCopy, Pipeline, PipelineLoad, panel_columns};
+use crate::kernels::gpu::lowering::pipeline::{self, MatrixCopy, Pipeline, PipelineLoad};
 use crate::kernels::gpu::lowering::tmem::{RowOperation, Tmem};
 use crate::kernels::gpu::lowering::validation::{atom_use_counts, validate_array};
 use crate::kernels::gpu::lowering::{
@@ -128,11 +128,14 @@ use crate::kernels::gpu::{Error, Launch, Options, Target};
 
 /// How a tensor map transfer distributes data and reports completion. A multicast completes at the local
 /// barrier of each destination. A matrix transfer can instead charge both blocks' bytes to one barrier.
+#[derive(Copy, Clone)]
 pub(super) enum TmaLoad {
-    /// Copies one tile into the shared memory of the issuing block.
+    /// Copies one tile into the shared memory of the issuing block. This includes a matrix input of a WGMMA product,
+    /// because Hopper does not support the group of [`Self::Matrix`].
     Tile,
 
-    /// Copies one tile into the shared memory of both blocks of a pair.
+    /// Copies one tile into the shared memory of both blocks of a pair, or one half of a tile into that of two blocks
+    /// with separate programs.
     Multicast,
 
     /// Copies a matrix input of a tensor memory product. The group says which blocks' bytes the barrier expects.
@@ -650,8 +653,46 @@ impl<'c, 't> Lowering<'c, 't> {
             body.append_operation(nvvm::fence_mbarrier_init(&[], &[], &[], false, lowering.location)?)?;
             Ok(())
         })?;
+        self.pipeline_join(block, pipeline)
+    }
+
+    /// Lets the copies of a pipeline overwrite its slots. Every thread first orders its own shared memory accesses
+    /// before those of the asynchronous proxy.
+    ///
+    /// The threads of a block then meet. If [two blocks share tiles](Pipeline::shares_tiles), both blocks meet as well,
+    /// because each of them writes to the other one's slots and signals its transaction barriers. That requires that
+    /// the other block has initialized these barriers and finished reading the slots.
+    fn pipeline_join(&mut self, block: &mut DetachedBlock<'c, 't>, pipeline: &Pipeline) -> Result<(), Error> {
         self.fence_async_shared(block)?;
-        self.barrier(block)
+        self.barrier(block)?;
+        if pipeline.shares_tiles() {
+            self.record_cluster_barrier()?;
+            self.full_cluster_barrier(block)?;
+        }
+        Ok(())
+    }
+
+    /// Records the first refill of a slot after the loop body, so that the replay covers it.
+    ///
+    /// The recorded iteration reads slot zero and fills the last slot for the first time. The next refill of slot zero
+    /// repeats exactly the events of that issue, including any joins, which `issue` selects from the record. The
+    /// replay therefore fails if [`Self::issue_pipeline`] does not wait for the readers of both blocks.
+    pub(super) fn record_refill(&mut self, pipeline: &Pipeline, issue: Range<usize>) -> Result<(), Error> {
+        for synchronization in &mut self.synchronization {
+            synchronization.repeat(issue.clone(), |event| match event {
+                SynchronizationEvent::ArriveExpectTransaction { barrier, .. } => *barrier = pipeline.barrier(0),
+                SynchronizationEvent::TmaCopy { barrier, destination, .. }
+                | SynchronizationEvent::MulticastCopy { barrier, destination, .. } => {
+                    *barrier = pipeline.barrier(0);
+                    let load = pipeline.loads().iter().find(|load| load.output() == destination.0).unwrap();
+                    let rows = load.tile().dimension(0).value().unwrap();
+                    let ArrayReferenceTransform::Slice { axes } = &mut destination.1 else { unreachable!() };
+                    axes[0] = ArraySliceAxis::new(axes[0].start() % rows, axes[0].size(), 1);
+                }
+                _ => {}
+            })?;
+        }
+        Ok(())
     }
 
     /// Issues the copies of every tile for the iteration `index + distance`, if that iteration is below `upper`.
@@ -677,6 +718,12 @@ impl<'c, 't> Lowering<'c, 't> {
         upper: KernelValue<'c, 't>,
         distance: usize,
     ) -> Result<(), Error> {
+        // Only the steady-state issue can reuse a slot. Two blocks that write to each other's slots must meet first.
+        let refills = distance + 1 == pipeline.stages() && pipeline.refills_slots();
+        if refills && pipeline.joins_before_refill() {
+            self.pipeline_join(block, pipeline)?;
+        }
+
         let distance_value = self.index(block, distance)?;
         let future = append(block, arith::addi(index, distance_value, self.location)?)?;
         let mut active =
@@ -689,9 +736,9 @@ impl<'c, 't> Lowering<'c, 't> {
                 append(block, arith::cmpi(self.thread, issuer, IntegerComparisonPredicate::Equal, self.location)?)?;
             active = append(block, arith::andi(active, elected, self.location)?)?;
 
-            // Only the steady-state issue can reuse a slot. The preceding block barrier retires the readers.
-            // Order their shared loads before the asynchronous overwrite on the issuing thread.
-            if distance + 1 == pipeline.stages() && pipeline.range().len() > pipeline.stages() {
+            // The preceding block barrier retires the readers of a single block. Order their shared loads before the
+            // asynchronous overwrite on the issuing thread.
+            if refills && !pipeline.joins_before_refill() {
                 self.fence_async_shared(&mut issue)?;
             }
 
@@ -732,15 +779,25 @@ impl<'c, 't> Lowering<'c, 't> {
             let word = self.mlir_context.signless_integer_type(32);
             let address = append(&mut issue, arith::index_castui(address, word, self.location)?)?;
             if barrier.is_some() {
-                self.record_synchronization(
-                    None,
-                    self.copy_issuer(),
-                    SynchronizationEvent::TmaCopy {
-                        barrier: pipeline.barrier(distance),
-                        source: (source.buffer.owner, transform.unwrap()),
-                        destination: (destination.buffer.owner, destination.static_transform.unwrap()),
-                    },
-                )?;
+                let barrier = pipeline.barrier(distance);
+                let source = (source.buffer.owner, transform.unwrap());
+                let destination = (destination.buffer.owner, destination.static_transform.unwrap());
+                if load.shared() {
+                    for rank in 0..2 {
+                        let [source, destination] = [&source, &destination].map(|(owner, transform)| {
+                            let ArrayReferenceTransform::Slice { axes } = transform else { unreachable!() };
+                            let mut axes = axes.clone();
+                            let rows = axes[0].size() / 2;
+                            axes[0] = ArraySliceAxis::new(axes[0].start() + rank * rows, rows, 1);
+                            (*owner, ArrayReferenceTransform::Slice { axes })
+                        });
+                        let event = SynchronizationEvent::MulticastCopy { barrier, source, destination };
+                        self.record_synchronization(Some(rank), self.copy_issuer(), event)?;
+                    }
+                } else {
+                    let event = SynchronizationEvent::TmaCopy { barrier, source, destination };
+                    self.record_synchronization(None, self.copy_issuer(), event)?;
+                }
 
                 addresses.push(address);
             } else {
@@ -826,14 +883,17 @@ impl<'c, 't> Lowering<'c, 't> {
         barriers: KernelValue<'c, 't>,
         current: Option<(KernelValue<'c, 't>, KernelValue<'c, 't>)>,
     ) -> Result<(), Error> {
-        // Replay includes one full ring but only the first consumer. Retire the other simulated slots at loop exit. On
-        // the device each iteration waits for its own transfers.
-        for stage in if current.is_some() { 0..1 } else { 1..pipeline.stages() } {
+        // Replay includes one full ring but only the first consumer. Retire the other simulated slots at loop exit,
+        // including the refill of the first one that [`Self::record_refill`] adds. On the device each iteration waits
+        // for its own transfers.
+        let first = usize::from(!pipeline.joins_before_refill());
+        for stage in if current.is_some() { 0..1 } else { first..pipeline.stages() } {
             let barrier = pipeline.barrier(stage);
+            let generation = u64::from(current.is_none() && stage == 0);
             self.record_synchronization(
                 None,
                 self.copy_issuer(),
-                SynchronizationEvent::WaitBarrier { barrier, generation: 0 },
+                SynchronizationEvent::WaitBarrier { barrier, generation },
             )?;
         }
 
@@ -849,7 +909,12 @@ impl<'c, 't> Lowering<'c, 't> {
                     body,
                     arith::index_castui(phase, lowering.mlir_context.signless_integer_type(32), lowering.location)?,
                 )?;
-                lowering.await_transfer(body, barrier, phase)
+                if pipeline.shares_tiles() {
+                    // The other block's half completes this phase from another block. Acquire it at cluster scope.
+                    lowering.wait_cluster_barrier(body, barrier, phase)
+                } else {
+                    lowering.await_transfer(body, barrier, phase)
+                }
             })?;
         } else {
             // The issuer retires its own block's barriers. The join below orders storage reuse across blocks.
@@ -1742,15 +1807,17 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(CopyToken::Tma { barrier, owner })
     }
 
-    /// Issues a matrix window against the product pipeline's existing transaction barrier, which the caller has already
-    /// charged with the bytes. TMA coordinates start with the innermost dimension. Every window begins on the first
-    /// element of a swizzle group.
+    /// Issues a matrix window against an existing transaction barrier, which the caller has already charged with the
+    /// bytes. TMA coordinates start with the innermost dimension. Every window begins on the first element of a swizzle
+    /// group.
     ///
     /// # Parameters
     ///
     ///   - `starts`: First row and column of the window in the source matrix, in elements.
-    ///   - `destination`: Shared pointer that receives the swizzled window.
-    ///   - `ctas`: Number of cooperating blocks that receive the data.
+    ///   - `destination`: Shared pointer that receives the window.
+    ///   - `load`: [`TmaLoad::Matrix`] with the number of cooperating blocks for a tensor memory product,
+    ///     [`TmaLoad::Tile`] for a WGMMA product or a strided tile, and [`TmaLoad::Multicast`] for one half of a tile
+    ///     that both blocks of a cluster read.
     pub(super) fn copy_matrix(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1758,29 +1825,33 @@ impl<'c, 't> Lowering<'c, 't> {
         starts: &[KernelValue<'c, 't>],
         destination: KernelValue<'c, 't>,
         barrier: KernelValue<'c, 't>,
-        ctas: nvvm::CtaGroupKind,
+        load: TmaLoad,
     ) -> Result<(), Error> {
         let [first, row, group] = self.matrix_coordinates(block, matrix, starts)?;
-        let mut coordinates = vec![first, row, group];
-        if let TmaWindow::Interleaved(_) = matrix.window() {
-            // The two innermost dimensions are the columns of a group and eight rows. The window covers both in full.
-            let rows = self.integer(block, 32, 8)?;
-            coordinates = vec![first, first, group, append(block, arith::divui(row, rows, self.location)?)?];
-        }
+        let coordinates = match matrix.window() {
+            TmaWindow::Interleaved(_) => {
+                // The two innermost dimensions are the columns of a group and eight rows. The window covers both in
+                // full.
+                let rows = self.integer(block, 32, 8)?;
+                vec![first, first, group, append(block, arith::divui(row, rows, self.location)?)?]
+            }
+            TmaWindow::Rows(_) => vec![first, group, row],
+            _ => vec![first, row, group],
+        };
 
         let descriptor = self.tma_descriptors[&(matrix.input(), matrix.window())];
-        self.issue_tma(block, descriptor, &coordinates, destination, barrier, TmaLoad::Matrix(ctas))
+        self.issue_tma(block, descriptor, &coordinates, destination, barrier, load)
     }
 
-    /// Returns the tensor map coordinates of the window that starts at the given row and column, innermost dimension
-    /// first.
+    /// Returns the column within a group, the row and the group of columns in which the window at `starts` begins. The
+    /// first one is always zero.
     fn matrix_coordinates(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         matrix: MatrixCopy,
         starts: &[KernelValue<'c, 't>],
     ) -> Result<[KernelValue<'c, 't>; 3], Error> {
-        let width = self.index(block, panel_columns(matrix.data_type(), matrix.shape()[1]))?;
+        let width = self.index(block, matrix.group())?;
         let group = append(block, arith::divui(starts[1], width, self.location)?)?;
         let word = self.mlir_context.signless_integer_type(32);
         Ok([
@@ -2269,7 +2340,7 @@ pub(super) fn plan_bulk_reduction<Extension: KernelExtension>(
     if !target.supports_bulk_copies()
         || plan.launch.blocks_per_program() != 1
         || plan.channel_groups.is_some()
-        || plan.tma_copies.len() >= descriptor_capacity(plan.buffer_types.len())
+        || plan.tensor_maps(kernel).count() >= descriptor_capacity(plan.buffer_types.len())
     {
         return None;
     }
@@ -2805,8 +2876,8 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Array, ArrayElement, ArrayOperation, ConstantOperation, Context as CoreContext, ConvertElementType,
-        ReferenceRead, ReferenceView, ReferenceWrite, RegionId, bf16,
+        Add, Array, ArrayElement, ArrayMemberType, ArrayOperation, Compare, ConstantOperation, Context as CoreContext,
+        ConvertElementType, DimensionToScalar, Mul, ReferenceRead, ReferenceView, ReferenceWrite, RegionId, bf16,
     };
     use ryft_kernels::{
         BoundaryPolicy, GridAxis, KernelCallOperation, KernelCompiler, KernelCompilerConfiguration,
@@ -2933,6 +3004,96 @@ mod tests {
         let launch = Launch::new(32).unwrap().with_blocks_per_cluster(2).unwrap();
         let options = Options::default().with_launch(launch).with_loop_schedule(copies);
         (definition, options)
+    }
+
+    /// Number of rows and columns of each tile in [`shared_tiles_definition`].
+    const TILE: [usize; 2] = [32, 64];
+
+    /// Number of tiles that each program of [`shared_tiles_definition`] loads from each source. A ring of two stages
+    /// starts to refill its slots with the third one.
+    const TILES: usize = 8;
+
+    /// Number of negations by which each program of [`shared_tiles_definition`] falls behind its predecessor along the
+    /// last grid axis whenever it waits. This number is even, so the negations do not change the sum.
+    const NEGATIONS: usize = 200;
+
+    /// Computes `sum += first * second + third` over a loop of tiles, with one program per block of a cluster.
+    ///
+    /// Both blocks need the same tiles of the first and the third source. The tiles of the first two sources are
+    /// strided, and those of the third one are contiguous. The second block of a cluster falls behind the first one
+    /// before the loop and in each iteration. Without the cluster barriers, the first block would therefore send a tile
+    /// before the second one has initialized its transaction barriers or has finished reading the previous tile of the
+    /// slot.
+    fn shared_tiles_definition(data_type: DataType) -> (KernelDefinition<GpuOperation>, Options, KernelSchedule) {
+        // The values in the entry region and in the loop have different types, which a closure cannot abstract over.
+        macro_rules! negate {
+            ($context:expr, $sum:expr, $count:expr) => {
+                $context.while_loop(
+                    4 * NEGATIONS,
+                    None,
+                    vec![$sum, $context.scalar::<i64>(0)?, $count],
+                    |_, state| state[1].less_than(&state[2]),
+                    |context, state| {
+                        let sum = state[0].mul(&context.full::<f32>(TILE, -1.0)?)?;
+                        Ok(vec![sum, state[1].add(&context.scalar::<i64>(1)?)?, state[2].clone()])
+                    },
+                )
+            };
+        }
+
+        let [rows, columns] = TILE;
+        let coordinate = MappingExpression::GridCoordinate;
+        let mapped = |r#type, block: [usize; 2], indices: [MappingExpression; 2], access| {
+            let boundary = BoundaryPolicy::InBounds;
+            let window =
+                ParameterWindow::BlockIndices { block_shape: block.to_vec(), boundary, indices: indices.to_vec() };
+            (r#type, access, window)
+        };
+        let source = |shape| ArrayType::new_static(data_type, shape);
+        let output = ArrayType::new_static(DataType::F32, [2 * rows, 4 * columns]);
+        let parameters = vec![
+            mapped(
+                source([2 * rows, TILES * columns]),
+                [rows, TILES * columns],
+                [coordinate(0), MappingExpression::Constant(0)],
+                KernelParameterAccess::ReadOnly,
+            ),
+            mapped(
+                source([TILES * rows, 4 * columns]),
+                [TILES * rows, columns],
+                [MappingExpression::Constant(0), coordinate(1)],
+                KernelParameterAccess::ReadOnly,
+            ),
+            (source([TILES * rows, columns]), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
+            mapped(output, TILE, [coordinate(0), coordinate(1)], KernelParameterAccess::WriteOnly),
+        ];
+        let grid = Grid::new(vec![GridAxis::parallel(2usize), GridAxis::parallel(4usize)]).unwrap();
+        let call = KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap();
+        let definition = KernelDefinition::trace(call, |(references, coordinates)| {
+            let context = references[0].context();
+            let count = coordinates[1].to_scalar()?.convert_element_type(DataType::I64)?;
+            let count = count.mul(&context.scalar::<i64>(NEGATIONS)?)?;
+            let sum = negate!(context, context.zeros::<f32>(TILE)?, count.clone())?.remove(0);
+            let mut state = vec![sum, count];
+            state.extend_from_slice(&references[..3]);
+            let state = context.for_loop(0..TILES, None, state, |index, state| {
+                let context = index.context();
+                let zero = context.scalar::<i64>(0)?;
+                let tiles = [[zero.clone(), index.clone()], [index.clone(), zero.clone()], [index.clone(), zero]];
+                let tiles = state[2..].iter().zip(tiles).map(|(source, indices)| {
+                    context.tile_load(source, TILE, &indices, None::<f32>)?.convert_element_type(DataType::F32)
+                });
+                let tiles = tiles.collect::<Result<Vec<_>, _>>()?;
+                let sum = negate!(context, state[0].clone(), state[1].clone())?[0]
+                    .add(&tiles[0].mul(&tiles[1])?.add(&tiles[2])?)?;
+                Ok([vec![sum], state[1..].to_vec()].concat())
+            })?;
+            references[3].write(&state[0])
+        })
+        .unwrap();
+        let launch = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap().with_blocks_per_program(1).unwrap();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        (definition, Options::default().with_launch(launch), schedule)
     }
 
     /// Writes each of two tiles to multiple outputs, using both adjacent and separated bulk stores.
@@ -3455,6 +3616,96 @@ mod tests {
             let expected = definition.interpret(inputs.to_vec(), 1).unwrap();
             let actual = run_gpu_kernel_outputs(&session, &definition, binding.clone(), &inputs);
             assert_eq!(actual, [expected[0].logical_bytes(), expected[1].logical_bytes()], "start = {first}");
+        }
+    }
+
+    #[test]
+    fn test_lowering_issue_pipeline_shared_tiles() {
+        for data_type in [DataType::I8, DataType::BF16, DataType::F32] {
+            let (definition, options, schedule) = shared_tiles_definition(data_type);
+            let kernel = definition.verify().unwrap();
+            let target = Target::new(9, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+            let context = Context::new();
+            let module = module(&context, &kernel, &target, &options, &schedule).unwrap().into_module();
+
+            // Both blocks meet after the initialization and before each refill. Each of the two blocks then copies one
+            // half of the shared tiles, while its barrier expects the bytes of all three complete tiles.
+            let bytes = TILE[0] * TILE[1] * data_type.bit_width() / 8;
+            let issue = ["arrive", "tensor to both blocks", "tensor", "bulk to both blocks"];
+            let mut expected = vec!["initialize", "initialize", "block", "cluster"];
+            expected.extend(issue);
+            expected.extend(["block", "cluster"]);
+            expected.extend(issue);
+            expected.extend(["wait at cluster scope", "block"]);
+
+            let mut events = Vec::new();
+            let operations = operations(&module);
+            let first = operations.iter().position(|operation| operation.name().as_str() == Ok("nvvm.mbarrier.init"));
+            for operation in &operations[first.unwrap()..] {
+                let event = match (operation.name().as_str().unwrap(), operation.operand_count()) {
+                    ("nvvm.mbarrier.init", _) => "initialize",
+                    ("nvgpu.mbarrier.arrive.expect_tx" | "nvvm.mbarrier.arrive.expect_tx", _) => {
+                        assert_eq!(integer_constant(operation.operand_value(1).unwrap()), 3 * bytes as i64);
+                        "arrive"
+                    }
+                    ("gpu.barrier", _) => "block",
+                    ("nvvm.cluster.wait", _) => "cluster",
+                    ("nvvm.mbarrier.try_wait.parity", _) => "wait",
+                    ("llvm.call_intrinsic", _) => {
+                        assert_eq!(
+                            operation.string_attribute("intrin").unwrap().string().as_str(),
+                            Ok("llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta"),
+                        );
+                        "wait at cluster scope"
+                    }
+                    ("nvvm.cp.async.bulk.tensor.shared.cluster.global", 6) => "tensor",
+                    ("nvvm.cp.async.bulk.tensor.shared.cluster.global", 7) => "tensor to both blocks",
+                    ("nvvm.cp.async.bulk.shared.cluster.global", 4) => "bulk",
+                    ("nvvm.cp.async.bulk.shared.cluster.global", 5) => {
+                        assert_eq!(integer_constant(operation.operand_value(3).unwrap()), bytes as i64 / 2);
+                        "bulk to both blocks"
+                    }
+                    _ => continue,
+                };
+                events.push(event);
+            }
+            assert_eq!(events[..expected.len()], expected);
+            assert_serializes(&module);
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_issue_pipeline_shared_tiles_gpu() {
+        let session = gpu_session();
+        for data_type in [DataType::I8, DataType::BF16, DataType::F32] {
+            let (definition, options, schedule) = shared_tiles_definition(data_type);
+            let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                Compiler,
+                Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap(),
+                options,
+                schedule,
+                MosaicGpuCustomCallAdapter,
+                1,
+            )
+            .unwrap();
+
+            // Small integers make the sums exact. Their period differs from the extents of the tiles.
+            let inputs = definition.operation().input_types().into_iter().take(3).enumerate().map(|(input, r#type)| {
+                let [rows, columns] = r#type.as_array_type().unwrap().static_dimensions().unwrap()[..] else {
+                    unreachable!()
+                };
+                let element = |index| ((index * (5 + input) + index / columns) % 11) as f32 - 5.0;
+                let array = Array::matrix(rows, columns, (0..rows * columns).map(element).collect()).unwrap();
+                array.convert_element_type(data_type).unwrap()
+            });
+            let inputs = inputs.collect::<Vec<_>>();
+            let expected = definition.interpret(inputs.clone(), 1).unwrap();
+            for run in 0..20 {
+                let actual = run_gpu_kernel_outputs(&session, &definition, binding.clone(), &inputs);
+                assert!(actual == [expected[0].logical_bytes()], "wrong output for `{data_type}` in run {run}");
+            }
         }
     }
 

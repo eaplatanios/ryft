@@ -514,8 +514,8 @@ mod tests {
     //   - `test_ragged_dot` ports `ragged_dot_mgpu.py` for both layouts of the right matrix.
     //   - `test_transposed_ragged_dot` ports `transposed_ragged_dot_mgpu.py`.
     //
-    // Every kernel contracts 64 elements per step and carries an `F32` sum from one step to the next. In all but the
-    // last port, the tiles of the next step arrive in one slot while the warpgroup multiplies those in the other.
+    // Every kernel contracts 64 elements per step and carries an `F32` sum from one step to the next. The tiles of the
+    // next step arrive in one slot while the warpgroup multiplies those in the other.
     //
     // ```text
     // left tile  ─▶ slot 0 or 1 ─┐
@@ -626,12 +626,13 @@ mod tests {
 
     /// Interprets each case and checks its output. Then checks the element types and the wait bound of the only
     /// warpgroup product in the generated module. Returns the numbers of product instructions, product commits, product
-    /// waits, asynchronous copies, signed conversions and floating-point additions.
+    /// waits, asynchronous copies, signed conversions, floating-point additions, tensor map copies for one block and
+    /// tensor map copies for two blocks.
     fn check_hopper_kernel(
         (definition, schedule): &(KernelDefinition<GpuOperation>, Schedule),
         data_type: WgmmaType,
         cases: Vec<(Vec<Array>, Array)>,
-    ) -> [usize; 6] {
+    ) -> [usize; 8] {
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
         let mut region = work.entry();
@@ -664,7 +665,7 @@ mod tests {
         assert!(module.verify().unwrap());
 
         let data_type = context.nvvm_wgmma_type_attribute(data_type).unwrap();
-        let mut counts = [0; 6];
+        let mut counts = [0; 8];
         for operation in operations(&module) {
             let position = match operation.name().as_str().unwrap() {
                 "nvvm.wgmma.mma_async" => {
@@ -682,6 +683,10 @@ mod tests {
                 "nvgpu.device_async_copy" => 3,
                 "arith.sitofp" => 4,
                 "arith.addf" => 5,
+                "nvvm.cp.async.bulk.tensor.shared.cluster.global" => {
+                    // Only a copy for both blocks has a seventh operand, which is the mask of its destinations.
+                    6 + usize::from(operation.operand_count() == 7)
+                }
                 _ => continue,
             };
             counts[position] += 1;
@@ -692,15 +697,20 @@ mod tests {
 
     /// Multiplies two matrices and adds the optional addend, whose type is then also the type of the output. Pallas
     /// gives each block one warpgroup for the copies and two for the products. Here, a single warpgroup does both,
-    /// since a product requires a block of exactly 128 threads.
+    /// since a product requires a block of exactly 128 threads. As in Pallas, two blocks can compute neighboring output
+    /// tiles and share the copies of the input that both of them read. The `launch` requests this with one block per
+    /// program. The grid axes for the rows and the columns of the output then select the shared input. It is the left
+    /// one if the columns vary along the last axis and the right one if the rows do.
     fn matmul(
         left_type: DataType,
         right_type: DataType,
         addend_type: Option<DataType>,
+        launch: Launch,
+        [row_axis, column_axis]: [usize; 2],
     ) -> (KernelDefinition<GpuOperation>, Schedule) {
         let output_type = addend_type.unwrap_or(right_type);
         let output = |access| {
-            let indices = [GridCoordinate(0), GridCoordinate(1)];
+            let indices = [GridCoordinate(row_axis), GridCoordinate(column_axis)];
             block_parameter(output_type, [ROWS, COLUMNS], access, [SIZE, WIDTH], indices)
         };
         let mut parameters = vec![
@@ -709,14 +719,14 @@ mod tests {
                 [ROWS, CONTRACTED],
                 ReadOnly,
                 [SIZE, CONTRACTED],
-                [GridCoordinate(0), Constant(0)],
+                [GridCoordinate(row_axis), Constant(0)],
             ),
             block_parameter(
                 right_type,
                 [CONTRACTED, COLUMNS],
                 ReadOnly,
                 [CONTRACTED, WIDTH],
-                [Constant(0), GridCoordinate(1)],
+                [Constant(0), GridCoordinate(column_axis)],
             ),
             output(WriteOnly),
         ];
@@ -724,7 +734,6 @@ mod tests {
             parameters.push(output(ReadOnly));
         }
 
-        let launch = Launch::new(128).unwrap();
         ExplicitKernel::trace(output_tile_call([2, 2], parameters), launch, |_, references, _| {
             let context = references[0].context();
             let mut state = vec![context.scalar::<i64>(0)?, context.zeros::<f32>([SIZE, WIDTH])?];
@@ -781,6 +790,14 @@ mod tests {
             Ok(())
         })
         .unwrap()
+    }
+
+    /// Returns the launches and grid axes for [`matmul`] and the numbers of input copies with copy groups, with tensor
+    /// maps for one block and with tensor maps for two blocks.
+    fn hopper_launches() -> [(Launch, [usize; 2], [usize; 3]); 3] {
+        let block = Launch::new(128).unwrap();
+        let cluster = block.with_blocks_per_cluster(2).unwrap().with_blocks_per_program(1).unwrap();
+        [(block, [0, 1], [4, 0, 0]), (cluster, [0, 1], [0, 2, 2]), (cluster, [1, 0], [0, 2, 2])]
     }
 
     /// Multiplies the rows of each group with the matrix of that group. The transposed right matrix stores its columns
@@ -1687,12 +1704,12 @@ mod tests {
     fn test_hopper_matmul() {
         // Adding -256 to the first element gives 0 if the kernel first rounds its product of 257 to `BF16`, and 1 for
         // the `F32` output. Each addend tile has one copy, while each streamed input has one before and one inside the
-        // loop.
-        for (data_type, addend_type, product_type, counts) in [
-            (DataType::F16, None, WgmmaType::F16, [4, 1, 1, 4, 0, 0]),
-            (DataType::BF16, None, WgmmaType::Bf16, [4, 1, 1, 4, 0, 0]),
-            (DataType::BF16, Some(DataType::BF16), WgmmaType::Bf16, [4, 1, 1, 6, 0, 2]),
-            (DataType::BF16, Some(DataType::F32), WgmmaType::Bf16, [4, 1, 1, 6, 0, 2]),
+        // loop. Two blocks with separate programs share the copies of one input.
+        for (data_type, addend_type, product_type, addends) in [
+            (DataType::F16, None, WgmmaType::F16, 0),
+            (DataType::BF16, None, WgmmaType::Bf16, 0),
+            (DataType::BF16, Some(DataType::BF16), WgmmaType::Bf16, 2),
+            (DataType::BF16, Some(DataType::F32), WgmmaType::Bf16, 2),
         ] {
             let mut inputs = vec![
                 matrix_from_fn(ROWS, CONTRACTED, data_type, left_element),
@@ -1708,8 +1725,13 @@ mod tests {
                 }
             });
 
-            let kernel = matmul(data_type, data_type, addend_type);
-            assert_eq!(check_hopper_kernel(&kernel, product_type, vec![(inputs, expected)]), counts);
+            for (launch, axes, [copies, private, shared]) in hopper_launches() {
+                let kernel = matmul(data_type, data_type, addend_type, launch, axes);
+                assert_eq!(
+                    check_hopper_kernel(&kernel, product_type, vec![(inputs.clone(), expected.clone())]),
+                    [4, 1, 1, copies + addends, 0, addends, private, shared],
+                );
+            }
         }
     }
 
@@ -1726,8 +1748,13 @@ mod tests {
                 (0..CONTRACTED).map(|index| left_element(row, index) * right_element(0, index, column)).sum()
             });
 
-            let kernel = matmul(DataType::I8, data_type, None);
-            assert_eq!(check_hopper_kernel(&kernel, product_type, vec![(inputs, expected)]), [4, 1, 1, 4, 1, 0]);
+            for (launch, axes, [copies, private, shared]) in hopper_launches() {
+                let kernel = matmul(DataType::I8, data_type, None, launch, axes);
+                assert_eq!(
+                    check_hopper_kernel(&kernel, product_type, vec![(inputs.clone(), expected.clone())]),
+                    [4, 1, 1, copies, 1, 0, private, shared],
+                );
+            }
         }
     }
 
@@ -1759,7 +1786,7 @@ mod tests {
 
             assert_eq!(
                 check_hopper_kernel(&ragged_dot(right_transposed), WgmmaType::Bf16, cases.into()),
-                [4, 1, 1, 4, 0, 0]
+                [4, 1, 1, 4, 0, 0, 0, 0]
             );
         }
     }
@@ -1801,34 +1828,35 @@ mod tests {
                 let length = context.tile_load(&references[2], [1], &[group], None::<u32>)?.reshape([])?;
                 let end = start.add(&length)?;
 
-                let first_tile = start.div(&size)?;
-                let last_tile = end.add(&context.scalar::<u32>(SIZE - 1)?)?.div(&size)?;
-                let steps = length.greater_than(&zero)?.select(&last_tile.sub(&first_tile)?, &zero)?;
-                let mut state = vec![zero, steps, first_tile, start, end, context.zeros::<f32>([SIZE, WIDTH])?];
+                // The compiler cannot see that the lengths add up to the number of rows. The minimum proves that a copy
+                // for a later step stays inside both matrices. An empty group has no tiles.
+                let end_tile = end.add(&context.scalar::<u32>(SIZE - 1)?)?.div(&size)?;
+                let end_tile = length.greater_than(&zero)?.select(&end_tile, &zero)?;
+                let end_tile = end_tile.minimum(&context.scalar::<u32>(STEPS)?)?;
+                let mut state = vec![start.div(&size)?, end_tile, start, end, context.zeros::<f32>([SIZE, WIDTH])?];
                 state.extend_from_slice(&references[..2]);
                 let state = context.while_loop(
                     STEPS,
-                    None,
+                    Some(2),
                     state,
                     |_, state| state[0].less_than(&state[1]),
                     |context, state| {
-                        let [step, steps, first_tile, start, end, sum, left, right]: [_; 8] = state.try_into().unwrap();
-                        let zero = context.scalar::<u32>(0)?;
-                        let indices = [first_tile.add(&step)?, zero];
+                        let [tile, end_tile, start, end, sum, left, right]: [_; 7] = state.try_into().unwrap();
+                        let indices = [tile.clone(), context.scalar::<u32>(0)?];
                         let left_tile = context.tile_load(&left, [SIZE, SIZE], &indices, None::<bf16>)?;
                         let right_tile = context.tile_load(&right, [SIZE, WIDTH], &indices, None::<bf16>)?;
 
-                        let offset = indices[0].mul(&context.scalar::<u32>(SIZE)?)?;
+                        let offset = tile.mul(&context.scalar::<u32>(SIZE)?)?;
                         let positions = context.iota::<u32>([SIZE, 1], 0)?.add(&offset)?;
                         let owned = positions.greater_than_or_equal(&start)?.and(&positions.less_than(&end)?)?;
                         let left_tile = owned.select(&left_tile, &context.scalar::<bf16>(0)?)?.transpose([1, 0])?;
 
                         let sum = multiply(Some(&sum), &left_tile, &right_tile)?;
-                        Ok(vec![step.add(&context.scalar::<u32>(1)?)?, steps, first_tile, start, end, sum, left, right])
+                        Ok(vec![tile.add(&context.scalar::<u32>(1)?)?, end_tile, start, end, sum, left, right])
                     },
                 )?;
 
-                references[3].write(&state[5].convert_element_type(DataType::BF16)?.reshape([1, SIZE, WIDTH])?)
+                references[3].write(&state[4].convert_element_type(DataType::BF16)?.reshape([1, SIZE, WIDTH])?)
             },
         );
 
@@ -1849,8 +1877,9 @@ mod tests {
             (inputs, expected.reshape([GROUPS, SIZE, COLUMNS]).unwrap())
         });
 
-        // The starting tile is a runtime value, so the loop cannot copy a tile before the step that uses it.
-        assert_eq!(check_hopper_kernel(&trace.unwrap(), WgmmaType::Bf16, cases.into()), [4, 1, 1, 0, 0, 0]);
+        // The loop starts at the first tile of the group. As in the other ports, each matrix has one copy before and
+        // one inside the loop.
+        assert_eq!(check_hopper_kernel(&trace.unwrap(), WgmmaType::Bf16, cases.into()), [4, 1, 1, 4, 0, 0, 0, 0]);
     }
 
     #[test]

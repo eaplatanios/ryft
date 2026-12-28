@@ -35,10 +35,10 @@
 //! [`LoopSchedule::Products`] request requires that decomposition. [`Options::with_launch`] independently requires
 //! both dimensions, even with automatic scheduling. A traced [`ExplicitKernel`] also fixes both dimensions.
 //!
-//! Inspect `loop_schedule`, `threads_per_block` and `blocks_per_cluster` in the [report](KernelCompiler::report) or
-//! read [`CompiledKernel::launch`] after compilation. A skipped candidate appears under `schedule_fallback`. If no
-//! product schedule applies, `product_pipeline` can explain the failed match. The tuning key uses the effective
-//! decisions and the caller's scratch budget.
+//! Inspect `loop_schedule`, `threads_per_block`, `blocks_per_cluster` and `blocks_per_program` in the
+//! [report](KernelCompiler::report) or read [`CompiledKernel::launch`] after compilation. A skipped candidate appears
+//! under `schedule_fallback`. If no product schedule applies, `product_pipeline` can explain the failed match. The
+//! tuning key uses the effective decisions and the caller's scratch budget.
 //!
 //! # Execution Model
 //!
@@ -54,6 +54,9 @@
 //! Cluster 0         0        1        2
 //! Cluster 1         3        4       idle
 //! ```
+//!
+//! The two blocks of a cluster can also [run one program each](Launch::with_blocks_per_program) and share the copies of
+//! the tiles that both programs read.
 //!
 //! Use [`KernelContextExtension::snake_tile_indices`](ryft_kernels::KernelContextExtension::snake_tile_indices) to map
 //! a linear grid coordinate to a pair of tile indices. Consecutive programs then traverse adjacent strips of a matrix
@@ -168,6 +171,15 @@
 //! directly in the shared layout that the tensor cores expect. Both loads must read aligned tiles of read-only
 //! parameters and have no other users. In a cluster each block transfers its own rows of the left matrix and its
 //! own columns of the right matrix. Other products keep the ordinary loads and packing step.
+//!
+//! On Hopper, the option also covers WGMMA products of two `F16` or `BF16` matrices if one block runs each program. TMA
+//! copies both inputs straight into the shared layout that the instruction reads, so the threads neither load nor pack
+//! them. Each input must be a whole read or a tile load of a read-only parameter, and only such products can use it.
+//! The contraction `K` and the output columns `N` must be multiples of 16 up to 256. TMA writes each input in groups of
+//! 128, 64, or 32 bytes per row, whichever is the widest that divides its rows. The rows of the parameter must consist
+//! of whole groups and a tile must start at one. A read with its own [warps](ExplicitKernel::warps) stays a separate
+//! step, and so does one that a [trace event](trace_event) separates from the product. A loop that loads its tiles
+//! ahead keeps them in its copy ring. Its products and all others keep the packing step.
 //!
 //! A [`TmemOperation::Load`] outside of all loops can write its `F32` result directly to a complete output window.
 //! Each thread can first apply a chain of additions and multiplications to its own row in registers. The right-hand
@@ -315,18 +327,19 @@
 //! shared memory buffer.
 //!
 //! [`TmemOperation::Allocate`] selects the type of an explicit accumulator, `F32` for every floating-point product,
-//! `F16` for `F16` and unscaled FP8 inputs or `I32` for `I8` inputs. With 128 rows per block, each element fills a
-//! physical column for every type. With 64 rows, two output columns share one physical column. [`TmemOperation::Store`]
-//! writes a whole array into an accumulator or a left-hand side input created by [`TmemOperation::AllocateInput`]. Set
-//! `left_in_tmem` to multiply that input by an ordinary array with [`TmemOperation::Mma`],
-//! [`TmemOperation::MmaSparse`], [`TmemOperation::MmaBlockScaled`] or [`TmemOperation::MmaNvfp4`]. Each physical column
-//! holds one `F32` element, two `F16` or `BF16` elements, four `I8`, `F8E4M3FN` or `F8E5M2` elements or four packed
-//! `E2M1` pairs per row, with a minimum allocation of 32 columns. For an asynchronous write, [`TmemOperation::Copy`]
-//! packs each block's 128 rows in shared memory. Commit and wait for its token before using the destination.
-//! [`TmemOperation::Load`] returns an accumulator, a left-hand side input or block scales as an array of the same type.
-//! [`TmemOperation::LoadReduce`] returns an `F32` or `I32` accumulator or an `F32` left-hand side input together with
-//! one extremum per row from a single pass over its columns. The compiler uses a native load with reduction for `F32`
-//! when the target supports it and otherwise reduces the loaded registers.
+//! `F16` for `F16` and unscaled FP8 inputs or `I32` for `I8` inputs. It can also hold a `U32` tile, which no product
+//! writes. With 128 rows per block, each element fills a physical column for every type. With 64 rows, two output
+//! columns share one physical column. [`TmemOperation::Store`] writes a whole array into an accumulator or a left-hand
+//! side input created by [`TmemOperation::AllocateInput`]. Set `left_in_tmem` to multiply that input by an ordinary
+//! array with [`TmemOperation::Mma`], [`TmemOperation::MmaSparse`], [`TmemOperation::MmaBlockScaled`] or
+//! [`TmemOperation::MmaNvfp4`]. Each physical column holds one `F32` element, two `F16` or `BF16` elements, four `I8`,
+//! `F8E4M3FN` or `F8E5M2` elements or four packed `E2M1` pairs per row, with a minimum allocation of 32 columns. For an
+//! asynchronous write, [`TmemOperation::Copy`] packs each block's 128 rows in shared memory. Commit and wait for its
+//! token before using the destination. [`TmemOperation::Load`] returns an accumulator, a left-hand side input or block
+//! scales as an array of the same type. [`TmemOperation::LoadReduce`] returns an `F32`, `I32` or `U32` accumulator or
+//! an `F32` left-hand side input together with one extremum per row from a single pass over its columns. The element
+//! type selects a floating-point, signed or unsigned comparison. The compiler uses a native load with reduction for
+//! `F32` when the target supports it and otherwise reduces the loaded registers.
 //!
 //! Use [`TmemOperation::with_slice`] to access part of an allocation. For example, a product can write one half of
 //! an accumulator while another operation reads the other half. Both operations take the original reference.
@@ -649,7 +662,8 @@ impl Target {
 
 /// Physical dimensions of a Mosaic GPU kernel. All threads in a block participate in its block barriers. In a cluster,
 /// consecutive pairs of blocks cooperate on successive logical programs. For example, with four blocks, ranks 0 and 1
-/// share a program and ranks 2 and 3 share the next one.
+/// share a program and ranks 2 and 3 share the next one. The two blocks of a cluster can also
+/// [run one program each](Self::with_blocks_per_program).
 ///
 /// Use [`Options::with_launch`] to require particular dimensions and [`CompiledKernel::launch`] to inspect the
 /// dimensions that the compiler selected.
@@ -660,6 +674,9 @@ pub struct Launch {
 
     /// Physical blocks in a cluster, including all cooperating pairs.
     blocks_per_cluster: u32,
+
+    /// Physical blocks that cooperate on one program, which are one or two.
+    blocks_per_program: u32,
 }
 
 impl Launch {
@@ -672,13 +689,17 @@ impl Launch {
         if threads == 0 || threads > 1024 {
             return Err(Error::Invalid { message: "threads per block must be between 1 and 1024".to_owned() });
         }
-        Ok(Self { threads_per_block: threads, blocks_per_cluster: 1 })
+        Ok(Self { threads_per_block: threads, blocks_per_cluster: 1, blocks_per_program: 1 })
     }
 
     /// Selects one block or a cluster of up to four cooperating pairs. Each pair executes a separate program,
     /// partitions collective matrix operations between its two blocks and assigns a single owner to global writes.
     /// An unassigned pair in the last cluster skips the program. Schedules that prescribe a particular number of
     /// participants still require their original launch dimensions.
+    ///
+    /// A WGMMA product is not collective. Both blocks of a pair compute all of it, unless each block
+    /// [runs its own program](Self::with_blocks_per_program). This function discards an earlier choice of the blocks
+    /// per program, so make that choice afterwards.
     ///
     /// # Errors
     ///
@@ -688,7 +709,58 @@ impl Launch {
             return Err(Error::Invalid { message: "blocks per cluster must be 1, 2, 4, 6 or 8".to_owned() });
         }
         self.blocks_per_cluster = blocks;
+        self.blocks_per_program = blocks.min(2);
         Ok(self)
+    }
+
+    /// Selects how many blocks of a cluster cooperate on one program. By default, two blocks cooperate, which is the
+    /// only choice for more than two blocks per cluster. With one, each block of a two-block cluster computes its own
+    /// program and the blocks share the copies of the tiles that both programs read.
+    ///
+    /// The two programs of a cluster are neighbors along the last parallel axis of the grid. They share a tile if the
+    /// window of its parameter does not depend on that axis and if the position of the tile within the window depends
+    /// only on constants and the loop counter. Each block then loads one half of the rows from global memory and sends
+    /// this half to both blocks, so a cluster reads the tile once. Consider a matrix product with one program per
+    /// output tile. If the last axis selects the columns of the output, both programs need the same tile of the left
+    /// matrix, and each block loads its own tile of the right matrix. If the last axis selects the rows, they share
+    /// the tile of the right matrix instead. The order of the grid axes therefore selects the shared input.
+    ///
+    /// ```text
+    /// global memory         loaded by         shared memory of both blocks
+    /// ┌────────────┐                         ┌────────────┐   ┌────────────┐
+    /// │ upper half │ ──────▶ block 0 ──────▶ │ upper half │   │ upper half │
+    /// ├────────────┤                         ├────────────┤   ├────────────┤
+    /// │ lower half │ ──────▶ block 1 ──────▶ │ lower half │   │ lower half │
+    /// └────────────┘                         └────────────┘   └────────────┘
+    ///  shared tile                              block 0          block 1
+    /// ```
+    ///
+    /// The compiler finds the shared tiles itself, and the kernel needs at least one. It considers the loads of loops
+    /// that request at least two [pipeline stages](KernelSchedule::with_pipeline_stages). Such a loop must run directly
+    /// in the kernel for a constant number of at least two iterations, because the blocks wait for each other before
+    /// one of them overwrites a tile that the other one may still read. All tiles that it loads must run ahead. A tile
+    /// whose rows are not contiguous in global memory must fit one tensor map transfer.
+    ///
+    /// The extent of the last parallel axis and the number of
+    /// [persistent workers](KernelSchedule::with_persistent_workers) must be even. Tensor memory and a dynamic grid are
+    /// not supported. If a kernel does not meet a requirement, the compiler rejects it and names the requirement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] if `blocks` is neither one nor two, if the cluster has a single block or if one block
+    /// per program is requested for a cluster of more than two blocks. Select the
+    /// [blocks per cluster](Self::with_blocks_per_cluster) first.
+    pub fn with_blocks_per_program(mut self, blocks: u32) -> Result<Self, Error> {
+        let message = match (self.blocks_per_cluster, blocks) {
+            (2, 1) | (2.., 2) => {
+                self.blocks_per_program = blocks;
+                return Ok(self);
+            }
+            (1, 1 | 2) => "blocks per program require a cluster, so select two blocks per cluster first",
+            (_, 1) => "one block per program requires two blocks per cluster",
+            _ => "blocks per program must be 1 or 2",
+        };
+        Err(Error::Invalid { message: message.to_owned() })
     }
 
     /// Returns the number of threads in each CUDA block.
@@ -703,14 +775,20 @@ impl Launch {
         self.blocks_per_cluster
     }
 
-    /// Number of blocks that participate in one program's matrix instructions and barriers.
-    fn blocks_per_program(&self) -> u32 {
-        self.blocks_per_cluster.min(2)
+    /// Returns the number of blocks that participate in one program's matrix instructions and barriers.
+    #[inline]
+    pub fn blocks_per_program(&self) -> u32 {
+        self.blocks_per_program
     }
 
     /// Number of independent programs a full cluster can execute at once.
     fn programs_per_cluster(&self) -> u32 {
-        self.blocks_per_cluster / self.blocks_per_program()
+        self.blocks_per_cluster / self.blocks_per_program
+    }
+
+    /// Whether the blocks of a cluster run separate programs and share the copies of common tiles.
+    fn shares_tiles(&self) -> bool {
+        self.blocks_per_cluster > 1 && self.blocks_per_program == 1
     }
 }
 
@@ -788,9 +866,11 @@ impl Options {
     /// [buffering depth](KernelSchedule::buffering_depth) for ordinary copy groups.
     ///
     /// Also permits [direct transfers of matrix tiles](self#asynchronous-copies) for explicit tensor memory products
-    /// and their results. A block can also load consecutive pixels of an image or gather groups of four rows from an
-    /// immutable matrix. The compiler keeps ordinary loads when it cannot prove the alignment, padding or resource
-    /// requirements. Product pipelines can use TMA for strided matrix tiles independently of this option.
+    /// and their results, and for the inputs of WGMMA products. A block can also load consecutive pixels of an image or
+    /// gather groups of four rows from an immutable matrix. The compiler keeps ordinary loads when it cannot prove the
+    /// alignment, padding or resource requirements. Product pipelines and blocks that
+    /// [run one program each](Launch::with_blocks_per_program) can use TMA for strided
+    /// tiles independently of this option.
     pub fn with_tma(mut self, tma: bool) -> Self {
         self.tma = tma;
         self
@@ -1279,6 +1359,12 @@ impl Compiler {
                         uses_tma = true;
                         return Some(KernelSetting::Applied("cp.async.bulk multicast".into()));
                     }
+
+                    if let Some(transfer) = plan.tile_transfer(output) {
+                        uses_tma = true;
+                        return Some(KernelSetting::Applied(transfer.into()));
+                    }
+
                     plan.prefetches().contains(&output).then(|| KernelSetting::Applied("cp.async".into()))
                 }
                 KernelOperation::TileLoad(_) => {
@@ -1288,13 +1374,16 @@ impl Compiler {
                         uses_tma = true;
                         return Some(KernelSetting::Applied(transfer.into()));
                     }
+
                     if plan.stages_matrix(id) {
                         uses_tma = true;
                         return Some(KernelSetting::Applied("cp.async.bulk.tensor".into()));
                     }
 
                     if plan.pipelines_load(id)? {
-                        return Some(KernelSetting::Applied(plan.pipeline_copy(id).into()));
+                        let copy = plan.pipeline_copy(id);
+                        uses_tma |= copy == "cp.async.bulk.tensor";
+                        return Some(KernelSetting::Applied(copy.into()));
                     }
 
                     let location =
@@ -1387,6 +1476,10 @@ impl Compiler {
                 .with_setting(
                     "blocks_per_cluster",
                     KernelSetting::Applied(plan.launch().blocks_per_cluster().to_string()),
+                )
+                .with_setting(
+                    "blocks_per_program",
+                    KernelSetting::Applied(plan.launch().blocks_per_program().to_string()),
                 ),
             Err(error) => {
                 let requested = options.loop_schedule().description();
@@ -2389,6 +2482,22 @@ pub(crate) mod tests {
         sliced_product([input.clone(), input, scales], 128, allocate, TmemOperation::CopyScales, product, None)
     }
 
+    /// Multiplies packed `E2M1` matrices of 2,112 contraction elements, so that each row consumes 132 scales. Two
+    /// allocations for these scales would fill tensor memory. The matrices therefore read overlapping columns of the
+    /// same allocation, and the right matrix skips the first four.
+    #[cfg(feature = "xla")]
+    pub(super) fn long_scale_product() -> KernelDefinition<GpuOperation> {
+        let [left, right] = [128, 32].map(|rows| ArrayType::new_static(DataType::U8, [rows, 1056]));
+        let scales = ArrayType::new_static(DataType::F8E8M0FNU, [128, 136]);
+        let allocate = TmemOperation::AllocateScales { rows: 128, blocks: 136, data_type: DataType::F8E8M0FNU };
+        let product = TmemOperation::MmaNvfp4 { accumulate: false.into(), left_in_tmem: false }
+            .with_slice(2, TmemSlice::new(0, 132).unwrap())
+            .unwrap()
+            .with_slice(3, TmemSlice::new(4, 132).unwrap())
+            .unwrap();
+        sliced_product([left, right, scales], 32, allocate, TmemOperation::CopyScales, product, None)
+    }
+
     /// Copies a complete tile, uses selected columns for the product and releases the original allocation.
     fn sliced_product(
         types: [ArrayType; 3],
@@ -2745,6 +2854,7 @@ pub(crate) mod tests {
             assert_eq!(launch.blocks_per_cluster(), blocks);
             assert_eq!(launch.blocks_per_program(), 2);
             assert_eq!(launch.programs_per_cluster(), blocks / 2);
+            assert!(!launch.shares_tiles());
         }
 
         for blocks in [0, 3, 7, 9, 10] {
@@ -2752,6 +2862,44 @@ pub(crate) mod tests {
                 launch.with_blocks_per_cluster(blocks),
                 Err(Error::Invalid { message })
                     if message == "blocks per cluster must be 1, 2, 4, 6 or 8",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_launch_with_blocks_per_program() {
+        let block = Launch::new(128).unwrap();
+        let pair = block.with_blocks_per_cluster(2).unwrap();
+        let separate = pair.with_blocks_per_program(1).unwrap();
+        assert_eq!(separate.blocks_per_cluster(), 2);
+        assert_eq!(separate.blocks_per_program(), 1);
+        assert_eq!(separate.programs_per_cluster(), 2);
+        assert!(separate.shares_tiles());
+
+        // A new cluster size discards the earlier choice.
+        assert_eq!(separate.with_blocks_per_program(2).unwrap(), pair);
+        assert_eq!(separate.with_blocks_per_cluster(2).unwrap(), pair);
+        assert_eq!(separate.with_blocks_per_cluster(1).unwrap(), block);
+
+        let clusters = [4, 6, 8].map(|blocks| block.with_blocks_per_cluster(blocks).unwrap());
+        for cluster in clusters {
+            assert_eq!(cluster.with_blocks_per_program(2).unwrap(), cluster);
+        }
+
+        let missing = "blocks per program require a cluster, so select two blocks per cluster first";
+        for (launch, blocks, expected) in [
+            (block, 1, missing),
+            (block, 2, missing),
+            (clusters[0], 1, "one block per program requires two blocks per cluster"),
+            (clusters[2], 1, "one block per program requires two blocks per cluster"),
+            (block, 0, "blocks per program must be 1 or 2"),
+            (pair, 0, "blocks per program must be 1 or 2"),
+            (pair, 3, "blocks per program must be 1 or 2"),
+            (clusters[0], 4, "blocks per program must be 1 or 2"),
+        ] {
+            assert!(matches!(
+                launch.with_blocks_per_program(blocks),
+                Err(Error::Invalid { message }) if message == expected,
             ));
         }
     }
@@ -2939,6 +3087,7 @@ pub(crate) mod tests {
         assert_eq!(report.tuning_key(pinned_key).unwrap(), default.tuning_key(key.clone()).unwrap());
         assert_eq!(report.settings()["threads_per_block"], KernelSetting::Applied("32".into()));
         assert_eq!(report.settings()["blocks_per_cluster"], KernelSetting::Applied("1".into()));
+        assert_eq!(report.settings()["blocks_per_program"], KernelSetting::Applied("1".into()));
 
         // The scalar copy uses none of the requested optimizations.
         let options = options.with_tma(true).with_approximate_exp(true);
@@ -2946,6 +3095,46 @@ pub(crate) mod tests {
         let hints_key = Compiler.code_generation_key(&target, &options, &hints).unwrap();
         assert_eq!(hints_key, key);
         assert_eq!(hints.tuning_key(hints_key).unwrap(), default.tuning_key(key).unwrap());
+    }
+
+    #[test]
+    fn test_compiler_code_generation_key_blocks_per_program() {
+        // The programs load the same tiles, so two blocks can cooperate on one program or run one program each.
+        let source = ArrayType::new_static(DataType::F32, [24, 64]);
+        let parameters = vec![(source, KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray)];
+        let grid = Grid::new(vec![GridAxis::parallel(2)]).unwrap();
+        let call = KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            context.for_loop(0..3, None, references.clone(), |index, state| {
+                let zero = index.context().scalar::<i64>(0)?;
+                index.context().tile_load(&state[0], [8, 64], &[index.clone(), zero], Some(0f32))?;
+                Ok(state)
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let pair = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let keys = [2, 1].map(|blocks| {
+            let options = Options::default().with_launch(pair.with_blocks_per_program(blocks).unwrap());
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            assert_eq!(report.settings()["blocks_per_cluster"], KernelSetting::Applied("2".into()));
+            assert_eq!(report.settings()["blocks_per_program"], KernelSetting::Applied(blocks.to_string()));
+            let copy = ["cp.async.bulk for both blocks", "cp.async.bulk"][blocks as usize - 1];
+            assert_eq!(
+                report.settings()["copy_ring[1,8]"],
+                KernelSetting::Applied(format!("2 stages at byte 16 via {copy}")),
+            );
+            let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
+            assert!(String::from_utf8(key.clone()).unwrap().contains(&format!("\"blocks_per_program\"=\"{blocks}\"")));
+            [key, Compiler.configuration_key(&target, &options, &schedule).unwrap()]
+        });
+        assert_ne!(keys[0][0], keys[1][0]);
+        assert_ne!(keys[0][1], keys[1][1]);
     }
 
     #[test]

@@ -113,7 +113,7 @@ pub(super) const TMA_DESCRIPTOR_BYTES: usize = 128;
 ///   | `Gather`      | `[height, pitch]`                       | `[1, columns]`                          | None      |
 ///   | `Image`       | Parameter shape                         | `[pixels, channels]`                    | None      |
 ///   | `Rows`        | `[height, pitch / group, group]`        | `[rows, columns / group, group]`        | None      |
-///   | `Swizzled`    | `[pitch / group, height, group]`        | `[columns / group, rows, group]`        | 64 or 128 |
+///   | `Swizzled`    | `[pitch / group, height, group]`        | `[columns / group, rows, group]`        | 32 to 128 |
 ///   | `Interleaved` | `[height / 8, pitch / group, 8, group]` | `[rows / 8, columns / group, 8, group]` | 64 or 128 |
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub(super) enum TmaWindow {
@@ -128,13 +128,14 @@ pub(super) enum TmaWindow {
     Image([usize; 2]),
 
     /// Consecutive rows of a potentially strided matrix, stored densely. A group has 256 columns, or all columns of a
-    /// narrower window. Tile reductions from an ordinary shared array use it.
+    /// narrower window. Tile reductions from an ordinary shared array use it, and so do the copies of strided tiles in
+    /// a cluster whose blocks [run one program each](Launch::with_blocks_per_program).
     Rows([usize; 2]),
 
-    /// Groups of 64 or 128 bytes per row with a matching swizzle. A group has as many columns as [`panel_columns`]
-    /// returns, which is 128 bytes except for a window of 64 columns of an 8-bit type. Product pipelines use it for the
+    /// Groups of 32, 64 or 128 bytes per row with a matching swizzle. A group has as many columns as [`panel_columns`]
+    /// returns, which is the widest of the three that divides the rows of the window. Product pipelines use it for the
     /// matrix inputs that the tensor cores read and for the slabs of a reduced product. Explicit products use it for
-    /// the same inputs and for the slabs of a streamed store.
+    /// the same inputs and for the slabs of a streamed store. WGMMA products use it for both inputs.
     Swizzled([usize; 2]),
 
     /// Swizzled groups as in [`Self::Swizzled`] that alternate after every eight rows. The number of rows and the first
@@ -1031,11 +1032,11 @@ fn tma_descriptors<'c, 't>(
 
         let count = constant(block, rank)?;
 
-        // The runtime transports 8- and 64-bit floats as unsigned integers of the same width.
+        // The runtime transports 8-bit elements and 64-bit floats as unsigned integers of the same width.
         let element = constant(
             block,
             match r#type.data_type() {
-                DataType::F8E4M3FN | DataType::F8E5M2 => 1,
+                data_type if data_type.bit_width() == 8 => 1,
                 DataType::U32 => 3,
                 DataType::U64 | DataType::F64 => 4,
                 DataType::F16 => 5,
@@ -1822,6 +1823,7 @@ mod tests {
                 (8, ArrayType::new_static(DataType::F32, [256, 1024])),
                 (9, ArrayType::new_static(DataType::F8E4M3FN, [256, 512])),
                 (10, ArrayType::new_static(DataType::F8E5M2, [256, 512])),
+                (11, ArrayType::new_static(DataType::I8, [64, 128])),
             ],
             &SharedMemory::default(),
             &[
@@ -1832,23 +1834,25 @@ mod tests {
                 (3, TmaWindow::Swizzled([64, 512])),
                 (4, TmaWindow::Swizzled([128, 64])),
                 (3, TmaWindow::Interleaved([64, 256])),
+                (2, TmaWindow::Swizzled([64, 8])),
+                (5, TmaWindow::Rows([16, 64])),
             ],
             [1, 1, 1],
             |_, _, _, descriptors| {
-                assert_eq!(descriptors.len(), 7);
+                assert_eq!(descriptors.len(), 9);
                 Ok(())
             },
         )
         .unwrap();
         assert!(module.verify().unwrap());
 
-        // Two descriptors address slot 8. Dense rows keep adjacent column groups together. The swizzled layout visits
-        // all rows before the next group. A half panel uses a 64-byte swizzle. The interleaved layout visits eight rows
-        // of all groups before the next eight rows.
+        // Three descriptors address slot 8. Dense rows keep adjacent column groups together. The swizzled layout visits
+        // all rows before the next group. A half panel uses a 64-byte swizzle and a quarter panel one of 32 bytes. The
+        // interleaved layout visits eight rows of all groups before the next eight rows.
         let mut stores = Vec::new();
         let mut calls = Vec::new();
         let mut capture = None;
-        let maps = mlir_context.llvm_array_type(mlir_context.signless_integer_type(8), 896).unwrap();
+        let maps = mlir_context.llvm_array_type(mlir_context.signless_integer_type(8), 1152).unwrap();
         for operation in operations(&module) {
             match operation.name().as_str().unwrap() {
                 "llvm.store" => {
@@ -1877,9 +1881,11 @@ mod tests {
             (9, 1, &[4, 256, 128][..], &[128, 512, 1][..], 128, &[4, 64, 128][..]),
             (10, 1, &[8, 256, 64][..], &[64, 512, 1][..], 64, &[1, 128, 64][..]),
             (9, 1, &[32, 4, 8, 128][..], &[4096, 128, 512, 1][..], 128, &[8, 2, 8, 128][..]),
+            (8, 6, &[128, 256, 8][..], &[8, 1024, 1][..], 32, &[1, 64, 8][..]),
+            (11, 1, &[64, 2, 64][..], &[128, 64, 1][..], 16, &[16, 1, 64][..]),
         ];
         assert_eq!(calls.len(), expected.len());
-        assert_eq!(stores.len(), 54);
+        assert_eq!(stores.len(), 72);
         for (index, (slot, code, sizes, strides, bytes, tile)) in expected.into_iter().enumerate() {
             let call = calls[index];
             assert_eq!(call.attribute("callee").unwrap().unwrap().to_string(), "@mosaic_gpu_init_tma_desc");

@@ -953,6 +953,7 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use ryft_core::bf16;
     use ryft_kernels::{KernelDefinition, KernelSchedule};
     use ryft_mlir::dialects::nvvm::{SharedSpace, Tcgen05FenceKind};
     use ryft_mlir::{Block, Context, Operation, OperationRef, Region};
@@ -1229,7 +1230,7 @@ mod tests {
         assert_emits_verified_sites(&project_definition::<128>());
         assert_emits_verified_sites(&project_definition::<256>());
         assert_emits_verified_sites(&project_definition::<512>());
-        assert_emits_verified_sites(&mixed_definition());
+        assert_emits_verified_sites(&mixed_definition::<bf16>());
         assert_emits_verified_sites(&scaled_projection_definition());
         assert_emits_verified_sites(&scaled_definition::<0>());
     }
@@ -1282,7 +1283,7 @@ mod tests {
         for products in [
             split_products(project_definition::<128>()),
             split_products(project_definition::<512>()),
-            split_products(mixed_definition()),
+            split_products(mixed_definition::<bf16>()),
             split_products(scaled_projection_definition()),
             split_products(scaled_definition::<0>()),
         ] {
@@ -1327,7 +1328,7 @@ mod tests {
 
     #[test]
     fn test_protocol_validate_drain() {
-        let products = split_products(mixed_definition());
+        let products = split_products(mixed_definition::<bf16>());
 
         // With early publication the row warps already acquire the first projection. Otherwise the last copy
         // iteration must drain its notification. Waiting on later commits only guarantees that the data is ready.

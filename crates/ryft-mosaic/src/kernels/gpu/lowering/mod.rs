@@ -233,7 +233,7 @@ use ryft_mlir::{
 use crate::kernels::gpu::lowering::dual::DualProducts;
 use crate::kernels::gpu::lowering::memory::{BulkStore, CopyRole, CopyToken, TmaCopyPlan};
 use crate::kernels::gpu::lowering::module::{TmaWindow, element_type};
-use crate::kernels::gpu::lowering::pipeline::{MatrixCopy, Pipeline};
+use crate::kernels::gpu::lowering::pipeline::{MatrixCopy, Pipeline, PipelineLoad};
 use crate::kernels::gpu::lowering::placement::{Placement, ProductOutput, Products};
 use crate::kernels::gpu::lowering::products::{ProductPipeline, ProductRing};
 use crate::kernels::gpu::lowering::streams::{ProductStream, Stream};
@@ -449,8 +449,10 @@ pub(super) struct Plan {
     deferred_store: Option<InstructionId>,
 
     /// Shared buffers that hold the packed inputs of each native matrix instruction or scale transfer, aligned to 256
-    /// bytes. A WGMMA pair lists common inputs only on its first product. Tensor memory instructions that borrow
-    /// all the buffers of another instruction appear in [`MatrixPlan::transports`] instead.
+    /// bytes, or to [`MATRIX_ALIGNMENT`](pipeline::MATRIX_ALIGNMENT) if TMA writes them. A WGMMA product with such
+    /// transfers also lists its transaction barrier. A WGMMA pair lists common inputs and the barrier only on its first
+    /// product. Tensor memory instructions that borrow all the buffers of another instruction appear in
+    /// [`MatrixPlan::transports`] instead.
     ///
     /// `Plan::plan_body` fills this. Emission reads it through [`Lowering::instruction_scratch`].
     instruction_scratch: Vec<(InstructionId, Vec<ArrayType>)>,
@@ -490,6 +492,10 @@ impl Plan {
             .iter()
             .map(|copy| (copy.token(), self.buffer_indices[copy.source_parameter()], TmaWindow::Whole));
 
+        // The rings of a cluster also copy strided tiles with descriptors. Hash maps do not define an order for them.
+        let mut pipelines = self.pipelines.iter().collect::<Vec<_>>();
+        pipelines.sort_by_key(|(region, _)| **region);
+
         // Matrix transfers and streamed stores share a descriptor for each parameter and panel shape.
         let mut descriptors = HashSet::new();
         let matrices = self
@@ -500,6 +506,7 @@ impl Plan {
             .chain(self.entry.dual().into_iter().flat_map(|products| products.matrices()))
             .chain(self.matrix.transfers.values().flatten().copied())
             .chain(self.matrix.stores.values().copied())
+            .chain(pipelines.into_iter().flat_map(|(_, pipeline)| pipeline.loads()).filter_map(PipelineLoad::matrix))
             .filter(move |matrix| descriptors.insert((matrix.input(), matrix.window())))
             .map(|matrix| (matrix.input(), self.buffer_indices[matrix.parameter()], matrix.window()));
 
@@ -562,7 +569,8 @@ impl EntrySchedule {
 /// copy pipeline, a product pipeline or dual products accept the load.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum LoopLoad {
-    /// The load runs in its own iteration. Only the kernel default requested lookahead, so this is not an error.
+    /// The load runs in its own iteration. Only the kernel default requested lookahead, so this is an error only if the
+    /// blocks of a cluster run separate programs.
     Ordinary,
 
     /// The load runs in its own iteration for the given reason, which the compiler report quotes.
@@ -796,6 +804,10 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 }
             }
 
+            // The matrices that TMA writes for a WGMMA product have no buffer of their own, but its events name them.
+            synchronization_storage
+                .extend(plan.matrix.wgmma_inputs.iter().map(|(&value, r#type)| (value, r#type.clone())));
+
             // An allocation in tensor memory owns a shared slot that holds only its address. Events name the allocation
             // by the same owner, so replace the type of the slot with the type of the tensor memory it points to. This
             // includes allocations in loop bodies.
@@ -813,7 +825,8 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
             let specialized = plan.specialized();
             let synchronization =
                 CtaSynchronization::new(NonZeroU32::new(launch.threads_per_block()).unwrap(), synchronization_storage)?
-                    .with_specialized_warps(specialized || plan.deferred_store.is_some());
+                    .with_specialized_warps(specialized || plan.deferred_store.is_some())
+                    .with_independent_programs(launch.shares_tiles());
 
             // `gpu.launch` supplies triples of block IDs, thread IDs, grid sizes and block sizes, followed by
             // cluster IDs when present. All work and cluster ranks use the X coordinate of each triple.
@@ -845,6 +858,7 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                     }),
                 approximate_exp: options.approximate_exp(),
                 pair_rank: None,
+                cluster_rank: None,
                 pair_base: None,
                 pair_scratch: None,
                 first_channel: None,
@@ -869,7 +883,7 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 launch_tmem: HashMap::new(),
                 deferred_store: None,
                 mma_stages: schedule.pipeline_stages().map_or(1, |stages| stages.get()),
-                synchronization: vec![synchronization; launch.blocks_per_program() as usize],
+                synchronization: vec![synchronization; launch.blocks_per_cluster().min(2) as usize],
                 current_instruction: None,
                 next_barrier: 0,
                 local_pipeline: false,
@@ -921,6 +935,10 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
 
                 block.argument(12)?.as_ref()
             } else {
+                if launch.shares_tiles() {
+                    let blocks = lowering.index(block, launch.blocks_per_cluster() as usize)?;
+                    lowering.cluster_rank = Some(append(block, arith::remui(block_id, blocks, location)?)?);
+                }
                 block_id
             };
 
@@ -1024,12 +1042,11 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 lowering.release_pair(block)?;
             }
 
-            // Pairs have disjoint storage and identical protocols. Simulate both participants of one pair.
-            let synchronization = &lowering.synchronization;
-            let result = if launch.blocks_per_program() == 2 {
-                synchronization[0].simulate_cluster(&synchronization[1]).map(|_| ())
-            } else {
-                synchronization[0].simulate().map(|_| ())
+            // Clusters have disjoint storage, and so do independent pairs. All of them follow the same protocol,
+            // so simulate two blocks that cooperate or share tiles.
+            let result = match &lowering.synchronization[..] {
+                [first, second] => first.simulate_cluster(second).map(|_| ()),
+                synchronization => synchronization[0].simulate().map(|_| ()),
             };
 
             result.map_err(|error| {
@@ -1140,8 +1157,12 @@ struct MatrixPlan {
     staged: HashSet<InstructionId>,
 
     /// Tensor maps for each pair of shared buffers, ordered by their owning product for a stable kernel signature.
-    /// Other products with the same maps reuse the buffers through [`Self::transports`].
+    /// Other tensor memory products with the same maps reuse the buffers through [`Self::transports`].
     transfers: BTreeMap<InstructionId, [MatrixCopy; 2]>,
+
+    /// Matrix inputs of the WGMMA products in [`Self::transfers`] with their types. The read or load of such a value
+    /// emits nothing because the product transfers its global window.
+    wgmma_inputs: HashMap<ValueId, ArrayType>,
 
     /// Pointwise operations applied to each row of a direct matrix result in evaluation order. The key is the
     /// result of the product or tensor memory load. The individual instructions then emit nothing.
@@ -1526,6 +1547,11 @@ struct Lowering<'c, 't> {
     /// whole-product schedule of dual products removes the rank while each block works on its own and restores it only
     /// for barriers that join both blocks.
     pair_rank: Option<KernelValue<'c, 't>>,
+
+    /// Rank of the current block in a cluster whose blocks
+    /// [run one program each](Launch::with_blocks_per_program), or `None` for any other launch. Such blocks only meet
+    /// around the copies of shared tiles, so all other functions treat them like single blocks.
+    cluster_rank: Option<KernelValue<'c, 't>>,
 
     /// Physical rank of this pair's first block in a cluster containing several pairs.
     pair_base: Option<KernelValue<'c, 't>>,
@@ -4119,6 +4145,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
             let counter = body.argument(0)?.as_ref();
 
+            let mut issue = 0..0;
             if let Some(pipeline) = pipeline {
                 let index_type = self.mlir_context.index_type();
                 let start = append(block, arith::index_cast(lower, index_type, self.location)?)?;
@@ -4136,7 +4163,9 @@ impl<'c, 't> Lowering<'c, 't> {
                 // Issue the farthest tile before waiting on the oldest. The wait for a bulk copy follows its ring slot,
                 // while ordinary groups use a constant queue depth even at the tail.
                 let current = append(&mut body, arith::index_cast(counter, index_type, self.location)?)?;
+                let first = self.synchronization[0].record_count();
                 self.issue_pipeline(&mut body, pipeline, &carries, current, end, ahead)?;
+                issue = first..self.synchronization[0].record_count();
                 self.wait_pipeline(&mut body, pipeline, Some((start, current)))?;
                 self.pipeline_inputs(&mut body, pipeline, &plan.matrix, current)?;
             }
@@ -4174,6 +4203,9 @@ impl<'c, 't> Lowering<'c, 't> {
             block.append_operation(scf::r#for(lower, upper, step, &[], false, body.try_into()?, self.location)?)?;
 
             if let Some(pipeline) = pipeline {
+                if pipeline.joins_before_refill() {
+                    self.record_refill(pipeline, issue)?;
+                }
                 self.wait_pipeline(block, pipeline, None)?;
             }
 
@@ -4678,6 +4710,7 @@ mod tests {
             deferred_store: None,
             mma_stages: 1,
             pair_rank: None,
+            cluster_rank: None,
             pair_base: None,
             pair_scratch: None,
             first_channel: None,

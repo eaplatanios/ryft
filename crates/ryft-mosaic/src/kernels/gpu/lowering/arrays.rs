@@ -47,8 +47,8 @@
 //! product by itself in a fixed order. The warp reduction is the exception. Every complete warp reduces the same short
 //! vector of unsigned integers, so all threads obtain the common minimum or maximum without a shared result.
 //!
-//! _Bit-preserving_ operations (i.e., constants, fills, selections, rearrangements and gradient stops) move elements
-//! without interpreting them, so they can handle storage formats that have no scalar arithmetic.
+//! _Bit-preserving_ operations (i.e., zeros, constants, fills, selections, rearrangements and gradient stops) produce
+//! or move elements without interpreting them, so they can handle storage formats that have no scalar arithmetic.
 //!
 //!   | Element Types                    | Admitted Operations                                                        |
 //!   | -------------------------------- | -------------------------------------------------------------------------- |
@@ -143,9 +143,12 @@ pub(super) fn validate(
     }
     let output_count = checked_count(operation, &shape(output)?)?;
 
+    // The encoding of zero has no set bits in any type that can represent it. The encoding of one depends on the type.
     let bit_preserving = matches!(
         operation,
-        ArrayOperation::Constant(_)
+        ArrayOperation::Zero(_)
+            | ArrayOperation::ZeroLike(_)
+            | ArrayOperation::Constant(_)
             | ArrayOperation::FillLike(_)
             | ArrayOperation::Select(_)
             | ArrayOperation::Transpose(_)
@@ -356,7 +359,9 @@ pub(super) fn validate(
             } else if !(e4m3_cast
                 || float_to_integer
                 || is_float(source) && is_float(target)
-                || source.is_integer() && (target.is_integer() || matches!(target, DataType::F32 | DataType::F64)))
+                || source.is_integer() && target.is_integer()
+                || (source.is_integer() || source == DataType::Boolean)
+                    && matches!(target, DataType::F32 | DataType::F64))
             {
                 return Err(Error::Unsupported {
                     operation: operation.name(),
@@ -1482,7 +1487,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 } else if data_type == DataType::F8E4M3FN {
                     let pair = self.e4m3_pair(block, values[0], values[0])?;
                     append(block, arith::trunci(pair, target_type, location)?)?
-                } else if source.is_integer() && is_float(data_type) {
+                } else if (source.is_integer() || source == DataType::Boolean) && is_float(data_type) {
                     self.integer_to_float(block, values[0], source, target_type)?
                 } else if source.is_integer() {
                     // Integer narrowing keeps the low bits. Widening follows the source's signedness, including when
@@ -1524,7 +1529,8 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Reads the signedness from the array type because the native integer type is signless.
+    /// Converts an integer or Boolean element to a floating-point type. The array type supplies the signedness because
+    /// the native integer type is signless. A Boolean is unsigned, so `true` becomes 1.
     fn integer_to_float(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1874,6 +1880,42 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_zero_and_one_storage_types() {
+        // Zero has the same bits in every storage type. The encoding of one is known only for arithmetic types.
+        let half = "half-precision storage supports only bit-preserving operations, numeric conversion, and `BF16` \
+                    dots with `F32` accumulation";
+        let packed = "packed data and scales support only bit-preserving array operations";
+        for (data_type, expected) in [
+            (DataType::BF16, half),
+            (DataType::F16, half),
+            (DataType::I8, "`I8` inputs support only bit-preserving operations and conversion to `F32`"),
+            (DataType::U8, packed),
+            (DataType::F8E4M3FN, packed),
+            (DataType::F8E5M2, packed),
+            (DataType::F8E5M3FNU, packed),
+        ] {
+            let r#type = ArrayType::new_static(data_type, [2, 3]);
+            let exemplar = std::slice::from_ref(&r#type);
+
+            let zero = ArrayOperation::Zero(ZeroOperation::new(r#type.clone()));
+            let zero_like = ArrayOperation::ZeroLike(ZeroLikeOperation::new());
+            assert!(matches!(validate(&zero, &[], &r#type), Ok(())));
+            assert!(matches!(validate(&zero_like, exemplar, &r#type), Ok(())));
+
+            let one = ArrayOperation::One(OneOperation::new(r#type.clone()));
+            let one_like = ArrayOperation::OneLike(OneLikeOperation::new());
+            assert!(matches!(
+                validate(&one, &[], &r#type),
+                Err(Error::Unsupported { operation: "one", reason }) if reason == expected,
+            ));
+            assert!(matches!(
+                validate(&one_like, exemplar, &r#type),
+                Err(Error::Unsupported { operation: "one_like", reason }) if reason == expected,
+            ));
+        }
+    }
+
+    #[test]
     fn test_validate_inconsistent_result() {
         let operation = ArrayOperation::Reduce(ReduceOperation::new(vec![0], ReductionKind::Sum));
         assert!(matches!(
@@ -2084,6 +2126,20 @@ mod tests {
             Err(Error::Unsupported { operation: "convert_element_type", reason })
                 if reason == "numeric conversion has no baseline scalar implementation",
         ));
+
+        // Booleans convert to the same floating-point types as integers.
+        let predicate = [ArrayType::scalar(DataType::Boolean)];
+        let operation = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::F64, false));
+        assert!(matches!(validate(&operation, &predicate, &ArrayType::scalar(DataType::F64)), Ok(())));
+
+        for data_type in [DataType::BF16, DataType::I32] {
+            let operation = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(data_type, false));
+            assert!(matches!(
+                validate(&operation, &predicate, &ArrayType::scalar(data_type)),
+                Err(Error::Unsupported { operation: "convert_element_type", reason })
+                    if reason == "numeric conversion has no baseline scalar implementation",
+            ));
+        }
     }
 
     #[test]
@@ -2177,6 +2233,12 @@ mod tests {
         ] {
             assert_eq!(lowered(operation, vec![scalar.clone()]).1, [0, expected]);
         }
+
+        // Half-precision elements need a bitcast. Packed elements are stored as integers.
+        let half = ArrayOperation::Zero(ZeroOperation::new(ArrayType::new_static(DataType::BF16, [2, 3])));
+        assert_eq!(lowered(half, vec![]).1, [0]);
+        let packed = ArrayOperation::Zero(ZeroOperation::new(ArrayType::new_static(DataType::F8E4M3FN, [2, 3])));
+        assert_eq!(lowered(packed, vec![]).2, [0]);
     }
 
     #[test]
@@ -3045,6 +3107,7 @@ mod tests {
             (DataType::I8, DataType::F32, &["arith.sitofp"]),
             (DataType::I64, DataType::F32, &["arith.sitofp"]),
             (DataType::U32, DataType::F64, &["arith.uitofp"]),
+            (DataType::Boolean, DataType::F32, &["arith.uitofp"]),
         ] {
             let operation = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(target, false));
             let input = ArrayType::new_static(source, [2, 3]);

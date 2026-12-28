@@ -216,6 +216,7 @@
 //! [PTX ISA 8.8]: https://docs.nvidia.com/cuda/archive/12.9.1/parallel-thread-execution/index.html
 //! [PTX ISA 9.5]: https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-instuction-desc-kind-mxf4
 
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use ryft_core::{
@@ -292,6 +293,11 @@ const LOAD_WIDTH: usize = 32;
 
 /// Largest number of 32-bit columns that one store writes. The last stores of a row can write fewer columns.
 const STORE_WIDTH: usize = 16;
+
+/// Largest number of column groups that a thread loads ahead of their stores when its row does not fit in registers.
+/// Windows of 8 and 10 groups are no faster on a B200, and 14 groups spill registers. Refer to
+/// [`Lowering::tmem_store_rows`].
+const STORE_WINDOW: usize = 12;
 
 /// Largest number of output columns that one matrix instruction computes.
 const PRODUCT_WIDTH: usize = 256;
@@ -2316,8 +2322,8 @@ impl<'c, 't> Lowering<'c, 't> {
     ///     second window receives those rounded values widened back to `F32`.
     ///   - `operations`: Operations to apply in order to each vector before storing it.
     ///   - `mask`: Optional Boolean column that selects the rows to store. It requires a narrowed global window.
-    ///   - `reduction`: Optional extremum, absolute value flag and destination for one `F32` or `I32` element per row.
-    ///     The reduction uses the original values before any arithmetic or conversion.
+    ///   - `reduction`: Optional extremum, absolute value flag and destination for one `F32`, `I32`, or `U32` element
+    ///     per row. The reduction uses the original values before any arithmetic or conversion.
     pub(super) fn tmem_load(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -2415,21 +2421,9 @@ impl<'c, 't> Lowering<'c, 't> {
             let values = if let Some((kind, absolute, _)) = reduction {
                 let (values, partial) =
                     self.tmem_load_reduce(block, base, group, source.accumulation_type, kind, absolute)?;
-                extremum = Some(match (extremum, source.accumulation_type, kind) {
-                    (None, _, _) => partial,
-                    (Some(value), DataType::I32, ReductionKind::Min) => {
-                        append(block, arith::minsi(value, partial, self.location)?)?
-                    }
-                    (Some(value), DataType::I32, ReductionKind::Max) => {
-                        append(block, arith::maxsi(value, partial, self.location)?)?
-                    }
-                    (Some(value), _, ReductionKind::Min) => {
-                        append(block, arith::minimumf(value, partial, self.location)?)?
-                    }
-                    (Some(value), _, ReductionKind::Max) => {
-                        append(block, arith::maximumf(value, partial, self.location)?)?
-                    }
-                    _ => unreachable!(),
+                extremum = Some(match extremum {
+                    Some(value) => self.combine(block, kind, source.accumulation_type, None, value, partial)?,
+                    None => partial,
                 });
                 values
             } else if let Some(data_type) = packed_type {
@@ -2540,7 +2534,8 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Loads a group of columns and returns its values and their extremum. On targets without `tcgen05.ld.red`, reduce
     /// the registers of the ordinary load. Both paths propagate NaNs, and both return the values with their signs.
-    /// `I32` values always take the ordinary load because the native `i32` intrinsic of LLVM compares unsigned values.
+    /// Integers always take the ordinary load. LLVM emits the `u32` instruction for its native `i32` intrinsic, which
+    /// is wrong for `I32`. It could serve `U32` on the targets that have the instruction, but no device has run it.
     fn tmem_load_reduce(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -2551,12 +2546,14 @@ impl<'c, 't> Lowering<'c, 't> {
         absolute: bool,
     ) -> Result<(KernelValue<'c, 't>, KernelValue<'c, 't>), Error> {
         let scalar = element_type(self.mlir_context, data_type)?;
-        if !self.native_tmem_load_reduce || data_type == DataType::I32 {
+        if !self.native_tmem_load_reduce || data_type != DataType::F32 {
             let values = self.tmem_load_elements(block, base, columns.start, columns.len(), data_type)?;
             let vector = if absolute { append(block, math::absf(values, self.location)?)? } else { values };
             let kind = match (data_type, kind) {
                 (DataType::I32, ReductionKind::Min) => vector::CombiningKind::MinimumSignedInteger,
                 (DataType::I32, ReductionKind::Max) => vector::CombiningKind::MaximumSignedInteger,
+                (DataType::U32, ReductionKind::Min) => vector::CombiningKind::MinimumUnsignedInteger,
+                (DataType::U32, ReductionKind::Max) => vector::CombiningKind::MaximumUnsignedInteger,
                 (_, ReductionKind::Min) => vector::CombiningKind::MinimumFloat,
                 (_, ReductionKind::Max) => vector::CombiningKind::MaximumFloat,
                 _ => unreachable!(),
@@ -2798,7 +2795,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<KernelValue<'c, 't>, Error> {
         let dimensions = [VectorTypeDimension::Fixed(columns)];
         match data_type {
-            DataType::I32 => return Ok(values),
+            DataType::I32 | DataType::U32 => return Ok(values),
             DataType::F16 => {
                 let half = self.mlir_context.signless_integer_type(16);
                 let halves = self.mlir_context.vector_type(half, &dimensions, self.location)?;
@@ -2905,6 +2902,22 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Emits the body of [`Self::tmem_store`] for one computation thread, which writes all of its columns in groups of
     /// at most [`STORE_WIDTH`] before the block publishes the new contents.
+    ///
+    /// The assembler moves later loads ahead of the first store until they fill about 240 of the 255 registers of a
+    /// thread. For a row of 512 columns with 32-bit elements, it then spills the thread index and the row address,
+    /// which the code after the stores uses again. If the elements of a row need more than 256 registers, this function
+    /// therefore loads [`STORE_WINDOW`] groups and then alternates between storing the oldest group and loading the
+    /// next one behind a warp barrier. The barrier also orders memory between the threads of the warp, so the assembler
+    /// does not move a load across it:
+    ///
+    /// ```text
+    ///   load 0 to 11 │ store 0 │ barrier │ load 12 │ store 1 │ barrier │ load 13 │ ... │ load 31 │ store 20 to 31
+    /// ```
+    ///
+    /// At most 192 registers then hold elements. The stores themselves need no barrier, since every thread of the warp
+    /// already has to execute each of them. This function therefore records no synchronization event for the barrier. A
+    /// block with specialized warps needs no window. There the stores sit in a branch that only the computation threads
+    /// take and later code computes the row address again, so the same row does not spill.
     fn tmem_store_rows(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -2918,7 +2931,21 @@ impl<'c, 't> Lowering<'c, 't> {
             if data_type == destination.accumulation_type { 1 } else { 32 / data_type.bit_width() };
         let element = element_type(self.mlir_context, data_type)?;
 
+        let registers = destination.columns * elements_per_column * data_type.bit_width() / 32;
+        let window = if registers > 256 && !self.specialized { STORE_WINDOW } else { 1 };
+        let mut pending = VecDeque::with_capacity(window);
+
         for group in column_groups(destination.columns, STORE_WIDTH) {
+            if pending.len() == window
+                && let Some((start, words)) = pending.pop_front()
+            {
+                self.tmem_store_vector(block, base, start, words)?;
+                if window > 1 {
+                    let lanes = self.integer(block, 32, u64::from(u32::MAX))?;
+                    block.append_operation(nvvm::bar_warp_sync(&[lanes], &[], &[], false, self.location)?)?;
+                }
+            }
+
             let dimensions = [VectorTypeDimension::Fixed(group.len() * elements_per_column)];
             let values = self.mlir_context.vector_type(element, &dimensions, self.location)?;
             let words = self.tmem_words(group.len())?;
@@ -2947,7 +2974,11 @@ impl<'c, 't> Lowering<'c, 't> {
                 let arguments = vector::BitCastArguments { source, result_type: words };
                 append(block, vector::bit_cast(arguments, self.location)?)?
             };
-            self.tmem_store_vector(block, base, group.start, bits)?;
+            pending.push_back((group.start, bits));
+        }
+
+        for (start, words) in pending {
+            self.tmem_store_vector(block, base, start, words)?;
         }
 
         Ok(())
@@ -6293,6 +6324,69 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_tmem_store() {
+        // Only a row that needs more than 256 registers bounds the loads ahead of its stores. An `F16` element takes
+        // half a register until the store widens it. With 192 threads, the stores already sit in a branch.
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        for (data_type, columns, threads, bounded) in [
+            (DataType::F32, 512, 128, true),
+            (DataType::F32, 512, 192, false),
+            (DataType::F32, 256, 128, false),
+            (DataType::F16, 512, 128, false),
+        ] {
+            let inputs = [(DataType::F16, [128, 16]), (DataType::F16, [16, columns]), (data_type, [128, columns])].map(
+                |(data_type, shape)| {
+                    let bytes = shape[0] * shape[1] * data_type.bit_width() / 8;
+                    Array::new(ArrayType::new_static(data_type, shape), vec![0; bytes]).unwrap()
+                },
+            );
+            let product = TmemOperation::Mma { accumulate: true.into(), left_in_tmem: false };
+            let definition = tmem_product(product, &inputs, 2, TmemOperation::Load, false, 1);
+            let kernel = definition.verify().unwrap();
+            let options = Options::default().with_launch(Launch::new(threads).unwrap());
+            let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+
+            // Thread 33 moves row 33 of the array and its warp addresses the second row tile of the accumulator.
+            let [launch] = named_operations(&module, "gpu.launch");
+            let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+            let thread = body.argument(3).unwrap().as_ref();
+            let mut events = Vec::new();
+            for operation in operations(&module) {
+                match operation.name().as_str().unwrap() {
+                    "vector.load" => {
+                        let index = evaluate(operation.operand_value(1).unwrap(), vec![(thread, 33)]);
+                        events.push(("load", index - 33 * columns));
+                    }
+                    "nvvm.tcgen05.st" => {
+                        let address = evaluate(operation.operand_value(0).unwrap(), vec![(thread, 33)]);
+                        events.push(("store", address - (1 << 21)));
+                    }
+                    "nvvm.bar.warp.sync" => events.push(("barrier", 0)),
+                    "nvvm.tcgen05.wait" => break,
+                    _ => {}
+                }
+            }
+
+            let mut expected = Vec::new();
+            for column in (0..columns).step_by(16) {
+                if bounded && column >= 192 {
+                    expected.extend([("store", column - 192), ("barrier", 0)]);
+                }
+                expected.push(("load", column));
+                if !bounded {
+                    expected.push(("store", column));
+                }
+            }
+            if bounded {
+                expected.extend((columns - 192..columns).step_by(16).map(|column| ("store", column)));
+            }
+            assert_eq!(events, expected);
+            assert_serializes(&module);
+        }
+    }
+
+    #[test]
     fn test_lowering_tmem_store_pair() {
         let context = Context::new();
         let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
@@ -6740,6 +6834,24 @@ mod tests {
             (40, [32, 8], DataType::F32, ReductionKind::Max, true, "arith.maximumf", CombiningKind::MaximumFloat),
             (64, [32; 2], DataType::I32, ReductionKind::Max, false, "arith.maxsi", CombiningKind::MaximumSignedInteger),
             (40, [32, 8], DataType::I32, ReductionKind::Min, false, "arith.minsi", CombiningKind::MinimumSignedInteger),
+            (
+                64,
+                [32; 2],
+                DataType::U32,
+                ReductionKind::Max,
+                false,
+                "arith.maxui",
+                CombiningKind::MaximumUnsignedInteger,
+            ),
+            (
+                40,
+                [32, 8],
+                DataType::U32,
+                ReductionKind::Min,
+                false,
+                "arith.minui",
+                CombiningKind::MinimumUnsignedInteger,
+            ),
         ] {
             let matrix = ArrayType::new_static(data_type, [128, usize::from(columns)]);
             let parameters = [
@@ -6765,7 +6877,8 @@ mod tests {
             let kernel = definition.verify().unwrap();
 
             // PTX 9.0 renamed compute capability 10.1 to 11.0. Without a PTX version the assembler may not know the
-            // instruction. The native reduction of integers is unsigned, so `I32` never uses it.
+            // instruction. The native reduction of integers is unsigned, so `I32` cannot use it. `U32` could, but also
+            // takes the ordinary load.
             for (capability, version, native) in [
                 ((10, 0), Some((9, 0)), false),
                 ((10, 1), None, false),
@@ -6782,8 +6895,17 @@ mod tests {
                 let module =
                     Compiler.module(&mlir_context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
 
-                // The row has two groups of columns. One more reduction combines their extrema.
-                let [combined] = named_operations(&module, name);
+                // The row has two groups of columns. One more reduction combines their extrema. Address arithmetic also
+                // clamps indices with `arith.minui`, so select the reduction by its element type.
+                let element = element_type(&mlir_context, data_type).unwrap();
+                let combined = operations(&module)
+                    .into_iter()
+                    .filter(|operation| {
+                        operation.name().as_str() == Ok(name)
+                            && operation.operand_value(0).unwrap().r#type().unwrap() == element
+                    })
+                    .collect::<Vec<_>>();
+                let [combined] = combined[..] else { panic!("expected one `{name}` operation on `{data_type}`") };
                 let extrema = [0, 1].map(|index| producer(combined.operand_value(index).unwrap()));
                 let stores = named_operations::<2>(&module, "vector.store");
                 if native && data_type == DataType::F32 {

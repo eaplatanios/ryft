@@ -16,12 +16,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `left_in_tmem` field of `TmemOperation::Mma` to reuse an `F32`, `F16`, `BF16`, `I8`, `F8E4M3FN` or `F8E5M2` left input
   there across products. The allocation also holds packed `E2M1` pairs for block-scaled products. `TmemOperation::Load`
   can return these inputs and block scales as arrays.
-- Added `TmemOperation::LoadReduce` to load an `F32` or `I32` accumulator or an `F32` left input together with the
-  minimum or maximum of each row.
+- Added `TmemOperation::LoadReduce` to load an `F32`, `I32` or `U32` accumulator or an `F32` left input together with
+  the minimum or maximum of each row. `TmemOperation::Allocate` accepts `U32` for a stored tile whose elements compare
+  as unsigned integers.
 - Added support for dynamic shared memory above 48 KiB per block. XLA checks the target limit against each selected
   device.
-- Added prefetching of complete tiles from read-only inputs across loop iterations. The compiler report identifies
-  loads that must stay in their original iteration.
+- Added prefetching of complete tiles from read-only inputs across loop iterations. The compiler report identifies loads
+  that must stay in their original iteration. An unsigned minimum can bound a runtime limit or offset.
 - Added per-loop pipeline stages and reports of each loop's shared and tensor memory use. Requesting more than
   one stage on a loop diagnoses tile loads that cannot run ahead. Sequential loops can reuse storage across
   different tile shapes and depths. Nested loops keep their live slots and barriers separate.
@@ -101,6 +102,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Explicit Hopper warpgroup products now accept mixed `F8E4M3FN` and `F8E5M2` inputs.
   `GpuOperation::Wgmma { accumulate: true }` starts from a supplied accumulator and `Schedule::with_wgmma` controls
   issue, commit and wait positions within each product.
+- `Options::with_tma` now also applies to Hopper warpgroup products of `F16` or `BF16` matrices. TMA copies inputs from
+  read-only parameters directly into the shared layout of the instruction, which replaces the packing code and one
+  shared copy of each input. The compiler report lists the read or load of such an input as `cp.async.bulk.tensor`.
 - Explicit Hopper and Blackwell products now accept two signed `I8` matrices with an `I32` sum, and `F16`, `F8E4M3FN`
   or `F8E5M2` matrices with an `F16` sum. The accumulator selects the type through the new `data_type` field of
   `TmemOperation::Allocate`. `TmemOperation::Mma` also multiplies any pair of `F8E4M3FN` and `F8E5M2` matrices without
@@ -125,6 +129,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added floating-point conversions to signed and unsigned 8-, 32- and 64-bit integers. Values truncate toward zero,
   overflow saturates and NaNs convert to zero. On targets with tensor memory, `F32` values can also convert to
   `F8E4M3FN` if constant bounds clamp them to [-448, 448].
+- Added conversions of Booleans to `F32` and `F64` and zeros of half-precision and packed types. Derivatives of maximum
+  reductions and `BF16` products need them.
 - Added floating-point powers with mixed precision or integer exponents. Integer exponents round to the base type.
 - Overlapped output transfers with the next tensor memory product on persistent and dynamic grids. Eligible kernels can
   use a second warpgroup to store the preceding result while the first computes the next.
@@ -134,6 +140,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   reason. The compiler report describes the stream under `product_stream`.
 - Added support for clusters of four, six or eight blocks. Each pair runs a separate program, including when persistent
   workers revisit the grid or cluster launch control assigns more work.
+- Added `Launch::with_blocks_per_program` to run one program in each block of a two-block cluster. The blocks share the
+  copies of tiles that both programs load in a pipelined loop. The report and the keys for generated code contain the
+  new setting `blocks_per_program` for every launch.
 - Added tensor memory lowering for compute capabilities 10.3 and 10.7. On 10.7, packed products accept `F8E5M3FNU`
   scales and use individual 2:4 selectors for sparse inputs. The compiler can use one scale row per lane, allocate 544
   or 576 columns exclusively and release the left input early in two-stage loops.
@@ -165,6 +174,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   calculations can overlap a product, and uniform scalars can stay in registers.
 - Reduced shared memory use for row reductions and final stores that scale or normalize rows or convert the element
   type. Multiple warps can now reduce a shared `NVFP4` maximum before encoding a tile.
+- `TmemOperation::Store` now limits the elements that a thread loads ahead of its stores. Storing 512 columns of 32-bit
+  elements no longer spills registers in a block with 128 threads.
 - A product pipeline can now use TMA to load strided `BF16` and `F16` windows directly for either orientation of a
   right-hand side input.
 - Array operations, complete writes, tile stores and loads of other accumulators can now synchronize the block between
@@ -181,6 +192,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A tile load of a single element from a read-only parameter now stays in a register of each thread if the load has no
   dynamic index and the kernel only reshapes it to a scalar. Neither the load nor arithmetic on such scalars needs a
   barrier.
+- A masked load with a literal mask and fill, such as `load_or(0.0)`, now needs no more shared memory and barriers than
+  a tile load. Derivatives of tiled kernels load their windows this way.
 - The two blocks of a cluster no longer wait for each other after a tensor memory product completes. They also skip the
   closing pair of barriers of a program that already ends with such a pair.
 - A pair of blocks splitting a pointwise output now defaults to two outstanding copy groups. Its first wait publishes

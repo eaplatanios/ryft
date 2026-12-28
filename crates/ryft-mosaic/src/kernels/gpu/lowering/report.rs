@@ -140,10 +140,11 @@ impl Plan {
                         report = report.with_setting(
                             format!("copy_ring[{},{}]", id.region().index(), id.index()),
                             KernelSetting::Applied(format!(
-                                "{} stages at byte {} via {}",
+                                "{} stages at byte {} via {}{}",
                                 pipeline.stages(),
                                 offset,
                                 copy,
+                                if load.shared() { " for both blocks" } else { "" },
                             )),
                         );
                     }

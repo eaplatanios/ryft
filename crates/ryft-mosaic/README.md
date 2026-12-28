@@ -248,11 +248,12 @@ pending product writes fails kernel verification unless the load selects only di
 
 Use [`TmemOperation::Store`][tmem] to initialize the accumulator from an array of the same type or to write back a
 rescaled sum. `TmemOperation::Allocate` selects that type. `F32` works for every floating-point product, `F16` only for
-`F16` inputs or `FP8` inputs without block scales, and `I32` only for `I8` inputs. An `F16` sum still takes one physical
-column per element. To reuse a left input, create it with `AllocateInput`, store or copy an `F32`, `F16`, `BF16`, `I8`,
-`F8E4M3FN` or `F8E5M2` array into it and pass the reference to `Mma` with `left_in_tmem` set to `true`. This input
-always needs 128 rows per block and a multiple of 16 bytes per row, up to 2,048. See the [GPU module][gpu] for
-allocation order, scale placement and the rules governing two-block clusters.
+`F16` inputs or `FP8` inputs without block scales, and `I32` only for `I8` inputs. No product writes a `U32` allocation,
+which holds a tile of unsigned integers that you store or copy. An `F16` sum still takes one physical column per
+element. To reuse a left input, create it with `AllocateInput`, store or copy an `F32`, `F16`, `BF16`, `I8`, `F8E4M3FN`,
+or `F8E5M2` array into it and pass the reference to `Mma` with `left_in_tmem` set to `true`. This input always needs 128
+rows per block and a multiple of 16 bytes per row, up to 2,048. See the [GPU module][gpu] for allocation order, scale
+placement and the rules governing two-block clusters.
 
 To read the second half of a 128-column accumulator with 128 rows per block, use
 `TmemOperation::Load.with_slice(0, TmemSlice::new(64, 64)?)?`. Pass the resulting `TmemAccess` to `GpuOperation::Tmem`
@@ -266,8 +267,9 @@ per block. This allocation occupies all tensor memory while live. Use slices for
 whole accumulator before allocating another one. The kernel cannot also use compiler-managed tensor memory products.
 
 `TmemOperation::Load` returns the contents of an accumulator, a left input or block scales as an array of the same type.
-Sparse metadata does not support loads. `LoadReduce` also returns the minimum or maximum of each row of an `F32` or
-`I32` accumulator or an `F32` left input. For `F32`, it can compare absolute values instead.
+Sparse metadata does not support loads. `LoadReduce` also returns the minimum or maximum of each row of an `F32`, `I32`
+or `U32` accumulator or an `F32` left input. It compares `I32` elements as signed integers and `U32` elements as
+unsigned integers. For `F32`, it can compare absolute values instead.
 
 `MmaBlockScaled` multiplies any pair of `F8E4M3FN` and `F8E5M2` matrices with an `F8E8M0FNU` scale per 32 elements.
 `MmaNvfp4` multiplies packed `E2M1` matrices, stored as `U8` pairs, with signed `F8E4M3FN` scales per 16 elements or
@@ -616,10 +618,17 @@ dimensions, pass `Launch::new(128)?.with_blocks_per_cluster(2)?` to `Options::wi
 scheduling free to choose any compatible implementation. In XLA, `KernelCompilerBinding::with_kernel` scopes these
 choices to one kernel.
 
-Inspect `Compiler.report(&kernel, &target, &options, &schedule)` before compiling. The `loop_schedule` setting names the
-selected implementation or explains the rejection. Check `threads_per_block` and `blocks_per_cluster` for the launch.
-For example, starting a sum at a non-zero value in an otherwise eligible `BF16` loop can select `whole_products`. Then
-`schedule_fallback` explains why the compiler skipped `SplitProducts`.
+Two blocks can also compute neighboring programs and share the tiles that both of them read. Add
+`.with_blocks_per_program(1)?` to a launch with two blocks per cluster. In a loop with at least two pipeline stages,
+each block then loads half of a shared tile and sends it to both. This requires an even number of programs along the
+last parallel grid axis and does not support tensor memory. If you set persistent workers, their number must be even as
+well. The compiler rejects a kernel without a shared tile. The last axis also selects the shared input. For a matrix
+product it is the left matrix if this axis selects the output columns, and the right matrix if it selects the rows.
+
+Inspect `Compiler.report(&kernel, &target, &options, &schedule)` before compiling. The `loop_schedule` setting
+names the selected implementation or explains the rejection. Check `threads_per_block`, `blocks_per_cluster` and
+`blocks_per_program` for the launch. For example, starting a sum at a non-zero value in an otherwise eligible `BF16`
+loop can select `whole_products`. Then `schedule_fallback` explains why the compiler skipped `SplitProducts`.
 
 Use `report.require_applied("product_pipeline")?` to check for a specialized schedule. Its report includes the issue
 order, placement and resource use. An ignored `product_pipeline` identifies the failed match and its source location.
@@ -761,6 +770,17 @@ group. For example, nine instructions can run in three groups. After the second 
 stay in flight while the warpgroup issues the third. End with `wait(0)` to make the result available. At most eight
 committed groups may be outstanding.
 
+By default, the threads load both inputs and pack them for the instruction. With `Options::with_tma(true)`, TMA copies
+the inputs of a product directly into that layout. Both must be `F16` or `BF16` matrices that the kernel reads whole or
+loads as aligned tiles from read-only parameters, and nothing but such products may use them. `K` and `N` must be
+multiples of 16 up to 256. This removes the packing code and the shared copy of each input. For two products with
+`K = 32` and `N = 16` that share their left input, it reduces shared memory from 20 to 14 KiB.
+
+Other products keep the packing code, including those in a loop that loads its tiles ahead and those that two
+cooperating blocks compute. The `tma` setting of the compiler report is `Ignored` if nothing in the kernel uses TMA,
+so `report.require_applied("tma")` turns that fallback into an error. If only some products qualify, the setting is
+`Applied` and the report lists `cp.async.bulk.tensor` for each read or load that TMA replaces.
+
 `ExplicitKernel::warp_specialized_pipeline` assigns copies to the last warp. The other warps compute each step after its
 waits. The entire block rejoins before consuming the result. Each [tile stream][tile-streams] can supply consecutive
 rows, chunks, static blocks or tiles selected at runtime. Use `stream.with_release_delay(1)` to keep a slot for one more
@@ -878,7 +898,8 @@ For `F32`, `argmax` selects the first NaN if present and otherwise the first max
 zero as equal. Ordinary integer subtraction wraps. Use `saturating_sub` to clamp the result.
 
 Converting `F16`, `BF16`, `F32` or `F64` to a signed or unsigned 8-, 32- or 64-bit integer truncates toward zero. Values
-outside the destination range, including infinities, saturate at the nearest endpoint. NaNs convert to zero.
+outside the destination range, including infinities, saturate at the nearest endpoint. NaNs convert to zero. Converting
+a Boolean to `F32` or `F64` gives 1 for `true` and 0 for `false`.
 
 Integer quotients round toward zero and remainders have the sign of the dividend. An integer division by zero returns
 a quotient with all bits set and the dividend as the remainder. The signed minimum divided by -1 wraps to itself. A
@@ -949,14 +970,16 @@ prefetching in the enclosing loop because both need the same copy queue.
 Use an `I64` or `U32` counter, compare it with an unchanged exclusive limit and increment it by one. The first tile can
 come from a runtime input if the compiler can prove the counter stays non-negative and every tile fits. For example,
 with a `U32` start, a limit of 10 and an iteration bound of 7, a loop starting at 1 visits tiles 1 through 7. Starting
-at 5 visits tiles 5 through 9. Starting at 10 or above issues no copies and leaves the counter unchanged.
+at 5 visits tiles 5 through 9. Starting at 10 or above issues no copies and leaves the counter unchanged. If the limit
+is also a runtime value, take the minimum of the `U32` limit and the number of tiles to prove that every tile fits.
 
 Each complete, aligned tile from a read-only parameter can use `cp.async` if the compiler can compute its address from
-the future counter, constants and unchanged dimensions. The address can also use an entry in a read-only `U8` table when
-every possible byte selects an in-bounds tile. A load indexed by the running sum stays in place. Check
-`Compiler::report` for the source location of each such load. Each prefetched load reserves one shared tile per stage,
-up to eight stages or the maximum trip count, whichever is smaller. With one stage the compiler leaves all loads in
-place. Successive loops can reuse shared buffers after the last readers finish and all copies complete.
+the future counter, constants, unchanged dimensions and unchanged unsigned scalars bounded by a minimum. The address can
+also use an entry in a read-only `U8` table when every possible byte selects an in-bounds tile. A load indexed by the
+running sum stays in place. Check `Compiler::report` for the source location of each such load. Each prefetched load
+reserves one shared tile per stage, up to eight stages or the maximum trip count, whichever is smaller. With one stage
+the compiler leaves all loads in place. Successive loops can reuse shared buffers after the last readers finish and all
+copies complete.
 
 When all prefetched tiles are contiguous, the compiler can issue `cp.async.bulk` copies from one thread and wait on a
 separate barrier for each stage. A single block keeps ordinary copies if one 16-byte transfer per thread suffices or the

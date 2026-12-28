@@ -85,8 +85,9 @@ pub enum TmemOperation {
         /// of two of at least 32 columns.
         columns: u16,
 
-        /// Element type of the sum, either `F32`, `F16` for products of `F16`, `F8E4M3FN` or `F8E5M2` matrices, or
-        /// `I32` for products of `I8` matrices.
+        /// Element type, either `F32`, `F16` for products of `F16`, `F8E4M3FN` or `F8E5M2` matrices, `I32` for products
+        /// of `I8` matrices or `U32` for a tile that no product writes. Initialize a `U32` tile with [`Self::Store`] or
+        /// [`Self::Copy`]. [`Self::LoadReduce`] compares its elements as unsigned integers.
         data_type: DataType,
     },
 
@@ -288,10 +289,17 @@ pub enum TmemOperation {
     /// does not write the allocation, even if the product reads it. Sparse metadata does not support loads.
     Load,
 
-    /// Loads an initialized `F32` or `I32` accumulator or `F32` left-hand side input and reduces its columns. Returns
-    /// the original matrix `[M, N]` and one extremum per row `[M]`. A NaN propagates to its row's extremum with an
-    /// unspecified payload. Negative zero compares below positive zero. `I32` elements compare as signed integers. Both
-    /// outputs are ready before the allocation can be reused.
+    /// Loads an initialized `F32`, `I32` or `U32` accumulator or `F32` left-hand side input and reduces its columns.
+    /// Returns the original matrix `[M, N]` and one extremum per row `[M]`. The element type selects the comparison.
+    /// `I32` elements compare as signed integers and `U32` elements as unsigned integers. For `F32`, a NaN propagates
+    /// to its row's extremum with an unspecified payload and negative zero compares below positive zero. Both outputs
+    /// are ready before the allocation can be reused.
+    ///
+    /// Compute capability 10.0 has no native instruction for this operation,
+    /// so the compiler reduces the registers of an ordinary load. It always does so for integers and without a
+    /// [declared PTX version](crate::kernels::gpu::Target::with_ptx_version). For `F32`, the other targets use the
+    /// native instruction if this version is 8.8 on 10.1, at least 8.8 on 10.3, at least 9.4 on 10.7 or at least 9.0
+    /// on 11.0.
     LoadReduce {
         /// Row operation, either [`ReductionKind::Min`] or [`ReductionKind::Max`].
         kind: ReductionKind,
@@ -564,9 +572,9 @@ impl TmemOperation {
                     ));
                 }
 
-                if !matches!(data_type, DataType::I32 | DataType::F16 | DataType::F32) {
+                if !matches!(data_type, DataType::I32 | DataType::U32 | DataType::F16 | DataType::F32) {
                     return Err(TypeError::invalid(
-                        "tensor memory accumulators require `i32`, `f16` or `f32` elements",
+                        "tensor memory accumulators require `i32`, `u32`, `f16` or `f32` elements",
                     ));
                 }
 
@@ -812,8 +820,9 @@ impl TmemOperation {
                     )));
                 }
 
-                let accumulator = matches!(array.data_type(), DataType::I32 | DataType::F16 | DataType::F32)
-                    && matrix_shape(array).is_some_and(|shape| is_accumulator(shape, 8));
+                let accumulator =
+                    matches!(array.data_type(), DataType::I32 | DataType::U32 | DataType::F16 | DataType::F32)
+                        && matrix_shape(array).is_some_and(|shape| is_accumulator(shape, 8));
 
                 // An `F8E4M3FN` reference with the shape of an input can also hold scales. Lowering checks how it was
                 // allocated.
@@ -838,9 +847,9 @@ impl TmemOperation {
                     }
                 } else if !accumulator {
                     return Err(TypeError::invalid(
-                        "tensor memory access requires an `i32`, `f16` or `f32` accumulator with 64, 128 or 256 rows \
-                         and a column count divisible by 8 in `[8, 256]` (by 16 with 64 rows), 512, or 544 or 576 \
-                         with 128 or 256 rows",
+                        "tensor memory access requires an `i32`, `u32`, `f16` or `f32` accumulator with 64, 128 or \
+                         256 rows and a column count divisible by 8 in `[8, 256]` (by 16 with 64 rows), 512, or 544 \
+                         or 576 with 128 or 256 rows",
                     ));
                 }
 
@@ -853,13 +862,13 @@ impl TmemOperation {
                         }
 
                         let data_type = array.data_type();
-                        if !matches!(data_type, DataType::I32 | DataType::F32) {
+                        if !matches!(data_type, DataType::I32 | DataType::U32 | DataType::F32) {
                             return Err(TypeError::invalid(
-                                "tensor memory loads can only reduce `i32` or `f32` elements",
+                                "tensor memory loads can only reduce `i32`, `u32` or `f32` elements",
                             ));
                         }
 
-                        if *absolute && data_type == DataType::I32 {
+                        if *absolute && data_type != DataType::F32 {
                             return Err(TypeError::invalid(
                                 "tensor memory loads can only reduce absolute values of `f32` elements",
                             ));
@@ -1086,9 +1095,10 @@ impl KernelExtension for TmemOperation {
                     DataType::F32 => 0,
                     DataType::F16 => 1,
                     DataType::I32 => 2,
+                    DataType::U32 => 3,
                     _ => {
                         return Err(TypeError::invalid(
-                            "tensor memory accumulators require `i32`, `f16` or `f32` elements",
+                            "tensor memory accumulators require `i32`, `u32`, `f16` or `f32` elements",
                         ));
                     }
                 });
@@ -2293,7 +2303,7 @@ mod tests {
         );
         assert_eq!(
             TmemOperation::Allocate { rows: 128, columns: 32, data_type: DataType::BF16 }.infer_output_types(&[], &[]),
-            Err(TypeError::invalid("tensor memory accumulators require `i32`, `f16` or `f32` elements")),
+            Err(TypeError::invalid("tensor memory accumulators require `i32`, `u32`, `f16` or `f32` elements")),
         );
         assert_eq!(
             TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false }.infer_output_types(&inputs[..2], &[]),
@@ -2317,6 +2327,7 @@ mod tests {
 
         for (input, accumulator, supported) in [
             (DataType::I8, DataType::I32, true),
+            (DataType::I8, DataType::U32, false),
             (DataType::I8, DataType::F16, false),
             (DataType::I8, DataType::F32, false),
             (DataType::F16, DataType::I32, false),
@@ -2682,7 +2693,8 @@ mod tests {
     fn test_tmem_operation_type_inference_load_reduce() {
         let matrix = ArrayType::new_static(DataType::F32, [128, 32]);
         let reference = ArrayIrType::Reference(ReferenceType::new(matrix.clone()));
-        let integers = ArrayIrType::Reference(ReferenceType::new(matrix.clone().with_data_type(DataType::I32)));
+        let [signed, unsigned] = [DataType::I32, DataType::U32]
+            .map(|data_type| ArrayIrType::Reference(ReferenceType::new(matrix.clone().with_data_type(data_type))));
         check_operation_type_inference!(
             operation = TmemOperation::LoadReduce { kind: ReductionKind::Max, absolute: false },
             cases = [
@@ -2691,30 +2703,43 @@ mod tests {
                     output_types = [matrix.into(), ArrayType::new_static(DataType::F32, [128]).into()],
                 },
                 {
-                    input_types = [integers.clone()],
+                    input_types = [signed.clone()],
                     output_types = [
                         ArrayType::new_static(DataType::I32, [128, 32]).into(),
                         ArrayType::new_static(DataType::I32, [128]).into(),
                     ],
                 },
                 {
+                    input_types = [unsigned.clone()],
+                    output_types = [
+                        ArrayType::new_static(DataType::U32, [128, 32]).into(),
+                        ArrayType::new_static(DataType::U32, [128]).into(),
+                    ],
+                },
+                {
                     input_types = [ReferenceType::new(ArrayType::new_static(DataType::F16, [128, 32])).into()],
-                    error = "tensor memory loads can only reduce `i32` or `f32` elements",
+                    error = "tensor memory loads can only reduce `i32`, `u32` or `f32` elements",
                 },
                 {
                     input_types = [ReferenceType::new(ArrayType::new_static(DataType::F32, [128, 18])).into()],
-                    error = "tensor memory access requires an `i32`, `f16` or `f32` accumulator with 64, 128 or 256 \
-                             rows and a column count divisible by 8 in `[8, 256]` (by 16 with 64 rows), 512, or 544 \
-                             or 576 with 128 or 256 rows",
+                    error = "tensor memory access requires an `i32`, `u32`, `f16` or `f32` accumulator with 64, 128 \
+                             or 256 rows and a column count divisible by 8 in `[8, 256]` (by 16 with 64 rows), 512, \
+                             or 544 or 576 with 128 or 256 rows",
                 },
             ],
         );
         check_operation_type_inference!(
             operation = TmemOperation::LoadReduce { kind: ReductionKind::Max, absolute: true },
-            cases = [{
-                input_types = [integers],
-                error = "tensor memory loads can only reduce absolute values of `f32` elements",
-            }],
+            cases = [
+                {
+                    input_types = [signed],
+                    error = "tensor memory loads can only reduce absolute values of `f32` elements",
+                },
+                {
+                    input_types = [unsigned],
+                    error = "tensor memory loads can only reduce absolute values of `f32` elements",
+                },
+            ],
         );
         check_operation_type_inference!(
             operation = TmemOperation::LoadReduce { kind: ReductionKind::Sum, absolute: true },
@@ -3324,6 +3349,7 @@ mod tests {
             (TmemOperation::Allocate { rows: 128, columns: 32, data_type: DataType::F32 }, &[0, 0, 128, 0, 32, 0]),
             (TmemOperation::Allocate { rows: 128, columns: 32, data_type: DataType::F16 }, &[0, 1, 128, 0, 32, 0]),
             (TmemOperation::Allocate { rows: 256, columns: 512, data_type: DataType::I32 }, &[0, 2, 0, 1, 0, 2]),
+            (TmemOperation::Allocate { rows: 256, columns: 512, data_type: DataType::U32 }, &[0, 3, 0, 1, 0, 2]),
             (
                 TmemOperation::AllocateInput { rows: 128, columns: 64, data_type: DataType::F16 },
                 &[10, 0, 128, 0, 64, 0],
@@ -3395,7 +3421,7 @@ mod tests {
         let invalid = TmemOperation::Allocate { rows: 128, columns: 32, data_type: DataType::BF16 };
         assert_eq!(
             invalid.semantic_key(&mut |_| 0),
-            Err(TypeError::invalid("tensor memory accumulators require `i32`, `f16` or `f32` elements")),
+            Err(TypeError::invalid("tensor memory accumulators require `i32`, `u32`, `f16` or `f32` elements")),
         );
 
         let invalid = TmemOperation::AllocateInput { rows: 128, columns: 64, data_type: DataType::F64 };

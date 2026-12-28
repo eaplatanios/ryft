@@ -351,6 +351,12 @@ impl Schedule {
     /// [persistent workers](ryft_kernels::KernelSchedule::with_persistent_workers), this sets no limit on the number
     /// of clusters that can run. The host interpreter visits the same grid in its usual order.
     ///
+    /// All roles in a cluster share each claim, including [warp roles](Self::with_rows) and the threads that the
+    /// compiler dedicates to copies, products or stores. The compiler allocates the claim state and reuses it only
+    /// after every role has read it, so one kernel body describes the work of all roles. Warp roles finish a claim
+    /// together before the next one starts. Only the roles that the compiler creates can work on different claims at
+    /// the same time.
+    ///
     /// # Errors
     ///
     /// Rejects a product schedule. Admission checks the target and the grid.
@@ -1362,14 +1368,15 @@ struct CopyLoop {
     loads: BTreeMap<InstructionId, (ValueId, Option<SharedOffset>)>,
 }
 
-/// Describes the blocks per cluster and threads per block of a launch.
+/// Describes the blocks per cluster and threads per block of a launch and whether each block runs its own program.
 fn describe_launch(launch: Launch) -> String {
     let blocks = match launch.blocks_per_cluster() {
         1 => "one block".to_owned(),
         2 => "two blocks".to_owned(),
         count => format!("{count} blocks"),
     };
-    format!("{blocks} of {} threads", launch.threads_per_block())
+    let programs = if launch.shares_tiles() { " with one program each" } else { "" };
+    format!("{} of {} threads{}", blocks, launch.threads_per_block(), programs)
 }
 
 /// Runs planning or emission on the requested order, preserving the identity of the submitted definition.
@@ -2281,6 +2288,11 @@ mod tests {
         assert_invalid(
             launch.with_rows(64, |_| unreachable!()),
             "warp roles for one block of 64 threads cannot run on two blocks of 64 threads",
+        );
+        let launch = Schedule::launch(&work, cluster.with_blocks_per_program(1).unwrap(), vec![], false).unwrap();
+        assert_invalid(
+            launch.with_rows(64, |_| unreachable!()),
+            "warp roles for one block of 64 threads cannot run on two blocks of 64 threads with one program each",
         );
 
         let assigned = Schedule::launch(&work, block, role(), false).unwrap();

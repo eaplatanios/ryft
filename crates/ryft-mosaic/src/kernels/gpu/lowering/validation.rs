@@ -67,8 +67,8 @@ use ryft_core::{
     RegionRef, Typed, ValueId,
 };
 use ryft_kernels::{
-    BoundaryPolicy, KernelExtension, KernelOperation, KernelParameter, KernelParameterAccess, KernelProducers,
-    KernelSchedule, KernelSwapLowering, TileLoadWindowError, VerifiedKernel,
+    BoundaryPolicy, GridExecution, KernelExtension, KernelOperation, KernelParameter, KernelParameterAccess,
+    KernelProducers, KernelSchedule, KernelSwapLowering, TileLoadWindowError, VerifiedKernel,
 };
 
 use crate::kernels::gpu::lowering::allocations::{
@@ -596,7 +596,7 @@ impl Plan {
         };
 
         if launch.programs_per_cluster() > 1 {
-            target.require_ptx("kernel_call", "synchronizing independent block pairs", (8, 0))?;
+            target.require_ptx("kernel_call", "synchronizing several programs in a cluster", (8, 0))?;
 
             // Idle pairs in the last cluster would skip the signal before the selected store.
             if plan.choices.launch_store().is_some() {
@@ -774,6 +774,8 @@ impl Plan {
             return Err(plan.schedule_error(kernel, &LoopSchedule::Products(product)));
         }
 
+        plan.validate_shared_tiles(kernel, schedule)?;
+
         if let Some((id, reason)) = plan.unsupported_product() {
             let instruction = body.instruction(id)?;
             let mut reason = reason.to_owned();
@@ -911,8 +913,10 @@ impl Plan {
                 })
             });
             let buffers = plan.storage.iter().map(|(id, array)| {
+                let mut loads = plan.pipelines.values().flat_map(pipeline::Pipeline::loads);
                 let tma = plan.tma_copies.iter().any(|copy| copy.destination() == *id)
-                    || reduction.is_some_and(|(_, source, _)| source == *id);
+                    || reduction.is_some_and(|(_, source, _)| source == *id)
+                    || loads.any(|load| load.output() == *id && load.matrix().is_some());
                 (array.clone(), if tma { 128 } else { 16 })
             });
 
@@ -926,7 +930,7 @@ impl Plan {
             // and the cancellation response with its completion barrier stay live across the entire launch. A stream
             // keeps its responses together with its other barriers. The kernel cannot run without these buffers, so
             // they belong to the layout that the fallbacks shrink. `reserve` adds only buffers that can be left out.
-            let paired = launch.programs_per_cluster() > 1;
+            let paired = launch.blocks_per_cluster() > 2;
             let dynamic = plan.choices.dynamic_grid() && plan.stream.is_none();
             let pair_barriers = paired.then(|| require((ArrayType::new_static(DataType::U64, [4]), 16)));
             let stream_storage = plan.stream.as_ref().map(|stream| require((stream.storage(), 16)));
@@ -950,7 +954,9 @@ impl Plan {
                     None if plan.release_packed_inputs() => continue,
                     None if plan.split_product() => continue,
                     None if plan.partition_sum(kernel).is_some() => continue,
-                    None if plan.pipelines.values().any(pipeline::Pipeline::requires_bulk) => {
+                    None if !launch.shares_tiles()
+                        && plan.pipelines.values().any(pipeline::Pipeline::requires_bulk) =>
+                    {
                         return Self::build(kernel, target, candidate, options, schedule, false, ring_limit);
                     }
                     None => {
@@ -983,11 +989,16 @@ impl Plan {
             })?;
             if stages != 0 {
                 let barriers = (ArrayType::new_static(DataType::U64, [stages]), 16);
-                plan.pipeline_barriers = reserve(&mut plan.shared_memory, barriers)?;
+                plan.pipeline_barriers = reserve(&mut plan.shared_memory, barriers.clone())?;
                 if plan.pipeline_barriers.is_none() {
                     match fallback(&mut plan, &mut reduction, true) {
                         Some(Fallback::Retry) => continue,
                         Some(Fallback::Shorten) => return shorten(&plan, candidate),
+                        None if launch.shares_tiles() => {
+                            // No other plan can share tiles, so report the missing memory.
+                            let buffers = [&plan.shared_memory.buffers[..], &[barriers]].concat();
+                            SharedMemory::with_pins(buffers, maximum, &regions, &pins)?;
+                        }
                         None => {}
                     }
                 }
@@ -1262,7 +1273,9 @@ impl Plan {
     pub(crate) fn pipeline_copy(&self, id: InstructionId) -> &'static str {
         if self.pipeline_loads[&id] == LoopLoad::Index {
             "index table"
-        } else if self.pipeline_loads[&id] == LoopLoad::Matrix {
+        } else if self.pipeline_loads[&id] == LoopLoad::Matrix
+            || self.pipelines.get(&id.region()).is_some_and(|pipeline| pipeline.uses_tensor_map(id))
+        {
             "cp.async.bulk.tensor"
         } else if self.entry.pipeline().is_some()
             || self.pipeline_barriers.is_some()
@@ -1330,6 +1343,71 @@ impl Plan {
     /// Returns the incoming carry whose storage this sum can update directly.
     pub(super) fn accumulator(&self, sum: ValueId) -> Option<AtomId> {
         self.accumulators.get(&sum).copied()
+    }
+
+    /// Checks that the two blocks of a cluster can [run one program each](Launch::with_blocks_per_program) and share
+    /// tiles. All other launches pass.
+    ///
+    /// The blocks pair up programs `2 * i` and `2 * i + 1`, which must only differ in the last parallel coordinate and
+    /// must both exist. A block with [persistent workers](Self::persistent_workers) advances by their number, so that
+    /// number must be even as well.
+    fn validate_shared_tiles<Extension: KernelExtension>(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        schedule: &KernelSchedule,
+    ) -> Result<(), Error> {
+        if !self.launch.shares_tiles() {
+            return Ok(());
+        }
+
+        let grid = kernel.definition().operation().grid();
+        let last = grid.axes().iter().rfind(|axis| axis.execution() == GridExecution::Parallel);
+        let extent = last.map_or(1, |axis| axis.extent().value().unwrap());
+        let workers = self.persistent_workers(schedule).map_or(0, NonZeroUsize::get);
+        let capacity = descriptor_capacity(self.buffer_types.len());
+
+        let failure = if self.uses_tmem {
+            Some("does not support tensor memory".to_owned())
+        } else if self.choices.dynamic_grid() {
+            Some("does not support a dynamic grid".to_owned())
+        } else if !extent.is_multiple_of(2) {
+            Some(format!("requires an even extent of the last parallel grid axis instead of {extent}"))
+        } else if !workers.is_multiple_of(2) {
+            Some(format!("requires an even number of persistent workers instead of {workers}"))
+        } else if self.tensor_maps(kernel).count() > capacity {
+            Some(format!("needs more tensor maps than the {capacity} that fit in the kernel arguments"))
+        } else {
+            None
+        };
+        if let Some(failure) = failure {
+            return Err(Error::Invalid { message: format!("one block per program {failure}") });
+        }
+
+        let fallbacks = self.pipeline_loads.iter().filter_map(|(&id, load)| match load {
+            LoopLoad::Ordinary => {
+                let reason = "it must read a read-only parameter directly, and its loop must count by one from a \
+                              constant to a constant limit in at least two iterations, without branches or explicit \
+                              copies";
+                Some((id, reason))
+            }
+            LoopLoad::Fallback(reason) => Some((id, *reason)),
+            LoopLoad::Required(_) | LoopLoad::Index | LoopLoad::Prefetched | LoopLoad::Matrix => None,
+        });
+        if let Some((id, reason)) = fallbacks.min() {
+            let instruction = kernel.definition().body().instruction(id)?;
+            let reason = format!("one block per program requires that this tile load runs ahead ({reason})");
+            return Err(Error::Unsupported { operation: instruction.operation().name(), reason }
+                .at_instruction(id, instruction.provenance()));
+        }
+
+        if !self.pipelines.values().any(pipeline::Pipeline::shares_tiles) {
+            let message = "one block per program requires a tile that both blocks load. The window of its parameter \
+                           must not depend on the last parallel grid axis, its position in the window must depend only \
+                           on constants and the loop counter, and its loop must request at least two pipeline stages";
+            return Err(Error::Invalid { message: message.to_owned() });
+        }
+
+        Ok(())
     }
 
     /// Returns the checked number of parallel programs before cluster expansion.
@@ -1467,7 +1545,7 @@ impl Plan {
         }
 
         // Reserve the maps of explicit copies and one possible bulk reduction before assigning a pair to a product.
-        let matrix_pairs = if Self::can_use_matrix_maps(options) && self.uses_tmem {
+        let matrix_pairs = if Self::can_use_matrix_maps(options) {
             let copies = body
                 .entry_region_ref()
                 .instructions()
@@ -1664,6 +1742,9 @@ impl Plan {
             );
         }
 
+        // Blocks with separate programs cannot run without the tensor maps of their rings. WGMMA products use the rest.
+        let ring_maps = self.tensor_maps(kernel).count();
+
         let mut work = 0;
         for (region_index, region) in body.regions().iter().enumerate() {
             work = checked_work(work, region.instructions().len(), options.maximum_instructions())?;
@@ -1709,7 +1790,12 @@ impl Plan {
                     .filter(|_| uses[region_index] == 1)
                     .and_then(|owner| loops[owner].3.as_ref())
                     .map(|(position, range, _)| (*position, range.clone()));
-                self.plan_matrix_transfers(kernel, launch, region, counter, matrix_pairs, &mut skip_storage);
+                if self.uses_tmem {
+                    self.plan_matrix_transfers(kernel, launch, region, counter, matrix_pairs, &mut skip_storage);
+                } else {
+                    let capacity = matrix_pairs.saturating_sub(ring_maps.div_ceil(2));
+                    self.plan_wgmma_transfers(kernel, options, region, counter, capacity, &mut skip_storage);
+                }
             }
 
             let plan_tiles = self.uses_tmem && launch.blocks_per_program() == 1;
@@ -1854,6 +1940,11 @@ impl Plan {
                 let id = InstructionId::new(region.id(), index);
                 self.plan_instruction(region, id, target, options, schedule, &mut work)
                     .map_err(|error| error.at_instruction(id, instruction.provenance()))?;
+
+                // The transaction of a WGMMA product covers both of its inputs and needs one barrier.
+                if !self.uses_tmem && self.matrix.transfers.contains_key(&id) {
+                    self.instruction_scratch.last_mut().unwrap().1.push(ArrayType::scalar(DataType::U64));
+                }
             }
 
             // Only the entry and a loop body with a single caller have one known enclosing group limit.
@@ -4085,12 +4176,17 @@ fn defer_reductions<Extension: KernelExtension>(
 ///
 ///   | Operation                                | Condition                                               |
 ///   | ---------------------------------------- | ------------------------------------------------------- |
+///   | Literal Mask or Fill of a Masked Load    | Any region                                              |
 ///   | Tile Load                                | Region with read-only accesses and no `tcgen05` product |
 ///   | Rearrangement or Selection               | Region with read-only accesses                          |
 ///   | Pointwise Operation                      | A `tcgen05` product or a final tile store                |
 ///   | Scalar or Warp Matrix Product            | Next instruction adds it to an array of the same type   |
 ///
-/// A single final write can evaluate a pointwise expression directly over materialized tile loads, even when
+/// [`literal_fills`] finds the masks and fills that repeat one scalar. A masked load with a literal mask and fill is a
+/// read-only access that is always stored. With any other mask or fill, it counts as a write here, so nothing moves
+/// past it.
+///
+/// A single final write can evaluate a pointwise expression directly over materialized tile and masked loads, even when
 /// the source and destination alias. All loads have already completed. The final write never defers a read.
 /// Read-only accesses ensure that the inputs do not change before the consumer evaluates the expression. A scalar or
 /// warp matrix product can also feed its adjacent addition in a region with writes. It uses immutable arrays and
@@ -4101,13 +4197,14 @@ fn defer_reductions<Extension: KernelExtension>(
 /// materialized array can serve several pointwise consumers without repeating the computation that produced its input.
 /// A value whose expression would exceed eight operations is stored instead.
 ///
-/// Nothing is deferred in a region with a product when WGMMA is selected, or in a region with neither a product nor a
-/// tile load. The caller stores the source of a bulk store even if this function can defer it.
+/// Only literal masks and fills are deferred in a region with a product when WGMMA is selected, or in a region with
+/// neither a product nor a tile or masked load. The caller stores the source of a bulk store even if this function can
+/// defer it.
 fn deferred_depths<Extension: GpuExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     options: &Options,
 ) -> Vec<u8> {
-    let mut depth = vec![0; region.atoms().len()];
+    let mut depth = literal_fills(region);
     let has_dot = region.instructions().iter().any(|instruction| match instruction.operation() {
         KernelOperation::Portable(ArrayIrOperation::Array(operation)) => {
             matches!(operation, ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_))
@@ -4119,12 +4216,14 @@ fn deferred_depths<Extension: GpuExtension>(
         return depth;
     }
 
+    let loads_window = |instruction: &Instruction<KernelOperation<Extension>>| match instruction.operation() {
+        KernelOperation::TileLoad(_) => true,
+        KernelOperation::MaskedLoad(_) => instruction.inputs()[1..3].iter().all(|input| depth[input.index()] > 0),
+        _ => false,
+    };
+
     let tmem = has_dot && options.mma() == Some(Mma::Tmem);
-    let mut defer_views = tmem
-        || region
-            .instructions()
-            .iter()
-            .any(|instruction| matches!(instruction.operation(), KernelOperation::TileLoad(_)));
+    let mut defer_views = tmem || region.instructions().iter().any(loads_window);
     if !defer_views && !has_dot {
         return depth;
     }
@@ -4166,14 +4265,14 @@ fn deferred_depths<Extension: GpuExtension>(
                 continue;
             }
             KernelOperation::Portable(ArrayIrOperation::Concatenate(_)) if store => None,
-            KernelOperation::TileLoad(_)
-            | KernelOperation::Portable(
+            KernelOperation::Portable(
                 ArrayIrOperation::Dimension(_)
                 | ArrayIrOperation::DimensionFromScalar(_)
                 | ArrayIrOperation::DimensionToScalar(_)
                 | ArrayIrOperation::Compare(_)
                 | ArrayIrOperation::ReferenceRead(_),
             ) => None,
+            _ if loads_window(instruction) => None,
             _ => {
                 defer_views = false;
                 None
@@ -4246,6 +4345,46 @@ fn deferred_depths<Extension: GpuExtension>(
     }
 
     depth
+}
+
+/// Returns a depth of one for the mask and the fill of a masked load if they repeat a literal scalar and have no other
+/// use. Every other atom has a depth of zero.
+///
+/// The load evaluates these values in registers, as a tile load does with its padding. They depend on no reference,
+/// so writes and products in the same region cannot change them.
+fn literal_fills<Extension: KernelExtension>(
+    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+) -> Vec<u8> {
+    let uses = atom_use_counts(region);
+    let mut depths = vec![0; region.atoms().len()];
+    let mut literals = region
+        .atoms()
+        .iter()
+        .map(|atom| matches!(atom.as_constant(), Some(ArrayIrValue::Array(value)) if value.r#type().rank() == 0))
+        .collect::<Vec<_>>();
+
+    for instruction in region.instructions() {
+        let inputs = instruction.inputs();
+        let literal = match instruction.operation() {
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Zero(_))) => true,
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Constant(constant))) => {
+                constant.value().r#type().rank() == 0
+            }
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Broadcast(_))) => {
+                literals[inputs[0].index()]
+            }
+            KernelOperation::MaskedLoad(_) => {
+                for input in &inputs[1..3] {
+                    depths[input.index()] = u8::from(literals[input.index()] && uses[input.index()] == 1);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        literals[instruction.outputs()[0].index()] = literal;
+    }
+
+    depths
 }
 
 /// Extends the longest input path by one operation, materializing the result beyond eight operations.
@@ -4454,20 +4593,22 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, ArraySliceAxis, AssertOperation, Broadcast, CastOperation, Compare, CompareOperation, ComparisonDirection,
-        ConditionOperation, ConstantOperation, Context, ConvertElementType, Dimension, DimensionBounds,
-        DimensionFromScalarOperation, DimensionToScalarOperation, DimensionType, DimensionValue, DimensionVariable,
-        DotOperation, EffectClasses, Exp, ExpOperation, FillLikeOperation, GuardOperation, Layout, LogicalMesh,
-        MAX_DIMENSION_EXTENT, MeshAxis, MeshAxisType, Mul, NestedTracingContext, Nvfp4GlobalScaling,
-        Nvfp4ScaleSelection, Placeholder, ProgramBuilder, ProgramError, ReduceOperation, ReductionKind,
-        ReferenceAtomicAddUpdate, ReferenceRead, ReferenceView, ReferenceWrite, ReferenceWriteOperation, Reshape,
-        ReshapeOperation, SelectOperation, Shape, Sharding, TiledLayout, f16,
+        Add, And, ArraySliceAxis, AssertOperation, Broadcast, BroadcastOperation, CastOperation, Compare,
+        CompareOperation, ComparisonDirection, ConditionOperation, ConstantOperation, Context, ConvertElementType,
+        Dimension, DimensionBounds, DimensionFromScalarOperation, DimensionToScalarOperation, DimensionType,
+        DimensionValue, DimensionVariable, DotOperation, EffectClasses, Exp, ExpOperation, FillLikeOperation,
+        GuardOperation, Layout, LogicalMesh, MAX_DIMENSION_EXTENT, MeshAxis, MeshAxisType, Mul, NestedTracingContext,
+        Nvfp4GlobalScaling, Nvfp4ScaleSelection, Placeholder, ProgramBuilder, ProgramError, ReduceOperation,
+        ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceType, ReferenceView, ReferenceWrite,
+        ReferenceWriteOperation, Reshape, ReshapeOperation, SelectOperation, Shape, Sharding, TiledLayout,
+        ZeroOperation, f16,
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
         BlockMappingError, Grid, GridAxis, GridExecution, KernelCallOperation, KernelCompiler,
-        KernelCompilerConfiguration, KernelContextExtension, KernelDefinition, KernelParameter, MappingExpression,
-        ParameterWindow, TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation,
+        KernelCompilerConfiguration, KernelContextExtension, KernelDefinition, KernelParameter, KernelSetting,
+        MappingExpression, MaskedLoadOperation, ParameterWindow, TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME,
+        TileLoadOperation, TileStoreOperation,
     };
     use ryft_macros::kernel;
     use ryft_mlir::{Context as MlirContext, Operation as MlirOperation};
@@ -4833,6 +4974,48 @@ mod tests {
         assert!(plan.bulk_stores.is_empty());
         assert_eq!(plan.storage, [(load, array)]);
         assert_serializes(&Compiler.module(&context, &kernel, &target, &options, &limited).unwrap());
+    }
+
+    #[test]
+    fn test_plan_new_masked_loads() {
+        #[kernel(crate = "ryft_kernels", grid(i = x.shape()[0].div_ceil(64)))]
+        fn masked(
+            #[input(data_type = F32, rank = 1, block = [64], index = [i], boundary = masked)] x: &Array,
+            #[input(data_type = F32, rank = 1, block = [64], index = [i], boundary = masked)] w: &Array,
+            #[output(data_type = F32, shape = [x.shape()[0]], block = [64], index = [i], boundary = masked)]
+            y: &mut Array,
+        ) {
+            y.store(x.load_or(0.0) * w.load_or(0.0) * 2.0);
+        }
+
+        #[kernel(crate = "ryft_kernels")]
+        fn tiled(
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[input(data_type = F32, rank = 1)] w: &Array,
+            #[output(data_type = F32, shape = [x.shape()[0]], tile = [64], boundary = masked)] y: &mut Array,
+        ) {
+            let [i] = y.tile_index();
+            let x_tiles = x.tiles([64]).pad(0.0);
+            let w_tiles = w.tiles([64]).pad(0.0);
+            y.store(x_tiles.load([i]) * w_tiles.load([i]) * 2.0);
+        }
+
+        // The last window is partial. Masked loads of windows need the same storage and barriers as tile loads.
+        let array = ArrayType::new_static(DataType::F32, [100]);
+        let target = Target::new(9, 0).unwrap();
+        let context = MlirContext::new();
+        let (options, schedule) = (Options::default(), KernelSchedule::new());
+        for definition in [masked::definition(&array, &array).unwrap(), tiled::definition(&array, &array).unwrap()] {
+            let kernel = definition.verify().unwrap();
+            let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+            let storage = plan.storage.iter().map(|(_, array)| array.clone()).collect::<Vec<_>>();
+            assert_eq!(storage, vec![ArrayType::new_static(DataType::F32, [64]); 2]);
+
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let barriers = operations(&module).into_iter().filter(|row| row.name().as_str() == Ok("gpu.barrier"));
+            assert_eq!(barriers.count(), 3);
+            assert_serializes(&module);
+        }
     }
 
     #[test]
@@ -5308,6 +5491,220 @@ mod tests {
     }
 
     #[test]
+    fn test_plan_validate_shared_tiles() {
+        // Every program loads three tiles from each source. The window of a source starts at a multiple of its extents
+        // along the grid axis that `axis` selects, so the last axis gives each program its own tiles. The loop can
+        // start at a runtime value, end at one or compare its counter with both a constant and a runtime limit.
+        let definition =
+            |extent: usize, sources: usize, axis: usize, tile: [usize; 2], columns: usize, bounds: &str| {
+                let window = ParameterWindow::BlockIndices {
+                    block_shape: vec![tile[0], columns],
+                    boundary: BoundaryPolicy::InBounds,
+                    indices: vec![MappingExpression::GridCoordinate(axis), MappingExpression::Constant(0)],
+                };
+                let source = ArrayType::new_static(DataType::F32, [[2, extent][axis] * tile[0], columns]);
+                let mut parameters = vec![(source, KernelParameterAccess::ReadOnly, window); sources];
+                let limit = ArrayType::scalar(DataType::U32);
+                parameters.push((limit, KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray));
+                let grid = Grid::new(vec![GridAxis::parallel(2usize), GridAxis::parallel(extent)]).unwrap();
+                let call = KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap();
+                KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
+                    let context = references[0].context();
+                    let (limit, sources) = references.split_last().unwrap();
+                    let limit = limit.read()?;
+                    let start = if bounds == "started" { limit.clone() } else { context.scalar::<u32>(0)? };
+                    let mut state = vec![start, limit];
+                    state.extend_from_slice(sources);
+                    context.while_loop(
+                        3,
+                        None,
+                        state,
+                        |context, state| {
+                            if bounds == "limited" {
+                                return state[0].less_than(&state[1]);
+                            }
+                            let below = state[0].less_than(&context.scalar::<u32>(3)?)?;
+                            if bounds == "compound" { below.and(&state[0].less_than(&state[1])?) } else { Ok(below) }
+                        },
+                        |context, mut state| {
+                            for source in &state[2..] {
+                                let indices = [context.scalar::<u32>(0)?, state[0].clone()];
+                                context.tile_load(source, tile, &indices, Some(0f32))?;
+                            }
+                            state[0] = state[0].add(&context.scalar::<u32>(1)?)?;
+                            Ok(state)
+                        },
+                    )?;
+                    Ok(())
+                })
+                .unwrap()
+            };
+
+        let launch = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap().with_blocks_per_program(1).unwrap();
+        let options = Options::default().with_launch(launch);
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let plan = |definition: &KernelDefinition<GpuOperation>, options: &Options, schedule: &KernelSchedule| {
+            Plan::new(&definition.verify().unwrap(), &target, options, schedule).map_err(|error| {
+                match error.into_cause() {
+                    Error::Invalid { message } => message,
+                    Error::Unsupported { operation: "tile_load", reason } => reason,
+                    error => panic!("unexpected error: {error}"),
+                }
+            })
+        };
+
+        // An even number of persistent workers keeps the two programs of a cluster next to each other.
+        let tile = [8, 64];
+        let shared = definition(4, 1, 0, tile, 192, "constant");
+        for schedule in [schedule, schedule.with_persistent_workers(NonZeroUsize::new(6).unwrap())] {
+            let plan = plan(&shared, &options, &schedule).unwrap();
+            assert!(plan.pipelines.values().next().unwrap().shares_tiles());
+            assert_eq!(plan.pair_barriers, None);
+            assert!(plan.pipeline_loads.keys().all(|&id| plan.pipeline_copy(id) == "cp.async.bulk.tensor"));
+            let report =
+                Compiler.report(&shared.verify().unwrap(), &target, &options.clone().with_tma(true), &schedule);
+            assert_eq!(report.settings()["tma"], KernelSetting::Applied("TMA".into()));
+
+            // Tensor map transfers write to addresses that are multiples of 128 bytes.
+            assert_eq!(plan.shared_memory.buffers[0].1, 128);
+            assert_eq!(
+                plan.launch_blocks(&schedule).unwrap(),
+                schedule.persistent_workers().map_or(8, NonZeroUsize::get)
+            );
+        }
+
+        // Every loop loads a tile that both blocks could share. A nested loop does not run directly in the kernel, the
+        // second of two loops receives its references from the first one, and an updated tile cannot be read early.
+        let loops = |shape: &str| {
+            let block_shape = vec![8, 192];
+            let indices = vec![MappingExpression::GridCoordinate(0), MappingExpression::Constant(0)];
+            let window = ParameterWindow::BlockIndices { block_shape, boundary: BoundaryPolicy::InBounds, indices };
+            let data_type = if shape == "boolean" { DataType::Boolean } else { DataType::F32 };
+            let source = ArrayType::new_static(data_type, [8, 192]);
+            let updated = ArrayType::new_static(DataType::F32, [32, 192]);
+            let parameters = vec![
+                (source, KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
+                (updated, KernelParameterAccess::ReadWrite, window),
+            ];
+            let grid = Grid::new(vec![GridAxis::parallel(4usize)]).unwrap();
+            let call = KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap();
+            KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
+                let context = references[0].context().clone();
+                macro_rules! load {
+                    ($context:expr, $iterations:literal, $references:expr) => {
+                        $context.for_loop(0..$iterations, None, $references, |index, state| {
+                            let context = index.context();
+                            let indices = [context.scalar::<i64>(0)?, index.clone()];
+                            if shape == "boolean" {
+                                context.tile_load(&state[0], tile, &indices, Some(false))?;
+                            } else {
+                                context.tile_load(&state[0], tile, &indices, Some(0f32))?;
+                            }
+                            if shape == "updated" {
+                                let value = context.tile_load(&state[1], tile, &indices, Some(0f32))?;
+                                context.tile_store(&state[1], tile, &indices, &value)?;
+                            }
+                            Ok(state)
+                        })
+                    };
+                }
+                match shape {
+                    "nested" => context.for_loop(0..2, None, references, |index, state| {
+                        load!(index.context(), 3, state.clone())?;
+                        Ok(state)
+                    })?,
+                    "repeated" => load!(context, 3, load!(context, 3, references)?)?,
+                    "single" => load!(context, 1, references)?,
+                    _ => load!(context, 3, references)?,
+                };
+                Ok(())
+            })
+            .unwrap()
+        };
+        assert!(plan(&loops("plain"), &options, &schedule).is_ok());
+
+        let work = LoopWork::new(&shared.verify().unwrap()).unwrap();
+        let dynamic = options.clone().with_loop_schedule(Schedule::ordinary(&work).with_dynamic_grid().unwrap());
+        let odd = schedule.with_persistent_workers(NonZeroUsize::new(3).unwrap());
+        let unshared = "one block per program requires a tile that both blocks load. The window of its parameter must \
+                        not depend on the last parallel grid axis, its position in the window must depend only on \
+                        constants and the loop counter, and its loop must request at least two pipeline stages";
+        let constant = "blocks with separate programs need an entry loop with a constant number of iterations";
+        let direct = "it must read a read-only parameter directly, and its loop must count by one from a constant to \
+                      a constant limit in at least two iterations, without branches or explicit copies";
+        let ahead = |reason| format!("one block per program requires that this tile load runs ahead ({reason})");
+        for (definition, options, schedule, expected) in [
+            (
+                tmem_definition(Grid::empty(), &[32]),
+                &options,
+                &schedule,
+                "one block per program does not support tensor memory".to_owned(),
+            ),
+            (shared.clone(), &dynamic, &schedule, "one block per program does not support a dynamic grid".to_owned()),
+            (
+                definition(3, 1, 0, tile, 192, "constant"),
+                &options,
+                &schedule,
+                "one block per program requires an even extent of the last parallel grid axis instead of 3".to_owned(),
+            ),
+            (
+                shared.clone(),
+                &options,
+                &odd,
+                "one block per program requires an even number of persistent workers instead of 3".to_owned(),
+            ),
+            (
+                definition(4, 25, 0, tile, 192, "constant"),
+                &options,
+                &schedule,
+                "one block per program needs more tensor maps than the 23 that fit in the kernel arguments".to_owned(),
+            ),
+            (definition(4, 1, 0, tile, 192, "limited"), &options, &schedule, ahead(constant)),
+            (definition(4, 1, 0, tile, 192, "started"), &options, &schedule, ahead(constant)),
+            (definition(4, 1, 0, tile, 192, "compound"), &options, &schedule, ahead(direct)),
+            (loops("nested"), &options, &schedule, ahead(constant)),
+            (loops("repeated"), &options, &schedule, ahead(direct)),
+            (loops("updated"), &options, &schedule, ahead(direct)),
+            (loops("single"), &options, &schedule, ahead(direct)),
+            (loops("boolean"), &options, &schedule, ahead("tiles with this element type cannot run ahead")),
+            (
+                definition(4, 1, 0, [7, 64], 192, "constant"),
+                &options,
+                &schedule,
+                ahead("a tile that both blocks need must have two halves of complete rows and 16-byte units"),
+            ),
+            (
+                definition(4, 1, 0, [2, 16], 192, "constant"),
+                &options,
+                &schedule,
+                ahead("a strided tile in a cluster does not fit one tensor map transfer"),
+            ),
+            (
+                definition(4, 1, 0, [8, 16], 40, "constant"),
+                &options,
+                &schedule,
+                ahead("tile may extend beyond the source window"),
+            ),
+            (definition(4, 1, 1, tile, 192, "constant"), &options, &schedule, unshared.to_owned()),
+            (shared.clone(), &options, &KernelSchedule::new(), unshared.to_owned()),
+        ] {
+            assert_eq!(plan(&definition, options, schedule).err(), Some(expected));
+        }
+
+        // Sharing is mandatory, so the compiler reports missing memory instead of dropping the ring or its barriers.
+        // The ring has two slots of 2048 bytes.
+        assert_eq!(plan(&shared, &options, &schedule).unwrap().shared_memory.bytes, 4224);
+        for (limit, bytes) in [(4095, 4096), (4223, 4224)] {
+            let schedule = schedule.with_maximum_scratch_bytes(limit);
+            assert!(matches!(
+                Plan::new(&shared.verify().unwrap(), &target, &options, &schedule),
+                Err(Error::SharedMemory { required, maximum }) if required == bytes && maximum == limit,
+            ));
+        }
+    }
+
+    #[test]
     fn test_plan_new_tmem_target() {
         let definition = tmem_definition(Grid::empty(), &[32]);
         let kernel = definition.verify().unwrap();
@@ -5432,7 +5829,7 @@ mod tests {
         assert!(matches!(
             Plan::new(&kernel, &target, &options, &schedule),
             Err(Error::Unsupported { operation: "kernel_call", reason })
-                if reason == "synchronizing independent block pairs requires PTX 8.0 or later",
+                if reason == "synchronizing several programs in a cluster requires PTX 8.0 or later",
         ));
 
         let target = target.with_ptx_version(8, 0);
@@ -7198,5 +7595,144 @@ mod tests {
         assert_eq!(depth(Consumer::Escaping), [0; 5]);
         assert_eq!(depth(Consumer::Broadcast), [0; 5]);
         assert_eq!(depth(Consumer::NonAdjacent), [0; 6]);
+    }
+
+    #[test]
+    fn test_deferred_depths_masked_loads() {
+        #[kernel(crate = "ryft_kernels")]
+        fn literal(
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[input(data_type = F32, rank = 1)] w: &Array,
+            #[output(data_type = F32, shape = [x.shape()[0]])] y: &mut Array,
+        ) {
+            y.store(x.load_or(0.0) * w.load_or(1.0) + 1.0);
+        }
+
+        #[kernel(crate = "ryft_kernels")]
+        fn runtime(
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[input(data_type = F32, rank = 1)] w: &Array,
+            #[output(data_type = F32, shape = [x.shape()[0]])] y: &mut Array,
+        ) {
+            let scale = w.load();
+            y.store(x.load_where(scale > 0.0, 0.0) * scale + 1.0);
+        }
+
+        #[kernel(crate = "ryft_kernels")]
+        fn repeated(
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[input(data_type = F32, rank = 1)] w: &Array,
+            #[output(data_type = F32, shape = [x.shape()[0]])] y: &mut Array,
+            #[output(data_type = F32, shape = [x.shape()[0]])] z: &mut Array,
+        ) {
+            y.store(x.load_or(0.0) + 1.0);
+            z.store(w.load_or(0.0) + 1.0);
+        }
+
+        #[kernel(crate = "ryft_kernels")]
+        fn product(
+            #[input(data_type = F32, rank = 2)] x: &Array,
+            #[input(data_type = F32, rank = 2)] w: &Array,
+            #[output(data_type = F32, shape = [x.shape()[0], w.shape()[1]])] y: &mut Array,
+        ) {
+            y.store(x.load_or(0.0).dot::<f32>(w.load_or(0.0)));
+        }
+
+        // Scalar constants are always in registers, so the results omit them.
+        let depths = |definition: KernelDefinition, options: &Options| {
+            let entry = definition.body().entry_region_ref();
+            let depths = deferred_depths(entry, options);
+            entry
+                .instructions()
+                .iter()
+                .filter(|row| row.operation().name() != "constant")
+                .filter_map(|row| Some((row.operation().name(), depths[row.outputs().first()?.index()])))
+                .collect::<Vec<_>>()
+        };
+        let array = ArrayType::new_static(DataType::F32, [4]);
+        let options = Options::default();
+
+        // Both loads are stored. The final write evaluates the arithmetic over them.
+        assert_eq!(
+            depths(literal::definition(&array, &array).unwrap(), &options),
+            [
+                ("broadcast", 1),
+                ("broadcast", 1),
+                ("masked_load", 0),
+                ("broadcast", 1),
+                ("broadcast", 1),
+                ("masked_load", 0),
+                ("mul", 1),
+                ("add", 2),
+            ],
+        );
+
+        // A mask from data keeps every array of the region in shared memory, except for the literal fill.
+        assert_eq!(
+            depths(runtime::definition(&array, &array).unwrap(), &options),
+            [("reference_read", 0), ("compare", 0), ("broadcast", 1), ("masked_load", 0), ("mul", 0), ("add", 0)],
+        );
+
+        // The first write ends the deferral of arithmetic, but the masks and fills of both loads need no storage.
+        assert_eq!(
+            depths(repeated::definition(&array, &array).unwrap(), &options),
+            [
+                ("broadcast", 1),
+                ("broadcast", 1),
+                ("masked_load", 0),
+                ("add", 0),
+                ("broadcast", 1),
+                ("broadcast", 1),
+                ("masked_load", 0),
+                ("add", 0),
+            ],
+        );
+
+        // Native products read stored loads, whose masks and fills stay in registers too.
+        let matrix = ArrayType::new_static(DataType::F32, [16, 16]);
+        for mma in [Mma::Wgmma, Mma::Tmem] {
+            assert_eq!(
+                depths(product::definition(&matrix, &matrix).unwrap(), &options.clone().with_mma(mma)),
+                [
+                    ("broadcast", 1),
+                    ("broadcast", 1),
+                    ("masked_load", 0),
+                    ("broadcast", 1),
+                    ("broadcast", 1),
+                    ("masked_load", 0),
+                    ("dot", 0),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn test_literal_fills() {
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let array = ArrayType::new_static(DataType::F32, [2]);
+        let mask = ArrayType::new_static(DataType::Boolean, [2]);
+        let source = builder.add_input(ArrayIrType::Reference(ReferenceType::new(array.clone())));
+        let mut bind = |operation: ArrayOperation<Array>, inputs| {
+            builder.add_instruction(ArrayIrOperation::Array(operation), vec![], inputs, None).unwrap()[0]
+        };
+        let one = bind(ConstantOperation::new(Array::scalar(true).unwrap()).into(), vec![]);
+        let all = bind(BroadcastOperation::new(mask, vec![]).into(), vec![one]);
+        let zero = bind(ZeroOperation::new(array.clone()).into(), vec![]);
+        let some = bind(ConstantOperation::new(Array::vector(vec![true, false]).unwrap()).into(), vec![]);
+        let shared = bind(ZeroOperation::new(array).into(), vec![]);
+        let mut load = |mask, fill| {
+            builder.add_instruction(MaskedLoadOperation::new(), vec![], vec![source, mask, fill], None).unwrap()[0]
+        };
+        let outputs = vec![load(all, zero), load(some, shared), shared];
+        let program = builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                outputs,
+                vec![Placeholder],
+                vec![Placeholder; 3],
+            )
+            .unwrap();
+
+        // Only the first load has a mask and a fill that repeat a scalar and that nothing else uses.
+        assert_eq!(literal_fills(program.entry_region_ref()), [0, 0, 1, 1, 0, 0, 0, 0]);
     }
 }

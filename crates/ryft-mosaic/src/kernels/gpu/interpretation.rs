@@ -803,7 +803,9 @@ pub(super) mod tests {
     #[cfg(feature = "xla")]
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
     #[cfg(feature = "xla")]
-    use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel, run_gpu_kernel_outputs, tmem_product};
+    use crate::kernels::gpu::tests::{
+        gpu_session, long_scale_product, run_gpu_kernel, run_gpu_kernel_outputs, tmem_product,
+    };
     #[cfg(feature = "xla")]
     use crate::kernels::gpu::{Compiler, Error, Launch, Options, Target};
     #[cfg(feature = "xla")]
@@ -1864,6 +1866,24 @@ pub(super) mod tests {
             assert!(reduced[2].is_nan());
             assert_eq!(reduced[3..], [1.0; 125]);
         }
+
+        // Each row holds consecutive integers with the high bit set in the odd columns, so signed and unsigned
+        // comparisons select different elements.
+        let words = (0..128 * 64u32).map(|index| index | (index % 2) << 31).collect::<Vec<_>>();
+        let words = Array::matrix(128, 64, words).unwrap();
+        for (data_type, kind, first) in [
+            (DataType::I32, ReductionKind::Min, 0x8000_0001),
+            (DataType::I32, ReductionKind::Max, 62),
+            (DataType::U32, ReductionKind::Min, 0),
+            (DataType::U32, ReductionKind::Max, 0x8000_003fu32),
+        ] {
+            let matrix = words.bitcast_element_type(data_type).unwrap();
+            let load = Tmem(TmemOperation::LoadReduce { kind, absolute: false }.into());
+            let inputs = [ArrayReference::new(matrix.clone()).into()];
+            let outputs = load.interpret(&EagerContext::new(), &EmptyRegionDriver, &inputs).unwrap();
+            let expected = Array::vector((0..128).map(|row| first + 64 * row).collect::<Vec<_>>()).unwrap();
+            assert_eq!(outputs, vec![matrix.into(), expected.bitcast_element_type(data_type).unwrap().into()]);
+        }
     }
 
     #[test]
@@ -2693,6 +2713,41 @@ pub(super) mod tests {
 
             check(definition, std::slice::from_ref(&input), &input);
         }
+
+        // Even rows set the high bit in alternating columns and odd rows set it in the second half. Signed and unsigned
+        // comparisons then select different elements both within a group of 32 columns and between the two groups. The
+        // tile with 256 rows spans two blocks.
+        for (rows, data_type) in [(128u16, DataType::I32), (128, DataType::U32), (256, DataType::U32)] {
+            let words = (0..u32::from(rows) * 64).map(|index| index | (index >> (index / 64 % 2 * 5) & 1) << 31);
+            let words = Array::matrix(rows.into(), 64, words.collect::<Vec<_>>()).unwrap();
+            let input = words.bitcast_element_type(data_type).unwrap();
+            for kind in [ReductionKind::Min, ReductionKind::Max] {
+                let parameters = [
+                    (input.r#type().into_owned(), KernelParameterAccess::ReadOnly),
+                    (ArrayType::new_static(data_type, [usize::from(rows)]), KernelParameterAccess::WriteOnly),
+                ];
+                let parameters =
+                    parameters.map(|(r#type, access)| KernelParameter::whole_array(r#type, access).unwrap());
+                let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+                let definition = KernelDefinition::trace(call, |(references, _)| {
+                    let context = references[0].context();
+                    let bind = |operation: TmemOperation, values: &[_]| {
+                        context.bind(Extension(Tmem(operation.into())), vec![], values)
+                    };
+                    let tile = bind(TmemOperation::Allocate { rows, columns: 64, data_type }, &[])?;
+                    let token = bind(TmemOperation::Copy, &[references[0].read()?, tile[0].clone()])?;
+                    bind(TmemOperation::Commit, &token)?;
+                    bind(TmemOperation::Wait, &token)?;
+                    let results = bind(TmemOperation::LoadReduce { kind, absolute: false }, &tile)?;
+                    bind(TmemOperation::Release, &tile)?;
+                    references[1].write(&results[1])
+                })
+                .unwrap();
+
+                let expected = definition.interpret(vec![input.clone()], 1).unwrap().remove(0);
+                check(definition, std::slice::from_ref(&input), &expected);
+            }
+        }
     }
 
     #[cfg(feature = "xla")]
@@ -3068,12 +3123,22 @@ pub(super) mod tests {
         let session = gpu_session();
         let target = product_target(&session);
 
-        // The wider product reads both 128-row tiles of the right scales. The last case stages 64 rows
-        // of the left matrix per block to fit all 64 scales of a long contraction.
-        for (blocks, rows, scales, widths) in
-            [(1, 128, 2, &[160, 32][..]), (2, 256, 2, &[160, 32]), (2, 128, 64, &[32])]
-        {
-            let (definition, inputs) = scaled_products(rows, scales, widths);
+        // The product with 132 scales per row fits in one block because its matrices have half a byte per element and
+        // share one scale allocation. Scales of one and two keep its sums exact.
+        let long_inputs = vec![
+            encoded(DataType::U8, [128, 1056], 0..256, &[], 1),
+            encoded(DataType::U8, [32, 1056], 0..256, &[], 2),
+            encoded(DataType::F8E8M0FNU, [128, 136], 127..129, &[], 3),
+        ];
+
+        // The wider product reads both 128-row tiles of the right scales. The third case stages 64 rows of the left
+        // matrix per block to fit all 64 scales of a long contraction.
+        for (blocks, (definition, inputs)) in [
+            (1, scaled_products(128, 2, &[160, 32])),
+            (2, scaled_products(256, 2, &[160, 32])),
+            (2, scaled_products(128, 64, &[32])),
+            (1, (long_scale_product(), long_inputs)),
+        ] {
             let launch = Launch::new(128).unwrap().with_blocks_per_cluster(blocks).unwrap();
             let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
                 Compiler,
@@ -3086,7 +3151,7 @@ pub(super) mod tests {
             .unwrap();
             let results = run_gpu_kernel_outputs(&session, &definition, binding, &inputs);
             let expected = definition.interpret(inputs, 1).unwrap();
-            assert_eq!(results.len(), widths.len());
+            assert_eq!(results.len(), expected.len());
             for (actual, expected) in results.iter().zip(expected) {
                 let expected = expected.logical_bytes();
                 assert_eq!(actual.len(), expected.len());

@@ -564,8 +564,9 @@ impl DualProducts {
 
                 setup[read] = false;
 
+                // The product schedules have no `F16` form, although a tensor map could transfer such a matrix.
                 let matrix = MatrixCopy::entry(kernel, ValueId::new(entry.id(), op.inputs()[0]))?;
-                (matrix.shape() == [128, channels]).then_some(matrix)
+                (matrix.data_type() != DataType::F16 && matrix.shape() == [128, channels]).then_some(matrix)
             };
 
             let mut matrix = |value| matrix(value).ok_or(misaligned);
@@ -1031,7 +1032,7 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, DataType, OneOperation};
+    use ryft_core::{ArrayElement, ArrayIrOperation, ArrayOperation, ArrayType, DataType, OneOperation, bf16, f16};
     use ryft_kernels::{
         KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelDefinition, KernelOperation,
         KernelSchedule, KernelSetting,
@@ -1151,14 +1152,14 @@ mod tests {
     }
 
     /// Projects one streamed and one resident tile before rounding both row expressions to `F8E4M3FN`.
-    pub(super) fn mixed_definition() -> KernelDefinition {
-        /// Combines `BF16` and `F8E4M3FN` projections and uses `F8E4M3FN` inputs for both sums and the reduction.
+    pub(super) fn mixed_definition<T: ArrayElement>() -> KernelDefinition {
+        /// Combines `T` and `F8E4M3FN` projections and uses `F8E4M3FN` inputs for both sums and the reduction.
         #[kernel(crate = "ryft_kernels", grid(tile = 2))]
-        fn project(
-            #[input(data_type = BF16, rank = 2, block = [128, 512], index = [tile, 0])] left_input: &Array,
+        fn project<T: ArrayElement>(
+            #[input(data_type = T, rank = 2, block = [128, 512], index = [tile, 0])] left_input: &Array,
             #[input(data_type = F8E4M3FN, rank = 2, block = [128, 512], index = [tile, 0])] right_input: &Array,
             #[input(data_type = F8E4M3FN, rank = 2, block = [128, 512], index = [tile, 0])] factor_input: &Array,
-            #[input(data_type = BF16, rank = 2)] first_input: &Array,
+            #[input(data_type = T, rank = 2)] first_input: &Array,
             #[input(data_type = F8E4M3FN, rank = 2)] second_input: &Array,
             #[input(data_type = F8E4M3FN, rank = 2)] third_input: &Array,
             #[inout(data_type = F32, rank = 2)] totals: &mut Array,
@@ -1196,10 +1197,10 @@ mod tests {
             y.store((other * 0.25f32) as bf16);
         }
 
-        let wide = ArrayType::new_static(DataType::BF16, [256, 512]);
+        let wide = ArrayType::new_static(T::data_type(), [256, 512]);
         let narrow = ArrayType::new_static(DataType::F8E4M3FN, [256, 512]);
         let totals = ArrayType::new_static(DataType::F32, [256, 512]);
-        project::definition(&wide, &narrow, &narrow, &wide, &narrow, &narrow, &totals).unwrap()
+        project::definition::<T>(&wide, &narrow, &narrow, &wide, &narrow, &narrow, &totals).unwrap()
     }
 
     /// Combines one packed `NVFP4` projection with ordinary `F8E4M3FN` products for everything else.
@@ -1335,6 +1336,13 @@ mod tests {
         let required_key = Compiler.code_generation_key(&target, &whole, &report).unwrap();
         assert_eq!(key, required_key);
         assert_eq!(automatic.tuning_key(key).unwrap(), report.tuning_key(required_key).unwrap());
+
+        // The product schedules cannot issue an `F16` projection.
+        let definition = mixed_definition::<f16>();
+        let error = Compiler.admit(&definition.verify().unwrap(), &target, &required, &schedule).unwrap_err();
+        let KernelCompilationError::Unsupported { requested, .. } = error else { panic!() };
+        let reason = "requires aligned matrix windows with 128 rows and matching channels";
+        assert_eq!(requested, format!("cannot apply `Products(SplitProducts)` ({reason})"));
     }
 
     #[test]
@@ -1542,7 +1550,7 @@ mod tests {
     #[test]
     fn test_lowering_split_product_dual_products_with_mixed_inputs() {
         let context = Context::new();
-        let definition = mixed_definition();
+        let definition = mixed_definition::<bf16>();
         let module = lower(&context, &definition, ProductSchedule::SplitProducts);
 
         // Only the `BF16` projection needs two panels. The reduction reads the same rounded bytes transposed.

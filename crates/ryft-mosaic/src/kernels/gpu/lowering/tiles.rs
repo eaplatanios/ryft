@@ -14,6 +14,9 @@
 //!   | 128-byte swizzle | `BF16`, `F16`, `F8E4M3FN`, `F8E5M2` | Rows or columns  | Pipeline and two-block products |
 //!   | 64-byte swizzle  | `F8E4M3FN`, `F8E5M2`                | Rows or columns  | Split products                  |
 //!
+//! WGMMA products use [`TileLayout`] too. They read the matrices that TMA copies write in groups of 128, 64 or 32 bytes
+//! and the atoms that the threads [pack](TileLayout::packed_matrix) themselves.
+//!
 //! The following example shows a matrix of 32 rows and 64 columns in 8-by-8 cells of 16-bit elements. Cells are
 //! numbered in memory order, 128 bytes apart. A cell stores its rows one after another, so each 16-byte row holds eight
 //! consecutive columns.
@@ -32,7 +35,7 @@
 //! can contract either axis of the matrix by exchanging the two strides. Cells of 8 rows and 16 columns are also 128
 //! bytes long, but consecutive cells cover consecutive columns, so the contraction varies fastest.
 //!
-//! A swizzled matrix comes from a tensor map copy instead. It consists of column groups of 128 or 64 bytes per row.
+//! A swizzled matrix comes from a tensor map copy instead. It consists of column groups of 128, 64 or 32 bytes per row.
 //! Each group stores all rows of the matrix before the next group starts. In an interleaved matrix, the groups
 //! alternate after every eight rows instead.
 //!
@@ -137,6 +140,21 @@ impl TileLayout {
         }
     }
 
+    /// Describes a matrix that the threads of a block pack for a WGMMA product.
+    ///
+    /// Each of the `rows` packed rows holds the `contraction` elements that one output row or column contracts. The
+    /// layout is that of an interleaved copy with 32-byte groups, which the documentation of `mma.rs` illustrates.
+    pub(super) fn packed_matrix(source: ValueId, rows: usize, contraction: usize, data_type: DataType) -> Self {
+        let groups = contraction * (data_type.bit_width() / 8) / 32;
+        Self {
+            source,
+            storage: TileStorage::Swizzled { rows, groups, swizzle: 32 },
+            contraction,
+            contiguous_columns: false,
+            column_offset: 0,
+        }
+    }
+
     /// Describes the same swizzled matrix of `columns` columns after a copy with a [`TmaWindow::Interleaved`]. A matrix
     /// that is stored cell by cell keeps its layout, since such a copy cannot produce it.
     pub(super) fn with_interleaved_groups(mut self, columns: usize, data_type: DataType) -> Self {
@@ -175,8 +193,8 @@ impl TileLayout {
         self.contiguous_columns
     }
 
-    /// Returns the constant descriptor fields, i.e., the two strides, version one and any swizzle. The caller supplies
-    /// the shared address.
+    /// Returns the constant descriptor fields of a tensor memory product, i.e., the two strides, version one and any
+    /// swizzle. The caller supplies the shared address.
     pub(super) fn descriptor(self) -> u64 {
         match self.storage {
             TileStorage::Cells([stride, leading]) => (1 << 46) | ((stride as u64) << 32) | ((leading as u64) << 16),
@@ -184,6 +202,13 @@ impl TileLayout {
                 swizzled_descriptor(rows, groups, self.contiguous_columns, swizzle)
             }
         }
+    }
+
+    /// Returns the constant descriptor fields of a WGMMA product. They are those of [`Self::descriptor`] without the
+    /// version in bit 46. The swizzle code of a WGMMA descriptor starts at bit 62 instead of bit 61 and has half the
+    /// value, so its bits are the same.
+    pub(super) fn wgmma_descriptor(self) -> u64 {
+        self.descriptor() & !(1 << 46)
     }
 
     /// Returns the distance from the start of the tile to the elements that issue number `group` contracts, in units of
@@ -208,7 +233,7 @@ enum TileStorage {
     /// axes, in units of 16 bytes.
     Cells([usize; 2]),
 
-    /// Swizzled column groups, as a TMA copy writes them.
+    /// Swizzled column groups, as a TMA copy or the packing loop of a WGMMA product writes them.
     Swizzled {
         /// Number of matrix rows in each column group.
         rows: usize,
@@ -216,7 +241,7 @@ enum TileStorage {
         /// Number of column groups that alternate after every eight rows, or one if the groups follow one another.
         groups: usize,
 
-        /// Number of bytes of one row in a group, which is 64 or 128.
+        /// Number of bytes of one row in a group, which is 32, 64 or 128.
         swizzle: usize,
     },
 }
@@ -229,7 +254,8 @@ impl MatrixPlan {
     }
 }
 
-/// Returns the constant descriptor fields of a matrix in swizzled groups of `swizzle` bytes per row, either 64 or 128.
+/// Returns the constant descriptor fields of a matrix in swizzled groups of `swizzle` bytes per row (i.e., 32, 64 or
+/// 128).
 ///
 /// The stride leads to the next eight rows of the same group. Only a transposed input uses the leading dimension to
 /// advance between swizzle groups. The other orientation selects the group in the base address, which
@@ -243,6 +269,7 @@ impl MatrixPlan {
 ///   - `swizzle`: Number of bytes of one row in a group.
 pub(super) fn swizzled_descriptor(rows: usize, groups: usize, transpose: bool, swizzle: usize) -> u64 {
     let mode = match swizzle {
+        32 => 6,
         64 => 4,
         128 => 2,
         _ => unreachable!(),

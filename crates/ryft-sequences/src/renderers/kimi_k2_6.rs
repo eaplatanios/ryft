@@ -1551,7 +1551,7 @@ mod tests {
     #[test]
     #[ignore = "requires a converted Kimi K2.6 tokenizer in `RYFT_KIMI_K2_6_RELEASE_DIRECTORY`"]
     fn test_kimi_k2_6_renderer_render_release_parity() {
-        // Recorded with a reconstruction of the release template, Jinja 3.1.6 and tiktoken 0.12.0.
+        // Recorded with the release template, Jinja 3.1.6 and tiktoken 0.12.0.
         let renderer = release_renderer();
         assert_eq!(
             renderer.render(&tool_conversation()).unwrap().tokens(),
@@ -1768,7 +1768,7 @@ mod tests {
     #[test]
     #[ignore = "requires a converted Kimi K2.6 tokenizer in `RYFT_KIMI_K2_6_RELEASE_DIRECTORY`"]
     fn test_kimi_k2_6_renderer_render_prompt_release_parity() {
-        // Recorded with a reconstruction of the release template, Jinja 3.1.6 and tiktoken 0.12.0.
+        // Recorded with the release template, Jinja 3.1.6 and tiktoken 0.12.0.
         let renderer = release_renderer();
         let tokenizer = renderer.tokenizer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);

@@ -308,7 +308,9 @@ pub(super) struct ProductStream {
 impl ProductStream {
     /// Returns whether `launch` runs explicit tensor memory products as a stream.
     pub(super) fn applies(launch: Launch) -> bool {
-        launch.blocks_per_cluster() == 2 && launch.threads_per_block() == SPECIALIZED_THREADS
+        launch.threads_per_block() == SPECIALIZED_THREADS
+            && launch.blocks_per_cluster() == 2
+            && launch.blocks_per_program() == 2
     }
 
     /// Checks the requirements of a stream.
@@ -2080,8 +2082,11 @@ mod tests {
             ));
         }
 
-        // Two blocks with 192 threads each are the only launch that selects a stream.
+        // Two cooperating blocks with 192 threads each are the only launch that selects a stream.
+        let pair = Launch::new(192).unwrap().with_blocks_per_cluster(2).unwrap();
+        assert!(ProductStream::applies(pair));
         for launch in [
+            pair.with_blocks_per_program(1).unwrap(),
             Launch::new(192).unwrap(),
             Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap(),
             Launch::new(192).unwrap().with_blocks_per_cluster(4).unwrap(),
@@ -2440,11 +2445,13 @@ mod tests {
         let dynamic = options.clone().with_loop_schedule(LoopSchedule::Explicit(dynamic));
 
         // The issuers copy each of the two inputs and commit each product and each complete sum at one place. The store
-        // warps load the 256 columns in slabs of 64. All other barriers of the block belong to these slabs.
+        // warps load the 256 columns in slabs of 64. All other barriers of the block belong to these slabs. With a
+        // dynamic grid, all three roles share the response to one request for a grid index.
         let names = [
             "gpu.barrier",
             "nvvm.cluster.arrive",
             "nvvm.cluster.arrive.relaxed",
+            "nvvm.clusterlaunchcontrol.try.cancel",
             "nvvm.mbarrier.init",
             "nvvm.cp.async.bulk.tensor.shared.cluster.global",
             "nvvm.tcgen05.alloc",
@@ -2467,7 +2474,7 @@ mod tests {
             let operations = operations(&module);
             let counts =
                 names.map(|name| operations.iter().filter(|operation| operation.name().as_str() == Ok(name)).count());
-            assert_eq!(counts, [6, 4, 2, 14, 2, 1, 2, 4]);
+            assert_eq!(counts, [6, 4, 2, usize::from(responses.is_some()), 14, 2, 1, 2, 4]);
 
             // The roles of the two blocks only meet at signals while they run programs.
             for operation in
