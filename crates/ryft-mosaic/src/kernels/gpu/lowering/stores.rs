@@ -577,6 +577,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
 #[cfg(test)]
 mod tests {
+    use std::iter::successors;
     use std::num::NonZeroUsize;
 
     use pretty_assertions::assert_eq;
@@ -592,7 +593,7 @@ mod tests {
     use ryft_mlir::{Context, Operation};
 
     use crate::kernels::gpu::lowering::products::tests::streamed_product;
-    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant};
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, producer};
     use crate::kernels::gpu::lowering::{Plan, pipeline};
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
@@ -708,6 +709,14 @@ mod tests {
             let [release] = named_operations(&module, "nvvm.tcgen05.dealloc");
             for operation in [allocation, release] {
                 assert_eq!(integer_constant(operation.operand_value(1).unwrap()), 512);
+            }
+
+            // The second warpgroup stores the preceding result, so the last warp of the first one issues the copies.
+            for copy in named_operations::<2>(&module, "nvvm.cp.async.bulk.tensor.shared.cluster.global") {
+                let parents = successors(Some(copy), |operation| operation.parent_operation().unwrap());
+                let role = parents.filter(|parent| parent.name().as_str() == Ok("scf.if")).last().unwrap();
+                let comparison = producer(role.operand_value(0).unwrap());
+                assert_eq!(integer_constant(comparison.operand_value(1).unwrap()), 3);
             }
 
             let mut events = Vec::new();

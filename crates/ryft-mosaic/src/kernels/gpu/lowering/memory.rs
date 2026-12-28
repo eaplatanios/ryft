@@ -1434,9 +1434,10 @@ impl<'c, 't> Lowering<'c, 't> {
             Participants::FirstThread => self.join_threads(block),
             Participants::Thread(128) => self.warp_barrier(block, 2, 128),
             Participants::Compute
-            | Participants::TensorWarp
             | Participants::TensorIssuer
             | Participants::CopyIssuer
+            | Participants::ProductWarp
+            | Participants::CopyWarp
             | Participants::Thread(_)
             | Participants::FirstWarp
             | Participants::PairLeader => unreachable!(),

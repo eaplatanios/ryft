@@ -955,7 +955,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         this.ring_windows(block, plan, ring, body, &mut values, (counter, start), iteration)?;
                     this.record_stream(StreamSection::Iteration, StreamAction::Copy { expected, transferred });
                     let (barrier, _) = this.stream_signal(block, Signal::Input, step)?;
-                    let barrier = this.expect_ring_inputs(block, barrier, expected)?;
+                    this.expect_ring_inputs(block, barrier, expected)?;
                     for axis in 0..2 {
                         this.copy_ring_input(block, &sources, transfers, axis, slots, stages, step, barrier)?;
                     }
@@ -976,7 +976,15 @@ impl<'c, 't> Lowering<'c, 't> {
 
                     this.record_stream(StreamSection::Iteration, StreamAction::Multiply);
                     let first = Some(iteration);
-                    this.accumulate_ring_product(block, transfers, slots, stages, step, &destination, first)?;
+
+                    // The issuer is the first thread of its warp and runs this code alone, so the election must name
+                    // only that thread. It lets the assembler keep the descriptors in uniform registers across all the
+                    // instructions of one product.
+                    let mask = this.integer(block, 32, 1)?;
+                    let elected = append(block, nvvm::elect_sync(&[mask], &[], &[], true, location)?)?;
+                    this.when(block, elected, |block| {
+                        this.accumulate_ring_product(block, transfers, slots, stages, step, &destination, first)
+                    })?;
                     this.arrive_signal(block, StreamSection::Iteration, Signal::Released, step)?;
                     Ok(Vec::new())
                 })?;
@@ -1813,10 +1821,10 @@ mod tests {
     use crate::kernels::gpu::lowering::products::tests::{
         accumulating_loop, explicit_products, issue_product, runtime_product,
     };
-    use crate::kernels::gpu::lowering::tests::assert_serializes;
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant};
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
-    use crate::kernels::gpu::tests::operations;
+    use crate::kernels::gpu::tests::{named_operations, operations};
     use crate::kernels::gpu::tmem::TmemSlice;
     use crate::kernels::gpu::{Accumulation, Compiler, GpuOperation, LoopSchedule, Options, Target};
 
@@ -2590,6 +2598,10 @@ mod tests {
             let texts = texts.collect::<Vec<_>>();
             let counts = names.map(|name| texts.iter().filter(|text| *text == name).count());
             assert_eq!(counts, [6, 4, 2, usize::from(responses.is_some()), 14, 2, 1, 2, 4]);
+
+            // Only the first thread of its warp reaches the election, which would wait forever for any other one.
+            let [election] = named_operations(&module, "nvvm.elect.sync");
+            assert_eq!(integer_constant(election.operand_value(0).unwrap()), 1);
 
             // List the steps that order memory, role by role. `before` and `after` are the fences for tensor memory,
             // `release` and `acquire` the halves of the fence around a request, and `fence` is the one of

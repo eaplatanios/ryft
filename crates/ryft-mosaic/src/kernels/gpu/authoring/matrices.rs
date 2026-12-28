@@ -870,8 +870,9 @@ mod tests {
                     }
                 };
 
-                // The ring selects an issuer outside its loop. The condition around the wait for a reused slot
-                // compares the iteration, not the thread. Exclude the retry loop of a cluster wait.
+                // The ring selects an issuing warp outside its loop with a broadcast index and elects a thread inside.
+                // Report the first thread of the warp. The condition around the wait for a reused slot compares the
+                // iteration, not the thread. Exclude the retry loop of a cluster wait.
                 let mut loops = 0;
                 let mut issuer = None;
                 let mut parent = operation.parent_operation().unwrap();
@@ -892,12 +893,26 @@ mod tests {
                     if first_block {
                         comparison = producer(comparison.operand_value(0).unwrap());
                     }
-                    if comparison.name().as_str() != Ok("arith.cmpi") || comparison.operand_value(0).unwrap() != thread
-                    {
+
+                    if comparison.name().as_str() != Ok("arith.cmpi") {
                         continue;
                     }
 
-                    let limit = constant(comparison.operand_value(1).unwrap());
+                    let selected = comparison.operand_value(0).unwrap();
+                    let broadcast = selected != thread
+                        && selected.cast::<OperationResultRef>().is_some_and(|_| {
+                            let cast = producer(selected);
+                            cast.name().as_str() == Ok("arith.index_cast")
+                                && producer(cast.operand_value(0).unwrap())
+                                    .string_attribute("intrin")
+                                    .is_ok_and(|name| name.string().as_str() == Ok("llvm.nvvm.shfl.sync.idx.i32"))
+                        });
+                    if selected != thread && !broadcast {
+                        continue;
+                    }
+
+                    let width = if broadcast { 32 } else { 1 };
+                    let limit = width * constant(comparison.operand_value(1).unwrap());
                     let predicate = comparison.integer_attribute("predicate").unwrap().signless_value();
                     let index = if predicate == IntegerComparisonPredicate::Equal as i64 { limit } else { limit - 1 };
                     let blocks = if first_block { 1 } else { dimensions.blocks_per_cluster() as usize };
@@ -916,6 +931,7 @@ mod tests {
                 launch.events.last_mut().unwrap().1.push((kind, thread, blocks));
                 WalkResult::Advance
             });
+
             launch
         }
     }
@@ -940,8 +956,9 @@ mod tests {
         step
     }
 
-    /// Thread 96 of each block copies both tiles and drains the slots. Thread zero of the first block waits for
-    /// the copies, issues the product and signals each block before the final commit and wait.
+    /// The copy warp of each block, reported as thread 96, copies both tiles and drains the slots. The product warp of
+    /// the first block, reported as thread zero, waits for the copies, issues the product and signals each block before
+    /// the final commit and wait.
     fn ring_events(loops: usize, blocks: usize) -> Vec<(usize, Vec<Event>)> {
         let mut ring = vec![("wait", 96, blocks), ("copy", 96, blocks), ("copy", 96, blocks), ("wait", 96, blocks)];
         ring.push((if blocks == 1 { "wait" } else { "cluster wait" }, 0, 1));

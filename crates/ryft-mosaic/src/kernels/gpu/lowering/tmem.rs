@@ -30,7 +30,9 @@
 //! The commit signals a completion barrier at the same shared memory offset in each block of the pair, so each block
 //! waits on its own copy.
 //!
-//! Two blocks with 192 threads each assign the threads of the second column in each block, as `streams` describes.
+//! Two blocks with 192 threads each assign the threads of the second column in each block, as `streams` describes. In
+//! the rings of `products`, the whole warp of the issuing thread runs the loop, and an election picks the thread for
+//! each product and commit.
 //!
 //! # Row Ownership
 //!
@@ -2222,22 +2224,31 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Attaches the pending operation to its completion barrier. Kernel verification requires exactly one commit before
     /// the wait.
     ///
-    /// The tensor issuer emits `tcgen05.commit`. In a single block, this function records
+    /// The issuing thread emits `tcgen05.commit`. In a single block, this function records
     /// [`SynchronizationEvent::CommitTensorMemory`] at the issuing thread. In a pair, the commit signals both blocks
     /// and this function records [`SynchronizationEvent::CommitTensorMemoryCluster`] at thread zero of the first block.
     /// Before [`Self::tmem_wait`], the kernel can run array operations, complete writes, tile stores and loads of
     /// allocations that the operation does not write.
+    ///
+    /// `issuer` selects the thread that issued the operation, since a commit only covers the operations of its own
+    /// thread. That is [`Participants::TensorIssuer`], or the thread that [`Participants::ProductWarp`] elects for the
+    /// products of a ring.
     pub(super) fn tmem_commit(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         token: &TmemToken<'c, 't>,
+        issuer: Participants,
     ) -> Result<(), Error> {
-        self.with_participants(block, Participants::TensorIssuer, |lowering, body| {
-            if lowering.pair_rank.is_some() {
-                lowering.commit_split_product(body, token.barrier, 0b11)
-            } else {
-                lowering.commit_product(body, token.barrier)
-            }
+        self.with_participants(block, issuer, |lowering, body| {
+            let commit = |lowering: &mut Self, body: &mut DetachedBlock<'c, 't>| {
+                if lowering.pair_rank.is_some() {
+                    lowering.commit_split_product(body, token.barrier, 0b11)
+                } else {
+                    lowering.commit_product(body, token.barrier)
+                }
+            };
+
+            if issuer == Participants::ProductWarp { lowering.elected(body, commit) } else { commit(lowering, body) }
         })?;
 
         if self.pair_rank.is_some() {

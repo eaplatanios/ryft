@@ -78,11 +78,12 @@
 //!   | 192               | Computation warps | Matrix warp        | Copy warp          |
 //!
 //! Thread 128, the first of the matrix warp, issues the tensor memory products. The copy warp issues the `cp.async`
-//! copies, and thread 160, its first thread, issues the bulk copies of a pipeline. In a pair, the thread that issues
-//! tensor memory products belongs to the first block. With 256 threads, the first 128 run the product ring and the
-//! other 128 store the preceding tile. A pair whose blocks have 192 threads runs a separate copy of the program for
-//! each of the three roles, as `streams` describes. The split-product schedule of `dual` uses 448 threads per block and
-//! divides them among pointwise work, a reduction and the issuing warps.
+//! copies, and thread 160, its first thread, issues the bulk copies of a pipeline. In a product ring, each of the two
+//! warps elects its issuing thread. In a pair, the thread that issues tensor memory products belongs to the first
+//! block. With 256 threads, the first 128 run the product ring and the other 128 store the preceding tile. A pair
+//! whose blocks have 192 threads runs a separate copy of the program for each of the three roles, as `streams`
+//! describes. The split-product schedule of `dual` uses 448 threads per block and divides them among pointwise work,
+//! a reduction and the issuing warps.
 //!
 //! # Where Values Live
 //!
@@ -858,6 +859,7 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                     }),
                 approximate_exp: options.approximate_exp(),
                 pair_rank: None,
+                warp: None,
                 cluster_rank: None,
                 pair_base: None,
                 pair_scratch: None,
@@ -903,6 +905,20 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
 
             if let Some(limits) = plan.choices.register_limits() {
                 lowering.redistribute_registers(block, limits)?;
+            }
+
+            // The issuers of a stream are single threads, which need no broadcast.
+            if plan.stream_storage.is_none() && plan.product_rings.values().any(Result::is_ok) {
+                let width = lowering.index(block, 32)?;
+                let warp = append(block, arith::divui(lowering.thread, width, location)?)?;
+                let word = mlir_context.signless_integer_type(32);
+                let warp = append(block, arith::index_cast(warp, word, location)?)?;
+                let mask = lowering.integer(block, 32, u32::MAX.into())?;
+                let source = lowering.integer(block, 32, 0)?;
+                let limit = lowering.integer(block, 32, 31)?;
+                let inputs = [mask, warp, source, limit];
+                let warp = lowering.integer_intrinsic(block, "llvm.nvvm.shfl.sync.idx.i32", &inputs, 32)?;
+                lowering.warp = Some(append(block, arith::index_cast(warp, mlir_context.index_type(), location)?)?);
             }
 
             // Each thread waits before the first global access. The block barrier keeps even independent parameter
@@ -1449,35 +1465,46 @@ struct DeferredStore<'c, 't> {
 /// The threads that execute a piece of emitted code, which [`Lowering::with_participants`] turns into a branch.
 ///
 /// Every thread runs the same program, so work for a subset of the threads needs a predicate on the thread index. The
-/// selection depends on whether the block specializes its warps ([`Lowering::specialized`]) and, for the two variants
+/// selection depends on whether the block specializes its warps ([`Lowering::specialized`]) and, for the three variants
 /// that act once per pair, on [`Lowering::pair_rank`].
 ///
-///   | Variant                 | Ordinary block | Specialized block (192 threads) | Pair of blocks        |
-///   | ----------------------- | -------------- | ------------------------------- | --------------------- |
-///   | [`Self::Compute`]       | All threads    | 0 to 127                        | All threads of both   |
-///   | [`Self::TensorWarp`]    | Not used       | 128 to 159                      | Not used              |
-///   | [`Self::TensorIssuer`]  | 0              | 128                             | 0 of the first block  |
-///   | [`Self::CopyIssuer`]    | 0              | 160                             | 0 of each block       |
-///   | [`Self::FirstWarp`]     | 0 to 31        | 0 to 31                         | 0 to 31 of each block |
-///   | [`Self::FirstThread`]   | 0              | 0                               | 0 of each block       |
-///   | [`Self::PairLeader`]    | 0              | 0                               | 0 of the first block  |
+///   | Variant                 | Ordinary block | Specialized block (192 threads) | Pair of blocks             |
+///   | ----------------------- | -------------- | ------------------------------- | -------------------------- |
+///   | [`Self::Compute`]       | All threads    | 0 to 127                        | All threads of both        |
+///   | [`Self::TensorIssuer`]  | 0              | 128                             | 0 of the first block       |
+///   | [`Self::CopyIssuer`]    | 0              | 160                             | 0 of each block            |
+///   | [`Self::ProductWarp`]   | 0 to 31        | 128 to 159                      | 0 to 31 of the first block |
+///   | [`Self::CopyWarp`]      | 96 to 127      | 160 to 191                      | 96 to 127 of each block    |
+///   | [`Self::FirstWarp`]     | 0 to 31        | 0 to 31                         | 0 to 31 of each block      |
+///   | [`Self::FirstThread`]   | 0              | 0                               | 0 of each block            |
+///   | [`Self::PairLeader`]    | 0              | 0                               | 0 of the first block       |
 ///
 /// An ordinary block has 128 threads if it uses tensor memory. Otherwise it can have any admitted thread count. The
 /// blocks of a cluster only specialize their warps in a [product stream](Plan::stream), with the thread indices of the
 /// specialized block. Dual products choose their own threads and blocks with explicit predicates.
+///
+/// [`Self::ProductWarp`] and [`Self::CopyWarp`] select the warps that issue the products and the copies of a
+/// [product ring](ProductRing). Prefer them to a single thread for code that waits for completion barriers in a loop.
+/// All threads of the warp run the loop and its waits, and [`Lowering::elected`] picks one of them for each step that
+/// must happen once. A single thread was slower, as the [module documentation of rings](products) explains.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Participants {
     /// The threads computing array elements and transferring tensor memory rows.
     Compute,
-
-    /// The matrix warp of a product pipeline, which packs block-scaled inputs in addition to issuing products.
-    TensorWarp,
 
     /// The thread that issues and commits tensor memory products. In a cluster, one issue covers both blocks of a pair.
     TensorIssuer,
 
     /// The thread that issues bulk copies and waits for them, which is the first one in the copy warp if there is one.
     CopyIssuer,
+
+    /// The whole warp that issues the products of a ring, or that of a product pipeline, which also packs block-scaled
+    /// inputs. The pipeline calls it the matrix warp. In a cluster, only the first block of a pair has one.
+    ProductWarp,
+
+    /// The whole warp that issues the copies of a ring, which is the last one before any store warpgroup.
+    /// Unlike [`Self::CopyIssuer`], it never contains thread zero, which can issue the products.
+    CopyWarp,
 
     /// One thread in each block, e.g., for a transfer, wait or scalar atomic addition assigned to a particular warp.
     Thread(u32),
@@ -1547,6 +1574,12 @@ struct Lowering<'c, 't> {
     /// whole-product schedule of dual products removes the rank while each block works on its own and restores it only
     /// for barriers that join both blocks.
     pair_rank: Option<KernelValue<'c, 't>>,
+
+    /// Index of the current warp in its block, as an MLIR `index` value that thread zero of the warp broadcasts once at
+    /// the start of the kernel. Only kernels with a [product ring](ProductRing) and no [product stream](Plan::stream)
+    /// have it. [`Self::with_participants`] otherwise computes the same index from the thread.
+    /// The [module documentation of rings](products) explains why they use the broadcast one.
+    warp: Option<KernelValue<'c, 't>>,
 
     /// Rank of the current block in a cluster whose blocks
     /// [run one program each](Launch::with_blocks_per_program), or `None` for any other launch. Such blocks only meet
@@ -1865,11 +1898,6 @@ impl<'c, 't> Lowering<'c, 't> {
     {
         let mut thread = self.thread;
         let (limit, comparison) = match participants {
-            Participants::TensorWarp => {
-                let width = self.index(block, 32)?;
-                thread = append(block, arith::divui(thread, width, self.location)?)?;
-                (tensor_issuer(SPECIALIZED_THREADS) as usize / 32, arith::IntegerComparisonPredicate::Equal)
-            }
             Participants::Compute if !self.specialized && self.deferred_store.is_none() => {
                 return function(self, block);
             }
@@ -1878,6 +1906,19 @@ impl<'c, 't> Lowering<'c, 't> {
                 (tensor_issuer(SPECIALIZED_THREADS) as usize, arith::IntegerComparisonPredicate::Equal)
             }
             Participants::CopyIssuer => (self.copy_issuer() as usize, arith::IntegerComparisonPredicate::Equal),
+            Participants::ProductWarp | Participants::CopyWarp => {
+                let threads =
+                    if self.deferred_store.is_some() { 128 } else { self.synchronization[0].participants().get() };
+                let first = if participants == Participants::CopyWarp { threads - 32 } else { tensor_issuer(threads) };
+                thread = match self.warp {
+                    Some(warp) => warp,
+                    None => {
+                        let width = self.index(block, 32)?;
+                        append(block, arith::divui(thread, width, self.location)?)?
+                    }
+                };
+                (first as usize / 32, arith::IntegerComparisonPredicate::Equal)
+            }
             Participants::Thread(index) => (index as usize, arith::IntegerComparisonPredicate::Equal),
             Participants::FirstWarp => (32, arith::IntegerComparisonPredicate::UnsignedLessThan),
             Participants::FirstThread | Participants::PairLeader | Participants::TensorIssuer => {
@@ -1888,7 +1929,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let limit = self.index(block, limit)?;
         let predicate = append(block, arith::cmpi(thread, limit, comparison, self.location)?)?;
         let predicate = if let Some(rank) = self.pair_rank
-            && matches!(participants, Participants::PairLeader | Participants::TensorIssuer)
+            && matches!(participants, Participants::PairLeader | Participants::TensorIssuer | Participants::ProductWarp)
         {
             let zero = self.index(block, 0)?;
             let elected =
@@ -1899,6 +1940,23 @@ impl<'c, 't> Lowering<'c, 't> {
         };
 
         self.when_active(block, predicate, function)
+    }
+
+    /// Emits the code of `function` for one thread of the calling warp, which is the same thread every time.
+    ///
+    /// All 32 threads of the warp must reach this code. The election also holds each of them until the last one
+    /// arrives. A role that runs on a whole warp depends on this. A wait can only tell the current phase of a
+    /// completion barrier from the preceding one. If the elected thread went on to reuse a barrier while another thread
+    /// still waited for its earlier phase, that thread could wait forever. The election does not order accesses to
+    /// memory.
+    fn elected(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        function: impl FnOnce(&mut Self, &mut DetachedBlock<'c, 't>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mask = self.integer(block, 32, u32::MAX.into())?;
+        let elected = append(block, nvvm::elect_sync(&[mask], &[], &[], true, self.location)?)?;
+        self.when_active(block, elected, function)
     }
 
     /// Emits a branch for the threads that satisfy `predicate`. The body can change the synchronization state (e.g., to
@@ -3744,7 +3802,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     }
                     TmemOperation::Commit => {
                         let Lowered::TmemToken(token) = &inputs[0] else { unreachable!() };
-                        self.tmem_commit(block, token)?;
+                        self.tmem_commit(block, token, Participants::TensorIssuer)?;
                         Vec::new()
                     }
                     TmemOperation::Wait => {
@@ -4710,6 +4768,7 @@ mod tests {
             deferred_store: None,
             mma_stages: 1,
             pair_rank: None,
+            warp: None,
             cluster_rank: None,
             pair_base: None,
             pair_scratch: None,
@@ -4742,6 +4801,7 @@ mod tests {
         CopyScales { source: usize, column: usize },
         Product { inputs: [usize; 2], column: usize },
         Join { index: usize, threads: usize },
+        Elect,
         Fence(Tcgen05FenceKind),
         Publish(SharedSpace),
         WaitStores { reads_only: bool },
@@ -4784,9 +4844,20 @@ mod tests {
                 | "memref.extract_aligned_pointer_as_index" => input(0)?,
                 "memref.view" => input(1)?,
                 "nvvm.mapa" => input(0)? + ((input(1)? + 1) << Self::MAPPED),
-
-                // Both allocations start at zero. The caller supplies the only other loaded value, the iteration count.
-                "memref.load" => 0,
+                "llvm.call_intrinsic"
+                    if operation.string_attribute("intrin").unwrap().string().as_str()
+                        == Ok("llvm.nvvm.shfl.sync.idx.i32") =>
+                {
+                    // Every thread of a warp computes the same value for the only broadcast, which is the index of its
+                    // warp.
+                    assert_eq!([input(0)? as u32, input(2)? as u32, input(3)? as u32], [u32::MAX, 0, 31]);
+                    input(1)?
+                }
+                "memref.load" => {
+                    // Both allocations start at zero. The caller supplies the only other loaded value,
+                    // the iteration count.
+                    0
+                }
                 "arith.addi" => input(0)?.wrapping_add(input(1)?),
                 "arith.andi" => input(0)? & input(1)?,
                 "arith.divui" => input(0)? / input(1)?,
@@ -4864,6 +4935,12 @@ mod tests {
                     self.run_region(operation, 1);
                 }
                 "nvvm.elect.sync" => {
+                    // Split products elect once before their loop, without a mask. Their expected sites do not list
+                    // that election.
+                    if operation.operand_count() == 1 {
+                        assert_eq!(value(self, 0) as u32, u32::MAX);
+                        self.sites.push(Site::Elect);
+                    }
                     self.values
                         .push((operation.result(0).unwrap().as_ref(), usize::from(self.index.is_multiple_of(32))));
                 }

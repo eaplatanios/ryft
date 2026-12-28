@@ -610,7 +610,8 @@ bulk store can still need shared memory.
 
 With compute capability 10.7 and declared PTX 9.4, an explicit product loop with two stages can start the next left
 transfer as soon as the tensor cores finish reading that input. The right transfer still waits for the product to
-finish. Both transfers must complete before the next product reads that slot.
+finish. Both transfers must complete before the next product reads that slot. Only host tests have checked this early
+release. It has not run on a device.
 
 To require cooperating blocks, pass `LoopSchedule::Products(ProductSchedule::SplitProducts)` to
 `Options::with_loop_schedule`. Admission then fails if the compiler cannot split the products. To require only the

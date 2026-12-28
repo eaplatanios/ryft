@@ -146,8 +146,8 @@ use crate::kernels::gpu::lowering::scaled::ScaleLayout;
 use crate::kernels::gpu::lowering::tmem::{RowOperation, ScaleCopy, Tmem, Transport};
 use crate::kernels::gpu::lowering::validation::{atom_use_counts, read_only};
 use crate::kernels::gpu::lowering::{
-    Buffer, IndependentArray, KernelValue, Lowered, Lowering, MatrixPlan, Plan, Reference, ScalarView, Storage, append,
-    arrays, shape, tmem,
+    Buffer, IndependentArray, KernelValue, Lowered, Lowering, MatrixPlan, Participants, Plan, Reference, ScalarView,
+    Storage, append, arrays, shape, tmem,
 };
 use crate::kernels::gpu::operations::{GpuExtension, GpuOperation};
 use crate::kernels::gpu::quantization::QuantizationOperation;
@@ -2603,7 +2603,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             self.products.issued += 1;
-            self.tmem_commit(block, &token)?;
+            self.tmem_commit(block, &token, Participants::TensorIssuer)?;
 
             // The first wait also publishes the independent result, including when channels require several issues.
             if let Some(array) = independent.take() {
@@ -2697,7 +2697,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         self.products.issued += 1;
 
-        self.tmem_commit(block, &token)?;
+        self.tmem_commit(block, &token, Participants::TensorIssuer)?;
         self.tmem_wait(block, &token, false)?;
 
         if column == 0 {

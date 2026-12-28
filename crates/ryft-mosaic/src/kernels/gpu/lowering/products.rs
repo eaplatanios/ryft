@@ -109,27 +109,52 @@
 //! ```text
 //!                 Step n          Step n+1        Step n+2        Step n+3
 //!               ┌───────────────┬───────────────┬───────────────┬───────────────┐
-//! Copy Issuer   │ copy n+1      │ copy n+2      │ copy n+3      │ copy n+4      │
+//! Copy Warp     │ copy n+1      │ copy n+2      │ copy n+3      │ copy n+4      │
 //!               └───────────────┴───────────────┴───────────────┴───────────────┘
 //!                 Slot 1          Slot 0          Slot 1          Slot 0
 //!               ┌───────────────┬───────────────┬───────────────┬───────────────┐
-//! Tensor Issuer │ product n     │ product n+1   │ product n+2   │ product n+3   │
+//! Product Warp  │ product n     │ product n+1   │ product n+2   │ product n+3   │
 //!               └───────────────┴───────────────┴───────────────┴───────────────┘
 //!                 Slot 0          Slot 1          Slot 0          Slot 1
 //! ```
 //!
-//! Two threads issue the copies and products. A second warpgroup can store the preceding result in parallel.
-//! The issuers use the `Input` and `Release` barriers from the table above, with one of each per slot:
+//! Two warps issue the copies and products. A second warpgroup can store the preceding result in parallel. The warps
+//! use the `Input` and `Release` barriers from the table above, with one of each per slot:
 //!
-//!   - The **copy issuer** is the first thread of the last warp. It waits until the product of iteration `n-S` releases
-//!     its slot and then copies both tiles of iteration `n` into it. After its last copy it waits for the products of
-//!     the last `S` iterations.
-//!   - The **tensor issuer** waits for the copies of iteration `n`, issues the product and signals `Release` with a
-//!     commit.
+//!   - The **copy warp** is the last one. It waits until the product of iteration `n-S` releases its slot and then
+//!     copies both tiles of iteration `n` into it. After its last copy it waits for the products of the last `S`
+//!     iterations.
+//!   - The **product warp** is the first one. It waits for the copies of iteration `n`, issues the product and signals
+//!     `Release` with a commit.
 //!
-//! With two reusable slots on a target supporting early release, the tensor issuer also signals the last read
-//! of the left input in the two `Projection` slots. The copy issuer can then refill that input before `Release`.
-//! Replay sees these steps as `ReleaseLeft`, `WaitForLeft` and `DrainLeft`.
+//! All threads of a warp run its loop and its waits. Each step with an effect starts with an
+//! [election](Lowering::elected), which always picks the same thread:
+//!
+//! ```text
+//!               Copy Warp                                   Product Warp
+//!               ┌────────────────────────────┐              ┌─────────────────────────────┐
+//!   All Threads │ wait for `Release` of n-S  │◀──┐      ┌──▶│ wait for `Input` of n       │
+//!               ├───────── election ─────────┤   │      │   ├───────── election ──────────┤
+//!   One Thread  │ copy both tiles of n       │───┼──────┘   │ issue the product of n      │
+//!               └────────────────────────────┘   │          ├───────── election ──────────┤
+//!                                                └──────────│ commit, `Release` of n      │
+//!                                                           └─────────────────────────────┘
+//! ```
+//!
+//! One thread per warp could also run the loop while the other 31 go on to the next block barrier, and the warps could
+//! branch on the thread index instead of a [broadcast warp index](Lowering::warp). Both forms were slower on compute
+//! capability 10.0. The times suggest that a waiting thread resumes later if the rest of its warp waits elsewhere, and
+//! that the assembler has to see that a whole warp takes the same branch. NVIDIA documents neither. A ring with few
+//! slots waits for almost every transfer and product, so such a delay adds up.
+//!
+//! The election also holds the whole warp until its last thread has passed the wait. Without it, the barrier of a slot
+//! could complete twice while a slow thread still waits for the first time. That thread only knows the parity of the
+//! phase and could wait forever.
+//!
+//! With two reusable slots on a target supporting early release, the product warp also signals the last read of the
+//! left input in the two `Projection` slots. The copy warp can then refill that input before `Release`. It elects a
+//! thread for each input, since it waits between them. Replay sees these steps as `ReleaseLeft`, `WaitForLeft` and
+//! `DrainLeft`.
 //!
 //! The products of successive iterations need no wait between them because the tensor cores run them in order. A single
 //! commit and wait after the loop complete the accumulator. They replace the pair that the kernel stages in each
@@ -179,7 +204,9 @@ use crate::kernels::gpu::lowering::{
 };
 use crate::kernels::gpu::operations::GpuExtension;
 use crate::kernels::gpu::scheduling::single_block::{self, Guard, RowInputs, SingleBlockOrder, SingleBlockStep};
-use crate::kernels::gpu::synchronization::{ProductAction, ProductBarrier, ProductSynchronization, StoreAction};
+use crate::kernels::gpu::synchronization::{
+    ProductAction, ProductBarrier, ProductRole, ProductSynchronization, StoreAction,
+};
 use crate::kernels::gpu::tmem::{Accumulation, TmemOperation};
 use crate::kernels::gpu::{
     Error, Launch, LoopResources, MAXIMUM_COPY_GROUPS, Options, SPECIALIZED_THREADS, tensor_issuer,
@@ -1103,8 +1130,8 @@ impl ProductRing {
             return Err("the schedule assigns warps inside the loop");
         }
 
-        // One thread evaluates everything else for its copies. A block barrier in that code would deadlock, so each
-        // value must stay in a register.
+        // Only the warp that issues the copies evaluates everything else. A block barrier in that code would deadlock,
+        // so each value must stay in a register.
         let threads = launch.threads_per_block();
         let scalars =
             uniform_scalars(body, Some(counter), true, &HashSet::new(), &HashMap::new(), threads, choices.rows());
@@ -2304,7 +2331,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let schedule = run.step.schedule;
         let count = run.count;
         let participants =
-            if run.step.scaled.is_some() { Participants::TensorWarp } else { Participants::TensorIssuer };
+            if run.step.scaled.is_some() { Participants::ProductWarp } else { Participants::TensorIssuer };
         self.with_participants(block, participants, |this, block| {
             let zero = this.integer(block, 32, 0)?;
             let issues = schedule.issues();
@@ -2358,19 +2385,20 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     /// The emitted code runs in the following order:
     ///
-    ///   1. The copy issuer initializes the ring barriers. It is the first thread of the last warp before any
-    ///      store warpgroup. A block barrier publishes the ring and final completion barriers together.
-    ///   2. The copy issuer and the tensor issuer run separate loops over the same iterations. The copy issuer then
-    ///      drains the ring, i.e., it waits until the products of all slots finish, and invalidates the barriers.
-    ///      A second warpgroup, when present, stores the preceding result during these loops.
-    ///   3. The commit and the wait from the loop body run once. The commit tracks every earlier product of the tensor
-    ///      issuer. The block barrier of the wait publishes the sum and lets the block reuse the storage of the ring.
+    ///   1. The copy warp initializes the ring barriers. It is the last warp before any store warpgroup. A block
+    ///      barrier publishes the ring and final completion barriers together.
+    ///   2. The copy warp and the product warp run separate loops over the same iterations. The copy warp then drains
+    ///      the ring, i.e., it waits until the products of all slots finish, and invalidates the barriers. A second
+    ///      warpgroup, when present, stores the preceding result during these loops.
+    ///   3. The commit and the wait from the loop body run once. The product warp elects the thread that has issued
+    ///      every product for the commit. The block barrier of the wait publishes the sum and lets the block reuse the
+    ///      storage of the ring.
     ///
-    /// In a cluster, the copy issuer of each block transfers the part of its own block and credits the barrier of the
-    /// first block. The tensor issuer runs only there. The completion of each product arrives at both blocks.
+    /// In a cluster, the copy warp of each block transfers the part of its own block and credits the barrier of the
+    /// first block. The product warp runs only there. The completion of each product arrives at both blocks.
     ///
     /// On compute capability 10.7 with PTX 9.4, a two-stage ring can refill the left input as soon as the tensor
-    /// cores have read it. By then the tensor issuer has already acquired the previous input barrier, so the copier
+    /// cores have read it. By then the product warp has already acquired the previous input barrier, so the copy warp
     /// can charge it for both new transfers. The right input still waits for full completion. The next product waits
     /// for both transfers, and only the full completion signal releases the sum.
     ///
@@ -2430,14 +2458,11 @@ impl<'c, 't> Lowering<'c, 't> {
                 })
         };
 
-        // Thread zero can issue the products, so the copies need a different thread.
-        let threads = if self.deferred_store.is_some() { 128 } else { self.synchronization[0].participants().get() };
-        let copier = Participants::Thread(threads - 32);
-        self.with_participants(block, copier, |this, block| {
-            this.set_product_barriers(block, barriers, arrivals(), true)
+        self.with_participants(block, Participants::CopyWarp, |this, block| {
+            this.elected(block, |this, block| this.set_product_barriers(block, barriers, arrivals(), true))
         })?;
 
-        // The two issuers have fenced their own barriers. The ring reads fresh transfers from global memory,
+        // The two warps have fenced their own barriers. The ring reads fresh transfers from global memory,
         // so neither block needs to publish ordinary shared writes to its partner.
         let completion = self.shared_pointer(block, completion)?;
         self.set_transaction_barrier(block, completion)?;
@@ -2455,7 +2480,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let mut synchronization = ProductSynchronization::new(product, stages);
         let count = self.integer(block, 32, range.len() as u64)?;
         let mut windows = None;
-        self.with_participants(block, copier, |this, block| {
+        self.with_participants(block, Participants::CopyWarp, |this, block| {
             let mut values = this.region_values(block, plan, body, carries)?;
             let start = this.literal(block, DataType::I64, range.start as u64)?;
             this.product_iterations(block, count, &[], |this, block, iteration, _| {
@@ -2481,22 +2506,31 @@ impl<'c, 't> Lowering<'c, 't> {
 
                 let sources = this.ring_windows(block, plan, ring, body, &mut values, (counter, start), iteration)?;
                 let barrier = this.product_barrier(block, barriers, copy.barrier(), stages, iteration)?;
-                let barrier = this.expect_ring_inputs(block, barrier, expected)?;
-                for axis in 0..2 {
-                    if early && axis == 1 {
+
+                // One election covers both inputs unless the warp has to wait again before it refills the right one.
+                let groups: &[&[usize]] = if early { &[&[0], &[1]] } else { &[&[0, 1]] };
+                for &axes in groups {
+                    if axes[0] == 1 {
                         this.when(block, reused, |block| {
                             this.await_product(block, barriers, &mut synchronization, reuse, iteration)
                         })?;
                     }
-                    this.copy_ring_input(block, &sources, transfers, axis, slots, stages, iteration, barrier)?;
 
-                    // The slot counts as published once both transfers have been issued. Replay also needs the
-                    // position of the left transfer if that one runs ahead of the full release.
-                    if axis == 1 {
-                        synchronization.record(copy);
-                    } else if early {
-                        synchronization.record(ProductAction::CopyLeft);
-                    }
+                    this.elected(block, |this, block| {
+                        synchronization.record_election(ProductRole::Copy);
+                        if axes[0] == 0 {
+                            this.expect_ring_inputs(block, barrier, expected)?;
+                        }
+                        for &axis in axes {
+                            this.copy_ring_input(block, &sources, transfers, axis, slots, stages, iteration, barrier)?;
+                        }
+
+                        // The slot counts as published once both transfers have been issued. Replay also needs the
+                        // position of the left transfer if that one runs ahead of the full release.
+                        synchronization.record(if axes.contains(&1) { copy } else { ProductAction::CopyLeft });
+
+                        Ok(())
+                    })?;
                 }
 
                 windows = Some(sources);
@@ -2519,38 +2553,53 @@ impl<'c, 't> Lowering<'c, 't> {
                 Ok(Vec::new())
             })?;
 
-            this.set_product_barriers(block, barriers, arrivals(), false)
+            this.elected(block, |this, block| {
+                synchronization.record_election(ProductRole::Copy);
+                synchronization.record_effect(ProductRole::Copy);
+                this.set_product_barriers(block, barriers, arrivals(), false)
+            })
         })?;
 
-        self.with_participants(block, Participants::TensorIssuer, |this, block| {
+        self.with_participants(block, Participants::ProductWarp, |this, block| {
             this.product_iterations(block, count, &[], |this, block, iteration, _| {
                 this.await_product(block, barriers, &mut synchronization, ProductAction::WaitForInput, iteration)?;
                 this.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
 
-                let first = starts_sum.then_some(iteration);
-                this.record_store(StoreAction::Multiply);
-                this.accumulate_ring_product(block, transfers, slots, stages, iteration, destination, first)?;
-
-                if early {
-                    synchronization.record(ProductAction::Multiply);
-                    let action = ProductAction::ReleaseLeft;
-                    let (_, left) = this.product_site(block, barriers, &mut synchronization, action, iteration)?;
-                    if this.pair_rank.is_some() {
-                        let mask = this.pair_mask(block, 0b11)?;
-                        this.void_intrinsic(block, "llvm.nvvm.tcgen05.commit.smem.a.read.mc.cg2", &[left, mask])?;
-                    } else {
-                        this.void_intrinsic(block, "llvm.nvvm.tcgen05.commit.smem.a.read.cg1", &[left])?;
+                this.elected(block, |this, block| {
+                    synchronization.record_election(ProductRole::Product);
+                    let first = starts_sum.then_some(iteration);
+                    this.record_store(StoreAction::Multiply);
+                    this.accumulate_ring_product(block, transfers, slots, stages, iteration, destination, first)?;
+                    if early {
+                        synchronization.record(ProductAction::Multiply);
                     }
-                }
 
-                let step = this.add_offset(block, iteration, ProductAction::Accumulate.distance(stages))?;
-                let (_, release) =
-                    this.product_site(block, barriers, &mut synchronization, ProductAction::Accumulate, step)?;
-                if this.pair_rank.is_some() {
-                    this.commit_split_product(block, release, 0b11)?;
-                } else {
-                    this.commit_product(block, release)?;
-                }
+                    Ok(())
+                })?;
+
+                // The commits cover the product because every election of a warp picks the same thread. On compute
+                // capability 10.0, a single election for both made long products slower.
+                this.elected(block, |this, block| {
+                    if early {
+                        let action = ProductAction::ReleaseLeft;
+                        let (_, left) = this.product_site(block, barriers, &mut synchronization, action, iteration)?;
+                        if this.pair_rank.is_some() {
+                            let mask = this.pair_mask(block, 0b11)?;
+                            this.void_intrinsic(block, "llvm.nvvm.tcgen05.commit.smem.a.read.mc.cg2", &[left, mask])?;
+                        } else {
+                            this.void_intrinsic(block, "llvm.nvvm.tcgen05.commit.smem.a.read.cg1", &[left])?;
+                        }
+                    }
+
+                    let step = this.add_offset(block, iteration, ProductAction::Accumulate.distance(stages))?;
+                    let (_, release) =
+                        this.product_site(block, barriers, &mut synchronization, ProductAction::Accumulate, step)?;
+                    if this.pair_rank.is_some() {
+                        this.commit_split_product(block, release, 0b11)
+                    } else {
+                        this.commit_product(block, release)
+                    }
+                })?;
 
                 Ok(Vec::new())
             })?;
@@ -2573,7 +2622,7 @@ impl<'c, 't> Lowering<'c, 't> {
         )?;
 
         self.current_instruction = Some(commit);
-        self.tmem_commit(block, &token)?;
+        self.tmem_commit(block, &token, Participants::ProductWarp)?;
         self.current_instruction = Some(wait);
         self.tmem_wait(block, &token, plan.choices.barrier_tests())?;
         self.current_instruction = parent;
@@ -2598,7 +2647,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Evaluates the index arithmetic of the loop body for one iteration of a [`ProductRing`] and returns the windows
-    /// that the product reads. Only the copy issuer runs the emitted code.
+    /// that the product reads. The copy warp of a ring or the copy issuer of a stream runs the emitted code.
     ///
     /// # Parameters
     ///
@@ -2643,28 +2692,27 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Lets the input barrier of one iteration of a [`ProductRing`] expect the `expected` bytes from [`ring_bytes`].
     ///
-    /// All blocks credit the barrier of the first one. The function takes a pointer to `barrier` in the shared memory
-    /// of the calling block and returns a pointer to the barrier that the copies of this block must credit.
+    /// All blocks credit the barrier of the first one, which therefore expects the bytes of all of them. `barrier`
+    /// points to the barrier in the shared memory of the calling block. A single thread must run the emitted code.
     pub(super) fn expect_ring_inputs(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         barrier: KernelValue<'c, 't>,
         expected: usize,
-    ) -> Result<KernelValue<'c, 't>, Error> {
+    ) -> Result<(), Error> {
         let bytes = self.integer(block, 32, expected as u64)?;
         if let Some(rank) = self.pair_rank {
             let zero = self.index(block, 0)?;
             let first = append(block, arith::cmpi(rank, zero, IntegerComparisonPredicate::Equal, self.location)?)?;
-            self.when(block, first, |block| self.expect_transfer(block, barrier, bytes))?;
-            let leader = self.integer(block, 32, 0)?;
-            self.mapped_barrier(block, barrier, leader)
+            self.when(block, first, |block| self.expect_transfer(block, barrier, bytes))
         } else {
-            self.expect_transfer(block, barrier, bytes)?;
-            Ok(barrier)
+            self.expect_transfer(block, barrier, bytes)
         }
     }
 
-    /// Issues the copy of one input for one iteration of a [`ProductRing`]. Each block transfers its own part.
+    /// Issues the copy of one input for one iteration of a [`ProductRing`]. Each block transfers its own part and
+    /// credits the barrier of the first block. A single thread must run the emitted code after
+    /// [`Self::expect_ring_inputs`].
     ///
     /// # Parameters
     ///
@@ -2674,7 +2722,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `slots`: 32-bit shared addresses of the slots of both inputs.
     ///   - `stages`: Number of slots.
     ///   - `iteration`: Iteration that selects the slot, as a 32-bit integer.
-    ///   - `barrier`: Pointer from [`Self::expect_ring_inputs`].
+    ///   - `barrier`: Pointer to the input barrier of the iteration in the shared memory of the calling block.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn copy_ring_input(
         &self,
@@ -2692,11 +2740,19 @@ impl<'c, 't> Lowering<'c, 't> {
         let starts = self.matrix_origin(block, &window)?;
         let slot = self.product_slot(block, slots[axis], iteration, stages, matrix.bytes())?;
         let slot = self.shared_pointer_at(block, slot)?;
+        let barrier = if self.pair_rank.is_some() {
+            let leader = self.integer(block, 32, 0)?;
+            self.mapped_barrier(block, barrier, leader)?
+        } else {
+            barrier
+        };
+
         self.copy_matrix(block, matrix, &starts, slot, barrier, TmaLoad::Matrix(self.tmem_group()))
     }
 
-    /// Issues the product of one iteration of a [`ProductRing`] without a commit. Only the tensor issuer runs the
-    /// emitted code.
+    /// Issues the product of one iteration of a [`ProductRing`] without a commit. A single thread must run the emitted
+    /// code, and an election must have selected it (e.g., [`Lowering::elected`]). The assembler can then keep the
+    /// descriptors in uniform registers across all the instructions of one product.
     ///
     /// # Parameters
     ///
@@ -2728,20 +2784,13 @@ impl<'c, 't> Lowering<'c, 't> {
             Accumulate::Constant(true)
         };
 
-        // The issuer is lane zero of its warp. Make this explicit to the assembler so it can keep
-        // the descriptors in uniform registers across all the instructions of one product. No other
-        // lane reaches this branch, so the election must name only lane zero.
-        let mask = self.integer(block, 32, 1)?;
-        let elected = append(block, nvvm::elect_sync(&[mask], &[], &[], true, self.location)?)?;
-        self.when(block, elected, |block| {
-            self.tmem_accumulate_tiles(block, transfers, [left, right], destination, accumulate)
-        })
+        self.tmem_accumulate_tiles(block, transfers, [left, right], destination, accumulate)
     }
 
-    /// Waits for the last read of the left input of `iteration` and records `action`. The copy issuer acquires each
-    /// such signal once, either before refilling the slot with [`ProductAction::WaitForLeft`] or before invalidating
-    /// its barrier at the end of [`Self::product_ring`] with [`ProductAction::DrainLeft`]. Unlike
-    /// [`Self::await_product`], this function takes the iteration that issued the product instead of the current step.
+    /// Waits for the last read of the left input of `iteration` and records `action`. The copy warp acquires each such
+    /// signal once, either before refilling the slot with [`ProductAction::WaitForLeft`] or before invalidating its
+    /// barrier at the end of [`Self::product_ring`] with [`ProductAction::DrainLeft`]. Unlike [`Self::await_product`],
+    /// this function takes the iteration that issued the product instead of the current step.
     fn await_left_read(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -2760,8 +2809,8 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Waits for the barrier that `action` acquires in a [`ProductRing`] and records the wait. The other parameters are
     /// those of [`Self::product_site`].
     ///
-    /// In a cluster, both blocks credit the inputs to the barrier of the first block, so the tensor issuer needs a wait
-    /// with cluster scope. The copy issuers wait for the completion signals that reach their own blocks.
+    /// In a cluster, both blocks credit the inputs to the barrier of the first block, so the product warp needs a wait
+    /// with cluster scope. The copy warps wait for the completion signals that reach their own blocks.
     fn await_product(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -4544,15 +4593,16 @@ pub(super) mod tests {
     fn test_lowering_product_ring() {
         let target = |minor| Target::new(10, minor).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
         let native = target(7).with_ptx_version(9, 4);
-        for (blocks, stages, start, target, early) in [
-            (1, 2, 0, &ring_target(), false),
-            (1, 2, 1, &native, true),
-            (1, 3, 2, &native, false),
-            (2, 2, 2, &native, true),
-            (2, 2, 1, &target(7), false),
-            (2, 2, 0, &target(3).with_ptx_version(9, 4), false),
-            (2, 3, 1, &ring_target(), false),
-            (2, 3, 0, &ring_target(), false),
+        for (blocks, threads, stages, start, target, early) in [
+            (1, 128, 2, 0, &ring_target(), false),
+            (1, 128, 2, 1, &native, true),
+            (1, 128, 3, 2, &native, false),
+            (1, 192, 3, 2, &ring_target(), false),
+            (2, 128, 2, 2, &native, true),
+            (2, 128, 2, 1, &target(7), false),
+            (2, 128, 2, 0, &target(3).with_ptx_version(9, 4), false),
+            (2, 128, 3, 1, &ring_target(), false),
+            (2, 128, 3, 0, &ring_target(), false),
         ] {
             // The ring starts a sum either by testing the counter or by absorbing the product before the loop.
             // If that product does not immediately precede the first tile in the loop, the ring only adds to it.
@@ -4576,17 +4626,19 @@ pub(super) mod tests {
                 Ok(())
             });
             let kernel = definition.verify().unwrap();
-            let options = Options::default().with_launch(ring_launch(blocks)).with_tma(true);
+            let launch = Launch::new(threads).unwrap().with_blocks_per_cluster(blocks as u32).unwrap();
+            let options = Options::default().with_launch(launch).with_tma(true);
             let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
             let context = Context::new();
             let module = Compiler.module(&context, &kernel, target, &options, &schedule).unwrap();
 
-            // Only lane zero reaches the election. Naming another lane would make the instruction undefined.
-            let [election] = named_operations(&module, "nvvm.elect.sync");
-            assert_eq!(integer_constant(election.operand_value(0).unwrap()), 1);
+            // A block of 192 threads has separate warps for the products and the copies. The others issue the products
+            // from the first of their computation warps and the copies from the last one.
+            let [issuer, copier] = if threads == 192 { [128, 160] } else { [0, 96] };
 
-            // The barriers of the ring follow its tiles and the two slots of the final store. The completion barrier of
-            // the explicit wait comes next at a multiple of 16 bytes.
+            // The barriers of the ring follow its tiles and the two slots of the final store, which a block of 192
+            // threads does not have. The completion barrier of the explicit wait comes next at a multiple of 16 bytes.
+            let store_slots = if threads == 192 { 0 } else { 2 };
             let bytes = 128 * 64 * size_of::<bf16>();
             let mask = (1 << blocks) - 1;
             let token = ProductBarrier::count(stages) + 1;
@@ -4613,8 +4665,9 @@ pub(super) mod tests {
                 .take_while(|operation| operation.name().as_str() != Ok("nvvm.tcgen05.ld"))
                 .collect::<Vec<_>>();
             let slots = (0..32).collect::<Vec<_>>();
-            for (rank, index) in (0..blocks).flat_map(|rank| [0, 32, 96, 97].map(|index| (rank, index))) {
-                let sites = thread_sites(body, &ring, rank, index, (2 * stages + 2) * bytes, &slots, None);
+            let indices = [0, 32, issuer, issuer + 1, copier, copier + 1];
+            for (rank, index) in (0..blocks).flat_map(|rank| indices.map(|index| (rank, index))) {
+                let sites = thread_sites(body, &ring, rank, index, (2 * stages + store_slots) * bytes, &slots, None);
 
                 // Every step between two block barriers starts by acquiring earlier products, and by joining the peer
                 // unless the step follows a wait for a product. The initialization follows the wait for the product
@@ -4625,9 +4678,13 @@ pub(super) mod tests {
                 let mut initialization =
                     if starts_sum { join("nvvm.cluster.arrive") } else { vec![Site::Fence(Tcgen05FenceKind::After)] };
 
+                // All threads of an issuing warp follow its waits, but only the first one has the other effects.
+                if index >= copier {
+                    initialization.push(Site::Elect);
+                }
                 let barriers = match index {
                     0 => vec![(token, 1)],
-                    96 => ring_barriers.iter().map(|&barrier| (barrier, 1)).collect(),
+                    index if index == copier => ring_barriers.iter().map(|&barrier| (barrier, 1)).collect(),
                     _ => Vec::new(),
                 };
                 if !barriers.is_empty() {
@@ -4647,24 +4704,33 @@ pub(super) mod tests {
                     parity: generation % 2,
                     cluster,
                 };
-                if index == 96 {
+                let elected = index % 32 == 0;
+                if index >= copier {
                     for iteration in 0..iterations {
                         if iteration >= stages {
                             let barrier = if early { left(iteration) } else { release(iteration) };
                             products.push(wait(barrier, iteration / stages - 1, false));
                         }
+                        products.push(Site::Elect);
 
                         // Both blocks credit the barrier of the first one, which expects the bytes of both.
                         let barrier = [0, input(iteration)];
-                        if rank == 0 {
+                        if elected && rank == 0 {
                             products.push(Site::Expect { barrier, bytes: 2 * blocks * bytes });
                         }
                         let [rows, columns] = inputs(iteration);
-                        products.push(Site::Copy { barrier, destination: rows });
-                        if early && iteration >= stages {
-                            products.push(wait(release(iteration), iteration / stages - 1, false));
+                        if elected {
+                            products.push(Site::Copy { barrier, destination: rows });
                         }
-                        products.push(Site::Copy { barrier, destination: columns });
+                        if early {
+                            if iteration >= stages {
+                                products.push(wait(release(iteration), iteration / stages - 1, false));
+                            }
+                            products.push(Site::Elect);
+                        }
+                        if elected {
+                            products.push(Site::Copy { barrier, destination: columns });
+                        }
                     }
                     for iteration in iterations - stages..iterations {
                         if early {
@@ -4672,23 +4738,37 @@ pub(super) mod tests {
                         }
                         products.push(wait(release(iteration), iteration / stages, false));
                     }
-                    products.extend(ring_barriers.iter().map(|&barrier| Site::Retire { barrier: [rank, barrier] }));
+                    products.push(Site::Elect);
+                    if elected {
+                        products.extend(ring_barriers.iter().map(|&barrier| Site::Retire { barrier: [rank, barrier] }));
+                    }
                 }
-                if index == 0 {
-                    if rank == 0 {
-                        for iteration in 0..iterations {
-                            products.extend([
-                                wait(input(iteration), iteration / stages, blocks == 2),
-                                Site::Fence(Tcgen05FenceKind::After),
-                                Site::Product { inputs: inputs(iteration), column: 0 },
-                            ]);
+                if (issuer..issuer + 32).contains(&index) && rank == 0 {
+                    for iteration in 0..iterations {
+                        products.extend([
+                            wait(input(iteration), iteration / stages, blocks == 2),
+                            Site::Fence(Tcgen05FenceKind::After),
+                            Site::Elect,
+                        ]);
+                        if elected {
+                            products.push(Site::Product { inputs: inputs(iteration), column: 0 });
+                        }
+                        products.push(Site::Elect);
+                        if elected {
                             if early {
                                 products.push(Site::ReadLeft { barrier: [0, left(iteration)], mask });
                             }
                             products.push(Site::Commit { barrier: [0, release(iteration)], mask });
                         }
+                    }
+
+                    // The final commit only covers the products if the same thread issues it.
+                    products.push(Site::Elect);
+                    if elected {
                         products.push(Site::Commit { barrier: [0, token], mask });
                     }
+                }
+                if index == issuer {
                     products.extend([
                         wait(token, 0, false),
                         Site::Retire { barrier: [rank, token] },
@@ -4725,7 +4805,10 @@ pub(super) mod tests {
                     comparison.integer_attribute("predicate").unwrap().signless_value(),
                     IntegerComparisonPredicate::NotEqual as i64,
                 );
-                let iteration = comparison.parent_block().unwrap().unwrap().argument(0).unwrap().as_ref();
+
+                // The election encloses the product in the body of the loop.
+                let election = comparison.parent_operation().unwrap().unwrap();
+                let iteration = election.parent_block().unwrap().unwrap().argument(0).unwrap().as_ref();
                 assert_eq!(comparison.operand_value(0).unwrap(), iteration);
                 assert_eq!(integer_constant(comparison.operand_value(1).unwrap()), 0);
             } else {

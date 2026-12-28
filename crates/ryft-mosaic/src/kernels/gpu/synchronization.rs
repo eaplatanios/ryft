@@ -54,12 +54,12 @@
 //! orders those reads before an overwrite or release. Lowering emits the proxy, load and store fences.
 //!
 //! With 128 threads, thread zero issues tensor memory products. In a specialized CTA of 192 threads, thread 128 issues
-//! them and the last warp copies the next tiles of a pipelined loop. Each tile stays reserved until its producer waits
-//! and the CTA publishes the copy. Reuse also requires a barrier after the last reader, including a product that reads
-//! the tile directly. With 256 threads the first 128 run the product ring. The second warpgroup reads the preceding
-//! result from one half of the allocation while the next product writes to the other half. CTA replay checks the
-//! logical load, which precedes the next product. A separate replay of the deferred store checks when the physical load
-//! reads each half.
+//! them and the last warp copies the next tiles of a pipelined loop. If a warp elects its issuer, these threads
+//! represent the elected one in the replay. Each tile stays reserved until its producer waits and the CTA publishes the
+//! copy. Reuse also requires a barrier after the last reader, including a product that reads the tile directly. With
+//! 256 threads the first 128 run the product ring. The second warpgroup reads the preceding result from one half of the
+//! allocation while the next product writes to the other half. CTA replay checks the logical load, which precedes the
+//! next product. A separate replay of the deferred store checks when the physical load reads each half.
 //!
 //! The compiler's private pipeline for dependent products uses per-slot publication between warps. Replay checks
 //! physical column ranges and the generation of each handoff for every possible tail of the copy ring.
@@ -3008,6 +3008,16 @@ impl ProductAction {
     }
 }
 
+/// Issuing warp of a ring of explicit products.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum ProductRole {
+    /// The warp that issues the copies, waits for the last products and invalidates the barriers.
+    Copy,
+
+    /// The warp that issues the products.
+    Product,
+}
+
 /// A private product pipeline has a fixed set of participants. Record each role once, then replay enough iterations to
 /// cover all slot and parity combinations. Explicit tensor memory operations retain the ordinary CTA publication rules.
 /// A ring of explicit products replaces only the copies and waits within its loop, so it has no computation warps.
@@ -3025,14 +3035,28 @@ pub(super) struct ProductSynchronization {
     products: Vec<ProductAction>,
 
     /// Initialization, row updates and final drain in the order shared by all computation warps. A ring of explicit
-    /// products only has the final waits, which its copy issuer performs.
+    /// products only has the final waits, which its copy warp performs.
     rows: Vec<ProductAction>,
+
+    /// Whether each [`ProductRole`] of a ring has waited since its last election.
+    waited: [bool; 2],
+
+    /// Whether a role had an effect after a wait without an election in between.
+    unelected: bool,
 }
 
 impl ProductSynchronization {
     /// Starts an empty record for one loop with `stages` input slots.
     pub(super) fn new(instruction: InstructionId, stages: usize) -> Self {
-        Self { instruction, stages, copies: Vec::new(), products: Vec::new(), rows: Vec::new() }
+        Self {
+            instruction,
+            stages,
+            copies: Vec::new(),
+            products: Vec::new(),
+            rows: Vec::new(),
+            waited: [false; 2],
+            unelected: false,
+        }
     }
 
     /// Returns the number of slots in the input ring.
@@ -3082,11 +3106,11 @@ impl ProductSynchronization {
 
     /// The three role bodies may be emitted in any order. Preserve the order of each role's actual sites.
     pub(super) fn record(&mut self, action: ProductAction) {
-        match action {
+        let (role, actions) = match action {
             ProductAction::WaitForReuse
             | ProductAction::WaitForLeft
             | ProductAction::CopyLeft
-            | ProductAction::Copy { .. } => self.copies.push(action),
+            | ProductAction::Copy { .. } => (ProductRole::Copy, &mut self.copies),
             ProductAction::WaitForInitial
             | ProductAction::WaitForInput
             | ProductAction::Project
@@ -3094,15 +3118,40 @@ impl ProductSynchronization {
             | ProductAction::Release
             | ProductAction::Multiply
             | ProductAction::ReleaseLeft
-            | ProductAction::Accumulate => self.products.push(action),
+            | ProductAction::Accumulate => (ProductRole::Product, &mut self.products),
             ProductAction::Initialize { .. }
             | ProductAction::WaitForProjection
             | ProductAction::WaitForData
             | ProductAction::WaitForPrevious { .. }
             | ProductAction::Publish { .. }
             | ProductAction::DrainLeft
-            | ProductAction::Drain => self.rows.push(action),
+            | ProductAction::Drain => (ProductRole::Copy, &mut self.rows),
+        };
+
+        // Only a ring checks elections. There the copy warp performs the final waits, so `rows` counts as its role.
+        actions.push(action);
+        if action.is_wait() {
+            self.waited[role as usize] = true;
+        } else {
+            self.record_effect(role);
         }
+    }
+
+    /// Records that the warp with this role in a ring elects a thread, which all its threads must reach first.
+    ///
+    /// In a ring of explicit products, every thread of an issuing warp waits, but only the elected one has an effect on
+    /// the barriers. All threads must have passed a wait before that effect, because the barrier can then complete
+    /// another phase. A slower thread could not tell that phase from the one it waits for. The other product loops need
+    /// no record. Their issuers are single threads, or a warp that meets at a barrier after it packs block-scaled
+    /// inputs.
+    pub(super) fn record_election(&mut self, role: ProductRole) {
+        self.waited[role as usize] = false;
+    }
+
+    /// Records an effect of the elected thread on the barriers of a ring. [`Self::record`] does this for every action
+    /// that is not a wait, so only the invalidation of the barriers needs a separate call.
+    pub(super) fn record_effect(&mut self, role: ProductRole) {
+        self.unelected |= self.waited[role as usize];
     }
 
     /// Check the order of the emitted sites within each role, then replay their handoffs with a full copy ring.
@@ -3334,10 +3383,19 @@ impl ProductSynchronization {
     }
 
     /// Replays a ring of explicit products, which read the input slots without any help from computation warps. The
-    /// copy issuer waits for each accumulation exactly once, either before it refills the slot or in the final drain.
-    /// With an `early` release, it also waits exactly once for the last read of each left-hand side input.
+    /// copy warp waits for each accumulation exactly once, either before it refills the slot or in the final drain.
+    /// With an `early` release, it also waits exactly once for the last read of each left-hand side input. Each issuing
+    /// warp must [elect](Self::record_election) a thread between its waits and its next effect, so that the replay can
+    /// treat the warp as one thread.
     fn simulate_explicit(&self, copy: ProductAction, early: bool) -> Result<(), SynchronizationError> {
         let instruction = self.instruction;
+        if self.unelected {
+            return Err(SynchronizationError::Barrier {
+                instruction,
+                reason: "requires an election between the waits of a warp and its next effect",
+            });
+        }
+
         if early
             && self.products
                 != [
@@ -7309,10 +7367,42 @@ mod tests {
             let mut ring = ProductSynchronization::new(instruction(1), stages);
             for &action in actions {
                 ring.record(action);
+                ring.record_election(ProductRole::Copy);
+                ring.record_election(ProductRole::Product);
             }
             ring.simulate()
         };
         let barrier = |reason| Err(SynchronizationError::Barrier { instruction: instruction(1), reason });
+        let unelected = barrier("requires an election between the waits of a warp and its next effect");
+
+        // Without one of the elections, a slow thread of the issuing warp could still wait while the elected thread
+        // signals or invalidates the barriers. The actions are in the order of emission, so an election of the product
+        // warp follows the last wait of the copy warp.
+        for missing in [reuse, drain, input] {
+            let mut ring = ProductSynchronization::new(instruction(1), 2);
+            for action in [reuse, copy, drain, input, accumulate] {
+                ring.record(action);
+                if action.is_wait() && action != missing {
+                    ring.record_election(if action == input { ProductRole::Product } else { ProductRole::Copy });
+                }
+                if action == drain {
+                    ring.record_effect(ProductRole::Copy);
+                }
+            }
+            assert_eq!(ring.simulate(), unelected);
+        }
+
+        // An election of one warp does not hold the threads of the other one.
+        let mut ring = ProductSynchronization::new(instruction(1), 2);
+        ring.record(reuse);
+        ring.record_election(ProductRole::Product);
+        for action in [copy, drain, input] {
+            ring.record(action);
+        }
+        ring.record_election(ProductRole::Copy);
+        ring.record_election(ProductRole::Product);
+        ring.record(accumulate);
+        assert_eq!(ring.simulate(), unelected);
 
         for stages in 2..=8 {
             assert_eq!(run(stages, &[reuse, copy, input, accumulate, drain]), Ok(()));
@@ -7364,6 +7454,8 @@ mod tests {
             let mut ring = ProductSynchronization::new(instruction(1), stages);
             for &action in [copies, products, drains].into_iter().flatten() {
                 ring.record(action);
+                ring.record_election(ProductRole::Copy);
+                ring.record_election(ProductRole::Product);
             }
             ring.simulate()
         };
@@ -7373,6 +7465,24 @@ mod tests {
         let products = [input, multiply, release, accumulate];
         let drains = [drain_left, drain];
         assert_eq!(run(2, &copies, &products, &drains), Ok(()));
+
+        // The copy warp waits again before it refills the right input, which takes a second election.
+        for missing in [left, reuse, input, drain] {
+            let mut ring = ProductSynchronization::new(instruction(1), 2);
+            for action in copies.into_iter().chain(drains).chain(products) {
+                ring.record(action);
+                if action.is_wait() && ![missing, drain_left].contains(&action) {
+                    ring.record_election(if action == input { ProductRole::Product } else { ProductRole::Copy });
+                }
+                if action == drain {
+                    ring.record_effect(ProductRole::Copy);
+                }
+            }
+            assert_eq!(
+                ring.simulate(),
+                barrier("requires an election between the waits of a warp and its next effect"),
+            );
+        }
 
         // The left copy overwrites an input that the product still reads, or the right copy does.
         for copies in [
