@@ -1,21 +1,19 @@
-//! Encode independent documents into one flat buffer. See [`BatchTokenEncoder`].
-
 use std::collections::TryReserveError;
+
 #[cfg(feature = "parallel")]
 use std::num::NonZeroUsize;
 #[cfg(feature = "parallel")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use thiserror::Error;
+
 #[cfg(feature = "parallel")]
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 #[cfg(feature = "parallel")]
 use rayon::{ThreadPool, ThreadPoolBuilder};
-use thiserror::Error;
 
 use crate::Alignment;
 use crate::tokenizers::{Bytes, SpecialTokenEncoding, TokenId, Tokenizer, TokenizerError, Tokens};
-
-// TODO(eaplatanios): Review this module.
 
 /// Failure to encode a batch. A document error identifies the first failing document in input order, indexed from
 /// zero. A failed call returns no partial output.
@@ -33,6 +31,8 @@ pub enum BatchEncodingError {
 
 /// Token identifiers of independent documents in input order. The offsets delimit each document in [`Self::tokens`].
 ///
+/// For example:
+///
 /// ```text
 /// Documents     "abc"     ""    "d"
 /// Tokens      | 12  34 |     |  56  |
@@ -49,12 +49,14 @@ pub struct TokenBatch {
 
 impl TokenBatch {
     /// Returns the concatenated token identifiers.
+    #[inline]
     pub fn tokens(&self) -> &[TokenId] {
         &self.tokens
     }
 
     /// Returns one more offset than there are documents, starting at zero and ending at the token count.
     /// Consecutive equal offsets delimit an empty output. An empty batch has offsets `[0]`.
+    #[inline]
     pub fn offsets(&self) -> &[usize] {
         &self.offsets
     }
@@ -67,13 +69,12 @@ impl TokenBatch {
     }
 }
 
-/// Encodes documents independently with a borrowed [`Tokenizer`]. Use [`Tokenizer::encoder`] when the inputs are
-/// chunks of one document. For example, a stream can merge `foot` and `ball` into one token. A batch always keeps
-/// them separate.
+/// Encodes documents independently with a borrowed [`Tokenizer`]. Use [`Tokenizer::encoder`] when the inputs are chunks
+/// of one document. For example, a stream can merge `foot` and `ball` into one token. A batch always keeps them
+/// separate.
 ///
 /// ```rust
-/// use ryft_sequences::{BatchTokenEncoder, BytePairEncodingTokenizer, SpecialTokenEncoding};
-///
+/// # use ryft_sequences::{BatchTokenEncoder, BytePairEncodingTokenizer, SpecialTokenEncoding};
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let mut ranks = (0..=u8::MAX).map(|byte| vec![byte]).collect::<Vec<_>>();
 /// ranks.extend([b"foot".to_vec(), b"ball".to_vec(), b"football".to_vec()]);
@@ -97,6 +98,7 @@ pub struct BatchTokenEncoder<'t, T: ?Sized> {
 
 impl<'t, T: Tokenizer + ?Sized> BatchTokenEncoder<'t, T> {
     /// Creates a serial encoder. Use this when the caller already distributes work across threads.
+    #[inline]
     pub fn new(tokenizer: &'t T) -> Self {
         Self { tokenizer }
     }
@@ -113,6 +115,7 @@ impl<'t, T: Tokenizer + ?Sized> BatchTokenEncoder<'t, T> {
     }
 
     /// Calls [`Tokenizer::encode`] once per document, stopping at the first error.
+    #[inline]
     pub fn encode(
         &self,
         documents: &[impl AsRef<str>],
@@ -124,6 +127,7 @@ impl<'t, T: Tokenizer + ?Sized> BatchTokenEncoder<'t, T> {
 
     /// Returns the batch and one alignment per document. Byte and token positions in each alignment start at zero.
     /// Add `batch.offsets()[i]` to a local token position in document `i` to find it in the flat buffer.
+    #[inline]
     pub fn encode_with_alignment(
         &self,
         documents: &[impl AsRef<str>],
@@ -154,6 +158,7 @@ pub struct ParallelBatchTokenEncoder<'t, T: ?Sized> {
 #[cfg(feature = "parallel")]
 impl<T: Tokenizer + ?Sized> ParallelBatchTokenEncoder<'_, T> {
     /// Encodes independent documents as in [`BatchTokenEncoder::encode`].
+    #[inline]
     pub fn encode(
         &self,
         documents: &[impl AsRef<str> + Sync],
@@ -164,6 +169,7 @@ impl<T: Tokenizer + ?Sized> ParallelBatchTokenEncoder<'_, T> {
     }
 
     /// Returns the tokens and document-local alignments as in [`BatchTokenEncoder::encode_with_alignment`].
+    #[inline]
     pub fn encode_with_alignment(
         &self,
         documents: &[impl AsRef<str> + Sync],
@@ -172,8 +178,8 @@ impl<T: Tokenizer + ?Sized> ParallelBatchTokenEncoder<'_, T> {
         self.run(documents, |text| Ok(self.tokenizer.encode_with_alignment(text, special_tokens)?.into_parts()))
     }
 
-    /// Schedules contiguous groups by byte count. The largest document must run on one worker, so only count
-    /// the remaining bytes when estimating whether there is enough work to distribute.
+    /// Schedules contiguous groups by byte count. The largest document must run on one worker, so only count the
+    /// remaining bytes when estimating whether there is enough work to distribute.
     fn run<A: Send>(
         &self,
         documents: &[impl AsRef<str> + Sync],
@@ -192,8 +198,8 @@ impl<T: Tokenizer + ?Sized> ParallelBatchTokenEncoder<'_, T> {
             return encode_documents(documents, encode);
         }
 
-        // Aim for four groups per worker so idle workers can pick up extra groups. Give even empty documents a
-        // weight for per-call overhead. Keep groups large enough to amortize scheduling.
+        // Aim for four groups per worker so idle workers can pick up extra groups. Give even empty documents a weight
+        // for per-call overhead. Keep groups large enough to amortize scheduling.
         let weight = total.saturating_add(documents.len().saturating_mul(128));
         let target = weight.div_ceil(4 * workers).max(16 * 1024);
         let mut groups = Vec::new();
@@ -207,15 +213,17 @@ impl<T: Tokenizer + ?Sized> ParallelBatchTokenEncoder<'_, T> {
                 size = 0;
             }
         }
+
         if start < documents.len() {
             groups.push(start..documents.len());
         }
+
         if groups.len() == 1 {
             return encode_documents(documents, encode);
         }
 
-        // Only the cutoff is shared. A stale read can do extra work but cannot skip an earlier failure. Collect
-        // groups in input order so packing always encounters the earliest error before any canceled document.
+        // Only the cutoff is shared. A stale read can do extra work but cannot skip an earlier failure. Collect groups
+        // in input order so packing always encounters the earliest error before any canceled document.
         let first_error = AtomicUsize::new(documents.len());
         let results = self.pool.install(|| {
             groups
@@ -242,6 +250,7 @@ impl<T: Tokenizer + ?Sized> ParallelBatchTokenEncoder<'_, T> {
                 })
                 .collect::<Result<Vec<_>, TryReserveError>>()
         })?;
+
         pack(documents.len(), results.into_iter().flatten())
     }
 }
@@ -265,6 +274,7 @@ fn pack<A>(
     let mut tokens = Vec::new();
     let mut offsets = vec![0];
     let mut alignments = Vec::new();
+
     offsets.try_reserve_exact(count)?;
     alignments.try_reserve_exact(count)?;
 
@@ -286,6 +296,7 @@ fn pack<A>(
 #[cfg(test)]
 mod tests {
     use std::slice::from_ref;
+
     #[cfg(feature = "parallel")]
     use std::thread::scope;
 
@@ -293,6 +304,7 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use pretty_assertions::assert_eq;
     use serde_json::json;
+
     #[cfg(feature = "parallel")]
     use serde_json::to_vec;
 

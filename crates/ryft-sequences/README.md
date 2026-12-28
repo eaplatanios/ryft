@@ -146,6 +146,11 @@ reuse it across inputs to share its vocabulary, merge tables and encoding cache.
 normalize text to [NFC](https://unicode.org/reports/tr15/), so decoding returns `é` as one character even if the input
 spelled it as `e` and a combining accent. Alignments still refer to the bytes of the input.
 
+For Unicode models such as Gemma, the tokenizer uses the merge rules to find spaces where it can start an independent
+piece. It encodes the pieces together so that the encoder can reuse them across documents. If whole passages repeat,
+`tokenizer.with_segment_cache(8 * 1024 * 1024)` also keeps up to 8 MiB of text and token identifiers. Clones share
+this cache. It is disabled by default because it retains input text and adds work when each passage appears only once.
+
 Use `TekkenTokenizer::from_file` for a `tekken.json` that assigns a rank to each ordinary byte string. Both loaders
 return `TokenizerError::Serialization` if the file is malformed or requires an unsupported feature, such as dropout in
 a `tokenizer.json`.

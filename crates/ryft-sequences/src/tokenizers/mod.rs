@@ -113,7 +113,7 @@
 //! belong to a single part. To keep the parts apart, label them in an [`AnnotatedText`] and encode it with a
 //! [`SplitTokenEncoder`], whose documentation has an example that follows the labels from the text to the tokens.
 
-pub mod batch;
+pub mod batching;
 pub mod byte_pair_encoding;
 pub mod hugging_face;
 pub mod tekken;
@@ -123,13 +123,13 @@ mod decoding;
 mod matching;
 mod normalization;
 
-pub use batch::{BatchEncodingError, BatchTokenEncoder, TokenBatch};
+pub use batching::{BatchEncodingError, BatchTokenEncoder, TokenBatch};
 pub use byte_pair_encoding::{BytePairEncodingError, BytePairEncodingTokenizer};
 pub use hugging_face::HuggingFaceTokenizer;
 pub use tekken::TekkenTokenizer;
 
 #[cfg(feature = "parallel")]
-pub use batch::ParallelBatchTokenEncoder;
+pub use batching::ParallelBatchTokenEncoder;
 
 use std::str::from_utf8;
 use std::sync::Arc;

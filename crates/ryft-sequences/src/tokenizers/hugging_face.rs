@@ -1,5 +1,6 @@
 //! Encode and decode text with the byte pair encoding rules that [`HuggingFaceTokenizer`] reads from `tokenizer.json`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter, Result as FormattingResult};
 use std::fs::read_to_string;
@@ -8,8 +9,10 @@ use std::panic::catch_unwind;
 use std::path::Path;
 use std::slice::from_ref;
 use std::str::from_utf8;
+use std::sync::{Arc, Mutex};
 
 use bitcannon::regexes::{CL100K, GPT2, KIMI_K2, O200K, TEKKEN};
+use lru::LruCache;
 use serde_json::{Map, Value, from_str, json};
 use tk_convert::canonicalize_value;
 use tokenizers::{EncodeOptions, Token, Tokenizer as Encoder, from_json as load_encoder};
@@ -45,6 +48,11 @@ use crate::{AlignmentBuilder, Processed, StreamingProcessor};
 ///   - Unicode BPE replaces each space with a single character and falls back to the UTF-8 bytes of characters outside
 ///     the vocabulary. Decoding replaces the marker with a space before `ByteFallback` and `Fuse`, so the marker itself
 ///     need not round trip. An invalid run of fallback tokens decodes to one `U+FFFD` per byte.
+///
+/// With Unicode BPE, the tokenizer can encode parts of a segment together as independent pieces. It starts a new
+/// piece at a space only when the model's merge rules guarantee that no token can cross that boundary. This lets
+/// the encoder reuse pieces across documents. For inputs that repeat entire segments, [`Self::with_segment_cache`]
+/// can also reuse the identifiers of those segments.
 ///
 /// [`Tokenizer::encoder`] holds back text that can still become an added token. With a `ByteLevel` alphabet, it also
 /// holds back the last piece. It holds back all ordinary text up to the next added token if there is no `Split` step,
@@ -92,6 +100,12 @@ pub struct HuggingFaceTokenizer {
     /// Last character of the first token and first character of the second token for every merge of a Unicode BPE. No
     /// token contains both characters of any other pair of neighbors in the text.
     merged_characters: HashSet<(char, char)>,
+
+    /// Independent pieces that the encoder can process together for a Unicode model.
+    unicode_splitter: Option<UnicodeSplitter>,
+
+    /// Optional exact text and token identifier cache shared by clones.
+    segment_cache: Option<Arc<Mutex<SegmentCache>>>,
 
     /// First pass matcher for added tokens with `normalized: false`, including special tokens.
     unnormalized_matcher: Option<LiteralTokenMatcher>,
@@ -227,6 +241,23 @@ impl HuggingFaceTokenizer {
         Ok(self)
     }
 
+    /// Returns this tokenizer with a new cache for repeated segments of text. The cache is disabled by default.
+    /// Set `maximum_bytes` to zero to disable it again.
+    ///
+    /// Added tokens separate the input into segments of ordinary text. If none match, the whole input is one
+    /// segment. The cache stores completed segments of at least 256 bytes and their token identifiers. A stream
+    /// can reuse a segment once an added token or the end of the stream closes it. The cache skips entries larger than
+    /// `maximum_bytes` and evicts the least recently used entries to keep the total size of the text and identifiers
+    /// within this limit. The limit excludes bookkeeping and the underlying encoder's own caches.
+    ///
+    /// Clones share the cache. Enabling it retains input text until eviction or until the last clone drops the cache.
+    /// Leave it disabled for sensitive inputs or when processing documents only once.
+    #[must_use]
+    pub fn with_segment_cache(mut self, maximum_bytes: usize) -> Self {
+        self.segment_cache = (maximum_bytes > 0).then(|| Arc::new(Mutex::new(SegmentCache::new(maximum_bytes))));
+        self
+    }
+
     /// Returns the special token that the `TemplateProcessing` post-processor of the tokenizer prepends to a complete
     /// input, such as a standalone prompt, or [`None`] if it prepends none. [`Tokenizer::encode`] never adds this token
     /// itself. Do not insert it again before text that already spells it if you encode that text with
@@ -302,6 +333,11 @@ impl HuggingFaceTokenizer {
             })
             .collect();
 
+        let unicode_splitter = match alphabet {
+            Alphabet::ByteLevel { .. } => None,
+            Alphabet::Unicode(marker) => UnicodeSplitter::new(&mut definition, marker, &entries, &merged_characters),
+        };
+
         let (encoder, encoder_vocabulary) = alphabet.encoder(definition, &mut vocabulary, &mut entries)?;
         let mut ascii_symbols = [false; 128];
         if let Alphabet::Unicode(marker) = alphabet {
@@ -330,6 +366,8 @@ impl HuggingFaceTokenizer {
             encoder_vocabulary,
             ascii_symbols,
             merged_characters,
+            unicode_splitter,
+            segment_cache: None,
             unnormalized_matcher: LiteralTokenMatcher::new(&unnormalized, "added_tokens")?,
             literal_matcher: LiteralTokenMatcher::new(&literal, "added_tokens")?,
             normalized_matcher: LiteralTokenMatcher::new(&normalized, "added_tokens")?,
@@ -416,6 +454,51 @@ impl HuggingFaceTokenizer {
             _ => NormalizedText::unchanged(segment),
         };
 
+        let origin_count = origins.as_deref().map_or(0, Vec::len);
+
+        // Small segments already benefit from the encoder's own cache. Skip the shared lock for those and never
+        // reuse a complete encoding while the next chunk can still change the result.
+        let cache = self.segment_cache.as_ref().filter(|_| finish && segment.len() >= 256);
+
+        // Share the cached identifiers so the lock covers only the lookup. Compute origins at the current offset
+        // even on a hit, as the same text can follow different added tokens.
+        let cached = cache.and_then(|cache| cache.lock().expect("segment cache lock poisoned").get(segment));
+        let encoded_length = if let Some(ids) = cached {
+            tokens.extend_from_slice(&ids);
+            if let Some(origins) = origins.as_deref_mut() {
+                self.record_origins(normalized.text(), offset, &ids, origins)?;
+            }
+            normalized.text().len()
+        } else {
+            let start = tokens.len();
+            let length = self.encode_normalized(&normalized, offset, finish, tokens, origins.as_deref_mut())?;
+            if let Some(cache) = cache {
+                cache.lock().expect("segment cache lock poisoned").insert(segment, &tokens[start..]);
+            }
+            length
+        };
+
+        if encoded_length == 0 || !normalized.is_changed() {
+            return Ok(encoded_length);
+        }
+
+        // The origins of the new tokens still refer to the normalized text.
+        for origin in origins.into_iter().flat_map(|origins| &mut origins[origin_count..]) {
+            let range = normalized.original_range(origin.start - offset..origin.end - offset);
+            *origin = offset + range.start..offset + range.end;
+        }
+        Ok(normalized.original_range(0..encoded_length).end)
+    }
+
+    /// Encodes the settled prefix of a normalized segment and records origins in its normalized coordinates.
+    fn encode_normalized(
+        &self,
+        normalized: &NormalizedText<'_>,
+        offset: usize,
+        finish: bool,
+        tokens: &mut Vec<TokenId>,
+        origins: Option<&mut TokenOrigins>,
+    ) -> Result<usize, TokenizerError> {
         let text = normalized.text();
         let mut pieces = Vec::new();
         let encoded_length = match &self.alphabet {
@@ -435,9 +518,14 @@ impl HuggingFaceTokenizer {
             return Ok(0);
         }
 
-        // Only the patterns that Ryft applies itself need a buffer of pieces.
+        // The Unicode encoder splits the prepared text itself. Keep the original segment for the origins.
         let segment = &text[..encoded_length];
-        let pieces = if pieces.is_empty() { from_ref(&segment) } else { &pieces };
+        let input = match &self.unicode_splitter {
+            Some(splitter) => splitter.split(segment),
+            None => Cow::Borrowed(segment),
+        };
+        let input = input.as_ref();
+        let pieces = if pieces.is_empty() { from_ref(&input) } else { &pieces };
         let mut encoded = Vec::new();
         for piece in pieces {
             self.encoder
@@ -445,18 +533,8 @@ impl HuggingFaceTokenizer {
                 .map_err(|error| TokenizerError::Encoding { message: error.to_string() })?;
         }
 
-        let origin_count = origins.as_deref().map_or(0, Vec::len);
-        self.append_tokens(segment, offset, &encoded, tokens, origins.as_deref_mut())?;
-        if !normalized.is_changed() {
-            return Ok(encoded_length);
-        }
-
-        // The origins of the new tokens still refer to the normalized text.
-        for origin in origins.into_iter().flat_map(|origins| &mut origins[origin_count..]) {
-            let range = normalized.original_range(origin.start - offset..origin.end - offset);
-            *origin = offset + range.start..offset + range.end;
-        }
-        Ok(normalized.original_range(0..encoded_length).end)
+        self.append_tokens(segment, offset, &encoded, tokens, origins)?;
+        Ok(encoded_length)
     }
 
     /// Translates the dense identifiers in `encoded` to the original ones and appends them to `tokens`. When requested,
@@ -810,6 +888,142 @@ impl StreamingProcessor<[TokenId]> for HuggingFaceTokenDecoder<'_> {
 
     fn finish(mut self, tokens: &[TokenId]) -> Result<String, TokenizerError> {
         self.decode_chunk(tokens, true, None)
+    }
+}
+
+/// Replaces spaces with the model's marker and reuses the now absent ASCII space to delimit independent pieces.
+/// The encoder removes the delimiters and processes all pieces in one call. For example, if no merge crosses from
+/// `a` to `▁`, the two spaces in `a  b` can start a new piece together:
+///
+/// ```text
+/// Original text     a  b
+/// Encoder input     a ▁▁b
+/// Pieces           [a][▁▁b]
+/// ```
+#[derive(Clone)]
+struct UnicodeSplitter {
+    /// Character that replaces each input space.
+    marker: char,
+
+    /// Whether a space following this ASCII byte can begin an independent piece.
+    split_after: [bool; 128],
+}
+
+impl UnicodeSplitter {
+    /// Adapts the encoder definition only when the model has a usable split. Otherwise the original normalizer and
+    /// pre-tokenizer still apply, including the encoder's validation of an unrecognized split behavior.
+    fn new(
+        definition: &mut Value,
+        marker: char,
+        added: &HashMap<TokenId, VocabularyEntry>,
+        merged_characters: &HashSet<(char, char)>,
+    ) -> Option<Self> {
+        let split = &definition["pre_tokenizer"];
+        if !split.is_null()
+            && !matches!(
+                split["behavior"].as_str(),
+                Some("Removed" | "Isolated" | "MergedWithPrevious" | "MergedWithNext" | "Contiguous")
+            )
+        {
+            return None;
+        }
+
+        // The first merge across a cut would have to join a token ending in the preceding symbol with one starting
+        // in the marker. Restrict the check to ordinary single-character symbols to exclude byte fallback.
+        let vocabulary = definition["model"]["vocab"].as_object()?;
+        let ordinary = |character: char| {
+            let mut buffer = [0; 4];
+            let spelling: &str = character.encode_utf8(&mut buffer);
+            vocabulary
+                .get(spelling)
+                .and_then(token_id_from_value)
+                .is_some_and(|id| added.get(&id).is_none_or(|entry| !entry.special))
+        };
+        if !ordinary(marker) {
+            return None;
+        }
+
+        let mut split_after = [false; 128];
+        for (byte, split) in split_after.iter_mut().enumerate() {
+            let character = char::from(byte as u8);
+            *split = character != ' ' && ordinary(character) && !merged_characters.contains(&(character, marker));
+        }
+        if !split_after.contains(&true) {
+            return None;
+        }
+
+        definition["normalizer"] = Value::Null;
+        definition["pre_tokenizer"] = json!({"type": "CharDelimiterSplit", "delimiter": " "});
+        Some(Self { marker, split_after })
+    }
+
+    /// Returns the encoder input for an ordinary segment. The original segment remains the source of byte offsets.
+    fn split<'t>(&self, text: &'t str) -> Cow<'t, str> {
+        if !text.contains(' ') {
+            return Cow::Borrowed(text);
+        }
+
+        // Native spans use 32-bit offsets. When adding delimiters could exceed that limit, let the encoder check the
+        // length of the original normalized text instead.
+        let delimit = text.len() <= u32::MAX as usize / (self.marker.len_utf8() + 1);
+        let mut input = String::with_capacity(text.len());
+        let mut start = 0;
+        for (position, _) in text.match_indices(' ') {
+            input.push_str(&text[start..position]);
+            if delimit && position > 0 && self.split_after.get(text.as_bytes()[position - 1] as usize) == Some(&true) {
+                input.push(' ');
+            }
+            input.push(self.marker);
+            start = position + 1;
+        }
+        input.push_str(&text[start..]);
+        Cow::Owned(input)
+    }
+}
+
+/// Completed ordinary segments shared by clones of one tokenizer. A cache hit still needs fresh origins because
+/// the same segment can start at different offsets.
+struct SegmentCache {
+    /// Maximum total size of the cached text and identifiers in bytes.
+    maximum_bytes: usize,
+
+    /// Total size of the text and identifiers in `entries`, in bytes.
+    bytes: usize,
+
+    /// Most recently used segments first.
+    entries: LruCache<Box<str>, Arc<[TokenId]>>,
+}
+
+impl SegmentCache {
+    /// Creates an empty cache with a byte budget rather than a fixed number of entries.
+    fn new(maximum_bytes: usize) -> Self {
+        Self { maximum_bytes, bytes: 0, entries: LruCache::unbounded() }
+    }
+
+    /// Returns the identifiers for an exact hit. Avoid hashing text that cannot fit in this cache.
+    fn get(&mut self, text: &str) -> Option<Arc<[TokenId]>> {
+        if text.len() > self.maximum_bytes {
+            return None;
+        }
+        self.entries.get(text).cloned()
+    }
+
+    /// Adds a completed segment if it fits, evicting the least recently used segments first.
+    fn insert(&mut self, text: &str, tokens: &[TokenId]) {
+        let bytes = text.len() + size_of_val(tokens);
+
+        // Another worker may have encoded the same text while the lock was released.
+        if bytes > self.maximum_bytes || self.entries.contains(text) {
+            return;
+        }
+
+        while self.bytes > self.maximum_bytes - bytes {
+            let (text, tokens) = self.entries.pop_lru().unwrap();
+            self.bytes -= text.len() + size_of_val(tokens.as_ref());
+        }
+
+        self.entries.put(text.into(), tokens.into());
+        self.bytes += bytes;
     }
 }
 
@@ -1961,6 +2175,10 @@ mod tests {
             Err(TokenizerError::Serialization { message }) if message == "`pre_tokenizer` must be an object",
         ));
         assert!(matches!(
+            modified_unicode_tokenizer(|definition| definition["pre_tokenizer"]["behavior"] = json!("Unknown")),
+            Err(TokenizerError::Serialization { message }) if message.contains("unknown split behavior"),
+        ));
+        assert!(matches!(
             modified_unicode_tokenizer(|definition| definition["decoder"] = json!([])),
             Err(TokenizerError::Serialization { message }) if message == "`decoder` must be an object",
         ));
@@ -2222,6 +2440,49 @@ mod tests {
             Err(TokenizerError::InvalidSpecialToken { token, message })
                 if token == "ab" && message == "the BPE model contains it",
         ));
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_with_segment_cache() {
+        let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
+        assert!(tokenizer.segment_cache.is_none());
+
+        let tokenizer = tokenizer.with_segment_cache(4096);
+        let other = tokenizer.clone();
+        let text = " a".repeat(128);
+        let mode = SpecialTokenEncoding::Parse;
+        assert_eq!(other.encode(&text, mode), Ok(vec![258; 128]));
+        let cache = tokenizer.segment_cache.as_ref().unwrap();
+        assert!(cache.lock().unwrap().entries.contains(text.as_str()));
+        assert_eq!(other.encode(" a", mode), Ok(vec![258]));
+
+        // A hit after an added token still needs origins at the new offset.
+        let (tokens, alignment) = tokenizer.encode_with_alignment(&format!("<bos>{text}"), mode).unwrap().into_parts();
+        assert_eq!(tokens[0], 259);
+        assert_eq!(tokens[1..], [258; 128]);
+        assert_eq!(alignment.sources(from_ref(&(1..2))).unwrap(), from_ref(&(5..7)));
+
+        // The cached final token of a complete segment must stay pending in an incomplete stream.
+        let mut encoder = tokenizer.encoder(mode);
+        assert_eq!(encoder.process(&text), Ok(vec![258; 127]));
+        assert_eq!(encoder.finish(""), Ok(vec![258]));
+        assert_eq!(cache.lock().unwrap().entries.len(), 1);
+
+        assert!(other.with_segment_cache(0).segment_cache.is_none());
+        let tokenizer = tokenizer.with_segment_cache(4096);
+        assert!(tokenizer.segment_cache.unwrap().lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_with_segment_cache_nfc() {
+        // The keys are the original segments. A decomposed accent spans more input bytes than the composed one.
+        let tokenizer = nfc_tokenizer().with_segment_cache(4096);
+        let text = "e\u{301}".repeat(128);
+        let mode = SpecialTokenEncoding::Literal;
+        assert_eq!(tokenizer.encode(&text, mode), Ok(vec![12; 128]));
+        let encoded = tokenizer.encode_with_alignment(&text, mode).unwrap();
+        assert_eq!(encoded.output(), &[12; 128]);
+        assert_eq!(encoded.alignment().sources(from_ref(&(127..128))).unwrap(), from_ref(&(381..384)));
     }
 
     #[test]
@@ -2690,6 +2951,7 @@ mod tests {
             definition["decoder"]["decoders"][0]["pattern"]["String"] = json!("_");
         })
         .unwrap();
+        assert!(tokenizer.unicode_splitter.is_none());
         assert_eq!(
             encode_with_origins(&tokenizer, " a▁", SpecialTokenEncoding::Literal),
             vec![(0x5f, 0..1), (257, 1..2), (256, 2..5)],
@@ -3183,6 +3445,51 @@ mod tests {
         // Every byte of an invalid run becomes a separate replacement character.
         let decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
         assert_eq!(decoder.finish(&[0xe2, 0x82]), Ok("\u{fffd}\u{fffd}".to_string()));
+    }
+
+    #[test]
+    fn test_unicode_splitter_split() {
+        let tokenizer = modified_unicode_tokenizer(|definition| {
+            let model = &mut definition["model"];
+            model["vocab"]["b"] = json!(261);
+            model["vocab"]["▁a▁"] = json!(262);
+            model["vocab"]["<0xA9>▁"] = json!(263);
+            model["merges"] = json!([["▁", "a"], ["▁a", "▁"], ["<0xA9>", "▁"]]);
+        })
+        .unwrap();
+
+        // A space after `b` starts a new piece. The marker after `a` can merge with an earlier merge product,
+        // and the marker after `é` can merge with the last byte of its fallback.
+        let splitter = tokenizer.unicode_splitter.as_ref().unwrap();
+        assert_eq!(splitter.split("b a é "), "b ▁a▁é▁");
+        assert_eq!(splitter.split(" b  ▁"), "▁b ▁▁▁");
+        assert_eq!(
+            encode_with_origins(&tokenizer, "b a é ", SpecialTokenEncoding::Literal),
+            vec![(261, 0..1), (262, 1..4), (0xc3, 4..5), (263, 5..7)],
+        );
+    }
+
+    #[test]
+    fn test_segment_cache_insert() {
+        let bytes = 1 + size_of::<TokenId>();
+        let mut cache = SegmentCache::new(2 * bytes);
+        cache.insert("a", &[1]);
+        cache.insert("b", &[2]);
+
+        // A duplicate miss from another worker and a single oversized entry must not evict anything.
+        cache.insert("b", &[2]);
+        cache.insert("abc", &[1, 2, 3]);
+        assert_eq!(cache.bytes, 2 * bytes);
+        assert_eq!(cache.get("a").unwrap().as_ref(), &[1]);
+
+        // The last lookup promoted "a". A larger result can displace both remaining entries.
+        cache.insert("c", &[3]);
+        assert!(!cache.entries.contains("b"));
+        assert!(cache.entries.contains("a"));
+        cache.insert("ab", &[1, 2]);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.bytes, 2 * bytes);
+        assert!(cache.entries.contains("ab"));
     }
 
     #[test]

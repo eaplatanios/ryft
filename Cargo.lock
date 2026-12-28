@@ -3365,6 +3365,7 @@ dependencies = [
  "bitcannon",
  "fancy-regex",
  "indoc",
+ "lru",
  "pretty_assertions",
  "rayon",
  "serde",
