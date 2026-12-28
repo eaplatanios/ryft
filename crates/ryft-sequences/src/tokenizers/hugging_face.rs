@@ -152,6 +152,97 @@ impl HuggingFaceTokenizer {
         Self::from_json(&json)
     }
 
+    /// Adapts the canonical vocabulary and the original template, which can contain identifiers larger than `u32`.
+    fn from_definition(
+        mut definition: Value,
+        mut encoding_scheme: EncodingScheme,
+        processor: &Value,
+    ) -> Result<Self, TokenizerError> {
+        let mut vocabulary = HashMap::new();
+        let mut entries = HashMap::new();
+        let mut unnormalized = Vec::new();
+        let mut literal = Vec::new();
+        let mut normalized = Vec::new();
+
+        let normalizes_text = match &encoding_scheme {
+            EncodingScheme::ByteLevel(byte_level) => byte_level.nfc,
+            EncodingScheme::Unicode(_) => true,
+        };
+
+        // The converter has checked the added token array and its entries. Match these tokens separately to preserve
+        // their original identifiers and exclude special tokens when encoding literal text.
+        let added = definition["added_tokens"].take();
+        for (index, token) in added.as_array().into_iter().flatten().enumerate() {
+            let path = format!("added_tokens[{index}]");
+            let id = token_id_from_value(&token["id"]).ok_or_else(|| TokenizerError::Serialization {
+                message: format!("`{path}.id` must be a non-negative integer that fits in `usize`"),
+            })?;
+
+            let content = token["content"].as_str().filter(|token| !token.is_empty()).ok_or_else(|| {
+                TokenizerError::Serialization { message: format!("`{path}.content` must be a non-empty string") }
+            })?;
+
+            let special = parse_boolean(token.get("special"), Some(false), &format!("{path}.special"))?;
+            let normalize = parse_boolean(token.get("normalized"), Some(!special), &format!("{path}.normalized"))?;
+
+            for key in ["single_word", "lstrip", "rstrip"] {
+                validate_boolean(token.get(key), Some(false), false, &format!("{path}.{key}"))?;
+            }
+
+            if normalize && (special || normalizes_text) {
+                return Err(TokenizerError::Serialization {
+                    message: format!("`{path}.normalized` must be `false` but is `true`"),
+                });
+            }
+
+            if let Some(entry) = entries.insert(id, VocabularyEntry { content: content.to_string(), special }) {
+                return Err(TokenizerError::Serialization {
+                    message: format!("`{}` reuses the identifier `{}` of added token `{}`", path, id, entry.content),
+                });
+            }
+
+            if vocabulary.insert(content.to_string(), id).is_some() {
+                return Err(TokenizerError::Serialization {
+                    message: format!("`{path}` repeats the content `{content}` of an earlier added token"),
+                });
+            }
+
+            if normalize {
+                normalized.push(content);
+            } else {
+                unnormalized.push(content);
+                if !special {
+                    literal.push(content);
+                }
+            }
+        }
+
+        let start_token = parse_start_token(processor, &entries)?;
+
+        let (encoder, encoder_vocabulary) = encoding_scheme.build_encoder(definition, &mut vocabulary, &mut entries)?;
+
+        let vocabulary_size = match entries.keys().max() {
+            None => 0,
+            Some(&id) => id.checked_add(1).ok_or_else(|| TokenizerError::Serialization {
+                message: format!("token identifier `{id}` makes the vocabulary size overflow"),
+            })?,
+        };
+
+        Ok(Self {
+            encoding_scheme,
+            start_token,
+            vocabulary_size,
+            vocabulary,
+            entries,
+            unnormalized_matcher: LiteralTokenMatcher::new(&unnormalized, "added_tokens")?,
+            literal_matcher: LiteralTokenMatcher::new(&literal, "added_tokens")?,
+            normalized_matcher: LiteralTokenMatcher::new(&normalized, "added_tokens")?,
+            encoder,
+            encoder_vocabulary,
+            segment_cache: None,
+        })
+    }
+
     /// Returns this tokenizer with `tokens` as special tokens, as if its file had flagged them as such. Tokens that are
     /// already special stay special. The identifiers of all tokens stay the same.
     ///
@@ -247,97 +338,6 @@ impl HuggingFaceTokenizer {
     #[inline]
     pub fn start_token(&self) -> Option<TokenId> {
         self.start_token
-    }
-
-    /// Adapts the canonical vocabulary and the original template, which can contain identifiers larger than `u32`.
-    fn from_definition(
-        mut definition: Value,
-        mut encoding_scheme: EncodingScheme,
-        processor: &Value,
-    ) -> Result<Self, TokenizerError> {
-        let mut vocabulary = HashMap::new();
-        let mut entries = HashMap::new();
-        let mut unnormalized = Vec::new();
-        let mut literal = Vec::new();
-        let mut normalized = Vec::new();
-
-        let normalizes_text = match &encoding_scheme {
-            EncodingScheme::ByteLevel(byte_level) => byte_level.nfc,
-            EncodingScheme::Unicode(_) => true,
-        };
-
-        // The converter has checked the added token array and its entries. Match these tokens separately to preserve
-        // their original identifiers and exclude special tokens when encoding literal text.
-        let added = definition["added_tokens"].take();
-        for (index, token) in added.as_array().into_iter().flatten().enumerate() {
-            let path = format!("added_tokens[{index}]");
-            let id = token_id_from_value(&token["id"]).ok_or_else(|| TokenizerError::Serialization {
-                message: format!("`{path}.id` must be a non-negative integer that fits in `usize`"),
-            })?;
-
-            let content = token["content"].as_str().filter(|token| !token.is_empty()).ok_or_else(|| {
-                TokenizerError::Serialization { message: format!("`{path}.content` must be a non-empty string") }
-            })?;
-
-            let special = parse_boolean(token.get("special"), Some(false), &format!("{path}.special"))?;
-            let normalize = parse_boolean(token.get("normalized"), Some(!special), &format!("{path}.normalized"))?;
-
-            for key in ["single_word", "lstrip", "rstrip"] {
-                validate_boolean(token.get(key), Some(false), false, &format!("{path}.{key}"))?;
-            }
-
-            if normalize && (special || normalizes_text) {
-                return Err(TokenizerError::Serialization {
-                    message: format!("`{path}.normalized` must be `false` but is `true`"),
-                });
-            }
-
-            if let Some(entry) = entries.insert(id, VocabularyEntry { content: content.to_string(), special }) {
-                return Err(TokenizerError::Serialization {
-                    message: format!("`{}` reuses the identifier `{}` of added token `{}`", path, id, entry.content),
-                });
-            }
-
-            if vocabulary.insert(content.to_string(), id).is_some() {
-                return Err(TokenizerError::Serialization {
-                    message: format!("`{path}` repeats the content `{content}` of an earlier added token"),
-                });
-            }
-
-            if normalize {
-                normalized.push(content);
-            } else {
-                unnormalized.push(content);
-                if !special {
-                    literal.push(content);
-                }
-            }
-        }
-
-        let start_token = parse_start_token(processor, &entries)?;
-
-        let (encoder, encoder_vocabulary) = encoding_scheme.build_encoder(definition, &mut vocabulary, &mut entries)?;
-
-        let vocabulary_size = match entries.keys().max() {
-            None => 0,
-            Some(&id) => id.checked_add(1).ok_or_else(|| TokenizerError::Serialization {
-                message: format!("token identifier `{id}` makes the vocabulary size overflow"),
-            })?,
-        };
-
-        Ok(Self {
-            encoding_scheme,
-            start_token,
-            vocabulary_size,
-            vocabulary,
-            entries,
-            unnormalized_matcher: LiteralTokenMatcher::new(&unnormalized, "added_tokens")?,
-            literal_matcher: LiteralTokenMatcher::new(&literal, "added_tokens")?,
-            normalized_matcher: LiteralTokenMatcher::new(&normalized, "added_tokens")?,
-            encoder,
-            encoder_vocabulary,
-            segment_cache: None,
-        })
     }
 
     /// Encodes `text`, applying both passes for added tokens, and returns the tokens with the number of bytes that they
@@ -808,6 +808,217 @@ impl StreamingProcessor<[TokenId]> for HuggingFaceTokenDecoder<'_> {
     }
 }
 
+/// How a BPE tokenizer prepares text, forms initial symbols and decodes tokens.
+#[derive(Clone)]
+enum EncodingScheme {
+    /// GPT-2 byte-level encoding.
+    ByteLevel(ByteLevelEncoding),
+
+    /// Unicode characters with a replacement for spaces and complete byte fallback.
+    Unicode(Box<UnicodeEncoding>),
+}
+
+impl EncodingScheme {
+    /// Validates the shared BPE options and selects the encoding scheme from the original normalizer.
+    fn from_definition(definition: &Value) -> Result<Self, TokenizerError> {
+        let model = &definition["model"];
+        validate_component(model, "model", "BPE")?;
+        for key in ["truncation", "padding", "piece_normalizer"] {
+            validate_disabled(&definition[key], key, "an object", Value::is_object)?;
+        }
+
+        validate_disabled(&model["dropout"], "model.dropout", "a number", Value::is_number)?;
+        for key in ["continuing_subword_prefix", "end_of_word_suffix"] {
+            // An empty string adds nothing to a symbol, like `null`.
+            if model[key] != "" {
+                validate_disabled(&model[key], &format!("model.{key}"), "a string", Value::is_string)?;
+            }
+        }
+
+        let normalizer = &definition["normalizer"];
+        if normalizer.is_null() || normalizer["type"] == "NFC" {
+            Ok(Self::ByteLevel(ByteLevelEncoding::from_definition(definition)?))
+        } else {
+            Ok(Self::Unicode(Box::new(UnicodeEncoding::from_definition(definition)?)))
+        }
+    }
+
+    /// Builds the ordinary encoder, completes the Unicode tables and maps dense identifiers to the original vocabulary.
+    fn build_encoder(
+        &mut self,
+        mut definition: Value,
+        vocabulary: &mut HashMap<String, TokenId>,
+        entries: &mut HashMap<TokenId, VocabularyEntry>,
+    ) -> Result<(Encoder, EncoderVocabulary), TokenizerError> {
+        match self {
+            Self::ByteLevel(byte_level) => byte_level.prepare(&mut definition),
+            Self::Unicode(unicode) => unicode.prepare(&mut definition, entries),
+        }
+
+        let model = &mut definition["model"];
+
+        let Value::Object(mut ordinary) = model["vocab"].take() else {
+            return Err(TokenizerError::Serialization { message: "`model.vocab` must be an object".to_string() });
+        };
+
+        vocabulary.reserve(ordinary.len());
+        entries.reserve(ordinary.len());
+
+        // Keep identifiers dense inside the encoder. Sparse public identifiers must cost space proportional to
+        // the number of tokens. Only ordinary tokens can participate in a direct lookup or a merge.
+        let byte_level = matches!(self, Self::ByteLevel(_));
+        let mut dense = EncoderVocabulary {
+            ids: Vec::with_capacity(ordinary.len()),
+            missing_bytes: Vec::new(),
+            offsets: if byte_level { Vec::with_capacity(ordinary.len() + 1) } else { Vec::new() },
+            bytes: Vec::new(),
+        };
+        let mut excluded = HashMap::new();
+        for (token, value) in &mut ordinary {
+            let id = token_id_from_value(value).ok_or_else(|| TokenizerError::Serialization {
+                message: format!("`model.vocab` maps `{token}` to `{value}`, which does not fit in `usize`"),
+            })?;
+
+            if vocabulary.insert(token.clone(), id).is_some_and(|added_id| added_id != id) {
+                return Err(TokenizerError::Serialization {
+                    message: format!("the added token `{token}` conflicts with its identifier in `model.vocab`"),
+                });
+            }
+
+            let entry = entries.entry(id).or_insert_with(|| VocabularyEntry { content: token.clone(), special: false });
+            if entry.content != *token {
+                return Err(TokenizerError::Serialization {
+                    message: format!("the vocabulary maps both `{}` and `{}` to `{}`", entry.content, token, id),
+                });
+            }
+
+            // A spelling outside the byte alphabet would otherwise be interpreted as raw UTF-8 by the encoder.
+            if entry.special
+                || (byte_level && token.chars().any(|c| !matches!(CHARACTER_BYTES.get(c as usize), Some(Some(_)))))
+            {
+                excluded.insert(token.clone(), None);
+                continue;
+            }
+
+            if token.len() > u16::MAX as usize && (!byte_level || token.chars().count() > u16::MAX as usize) {
+                return Err(TokenizerError::Serialization {
+                    message: format!("model token `{id}` exceeds the encoder limit of 65535 bytes"),
+                });
+            }
+
+            *value = Value::from(dense.ids.len());
+            dense.ids.push(id);
+
+            if byte_level {
+                dense.offsets.push(dense.bytes.len());
+
+                // Every character passed the byte alphabet check above.
+                dense.bytes.extend(token.chars().map(|character| CHARACTER_BYTES[character as usize].unwrap()));
+            }
+        }
+
+        if byte_level {
+            dense.offsets.push(dense.bytes.len());
+            dense.bytes.shrink_to_fit();
+
+            // The encoder silently skips absent bytes. Give each one a private identifier so we can report it at
+            // encoding time, even when a special token shares its spelling.
+            for (byte, character) in BYTE_CHARACTERS.into_iter().enumerate() {
+                let token = character.to_string();
+                if !ordinary.contains_key(&token) || excluded.contains_key(&token) {
+                    excluded.insert(token, Some(byte as u8));
+                }
+            }
+        }
+
+        // The upstream loader validates ordinary merges. Check the ones we remove against the original vocabulary
+        // so that a placeholder for a missing byte cannot make a malformed merge valid.
+        if !excluded.is_empty()
+            && let Some(merges) = model["merges"].as_array_mut()
+        {
+            let mut product = String::new();
+            for (rank, pair) in merges.iter_mut().enumerate() {
+                // The converter has checked that every merge is a pair of strings.
+                let left = pair[0].as_str().unwrap();
+                let right = pair[1].as_str().unwrap();
+
+                product.clear();
+                product.push_str(left);
+                product.push_str(right);
+
+                let tokens = [left, right, &product];
+                if !tokens.iter().any(|token| excluded.contains_key(*token)) {
+                    continue;
+                }
+
+                if let Some(token) = tokens.into_iter().find(|token| !ordinary.contains_key(*token)) {
+                    return Err(TokenizerError::Serialization {
+                        message: format!("`model.merges[{rank}]` refers to `{token}`, which is not in `model.vocab`"),
+                    });
+                }
+
+                *pair = Value::Null;
+            }
+
+            merges.retain(|pair| !pair.is_null());
+        }
+
+        for (token, byte) in excluded {
+            if let Some(byte) = byte {
+                ordinary.insert(token, Value::from(dense.ids.len() + dense.missing_bytes.len()));
+                dense.missing_bytes.push(byte);
+            } else {
+                ordinary.remove(&token);
+            }
+        }
+
+        if !byte_level {
+            if (0..=255u8).any(|byte| !ordinary.contains_key(&format!("<0x{byte:02X}>"))) {
+                return Err(TokenizerError::Serialization {
+                    message: "byte fallback requires an ordinary token for every byte".to_string(),
+                });
+            }
+
+            // Complete byte fallback makes the unknown token unreachable, even if it is special.
+            model["unk_token"] = Value::Null;
+        }
+
+        model["vocab"] = Value::Object(ordinary);
+
+        let json = definition.to_string();
+
+        // Release the parsed vocabulary and merges before the encoder builds its tables.
+        drop(definition);
+
+        // Some layouts exceed the encoder's internal table limits, which it checks with assertions.
+        let encoder = catch_unwind(|| load_encoder(&json))
+            .map_err(|_| TokenizerError::Serialization {
+                message: "the Hugging Face encoder could not build its lookup tables".to_string(),
+            })?
+            .map_err(|error| TokenizerError::Serialization { message: error.to_string() })?;
+
+        if let Self::Unicode(unicode) = self {
+            unicode.index_ascii_symbols(&encoder);
+        }
+
+        Ok((encoder, dense))
+    }
+}
+
+impl Debug for EncodingScheme {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormattingResult {
+        match self {
+            Self::ByteLevel(byte_level) => formatter
+                .debug_struct("ByteLevel")
+                .field("nfc", &byte_level.nfc)
+                .field("split_patterns", &byte_level.split_patterns)
+                .field("delegation", &byte_level.delegation)
+                .finish(),
+            Self::Unicode(unicode) => formatter.debug_tuple("Unicode").field(&unicode.space_marker).finish(),
+        }
+    }
+}
+
 /// Normalization and splitting rules for a byte-level BPE model.
 #[derive(Clone)]
 struct ByteLevelEncoding {
@@ -1202,6 +1413,48 @@ impl UnicodeSplitter {
     }
 }
 
+/// Vocabulary of the ordinary encoder. Missing byte placeholders follow the ordinary identifiers and have no spellings.
+/// Unicode token origins depend on the input characters, so only byte-level models store original bytes.
+#[derive(Clone)]
+struct EncoderVocabulary {
+    /// Original identifiers in dense order. Only ordinary tokens have entries here.
+    ids: Vec<TokenId>,
+
+    /// At most 256 placeholders, indexed from the end of `ids`. Keeping them separate saves a tag per ordinary token.
+    missing_bytes: Vec<u8>,
+
+    /// Start of each byte-level token in `bytes`, followed by the end of the final token.
+    offsets: Vec<usize>,
+
+    /// Concatenated byte-level spellings after undoing the GPT-2 byte mapping.
+    bytes: Vec<u8>,
+}
+
+impl EncoderVocabulary {
+    /// Returns the original identifier of the encoder's token at `index`, or reports a missing byte.
+    fn id(&self, index: usize) -> Result<TokenId, TokenizerError> {
+        self.ids.get(index).copied().ok_or_else(|| {
+            let byte = self.missing_bytes[index - self.ids.len()];
+            TokenizerError::Encoding { message: format!("the vocabulary has no token for the byte `{byte:#04x}`") }
+        })
+    }
+
+    /// Returns the bytes of a byte-level token after [`Self::id`] has excluded missing byte placeholders.
+    fn spelling(&self, index: usize) -> &[u8] {
+        &self.bytes[self.offsets[index]..self.offsets[index + 1]]
+    }
+}
+
+/// Token of a [`HuggingFaceTokenizer`] vocabulary.
+#[derive(Clone, Debug)]
+struct VocabularyEntry {
+    /// Byte level string of a model token, or the content of an added token.
+    content: String,
+
+    /// Whether this token is a special added token.
+    special: bool,
+}
+
 /// Completed ordinary segments shared by clones of one tokenizer. A cache hit still needs fresh origins because the
 /// same segment can start at different offsets.
 struct SegmentCache {
@@ -1246,259 +1499,6 @@ impl SegmentCache {
         self.entries.put(text.into(), tokens.into());
         self.bytes += bytes;
     }
-}
-
-/// How a BPE tokenizer prepares text, forms initial symbols and decodes tokens.
-#[derive(Clone)]
-enum EncodingScheme {
-    /// GPT-2 byte-level encoding.
-    ByteLevel(ByteLevelEncoding),
-
-    /// Unicode characters with a replacement for spaces and complete byte fallback.
-    Unicode(Box<UnicodeEncoding>),
-}
-
-impl EncodingScheme {
-    /// Validates the shared BPE options and selects the encoding scheme from the original normalizer.
-    fn from_definition(definition: &Value) -> Result<Self, TokenizerError> {
-        let model = &definition["model"];
-        validate_component(model, "model", "BPE")?;
-        for key in ["truncation", "padding", "piece_normalizer"] {
-            validate_disabled(&definition[key], key, "an object", Value::is_object)?;
-        }
-
-        validate_disabled(&model["dropout"], "model.dropout", "a number", Value::is_number)?;
-        for key in ["continuing_subword_prefix", "end_of_word_suffix"] {
-            // An empty string adds nothing to a symbol, like `null`.
-            if model[key] != "" {
-                validate_disabled(&model[key], &format!("model.{key}"), "a string", Value::is_string)?;
-            }
-        }
-
-        let normalizer = &definition["normalizer"];
-        if normalizer.is_null() || normalizer["type"] == "NFC" {
-            Ok(Self::ByteLevel(ByteLevelEncoding::from_definition(definition)?))
-        } else {
-            Ok(Self::Unicode(Box::new(UnicodeEncoding::from_definition(definition)?)))
-        }
-    }
-
-    /// Builds the ordinary encoder, completes the Unicode tables and maps dense identifiers to the original vocabulary.
-    fn build_encoder(
-        &mut self,
-        mut definition: Value,
-        vocabulary: &mut HashMap<String, TokenId>,
-        entries: &mut HashMap<TokenId, VocabularyEntry>,
-    ) -> Result<(Encoder, EncoderVocabulary), TokenizerError> {
-        match self {
-            Self::ByteLevel(byte_level) => byte_level.prepare(&mut definition),
-            Self::Unicode(unicode) => unicode.prepare(&mut definition, entries),
-        }
-
-        let model = &mut definition["model"];
-
-        let Value::Object(mut ordinary) = model["vocab"].take() else {
-            return Err(TokenizerError::Serialization { message: "`model.vocab` must be an object".to_string() });
-        };
-
-        vocabulary.reserve(ordinary.len());
-        entries.reserve(ordinary.len());
-
-        // Keep identifiers dense inside the encoder. Sparse public identifiers must cost space proportional to
-        // the number of tokens. Only ordinary tokens can participate in a direct lookup or a merge.
-        let byte_level = matches!(self, Self::ByteLevel(_));
-        let mut dense = EncoderVocabulary {
-            ids: Vec::with_capacity(ordinary.len()),
-            missing_bytes: Vec::new(),
-            offsets: if byte_level { Vec::with_capacity(ordinary.len() + 1) } else { Vec::new() },
-            bytes: Vec::new(),
-        };
-        let mut excluded = HashMap::new();
-        for (token, value) in &mut ordinary {
-            let id = token_id_from_value(value).ok_or_else(|| TokenizerError::Serialization {
-                message: format!("`model.vocab` maps `{token}` to `{value}`, which does not fit in `usize`"),
-            })?;
-
-            if vocabulary.insert(token.clone(), id).is_some_and(|added_id| added_id != id) {
-                return Err(TokenizerError::Serialization {
-                    message: format!("the added token `{token}` conflicts with its identifier in `model.vocab`"),
-                });
-            }
-
-            let entry = entries.entry(id).or_insert_with(|| VocabularyEntry { content: token.clone(), special: false });
-            if entry.content != *token {
-                return Err(TokenizerError::Serialization {
-                    message: format!("the vocabulary maps both `{}` and `{}` to `{}`", entry.content, token, id),
-                });
-            }
-
-            // A spelling outside the byte alphabet would otherwise be interpreted as raw UTF-8 by the encoder.
-            if entry.special
-                || (byte_level && token.chars().any(|c| !matches!(CHARACTER_BYTES.get(c as usize), Some(Some(_)))))
-            {
-                excluded.insert(token.clone(), None);
-                continue;
-            }
-
-            if token.len() > u16::MAX as usize && (!byte_level || token.chars().count() > u16::MAX as usize) {
-                return Err(TokenizerError::Serialization {
-                    message: format!("model token `{id}` exceeds the encoder limit of 65535 bytes"),
-                });
-            }
-
-            *value = Value::from(dense.ids.len());
-            dense.ids.push(id);
-
-            if byte_level {
-                dense.offsets.push(dense.bytes.len());
-
-                // Every character passed the byte alphabet check above.
-                dense.bytes.extend(token.chars().map(|character| CHARACTER_BYTES[character as usize].unwrap()));
-            }
-        }
-
-        if byte_level {
-            dense.offsets.push(dense.bytes.len());
-            dense.bytes.shrink_to_fit();
-
-            // The encoder silently skips absent bytes. Give each one a private identifier so we can report it at
-            // encoding time, even when a special token shares its spelling.
-            for (byte, character) in BYTE_CHARACTERS.into_iter().enumerate() {
-                let token = character.to_string();
-                if !ordinary.contains_key(&token) || excluded.contains_key(&token) {
-                    excluded.insert(token, Some(byte as u8));
-                }
-            }
-        }
-
-        // The upstream loader validates ordinary merges. Check the ones we remove against the original vocabulary
-        // so that a placeholder for a missing byte cannot make a malformed merge valid.
-        if !excluded.is_empty()
-            && let Some(merges) = model["merges"].as_array_mut()
-        {
-            let mut product = String::new();
-            for (rank, pair) in merges.iter_mut().enumerate() {
-                // The converter has checked that every merge is a pair of strings.
-                let left = pair[0].as_str().unwrap();
-                let right = pair[1].as_str().unwrap();
-
-                product.clear();
-                product.push_str(left);
-                product.push_str(right);
-
-                let tokens = [left, right, &product];
-                if !tokens.iter().any(|token| excluded.contains_key(*token)) {
-                    continue;
-                }
-
-                if let Some(token) = tokens.into_iter().find(|token| !ordinary.contains_key(*token)) {
-                    return Err(TokenizerError::Serialization {
-                        message: format!("`model.merges[{rank}]` refers to `{token}`, which is not in `model.vocab`"),
-                    });
-                }
-
-                *pair = Value::Null;
-            }
-
-            merges.retain(|pair| !pair.is_null());
-        }
-
-        for (token, byte) in excluded {
-            if let Some(byte) = byte {
-                ordinary.insert(token, Value::from(dense.ids.len() + dense.missing_bytes.len()));
-                dense.missing_bytes.push(byte);
-            } else {
-                ordinary.remove(&token);
-            }
-        }
-
-        if !byte_level {
-            if (0..=255u8).any(|byte| !ordinary.contains_key(&format!("<0x{byte:02X}>"))) {
-                return Err(TokenizerError::Serialization {
-                    message: "byte fallback requires an ordinary token for every byte".to_string(),
-                });
-            }
-
-            // Complete byte fallback makes the unknown token unreachable, even if it is special.
-            model["unk_token"] = Value::Null;
-        }
-
-        model["vocab"] = Value::Object(ordinary);
-
-        let json = definition.to_string();
-
-        // Release the parsed vocabulary and merges before the encoder builds its tables.
-        drop(definition);
-
-        // Some layouts exceed the encoder's internal table limits, which it checks with assertions.
-        let encoder = catch_unwind(|| load_encoder(&json))
-            .map_err(|_| TokenizerError::Serialization {
-                message: "the Hugging Face encoder could not build its lookup tables".to_string(),
-            })?
-            .map_err(|error| TokenizerError::Serialization { message: error.to_string() })?;
-
-        if let Self::Unicode(unicode) = self {
-            unicode.index_ascii_symbols(&encoder);
-        }
-
-        Ok((encoder, dense))
-    }
-}
-
-impl Debug for EncodingScheme {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormattingResult {
-        match self {
-            Self::ByteLevel(byte_level) => formatter
-                .debug_struct("ByteLevel")
-                .field("nfc", &byte_level.nfc)
-                .field("split_patterns", &byte_level.split_patterns)
-                .field("delegation", &byte_level.delegation)
-                .finish(),
-            Self::Unicode(unicode) => formatter.debug_tuple("Unicode").field(&unicode.space_marker).finish(),
-        }
-    }
-}
-
-/// Vocabulary of the ordinary encoder. Missing byte placeholders follow the ordinary identifiers and have no spellings.
-/// Unicode token origins depend on the input characters, so only byte-level models store original bytes.
-#[derive(Clone)]
-struct EncoderVocabulary {
-    /// Original identifiers in dense order. Only ordinary tokens have entries here.
-    ids: Vec<TokenId>,
-
-    /// At most 256 placeholders, indexed from the end of `ids`. Keeping them separate saves a tag per ordinary token.
-    missing_bytes: Vec<u8>,
-
-    /// Start of each byte-level token in `bytes`, followed by the end of the final token.
-    offsets: Vec<usize>,
-
-    /// Concatenated byte-level spellings after undoing the GPT-2 byte mapping.
-    bytes: Vec<u8>,
-}
-
-impl EncoderVocabulary {
-    /// Returns the original identifier of the encoder's token at `index`, or reports a missing byte.
-    fn id(&self, index: usize) -> Result<TokenId, TokenizerError> {
-        self.ids.get(index).copied().ok_or_else(|| {
-            let byte = self.missing_bytes[index - self.ids.len()];
-            TokenizerError::Encoding { message: format!("the vocabulary has no token for the byte `{byte:#04x}`") }
-        })
-    }
-
-    /// Returns the bytes of a byte-level token after [`Self::id`] has excluded missing byte placeholders.
-    fn spelling(&self, index: usize) -> &[u8] {
-        &self.bytes[self.offsets[index]..self.offsets[index + 1]]
-    }
-}
-
-/// Token of a [`HuggingFaceTokenizer`] vocabulary.
-#[derive(Clone, Debug)]
-struct VocabularyEntry {
-    /// Byte level string of a model token, or the content of an added token.
-    content: String,
-
-    /// Whether this token is a special added token.
-    special: bool,
 }
 
 /// GPT-2 maps printable Latin-1 bytes to their own code points and the rest to successive characters from `U+0100`.
@@ -1580,11 +1580,6 @@ fn validate_disabled(
     Err(TokenizerError::Serialization { message: format!("`{path}` must be `null` but is `{value}`") })
 }
 
-/// Returns the token identifier that `value` holds, or [`None`] if it cannot be represented as a [`TokenId`].
-fn token_id_from_value(value: &Value) -> Option<TokenId> {
-    value.as_u64().and_then(|id| TokenId::try_from(id).ok())
-}
-
 /// Returns the boolean at `path` or its `default` when absent. A field without a default is required.
 fn parse_boolean(value: Option<&Value>, default: Option<bool>, path: &str) -> Result<bool, TokenizerError> {
     match value {
@@ -1640,6 +1635,11 @@ fn parse_pattern<'o>(fields: &'o Value, kind: &str, path: &str) -> Result<&'o st
     }
 
     Ok(content)
+}
+
+/// Returns the token identifier that `value` holds, or [`None`] if it cannot be represented as a [`TokenId`].
+fn token_id_from_value(value: &Value) -> Option<TokenId> {
+    value.as_u64().and_then(|id| TokenId::try_from(id).ok())
 }
 
 /// Returns the start token requested by the single-sequence template. Paired sequences are outside this API.
