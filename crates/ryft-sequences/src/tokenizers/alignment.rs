@@ -1,48 +1,71 @@
-//! Recover the original byte ranges of encoded tokens and align text with tokens in both directions.
-
 use std::ops::Range;
 
 use crate::tokenizers::{Bytes, TokenId, TokenizerError, Tokens};
 use crate::{AlignmentBuilder, Processed};
 
-// TODO(eaplatanios): Review this module.
-
-/// Origin of each token, i.e., the range of bytes in the original text that the token comes from.
+/// Origin of each token (i.e., the range of bytes in the original text that the token comes from).
 ///
-/// An origin can start or end inside a character. If the origins of two neighboring tokens overlap, the tokens split a
-/// replacement of the same original text (e.g., the marker for a space or a character that NFC composed), and the
+/// An origin can start or end inside a character. If the origins of two neighboring tokens overlap, the tokens split
+/// a replacement of the same original text (e.g., the marker for a space or a character that NFC composed), and the
 /// boundary between them has no position in the original text. Any other boundary corresponds to the end of the first
 /// origin and to the start of the second. These positions differ if the tokenizer dropped the text between them.
 pub(super) type TokenOrigins = Vec<Range<usize>>;
 
-/// Cursor that recovers the origins of tokens from the symbols that BPE merged into them.
+/// Cursor that recovers the origins of tokens from the symbols that Byte Pair Encoding (BPE) merged into them.
 ///
-/// Merging only concatenates symbols. The spellings of the tokens therefore consume the initial symbols of the text in
-/// order, and each token comes from the bytes of its symbols. The cursor reports an error if a token does not consist
-/// of whole symbols, or if the tokens and symbols do not end together.
+/// BPE merges symbols by concatenating their spellings. The cursor matches each token's spelling against the initial
+/// symbols in order. It reports an error if a token does not consist of whole symbols or if the tokens and symbols do
+/// not end together.
+///
+/// For example, suppose that `text` is `" ab!"` and starts at byte `offset = 5` of the original text. The tokenizer
+/// replaces the space with `▁` and merges the first three symbols into one token. The iterator `spellings` yields the
+/// UTF-8 bytes of `"▁ab"` and then of `"!"`. The marker `▁` takes three bytes in the spelling but comes from a single
+/// byte of `text`.
+///
+/// ```text
+/// Byte Positions   5       6       7       8       9
+/// Text             │       │   a   │   b   │   !   │
+/// Symbols          │   ▁   │   a   │   b   │   !   │
+/// Tokens           │          ▁ab          │   !   │
+/// Origins          │         5..8          │ 8..9  │
+/// ```
+///
+/// Each call to [`Self::advance`] matches one symbol. The first row shows the initial state and each subsequent row
+/// shows the state after a call. The input ranges are relative to `text`. The cursor adds `offset` to record each
+/// token's range in `origins`.
+///
+/// ```text
+/// Symbol   Range   Spellings      Remaining   Start   Origins
+/// ─────────────────────────────────────────────────────────────────
+///   -        -     ["▁ab", "!"]      ""         5     []
+///   ▁      0..1    ["!"]             "ab"       5     []
+///   a      1..2    ["!"]             "b"        5     []
+///   b      2..3    ["!"]             ""         5     [5..8]
+///   !      3..4    []                ""         8     [5..8, 8..9]
+/// ```
 pub(super) struct OriginCursor<'o, I: Iterator<Item = &'o [u8]>> {
-    /// Text that the tokens encode, which can be part of the original text.
+    /// Segment of text that the tokens encode. The ranges passed to [`Self::advance`] are relative to this segment.
     text: &'o str,
 
-    /// Position of `text` in the original text.
+    /// Byte position where `text` starts in the original text.
     offset: usize,
 
-    /// Spellings of the tokens after the current one.
+    /// Vocabulary spellings of the tokens that the cursor has yet to start, in token order. Each item is a byte slice.
     spellings: I,
 
-    /// Part of the current token's spelling that its next symbols must match. It is empty between tokens.
+    /// Unmatched suffix of the current token's spelling. Empty between tokens.
     remaining: &'o [u8],
 
-    /// Position of the current token's first symbol in the original text.
+    /// Byte position of the first symbol of the most recently started token in the original text.
     start: usize,
 
-    /// Origins of the completed tokens.
+    /// Byte ranges in the original text, with one range appended for each completed token.
     origins: &'o mut TokenOrigins,
 }
 
 impl<'o, I: Iterator<Item = &'o [u8]>> OriginCursor<'o, I> {
-    /// Creates an [`OriginCursor`] that appends the origins of the tokens with the given `spellings` to `origins`. The
-    /// tokens encode `text`, which starts at byte `offset` of the original text.
+    /// Creates an [`OriginCursor`] that appends the origins of the tokens with the given `spellings` to `origins`.
+    /// The tokens encode `text`, which starts at byte `offset` of the original text.
     pub(super) fn new(text: &'o str, offset: usize, spellings: I, origins: &'o mut TokenOrigins) -> Self {
         Self { text, offset, spellings, remaining: &[], start: offset, origins }
     }
@@ -81,6 +104,7 @@ impl<'o, I: Iterator<Item = &'o [u8]>> OriginCursor<'o, I> {
                 ),
             });
         }
+
         Ok(())
     }
 }
@@ -112,6 +136,7 @@ pub(super) fn align_tokens(
 
     // The encoder records one entry per token, which is a non-empty range of `text`.
     let alignment = builder.build(text.len(), tokens.len()).unwrap();
+
     Processed::new(text.len(), tokens.len(), tokens, alignment).unwrap()
 }
 
