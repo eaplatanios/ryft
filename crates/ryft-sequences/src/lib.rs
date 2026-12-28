@@ -25,9 +25,12 @@
 //!   - [`trees`] joins sequences that start alike. A [`Tree`] stores the values that they share once. A
 //!     [`TreeLayout`] places its nodes one after another, so that a model processes shared tokens only once. It
 //!     provides the positions and blocks that keep the branches apart.
+//!   - [`graphs`] represents sequences that branch and join again. [`Graph::unfold`] turns a [`Graph`] into a [`Tree`]
+//!     with the same paths.
 
 pub mod alignments;
 pub mod annotations;
+pub mod graphs;
 pub mod processors;
 pub mod renderers;
 pub mod tokenizers;
@@ -35,6 +38,7 @@ pub mod trees;
 
 pub use alignments::{Alignment, AlignmentBuilder, AlignmentError, Projection};
 pub use annotations::{AnnotationError, Annotations, ProjectedAnnotations};
+pub use graphs::{Graph, GraphError, GraphNode, GraphNodeId};
 pub use processors::{
     ComposedProcessor, ComposedStreamingProcessor, CompositionError, Processed, Processor, StreamingProcessor,
 };

@@ -508,6 +508,36 @@ The first argument of `layout` limits the number of tokens. A node that does not
 everything that continues it, and `is_truncated` reports that this happened. With `Some(5)`, the layout above keeps the
 prompt and the first response. With `Some(4)`, it keeps the prompt and the second one.
 
+### Graph Example
+
+Sequences can also join again after they differ, such as a conversation that continues in the same way with and without
+an instruction. A `Graph` stores what follows only once. A model needs a separate copy for each history, so `unfold`
+turns the graph into a tree.
+
+```rust
+use ryft::sequences::Graph;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    let question = graph.insert(&[], vec![10, 11])?;
+    let instruction = graph.insert(&[question], vec![20])?;
+    graph.insert(&[instruction, question], vec![30, 31])?;
+
+    // The answer appears after the instruction and once more directly after the question.
+    let tree = graph.unfold();
+    let layout = tree.layout(None, |(_, tokens)| tokens.len());
+    let tokens = layout.nodes().iter().flat_map(|(_, (_, tokens))| tokens.iter().copied()).collect::<Vec<_>>();
+    assert_eq!(tokens, [10, 11, 20, 30, 31, 30, 31]);
+    assert_eq!(layout.positions(), [0, 1, 2, 3, 4, 2, 3]);
+
+    Ok(())
+}
+```
+
+The tree has one copy of a node for each path that leads to it, so its size can grow exponentially with the number of
+times that branches join again. Remove branches that you do not need with `filter` first. It also removes everything
+that only the removed nodes lead to.
+
 #### License
 
 <sup>

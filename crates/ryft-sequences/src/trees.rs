@@ -3,7 +3,7 @@
 //! Several sequences can start alike, such as the responses that a model samples for one prompt or the conversations
 //! that branch off from one another. A [`Tree`] holds values of any type and joins equal ones, so sequences with the
 //! same start share its nodes. [`Tree::layout`] then places the nodes one after another, so that the whole tree forms
-//! a single sequence.
+//! a single sequence. If sequences also join again after they differ, start with a [`Graph`](crate::Graph).
 //!
 //! # Trees of Tokens
 //!
@@ -65,8 +65,6 @@
 use std::ops::Range;
 
 use thiserror::Error;
-
-// TODO(eaplatanios): Can we also similarly add machinery for DAGs, generalizing our trees, similar to Fleet's DAGs?
 
 /// Error returned when adding a node to a [`Tree`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
@@ -178,14 +176,56 @@ impl<N> Tree<N> {
             return Ok(*existing);
         }
 
+        Ok(self.append(parent, value))
+    }
+
+    /// Adds a node even if there is an equal one with the same `parent`, which this tree must have.
+    pub(crate) fn append(&mut self, parent: Option<NodeId>, value: N) -> NodeId {
         let id = NodeId(self.nodes.len());
         self.nodes.push(TreeNode { value, children: Vec::new() });
         match parent {
             None => self.roots.push(id),
             Some(parent) => self.nodes[parent.0].children.push(id),
         }
+        id
+    }
 
-        Ok(id)
+    /// Returns the value and the indices of the children of each node, in the order in which they were added.
+    pub(crate) fn into_parts(self) -> impl Iterator<Item = (N, Vec<usize>)> {
+        self.nodes
+            .into_iter()
+            .map(|node| (node.value, node.children.into_iter().map(|child| child.0).collect()))
+    }
+
+    /// Joins each chain of nodes into a single one that holds their values in order. A chain ends at a node that has no
+    /// children or several of them. The nodes of the result are in depth-first order.
+    ///
+    /// ```text
+    ///             ┌──▶ c ──▶ d                    ┌──▶ [c, d]
+    /// a ──▶ b ────┤               ───▶   [a, b] ──┤
+    ///             └──▶ e                          └──▶ [e]
+    /// ```
+    ///
+    /// The [blocks](TreeLayout::blocks) of a layout already describe such chains, so you do not need this function to
+    /// process a tree with a model.
+    pub fn collapse_chains(self) -> Tree<Vec<N>> {
+        let mut nodes = self.nodes.into_iter().map(Some).collect::<Vec<_>>();
+        let mut tree = Tree::new();
+        let mut pending = self.roots.into_iter().rev().map(|root| (root, None)).collect::<Vec<_>>();
+        while let Some((id, parent)) = pending.pop() {
+            // Each node has at most one parent, so this function takes it only once.
+            let mut node = nodes[id.0].take().unwrap();
+            let mut chain = vec![node.value];
+            while let [child] = node.children[..] {
+                node = nodes[child.0].take().unwrap();
+                chain.push(node.value);
+            }
+
+            let id = tree.append(parent, chain);
+            pending.extend(node.children.into_iter().rev().map(|child| (child, Some(id))));
+        }
+
+        tree
     }
 
     /// Lays out this tree as a single sequence, in which each node covers `length(node)` consecutive elements. An
@@ -441,6 +481,17 @@ mod tests {
         let mut tree = Tree::new();
         assert_eq!(tree.node(parent), None);
         assert_eq!(tree.insert(Some(parent), "answer"), Err(TreeError::UnknownParent { parent: 0, node_count: 0 }));
+    }
+
+    #[test]
+    fn test_tree_collapse_chains() {
+        // The nodes `a` and `b` form a chain. Those after the branch and the other root stay separate.
+        let tree = example_tree().collapse_chains();
+        let chains = tree.layout(None, Vec::len);
+        let names = chains.nodes().iter().map(|(_, chain)| chain.iter().map(|(name, _)| *name).collect::<String>());
+        assert_eq!(names.collect::<Vec<_>>(), ["ab", "c", "d", "e"]);
+        assert_eq!(chains.predecessors(), [None, Some(0), Some(1), Some(1), None]);
+        assert!(Tree::<char>::new().collapse_chains().roots().is_empty());
     }
 
     #[test]
