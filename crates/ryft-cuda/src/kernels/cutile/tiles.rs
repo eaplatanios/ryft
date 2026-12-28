@@ -15,27 +15,31 @@
 //!
 //! # Passes
 //!
-//! The builder applies six passes before emitting the verified module:
+//! The builder applies seven passes before emitting the verified module:
 //!
 //!   1. **Dead code elimination** keeps stores and atomics and whatever they depend on. It removes unused loads, unused
 //!      loops and conditions that perform no memory writes, and unused loop-carried values and condition results.
-//!   2. **Token ordering** then orders the remaining memory operations, which Tile IR orders only through tokens.
+//!   2. **TMA store restriction** keeps the assembler from copying a tile to a parameter through the Tensor Memory
+//!      Accelerator (TMA) if a later load may read that parameter, including a load in the next iteration of a loop.
+//!      Such a copy bypasses the first level cache. `tileiras` 13.3 waits for the copy before a load that consumes
+//!      its token but does not invalidate that cache, so the load can return the elements from before the store.
+//!   3. **Token ordering** then orders the remaining memory operations, which Tile IR orders only through tokens.
 //!      A caller supplies no tokens. One pair of tokens orders accesses within a block, conservatively treating all
 //!      parameters as potentially aliased. A load waits for the last store or acquire and joins the last operation.
 //!      An acquire also orders all subsequent reads of the published data. A store or atomic update waits for the last
 //!      operation and becomes both. A loop or a condition that accesses memory carries the token of the last operation
 //!      after its other values, followed by the token of the last store when it writes memory.
-//!   3. **Multiply-add fusion** contracts an elementwise floating-point product and the sum or difference that alone
+//!   4. **Multiply-add fusion** contracts an elementwise floating-point product and the sum or difference that alone
 //!      uses it. The fused operation rounds once, so even an overflowing intermediate product can yield a finite
 //!      result. A matrix product that feeds only the update of a loop carry can accumulate directly into that carry.
-//!   4. **Loop-invariant code motion** moves pure, side-effect-free operations of a loop body whose operands are
+//!   5. **Loop-invariant code motion** moves pure, side-effect-free operations of a loop body whose operands are
 //!      defined outside of the loop in front of the outermost loop that they do not depend on. Memory loads and
 //!      operations with side effects never hoist out of potentially zero-trip loops.
-//!   5. **Dead code elimination** runs again and removes the tokens that nothing waits for.
-//!   6. **Atomic addition expansion** replaces each strict `F32` addition with a compare-and-swap loop that carries its
+//!   6. **Dead code elimination** runs again and removes the tokens that nothing waits for.
+//!   7. **Atomic addition expansion** replaces each strict `F32` addition with a compare-and-swap loop that carries its
 //!      memory token and preserves subnormal operands and results. Large tiles retry in independent groups.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cutile_ir::builder::{OpBuilder, append_op, build_single_block_region};
 use cutile_ir::bytecode::{BytecodeVersion, Opcode, write_bytecode_version};
@@ -314,14 +318,7 @@ impl Function {
             return Ok(());
         }
 
-        let mut attributes = vec![("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Weak as i64))];
-        if !self.tma_stores {
-            let hints = vec![("allow_tma".into(), Attribute::Bool(false))];
-            attributes.push((
-                "optimization_hints",
-                Attribute::OptimizationHints(OptimizationHints { entries: vec![("default".into(), hints)] }),
-            ));
-        }
+        let attributes = vec![("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Weak as i64))];
         self.append(Opcode::StoreViewTko, [&[tile, view], indices].concat(), vec![], attributes);
         Ok(())
     }
@@ -1214,7 +1211,9 @@ impl Function {
         }
 
         let mut entry = self.blocks.pop().unwrap();
+
         self.eliminate_dead_code(&mut entry);
+        self.restrict_tma_stores(&mut entry);
         self.order_memory(&mut entry);
         self.fuse_multiply_add(&mut entry);
         self.hoist_loop_invariants(&mut entry);
@@ -1512,6 +1511,37 @@ impl Function {
             }
         }
         prune(entry, &used, &graph.controls, &[], &[]);
+    }
+
+    /// Hints that ordinary partition stores must not use TMA if the options disable it or if a later load may read
+    /// the same parameter. The kind of the load does not matter because the assembler can also read a small tile of
+    /// a partition view through the cache. A load of another parameter that shares its memory needs no restriction.
+    /// It reads an immutable input, whose value never depends on the stores of the kernel.
+    fn restrict_tma_stores(&self, entry: &mut Block) {
+        let mut parameters = HashMap::new();
+        self.collect_parameters(entry, &mut parameters);
+        restrict_tma_stores(entry, !self.tma_stores, &parameters, &mut HashSet::new());
+    }
+
+    /// Records the parameter behind every pointer and view that `block` and its nested blocks derive.
+    fn collect_parameters(&self, block: &Block, parameters: &mut HashMap<Value, Value>) {
+        for operation in &block.operations {
+            // The first operand of every operation that derives an address is the pointer or view that it starts from.
+            if let (Some(source), Some(&result)) = (operation.operands.first(), operation.results.first())
+                && matches!(
+                    self.r#type(result).without_pointer_attribute(),
+                    Type::TensorView(_)
+                        | Type::PartitionView(_)
+                        | Type::Tile(TileType { element_type: TileElementType::Pointer(_), .. }),
+                )
+            {
+                parameters.insert(result, parameters.get(source).copied().unwrap_or(*source));
+            }
+
+            for nested in &operation.blocks {
+                self.collect_parameters(nested, parameters);
+            }
+        }
     }
 
     /// Orders the memory operations of `entry` with tokens, starting from one token that the entry block makes.
@@ -2014,6 +2044,12 @@ impl Operation {
         self.attributes
             .contains(&("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Acquire as i64)))
     }
+
+    /// A release publishes a flag to another device and keeps the lowering of its store.
+    fn is_release(&self) -> bool {
+        self.attributes
+            .contains(&("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Release as i64)))
+    }
 }
 
 /// Loop that encloses the operations that [`Dependencies::visit`] walks.
@@ -2293,6 +2329,61 @@ fn prune(block: &mut Block, used: &[bool], controls: &HashMap<usize, usize>, car
     }
 
     block.operations = operations;
+}
+
+/// Adds the TMA hint to the ordinary partition stores of `block` if `disabled` holds or if `loaded` contains their
+/// parameter. `loaded` starts with the parameters that the operations after `block` load and ends with those that
+/// `block` loads as well. `parameters` maps derived pointers and views to their parameters.
+fn restrict_tma_stores(
+    block: &mut Block,
+    disabled: bool,
+    parameters: &HashMap<Value, Value>,
+    loaded: &mut HashSet<Value>,
+) {
+    let parameter = |address: Value| parameters.get(&address).copied().unwrap_or(address);
+    for operation in block.operations.iter_mut().rev() {
+        match operation.opcode {
+            Opcode::LoadViewTko | Opcode::LoadPtrTko => {
+                loaded.insert(parameter(operation.operands[0]));
+            }
+            Opcode::StoreViewTko
+                if !operation.is_release() && (disabled || loaded.contains(&parameter(operation.operands[1]))) =>
+            {
+                let hints = vec![("allow_tma".into(), Attribute::Bool(false))];
+                operation.attributes.push((
+                    "optimization_hints",
+                    Attribute::OptimizationHints(OptimizationHints { entries: vec![("default".into(), hints)] }),
+                ));
+            }
+            _ => {
+                // The next iteration of a loop runs after every store of the current one.
+                if operation.opcode == Opcode::For {
+                    collect_loads(&operation.blocks[0], &parameter, loaded);
+                }
+
+                // Only one branch of a condition runs, so its stores never precede the loads of the other branch.
+                let after = loaded.clone();
+                for nested in &mut operation.blocks {
+                    let mut inner = after.clone();
+                    restrict_tma_stores(nested, disabled, parameters, &mut inner);
+                    loaded.extend(inner);
+                }
+            }
+        }
+    }
+}
+
+/// Adds the parameters that the operations of `block` load to `loaded`, including those of nested blocks.
+fn collect_loads(block: &Block, parameter: &impl Fn(Value) -> Value, loaded: &mut HashSet<Value>) {
+    for operation in &block.operations {
+        if matches!(operation.opcode, Opcode::LoadViewTko | Opcode::LoadPtrTko) {
+            loaded.insert(parameter(operation.operands[0]));
+        }
+
+        for nested in &operation.blocks {
+            collect_loads(nested, parameter, loaded);
+        }
+    }
 }
 
 /// Returns the memory access of the operations of `block`, including the nested ones.

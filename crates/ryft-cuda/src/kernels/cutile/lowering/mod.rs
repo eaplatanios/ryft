@@ -82,8 +82,9 @@
 //! that every element is valid, unless [`Options::with_pointer_loads`] selects an input for element addressing. Whole
 //! reads and writes of a rank-0 parameter access the only tile of a partition view with one element per tile. Other
 //! accesses compute one pointer per element and load, store or atomically accumulate under the intersection of the
-//! validity mask with the elements whose indices lie inside the runtime extents. `TileIr::accesses` tells which
-//! parameters have such accesses.
+//! validity mask with the elements whose indices lie inside the runtime extents. A masked load also uses a partition
+//! view if its window meets the same conditions and its mask is a literal that selects every element, as in a
+//! `load_or`. `TileIr::accesses` tells which parameters have accesses through element pointers.
 //!
 //! # Loops and Conditions
 //!
@@ -787,16 +788,29 @@ impl<'r, E: CuTileExtension> ScalarFacts<'r, E> {
         Some((operation, producer.inputs()))
     }
 
-    /// Extracts an integer scalar constant without interpreting any non-constant instruction.
+    /// Returns the constant array `value` without interpreting any non-constant instruction.
+    fn literal(&self, value: AtomId) -> Option<&Array> {
+        match &self.region.atoms()[value.index()] {
+            Atom::Constant(ArrayIrValue::Array(array)) => Some(array),
+            _ => match self.array(value)? {
+                (ArrayOperation::Constant(operation), []) => Some(operation.value()),
+                _ => None,
+            },
+        }
+    }
+
+    /// Extracts an integer scalar constant.
     fn integer(&self, value: AtomId) -> Option<i128> {
-        let array = match &self.region.atoms()[value.index()] {
-            Atom::Constant(ArrayIrValue::Array(array)) => array,
-            _ => {
-                let (ArrayOperation::Constant(operation), []) = self.array(value)? else { return None };
-                operation.value()
-            }
+        self.literal(value)?.concretize().ok()
+    }
+
+    /// Recognizes a mask that selects every element, which the authoring API stages as a broadcast scalar.
+    fn selects_all(&self, mask: AtomId) -> bool {
+        let value = match self.array(mask) {
+            Some((ArrayOperation::Broadcast(_), [value])) => *value,
+            _ => mask,
         };
-        array.concretize().ok()
+        self.literal(value).and_then(|array| array.concretize().ok()) == Some(true)
     }
 
     /// Extracts a constant of the exact type of the canonical counted loop index.
@@ -1574,15 +1588,22 @@ impl Lowering {
                         vec![]
                     }
                     KernelOperation::MaskedLoad(operation) => {
-                        let (parameter, indices, mask) =
-                            self.masked_window(operation.name(), &inputs[0], inputs[1].expression()?)?;
-                        vec![Value::computed(self.masked_gather(
-                            operation.name(),
-                            parameter,
-                            &indices,
-                            mask,
-                            inputs[2].expression()?,
-                        )?)]
+                        // A complete window without an explicit mask has no element that takes the fallback value.
+                        let complete = if facts.selects_all(instruction.inputs()[1]) {
+                            self.partition(operation.name(), &inputs[0])?
+                        } else {
+                            None
+                        };
+
+                        let tile = if let Some((view, indices)) = complete {
+                            self.function.load(view, &indices)?
+                        } else {
+                            let (parameter, indices, mask) =
+                                self.masked_window(operation.name(), &inputs[0], inputs[1].expression()?)?;
+                            self.masked_gather(operation.name(), parameter, &indices, mask, inputs[2].expression()?)?
+                        };
+
+                        vec![Value::computed(tile)]
                     }
                     KernelOperation::MaskedStore(operation) => {
                         let (parameter, indices, mask) =

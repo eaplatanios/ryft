@@ -22,6 +22,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added support for `Clamp`, `Sign`, `Abs`, `Rem`, `Sqrt`, `Logistic`, `Floor`, `Ceil`, `Round`, `SaturatingSub`, `F32`
   `Min`, integer `Neg`, `Sub` and `Div`, bitwise operations, shifts, leading zero counts, slices and concatenation.
   ROCm also supports `ExpM1`, `Log`, `Ln1p`, and `LogAddExp`.
+- Added support for matrix products that contract either axis of each input and for conversions of Boolean tiles to
+  `F32`. Derivatives of matrix products and maximum reductions need them.
 
 ### Changed
 

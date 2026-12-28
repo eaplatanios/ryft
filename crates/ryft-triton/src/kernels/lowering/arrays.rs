@@ -845,6 +845,10 @@ impl<'c, 't> Lowering<'c, 't> {
                     (DataType::F32, DataType::F16 | DataType::BF16) | (DataType::F64, DataType::F32) => {
                         append(block, arith::truncf(inputs[0], output_type, location)?)?
                     }
+                    (DataType::Boolean, DataType::F32) => {
+                        // A signed conversion would turn `true` into -1.
+                        append(block, arith::uitofp(inputs[0], output_type, location)?)?
+                    }
                     (DataType::I64, DataType::U32) => append(block, arith::trunci(inputs[0], output_type, location)?)?,
                     (DataType::I32, DataType::U32) | (DataType::U32, DataType::I32) => {
                         // Both use signless `i32` in TTIR. The consuming operation supplies the signedness.
@@ -938,7 +942,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             ArrayOperation::Dot(operation) => {
                 validate_dot(operation, types, output)?;
-                self.dot(block, [inputs[0], inputs[1]], types, &output_shape)?
+                self.dot(block, operation.dimensions(), [inputs[0], inputs[1]], types, &output_shape)?
             }
             _ => {
                 return Err(Error::Unsupported {
@@ -1032,30 +1036,42 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(result)
     }
 
-    /// Computes a rank-2 matrix product with `F32` accumulation. For `F16` and `BF16`, repeat short tiles to reach 16
-    /// rows, then select the original rows. Each row is independent, so repetition adds no terms to a sum.
+    /// Computes a rank-2 matrix product with `F32` accumulation along the contracting axes in `dimensions`, which
+    /// [`validate_dot`] has checked. For `F16` and `BF16`, repeat short tiles to reach 16 rows, then select the
+    /// original rows. Each row is independent, so repetition adds no terms to a sum.
     fn dot(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
+        dimensions: &DotDimensionNumbers,
         mut operands: [Native<'c, 't>; 2],
         types: &[ArrayType],
         output: &[usize],
     ) -> Result<Native<'c, 't>, Error> {
         let location = self.location;
         let element = types[0].data_type();
-        for (value, r#type) in operands.iter_mut().zip(types) {
-            let shape = shape(r#type)?;
+        let left_axis = dimensions.lhs_contracting_dimensions()[0];
+        let right_axis = dimensions.rhs_contracting_dimensions()[0];
+
+        // `tt.dot` contracts the last axis of its left operand with the first axis of its right operand. Its result
+        // then has the free axis of the left operand first, as in the array operation.
+        for ((value, r#type), transposed) in operands.iter_mut().zip(types).zip([left_axis == 0, right_axis == 1]) {
+            let mut shape = shape(r#type)?;
             if shape.iter().any(|extent| !extent.is_power_of_two()) {
                 let (_, mask) = self.indices(block, &shape)?;
                 let zero = self.zero_or_one(block, element, &shape, false)?;
                 *value = append(block, arith::select(mask, *value, zero, location)?)?;
+            }
+
+            if transposed {
+                shape.reverse();
+                *value = append(block, tt::trans(*value, &[1, 0], self.r#type(element, &shape)?, location)?)?;
             }
         }
 
         let [rows, columns] = self.physical(output)?[..] else { unreachable!() };
         let mut height = rows;
         if element != DataType::F32 {
-            let depth = self.physical(&shape(&types[0])?)?[1];
+            let depth = self.physical(&shape(&types[0])?)?[left_axis];
             if depth < 16 || columns < 16 {
                 return Err(Error::Unsupported {
                     operation: DOT_OPERATION_NAME,
@@ -1112,13 +1128,19 @@ fn validate_default_accuracy(operation: &'static str, accuracy: Accuracy) -> Res
     }
 }
 
-/// Accepts only a single product of the original inputs with `F32` accumulation. An algorithm that would additionally
-/// round its inputs, decompose them, or permit imprecise accumulation requires a different lowering.
+/// Accepts only a single product of the original inputs with `F32` accumulation. Either input can be transposed. An
+/// algorithm that would additionally round its inputs, decompose them, or permit imprecise accumulation requires a
+/// different lowering.
 pub(crate) fn validate_dot(operation: &DotOperation, types: &[ArrayType], output: &ArrayType) -> Result<(), Error> {
-    if operation.dimensions() != &DotDimensionNumbers::matmul() || types.iter().any(|r#type| r#type.rank() != 2) {
+    // Type inference has already checked that both inputs have the same number of contracting and batching axes.
+    let dimensions = operation.dimensions();
+    if dimensions.lhs_contracting_dimensions().len() != 1
+        || !dimensions.lhs_batching_dimensions().is_empty()
+        || types.iter().any(|r#type| r#type.rank() != 2)
+    {
         return Err(Error::Unsupported {
             operation: DOT_OPERATION_NAME,
-            reason: "only rank-2 matrix multiplications are supported".into(),
+            reason: "requires rank-2 inputs with one contracting axis each and no batching axes".into(),
         });
     }
 
@@ -1202,16 +1224,19 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        AbsOperation, AndOperation, ArrayElement, Atan2Operation, BroadcastLikeOperation, BroadcastOperation,
-        CeilOperation, ClampOperation, CompareOperation, ConcatenateOperation, ConvertElementTypeOperation,
-        CosOperation, CountLeadingZerosOperation, DivOperation, ErfOperation, ExpM1Operation, ExpOperation,
-        FillLikeOperation, FloorOperation, IotaLikeOperation, IotaOperation, Layout, Ln1pOperation, LogAddExpOperation,
-        LogOperation, LogisticOperation, MaxOperation, MinOperation, NegOperation, NotOperation, OrOperation,
-        PowOperation, Reduce, RemOperation, RoundOperation, SaturatingSubOperation, SelectOperation, ShiftOperation,
-        SignOperation, SinOperation, SliceOperation, SqrtOperation, StridedLayout, SubOperation, TanOperation,
-        TanhOperation, Tolerance, TransposeOperation, Typed, XorOperation, f16,
+        AbsOperation, AndOperation, ArrayElement, ArrayIrOperation, Atan2Operation, BroadcastLikeOperation,
+        BroadcastOperation, CeilOperation, ClampOperation, CompareOperation, ConcatenateOperation,
+        Context as CoreContext, ConvertElementTypeOperation, CosOperation, CountLeadingZerosOperation, DivOperation,
+        ErfOperation, ExpM1Operation, ExpOperation, FillLikeOperation, FloorOperation, IotaLikeOperation,
+        IotaOperation, Layout, Ln1pOperation, LogAddExpOperation, LogOperation, LogisticOperation, MaxOperation,
+        MinOperation, NegOperation, NotOperation, OrOperation, PowOperation, Reduce, ReferenceRead, ReferenceWrite,
+        RemOperation, RoundOperation, SaturatingSubOperation, SelectOperation, ShiftOperation, SignOperation,
+        SinOperation, SliceOperation, SqrtOperation, StridedLayout, SubOperation, TanOperation, TanhOperation,
+        Tolerance, TransposeOperation, Typed, XorOperation, f16,
     };
-    use ryft_kernels::KernelSchedule;
+    use ryft_kernels::{
+        Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSchedule,
+    };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::arith::{CmpiOperation, CmpiOperationRef, IntegerComparisonPredicate};
     use ryft_mlir::dialects::triton::tt::{END_ATTRIBUTE, START_ATTRIBUTE, SYMBOL_ATTRIBUTE};
@@ -1725,6 +1750,23 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_array_boolean_conversion() {
+        // The unsigned conversion maps `true` to 1. Every other floating-point type remains unsupported.
+        let predicate = ArrayType::new_static(DataType::Boolean, [4]);
+        let conversion = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::F32, false));
+        assert_eq!(lowered_array(CUDA, conversion, vec![predicate.clone()]).unwrap().0, ["arith.uitofp"]);
+
+        for data_type in [DataType::F16, DataType::BF16, DataType::F64] {
+            let conversion = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(data_type, false));
+            assert!(matches!(
+                lowered_array(CUDA, conversion, vec![predicate.clone()]),
+                Err(Error::Unsupported { operation: "convert_element_type", reason })
+                    if reason == "unsupported tile element conversion",
+            ));
+        }
+    }
+
+    #[test]
     fn test_lowering_array_broadcast_like() {
         // Replicating along a new leading axis and stretching a unit axis both reshape before broadcasting, and the
         // exemplar's element type does not matter.
@@ -1945,12 +1987,35 @@ mod tests {
                 if reason == "requires matching `F16`, `BF16` or `F32` inputs with `F32` accumulation and output",
         ));
 
-        let batched = DotOperation::new(DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]));
-        assert!(matches!(
-            lowered_array(CUDA, ArrayOperation::Dot(batched), vec![ArrayType::new_static(DataType::F32, [2, 2, 2]); 2]),
-            Err(Error::Unsupported { operation: "dot", reason })
-                if reason == "only rank-2 matrix multiplications are supported",
-        ));
+        // Batching axes, a second contracting axis and an input that is not a matrix need another lowering.
+        for (dimensions, left, right) in [
+            (DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]), vec![2, 2, 2], vec![2, 2, 2]),
+            (DotDimensionNumbers::new(vec![1], vec![1], vec![0], vec![0]), vec![2, 2], vec![2, 2]),
+            (DotDimensionNumbers::new(vec![0, 1], vec![0, 1], vec![], vec![]), vec![2, 2], vec![2, 2]),
+            (DotDimensionNumbers::matmul(), vec![2, 2], vec![2]),
+        ] {
+            let types = [left, right].map(|shape| ArrayType::new_static(DataType::F32, shape)).to_vec();
+            assert!(matches!(
+                lowered_array(CUDA, ArrayOperation::Dot(DotOperation::new(dimensions)), types),
+                Err(Error::Unsupported { operation: "dot", reason })
+                    if reason == "requires rank-2 inputs with one contracting axis each and no batching axes",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_lowering_array_dot_transposed_inputs() {
+        // Every case computes a 4 × 2 product with a depth of 8. Only inputs with the contracting axis in another
+        // position than in a matrix multiplication are transposed.
+        for (left_axis, right_axis, left, right, transposed) in
+            [(1, 0, [4, 8], [8, 2], 0), (0, 0, [8, 4], [8, 2], 1), (1, 1, [4, 8], [2, 8], 1), (0, 1, [8, 4], [2, 8], 2)]
+        {
+            let dimensions = DotDimensionNumbers::new(vec![left_axis], vec![right_axis], vec![], vec![]);
+            let types = [left, right].map(|shape| ArrayType::new_static(DataType::F32, shape)).to_vec();
+            let (names, _) = lowered_array(CUDA, ArrayOperation::Dot(DotOperation::new(dimensions)), types).unwrap();
+            let expected = [vec!["tt.trans"; transposed], vec!["arith.constant", "tt.splat", "tt.dot"]].concat();
+            assert_eq!(names, expected);
+        }
     }
 
     #[test]
@@ -1978,6 +2043,41 @@ mod tests {
             rejection(&product::definition(&left, &right).unwrap()),
             ("dot", "BF16 products require physical depth and width of at least 16".to_owned()),
         );
+    }
+
+    #[test]
+    fn test_lower_bf16_dot_transposed_inputs() {
+        // The three rows, the depth of 17 and the width of 13 need padding, which is masked before the transpose. The
+        // rows are then repeated as for a matrix multiplication.
+        let types = [
+            ArrayType::new_static(DataType::BF16, [17, 3]),
+            ArrayType::new_static(DataType::BF16, [13, 17]),
+            ArrayType::new_static(DataType::F32, [3, 13]),
+        ];
+        let accesses =
+            [KernelParameterAccess::ReadOnly, KernelParameterAccess::ReadOnly, KernelParameterAccess::WriteOnly];
+        let parameters = types.iter().cloned().zip(accesses);
+        let parameters = parameters.map(|(r#type, access)| KernelParameter::whole_array(r#type, access).unwrap());
+        let call = KernelCallOperation::new(Grid::empty(), parameters.collect()).unwrap();
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            let inputs = [references[0].read()?, references[1].read()?];
+            let dot = DotOperation::new(DotDimensionNumbers::new(vec![0], vec![1], vec![], vec![]))
+                .with_accumulation_type(DataType::F32);
+            let operation = ArrayIrOperation::from(ArrayOperation::Dot(dot));
+            references[2].write(&inputs[0].context().bind(operation, vec![], &inputs)?.remove(0))
+        })
+        .unwrap();
+
+        let module = lowered_module(&definition);
+        let lines = module.lines().map(str::trim).collect::<Vec<_>>();
+        let transposes = lines.iter().filter(|line| line.contains("tt.trans")).collect::<Vec<_>>();
+        assert_eq!(transposes.len(), 2);
+        assert!(transposes[0].ends_with("tensor<32x4xbf16> -> tensor<4x32xbf16>"));
+        assert!(transposes[1].ends_with("tensor<16x32xbf16> -> tensor<32x16xbf16>"));
+
+        let dot = lines.iter().find(|line| line.contains("tt.dot")).unwrap();
+        assert!(dot.ends_with("tensor<16x32xbf16> * tensor<32x16xbf16> -> tensor<16x16xf32>"));
+        assert_eq!(module.matches("tt.gather").count(), 1);
     }
 
     #[test]

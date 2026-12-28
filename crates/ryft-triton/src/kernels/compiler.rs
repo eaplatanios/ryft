@@ -1135,7 +1135,8 @@ mod tests {
 
     use ryft_core::{
         Add, Array, ArrayIrType, ArrayIrValue, Compare, CustomCallOperation, DataType, DotAlgorithmPreset,
-        InstructionId, Layout, Operation, ProgramBuilder, ProgramError, ReferenceRead, ReferenceWrite, StridedLayout,
+        DotDimensionNumbers, DotOperation, InstructionId, Layout, Operation, ProgramBuilder, ProgramError,
+        ReferenceRead, ReferenceWrite, StridedLayout,
     };
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter, KernelParameterAccess,
@@ -1636,30 +1637,42 @@ mod tests {
     }
 
     #[test]
-    fn test_compiler_report_dot_precision() {
+    fn test_compiler_report_dot() {
         let array = ArrayType::new_static(DataType::F32, [32, 32]);
         let definition = matrix::definition(&array, &array).unwrap();
-        let body = definition
-            .body()
-            .map_operations(|operation| {
-                Ok(match operation {
-                    KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot))) => {
-                        let dot = dot.clone().with_precision(DotAlgorithmPreset::TF32_TF32_F32);
-                        KernelOperation::Portable(ArrayIrOperation::from(ArrayOperation::Dot(dot)))
-                    }
-                    _ => operation.clone(),
-                })
-            })
-            .unwrap();
-        let definition = KernelDefinition::new(definition.operation().clone(), body).unwrap();
-        let kernel = definition.verify().unwrap();
-
         let target = Target::Cuda { major: 12, minor: 1 };
-        let report = Compiler::new().report(&kernel, &target, &Options::default(), &KernelSchedule::new());
-        let expected = "Triton cannot lower `dot`: precision `tf32_tf32_f32` requires conversions or accumulation \
-                        other than an IEEE F32 dot";
-        assert!(report.settings().iter().any(|(key, setting)| key.starts_with("precision[")
-            && matches!(setting, KernelSetting::Rejected { reason, .. } if reason == expected)));
+
+        // The lowering transposes both inputs of the first product and cannot round the inputs of the second.
+        let transposed = DotDimensionNumbers::new(vec![0], vec![1], vec![], vec![]);
+        for (dot, expected) in [
+            (DotOperation::new(transposed), KernelSetting::Applied("tt.dot".into())),
+            (
+                DotOperation::matmul().with_precision(DotAlgorithmPreset::TF32_TF32_F32),
+                KernelSetting::Rejected {
+                    requested: "tt.dot".into(),
+                    reason: "Triton cannot lower `dot`: precision `tf32_tf32_f32` requires conversions or \
+                             accumulation other than an IEEE F32 dot"
+                        .into(),
+                },
+            ),
+        ] {
+            let body = definition
+                .body()
+                .map_operations(|operation| {
+                    Ok(match operation {
+                        KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_))) => {
+                            KernelOperation::Portable(ArrayIrOperation::from(ArrayOperation::Dot(dot.clone())))
+                        }
+                        _ => operation.clone(),
+                    })
+                })
+                .unwrap();
+            let definition = KernelDefinition::new(definition.operation().clone(), body).unwrap();
+            let kernel = definition.verify().unwrap();
+
+            let report = Compiler::new().report(&kernel, &target, &Options::default(), &KernelSchedule::new());
+            assert!(report.settings().values().any(|choice| choice == &expected));
+        }
     }
 
     #[test]

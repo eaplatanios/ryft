@@ -66,6 +66,11 @@ program. With 4, 6 or 8 blocks, each consecutive pair runs a separate program. I
 triples the number of programs in a cluster while keeping the tile size per program unchanged. Schedules with fixed
 participant counts still require their exact launch. Inspect `compiled.launch()` for the selected dimensions.
 
+Two blocks can also run one program each. Append `.with_blocks_per_program(1)?` to a launch with two blocks per cluster.
+The compiler then finds the tiles that both programs load in a loop with at least two pipeline stages. Each block loads
+one half of such a tile from global memory and sends it to both blocks. Refer to
+[`with_blocks_per_program`][blocks-per-program] for an example and the requirements.
+
 ### Lowering
 
 [`Compiler::module`](../api/ryft_mosaic/kernels/gpu/struct.Compiler.html#method.module) admits the verified kernel and
@@ -391,6 +396,7 @@ storage required by the kernel, including alignment gaps and barriers.
   of `ryft-xla-sys` records the format versions and the plugin requirements of the Mosaic GPU runtime.
 - [CUDA](cuda.md) and [Triton](triton.md) compile the same kernel with the other two GPU compilers.
 
+[blocks-per-program]: ../api/ryft_mosaic/kernels/gpu/struct.Launch.html#method.with_blocks_per_program
 [global-scaling]: ../api/ryft_core/operations/quantization/enum.Nvfp4GlobalScaling.html
 [launch]: ../api/ryft_mosaic/kernels/gpu/struct.Launch.html
 [loop-schedule]: ../api/ryft_mosaic/kernels/gpu/scheduling/enum.LoopSchedule.html
