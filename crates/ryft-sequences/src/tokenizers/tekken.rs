@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::{Value, from_str};
 
 use crate::tokenizers::byte_pair_encoding::{
-    BYTE_TOKEN_COUNT, BytePairEncodingError, BytePairEncodingTokenizer, RankedVocabulary,
+    BYTE_TOKEN_COUNT, BytePairEncodingError, BytePairEncodingTokenizer, VocabularyBuilder,
 };
 use crate::tokenizers::matching::SplitPattern;
 use crate::tokenizers::{
@@ -162,7 +162,7 @@ impl TekkenTokenizer {
 
         let serialization_error =
             |error: BytePairEncodingError| TokenizerError::Serialization { message: error.to_string() };
-        let mut vocabulary = RankedVocabulary::new(special_tokens).map_err(serialization_error)?;
+        let mut builder = VocabularyBuilder::new(special_tokens).map_err(serialization_error)?;
 
         let Some(Value::Array(token_entries)) = definition.get("vocab") else {
             return Err(TokenizerError::Serialization { message: "`vocab` must be an array".to_string() });
@@ -177,7 +177,7 @@ impl TekkenTokenizer {
             });
         }
 
-        vocabulary.reserve(ordinary_token_count).map_err(serialization_error)?;
+        builder.reserve(ordinary_token_count).map_err(serialization_error)?;
         for (rank, entry) in token_entries[..ordinary_token_count].iter().enumerate() {
             let Value::Object(entry) = entry else {
                 return Err(TokenizerError::Serialization { message: format!("`vocab[{rank}]` must be an object") });
@@ -196,10 +196,10 @@ impl TekkenTokenizer {
             .ok_or_else(|| TokenizerError::Serialization {
                 message: format!("`vocab[{rank}].token_bytes` must be a non-empty base64 string"),
             })?;
-            vocabulary.push(bytes).map_err(serialization_error)?;
+            builder.push(bytes).map_err(serialization_error)?;
         }
 
-        let tokenizer = vocabulary.finish(pattern, "config.pattern").map_err(serialization_error)?;
+        let tokenizer = builder.finish(pattern, "config.pattern").map_err(serialization_error)?;
         Ok(Self { tokenizer })
     }
 }
