@@ -49,7 +49,9 @@ impl Storage {
                 let permissions = [ffi::MEMORY_ACCESS_READ, ffi::MEMORY_ACCESS_READ_WRITE];
                 Self::allocate(driver, &[devices[owner], devices[writer]], 0, bytes, 1, permissions)
             }
-            _ => Err(Error::invalid_argument("a peer mapping requires one writer")),
+            KernelParameterAccess::WriteOnly | KernelParameterAccess::ReadWrite => {
+                Err(Error::invalid_argument("a peer mapping requires one writer"))
+            }
         }
     }
 

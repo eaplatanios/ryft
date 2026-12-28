@@ -403,8 +403,8 @@ __device__ __forceinline__ void pack_pair(
     const unsigned short* input, const float* scale, const float* transformed_scale, const Counter* state,
     Byte* elements, Byte* block_scales, Byte* transposed_elements, Byte* transposed_scales, unsigned n
 ) {
-    // Tiled launches cover complete tiles. The row pass fills the tile before each lane reads a column.
-    // A compact launch may have a partial tile, so its column pass reads the input directly.
+    // In a tiled launch, the column pass reads the values that the row pass keeps here instead of loading them again.
+    // Compact launches have not been measured with this tile, so their column pass still reads the input directly.
     __shared__ __align__(16) unsigned short tile[16][128];
     const unsigned thread = threadIdx.x;
 
@@ -511,8 +511,8 @@ __device__ __forceinline__ void pack_pair_native(
     const unsigned short* input, const float* scale, const float* transformed_scale, const Counter* state,
     Byte* elements, Byte* block_scales, Byte* transposed_elements, Byte* transposed_scales, unsigned n
 ) {
-    // Tiled launches cover complete tiles. The row pass fills the tile before each lane reads a column.
-    // A compact launch may have a partial tile, so its column pass reads the input directly.
+    // In a tiled launch, the column pass reads the values that the row pass keeps here instead of loading them again.
+    // Compact launches have not been measured with this tile, so their column pass still reads the input directly.
     __shared__ __align__(16) unsigned short tile[16][128];
     const unsigned thread = threadIdx.x;
     uint2 words[2];

@@ -420,22 +420,7 @@ impl<V: Value, O: Operation<Type = V::Type>> ProgramBuilder<V, O> {
             .collect::<Result<Vec<_>, _>>()?;
         let mut program = program.with_instantiated_type_identities(input_types.as_slice())?;
 
-        // A fresh target must not alias any type identity already live in the destination entry or its sealed regions.
-        let mut unavailable_type_identities = Vec::new();
-        for atom in &self.atoms {
-            let r#type = atom.r#type();
-            unavailable_type_identities.extend(r#type.identities().map(|(_, identity)| identity.clone()));
-        }
-        for region_index in 0..self.regions.len() {
-            let signature = self
-                .regions
-                .type_identity_signature(RegionId::new(region_index))
-                .expect("iterating a region arena by index must produce valid region identifiers");
-            unavailable_type_identities.extend(signature.identities().iter().cloned());
-        }
-
-        // Reserve every source type identity before generating targets, while retaining the internally defined subset
-        // that this splice must rename.
+        // Collect the internally defined source type identities, which this splice must rename.
         let entry_identities = program.type_identity_signature().input_identities();
         let mut internal_type_identities = Vec::new();
         for region_index in 0..program.regions().len() {
@@ -443,7 +428,6 @@ impl<V: Value, O: Operation<Type = V::Type>> ProgramBuilder<V, O> {
                 .regions()
                 .type_identity_signature(RegionId::new(region_index))
                 .expect("iterating a region arena by index must produce valid region identifiers");
-            unavailable_type_identities.extend(signature.identities().iter().cloned());
 
             // A closed rule can locally define a dimension also bound by the enclosing entry. Its caller binding
             // must remain consistent with that rule and the relocated entry input atoms.
@@ -456,17 +440,40 @@ impl<V: Value, O: Operation<Type = V::Type>> ProgramBuilder<V, O> {
             );
         }
 
-        let mut renaming = TypeIdentityRenaming::new();
-        for identity in internal_type_identities {
-            if renaming.replacements().iter().any(|(source, _)| source == &identity) {
-                continue;
-            }
-            let target = renaming.insert_fresh(identity, unavailable_type_identities.as_slice())?;
-            unavailable_type_identities.push(target);
-        }
+        // Scan the destination only when there is something to rename, so that repeatedly splicing a program without
+        // internal identities takes time proportional to that program and not to the growing destination.
+        if !internal_type_identities.is_empty() {
+            // A fresh target must not alias any type identity already live in the destination entry, in its sealed
+            // regions or in the source program.
+            let mut unavailable_type_identities = Vec::new();
 
-        if !renaming.is_identity() {
-            program = Cow::Owned(program.rename_type_identities(&renaming)?);
+            for atom in &self.atoms {
+                let r#type = atom.r#type();
+                unavailable_type_identities.extend(r#type.identities().map(|(_, identity)| identity.clone()));
+            }
+
+            for regions in [&self.regions, program.regions()] {
+                for region_index in 0..regions.len() {
+                    let signature = regions
+                        .type_identity_signature(RegionId::new(region_index))
+                        .expect("iterating a region arena by index must produce valid region identifiers");
+                    unavailable_type_identities.extend(signature.identities().iter().cloned());
+                }
+            }
+
+            let mut renaming = TypeIdentityRenaming::new();
+            for identity in internal_type_identities {
+                if renaming.replacements().iter().any(|(source, _)| source == &identity) {
+                    continue;
+                }
+
+                let target = renaming.insert_fresh(identity, unavailable_type_identities.as_slice())?;
+                unavailable_type_identities.push(target);
+            }
+
+            if !renaming.is_identity() {
+                program = Cow::Owned(program.rename_type_identities(&renaming)?);
+            }
         }
 
         // The two closures below never run concurrently, but both need `&mut` access to this builder. A `RefCell` lets

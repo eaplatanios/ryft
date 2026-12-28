@@ -624,14 +624,25 @@ where
             // consumers use the same rounded value, and forwarding comes last, as for partial evaluation.
             let placement: Rc<dyn ResidualPlacement<C::Constant, C::Operation>> =
                 Rc::new(RoundedResidualPlacement::new(self.policy.clone(), ExcessPrecisionRounding));
-            let (partition, _) = fused.entry_region_ref().partition_with_configuration(
+            let partition = fused.entry_region_ref().partition_with_configuration(
                 input_known.as_slice(),
                 true,
                 true,
                 true,
                 Some(required_known_outputs.as_slice()),
                 Some(placement),
-            )?;
+            );
+
+            // An operation can support a fused derivative that this partition cannot split. Its rule rejects the body
+            // only when linearizing it directly, so prefer that error, which names the operation's actual limitation.
+            let (partition, _) = match partition {
+                Ok(partition) => partition,
+                Err(error) => {
+                    driver.linearize_program(body, active_input_indices.as_slice(), Some(&[]))?;
+                    return Err(error.into());
+                }
+            };
+
             let partition = partition.with_rounded_residuals(&ExcessPrecisionRounding, true)?.forward_residuals()?;
             let residual_operation =
                 fused_operation.with_residual_optimization_barrier(&partition).with_differentiated(true);
