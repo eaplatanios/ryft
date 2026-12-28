@@ -944,15 +944,13 @@ impl Debug for UnicodeEncoding {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Replaces spaces with the model's marker and reuses the now absent ASCII space to delimit independent pieces.
 /// The encoder removes the delimiters and processes all pieces in one call. For example, if no merge crosses from
 /// `a` to `▁`, the two spaces in `a  b` can start a new piece together:
 ///
 /// ```text
-/// Original text     a  b
-/// Encoder input     a ▁▁b
+/// Original Text     a  b
+/// Encoder Input     a ▁▁b
 /// Pieces           [a][▁▁b]
 /// ```
 #[derive(Clone)]
@@ -965,7 +963,7 @@ struct UnicodeSplitter {
 }
 
 impl UnicodeSplitter {
-    /// Adapts the encoder definition only when the model has a usable split. Otherwise the original normalizer and
+    /// Adapts the encoder definition only when the model has a usable split. Otherwise, the original normalizer and
     /// pre-tokenizer still apply, including the encoder's validation of an unrecognized split behavior.
     fn new(
         definition: &mut Value,
@@ -994,21 +992,25 @@ impl UnicodeSplitter {
                 .and_then(token_id_from_value)
                 .is_some_and(|id| added.get(&id).is_none_or(|entry| !entry.special))
         };
+
         if !ordinary(marker) {
             return None;
         }
 
         let mut split_after = [false; 128];
+
         for (byte, split) in split_after.iter_mut().enumerate() {
             let character = char::from(byte as u8);
             *split = character != ' ' && ordinary(character) && !merged_characters.contains(&(character, marker));
         }
+
         if !split_after.contains(&true) {
             return None;
         }
 
         definition["normalizer"] = Value::Null;
         definition["pre_tokenizer"] = json!({"type": "CharDelimiterSplit", "delimiter": " "});
+
         Some(Self { marker, split_after })
     }
 
@@ -1032,12 +1034,13 @@ impl UnicodeSplitter {
             start = position + 1;
         }
         input.push_str(&text[start..]);
+
         Cow::Owned(input)
     }
 }
 
-/// Completed ordinary segments shared by clones of one tokenizer. A cache hit still needs fresh origins because
-/// the same segment can start at different offsets.
+/// Completed ordinary segments shared by clones of one tokenizer. A cache hit still needs fresh origins because the
+/// same segment can start at different offsets.
 struct SegmentCache {
     /// Maximum total size of the cached text and identifiers in bytes.
     maximum_bytes: usize,
@@ -1137,6 +1140,7 @@ impl EncodingScheme {
         for key in ["truncation", "padding", "piece_normalizer"] {
             validate_disabled(&definition[key], key, "an object", Value::is_object)?;
         }
+
         validate_disabled(&model["dropout"], "model.dropout", "a number", Value::is_number)?;
         for key in ["continuing_subword_prefix", "end_of_word_suffix"] {
             // An empty string adds nothing to a symbol, like `null`.
@@ -1158,10 +1162,12 @@ impl EncodingScheme {
         let content = normalizer["content"].as_str().ok_or_else(|| TokenizerError::Serialization {
             message: "`normalizer.content` must be a string".to_string(),
         })?;
+
         let marker =
             content.parse::<char>().ok().filter(|&c| c != ' ').ok_or_else(|| TokenizerError::Serialization {
                 message: "`normalizer.content` must be a single character other than a space".to_string(),
             })?;
+
         if parse_pattern(normalizer, "String", "normalizer")? != " " {
             return Err(TokenizerError::Serialization {
                 message: "`normalizer.pattern` must match a literal space".to_string(),
@@ -1191,18 +1197,22 @@ impl EncodingScheme {
         }
 
         validate_boolean(model.get("byte_fallback"), Some(false), true, "model.byte_fallback")?;
+
         if model["byte_level"] == true {
             return Err(TokenizerError::Serialization {
                 message: "Unicode byte fallback is incompatible with a byte level model".to_string(),
             });
         }
+
         if !matches!(model["unk_token"], Value::Null | Value::String(_)) {
             return Err(TokenizerError::Serialization {
                 message: "`model.unk_token` must be a string or `null`".to_string(),
             });
         }
+
         parse_boolean(model.get("fuse_unk"), Some(false), "model.fuse_unk")?;
         validate_boolean(model.get("ignore_merges"), Some(false), false, "model.ignore_merges")?;
+
         Ok(Self::Unicode(Box::new(UnicodeEncoding::new(marker))))
     }
 
@@ -1220,6 +1230,7 @@ impl EncodingScheme {
         } else {
             (pre_tokenizer, [].as_slice(), "pre_tokenizer".to_string())
         };
+
         validate_component(byte_level, &path, "ByteLevel")?;
         for key in ["add_prefix_space", "use_regex"] {
             validate_boolean(byte_level.get(key), Some(true), false, &format!("{path}.{key}"))?;
@@ -1231,8 +1242,8 @@ impl EncodingScheme {
             let path = format!("pre_tokenizer.pretokenizers[{index}]");
             let pattern = parse_split(split, &path, "Regex")?;
 
-            // The encoder recognizes several CL100K digit limits but groups digits in threes for all of them
-            // except the bare `\p{N}`. Keep two-digit and unbounded runs on Ryft's splitter.
+            // The encoder recognizes several CL100K digit limits but groups digits in threes for all of them except
+            // the bare `\p{N}`. Keep two-digit and unbounded runs on Ryft's splitter.
             if splits.len() == 1 {
                 if matches!(pattern, GPT2 | CL100K | O200K | TEKKEN | KIMI_K2) {
                     delegation = SplitDelegation::Always;
@@ -1271,9 +1282,11 @@ impl EncodingScheme {
         }
 
         let model = &mut definition["model"];
+
         let Value::Object(mut ordinary) = model["vocab"].take() else {
             return Err(TokenizerError::Serialization { message: "`model.vocab` must be an object".to_string() });
         };
+
         vocabulary.reserve(ordinary.len());
         entries.reserve(ordinary.len());
 
@@ -1291,15 +1304,17 @@ impl EncodingScheme {
             let id = token_id_from_value(value).ok_or_else(|| TokenizerError::Serialization {
                 message: format!("`model.vocab` maps `{token}` to `{value}`, which does not fit in `usize`"),
             })?;
+
             if vocabulary.insert(token.clone(), id).is_some_and(|added_id| added_id != id) {
                 return Err(TokenizerError::Serialization {
                     message: format!("the added token `{token}` conflicts with its identifier in `model.vocab`"),
                 });
             }
+
             let entry = entries.entry(id).or_insert_with(|| VocabularyEntry { content: token.clone(), special: false });
             if entry.content != *token {
                 return Err(TokenizerError::Serialization {
-                    message: format!("the vocabulary maps both `{}` and `{token}` to `{id}`", entry.content),
+                    message: format!("the vocabulary maps both `{}` and `{}` to `{}`", entry.content, token, id),
                 });
             }
 
@@ -1310,6 +1325,7 @@ impl EncodingScheme {
                 excluded.insert(token.clone(), None);
                 continue;
             }
+
             if token.len() > u16::MAX as usize && (!byte_level || token.chars().count() > u16::MAX as usize) {
                 return Err(TokenizerError::Serialization {
                     message: format!("model token `{id}` exceeds the encoder limit of 65535 bytes"),
@@ -1318,6 +1334,7 @@ impl EncodingScheme {
 
             *value = Value::from(dense.ids.len());
             dense.ids.push(id);
+
             if byte_level {
                 dense.offsets.push(dense.bytes.len());
 
@@ -1330,8 +1347,8 @@ impl EncodingScheme {
             dense.offsets.push(dense.bytes.len());
             dense.bytes.shrink_to_fit();
 
-            // The encoder silently skips absent bytes. Give each one a private identifier so we can report it
-            // at encoding time, even when a special token shares its spelling.
+            // The encoder silently skips absent bytes. Give each one a private identifier so we can report it at
+            // encoding time, even when a special token shares its spelling.
             for (byte, character) in BYTE_CHARACTERS.into_iter().enumerate() {
                 let token = character.to_string();
                 if !ordinary.contains_key(&token) || excluded.contains_key(&token) {
@@ -1340,8 +1357,8 @@ impl EncodingScheme {
             }
         }
 
-        // The upstream loader validates ordinary merges. Check the ones we remove against the original
-        // vocabulary so that a placeholder for a missing byte cannot make a malformed merge valid.
+        // The upstream loader validates ordinary merges. Check the ones we remove against the original vocabulary
+        // so that a placeholder for a missing byte cannot make a malformed merge valid.
         if !excluded.is_empty()
             && let Some(merges) = model["merges"].as_array_mut()
         {
@@ -1350,20 +1367,25 @@ impl EncodingScheme {
                 // The converter has checked that every merge is a pair of strings.
                 let left = pair[0].as_str().unwrap();
                 let right = pair[1].as_str().unwrap();
+
                 product.clear();
                 product.push_str(left);
                 product.push_str(right);
+
                 let tokens = [left, right, &product];
                 if !tokens.iter().any(|token| excluded.contains_key(*token)) {
                     continue;
                 }
+
                 if let Some(token) = tokens.into_iter().find(|token| !ordinary.contains_key(*token)) {
                     return Err(TokenizerError::Serialization {
                         message: format!("`model.merges[{rank}]` refers to `{token}`, which is not in `model.vocab`"),
                     });
                 }
+
                 *pair = Value::Null;
             }
+
             merges.retain(|pair| !pair.is_null());
         }
 
@@ -1386,6 +1408,7 @@ impl EncodingScheme {
             // Complete byte fallback makes the unknown token unreachable, even if it is special.
             model["unk_token"] = Value::Null;
         }
+
         model["vocab"] = Value::Object(ordinary);
 
         let json = definition.to_string();
@@ -1408,8 +1431,8 @@ impl EncodingScheme {
     }
 }
 
-/// Vocabulary of the ordinary encoder. Missing byte placeholders follow the ordinary identifiers and have no
-/// spellings. Unicode token origins depend on the input characters, so only byte-level models store original bytes.
+/// Vocabulary of the ordinary encoder. Missing byte placeholders follow the ordinary identifiers and have no spellings.
+/// Unicode token origins depend on the input characters, so only byte-level models store original bytes.
 #[derive(Clone)]
 struct EncoderVocabulary {
     /// Original identifiers in dense order. Only ordinary tokens have entries here.
@@ -1495,15 +1518,18 @@ fn validate_component(value: &Value, path: &str, expected: &str) -> Result<(), T
     if value.is_null() && expected == "ByteLevel" {
         return Err(TokenizerError::Serialization { message: format!("`{path}` must specify `ByteLevel`") });
     }
+
     if !value.is_object() {
         return Err(TokenizerError::Serialization { message: format!("`{path}` must be an object") });
     }
+
     let kind = value["type"]
         .as_str()
         .ok_or_else(|| TokenizerError::Serialization { message: format!("`{path}.type` must be a string") })?;
     if kind != expected {
         return Err(TokenizerError::Serialization { message: format!("`{path}` of type `{kind}` is not supported") });
     }
+
     Ok(())
 }
 
@@ -1518,9 +1544,11 @@ fn validate_disabled(
     if value.is_null() {
         return Ok(());
     }
+
     if !is_valid(value) {
         return Err(TokenizerError::Serialization { message: format!("`{path}` must be {expected} or `null`") });
     }
+
     Err(TokenizerError::Serialization { message: format!("`{path}` must be `null` but is `{value}`") })
 }
 
@@ -1574,12 +1602,15 @@ fn parse_pattern<'o>(fields: &'o Value, kind: &str, path: &str) -> Result<&'o st
     let Some(Value::Object(pattern)) = fields.get("pattern") else {
         return Err(TokenizerError::Serialization { message: format!("`{path}.pattern` must be an object") });
     };
+
     let Some((name, Value::String(content))) = pattern.iter().next().filter(|_| pattern.len() == 1) else {
         return Err(TokenizerError::Serialization { message: format!("`{path}.pattern` must contain one string") });
     };
+
     if name != kind {
         return Err(TokenizerError::Serialization { message: format!("`{path}.pattern` must be a `{kind}` pattern") });
     }
+
     Ok(content)
 }
 
@@ -1644,6 +1675,7 @@ fn parse_start_token(
             message: format!("invalid token mapping for `{name}` in `{path}.special_tokens`"),
         });
     };
+
     let ([id], [Value::String(content)]) = (ids.as_slice(), tokens.as_slice()) else {
         return Err(TokenizerError::Serialization {
             message: format!("the template entry `{name}` must represent exactly one token"),
@@ -1656,6 +1688,7 @@ fn parse_start_token(
             message: format!("the template requires `{content}` to be a special added token with identifier `{id}`"),
         });
     }
+
     Ok(Some(id))
 }
 
