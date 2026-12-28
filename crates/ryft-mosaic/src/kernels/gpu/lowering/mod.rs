@@ -2026,13 +2026,31 @@ impl<'c, 't> Lowering<'c, 't> {
             });
         }
 
-        let stride = self.index(block, threads * ROUNDS)?;
+        self.strided_rounds(block, count, threads, ROUNDS, emit)
+    }
+
+    /// Emits a loop like [`Self::strided`] in which each iteration covers `rounds` rounds of `threads` threads.
+    ///
+    /// The calling thread `t` passes the elements `t`, `t + threads` and so on of one group to `emit`, which can load
+    /// all of them before it stores the first one. If `rounds` is more than one, `count` must be a multiple of
+    /// `rounds * threads`.
+    fn strided_rounds(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        count: usize,
+        threads: usize,
+        rounds: usize,
+        emit: impl FnOnce(&mut Self, &mut DetachedBlock<'c, 't>, &[KernelValue<'c, 't>]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let stride = self.index(block, threads * rounds)?;
+
         self.strided(block, self.thread, count, stride, |lowering, body, first| {
-            let mut indices = [first; ROUNDS];
+            let mut indices = vec![first; rounds];
             for (round, index) in indices.iter_mut().enumerate().skip(1) {
                 let offset = lowering.index(body, round * threads)?;
                 *index = append(body, arith::addi(first, offset, lowering.location)?)?;
             }
+
             emit(lowering, body, &indices)
         })
     }

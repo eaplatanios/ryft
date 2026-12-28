@@ -271,8 +271,8 @@ impl ExplicitKernel {
     /// Every reference must name a whole write-only parameter. The launch must have a single block. After expanding
     /// counted loops it must reach every point outside conditions and loops with no copy pending. A body with `P`
     /// points requires `P + 1` runs in the program of each rank. Only a [`PeerKernel`](ryft_kernels::PeerKernel) can
-    /// execute such a body. On the GPU a wait traps after about four million polls, so a rank must publish within that
-    /// time of the others.
+    /// execute such a body. On the GPU a wait traps after about eight seconds, so a rank must publish within that time
+    /// of the others.
     ///
     /// ```rust
     /// # use ryft_core::{

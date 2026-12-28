@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 
 use ryft_sequences::{
     AlignmentBuilder, Annotations, Bytes, ContentPart, Conversation, HuggingFaceTokenizer, Inkling2Renderer, JsonValue,
-    Message, Projection, RenderedConversation, Renderer, Role, SpecialTokenDecoding, SpecialTokenEncoding,
-    StreamingProcessor, Tokenizer, Tokens, Tool, ToolCall, ToolResult,
+    Message, Projection, RecordedResponse, RenderedConversation, Renderer, Role, SpecialTokenDecoding,
+    SpecialTokenEncoding, StreamingProcessor, Tokenizer, Tokens, Tool, ToolCall, ToolResult,
 };
 
 /// Special tokens that [`Inkling2Renderer`] needs.
@@ -162,6 +162,18 @@ fn conversations() -> Vec<(&'static str, Conversation)> {
     let response = MULTILINGUAL_TEXT.repeat(8);
     let sampled = format!("<|message_model|><|content_text|>{response}<|end_message|><|content_model_end_sampling|>");
     let sampled = tokenizer().encode(&sampled, SpecialTokenEncoding::Parse).unwrap();
+
+    // Use the same response for both recordings, with the first half of the text supplied by the caller in one.
+    let renderer = renderer();
+    let history = Conversation::new(vec![user.clone()]);
+    let prefix = Message::text(Role::Assistant, MULTILINGUAL_TEXT.repeat(4)).with_is_complete(false);
+    let base = renderer.render_prompt(&history).unwrap();
+    let prompt = renderer.render_prompt(&history.with_message(prefix)).unwrap();
+    let start = prompt.tokens().len() - base.tokens().len();
+    assert_eq!(&prompt.tokens()[base.tokens().len()..], &sampled[..start]);
+
+    let recording = RecordedResponse::from_prompts(&base, &prompt, sampled[start..].to_vec()).unwrap();
+    let continued = Message::new(Role::Assistant).with_recorded_response(recording);
     let sampled = Message::new(Role::Assistant).with_sampled_tokens(sampled);
 
     let arguments = r#"{"city":"Paris","days":[1,2,3],"options":{"units":["temperature","forecast"],"hourly":true}}"#;
@@ -180,10 +192,18 @@ fn conversations() -> Vec<(&'static str, Conversation)> {
         tools.with_tool(Tool::new(format!("get_forecast_{index}")).with_description("The temperature today"))
     });
 
+    let parameters = JsonValue::parse(r#"{"type":"object","properties":{"city":{"type":"string"}}}"#).unwrap();
+    let declarations = (0..512).fold(Conversation::default(), |conversation, index| {
+        let tool = Tool::new(format!("forecast_{index}")).with_parameters(parameters.clone());
+        conversation.with_tool(tool)
+    });
+
     vec![
         ("short turns", Conversation::new(vec![[user.clone(), answer.clone()]; 2_000].concat())),
         ("multilingual", Conversation::new(vec![long_text, answer.clone()])),
         ("tool payloads", tools),
+        ("tool declarations", declarations),
+        ("continued response", Conversation::new(vec![[user.clone(), continued]; 500].concat())),
         ("sampled tokens", Conversation::new(vec![[user, sampled]; 500].concat())),
         ("media", Conversation::new(vec![[image, answer]; 1_000].concat())),
     ]

@@ -84,7 +84,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Publishing and receiving the same peer output at a single exchange lets its owner read it without a local copy. A grid
   of independent blocks can run the body first and coordinate across devices when the last block finishes.
 - Added `MosaicGpuCustomCallAdapter::bind_multimem_peers` for native multicast stores and integer reductions across the
-  mesh.
+  mesh. A multicast of any element type qualifies if its windows are disjoint and consist of aligned groups of 16 bytes.
 - Added runtime tile selection along leading axes of read-only inputs for asynchronous copies.
   `ExplicitKernel::warp_specialized_pipeline` can delay scratch reuse independently for each input.
 - Added tile prefetches into L2, dependent grid signals and Blackwell cluster launch control for distributing work.

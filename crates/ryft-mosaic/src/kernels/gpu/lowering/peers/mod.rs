@@ -10,9 +10,10 @@
 //!   module   phase 0 ─► body ─► phase 1 ─► body ─► … ─► last phase ─► retirement
 //! ```
 //!
-//! One block of each rank follows the protocol. All of its threads join before thread zero publishes a signal with
-//! system scope. A wait acquires the preceding writes on thread zero before releasing the rest of the block. Splitting
-//! a semaphore into one word per sender avoids cross-device atomic updates.
+//! One block of each rank follows the protocol. All of its threads join before thread zero publishes a signal. A single
+//! fence at system scope covers the stores to all receivers. A wait polls with relaxed loads and then acquires the
+//! preceding writes with one fence on thread zero before releasing the rest of the block. Splitting a semaphore into
+//! one word per sender avoids cross-device atomic updates.
 //!
 //! ```text
 //!                      rank 0                                 rank 1
@@ -26,8 +27,14 @@
 //! Each word grows monotonically. A wait for `n` after consuming `m` arrivals succeeds when the sum reaches `m + n`.
 //! Sampling the words at different times can delay success but cannot invent an arrival. The verifier checks all sender
 //! orders, bounds each sum by `u32::MAX` and proves progress with one local program per rank. The final row prevents a
-//! rank from returning while another rank could still read or write its buffers. A wait traps after about four million
-//! polls, so the work between two signals of one rank must not exceed that time on another.
+//! rank from returning while another rank could still read or write its buffers. A wait traps after about eight
+//! seconds, so the work between two signals of one rank must not exceed that time on another.
+//!
+//! A multicast address is a virtual alias of the ordinary address of each copy. Two accesses through different aliases
+//! need an alias fence on the path that orders them. Thread zero fences before every signal, which covers all accesses
+//! of other ranks and those of this rank after the next wait. The whole block fences only when a rank might use both
+//! addresses of the same bytes without a signal and a wait in between. The body counts as a use of every output. An
+//! update in place through a multicast address needs one more fence between the reads and the writes of each thread.
 //!
 //! A grid of several blocks adds one local word. Each block arrives once after its body. The last arrival acquires
 //! all earlier writes and acts for the rank, including retirement. Other blocks exit immediately. This allows grids
@@ -55,6 +62,13 @@ mod transfers;
 /// The pinned XLA collective metadata starts with four 64-bit words, including the rank in the first word.
 /// One row of addresses per physical buffer follows, with the rank varying fastest.
 const HEADER_WORDS: usize = 4;
+
+/// LLVM dialect encoding of the relaxed `AtomicOrdering`, which LLVM calls monotonic.
+const RELAXED: i64 = 2;
+
+/// LLVM dialect encoding of the `AtomicOrdering` that acquires and releases. Separate acquire and release fences would
+/// require PTX 8.6.
+const ACQUIRE_RELEASE: i64 = 6;
 
 /// Immutable protocol installed by the peer adapter. The source digest binds the parameter indices and output
 /// windows to the definition for which the protocol was verified.
@@ -603,8 +617,8 @@ impl<'c, 't> PeerMemory<'c, 't> {
         append(block, llvm::inttoptr(address, lowering.mlir_context.llvm_pointer_type(1)?, lowering.location)?)
     }
 
-    /// Each release follows a full block join, and each wait precedes one. The default LLVM atomic scope is
-    /// the entire system. Reducing the scope to a device would lose visibility across ranks.
+    /// Each release follows a full block join, and each wait precedes one. The default LLVM scope of atomics and fences
+    /// is the entire system. Reducing the scope to a device would lose visibility across ranks.
     fn steps(
         &self,
         lowering: &mut Lowering<'c, 't>,
@@ -613,31 +627,40 @@ impl<'c, 't> PeerMemory<'c, 't> {
         steps: &[Step],
     ) -> Result<(), Error> {
         let location = lowering.location;
-        let context = lowering.mlir_context;
+
+        // Transfers whose accesses no alias fence has ordered with later ones. The body before this phase can access
+        // every output through its ordinary address.
+        let mut unordered = Vec::<&PeerTransfer>::new();
+        let mut body = true;
+
+        // Thread zero has fenced all accesses so far, but the other threads have not joined it since.
+        let mut fenced = false;
+
         for step in steps {
             match step {
                 Step::Signal(releases) => {
                     block.append_operation(gpu::barrier(None, location)?)?;
                     lowering.with_participants(block, Participants::FirstThread, |lowering, first| {
-                        const RELEASE: i64 = 5;
-
-                        // A peer can observe a direct write through a different mapping of a symmetric buffer.
+                        // A peer can observe a direct write through a different mapping of a symmetric buffer. It can
+                        // also overwrite what this rank has just read through another mapping.
                         if !self.offsets.is_empty() {
                             lowering.fence_alias(first)?;
                         }
 
+                        // One fence makes each of the following relaxed stores publish the preceding writes.
+                        lowering.fence_system(first)?;
                         for release in releases {
                             let address = self.counter(lowering, first, release.rank, release.semaphore, rank)?;
                             let value = lowering.integer(first, 32, release.value as u64)?;
                             let mut store = llvm::store(value, address, Some(4), false, location)?;
-                            store.set_attribute(
-                                "ordering",
-                                context.integer_attribute(context.signless_integer_type(64), RELEASE),
-                            );
+                            store.set_attribute("ordering", lowering.atomic_attribute(RELAXED));
                             first.append_operation(store)?;
                         }
+
                         Ok(())
                     })?;
+
+                    fenced = true;
                 }
                 Step::Wait { semaphore, threshold } => {
                     lowering.with_participants(block, Participants::FirstThread, |lowering, first| {
@@ -647,9 +670,30 @@ impl<'c, 't> PeerMemory<'c, 't> {
                         self.wait(lowering, first, &counters, *threshold)
                     })?;
                     block.append_operation(gpu::barrier(None, location)?)?;
+
+                    if fenced {
+                        unordered.clear();
+                        body = false;
+                    }
                 }
-                Step::Transfer(transfer) => self.transfer(lowering, block, transfer, self.counters + 1)?,
+                Step::Transfer(transfer) => {
+                    if body && self.multicasts(transfer) || unordered.iter().any(|other| self.aliases(other, transfer))
+                    {
+                        lowering.fence_alias(block)?;
+                        unordered.clear();
+                        body = false;
+                    }
+
+                    self.transfer(lowering, block, transfer, self.counters + 1)?;
+                    unordered.push(transfer);
+                    fenced = false;
+                }
             }
+        }
+
+        // The body can continue with ordinary accesses to what a multicast has read or written.
+        if unordered.iter().any(|transfer| self.multicasts(transfer)) {
+            lowering.fence_alias(block)?;
         }
 
         Ok(())
@@ -666,13 +710,11 @@ impl<'c, 't> PeerMemory<'c, 't> {
         count: KernelValue<'c, 't>,
         blocks: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        // LLVM dialect encodings for `AtomicBinOp` and `AtomicOrdering`.
+        // LLVM dialect encoding for `AtomicBinOp`.
         const ADD: i64 = 1;
-        const ACQUIRE_RELEASE: i64 = 6;
 
         let location = lowering.location;
         let context = lowering.mlir_context;
-        let attribute = |value| context.integer_attribute(context.signless_integer_type(64), value).as_ref();
         let zero = lowering.index(block, 0)?;
         let leader = append(block, arith::cmpi(lowering.thread, zero, IntegerComparisonPredicate::Equal, location)?)?;
         block.append_operation(gpu::barrier(None, location)?)?;
@@ -685,10 +727,10 @@ impl<'c, 't> PeerMemory<'c, 't> {
                 count,
                 one,
                 one.r#type()?,
-                attribute(ADD),
-                attribute(ACQUIRE_RELEASE),
+                lowering.atomic_attribute(ADD).as_ref(),
+                lowering.atomic_attribute(ACQUIRE_RELEASE).as_ref(),
                 None,
-                Some(attribute(4)),
+                Some(lowering.atomic_attribute(4).as_ref()),
                 false,
                 location,
             )?,
@@ -719,8 +761,9 @@ impl<'c, 't> PeerMemory<'c, 't> {
         counters: &[KernelValue<'c, 't>],
         threshold: u32,
     ) -> Result<(), Error> {
-        const ACQUIRE: i64 = 4;
-        const MAXIMUM_POLLS: u64 = 1 << 22;
+        // A B200 takes about 240 ns per poll for any number of ranks, because the relaxed loads of a poll overlap.
+        // The limit is therefore about eight seconds.
+        const MAXIMUM_POLLS: u64 = 1 << 25;
 
         let context = lowering.mlir_context;
         let location = lowering.location;
@@ -734,7 +777,7 @@ impl<'c, 't> PeerMemory<'c, 't> {
         let mut total = zero;
         for &address in counters {
             let mut load = llvm::load(address, word, Some(4), false, location)?;
-            load.set_attribute("ordering", context.integer_attribute(context.signless_integer_type(64), ACQUIRE));
+            load.set_attribute("ordering", lowering.atomic_attribute(RELAXED));
             let value = append(&mut poll, load)?;
             total = append(&mut poll, arith::addi(total, value, location)?)?;
         }
@@ -751,6 +794,9 @@ impl<'c, 't> PeerMemory<'c, 't> {
         back.append_operation(scf::r#yield(&[remaining], location)?)?;
         let result =
             append(block, scf::r#while(&[limit], &[word.as_ref()], poll.try_into()?, back.try_into()?, location)?)?;
+
+        // The fence after the relaxed loads acquires the writes of every sender whose signal they observed.
+        lowering.fence_system(block)?;
         let failed = append(block, arith::cmpi(result, zero, IntegerComparisonPredicate::Equal, location)?)?;
         lowering.when(block, failed, |body| lowering.void_intrinsic(body, "llvm.trap", &[]))
     }
@@ -1185,6 +1231,21 @@ mod tests {
             Err(Error::Unsupported { operation: "peer protocol", reason })
                 if reason == "no transfer can use a symmetric memory mapping",
         ));
+
+        // PTX has no multicast store for a single narrow element, so only aligned groups of 16 bytes qualify.
+        let kernel = pair(DataType::BF16, 32);
+        let receiver = [EXCHANGE.as_slice(), &[PeerStep::Wait { semaphore: 1, count: 1 }]].concat();
+        for (elements, outputs) in [(16, vec![0]), (15, vec![])] {
+            let copy = PeerStep::MulticastStore {
+                source: PeerWindow::new(1, 0),
+                destination: PeerWindow::new(1, 16),
+                elements,
+            };
+            let done = PeerStep::Signal(&[PeerSignal::Single { rank: 1, semaphore: 1, count: 1 }]);
+            let sender = [EXCHANGE.as_slice(), &[copy, done]].concat();
+            let protocol = kernel.verify_protocol(&mesh, [&sender, &receiver]).unwrap();
+            assert_eq!(PeerPlan::new(&protocol).unwrap().multimem_outputs(), outputs);
+        }
     }
 
     #[test]
@@ -1446,38 +1507,50 @@ mod tests {
         let module = Compiler.module(&context, &verified, &target, &options, &KernelSchedule::default()).unwrap();
 
         // Ordinary accesses have ordering zero. Loads of the kernel arguments are not part of the protocol.
-        let atomics = |name: &str| {
+        let atomics = |name: &str, ordering: i64| {
             let mut accesses = operations(&module);
             accesses.retain(|operation| {
                 operation.name().as_str() == Ok(name)
-                    && operation.integer_attribute("ordering").is_ok_and(|ordering| ordering.signless_value() != 0)
+                    && operation.integer_attribute("ordering").is_ok_and(|value| value.signless_value() == ordering)
             });
+
+            assert!(accesses.iter().all(|access| !access.has_attribute("syncscope")));
             accesses
         };
 
-        // Each rank releases two words after its body and one before it returns. Every release has system scope and
-        // follows a join of the whole block, so it publishes the writes of all threads.
-        let stores = atomics("llvm.store");
+        // Each rank signals two words after its body and one before it returns, using relaxed stores.
+        let stores = atomics("llvm.store", 2);
         let values = stores.iter().map(|store| integer_constant(store.operand_value(0).unwrap())).collect::<Vec<_>>();
         assert_eq!(values, [1; 6]);
-        for store in &stores {
-            assert_eq!(store.integer_attribute("ordering").unwrap().signless_value(), 5);
-            assert!(!store.has_attribute("syncscope"));
-            let leader = store.parent_operation().unwrap().unwrap();
+
+        // One fence precedes all stores of a signal. It has system scope and follows a join of the whole block, so the
+        // signal publishes the writes of all threads. The fence of each wait has no store after it.
+        let fences = atomics("llvm.fence", 6);
+        let mut signals = Vec::new();
+        for release in fences.iter().step_by(2) {
+            let statements = release.parent_block().unwrap().unwrap().operations().unwrap();
+            let statements = statements.map(Result::unwrap).collect::<Vec<_>>();
+            let position = statements.iter().position(|statement| statement == release).unwrap();
+            assert!(statements[..position].iter().all(|statement| !stores.contains(statement)));
+            signals.push(statements[position..].iter().filter(|statement| stores.contains(statement)).count());
+
+            let leader = release.parent_operation().unwrap().unwrap();
             let statements = leader.parent_block().unwrap().unwrap().operations().unwrap();
             let statements = statements.map(Result::unwrap).collect::<Vec<_>>();
             let position = statements.iter().position(|statement| *statement == leader).unwrap();
             assert!(statements[..position].iter().any(|statement| statement.name().as_str() == Ok("gpu.barrier")));
         }
+        assert_eq!(signals, [2, 1, 2, 1]);
 
-        // Both waits of each rank acquire one word per sender and trap once their polls run out.
-        let loads = atomics("llvm.load");
-        assert_eq!(loads.len(), 8);
-        for load in &loads {
-            assert_eq!(load.integer_attribute("ordering").unwrap().signless_value(), 4);
-            assert!(!load.has_attribute("syncscope"));
+        // Both waits of each rank poll one word per sender and acquire once after the loop. They trap once their polls
+        // run out.
+        assert_eq!(atomics("llvm.load", 2).len(), 8);
+        let polls: [_; 4] = named_operations(&module, "scf.while");
+        assert_eq!(fences.len(), 8);
+        for (poll, acquire) in polls.iter().zip(fences.iter().skip(1).step_by(2)) {
+            let statements = poll.parent_block().unwrap().unwrap().operations().unwrap().map(Result::unwrap);
+            assert_eq!(statements.skip_while(|statement| statement != poll).nth(1).as_ref(), Some(acquire));
         }
-        let _: [_; 4] = named_operations(&module, "scf.while");
 
         assert_serializes(&module);
     }
@@ -1732,8 +1805,9 @@ mod tests {
             for operation in &operations {
                 let ordering = operation.integer_attribute("ordering").map_or(0, |ordering| ordering.signless_value());
                 let phase = match operation.name().as_str().unwrap() {
-                    "llvm.store" if ordering == 5 => "release",
-                    "llvm.load" if ordering == 4 => "acquire",
+                    "llvm.fence" if ordering == 6 => "fence",
+                    "llvm.store" if ordering == 2 => "signal",
+                    "llvm.load" if ordering == 2 => "poll",
                     "llvm.load" if operation.has_attribute(llvm::VOLATILE_ATTRIBUTE) => "read partial",
                     "llvm.store" if operation.has_attribute(llvm::VOLATILE_ATTRIBUTE) => "write total",
                     "memref.store" => "body",
@@ -1744,10 +1818,10 @@ mod tests {
                     phases.push(phase);
                 }
             }
-            let exchange = ["release", "acquire", "join", "read partial", "write total", "join"];
-            let retire = ["release", "acquire", "join"];
+            let wait = ["fence", "signal", "poll", "fence", "join"];
+            let exchange = [wait.as_slice(), &["read partial", "write total", "join"]].concat();
             let body = ["body", "join"].repeat(3);
-            let expected = [body.clone(), exchange.repeat(N), body, retire.repeat(N)].concat();
+            let expected = [body.clone(), exchange.repeat(N), body, wait.repeat(N)].concat();
             assert_eq!(phases, expected);
 
             assert_serializes(&module);
@@ -1755,6 +1829,106 @@ mod tests {
 
         check::<2>();
         check::<8>();
+    }
+
+    #[test]
+    fn test_peer_memory_steps_alias_fences() {
+        /// Returns the native transfers and the alias fences of whole blocks in program order. Thread zero also has an
+        /// alias fence before each signal, directly before the ordinary fence. Only the ordinary fence of a wait shares
+        /// its block with a loop.
+        fn accesses(kernel: &PeerKernel<GpuOperation>, options: Options, steps: [&[PeerStep]; 2]) -> Vec<&'static str> {
+            let target = Target::new(10, 0).unwrap();
+            let mesh = mesh(2);
+            let protocol = kernel.verify_protocol(&mesh, steps).unwrap();
+            let options = options.with_peers(PeerPlan::new(&protocol).unwrap().with_multimem(&target).unwrap());
+            let context = Context::new();
+            let verified = kernel.definition().verify().unwrap();
+            let module = Compiler.module(&context, &verified, &target, &options, &KernelSchedule::default()).unwrap();
+
+            let mut accesses = Vec::new();
+            for operation in operations(&module) {
+                match operation.name().as_str().unwrap() {
+                    "nvvm.fence.proxy" => accesses.push("fence"),
+                    "llvm.fence" => {
+                        let mut statements = operation.parent_block().unwrap().unwrap().operations().unwrap();
+                        if statements.all(|statement| statement.unwrap().name().as_str() != Ok("scf.while")) {
+                            assert_eq!(accesses.pop(), Some("fence"));
+                        }
+                    }
+                    "llvm.inline_asm" => accesses.push("multicast"),
+                    "llvm.store" if operation.has_attribute(llvm::VOLATILE_ATTRIBUTE) => accesses.push("store"),
+                    _ => {}
+                }
+            }
+
+            assert_serializes(&module);
+
+            accesses
+        }
+
+        // Rank zero copies its first window into the second window of both ranks. Only the multicast uses an alias.
+        let kernel = pair(DataType::U32, 64);
+        let window = |index: usize| PeerWindow::new(1, 16 * index);
+        let copy = PeerStep::MulticastStore { source: window(0), destination: window(1), elements: 16 };
+        let reuse = PeerStep::Load { rank: 0, source: window(1), destination: window(2), elements: 16 };
+        let other = PeerStep::Load { rank: 0, source: window(0), destination: window(3), elements: 16 };
+        let publish = PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]);
+        let ready = PeerStep::Wait { semaphore: 0, count: 2 };
+        let notify = PeerStep::Signal(&[PeerSignal::Single { rank: 1, semaphore: 1, count: 1 }]);
+        let reply = PeerStep::Signal(&[PeerSignal::Single { rank: 0, semaphore: 1, count: 1 }]);
+        let wait = PeerStep::Wait { semaphore: 1, count: 1 };
+        let run = PeerStep::Run;
+        let receiver = [run, publish, ready, wait];
+        let pairs: [(&[_], &[_], &[_]); 7] = [
+            // The signal and the wait order the copy with the kernel body, but only a fence orders it with the reuse.
+            (&[run, publish, ready, copy, reuse, notify], &receiver, &["multicast", "fence", "store"]),
+            (&[run, publish, ready, copy, other, notify], &receiver, &["multicast", "store"]),
+            // A transfer of other elements in between makes no difference.
+            (&[run, publish, ready, copy, other, reuse, notify], &receiver, &["multicast", "store", "fence", "store"]),
+            // The other threads join the fence of thread zero only in the wait after the signal.
+            (&[run, publish, ready, copy, notify, reuse], &receiver, &["multicast", "fence", "store"]),
+            (
+                &[run, publish, ready, copy, notify, wait, reuse],
+                &[run, publish, ready, wait, reply],
+                &["multicast", "store"],
+            ),
+            // The fence of a signal before the copy does not cover the copy, even if a wait follows.
+            (
+                &[run, publish, ready, notify, copy, wait, reuse, notify],
+                &[run, publish, ready, wait, reply, wait],
+                &["multicast", "fence", "store"],
+            ),
+            // A rank that has not sent a signal must order the copy with its own kernel body.
+            (&[run, wait, copy, notify], &[run, reply, wait], &["fence", "multicast"]),
+        ];
+        for (first, second, expected) in pairs {
+            assert_eq!(accesses(&kernel, Options::default(), [first, second]), expected);
+        }
+
+        // The body reads what it receives at an exchange point through an ordinary address. A final phase needs no
+        // fence of its own, since the retirement ends with a signal and a wait.
+        let input =
+            KernelParameter::whole_array(ArrayType::new_static(DataType::U32, [4]), KernelParameterAccess::ReadOnly)
+                .unwrap();
+        let output = input.clone().with_access(KernelParameterAccess::WriteOnly);
+        let operation =
+            KernelCallOperation::new(Grid::empty(), vec![input, output.clone(), output.clone(), output]).unwrap();
+        let (definition, choice) =
+            ExplicitKernel::trace(operation, Launch::new(32).unwrap(), |kernel, references, _| {
+                references[1].write(&references[0].read()?)?;
+                kernel.exchange(&[&references[1]], &[&references[2]])?;
+                references[3].write(&references[2].read()?)
+            })
+            .unwrap();
+        let kernel = PeerKernel::new(definition, vec![]).unwrap();
+        let [source, destination] = [1, 2].map(|parameter| PeerWindow::new(parameter, 0));
+        let copy = PeerStep::MulticastStore { source, destination, elements: 4 };
+        let sum = PeerStep::LoadReduce { source, destination, elements: 4, reduction: PeerReduction::Sum };
+        let options = Options::default().with_loop_schedule(choice);
+        let steps: [&[_]; 2] = [&[run, wait, copy, notify, run], &[run, reply, wait, run]];
+        assert_eq!(accesses(&kernel, options.clone(), steps), ["fence", "multicast", "fence"]);
+        let steps = [run, publish, ready, sum, run];
+        assert_eq!(accesses(&kernel, options, [&steps; 2]), ["multicast", "store", "fence"].repeat(2));
     }
 
     #[test]
@@ -1978,29 +2152,34 @@ mod tests {
         let session = gpu_session();
         let (mesh, sharding) = vector_mesh(&session, 2);
 
-        // Rank zero replaces the second half of both outputs with the first half of its own. With symmetric memory,
-        // the aligned `F32` elements take the vector form of the store and the others take the scalar forms.
+        // Rank zero replaces the second half of both outputs with the first half of its own and then reads its copy
+        // back. With symmetric memory, whole groups of 16 bytes take the vector form of the store. The odd window takes
+        // the scalar form for wide elements and ordinary stores for narrow ones.
         let publish = PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]);
         let ready = PeerStep::Wait { semaphore: 0, count: 2 };
         let source = PeerWindow::new(1, 0);
         let destination = PeerWindow::new(1, 512);
-        let sender = [
-            PeerStep::Run,
-            publish,
-            ready,
-            PeerStep::MulticastStore { source, destination, elements: 512 },
-            PeerStep::Signal(&[PeerSignal::Single { rank: 1, semaphore: 1, count: 1 }]),
-        ];
         let receiver = [PeerStep::Run, publish, ready, PeerStep::Wait { semaphore: 1, count: 1 }];
-        for data_type in [DataType::F32, DataType::F64, DataType::U32] {
+        for data_type in [DataType::F32, DataType::F64, DataType::U32, DataType::BF16, DataType::F8E4M3FN] {
             let kernel = pair(data_type, 1024);
-            let protocol = kernel.verify_protocol(&mesh, [&sender, &receiver]).unwrap();
             let inputs = [0, 1024].map(|start| {
-                let values = Array::vector((start..start + 1024).map(|value| value as f32).collect()).unwrap();
+                let values = Array::vector((start..start + 1024).map(|value| (value % 97) as f32).collect()).unwrap();
                 [values.convert_element_type(data_type).unwrap()]
             });
             let input_type = ArrayType::new_static(data_type, [2048]).with_sharding(sharding.clone()).unwrap();
-            check_native_peer(&session, &protocol, Options::default(), [input_type], &[inputs]);
+            for elements in [512, 511] {
+                let sender = [
+                    PeerStep::Run,
+                    publish,
+                    ready,
+                    PeerStep::MulticastStore { source, destination, elements },
+                    PeerStep::Load { rank: 0, source: destination, destination: source, elements },
+                    PeerStep::Signal(&[PeerSignal::Single { rank: 1, semaphore: 1, count: 1 }]),
+                ];
+                let protocol = kernel.verify_protocol(&mesh, [&sender, &receiver]).unwrap();
+                let types = [input_type.clone()];
+                check_native_peer(&session, &protocol, Options::default(), types, &[inputs.clone()]);
+            }
         }
     }
 

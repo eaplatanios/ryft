@@ -90,10 +90,10 @@ impl MosaicGpuCustomCallAdapter {
     ///
     /// A device can run a grid of several blocks if the kernel has no exchange points and its protocol starts with
     /// [`PeerStep::Run`](ryft_kernels::PeerStep::Run). Each block counts its completion in device memory. The last
-    /// block to finish performs the remaining steps. No block waits for an unscheduled block, so the grid does
-    /// not have to fit on the device at once.
+    /// block to finish performs the remaining steps. No block waits for an unscheduled block, so the grid does not
+    /// have to fit on the device at once.
     ///
-    /// Every wait traps after about four million polls of its counters, so that a failure on one device cannot
+    /// Every wait traps after about eight seconds of polling its counters, so that a failure on one device cannot
     /// block the others indefinitely. Balance the work that precedes a signal on one device and its wait on another.
     /// A trap fails the launch, and the process must restart before it can use CUDA again. To communicate through
     /// XLA collectives instead, use
@@ -114,9 +114,10 @@ impl MosaicGpuCustomCallAdapter {
     }
 
     /// Binds a [peer protocol](PeerProtocol) as in [`Self::bind_peers`], using `multimem` instructions for eligible
-    /// transfers over all devices in the mesh. XLA allocates the corresponding outputs in collective memory.
-    /// Multicast stores accept 32- or 64-bit integers and floats. Reductions accept 32- or 64-bit integers.
-    /// Other steps, including floating-point reductions, retain their order and ordinary peer accesses.
+    /// transfers over all devices in the mesh. XLA allocates the corresponding outputs in collective memory. Multicast
+    /// stores accept disjoint windows of any element type if their offsets and length are multiples of 16 bytes, and
+    /// other windows of 32- or 64-bit integers and floats. Reductions accept 32- or 64-bit integers. Other steps,
+    /// including floating-point reductions, retain their order and ordinary peer accesses.
     ///
     /// This requires PTX 8.1 or later and a CUDA system with multicast memory. The pinned runtime checks the
     /// hardware and establishes the symmetric mappings when preparing the executable. Use [`Self::bind_peers`]

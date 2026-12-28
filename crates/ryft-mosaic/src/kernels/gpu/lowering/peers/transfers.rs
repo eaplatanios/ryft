@@ -2,19 +2,19 @@
 //!
 //! Each thread reads from the sources in mesh order, combines the values in a register and writes the result to
 //! every destination. With symmetric memory, a single `multimem` instruction can replace all the reads of an integer
-//! reduction or all the writes of a multicast. An aligned `F32` multicast can transfer four elements at a time.
-//! Floating-point reductions keep their original order.
+//! reduction or all the writes of a multicast. Copies of aligned windows move 16 bytes per thread at a time, regardless
+//! of the element type. Floating-point reductions keep their original order.
 
 use ryft_core::{ArrayAddressing, DataType, ReductionKind};
 use ryft_kernels::{PeerAccess, PeerReduction, PeerTransfer};
 use ryft_mlir::dialects::arith::{FloatingPointComparisonPredicate, IntegerComparisonPredicate};
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::{arith, gpu, llvm, math, memref, nvvm};
-use ryft_mlir::{Attribute, Block, DetachedBlock, Type};
+use ryft_mlir::{Attribute, Block, DetachedBlock, IntegerAttributeRef, Type};
 
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::module::element_type;
-use crate::kernels::gpu::lowering::peers::{HEADER_WORDS, PeerMemory, PeerPlan, Step};
+use crate::kernels::gpu::lowering::peers::{ACQUIRE_RELEASE, HEADER_WORDS, PeerMemory, PeerPlan, Step};
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, append};
 
 impl PeerPlan {
@@ -49,10 +49,26 @@ fn multimem_access(transfer: &PeerTransfer, ranks: usize) -> Option<&PeerAccess>
     let integer = matches!(source.data_type(), DataType::I32 | DataType::U32 | DataType::I64 | DataType::U64);
     let access = match transfer.reduction() {
         Some(_) if integer => source,
-        None if integer || matches!(source.data_type(), DataType::F32 | DataType::F64) => destination,
+        None if integer || matches!(source.data_type(), DataType::F32 | DataType::F64) || copies_words(transfer) => {
+            destination
+        }
         _ => return None,
     };
+
     (access.owners().count_ones() as usize == ranks).then_some(access)
+}
+
+/// Checks whether each thread can copy groups of four 32-bit words. A copy without a reduction preserves the bits, so
+/// only the alignment of the disjoint windows matters and not the element type. XLA aligns every buffer to at least 16
+/// bytes, and symmetric mappings preserve the displacement of a buffer within its allocation.
+fn copies_words(transfer: &PeerTransfer) -> bool {
+    let source = transfer.source();
+    let destination = transfer.destination();
+    transfer.reduction().is_none()
+        && !source.overlaps(destination)
+        && source.bytes().start.is_multiple_of(16)
+        && destination.bytes().start.is_multiple_of(16)
+        && source.bytes().len().is_multiple_of(16)
 }
 
 impl<'c, 't> PeerMemory<'c, 't> {
@@ -103,6 +119,26 @@ impl<'c, 't> PeerMemory<'c, 't> {
         }
     }
 
+    /// Checks whether a transfer reads or writes all ranks through the multicast address of a symmetric buffer.
+    pub(super) fn multicasts(&self, transfer: &PeerTransfer) -> bool {
+        multimem_access(transfer, self.ranks)
+            .is_some_and(|access| self.offsets.iter().any(|&(slot, _)| slot == self.counters + 1 + access.slot()))
+    }
+
+    /// Checks whether two transfers access the same bytes through a multicast address in one and an ordinary address in
+    /// the other. A block barrier alone does not order such accesses.
+    pub(super) fn aliases(&self, first: &PeerTransfer, second: &PeerTransfer) -> bool {
+        let [first, second] = [first, second].map(|transfer| {
+            let multicast = self.multicasts(transfer);
+            let reduction = transfer.reduction().is_some();
+            [(transfer.source(), multicast && reduction), (transfer.destination(), multicast && !reduction)]
+        });
+
+        first.iter().any(|(access, multicast)| {
+            second.iter().any(|(other, other_multicast)| multicast != other_multicast && access.overlaps(other))
+        })
+    }
+
     /// Emits the transfer on the issuing rank. All threads enter and join before the next step.
     ///
     /// For disjoint windows each thread reads a group of independent elements before writing any of them.
@@ -110,6 +146,9 @@ impl<'c, 't> PeerMemory<'c, 't> {
     /// the block visits the window in strips of one element per thread, backwards for a shift to higher addresses
     /// and forwards otherwise. Reading the whole strip before any thread writes preserves the snapshot with just
     /// one element per thread.
+    ///
+    /// [`Self::steps`] orders the transfer with other accesses to the same memory. Only an update in place needs
+    /// a fence here, because its reads and writes use different addresses.
     ///
     /// ```text
     ///                     Strip 2   Strip 1   Strip 0
@@ -128,20 +167,10 @@ impl<'c, 't> PeerMemory<'c, 't> {
         let source = transfer.source();
         let destination = transfer.destination();
         let data_type = source.data_type();
-        let symmetric = |access: &PeerAccess| self.offsets.iter().any(|&(slot, _)| slot == input_count + access.slot());
-        let aliases = symmetric(source) || symmetric(destination);
-        let multimem = multimem_access(transfer, self.ranks).is_some_and(symmetric);
+        let multimem = self.multicasts(transfer);
         let reduce = multimem && transfer.reduction().is_some();
         let broadcast = multimem && transfer.reduction().is_none();
-
-        // The adapter requires 256-byte alignment and symmetric mappings preserve the buffer displacement.
-        // A vector transfer must also preserve alignment at both window origins and end on a complete group.
-        let wide = broadcast
-            && data_type == DataType::F32
-            && !source.overlaps(destination)
-            && source.bytes().start.is_multiple_of(16)
-            && destination.bytes().start.is_multiple_of(16)
-            && source.bytes().len().is_multiple_of(16);
+        let wide = copies_words(transfer);
         let (element, bytes) = if wide {
             (lowering.tmem_words(4)?, 16)
         } else {
@@ -174,12 +203,6 @@ impl<'c, 't> PeerMemory<'c, 't> {
 
         let sources = addresses(source, reduce)?;
         let destinations = addresses(destination, broadcast)?;
-
-        // Both a multicast and an ordinary peer mapping can alias a symmetric allocation at a different
-        // address on its owner. Order the accesses on either side of a transfer even when it uses unicast.
-        if aliases {
-            lowering.fence_alias(block)?;
-        }
 
         let emit = |lowering: &mut Lowering<'c, 't>,
                     body: &mut DetachedBlock<'c, 't>,
@@ -272,7 +295,12 @@ impl<'c, 't> PeerMemory<'c, 't> {
         };
 
         if !source.overlaps(destination) {
-            lowering.copy_indices(block, count, |lowering, body, indices| emit(lowering, body, indices, None))?;
+            // Each group of reads costs one round trip to a peer, so a short copy uses the largest group that fits.
+            let threads = lowering.synchronization[0].participants().get() as usize;
+            let rounds = if count.is_multiple_of(threads) { 1 << (count / threads).trailing_zeros().min(3) } else { 1 };
+            lowering.strided_rounds(block, count, threads, rounds, |lowering, body, indices| {
+                emit(lowering, body, indices, None)
+            })?;
         } else {
             let partial = source.bytes() != destination.bytes();
             let reverse = destination.bytes().start > source.bytes().start;
@@ -296,9 +324,6 @@ impl<'c, 't> PeerMemory<'c, 't> {
             })?;
         }
 
-        if aliases {
-            lowering.fence_alias(block)?;
-        }
         block.append_operation(gpu::barrier(None, location)?)?;
 
         Ok(())
@@ -311,6 +336,18 @@ impl<'c, 't> Lowering<'c, 't> {
         let kind = self.mlir_context.nvvm_proxy_kind_attribute(nvvm::ProxyKind::Alias)?;
         block.append_operation(nvvm::fence_proxy(&[], &[], &[("kind", kind.as_ref())], false, self.location)?)?;
         Ok(())
+    }
+
+    /// Acquires and releases at the scope of the entire system, which is the default of the LLVM dialect.
+    pub(super) fn fence_system(&self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
+        let ordering = self.atomic_attribute(ACQUIRE_RELEASE);
+        block.append_operation(llvm::fence(ordering.as_ref(), None, self.location)?)?;
+        Ok(())
+    }
+
+    /// Returns the 64-bit integer attribute that the LLVM dialect uses for atomic orderings, operations and alignments.
+    pub(super) fn atomic_attribute(&self, value: i64) -> IntegerAttributeRef<'c, 't> {
+        self.mlir_context.integer_attribute(self.mlir_context.signless_integer_type(64), value)
     }
 
     /// Reduces one integer per rank. Modular addition and the bitwise operations are independent of signedness.
@@ -360,8 +397,9 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Broadcasts four adjacent `F32` elements using the original bits. The first input word also serves
-    /// as the unused output of the inline assembly, just as in [`Self::multimem_store`].
+    /// Broadcasts four adjacent 32-bit words. PTX has no integer form of this vector store. The `F32` form preserves
+    /// all bits, so the words can hold elements of any type. The first input word also serves as the unused output of
+    /// the inline assembly, just as in [`Self::multimem_store`].
     fn multimem_store_vector(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -477,7 +515,7 @@ mod tests {
         steps: &[PeerStep<'_>],
         multimem: bool,
     ) -> Module<'c, 't> {
-        let kernel = pair(data_type, 2048);
+        let kernel = pair(data_type, 8192);
         let mesh = mesh(2);
         let publish = PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]);
         let ready = PeerStep::Wait { semaphore: 0, count: 2 };
@@ -525,44 +563,55 @@ mod tests {
     fn test_peer_memory_transfer_groups() {
         let context = Context::new();
         let source = PeerWindow::new(1, 0);
-        let destination = PeerWindow::new(1, 1024);
-        let load = PeerStep::Load { rank: 1, source, destination, elements: 1024 };
+        let destination = PeerWindow::new(1, 4096);
+        let load = |elements| PeerStep::Load { rank: 1, source, destination, elements };
         let broadcast = PeerStep::MulticastStore { source, destination, elements: 1024 };
         let sum =
             |destination| PeerStep::LoadReduce { source, destination, elements: 1024, reduction: PeerReduction::Sum };
 
-        // A block of 128 threads reads eight complete strips before the first store. An ordinary reduction
-        // reads twice as many values, and an ordinary broadcast writes twice as many. In place, the same
-        // transfer size still takes one element at a time.
-        for (step, multimem, reads, writes) in [
-            (load, false, 8, 8),
-            (broadcast, false, 8, 16),
-            (broadcast, true, 8, 8),
-            (sum(destination), false, 16, 8),
-            (sum(destination), true, 8, 8),
-            (sum(source), true, 1, 1),
+        // Each thread of a block of 128 threads performs up to eight reads before its first store. A copy moves four
+        // elements per access, while a reduction moves one. An ordinary reduction reads twice as many values, and an
+        // ordinary broadcast writes twice as many. In place, a reduction still takes one element at a time.
+        for (step, multimem, accesses, reads, writes) in [
+            (load(4096), false, 1024, 8, 8),
+            (load(1024), false, 256, 2, 2),
+            (load(1536), false, 384, 1, 1),
+            (load(516), false, 129, 1, 1),
+            (broadcast, false, 256, 2, 4),
+            (broadcast, true, 256, 2, 2),
+            (sum(destination), false, 1024, 16, 8),
+            (sum(destination), true, 1024, 8, 8),
+            (sum(source), true, 1024, 1, 1),
         ] {
             let module = transfer_module(&context, DataType::U32, &[step], multimem);
-            let sequence = operations(&module)
-                .into_iter()
-                .filter_map(|operation| match operation.name().as_str().unwrap() {
-                    "llvm.load" if operation.has_attribute(llvm::VOLATILE_ATTRIBUTE) => Some("load"),
-                    "llvm.store" if operation.has_attribute(llvm::VOLATILE_ATTRIBUTE) => Some("store"),
-                    "llvm.inline_asm" if step == broadcast => Some("store"),
-                    "llvm.inline_asm" => Some("load"),
-                    _ => None,
+            let mut transfers = operations(&module);
+            transfers.retain(|operation| match operation.name().as_str().unwrap() {
+                "llvm.load" | "llvm.store" => operation.has_attribute(llvm::VOLATILE_ATTRIBUTE),
+                name => name == "llvm.inline_asm",
+            });
+
+            let sequence = transfers
+                .iter()
+                .map(|operation| match operation.name().as_str().unwrap() {
+                    "llvm.load" => "load",
+                    "llvm.inline_asm" if step != broadcast => "load",
+                    _ => "store",
                 })
                 .collect::<Vec<_>>();
             assert_eq!(sequence, [vec!["load"; reads], vec!["store"; writes]].concat());
-            if step == load {
+
+            // The loop covers every element of the window.
+            let group = transfers[0].parent_operation().unwrap().unwrap();
+            assert_eq!(integer_constant(group.operand_value(1).unwrap()), accesses);
+
+            if step == load(4096) {
                 // Thread 127 reads the last element of the first half and writes the last of the second.
                 let [.., last] = stores::<8>(&module);
-                let group = last.parent_operation().unwrap().unwrap();
                 let index = last.parent_block().unwrap().unwrap().argument(0).unwrap().as_ref();
                 let read = producer(last.operand_value(0).unwrap());
                 assert_eq!(integer_constant(group.operand_value(2).unwrap()), 1024);
-                assert_eq!(evaluate(read.operand_value(0).unwrap(), vec![(index, 127)]), 4 * 1023);
-                assert_eq!(evaluate(last.operand_value(1).unwrap(), vec![(index, 127)]), 4 * 2047);
+                assert_eq!(evaluate(read.operand_value(0).unwrap(), vec![(index, 127)]), 16 * 1023);
+                assert_eq!(evaluate(last.operand_value(1).unwrap(), vec![(index, 127)]), 16 * 2047);
             }
             assert_serializes(&module);
         }
@@ -710,15 +759,22 @@ mod tests {
     #[test]
     fn test_peer_memory_transfer_multimem_vectors() {
         let context = Context::new();
-        for (source, destination, elements, vector) in
-            [(0, 8, 4, true), (1, 8, 4, false), (0, 9, 4, false), (0, 8, 3, false), (0, 0, 4, false)]
-        {
+        for (data_type, source, destination, elements, vector) in [
+            (DataType::F32, 0, 8, 4, true),
+            (DataType::F32, 1, 8, 4, false),
+            (DataType::F32, 0, 9, 4, false),
+            (DataType::F32, 0, 8, 3, false),
+            (DataType::F32, 0, 0, 4, false),
+            (DataType::U64, 0, 8, 2, true),
+            (DataType::BF16, 0, 8, 8, true),
+            (DataType::F8E4M3FN, 0, 16, 16, true),
+        ] {
             let step = PeerStep::MulticastStore {
                 source: PeerWindow::new(1, source),
                 destination: PeerWindow::new(1, destination),
                 elements,
             };
-            let module = transfer_module(&context, DataType::F32, &[step], true);
+            let module = transfer_module(&context, data_type, &[step], true);
             let [store] = named_operations(&module, "llvm.inline_asm");
             let (assembly, constraints) = if vector {
                 ("multimem.st.relaxed.sys.global.v4.f32 [$1], {$0, $3, $4, $5};", "=r,l,0,r,r,r,~{memory}")
@@ -766,8 +822,8 @@ mod tests {
         let [store] = stores(&module);
         assert_eq!(producer(store.operand_value(0).unwrap()).name().as_str(), Ok("arith.addf"));
 
-        // Only the multicast uses the native instruction. The ordered sum reads the same allocation
-        // through ordinary peer addresses, so both transfers need alias fences.
+        // Only the multicast uses the native instruction. The ordered sum reads the same elements through ordinary peer
+        // addresses, so an alias fence separates the transfers.
         let rank = native.parent_operation().unwrap().unwrap().parent_block().unwrap().unwrap();
         let sequence = rank
             .operations()
@@ -779,7 +835,7 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(sequence, ["fence", "transfer", "fence", "fence", "transfer", "fence"]);
+        assert_eq!(sequence, ["transfer", "fence", "transfer"]);
         assert_serializes(&module);
     }
 
