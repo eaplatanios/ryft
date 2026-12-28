@@ -390,21 +390,32 @@ impl BytePairEncodingTokenizerBuilder {
     /// Creates a builder from a complete ordinary vocabulary in rank order, retaining its allocation for the tokenizer.
     fn from_ranks(tokens: Vec<Vec<u8>>, special_tokens: Vec<String>) -> Result<Self, BytePairEncodingError> {
         let mut builder = Self::new(special_tokens)?;
-        builder.reserve_ids(tokens.len())?;
+        let count = tokens.len();
+        if count < BYTE_TOKEN_COUNT {
+            return Err(BytePairEncodingError {
+                message: format!("`vocab` must have at least `{BYTE_TOKEN_COUNT}` entries but has `{count}`"),
+            });
+        }
+
+        if count.checked_add(builder.special_tokens.len()).is_none() {
+            return Err(BytePairEncodingError { message: "the vocabulary size exceeds `usize::MAX`".to_string() });
+        }
+
+        builder.token_ids.reserve(count);
+
         for bytes in &tokens {
             builder.index_token(bytes)?;
         }
+
         builder.tokens = tokens;
 
         Ok(builder)
     }
 
-    /// Reserves space for the ordinary tokens that a file loader will supply through [`Self::push`].
-    pub(super) fn reserve(&mut self, count: usize) -> Result<(), BytePairEncodingError> {
-        self.reserve_ids(count)?;
+    /// Reserves space for `count` additional ordinary tokens and their identifiers.
+    pub(super) fn reserve(&mut self, count: usize) {
         self.tokens.reserve(count);
-
-        Ok(())
+        self.token_ids.reserve(count);
     }
 
     /// Validates and stores the next ordinary token in rank order.
@@ -436,23 +447,6 @@ impl BytePairEncodingTokenizerBuilder {
             special_token_matcher,
             model,
         })
-    }
-
-    /// Validates the number of ordinary entries before reserving space for the reverse index.
-    fn reserve_ids(&mut self, count: usize) -> Result<(), BytePairEncodingError> {
-        if count < BYTE_TOKEN_COUNT {
-            return Err(BytePairEncodingError {
-                message: format!("`vocab` must have at least `{BYTE_TOKEN_COUNT}` entries but has `{count}`"),
-            });
-        }
-
-        if count.checked_add(self.special_tokens.len()).is_none() {
-            return Err(BytePairEncodingError { message: "the vocabulary size exceeds `usize::MAX`".to_string() });
-        }
-
-        self.token_ids.reserve(count);
-
-        Ok(())
     }
 
     /// Validates a byte string and assigns it the next rank.

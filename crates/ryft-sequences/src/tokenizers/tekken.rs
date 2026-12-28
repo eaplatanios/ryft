@@ -1,5 +1,3 @@
-//! Encode and decode text with the vocabulary and splitting pattern that [`TekkenTokenizer`] reads from `tekken.json`.
-
 use std::fs::read_to_string;
 use std::path::Path;
 
@@ -14,9 +12,11 @@ use crate::tokenizers::{
 };
 use crate::{AlignedOutput, StreamingProcessor};
 
-// TODO(eaplatanios): Review this module.
+// TODO(eaplatanios): Review from here onwards.
 
-/// [`Tokenizer`] for byte pair encoding (BPE) with a Tekken vocabulary of ranked byte strings.
+/// [`Tokenizer`] for Byte Pair Encoding (BPE) with a [Tekken] vocabulary of ranked byte strings.
+///
+/// [Tekken]: https://mistralai.github.io/mistral-common/code_reference/mistral_common/tokens/tokenizers/tekken/
 ///
 /// The first `config.default_num_special_tokens` identifiers belong to special tokens. An ordinary token of rank `r`
 /// has identifier `r` plus the number of special tokens. The first 256 ranks are the single bytes in increasing order.
@@ -177,7 +177,7 @@ impl TekkenTokenizer {
             });
         }
 
-        builder.reserve(ordinary_token_count).map_err(serialization_error)?;
+        builder.reserve(ordinary_token_count);
         for (rank, entry) in token_entries[..ordinary_token_count].iter().enumerate() {
             let Value::Object(entry) = entry else {
                 return Err(TokenizerError::Serialization { message: format!("`vocab[{rank}]` must be an object") });
