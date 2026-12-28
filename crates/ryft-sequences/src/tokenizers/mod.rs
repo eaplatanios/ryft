@@ -390,8 +390,6 @@ impl<F: Fn(&str, bool) -> Result<(Vec<TokenId>, usize), TokenizerError>> Streami
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// [`Processor`] that encodes text with a [`Tokenizer`]. Create one with [`Tokenizer::encoding_processor`]. It accepts
 /// a [`str`] and any type that refers to one, such as [`String`].
 #[derive(Clone, Debug)]
@@ -445,8 +443,8 @@ impl<T: Tokenizer + ?Sized> StreamingProcessor<[TokenId]> for PendingTokenDecode
     }
 }
 
-/// [`Processor`] that decodes tokens with a [`Tokenizer`]. Create one with [`Tokenizer::decoding_processor`]. It
-/// accepts a slice of [`TokenId`]s and any type that refers to one, such as [`Vec<TokenId>`](Vec).
+/// [`Processor`] that decodes tokens with a [`Tokenizer`]. Create one with [`Tokenizer::decoding_processor`].
+/// It accepts a slice of [`TokenId`]s and any type that refers to one, such as [`Vec<TokenId>`](Vec).
 #[derive(Clone, Debug)]
 pub struct TokenizationDecodingProcessor<'o, T: ?Sized> {
     /// Tokenizer that decodes the tokens.
