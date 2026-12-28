@@ -744,9 +744,9 @@ mod tests {
                         body={{
                             {signature}
                             let %6:f32[1, 1] = reference_read %1
-                                %7:f32[1] = reference_read %0
-                                %8:f32[1] = reshape [shape=[1]] %6
-                                %9:f32[1] = mul %7 %8
+                                %7:f32[1] = reshape [shape=[1]] %6
+                                %8:f32[1] = reference_read %0
+                                %9:f32[1] = mul %8 %7
                                 %10:f32[1] = reference_read [transforms=[index(axis=0, index=0)]] %2
                                 %11:f32[1] = add %10 %9
                                 () = reference_write [transforms=[index(axis=0, index=0)]] %2 %11
@@ -962,10 +962,10 @@ mod tests {
             transpose.definitions()[0].body().to_string(),
             formatdoc! {"
                 {signature}
-                let %5:f32[1, 1] = reference_read %1
-                    %6:f32[1] = reference_read %0
-                    %7:f32[1, 1] = reshape [shape=[1, 1]] %6
-                    %8:f32[1, 1] = mul %7 %5
+                let %5:f32[1] = reference_read %0
+                    %6:f32[1, 1] = reshape [shape=[1, 1]] %5
+                    %7:f32[1, 1] = reference_read %1
+                    %8:f32[1, 1] = mul %6 %7
                     %9:f32[1, 1] = reference_read %2
                     %10:f32[1, 1] = add %9 %8
                     () = reference_write %2 %10
@@ -1179,36 +1179,36 @@ mod tests {
                 {signature}
                 let %6:dimension<2> = const 2
                     %7:dimension<program_0 * 2 ∈ [0, 3)> = dimension_mul %4 %6
-                    %8:dimension<0> = const 0
-                    %9:f32[] = const 0.0
-                    %10:f32[2, 2] = tile_load [block_shape=[2, 2], boundary=Masked] %0 %7 %8 %9
-                    %11:dimension<2> = const 2
-                    %12:dimension<program_0 * 2 ∈ [0, 3)> = dimension_mul %4 %11
-                    %13:dimension<2> = const 2
-                    %14:f32[] = const 0.0
-                    %15:f32[2, 2] = tile_load [block_shape=[2, 2], boundary=Masked] %0 %12 %13 %14
-                    %16:dimension<2> = const 2
-                    %17:dimension<program_0 * 2 ∈ [0, 3)> = dimension_mul %4 %16
+                    %8:dimension<2> = const 2
+                    %9:dimension<2> = const 2
+                    %10:dimension<4> = dimension_mul %8 %9
+                    %11:f32[] = const 0.0
+                    %12:f32[2, 2] = tile_load [block_shape=[2, 2], boundary=Masked] %0 %7 %10 %11
+                    %13:bool[] = constant [value=true]
+                    %14:bool[2, 2] = broadcast [output_type=bool[2, 2], output_axes=[]] %13
+                    %15:f32[2, 2] = zero [type=f32[2, 2]]
+                    %16:f32[2, 2] = masked_load %2 %14 %15
+                    %17:f32[2, 2] = dot [
+                        dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
+                    ] %12 %16
                     %18:dimension<2> = const 2
-                    %19:dimension<2> = const 2
-                    %20:dimension<4> = dimension_mul %18 %19
+                    () = reference_write [transforms=[index(axis=0, index=0), slice(axes=[4:6, 0:2])]] %3 %17
+                    %19:dimension<program_0 * 2 ∈ [0, 3)> = dimension_mul %4 %18
+                    %20:dimension<2> = const 2
                     %21:f32[] = const 0.0
-                    %22:f32[2, 2] = tile_load [block_shape=[2, 2], boundary=Masked] %0 %17 %20 %21
-                    %23:bool[] = constant [value=true]
-                    %24:bool[2, 2] = broadcast [output_type=bool[2, 2], output_axes=[]] %23
-                    %25:f32[2, 2] = zero [type=f32[2, 2]]
-                    %26:f32[2, 2] = masked_load %2 %24 %25
-                    %27:f32[2, 2] = dot [
+                    %22:f32[2, 2] = tile_load [block_shape=[2, 2], boundary=Masked] %0 %19 %20 %21
+                    %23:f32[2, 2] = dot [
                         dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
-                    ] %22 %26
-                    () = reference_write [transforms=[index(axis=0, index=0), slice(axes=[4:6, 0:2])]] %3 %27
-                    %28:f32[2, 2] = dot [
-                        dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
-                    ] %15 %26
-                    () = reference_write [transforms=[index(axis=0, index=0), slice(axes=[2:4, 0:2])]] %3 %28
+                    ] %22 %16
+                    %24:dimension<2> = const 2
+                    () = reference_write [transforms=[index(axis=0, index=0), slice(axes=[2:4, 0:2])]] %3 %23
+                    %25:dimension<program_0 * 2 ∈ [0, 3)> = dimension_mul %4 %24
+                    %26:dimension<0> = const 0
+                    %27:f32[] = const 0.0
+                    %28:f32[2, 2] = tile_load [block_shape=[2, 2], boundary=Masked] %0 %25 %26 %27
                     %29:f32[2, 2] = dot [
                         dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
-                    ] %10 %26
+                    ] %28 %16
                     () = reference_write [transforms=[index(axis=0, index=0), slice(axes=[0:2, 0:2])]] %3 %29
                 in ()"},
         );
@@ -1384,15 +1384,15 @@ mod tests {
             transpose.definitions()[0].body().to_string(),
             formatdoc! {"
                 {signature}
-                let %5:f32[1, 2] = reference_read %2
-                    %6:i32[1] = reference_read %1
-                    %7:i32[] = reshape [shape=[]] %6
-                    %8:f32[2] = reshape [shape=[2]] %5
+                let %5:i32[1] = reference_read %1
+                    %6:i32[] = reshape [shape=[]] %5
+                    %7:f32[1, 2] = reference_read %2
+                    %8:f32[2] = reshape [shape=[2]] %7
                     %9:f32[1, 2] = reshape [shape=[1, 2]] %8
                     %10:f32[3, 2] = zero [type=f32[3, 2]]
                     () = reference_write [transforms=[index(axis=0, index=0)]] %3 %10
                     %11:f32[2] = reshape [shape=[2]] %9
-                    () = reference_write [transforms=[index(axis=0, index=0), index(axis=0, index=dynamic)]] %3 %11 %7
+                    () = reference_write [transforms=[index(axis=0, index=0), index(axis=0, index=dynamic)]] %3 %11 %6
                 in ()"},
         );
         assert_eq!(

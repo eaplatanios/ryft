@@ -261,8 +261,13 @@ impl HuggingFaceTokenizer {
         let mut literal = Vec::new();
         let mut normalized = Vec::new();
 
-        // The converter has checked the added token array and its entries. Match these tokens separately to
-        // preserve their original identifiers and exclude special tokens when encoding literal text.
+        let normalizes_text = match &encoding_scheme {
+            EncodingScheme::ByteLevel(byte_level) => byte_level.nfc,
+            EncodingScheme::Unicode(_) => true,
+        };
+
+        // The converter has checked the added token array and its entries. Match these tokens separately to preserve
+        // their original identifiers and exclude special tokens when encoding literal text.
         let added = definition["added_tokens"].take();
         for (index, token) in added.as_array().into_iter().flatten().enumerate() {
             let path = format!("added_tokens[{index}]");
@@ -281,13 +286,7 @@ impl HuggingFaceTokenizer {
                 validate_boolean(token.get(key), Some(false), false, &format!("{path}.{key}"))?;
             }
 
-            if normalize
-                && (special
-                    || matches!(
-                        encoding_scheme,
-                        EncodingScheme::ByteLevel { nfc: true, .. } | EncodingScheme::Unicode(_)
-                    ))
-            {
+            if normalize && (special || normalizes_text) {
                 return Err(TokenizerError::Serialization {
                     message: format!("`{path}.normalized` must be `false` but is `true`"),
                 });
@@ -417,8 +416,8 @@ impl HuggingFaceTokenizer {
         mut origins: Option<&mut TokenOrigins>,
     ) -> Result<usize, TokenizerError> {
         let normalized = match &self.encoding_scheme {
-            EncodingScheme::ByteLevel { nfc: true, .. } => NormalizedText::nfc(segment, finish),
-            _ => NormalizedText::unchanged(segment),
+            EncodingScheme::ByteLevel(byte_level) if byte_level.nfc => NormalizedText::nfc(segment, finish),
+            EncodingScheme::ByteLevel(_) | EncodingScheme::Unicode(_) => NormalizedText::unchanged(segment),
         };
 
         let origin_count = origins.as_deref().map_or(0, Vec::len);
@@ -470,12 +469,7 @@ impl HuggingFaceTokenizer {
         let text = normalized.text();
         let mut pieces = Vec::new();
         let encoded_length = match &self.encoding_scheme {
-            EncodingScheme::ByteLevel { delegation, .. } if finish && delegation.allows(text) => text.len(),
-            EncodingScheme::ByteLevel { split_patterns, .. } => {
-                // An encoder that splits text itself leaves each of these pieces whole. The only lookahead in the
-                // patterns that it recognizes is `\s+(?!\S)`, which also matches at the end of a piece.
-                Self::split_segment(text, split_patterns, finish, &mut pieces)?
-            }
+            EncodingScheme::ByteLevel(byte_level) => byte_level.split(text, finish, &mut pieces)?,
             EncodingScheme::Unicode(_) if finish => text.len(),
             EncodingScheme::Unicode(unicode) => unicode.merge_boundary(&self.encoder, text),
         };
@@ -524,7 +518,7 @@ impl HuggingFaceTokenizer {
         let start = tokens.len();
         tokens.reserve(encoded.len());
         if let Some(origins) = origins.as_deref_mut()
-            && matches!(self.encoding_scheme, EncodingScheme::ByteLevel { .. })
+            && matches!(self.encoding_scheme, EncodingScheme::ByteLevel(_))
         {
             // A byte-level merge concatenates the original bytes. Check the actual spelling because two tokens of
             // equal length can cover the same range even when one of them is wrong.
@@ -571,37 +565,6 @@ impl HuggingFaceTokenizer {
         Ok(())
     }
 
-    /// Splits `segment` with `patterns` in order, appends the non-empty pieces to `pieces` and returns the number of
-    /// bytes in them. Both the matches of a pattern and the text between them reach the next pattern. If `finish` is
-    /// `false`, later text can continue the segment, and this function leaves out the pieces that can still change.
-    fn split_segment<'t>(
-        segment: &'t str,
-        patterns: &[SplitPattern],
-        finish: bool,
-        pieces: &mut Vec<&'t str>,
-    ) -> Result<usize, TokenizerError> {
-        let Some((pattern, remaining)) = patterns.split_first() else {
-            if !finish || segment.is_empty() {
-                return Ok(0);
-            }
-            pieces.push(segment);
-            return Ok(segment.len());
-        };
-
-        let (matches, end) = pattern.find_matches(segment, finish).map_err(|error| TokenizerError::Encoding {
-            message: format!("the `Split` pre-tokenizer pattern failed: {error}"),
-        })?;
-
-        let mut start = 0;
-        for found in matches {
-            Self::split_segment(&segment[start..found.start], remaining, true, pieces)?;
-            Self::split_segment(&segment[found.clone()], remaining, true, pieces)?;
-            start = found.end;
-        }
-
-        Ok(start + Self::split_segment(&segment[start..end], remaining, finish, pieces)?)
-    }
-
     /// Appends the origins of `tokens` to `origins`. The tokens encode `segment`, which starts at byte `offset` of the
     /// original text. Splitting a segment into pieces drops no text, so a single cursor covers all of its pieces.
     fn record_origins(
@@ -614,7 +577,7 @@ impl HuggingFaceTokenizer {
         let spellings = tokens.iter().map(|id| self.entries[id].content.as_bytes());
         let mut cursor = OriginCursor::new(segment, offset, spellings, origins);
         match &self.encoding_scheme {
-            EncodingScheme::ByteLevel { .. } => {
+            EncodingScheme::ByteLevel(_) => {
                 for (position, byte) in segment.bytes().enumerate() {
                     let symbol = BYTE_CHARACTERS[byte as usize];
                     cursor.advance(symbol.encode_utf8(&mut [0; 4]).as_bytes(), position..position + 1)?;
@@ -793,7 +756,7 @@ impl<'o> HuggingFaceTokenDecoder<'o> {
             }
 
             match &self.tokenizer.encoding_scheme {
-                EncodingScheme::ByteLevel { .. } => {
+                EncodingScheme::ByteLevel(_) => {
                     // Added tokens can share model identifiers. Apply `ByteLevel` to both, falling back to the entire
                     // UTF-8 spelling if any character is outside the byte level alphabet.
                     let bytes = entry
@@ -824,7 +787,7 @@ impl<'o> HuggingFaceTokenDecoder<'o> {
 
         if finish {
             self.flush(&mut text, alignment);
-        } else if matches!(self.tokenizer.encoding_scheme, EncodingScheme::ByteLevel { .. }) {
+        } else if matches!(self.tokenizer.encoding_scheme, EncodingScheme::ByteLevel(_)) {
             self.pending.decode_utf8(false, &mut text, alignment);
         }
 
@@ -845,6 +808,151 @@ impl StreamingProcessor<[TokenId]> for HuggingFaceTokenDecoder<'_> {
     }
 }
 
+/// Normalization and splitting rules for a byte-level BPE model.
+#[derive(Clone)]
+struct ByteLevelEncoding {
+    /// Whether to normalize the text between added tokens to NFC before splitting it.
+    nfc: bool,
+
+    /// Patterns of the `Split` steps, which apply in order.
+    split_patterns: Vec<SplitPattern>,
+
+    /// When the encoder can split a complete segment. Streaming still needs the patterns for unsettled text.
+    delegation: SplitDelegation,
+}
+
+impl ByteLevelEncoding {
+    /// Validates the byte-level model and reads the original split patterns before conversion rewrites them.
+    fn from_definition(definition: &Value) -> Result<Self, TokenizerError> {
+        let model = &definition["model"];
+        validate_component(&definition["decoder"], "decoder", "ByteLevel")?;
+        validate_disabled(&model["unk_token"], "model.unk_token", "a string", Value::is_string)?;
+        validate_boolean(model.get("byte_fallback"), Some(false), false, "model.byte_fallback")?;
+        validate_boolean(model.get("fuse_unk"), Some(false), false, "model.fuse_unk")?;
+        parse_boolean(model.get("ignore_merges"), Some(false), "model.ignore_merges")?;
+
+        let pre_tokenizer = &definition["pre_tokenizer"];
+        let (byte_level, splits, path) = if pre_tokenizer["type"] == "Sequence" {
+            let (last, splits) = pre_tokenizer["pretokenizers"]
+                .as_array()
+                .and_then(|steps| steps.split_last())
+                .ok_or_else(|| TokenizerError::Serialization {
+                    message: "`pre_tokenizer.pretokenizers` must be a non-empty array".to_string(),
+                })?;
+            (last, splits, format!("pre_tokenizer.pretokenizers[{}]", splits.len()))
+        } else {
+            (pre_tokenizer, [].as_slice(), "pre_tokenizer".to_string())
+        };
+
+        validate_component(byte_level, &path, "ByteLevel")?;
+        for key in ["add_prefix_space", "use_regex"] {
+            validate_boolean(byte_level.get(key), Some(true), false, &format!("{path}.{key}"))?;
+        }
+
+        let mut split_patterns = Vec::with_capacity(splits.len());
+        let mut delegation = SplitDelegation::Never;
+        for (index, split) in splits.iter().enumerate() {
+            let path = format!("pre_tokenizer.pretokenizers[{index}]");
+            let pattern = parse_split(split, &path, "Regex")?;
+
+            // The encoder recognizes several CL100K digit limits but groups digits in threes for all of them except
+            // the bare `\p{N}`. Keep two-digit and unbounded runs on Ryft's splitter.
+            if splits.len() == 1 {
+                if matches!(pattern, GPT2 | CL100K | O200K | TEKKEN | KIMI_K2) {
+                    delegation = SplitDelegation::Always;
+                } else if definition["version"] != "2.0" && pattern == CL100K.replace(r"\p{N}{1,3}", r"\p{N}") {
+                    // Only version 1 (including an omitted version) converts the string to the regex object the
+                    // encoder requires. Keep accepting version 2 files with this string on Ryft's path.
+                    delegation = SplitDelegation::BoundedWhitespace;
+                }
+            }
+
+            split_patterns.push(SplitPattern::new(pattern).map_err(|error| TokenizerError::Serialization {
+                message: format!("`{path}.pattern` is not a valid regular expression: {error}"),
+            })?);
+        }
+
+        let nfc = definition["normalizer"]["type"] == "NFC";
+        Ok(Self { nfc, split_patterns, delegation })
+    }
+
+    /// Disables the steps that Ryft performs before passing text to the encoder.
+    fn prepare(&self, definition: &mut Value) {
+        // Ryft normalizes the text itself because it has to know where each normalized character comes from.
+        definition["normalizer"] = Value::Null;
+        if self.delegation == SplitDelegation::Never && !self.split_patterns.is_empty() {
+            definition["pre_tokenizer"] = Value::Null;
+        }
+    }
+
+    /// Returns the number of bytes ready to encode. If the encoder can split the complete segment, `pieces` stays
+    /// empty. Otherwise, Ryft appends the pieces that further input cannot change.
+    fn split<'t>(&self, segment: &'t str, finish: bool, pieces: &mut Vec<&'t str>) -> Result<usize, TokenizerError> {
+        if finish && self.delegation.allows(segment) {
+            return Ok(segment.len());
+        }
+
+        // An encoder that splits text itself leaves each of these pieces whole. The only lookahead in the patterns
+        // that it recognizes is `\s+(?!\S)`, which also matches at the end of a piece.
+        Self::split_segment(segment, &self.split_patterns, finish, pieces)
+    }
+
+    /// Splits `segment` with `patterns` in order, appends the non-empty pieces to `pieces` and returns the number of
+    /// bytes in them. Both the matches of a pattern and the text between them reach the next pattern. If `finish` is
+    /// `false`, later text can continue the segment, and this function leaves out the pieces that can still change.
+    fn split_segment<'t>(
+        segment: &'t str,
+        patterns: &[SplitPattern],
+        finish: bool,
+        pieces: &mut Vec<&'t str>,
+    ) -> Result<usize, TokenizerError> {
+        let Some((pattern, remaining)) = patterns.split_first() else {
+            if !finish || segment.is_empty() {
+                return Ok(0);
+            }
+            pieces.push(segment);
+            return Ok(segment.len());
+        };
+
+        let (matches, end) = pattern.find_matches(segment, finish).map_err(|error| TokenizerError::Encoding {
+            message: format!("the `Split` pre-tokenizer pattern failed: {error}"),
+        })?;
+
+        let mut start = 0;
+        for found in matches {
+            Self::split_segment(&segment[start..found.start], remaining, true, pieces)?;
+            Self::split_segment(&segment[found.clone()], remaining, true, pieces)?;
+            start = found.end;
+        }
+
+        Ok(start + Self::split_segment(&segment[start..end], remaining, finish, pieces)?)
+    }
+}
+
+/// When the underlying byte-level encoder can replace Ryft's regular expression matcher.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SplitDelegation {
+    /// Ryft applies the patterns itself.
+    Never,
+
+    /// The encoder already supports this pattern directly.
+    Always,
+
+    /// The single-digit CL100K pattern requires preserving the original matcher's backtracking limits.
+    BoundedWhitespace,
+}
+
+impl SplitDelegation {
+    /// Returns whether the encoder can split the complete segment `text`.
+    fn allows(self, text: &str) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Always => true,
+            Self::BoundedWhitespace => can_split_natively(text),
+        }
+    }
+}
+
 /// Symbols and merge boundaries used to encode Unicode text and recover the original byte ranges of tokens.
 #[derive(Clone)]
 struct UnicodeEncoding {
@@ -862,9 +970,70 @@ struct UnicodeEncoding {
 }
 
 impl UnicodeEncoding {
-    /// Records the marker from the original definition. The merge and symbol tables depend on the canonical model.
-    fn new(space_marker: char) -> Self {
-        Self { space_marker, ascii_symbols: [false; 128], merged_characters: HashSet::new(), splitter: None }
+    /// Validates the Unicode model and reads its space marker before conversion. The merge and symbol tables depend
+    /// on the canonical model.
+    fn from_definition(definition: &Value) -> Result<Self, TokenizerError> {
+        let model = &definition["model"];
+        let normalizer = &definition["normalizer"];
+        let pre_tokenizer = &definition["pre_tokenizer"];
+        let decoder = &definition["decoder"];
+
+        validate_component(normalizer, "normalizer", "Replace")?;
+        let content = normalizer["content"].as_str().ok_or_else(|| TokenizerError::Serialization {
+            message: "`normalizer.content` must be a string".to_string(),
+        })?;
+
+        let space_marker =
+            content.parse::<char>().ok().filter(|&c| c != ' ').ok_or_else(|| TokenizerError::Serialization {
+                message: "`normalizer.content` must be a single character other than a space".to_string(),
+            })?;
+
+        if parse_pattern(normalizer, "String", "normalizer")? != " " {
+            return Err(TokenizerError::Serialization {
+                message: "`normalizer.pattern` must match a literal space".to_string(),
+            });
+        }
+
+        // After normalization a split on literal spaces has no effect, regardless of its delimiter behavior.
+        if !pre_tokenizer.is_null() && parse_split(pre_tokenizer, "pre_tokenizer", "String")? != " " {
+            return Err(TokenizerError::Serialization {
+                message: "`pre_tokenizer.pattern` must match a literal space".to_string(),
+            });
+        }
+
+        validate_component(decoder, "decoder", "Sequence")?;
+        if !decoder["decoders"].is_array() {
+            return Err(TokenizerError::Serialization { message: "`decoder.decoders` must be an array".to_string() });
+        }
+        let sequence = json!({"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": content}, "content": " "},
+            {"type": "ByteFallback"},
+            {"type": "Fuse"}
+        ]});
+        if decoder != &sequence {
+            return Err(TokenizerError::Serialization {
+                message: format!("`decoder` must replace `{content}` with a space before `ByteFallback` and `Fuse`"),
+            });
+        }
+
+        validate_boolean(model.get("byte_fallback"), Some(false), true, "model.byte_fallback")?;
+
+        if model["byte_level"] == true {
+            return Err(TokenizerError::Serialization {
+                message: "Unicode byte fallback is incompatible with a byte level model".to_string(),
+            });
+        }
+
+        if !matches!(model["unk_token"], Value::Null | Value::String(_)) {
+            return Err(TokenizerError::Serialization {
+                message: "`model.unk_token` must be a string or `null`".to_string(),
+            });
+        }
+
+        parse_boolean(model.get("fuse_unk"), Some(false), "model.fuse_unk")?;
+        validate_boolean(model.get("ignore_merges"), Some(false), false, "model.ignore_merges")?;
+
+        Ok(Self { space_marker, ascii_symbols: [false; 128], merged_characters: HashSet::new(), splitter: None })
     }
 
     /// Finds independent pieces before the encoder removes special tokens and renumbers the ordinary vocabulary.
@@ -935,12 +1104,6 @@ impl UnicodeEncoding {
         }
 
         0
-    }
-}
-
-impl Debug for UnicodeEncoding {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormattingResult {
-        self.space_marker.fmt(formatter)
     }
 }
 
@@ -1085,57 +1248,20 @@ impl SegmentCache {
     }
 }
 
-/// When the underlying byte-level encoder can replace Ryft's regular expression matcher.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum SplitDelegation {
-    /// Ryft applies the patterns itself.
-    Never,
-
-    /// The encoder already supports this pattern directly.
-    Always,
-
-    /// The single-digit CL100K pattern requires preserving the original matcher's backtracking limits.
-    BoundedWhitespace,
-}
-
-impl SplitDelegation {
-    /// Returns whether the encoder can split the complete segment `text`.
-    fn allows(self, text: &str) -> bool {
-        match self {
-            Self::Never => false,
-            Self::Always => true,
-            Self::BoundedWhitespace => can_split_natively(text),
-        }
-    }
-}
-
 /// How a BPE tokenizer prepares text, forms initial symbols and decodes tokens.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum EncodingScheme {
     /// GPT-2 byte-level encoding.
-    ByteLevel {
-        /// Whether to normalize the text between added tokens to NFC before splitting it.
-        nfc: bool,
-
-        /// Patterns of the `Split` steps, which apply in order.
-        split_patterns: Vec<SplitPattern>,
-
-        /// When the encoder can split a complete segment. Streaming still needs the patterns for unsettled text.
-        delegation: SplitDelegation,
-    },
+    ByteLevel(ByteLevelEncoding),
 
     /// Unicode characters with a replacement for spaces and complete byte fallback.
     Unicode(Box<UnicodeEncoding>),
 }
 
 impl EncodingScheme {
-    /// Reads the options that the encoder defaults silently or that affect how Ryft decodes tokens.
+    /// Validates the shared BPE options and selects the encoding scheme from the original normalizer.
     fn from_definition(definition: &Value) -> Result<Self, TokenizerError> {
         let model = &definition["model"];
-        let normalizer = &definition["normalizer"];
-        let pre_tokenizer = &definition["pre_tokenizer"];
-        let decoder = &definition["decoder"];
-
         validate_component(model, "model", "BPE")?;
         for key in ["truncation", "padding", "piece_normalizer"] {
             validate_disabled(&definition[key], key, "an object", Value::is_object)?;
@@ -1149,118 +1275,12 @@ impl EncodingScheme {
             }
         }
 
+        let normalizer = &definition["normalizer"];
         if normalizer.is_null() || normalizer["type"] == "NFC" {
-            validate_component(decoder, "decoder", "ByteLevel")?;
-            validate_disabled(&model["unk_token"], "model.unk_token", "a string", Value::is_string)?;
-            validate_boolean(model.get("byte_fallback"), Some(false), false, "model.byte_fallback")?;
-            validate_boolean(model.get("fuse_unk"), Some(false), false, "model.fuse_unk")?;
-            parse_boolean(model.get("ignore_merges"), Some(false), "model.ignore_merges")?;
-            return Self::from_byte_level(definition);
-        }
-
-        validate_component(normalizer, "normalizer", "Replace")?;
-        let content = normalizer["content"].as_str().ok_or_else(|| TokenizerError::Serialization {
-            message: "`normalizer.content` must be a string".to_string(),
-        })?;
-
-        let marker =
-            content.parse::<char>().ok().filter(|&c| c != ' ').ok_or_else(|| TokenizerError::Serialization {
-                message: "`normalizer.content` must be a single character other than a space".to_string(),
-            })?;
-
-        if parse_pattern(normalizer, "String", "normalizer")? != " " {
-            return Err(TokenizerError::Serialization {
-                message: "`normalizer.pattern` must match a literal space".to_string(),
-            });
-        }
-
-        // After normalization a split on literal spaces has no effect, regardless of its delimiter behavior.
-        if !pre_tokenizer.is_null() && parse_split(pre_tokenizer, "pre_tokenizer", "String")? != " " {
-            return Err(TokenizerError::Serialization {
-                message: "`pre_tokenizer.pattern` must match a literal space".to_string(),
-            });
-        }
-
-        validate_component(decoder, "decoder", "Sequence")?;
-        if !decoder["decoders"].is_array() {
-            return Err(TokenizerError::Serialization { message: "`decoder.decoders` must be an array".to_string() });
-        }
-        let sequence = json!({"type": "Sequence", "decoders": [
-            {"type": "Replace", "pattern": {"String": content}, "content": " "},
-            {"type": "ByteFallback"},
-            {"type": "Fuse"}
-        ]});
-        if decoder != &sequence {
-            return Err(TokenizerError::Serialization {
-                message: format!("`decoder` must replace `{content}` with a space before `ByteFallback` and `Fuse`"),
-            });
-        }
-
-        validate_boolean(model.get("byte_fallback"), Some(false), true, "model.byte_fallback")?;
-
-        if model["byte_level"] == true {
-            return Err(TokenizerError::Serialization {
-                message: "Unicode byte fallback is incompatible with a byte level model".to_string(),
-            });
-        }
-
-        if !matches!(model["unk_token"], Value::Null | Value::String(_)) {
-            return Err(TokenizerError::Serialization {
-                message: "`model.unk_token` must be a string or `null`".to_string(),
-            });
-        }
-
-        parse_boolean(model.get("fuse_unk"), Some(false), "model.fuse_unk")?;
-        validate_boolean(model.get("ignore_merges"), Some(false), false, "model.ignore_merges")?;
-
-        Ok(Self::Unicode(Box::new(UnicodeEncoding::new(marker))))
-    }
-
-    /// Extracts the normalizer and the isolated regular expression splits that precede `ByteLevel`.
-    fn from_byte_level(definition: &Value) -> Result<Self, TokenizerError> {
-        let pre_tokenizer = &definition["pre_tokenizer"];
-        let (byte_level, splits, path) = if pre_tokenizer["type"] == "Sequence" {
-            let (last, splits) = pre_tokenizer["pretokenizers"]
-                .as_array()
-                .and_then(|steps| steps.split_last())
-                .ok_or_else(|| TokenizerError::Serialization {
-                    message: "`pre_tokenizer.pretokenizers` must be a non-empty array".to_string(),
-                })?;
-            (last, splits, format!("pre_tokenizer.pretokenizers[{}]", splits.len()))
+            Ok(Self::ByteLevel(ByteLevelEncoding::from_definition(definition)?))
         } else {
-            (pre_tokenizer, [].as_slice(), "pre_tokenizer".to_string())
-        };
-
-        validate_component(byte_level, &path, "ByteLevel")?;
-        for key in ["add_prefix_space", "use_regex"] {
-            validate_boolean(byte_level.get(key), Some(true), false, &format!("{path}.{key}"))?;
+            Ok(Self::Unicode(Box::new(UnicodeEncoding::from_definition(definition)?)))
         }
-
-        let mut split_patterns = Vec::with_capacity(splits.len());
-        let mut delegation = SplitDelegation::Never;
-        for (index, split) in splits.iter().enumerate() {
-            let path = format!("pre_tokenizer.pretokenizers[{index}]");
-            let pattern = parse_split(split, &path, "Regex")?;
-
-            // The encoder recognizes several CL100K digit limits but groups digits in threes for all of them except
-            // the bare `\p{N}`. Keep two-digit and unbounded runs on Ryft's splitter.
-            if splits.len() == 1 {
-                if matches!(pattern, GPT2 | CL100K | O200K | TEKKEN | KIMI_K2) {
-                    delegation = SplitDelegation::Always;
-                } else if definition["version"] != "2.0" && pattern == CL100K.replace(r"\p{N}{1,3}", r"\p{N}") {
-                    // Only version 1 (including an omitted version) converts the string to the regex object the
-                    // encoder requires. Keep accepting version 2 files with this string on Ryft's path.
-                    delegation = SplitDelegation::BoundedWhitespace;
-                }
-            }
-
-            split_patterns.push(SplitPattern::new(pattern).map_err(|error| TokenizerError::Serialization {
-                message: format!("`{path}.pattern` is not a valid regular expression: {error}"),
-            })?);
-        }
-
-        let nfc = definition["normalizer"]["type"] == "NFC";
-        Ok(Self::ByteLevel { nfc, split_patterns, delegation })
     }
 
     /// Builds the ordinary encoder, completes the Unicode tables and maps dense identifiers to the original vocabulary.
@@ -1271,13 +1291,7 @@ impl EncodingScheme {
         entries: &mut HashMap<TokenId, VocabularyEntry>,
     ) -> Result<(Encoder, EncoderVocabulary), TokenizerError> {
         match self {
-            Self::ByteLevel { split_patterns, delegation, .. } => {
-                // Ryft normalizes the text itself because it has to know where each normalized character comes from.
-                definition["normalizer"] = Value::Null;
-                if *delegation == SplitDelegation::Never && !split_patterns.is_empty() {
-                    definition["pre_tokenizer"] = Value::Null;
-                }
-            }
+            Self::ByteLevel(byte_level) => byte_level.prepare(&mut definition),
             Self::Unicode(unicode) => unicode.prepare(&mut definition, entries),
         }
 
@@ -1292,7 +1306,7 @@ impl EncodingScheme {
 
         // Keep identifiers dense inside the encoder. Sparse public identifiers must cost space proportional to
         // the number of tokens. Only ordinary tokens can participate in a direct lookup or a merge.
-        let byte_level = matches!(self, Self::ByteLevel { .. });
+        let byte_level = matches!(self, Self::ByteLevel(_));
         let mut dense = EncoderVocabulary {
             ids: Vec::with_capacity(ordinary.len()),
             missing_bytes: Vec::new(),
@@ -1428,6 +1442,20 @@ impl EncodingScheme {
         }
 
         Ok((encoder, dense))
+    }
+}
+
+impl Debug for EncodingScheme {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormattingResult {
+        match self {
+            Self::ByteLevel(byte_level) => formatter
+                .debug_struct("ByteLevel")
+                .field("nfc", &byte_level.nfc)
+                .field("split_patterns", &byte_level.split_patterns)
+                .field("delegation", &byte_level.delegation)
+                .finish(),
+            Self::Unicode(unicode) => formatter.debug_tuple("Unicode").field(&unicode.space_marker).finish(),
+        }
     }
 }
 
@@ -2837,8 +2865,10 @@ mod tests {
                 }
             })
             .unwrap();
-            let EncodingScheme::ByteLevel { delegation, .. } = tokenizer.encoding_scheme else { unreachable!() };
-            assert_eq!(delegation != SplitDelegation::Never, delegated);
+            let EncodingScheme::ByteLevel(byte_level) = &tokenizer.encoding_scheme else { unreachable!() };
+            let mut pieces = Vec::new();
+            assert_eq!(byte_level.split(text, true, &mut pieces), Ok(text.len()));
+            assert_eq!(pieces.is_empty(), delegated);
             assert_eq!(tokenizer.encode(text, SpecialTokenEncoding::Literal), Ok(expected));
             assert_streamed_encoding(&tokenizer, "11<c>111", SpecialTokenEncoding::Literal);
             assert_streamed_encoding(&tokenizer, "11<c>111", SpecialTokenEncoding::Parse);
@@ -3544,6 +3574,64 @@ mod tests {
     }
 
     #[test]
+    fn test_byte_level_encoding_from_definition_single_digits() {
+        let pattern = CL100K.replace("{1,3}", "");
+        let mut original = definition();
+        original["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(pattern);
+        let mut converted = original.clone();
+        canonicalize_value(&mut converted).unwrap();
+        let split = &converted["pre_tokenizer"]["pretokenizers"][0];
+        assert_eq!(split["pattern"]["Regex"]["pattern"], json!(pattern));
+
+        // A similar spelling or an extra step can change which bytes belong to a piece.
+        for other in [
+            pattern.replace("(?i:", "(?:"),
+            pattern.replace(r"\p{N}", r"\p{Nd}"),
+            pattern.replace("'s|'t", "'t|'s"),
+            pattern.replace(r"\p{L}+", r"\p{L}{1,2}"),
+        ] {
+            let mut modified = original.clone();
+            modified["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(other);
+            let byte_level = ByteLevelEncoding::from_definition(&modified).unwrap();
+            assert_eq!(byte_level.delegation, SplitDelegation::Never);
+        }
+
+        let steps = original["pre_tokenizer"]["pretokenizers"].as_array_mut().unwrap();
+        steps.insert(0, steps[0].clone());
+        let byte_level = ByteLevelEncoding::from_definition(&original).unwrap();
+        assert_eq!(byte_level.delegation, SplitDelegation::Never);
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_byte_level_encoding_from_definition_single_digit_ranges() {
+        let mut definition = definition();
+        definition["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(CL100K.replace("{1,3}", ""));
+        let byte_level = ByteLevelEncoding::from_definition(&definition).unwrap();
+        assert_eq!(byte_level.delegation, SplitDelegation::BoundedWhitespace);
+
+        let pattern = &byte_level.split_patterns[0];
+        for prefix in [0, 62, 63, 64, 65, 127] {
+            for digits in 0..=12 {
+                let text = format!(
+                    "{}{}Ⅳ٢９ we're I'LL 'ſa é中\u{301}!\r\n  \u{2003}a  ",
+                    "a".repeat(prefix),
+                    "1".repeat(digits),
+                );
+                let (ranges, end) = pattern.find_matches(&text, true).unwrap();
+                assert_eq!(end, text.len());
+                assert_eq!(single_digit_ranges(&text), ranges, "{text:?}");
+
+                // In a stream, Ryft passes each settled piece separately to the same splitter.
+                for range in ranges {
+                    let piece = &text[range];
+                    assert_eq!(single_digit_ranges(piece), vec![0..piece.len()], "{piece:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_unicode_splitter_split() {
         let tokenizer = modified_unicode_tokenizer(|definition| {
             let model = &mut definition["model"];
@@ -3587,59 +3675,6 @@ mod tests {
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.bytes, 2 * bytes);
         assert!(cache.entries.contains("ab"));
-    }
-
-    #[test]
-    fn test_encoding_scheme_from_byte_level_single_digits() {
-        let pattern = CL100K.replace("{1,3}", "");
-        let mut original = definition();
-        original["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(pattern);
-        let mut converted = original.clone();
-        canonicalize_value(&mut converted).unwrap();
-        let split = &converted["pre_tokenizer"]["pretokenizers"][0];
-        assert_eq!(split["pattern"]["Regex"]["pattern"], json!(pattern));
-
-        // A similar spelling or an extra step can change which bytes belong to a piece.
-        for other in [
-            pattern.replace("(?i:", "(?:"),
-            pattern.replace(r"\p{N}", r"\p{Nd}"),
-            pattern.replace("'s|'t", "'t|'s"),
-            pattern.replace(r"\p{L}+", r"\p{L}{1,2}"),
-        ] {
-            let mut modified = original.clone();
-            modified["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(other);
-            let encoding_scheme = EncodingScheme::from_byte_level(&modified).unwrap();
-            assert!(matches!(encoding_scheme, EncodingScheme::ByteLevel { delegation: SplitDelegation::Never, .. }));
-        }
-
-        let steps = original["pre_tokenizer"]["pretokenizers"].as_array_mut().unwrap();
-        steps.insert(0, steps[0].clone());
-        let encoding_scheme = EncodingScheme::from_byte_level(&original).unwrap();
-        assert!(matches!(encoding_scheme, EncodingScheme::ByteLevel { delegation: SplitDelegation::Never, .. }));
-    }
-
-    #[allow(clippy::single_range_in_vec_init)]
-    #[test]
-    fn test_encoding_scheme_from_byte_level_single_digit_ranges() {
-        let pattern = SplitPattern::new(&CL100K.replace("{1,3}", "")).unwrap();
-        for prefix in [0, 62, 63, 64, 65, 127] {
-            for digits in 0..=12 {
-                let text = format!(
-                    "{}{}Ⅳ٢９ we're I'LL 'ſa é中\u{301}!\r\n  \u{2003}a  ",
-                    "a".repeat(prefix),
-                    "1".repeat(digits),
-                );
-                let (ranges, end) = pattern.find_matches(&text, true).unwrap();
-                assert_eq!(end, text.len());
-                assert_eq!(single_digit_ranges(&text), ranges, "{text:?}");
-
-                // In a stream, Ryft passes each settled piece separately to the same splitter.
-                for range in ranges {
-                    let piece = &text[range];
-                    assert_eq!(single_digit_ranges(piece), vec![0..piece.len()], "{piece:?}");
-                }
-            }
-        }
     }
 
     #[test]

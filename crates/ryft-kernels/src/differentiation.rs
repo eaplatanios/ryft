@@ -1213,13 +1213,13 @@ mod tests {
             pushforward.body().to_string(),
             indoc! {"
                 lambda %0:ref<f32[]>, %1:ref<i32[]>, %2:ref<f32[]>, %3:ref<f32[]>, %4:ref<f32[]>, %5:ref<f32[]> .
-                let %6:f32[] = reference_read %0
-                    %7:f32[] = reference_read %4
-                    %8:f32[] = reference_read %2
-                    %9:f32[] = reference_read %3
-                    %10:f32[] = mul %8 %7
-                    %11:f32[] = mul %6 %9
-                    %12:f32[] = add %10 %11
+                let %6:f32[] = reference_read %4
+                    %7:f32[] = reference_read %2
+                    %8:f32[] = mul %7 %6
+                    %9:f32[] = reference_read %0
+                    %10:f32[] = reference_read %3
+                    %11:f32[] = mul %9 %10
+                    %12:f32[] = add %8 %11
                     %13:f32[] = reference_read %3
                     %14:f32[] = add %12 %13
                     () = reference_write %5 %14
@@ -1760,11 +1760,11 @@ mod tests {
             indoc! {"
                 lambda %0:ref<f32[]>, %1:ref<f32[]>, %2:ref<i32[]>, %3:ref<f32[]>, %4:ref<f32[]>, %5:ref<f32[]> .
                 let %6:f32[] = reference_read %3
-                    %7:f32[] = reference_read %0
-                    %8:f32[] = reference_read %1
-                    %9:f32[] = mul %8 %6
-                    %10:f32[] = mul %7 %6
-                    () = reference_write %4 %9
+                    %7:f32[] = reference_read %1
+                    %8:f32[] = mul %7 %6
+                    %9:f32[] = reference_read %0
+                    %10:f32[] = mul %9 %6
+                    () = reference_write %4 %8
                     () = reference_write %5 %10
                 in ()"},
         );

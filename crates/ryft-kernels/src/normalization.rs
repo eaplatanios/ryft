@@ -26,10 +26,12 @@
 //! steps stored. A normalized kernel starts every step from zeros instead, after checking that all steps but the first
 //! one only add to the window.
 //!
-//! Building a kernel from a program over values runs the loads, reads the windows, evaluates the program and stores its
-//! results. A transposed program extends the cotangent of each slice of a window with zeros to the whole window and
-//! adds up these arrays. The kernel stores each of them to its slice instead, so the work does not grow with the number
-//! of slices times the size of the window. For example, this is what it does for two slices of `x[0..4]`:
+//! Building a kernel from a program over values evaluates the program and stores its results. Each window or tile is
+//! loaded right before its first use, so that a kernel with many tiles does not hold all of them at once.
+//!
+//! A transposed program extends the cotangent of each slice of a window with zeros to the whole window and adds up
+//! these arrays. The kernel stores each of them to its slice instead, so the work does not grow with the number of
+//! slices times the size of the window. For example, this is what it does for two slices of `x[0..4]`:
 //!
 //! ```text
 //!     program over values                        kernel
@@ -458,6 +460,40 @@ impl<Extension: KernelExtension> NormalizedKernel<Extension> {
         }
 
         let body = body.with_boundary(&(0..body_inputs.len()).collect::<Vec<_>>(), &[])?;
+
+        // Run each load of an input right before the first instruction that uses it, so that the kernel does not hold
+        // all loaded tiles at the same time. Whatever only loads use (e.g., indices and masks) moves along with them.
+        // This changes no value because the inputs are immutable. A load of an output is next to its use already, and
+        // everything else keeps its order.
+        let body = {
+            let entry = body.entry_region();
+            let mut first_uses = vec![usize::MAX; entry.atoms().len()];
+            let mut has_fixed_use = vec![false; entry.atoms().len()];
+            let mut instructions = entry.instructions().iter().cloned().enumerate().collect::<Vec<_>>();
+            for (position, instruction) in instructions.iter_mut().rev() {
+                let outputs = instruction.outputs();
+                let is_load = !instruction.operation().effects().reference_effects().is_empty();
+                let is_movable = instruction.regions().is_empty()
+                    && has_only_loads(instruction)
+                    && (is_load || !outputs.iter().any(|output| has_fixed_use[output.index()]));
+                if is_movable && let Some(first_use) = outputs.iter().map(|output| first_uses[output.index()]).min() {
+                    *position = first_use;
+                }
+
+                for input in instruction.inputs() {
+                    first_uses[input.index()] = first_uses[input.index()].min(*position);
+                    has_fixed_use[input.index()] |= !is_movable;
+                }
+            }
+
+            // The sort is stable, so instructions that move to the same position remain in order and in front of the
+            // one that uses them.
+            instructions.sort_by_key(|&(position, _)| position);
+            let instructions = instructions.into_iter().map(|(_, instruction)| instruction).collect();
+            let (atoms, input_ids) = (entry.atoms().to_vec(), entry.input_ids().to_vec());
+            with_entry_region(&body, Region::new(atoms, input_ids, vec![], instructions))?
+        };
+
         with_masked_reads(&KernelDefinition::new(call, body)?)
     }
 }
@@ -554,6 +590,16 @@ fn referenced_parameters<Extension: KernelExtension>(
     parameters
 }
 
+/// Returns whether `instruction` has no effects other than loads, without regard to its regions.
+fn has_only_loads<O: Operation<Type = ArrayIrType>>(instruction: &Instruction<O>) -> bool {
+    let effects = instruction.operation().effects();
+    !effects.declares(EffectClass::OrderedAssertion)
+        && effects
+            .reference_effects()
+            .iter()
+            .all(|effect| matches!(effect, ReferenceEffect::Access { mode: ReferenceAccessMode::Read, .. }))
+}
+
 /// Removes the loads whose results `program` does not use, along with everything that only they needed. Ordinary
 /// simplification keeps every reference access because it may order other accesses, but here all loads read immutable
 /// inputs. Writes and runtime checks remain.
@@ -574,21 +620,13 @@ pub(crate) fn without_unused_loads<O: Operation<Type = ArrayIrType>>(
             inputs.chain(region.output_ids()).for_each(|atom| is_used[atom.index()] = true);
 
             // Pruning keeps the whole state of a loop, so the loads in an unused loop are only removed along with it.
-            let only_loads = |instruction: &Instruction<O>| {
-                let effects = instruction.operation().effects();
-                !effects.declares(EffectClass::OrderedAssertion)
-                    && effects
-                        .reference_effects()
-                        .iter()
-                        .all(|effect| matches!(effect, ReferenceEffect::Access { mode: ReferenceAccessMode::Read, .. }))
-            };
             let mut instructions = region.instructions().to_vec();
             instructions.retain(|instruction| {
                 instruction.outputs().iter().any(|output| is_used[output.index()])
-                    || !only_loads(instruction)
+                    || !has_only_loads(instruction)
                     || !instruction.regions().iter().all(|&region| {
                         let region = program.region_ref(region).unwrap();
-                        region.instructions_in_closure().all(|(_, instruction)| only_loads(instruction))
+                        region.instructions_in_closure().all(|(_, instruction)| has_only_loads(instruction))
                     })
             });
 
@@ -1568,7 +1606,7 @@ fn with_entry_region<O: Operation<Type = ArrayIrType>>(
 
 #[cfg(test)]
 mod tests {
-    use indoc::indoc;
+    use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
 
     use ryft_core::{DataType, DynamicUpdateSliceOperation, MulOperation, UpdateSliceOperation};
@@ -1629,6 +1667,87 @@ mod tests {
             "}
             .trim_end(),
         );
+    }
+
+    #[test]
+    fn test_normalized_kernel_with_value_program_loads() {
+        #[kernel(crate = "crate", grid(i = 2))]
+        fn scaled(
+            #[input(data_type = F32, rank = 1, block = [2], index = [i])] x: &Array,
+            #[input(data_type = F32, rank = 1, block = [2], index = [i])] factors: &Array,
+            #[input(data_type = F32, rank = 1, block = [2], index = [i], boundary = masked)] weights: &Array,
+            #[input(data_type = I32, rank = 0)] index: &Array,
+            #[output(data_type = F32, shape = [4], block = [2], index = [i])] y: &mut Array,
+            #[output(data_type = F32, shape = [4], block = [2], index = [i])] z: &mut Array,
+        ) {
+            let position = index.load();
+            let factor = factors.dynamic_index(0, position).load();
+            let weight = weights.dynamic_index(0, position).load_or(1.0);
+            let mut value = x.load();
+            y.store(value * weight.broadcast([2], []));
+            if i > 0 {
+                value = value * factor.broadcast([2], []);
+            }
+            z.store(value);
+        }
+
+        // Each load runs right before the first instruction that uses its result. The mask and the padding of a masked
+        // load move along with it, and a load for a condition remains in front of the condition. The two arrays share
+        // a dynamic index, which must be there for the earlier use.
+        let [four, three] = [4, 3].map(|size| ArrayType::new_static(DataType::F32, [size]));
+        let definition = scaled::definition(&four, &four, &three, &ArrayType::scalar(DataType::I32)).unwrap();
+        let pushforward = definition.verify().unwrap().pushforward(&[0]).unwrap();
+        let signature = "lambda %0:ref<f32[2]>, %1:ref<f32[2]>, %2:ref<f32[2]>, %3:ref<i32[]>, %4:ref<f32[2]>, \
+                         %5:ref<f32[2]>, %6:ref<f32[2]>, %7:dimension<program_0 ∈ [0, 2)> .";
+        assert_eq!(
+            pushforward.body().to_string(),
+            formatdoc! {"
+                {signature}
+                let %8:i32[] = reference_read %3
+                    %9:bool[] = window_mask [transforms=[index(axis=0, index=dynamic)]] %2 %8
+                    %10:f32[] = constant [value=1.0]
+                    %11:f32[] = broadcast [output_type=f32[], output_axes=[]] %10
+                    %12:bool[] = constant [value=true]
+                    %13:bool[2] = broadcast [output_type=bool[2], output_axes=[]] %12
+                    %14:f32[2] = zero [type=f32[2]]
+                    %15:f32[2] = masked_load %2 %13 %14
+                    %16:i32[] = reference_read %3
+                    %17:f32[1] = dynamic_slice [sizes=[1]] %15 %16
+                    %18:f32[] = reshape [shape=[]] %17
+                    %19:f32[] = select %9 %18 %11
+                    %20:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %19
+                    %21:f32[2] = reference_read %4
+                    %22:f32[2] = mul %20 %21
+                    %23:dimension<0> = const 0
+                    %24:bool[] = compare [direction=GreaterThan] %7 %23
+                    %25:f32[] = reference_read [transforms=[index(axis=0, index=dynamic)]] %1 %16
+                    %26:f32[2] = condition %24 %25 %21 [
+                        true={{
+                            lambda %0:f32[], %1:f32[2] .
+                            let %2:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %0
+                                %3:f32[2] = mul %2 %1
+                            in (%3)
+                        }},
+                        false={{
+                            lambda %0:f32[], %1:f32[2] .
+                            in (%1)
+                        }},
+                    ]
+                    () = reference_write %5 %22
+                    () = reference_write %6 %26
+                in ()"},
+        );
+        let vector = |values: [f32; 4]| Array::vector(values.to_vec()).unwrap();
+        let weights = Array::vector(vec![2f32, 3., 4.]).unwrap();
+        let inputs = vec![
+            vector([0.; 4]),
+            vector([5., 6., 7., 8.]),
+            weights,
+            Array::scalar(1i32).unwrap(),
+            vector([1., 2., 3., 4.]),
+        ];
+        let expected = vec![vector([3., 6., 3., 4.]), vector([1., 2., 24., 32.])];
+        assert_eq!(pushforward.interpret(inputs, 2), Ok(expected));
     }
 
     #[test]
@@ -1823,7 +1942,7 @@ mod tests {
             loads(&pullback.definitions()[0], " %3"),
             [
                 "%7:f32[2] = reference_read [transforms=[slice(axes=[0:2])]] %3",
-                "%16:f32[] = masked_load [transforms=[index(axis=0, index=dynamic)]] %3 %14 %15 %9",
+                "%16:f32[] = masked_load [transforms=[index(axis=0, index=dynamic)]] %3 %14 %15 %12",
             ],
         );
     }
