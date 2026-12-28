@@ -41,6 +41,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - Tile helpers can use dimensions for indices with `TileRead<V, I>` and `TileWrite<V, I>`. The index type `I` defaults
   to the array type `V`.
 - Added `VerifiedKernel::jvp` to compute a portable kernel's outputs and their forward derivatives in one launch.
+- Added `VerifiedKernel::pushforward`, `VerifiedKernel::transpose`, and `VerifiedKernel::pullback` to compute only the
+  tangents of a kernel or the cotangents of its inputs. They support bodies that consist of array IR, tile loads and
+  masked loads and stores. The steps of a sequential grid axis can share an output window if they accumulate into it
+  (e.g., in a tiled matrix product). Transposes and pullbacks are a `KernelTranspose`, which adds up the cotangents of
+  input elements that several grid points read.
 - Batching a staged kernel call now supports scalar prefetch inputs shared across the batch or mapped per item.
   `GridAxis::with_prefetch` lets each item supply its own bounded grid extent through one of those inputs.
 - Direct peer bindings now form a ring of two to eight ranks. `PeerKernel::peer_permutation` returns the sender and

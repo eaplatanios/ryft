@@ -24,7 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `KernelStagingContext::stage_peer_protocol` to transfer or reduce windows of completed outputs between kernel
   calls on a manual mesh axis. Both this method and `stage_peer_kernel` support kernel extensions.
 - Forward differentiation of a pure portable kernel can now stage a single call for both primal and tangent outputs.
-  Aliased and peer calls still need explicit rules.
+  Linearization and reverse mode stage the original call and derived kernels that compute the tangents or cotangents.
+  Aliased calls and native peer calls still need explicit rules.
 - Kernel batching supports scalar prefetch values shared by all items or mapped per item. Native compilation requires
   host specialization of those values.
 - Added `PeerKernelBinding` for compilers that let kernels access buffers on neighboring devices directly. The binding

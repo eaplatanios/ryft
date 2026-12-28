@@ -534,6 +534,12 @@
 //!   - When batching a staged call, a shared scalar prefetch value can serve all grid points. A mapped scalar prefetch
 //!     input uses a [scan](KernelBatch::scan) that calls the original kernel once per item and stacks the outputs along
 //!     a leading axis.
+//!   - [`VerifiedKernel::jvp`] returns a kernel's outputs together with their tangents, and
+//!     [`VerifiedKernel::pushforward`] returns only the tangents. [`VerifiedKernel::pullback`] maps cotangents of the
+//!     outputs to cotangents of the inputs, and [`VerifiedKernel::transpose`] does so for a kernel that is already
+//!     linear. Both return a [`KernelTranspose`], which can consist of several kernels because grid points that share
+//!     an input element add up their cotangents. Refer to the [`differentiation`] module for how these transforms
+//!     relate to each other.
 //!   - [`KernelDefinition::specialize_grid`] replaces dynamic grid extents with static ones, and
 //!     [`KernelDefinition::specialize_prefetch`] binds scalar prefetch values to constants. For different launch
 //!     extents per item, specialize each call on the host. Transforms never read device buffers back to the host.
@@ -558,6 +564,7 @@ pub mod authoring;
 pub mod calls;
 pub mod compilation;
 pub mod contracts;
+pub mod differentiation;
 pub mod grids;
 pub mod indexing;
 pub mod initialization;
@@ -574,6 +581,9 @@ pub mod scheduling;
 pub mod serialization;
 pub mod transforms;
 pub mod validation;
+
+mod normalization;
+mod transposition;
 
 pub use authoring::{
     ImageWindows, KernelCall, KernelCallContext, KernelCallOperationFamily, KernelContextExtension, KernelFill,
@@ -626,6 +636,7 @@ pub use readback::{KernelReadback, KernelReadbackBuffer, KernelReadbackBuffers};
 pub use scheduling::{KernelInterleaving, KernelSchedulingError};
 pub use serialization::{KERNEL_KEY_VERSION, KERNEL_SOURCE_VERSION, KernelSerializationError, KernelSource};
 pub use transforms::{KernelBatch, KernelTransformError};
+pub use transposition::KernelTranspose;
 pub use validation::{
     KernelBoundaryContract, KernelParameterAccess, KernelParameterSummary, KernelReferenceSummary, KernelSwapLowering,
     KernelValidationError, RegionRefKernelValidationExtension,

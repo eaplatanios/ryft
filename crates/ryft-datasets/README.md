@@ -376,8 +376,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let examples = vec![vec![1, 2, 3], vec![4], vec![5, 6, 7, 8, 9], vec![10, 11]];
     let sizes = examples.iter().map(|tokens| ExampleSize::new([tokens.len() as u64], 1)).collect::<Vec<_>>();
 
-    let planner = FixedPlanner::new(&examples, 1, 2, Remainder::Drop)?
-        .bucket(ExampleStatistics::new(sizes), [[4], [8]])?;
+    let planner =
+        FixedPlanner::new(&examples, 1, 2, Remainder::Drop)?.bucket(ExampleStatistics::new(sizes), [[4], [8]])?;
     let loader = DataLoader::new(examples, planner, |context, examples| {
         let mut tokens = examples.concat();
         tokens.resize(context.plan().capacities()[0] as usize, 0);

@@ -1036,8 +1036,16 @@ for projected arrays. The context must support the definition's extension family
 
 For the [square kernel](#example), `definition.verify()?.jvp(&[0])?` builds a kernel that takes the samples and a
 direction and returns both the squares and their directional derivatives. Each grid point computes both tiles, using the
-same windows as the original kernel. [`VerifiedKernel::jvp`][transforms] numbers the inputs in call order. Pass all
+same windows as the original kernel. [`VerifiedKernel::jvp`][differentiation] numbers the inputs in call order. Pass all
 original inputs, then the tangents in selection order. Integer arrays need no tangent.
+
+For reverse mode, `definition.verify()?.pullback(&[0], &[0])?` maps the samples and the cotangents of the squares to the
+cotangents of the samples. Every grid point stores the cotangent of the tile that it loaded in the original kernel. If
+several grid points load the same element (e.g., of a weight), then their cotangents add up. This can take several
+kernels and a sum of their outputs. The returned `KernelTranspose` lists the kernels and applies the whole computation
+to host arrays or in an XLA context. A kernel can also accumulate its own output over the steps of a sequential grid
+axis, such as a tiled matrix product, if the steps after the first one only add to the output. The
+[differentiation module][differentiation] explains how cotangents add up and lists the supported kernels.
 
 XLA forward mode applies this transform automatically when the body has supported portable operations, separate inputs
 and outputs and only local array effects. Specialize scalar prefetch values first. Supply a rule for an `inout`
@@ -1389,6 +1397,7 @@ independent calculation after the launch completes.
 [contracts]: https://docs.rs/crate/ryft-kernels/latest/source/src/contracts.rs
 [cutile]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#cutile-compilation
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/cutile.rs
+[differentiation]: https://docs.rs/crate/ryft-kernels/latest/source/src/differentiation.rs
 [execution]: https://docs.rs/crate/ryft-core/latest/source/src/compilation/functions.rs
 [guide]: https://platanios.ai/ryft/
 [guide-kernel-language]: https://platanios.ai/ryft/kernels/kernel-language.html

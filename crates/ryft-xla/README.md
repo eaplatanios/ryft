@@ -228,11 +228,21 @@ files, or cover tuning and profiling records. A peer cannot provide an executabl
 ## Kernel Rules
 
 Calling a [portable kernel][kernel-example] with XLA tracers stages its native computation. Ryft can add a batch axis to
-the call. For a pure kernel with separate inputs and outputs, forward mode can compute the primal and tangent arrays in
-one call. See [`VerifiedKernel::jvp`][transforms] for the supported operations. Aliased inputs, peer communication,
-linearization and reverse mode require an explicit rule. So does a call whose verification staging defers because its
-grid is dynamic or exceeds the default budget. Wrap the call in a [projected composite][composites] to supply one. The
-native computation still needs a [kernel compiler binding](#native-kernels) for the target XLA device.
+the call. It can also differentiate a pure kernel with separate inputs and outputs. Forward mode computes the primal and
+tangent arrays in one call. Linearization, reverse mode, and forward mode inside a `shard_map` run the original kernel
+and then derived kernels for the tangents or cotangents. These recompute the intermediate values that they need, so only
+the inputs are saved. Ryft verifies them during staging. If several grid points or batch items read the same element of
+a differentiated input, then reverse mode adds up their cotangents. This can take several kernels. It fails if a kernel
+cannot avoid storing separate contributions to one window of an input that need more memory than all arrays that the
+derivative takes and returns.
+
+See [`VerifiedKernel::jvp` and `VerifiedKernel::pullback`][kernel-differentiation] for the supported operations and for
+kernels that accumulate an output over the steps of a sequential grid axis. Aliased inputs and native peer calls require
+an explicit rule. So does a call whose verification staging defers because its grid is dynamic or exceeds the default
+budget. Wrap the call in a [projected composite][composites] to supply one. Reverse mode does not support a call in a
+`scan` inside `rematerialize`. Rematerialize the body of the `scan` instead. The native computation still needs a
+[kernel compiler binding](#native-kernels) for the target XLA device. Use
+[`KernelCompilerBinding::with_kernel`][kernel-assignments] to give each kernel of a derived pullback its own compiler.
 
 Run `cargo run -p ryft --example kernels_rules` from a Ryft checkout with the default `xla` feature and
 [native libraries][xla-sys-example]. It runs on the host without a GPU and prints the transformed programs.
@@ -502,8 +512,10 @@ check when the contract describes unplaced host inputs.
 [guide]: https://platanios.ai/ryft/
 [guide-sessions-and-platforms]: https://platanios.ai/ryft/xla/sessions-and-platforms.html
 [host]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/host.rs
+[kernel-assignments]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/staging.rs
 [kernel-definition]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#choosing-what-to-specialize
+[kernel-differentiation]: https://docs.rs/crate/ryft-kernels/latest/source/src/differentiation.rs
 [kernel-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#example
 [composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/projections.rs
 [kernel-calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/authoring/mod.rs
@@ -523,7 +535,6 @@ check when the contract describes unplaced host inputs.
 [sessions]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/mod.rs
 [selection]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/selection.rs
 [selection-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/selection.rs
-[transforms]: https://docs.rs/crate/ryft-kernels/latest/source/src/transforms.rs
 [tuning]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/tuning.rs
 [xla-sys-dependencies]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#dependencies
 [xla-sys-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#example

@@ -33,19 +33,19 @@ use ryft_core::{
     CotangentAccumulator, CustomCallOperation, CustomRuleSource, DataType, DeviceMesh, DifferentiableOperation,
     DifferentiableType, DifferentiationContext, DifferentiationDriver, DifferentiationDual, DifferentiationError,
     DifferentiationPolicy, DifferentiationRule, DimensionValue, DimensionVariable, DiskCache, Domain,
-    DynamicUpdateSlice, EffectClass, Effects, Fill, FlatProgram, GuardOperation, InputRegionProvenance, Instruction,
-    InterpretableOperation, InterpretationDriver, LogicalMesh, MaybeZero, MeshAxisType, MeshContext, NamedAxes,
-    NamedAxis, Operation as CoreOperation, OperationBoundaryPruning, OperationFoldOutput, OperationProvider,
-    OutputRegionProvenance, ParallelAllGather, ParallelAllGatherOutputVariance, ParallelPermute, ParallelReduce,
-    PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartialValue,
-    PartiallyEvaluatableOperation, Placeholder, Program, ProgramBuilder, ProgramError, Provenance,
-    RecursiveBatchingDriver, ReductionKind, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation,
-    ReferenceDischargeContext, ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue,
-    ReferenceDischargeableOperation, Region, RegionArena, RegionDataFlow, RegionId, RegionInterface, RegionLiveness,
-    RegionRef, RegionRole, RegionSlot, Reshape, Select, ShardMapBoundary, ShardMapOperation, Sharding,
-    ShardingDimension, Slice, StagingContext, Tracer, TracingContext, TransposableOperation, TranspositionContext,
-    TranspositionDriver, Type as CoreType, TypeError, TypeIdentityRenaming, Typed, TypedProgram, Value,
-    ValueProjection, ZeroOperation,
+    DynamicUpdateSlice, EffectClass, EffectClasses, Effects, ElementwiseDerivativeAlignment, Fill, FlatProgram,
+    InputRegionProvenance, Instruction, InterpretableOperation, InterpretationDriver, LogicalMesh, MaybeZero,
+    MeshAxisType, MeshContext, NamedAxes, NamedAxis, Operation as CoreOperation, OperationBoundaryPruning,
+    OperationFoldOutput, OperationProvider, OutputRegionProvenance, ParallelAllGather, ParallelAllGatherOutputVariance,
+    ParallelPermute, ParallelReduce, ParallelReduceOperation, PartialEvaluationContext, PartialEvaluationDriver,
+    PartialEvaluationValue, PartialValue, PartiallyEvaluatableOperation, Placeholder, Program, ProgramBuilder,
+    ProgramError, Provenance, RecursiveBatchingDriver, ReductionKind, ReferenceAccessDescriptor, ReferenceAccessMode,
+    ReferenceAccessOperation, ReferenceDischargeContext, ReferenceDischargeDriver, ReferenceDischargePolicy,
+    ReferenceDischargeValue, ReferenceDischargeableOperation, ReferencePlacement, Region, RegionArena, RegionDataFlow,
+    RegionId, RegionInterface, RegionLiveness, RegionRef, RegionRole, RegionSlot, Reshape, Select, ShardMapBoundary,
+    ShardMapOperation, Sharding, ShardingDimension, Slice, StagingContext, Tracer, TracingContext,
+    TransposableOperation, TranspositionContext, TranspositionDriver, Type as CoreType, TypeError,
+    TypeIdentityRenaming, Typed, TypedProgram, Value, ValueProjection, ZeroOperation,
 };
 use ryft_kernels::{
     KernelBatch, KernelCall, KernelCallContext, KernelCallOperation, KernelCallOperationFamily, KernelCompiler,
@@ -341,10 +341,10 @@ impl TryFrom<KernelExtension> for NoKernelExtension {
 /// The payload contains only the operation metadata and, for a native peer call, its communication protocol.
 /// [`Self::operation`] does not expose the protocol. The computations of the operation remain ordinary attached regions
 /// of the XLA program, so effect, reference, identity, and structural validation continue to inspect the actual current
-/// body. Forward differentiation derives one call for both primal and tangent results when the body qualifies for
-/// [automatic differentiation](ryft_kernels::VerifiedKernel::jvp). Reference discharge replays a kernel call over value
-/// inputs with its local body region intact, so unselected calls in dormant custom rules survive outer reference
-/// discharge, while rejecting individual kernel body instructions.
+/// body. Differentiation derives new kernels from the body and stages calls to them.
+/// [`KernelStagingContext`](KernelStagingContext#automatic-derivatives) describes these calls. Reference discharge
+/// replays a kernel call over value inputs with its local body region intact, so unselected calls in dormant custom
+/// rules survive outer reference discharge, while rejecting individual kernel body instructions.
 /// [`Operation::region_data_flow`](ryft_core::Operation::region_data_flow) forwards the payload's
 /// declaration unchanged, including custom rules and opaque carriers that publish references.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -376,6 +376,26 @@ impl KernelOperation {
     #[inline]
     pub fn operation(&self) -> &PortableKernelOperation<KernelExtension> {
         &self.operation
+    }
+
+    /// Returns the call that the differentiation and transposition rules apply to. They reject an instruction of a
+    /// kernel body and a native peer call, whose protocol a derived kernel would not preserve.
+    fn differentiable_call(&self) -> Result<&KernelCallOperation, DifferentiationError> {
+        let PortableKernelOperation::Call(call) = &self.operation else {
+            return Err(ProgramError::UnsupportedOperation {
+                message: format!("kernel operation `{}` must be differentiated through its complete call", self.name()),
+            }
+            .into());
+        };
+
+        if self.peers.is_some() {
+            return Err(ProgramError::UnsupportedOperation {
+                message: "native peer calls require an explicit kernel derivative".to_owned(),
+            }
+            .into());
+        }
+
+        Ok(call)
     }
 }
 
@@ -590,8 +610,7 @@ where
             // The inputs are validated against the original call signature first, because the trailing scalar prefetch
             // values are split off by position.
             let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
-
-            call.infer_output_types(&input_types, &driver.region_interfaces())?;
+            let output_types = call.infer_output_types(&input_types, &driver.region_interfaces())?;
 
             let prefetch_count = call.prefetch_types().len();
             if prefetch_count != 0 && inputs[inputs.len() - prefetch_count..].iter().all(|input| input.is_known()) {
@@ -600,6 +619,29 @@ where
                               before partial evaluation"
                         .to_owned(),
                 });
+            }
+
+            // The effects of a verified body stay in the arrays of its own call, so a known call can also run ahead
+            // of ordered work that is already residual (e.g., the pushforward of an earlier kernel). The default rule
+            // orders all effects, so fold such a call here and leave every other reason for deferring it to that rule.
+            let effects = call.effects().summary().union(driver.region(0)?.effects());
+            let is_specialization =
+                context.reference_placement() == ReferencePlacement::Stage && context.parent().is_eager();
+            if self.peers.is_none()
+                && KernelEffects::from(effects) == KernelEffects::Local
+                && context.can_fold_effects(EffectClasses::NONE)
+                && context.allow_effect_folding()
+                && context.allow_copy_folding()
+                && !is_specialization
+                && let Some(known) = inputs.iter().map(|input| input.as_known().cloned()).collect::<Option<Vec<_>>>()
+            {
+                let outputs = context.parent().bind(self.clone(), driver.region_programs(), &known)?;
+                let outputs = outputs.into_iter().map(|output| context.known_value(output)).collect();
+                return if inputs.iter().any(|input| input.declared_type().is_some()) {
+                    PartialEvaluationValue::with_declared_output_types(outputs, &output_types)
+                } else {
+                    Ok(outputs)
+                };
             }
         }
 
@@ -923,8 +965,14 @@ where
     }
 }
 
-impl<C: Context<Type = Type, Constant = Constant, Operation = Operation>> DifferentiableOperation<C>
-    for KernelOperation
+impl<
+    C: Context<
+            Type = Type,
+            Constant = Constant,
+            Operation = Operation,
+            Value: ValueProjection<ArrayType, Projected: ElementwiseDerivativeAlignment<ArrayType>>,
+        >,
+> DifferentiableOperation<C> for KernelOperation
 {
     fn jvp<D: DifferentiationDriver<C>, P: DifferentiationPolicy<C>>(
         &self,
@@ -932,92 +980,133 @@ impl<C: Context<Type = Type, Constant = Constant, Operation = Operation>> Differ
         driver: &D,
         inputs: &[DifferentiationDual<C::Value>],
     ) -> Result<Vec<DifferentiationDual<C::Value>>, DifferentiationError> {
-        let PortableKernelOperation::Call(call) = &self.operation else {
-            return Err(ProgramError::UnsupportedOperation {
-                message: format!("kernel operation `{}` must be differentiated through its complete call", self.name()),
-            }
-            .into());
-        };
-
-        // A single kernel writes the primal and tangent results together. A separate tangent program would
-        // need a rule specifying which intermediate values to save and how to consume them.
-        if self.peers.is_some()
-            || context.rule() == DifferentiationRule::JvpForTranspose
-            || !std::ptr::eq(context.primal(), context.tangent())
-        {
-            return Err(ProgramError::UnsupportedOperation {
-                message: "peer calls, linearization and reverse mode require an explicit kernel derivative".to_owned(),
-            }
-            .into());
-        }
-
+        let call = self.differentiable_call()?;
         call.validate_region_count(driver.region_count())?;
-        let definition = definition_from_body(call, driver.region(0)?).map_err(ProgramError::custom)?;
-
-        // Staging can defer verification to the consumer of the call, whose ordered assertion then keeps a failure
-        // observable. The derivative accepts only effects on the kernel's own arrays, so the proof must exist here.
-        let verified = definition.verify().map_err(|error| {
-            if error.is_deferrable() {
-                ProgramError::UnsupportedOperation {
-                    message: format!(
-                        "forward mode cannot defer kernel verification and requires an explicit kernel derivative: \
-                         {error}",
-                    ),
-                }
-            } else {
-                ProgramError::custom(error)
-            }
-        })?;
 
         // A structural zero needs no buffer. The body differentiates reads of an unselected input as constants.
-        let mut arguments = inputs.iter().map(|input| input.primal().clone()).collect::<Vec<_>>();
-        let mut indices = Vec::new();
-        for (index, input) in inputs.iter().enumerate() {
-            if let MaybeZero::Value(tangent) = input.tangent() {
-                indices.push(index);
-                arguments.push(tangent.clone());
-            }
+        let primals = inputs.iter().map(|input| input.primal().clone()).collect::<Vec<_>>();
+        let (indices, tangents): (Vec<_>, Vec<_>) = inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, input)| Some((index, input.tangent().as_value()?.clone())))
+            .unzip();
+
+        // One fused launch computes the primal outputs and their tangents together. That call cannot be divided later,
+        // so tangents that wait for their own inputs or for transposition need a launch of their own. Rematerialization
+        // is why the contexts alone do not decide this, because it derives its body in one context before dividing it.
+        let is_fused = context.rule() == DifferentiationRule::Jvp && std::ptr::eq(context.primal(), context.tangent());
+        let live = call
+            .parameter_output_types()
+            .map(|r#type| Ok(!r#type.tangent()?.is_zero_space()))
+            .collect::<Result<Vec<_>, DifferentiationError>>()?;
+        if !is_fused && (indices.is_empty() || !live.contains(&true)) {
+            let outputs = context.primal().bind(self.clone(), driver.region_programs(), &primals)?;
+            return outputs.into_iter().map(DifferentiationDual::new_with_zero_tangent).collect();
         }
 
-        let jvp = verified.jvp(&indices).map_err(|error| match error {
-            KernelTransformError::Differentiation(error) => error,
-            KernelTransformError::Unsupported { message } => ProgramError::UnsupportedOperation { message }.into(),
-            error @ (KernelTransformError::Kernel(_)
-            | KernelTransformError::Initialization(_)
-            | KernelTransformError::Batching(_)) => ProgramError::custom(error).into(),
-        })?;
+        // Staging can defer verification to the consumer of the call, whose ordered assertion then keeps a failure
+        // observable. A derivative accepts only effects on the kernel's own arrays, so the proof must exist here.
+        let definition = definition_from_body(call, driver.region(0)?).map_err(ProgramError::custom)?;
+        let verified = definition.verify().map_err(unsupported_derivative)?;
+        let (outputs, tangents) = if is_fused {
+            let jvp = verified.jvp(&indices).map_err(unsupported_derivative)?;
+            let mut outputs = context.primal().call_kernel(&jvp, &[primals, tangents].concat())?;
+            check_count!("output", outputs, jvp.operation().parameter_output_types().count(), ProgramError);
 
-        let mut outputs = context.primal().call_kernel(&jvp, &arguments)?;
-        check_count!("output", outputs, jvp.operation().parameter_output_types().count(), ProgramError);
+            let tangents = outputs.split_off(live.len());
+            (outputs, tangents)
+        } else {
+            // An eager context executes the primal call immediately, so report an unsupported derivative first.
+            let pushforward = verified.pushforward(&indices).map_err(unsupported_derivative)?;
+            pushforward.verify().map_err(unsupported_derivative)?;
+            let outputs = context.primal().bind(self.clone(), driver.region_programs(), &primals)?;
 
-        let tangents = outputs.split_off(call.parameter_output_types().count());
-        let live = outputs
-            .iter()
-            .map(|output| Ok(!output.r#type().tangent()?.is_zero_space()))
-            .collect::<Result<Vec<_>, DifferentiationError>>()?;
+            // The pushforward recomputes the intermediate values that it needs, so only the primal inputs are saved.
+            let mut arguments =
+                primals.into_iter().map(|primal| context.primal_to_tangent(primal)).collect::<Result<Vec<_>, _>>()?;
+            arguments.extend(tangents);
+            let tangents = context.tangent().call_kernel(&pushforward, &arguments)?;
+
+            // An eager primal output has the placement of its session, which the staged tangent call does not know.
+            let tangents = outputs
+                .iter()
+                .zip(&live)
+                .filter_map(|(output, live)| live.then_some(output))
+                .zip(tangents)
+                .map(|(output, tangent)| {
+                    let target = output.r#type().tangent()?;
+                    let tangent = tangent.into_projected()?;
+                    Ok(C::Value::from_projected(tangent.align_tangent(<&ArrayType>::try_from(&target)?, &tangent)?))
+                })
+                .collect::<Result<Vec<_>, DifferentiationError>>()?;
+
+            (outputs, tangents)
+        };
 
         DifferentiationDual::from_live_tangents(outputs, tangents, &live)
     }
 }
 
-impl<V: Value<Type = Type>, O: CoreOperation<Type = Type>> TransposableOperation<V, O> for KernelOperation
-where
-    O: OperationProvider<Type, GuardOperation<Type>, Operation = O>,
-{
-    fn transpose<D: TranspositionDriver<V, O>>(
+impl TransposableOperation<Constant, Operation> for KernelOperation {
+    fn transpose<D: TranspositionDriver<Constant, Operation>>(
         &self,
-        context: &mut TranspositionContext<V, O>,
+        context: &mut TranspositionContext<Constant, Operation>,
         driver: &D,
-        inputs: &[PartialValue<Tracer<TracingContext<V, O>>>],
-        outputs: &[MaybeZero<Tracer<TracingContext<V, O>>>],
+        inputs: &[PartialValue<Tracer<TracingContext<Constant, Operation>>>],
+        outputs: &[MaybeZero<Tracer<TracingContext<Constant, Operation>>>],
         accumulators: &[CotangentAccumulator],
     ) -> Result<(), DifferentiationError> {
-        let _ = (context, driver, inputs, outputs, accumulators);
-        Err(ProgramError::MalformedProgram(format!(
-            "unselected kernel operation `{}` has no transposition rule",
-            self.name(),
-        ))
-        .into())
+        let call = self.differentiable_call()?;
+        call.validate_region_count(driver.region_count())?;
+        check_count!("input", inputs, call.input_types().len(), ProgramError);
+        check_count!("output", outputs, call.parameter_output_types().count(), ProgramError);
+        check_count!("accumulator", accumulators, inputs.len(), DifferentiationError);
+
+        let (output_indices, seeds): (Vec<_>, Vec<_>) = outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, output)| Some((index, output.as_value()?.clone())))
+            .unzip();
+        if seeds.is_empty() || !accumulators.iter().any(CotangentAccumulator::is_needed) {
+            return Ok(());
+        }
+
+        // Select every unknown input, even one whose cotangent is ignored. The call only has to be linear in all of
+        // them together, and an unknown input has no value that the transposed call could take in its place.
+        let mut input_indices = Vec::new();
+        let mut arguments = Vec::new();
+        for (index, input) in inputs.iter().enumerate() {
+            match input {
+                PartialValue::Known(value) => arguments.push(value.clone()),
+                PartialValue::Unknown(r#type) if r#type.cotangent()?.is_zero_space() => {
+                    return Err(ProgramError::UnsupportedOperation {
+                        message: format!(
+                            "kernel call cannot be transposed because input {index} of type `{type}` is unknown and \
+                             has no cotangent",
+                        ),
+                    }
+                    .into());
+                }
+                PartialValue::Unknown(_) => input_indices.push(index),
+            }
+        }
+        arguments.extend(seeds);
+
+        let definition = definition_from_body(call, driver.region(0)?).map_err(ProgramError::custom)?;
+        let verified = definition.verify().map_err(unsupported_derivative)?;
+        let transposed = verified.transpose(&input_indices, &output_indices).map_err(unsupported_derivative)?;
+        let cotangents =
+            transposed.apply(&**context, &arguments, |definition, inputs| context.call_kernel(definition, inputs))?;
+        check_count!("output", cotangents, input_indices.len(), ProgramError);
+        for (index, cotangent) in input_indices.into_iter().zip(cotangents) {
+            if accumulators[index].is_needed() {
+                let target = inputs[index].r#type().cotangent()?;
+                let cotangent = place_cotangent(context, cotangent, &target)?;
+                accumulators[index].accumulate(context, MaybeZero::Value(cotangent))?;
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -1132,9 +1221,46 @@ impl KernelCall for XlaArray {
 
 /// Stages peer communication or explicit derivative rules around kernel calls in XLA contexts.
 ///
-/// Use [`KernelCallContext::call_kernel`] for an ordinary call. Forward mode can derive a
-/// [fused kernel](ryft_kernels::VerifiedKernel::jvp) for a pure body with separate inputs and outputs. For a
-/// mutable kernel or a different derivative, supply explicit programs, a registered rule source, or a pure fallback.
+/// Use [`KernelCallContext::call_kernel`] for an ordinary call. Its derivatives can be
+/// [derived automatically](#automatic-derivatives) for a pure body with separate inputs and outputs. For a mutable
+/// kernel or a different derivative, supply explicit programs, a registered rule source, or a pure fallback.
+///
+/// # Automatic Derivatives
+///
+/// Each transform replaces the call with calls to kernels that it derives from the body. The example below shows the
+/// calls for a kernel that computes `z = x * y`, where `dx` is the tangent and `cx` is the cotangent of `x`:
+///
+/// ```text
+///   `jvp`          (x, y, dx, dy) ──▶ z, dz         `VerifiedKernel::jvp`
+///   `linearize`    (x, y)         ──▶ z             the original kernel
+///                  (x, y, dx, dy) ──▶ dz            `VerifiedKernel::pushforward`
+///   `vjp`          (x, y)         ──▶ z             the original kernel
+///                  (x, y, cz)     ──▶ cx, cy        `VerifiedKernel::pullback`
+/// ```
+///
+/// Linearization and reverse mode run the original kernel once and keep only its inputs.
+/// The [pushforward](ryft_kernels::VerifiedKernel::pushforward) and the
+/// [pullback](ryft_kernels::VerifiedKernel::pullback) recompute the intermediate values that they need, so one
+/// linearization can be applied to several tangents or cotangents. An input without a tangent has no tangent slot,
+/// and an output without a cotangent has no cotangent slot. A kernel that is already linear in some inputs can also
+/// be [transposed](ryft_kernels::VerifiedKernel::transpose) directly.
+///
+/// If several grid points read the same element of an input, then their cotangents add up. The pullback and the
+/// transpose can therefore stage several kernel calls as well as reductions and additions of their outputs. Refer to
+/// [`KernelTranspose`](ryft_kernels::KernelTranspose) for details. A kernel can also accumulate its own output along
+/// a [carry axis](ryft_kernels::differentiation#carry-axes), such as a tiled matrix product.
+///
+/// Forward mode uses the two calls of `linearize` for a kernel in a [`shard_map`](ryft_core::shard_map()),
+/// because that operation computes the tangents of a body with kernels in a map of their own.
+///
+/// Reverse mode also supports calls inside [`rematerialize`](ryft_core::rematerialize), except in a
+/// [`scan`](ryft_core::scan()) there. A [`scan`](ryft_core::scan()) whose body is rematerialized is supported.
+/// Linearization does not support calls inside [`rematerialize`](ryft_core::rematerialize), and neither does forward
+/// mode if the [`rematerialize`](ryft_core::rematerialize) is inside a [`shard_map`](ryft_core::shard_map()).
+///
+/// Linearization and reverse mode verify every derived kernel within the default budget during staging. The compiler
+/// binding compiles it like any other kernel, and [`KernelCompilerBinding::with_kernel`] can assign it a compiler of
+/// its own.
 ///
 /// # Peer Kernels
 ///
@@ -2411,6 +2537,14 @@ impl KernelCompilerBinding {
     /// later assignment replaces the previous one for the same key. Only the compiler that `binding` selects for this
     /// definition is assigned. Other definitions keep their current compilers.
     ///
+    /// This also applies to the kernels that [automatic derivatives](KernelStagingContext#automatic-derivatives)
+    /// call. To select a compiler for the pullback of a kernel, call this function for each of the
+    /// [definitions](ryft_kernels::KernelTranspose::definitions) that
+    /// [`VerifiedKernel::pullback`](ryft_kernels::VerifiedKernel::pullback) returns for the inputs that are
+    /// differentiated and the outputs whose cotangent is not a structural zero, both in ascending order. A different
+    /// selection of inputs or outputs has different definitions with their own semantic keys, so they use the default
+    /// compiler unless they are assigned as well.
+    ///
     /// # Errors
     ///
     /// Returns [`KernelCallError::Type`] if `definition` has no exact semantic key.
@@ -3512,6 +3646,48 @@ pub(super) fn definition_from_body(
     KernelDefinition::new(operation.clone(), body)
 }
 
+/// Returns the error for a kernel call that has no automatic derivative because of `error`. An error of an operation
+/// in the body passes through because it already names the operation and the derivative that is missing.
+fn unsupported_derivative<E: Into<KernelTransformError>>(error: E) -> DifferentiationError {
+    let reason = match error.into() {
+        KernelTransformError::Differentiation(error) => return error,
+        KernelTransformError::Unsupported { message } => message,
+        error => error.to_string(),
+    };
+
+    ProgramError::UnsupportedOperation {
+        message: format!("{reason} (use an explicit kernel derivative or a pure fallback instead)"),
+    }
+    .into()
+}
+
+/// Converts a `cotangent` that a transposed kernel call returned to `target`, which is the cotangent type of the input
+/// that it belongs to. All outputs of a kernel call vary over every manual axis that any of its inputs varies over, and
+/// they carry no other placement.
+fn place_cotangent(
+    context: &TracingContext<Constant, Operation>,
+    mut cotangent: Tracer<TracingContext<Constant, Operation>>,
+    target: &Type,
+) -> Result<Tracer<TracingContext<Constant, Operation>>, DifferentiationError> {
+    let target = <&ArrayType>::try_from(target)?;
+
+    // Each shard along an axis over which the input does not vary holds one contribution to its cotangent. The
+    // transposition rule of `CallOperation` sums the cotangents of its inputs in the same way.
+    let sharding = <&ArrayType>::try_from(cotangent.r#type().as_ref())?.sharding().cloned();
+    if let Some(sharding) = sharding {
+        for axis in sharding.varying_manual_axes() {
+            if !target.sharding().is_some_and(|target| target.varying_manual_axes().contains(axis)) {
+                let sum =
+                    ParallelReduceOperation::new(ReductionKind::Sum, axis.clone()).with_mesh(sharding.mesh().clone());
+                cotangent = context.bind(ArrayOperation::from(sum), vec![], &[cotangent])?.remove(0);
+            }
+        }
+    }
+
+    let cotangent = ValueProjection::<ArrayType>::into_projected(cotangent)?;
+    Ok(cotangent.unalign_cotangent(target)?.into_value())
+}
+
 /// Encodes a pair of binary key components with little-endian 64-bit length prefixes so that distinct partitions
 /// never collide.
 fn encode_length_prefixed_pair(first: &[u8], second: &[u8]) -> Vec<u8> {
@@ -3531,9 +3707,9 @@ fn append_length_prefixed_pair(bytes: &mut Vec<u8>, first: &[u8], second: &[u8])
 #[cfg(test)]
 pub(super) mod tests {
     use std::error::Error as _;
-    use std::io;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{io, iter};
 
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
@@ -3542,19 +3718,19 @@ pub(super) mod tests {
 
     use ryft_core::{
         ADD_OPERATION_NAME, AddOperation, Array as CoreArray, ArrayIrOperation, ArrayReference,
-        ArrayReferenceDischarge, AssertOperation, BatchedProgram, BatchingLevelExtent, CallOperation,
+        ArrayReferenceDischarge, AssertOperation, BatchedProgram, BatchingLevelExtent, Broadcast, CallOperation,
         CompilationCacheDomain, CompilationDomain, CompilationTracer, CompositeKey, Condition, ConditionOperation,
         CotangentDestinationKind, CustomRuleDefinition, CustomRuleRegistration, Device, DimensionBounds,
-        DimensionFromScalarOperation, DimensionType, EffectClasses, EmptyRegionDriver, Error as CoreError,
-        InstructionId, Layout, LiftedCustomRules, MUL_OPERATION_NAME, Memory, MeshAxis, Mul, MulOperation,
-        NamedComposite, NothingSavable, PARALLEL_PERMUTE_OPERATION_NAME, ParameterProjection, PartialEvaluation,
-        PartitionedProgram, PrintOperation, ProgramBatchingOutputAxesPolicy, ProvenanceScope,
-        RecursiveReferenceDischargeDriver, ReferenceAddUpdate, ReferenceAtomicAddUpdate, ReferenceDischargeTarget,
-        ReferenceNewOperation, ReferenceRead, ReferenceReadOperation, ReferenceRoot, ReferenceSource, ReferenceType,
-        ReferenceWrite, ReferenceWriteOperation, RegionDriver, RematerializeOperation, ReshapeOperation,
-        ResidualPolicyReference, ReverseModeDifferentiate, SCAN_OPERATION_NAME, ScanOperation, ShardMapOptions,
-        StagedFunction, StagedProgram, TiledLayout, TransferToMemoryOperation, Value as CoreValue, WhileOperation,
-        composite, shard_map,
+        DimensionFromScalarOperation, DimensionType, Dot, DotDimensionNumbers, EffectClasses, EmptyRegionDriver,
+        Error as CoreError, InstructionId, Layout, LiftedCustomRules, MUL_OPERATION_NAME, Memory, MeshAxis, Mul,
+        MulOperation, NamedComposite, NothingSavable, PARALLEL_PERMUTE_OPERATION_NAME, ParameterProjection,
+        PartialEvaluation, PartitionedProgram, PrintOperation, ProgramBatchingOutputAxesPolicy, ProvenanceScope,
+        RecursiveReferenceDischargeDriver, Reduce, ReferenceAddUpdate, ReferenceAtomicAddUpdate,
+        ReferenceDischargeTarget, ReferenceNewOperation, ReferenceRead, ReferenceReadOperation, ReferenceRoot,
+        ReferenceSource, ReferenceType, ReferenceWrite, ReferenceWriteOperation, RegionDriver, RematerializeOperation,
+        ReshapeOperation, ResidualPolicyReference, ReverseModeDifferentiate, SCAN_OPERATION_NAME, ScanOperation,
+        ShardMapOptions, Sin, StagedFunction, StagedProgram, TiledLayout, TransferToMemoryOperation,
+        Value as CoreValue, WhileOperation, composite, differentiate_in_parent_at, shard_map,
     };
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, Grid, GridAxis,
@@ -3570,7 +3746,7 @@ pub(super) mod tests {
 
     use crate::kernels::tests::{
         FixtureAdapter as Adapter, FixtureCompiler as Compiler, FixtureTarget, ImageAdapter, binding, cpu_binding,
-        definition, loop_definition, mapping_assertion_definition,
+        definition, interpreting_binding, loop_definition, mapping_assertion_definition,
     };
     use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, KERNEL_SEMANTIC_ATTRIBUTE, configuration_digest};
     use crate::lowering::programs::ProgramLoweringAnalysisExtension;
@@ -3583,8 +3759,8 @@ pub(super) mod tests {
     use crate::{
         Array, ArrayCompilationTracer, ArrayConstant, ArrayTracer, CompilationOptions, CompositeReplacement,
         ExtentBucketing, FromPjrt, InputExtentBucketing, LoweringOptions, LoweringRule, LoweringRuleContext,
-        ORDERED_IO_RUNTIME_IDENTIFIER, ProgramLoweringExtension, Reference, SessionCompilationOptions, Value, compile,
-        jit, ordered_io_runtime_provider, trace_with_context,
+        ORDERED_IO_RUNTIME_IDENTIFIER, PlacementOptions, ProgramLoweringExtension, Reference,
+        SessionCompilationOptions, Value, compile, jit, ordered_io_runtime_provider, trace_with_context,
     };
 
     use super::*;
@@ -3854,6 +4030,124 @@ pub(super) mod tests {
         kernel_program(definition, definition.operation().input_types())
     }
 
+    /// Creates a CPU session over all devices of `mesh` that compiles kernels with `binding`.
+    fn kernel_session(mesh: LogicalMesh, binding: KernelCompilerBinding) -> Session {
+        let client = cpu_client(mesh.device_count());
+        let devices = client.addressable_devices().unwrap();
+        let devices = devices.into_iter().map(|device| Device::from_pjrt(device).unwrap()).collect::<Vec<_>>();
+        Session::builder()
+            .client(client)
+            .compilation_options(SessionCompilationOptions::new().with_kernel_compiler_binding(binding))
+            .build()
+            .unwrap()
+            .with_device_mesh(DeviceMesh::new(mesh, devices).unwrap())
+    }
+
+    /// Runs `program` eagerly in `session` on `f32` arrays with the elements `inputs` and returns the output elements.
+    fn interpret_elements(session: &Session, program: &FlatProgram<Session>, inputs: &[&[f32]]) -> Vec<Vec<f32>> {
+        assert_eq!(inputs.len(), program.input_count());
+        let inputs = inputs
+            .iter()
+            .zip(program.input_types().iter())
+            .map(|(elements, r#type)| {
+                let r#type = <&ArrayType>::try_from(r#type).unwrap().clone();
+                let bytes = elements.iter().copied().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
+                Value::Array(Array::from_host_buffer(session, r#type, None, None, bytes).unwrap())
+            })
+            .collect();
+        program
+            .interpret_in_context(session, inputs)
+            .unwrap()
+            .into_iter()
+            .map(|output| {
+                let Value::Array(output) = output else { panic!("expected an array") };
+                output.copy_to_host().unwrap().elements::<f32>().unwrap()
+            })
+            .collect()
+    }
+
+    /// Compiles `program` for `session` and runs it on `f32` arrays with the elements `inputs`.
+    fn execute_elements(session: &Session, program: &FlatProgram<Session>, inputs: &[&[f32]]) -> Vec<Vec<f32>> {
+        let function = jit::<_, Vec<ArrayType>, Vec<ArrayType>, _>(
+            |(), inputs: Vec<ArrayCompilationTracer>| {
+                let inputs = inputs.into_iter().map(ValueProjection::<ArrayType>::from_projected);
+                let inputs = inputs.collect::<Vec<CompilationTracer<Session>>>();
+                let context = inputs[0].context().clone();
+                let outputs = program.interpret_in_context(&context, inputs)?.into_iter();
+                Ok(outputs.map(ValueProjection::<ArrayType>::into_projected).collect::<Result<Vec<_>, _>>()?)
+            },
+            session,
+            CompilationOptions::new(session.device_mesh().unwrap().clone()),
+        );
+        let types = program.input_types();
+        let arrays = types.iter().zip(inputs).map(|(r#type, elements)| {
+            let r#type = <&ArrayType>::try_from(r#type).unwrap().clone();
+            let bytes = elements.iter().copied().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
+            Array::from_host_buffer(session, r#type, None, None, bytes).unwrap()
+        });
+        let outputs = function.execute((), arrays.collect()).unwrap();
+        outputs.iter().map(|output| output.copy_to_host().unwrap().elements::<f32>().unwrap()).collect()
+    }
+
+    /// Returns the semantic keys of the kernel calls in the entry region of `program`, in program order.
+    fn kernel_keys(program: &FlatProgram<Session>) -> Vec<String> {
+        program
+            .instructions()
+            .iter()
+            .filter_map(|instruction| {
+                let Operation::Kernel(operation) = instruction.operation() else { return None };
+                let PortableKernelOperation::Call(call) = operation.operation() else { return None };
+                let body = program.region_ref(instruction.regions()[0]).unwrap();
+                Some(definition_from_body(call, body).unwrap().semantic_key().unwrap())
+            })
+            .collect()
+    }
+
+    /// Returns the types of a left matrix with `size` rows, a right matrix with `size` columns and a weight for each of
+    /// these columns.
+    fn weighted_product_types(size: usize, depth: usize) -> [ArrayType; 3] {
+        [vec![size, depth], vec![depth, size], vec![size]].map(|shape| ArrayType::new_static(DataType::F32, shape))
+    }
+
+    /// Returns the gradient of the sum of the squares of a matrix product whose columns are scaled by weights. If
+    /// `is_native`, then kernels compute the product and the scaling. Every grid point of the product shares its
+    /// windows with other ones, and all grid points of the scaling share the weights.
+    fn weighted_product_gradient(size: usize, depth: usize, is_native: bool) -> FlatProgram<Session> {
+        #[kernel(crate = "ryft_kernels", grid(i = x.shape()[0]))]
+        fn scaled(
+            #[input(data_type = F32, rank = 1)] scale: &Array,
+            #[input(data_type = F32, rank = 2, block = [1, x.shape()[1]], index = [i, 0])] x: &Array,
+            #[output(data_type = F32, shape = [x.shape()[0], x.shape()[1]], block = [1, x.shape()[1]], index = [i, 0])]
+            y: &mut Array,
+        ) {
+            y.store(x.load() * scale.load().broadcast([1, x.shape()[1]], [1]));
+        }
+
+        let [left, right, scale] = weighted_product_types(size, depth);
+        trace_with_context(
+            |_, inputs: (ArrayTracer, ArrayTracer, ArrayTracer)| {
+                let (_, gradient) = differentiate_in_parent_at(inputs).value_and_gradient(|(left, right, scale)| {
+                    let output = if is_native {
+                        scaled(&scale, &matrix_product(&left, &right)?)?
+                    } else {
+                        let product = left.dot(&right, &DotDimensionNumbers::matmul())?;
+                        product * scale.broadcast_to([size, size])?
+                    };
+                    (&output * &output).sum(&[0, 1])
+                })?;
+                Ok(gradient)
+            },
+            (left, right, scale),
+        )
+        .unwrap()
+        .into_flat_program()
+    }
+
+    /// Returns `count` small integers.
+    fn small_integers(count: usize, seed: usize) -> Vec<f32> {
+        (0..count).map(|index| ((index * 7 + seed) % 5) as f32 - 2.).collect()
+    }
+
     /// Compiles scalar derivative programs through the existing XLA session and waits for concrete results.
     fn execute_derivative(program: &FlatProgram<Session>, inputs: &[f32]) -> Vec<f32> {
         /// Keeps the traced input and output value lifetimes tied to the same execution client.
@@ -4084,6 +4378,27 @@ pub(super) mod tests {
         #[output(data_type = F32, shape = [])] z: &mut Array,
     ) {
         z.store(x.load() + y.load());
+    }
+
+    /// Multiplies two vectors of two elements.
+    #[kernel(crate = "ryft_kernels")]
+    fn product(
+        #[input(data_type = F32, rank = 1)] x: &Array,
+        #[input(data_type = F32, rank = 1)] y: &Array,
+        #[output(data_type = F32, shape = [2])] z: &mut Array,
+    ) {
+        z.store(x.load() * y.load());
+    }
+
+    /// Computes each element of a matrix product at its own grid point.
+    #[kernel(crate = "ryft_kernels", grid(i = left.shape()[0], j = right.shape()[1]))]
+    fn matrix_product(
+        #[input(data_type = F32, rank = 2, block = [1, left.shape()[1]], index = [i, 0])] left: &Array,
+        #[input(data_type = F32, rank = 2, block = [right.shape()[0], 1], index = [0, j])] right: &Array,
+        #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]], block = [1, 1], index = [i, j])]
+        y: &mut Array,
+    ) {
+        y.store(left.load().dot(right.load()));
     }
 
     /// Produces a constant.
@@ -5079,6 +5394,23 @@ pub(super) mod tests {
             "}
             .trim_end(),
         );
+    }
+
+    #[test]
+    fn test_kernel_operation_partially_evaluate_specialization() {
+        // Specialization runs once before the program does, so it must not execute a kernel whose inputs are known,
+        // even if effects and copies can fold.
+        let executions = Arc::new(AtomicUsize::new(0));
+        let session = kernel_session(LogicalMesh::new(vec![]).unwrap(), interpreting_binding(&executions));
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let program = kernel_primal(&product::definition(&vector, &vector).unwrap()).unwrap();
+        let known = PartialValue::Known(Value::Array(add_one_input(&session)));
+        let residual = program
+            .entry_region_ref()
+            .partially_evaluate_in_context(&session, &[known.clone(), known], true, true)
+            .unwrap();
+        assert_eq!(kernel_keys(residual.program()), kernel_keys(&program));
+        assert_eq!(executions.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -6870,10 +7202,7 @@ pub(super) mod tests {
                 kernel_primal(&definition).unwrap().jvp().map(|_| ()),
                 match error {
                     Some(error) => Err(DifferentiationError::from(ProgramError::UnsupportedOperation {
-                        message: format!(
-                            "forward mode cannot defer kernel verification and requires an explicit kernel derivative: \
-                             {error}",
-                        ),
+                        message: format!("{error} (use an explicit kernel derivative or a pure fallback instead)"),
                     })),
                     None => Ok(()),
                 },
@@ -6882,20 +7211,248 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn test_kernel_operation_jvp_rejects_linearization() {
-        let program = kernel_primal(&add_one_definition()).unwrap();
+    fn test_kernel_operation_jvp_rejects_aliases() {
+        let program = kernel_primal(&differentiable_definition()).unwrap();
+        let error = DifferentiationError::from(ProgramError::UnsupportedOperation {
+            message: "kernel differentiation does not support read-write parameters (use an explicit kernel \
+                      derivative or a pure fallback instead)"
+                .to_owned(),
+        });
+        assert_eq!(program.jvp().unwrap_err(), error);
+        assert_eq!(program.linearize().unwrap_err(), error);
+    }
+
+    #[test]
+    fn test_kernel_operation_jvp_linearize() {
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let program = kernel_primal(&product::definition(&vector, &vector).unwrap()).unwrap();
+        let linearization = program.linearize_with_respect_to(&[1]).unwrap();
+
+        // The primal program runs the original kernel and saves only its inputs.
         assert_eq!(
-            program.linearize().unwrap_err(),
+            linearization.primal().to_string(),
+            indoc! {"
+                lambda %0:f32[2], %1:f32[2] .
+                let %2:f32[2] = kernel_call [
+                    grid=[],
+                    parameter_0=read-only f32[2] [2] InBounds,
+                    mapping_0={
+                        lambda  .
+                        let %0:dimension<0> = const 0
+                        in (%0)
+                    },
+                    parameter_1=read-only f32[2] [2] InBounds,
+                    mapping_1={
+                        lambda  .
+                        let %0:dimension<0> = const 0
+                        in (%0)
+                    },
+                    parameter_2=write-only f32[2] [2] InBounds,
+                    mapping_2={
+                        lambda  .
+                        let %0:dimension<0> = const 0
+                        in (%0)
+                    },
+                ] %0 %1 [
+                    body={
+                        lambda %0:ref<f32[2]>, %1:ref<f32[2]>, %2:ref<f32[2]> .
+                        let %3:f32[2] = reference_read %0
+                            %4:f32[2] = reference_read %1
+                            %5:f32[2] = mul %3 %4
+                            () = reference_write %2 %5
+                        in ()
+                    },
+                ]
+                in (%2, %0, %1)
+            "}
+            .trim_end(),
+        );
+
+        // The derived kernel takes the saved inputs and the tangent of the selected input, and it returns no primal.
+        assert_eq!(
+            linearization.tangent().to_string(),
+            indoc! {"
+                lambda %0:f32[2], %1:f32[2], %2:f32[2] .
+                let %3:f32[2] = kernel_call [
+                    grid=[],
+                    parameter_0=read-only f32[2] [2] InBounds,
+                    mapping_0={
+                        lambda  .
+                        let %0:dimension<0> = const 0
+                        in (%0)
+                    },
+                    parameter_1=read-only f32[2] [2] InBounds,
+                    mapping_1={
+                        lambda  .
+                        let %0:dimension<0> = const 0
+                        in (%0)
+                    },
+                    parameter_2=read-only f32[2] [2] InBounds,
+                    mapping_2={
+                        lambda  .
+                        let %0:dimension<0> = const 0
+                        in (%0)
+                    },
+                    parameter_3=write-only f32[2] [2] InBounds,
+                    mapping_3={
+                        lambda  .
+                        let %0:dimension<0> = const 0
+                        in (%0)
+                    },
+                ] %1 %2 %0 [
+                    body={
+                        lambda %0:ref<f32[2]>, %1:ref<f32[2]>, %2:ref<f32[2]>, %3:ref<f32[2]> .
+                        let %4:f32[2] = reference_read %0
+                            %5:f32[2] = reference_read %2
+                            %6:f32[2] = mul %4 %5
+                            () = reference_write %3 %6
+                        in ()
+                    },
+                ]
+                in (%3)
+            "}
+            .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_jvp_linearize_inactive() {
+        #[kernel(crate = "ryft_kernels")]
+        fn position(
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[output(data_type = I32, shape = [])] output: &mut Array,
+        ) {
+            output.store(x.load().argmax(0));
+        }
+
+        // The aliased call has no automatic derivative, and it does not need one because `w` has no tangent.
+        let scalar = ArrayType::scalar(DataType::F32);
+        let program = trace_with_context(
+            |_, (x, w): (ArrayTracer, ArrayTracer)| Ok(x * identity(&w)?),
+            (scalar.clone(), scalar.clone()),
+        )
+        .unwrap()
+        .into_flat_program();
+        let linearization = program.linearize_with_respect_to(&[0]).unwrap();
+        assert_eq!(kernel_keys(linearization.primal()), kernel_keys(&program));
+        assert_eq!(kernel_keys(linearization.tangent()), Vec::<String>::new());
+
+        // An integer output has no tangent either.
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let program = kernel_primal(&position::definition(&vector).unwrap()).unwrap();
+        let linearization = program.linearize().unwrap();
+        assert_eq!(kernel_keys(linearization.primal()), kernel_keys(&program));
+        assert_eq!(kernel_keys(linearization.tangent()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_kernel_operation_jvp_linearize_unsupported() {
+        // Each step of the sequential axis compares its input with the maximum of the previous steps.
+        #[kernel(crate = "ryft_kernels", grid(i = sequential(x.shape()[0])))]
+        fn largest(
+            #[input(data_type = F32, rank = 1, block = [1], index = [i])] x: &Array,
+            #[output(data_type = F32, shape = [1])] result: &mut Array,
+        ) {
+            if i == 0 {
+                result.store(x.load());
+            } else {
+                result.store(result.load().maximum(x.load()));
+            }
+        }
+
+        // An eager session reports the error before it runs the primal kernel.
+        let executions = Arc::new(AtomicUsize::new(0));
+        let session = kernel_session(LogicalMesh::new(vec![]).unwrap(), interpreting_binding(&executions));
+        assert_eq!(
+            differentiate_in_parent_at(add_one_input(&session))
+                .linearize(|x| largest(&x))
+                .map(|_| ())
+                .unwrap_err(),
             DifferentiationError::from(ProgramError::UnsupportedOperation {
-                message: "peer calls, linearization and reverse mode require an explicit kernel derivative".to_owned(),
+                message: "kernel pushforwards and transposes require that the steps of grid axis 0 after the first \
+                          one only add to output 0 and do not use its contents in another way (use an explicit kernel \
+                          derivative or a pure fallback instead)"
+                    .to_owned(),
             }),
+        );
+        assert_eq!(executions.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_kernel_operation_jvp_vjp() {
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let definition = product::definition(&vector, &vector).unwrap();
+        let pullback = definition.verify().unwrap().pullback(&[0, 1], &[0]).unwrap();
+
+        // The derived pullback has the same identity as the definition that a caller builds, so it uses the compiler
+        // that is assigned to that definition. The primal call uses the default compiler.
+        let executions = [(); 2].map(|()| Arc::new(AtomicUsize::new(0)));
+        let binding = interpreting_binding(&executions[0])
+            .with_kernel(&pullback.definitions()[0], interpreting_binding(&executions[1]))
+            .unwrap();
+        let session = kernel_session(LogicalMesh::new(vec![]).unwrap(), binding);
+        let place = |array: CoreArray| session.place(array, PlacementOptions::default()).unwrap();
+        let differentiate = |is_native: bool, x: [f32; 2], seeds: &[f32]| {
+            let inputs = [x, [5., 7.]].map(|elements| place(CoreArray::vector(elements.to_vec()).unwrap()));
+            let (loss, pullback) = differentiate_in_parent_at(<(Array, Array)>::from(inputs))
+                .vjp(|(x, w)| {
+                    let input = x.sin()?;
+                    let output = if is_native { product(&input, &w)? } else { &input * &w };
+                    (output * x).sum(&[0])
+                })
+                .unwrap();
+            let mut outputs = vec![loss.copy_to_host().unwrap()];
+            for &seed in seeds {
+                let (x, w) = pullback.apply_materialized(place(CoreArray::scalar(seed).unwrap())).unwrap();
+                outputs.extend([x.copy_to_host().unwrap(), w.copy_to_host().unwrap()]);
+            }
+            outputs
+        };
+
+        // One linearization runs the primal kernel once, however often its pullback is applied.
+        for (x, seeds, counts) in [([2., 3.], &[1., -4.][..], [1, 2]), ([0.5, -1.], &[1.], [2, 3])] {
+            assert_eq!(differentiate(true, x, seeds), differentiate(false, x, seeds));
+            assert_eq!(executions.each_ref().map(|count| count.load(Ordering::Relaxed)), counts);
+        }
+    }
+
+    #[test]
+    fn test_kernel_operation_jvp_second_order() {
+        #[kernel(crate = "ryft_kernels")]
+        fn cube(
+            #[input(data_type = F32, rank = 0)] x: &Array,
+            #[output(data_type = F32, shape = [])] output: &mut Array,
+        ) {
+            output.store(x.load() * x.load() * x.load());
+        }
+
+        // The pullback of `x³` is `3x² · c`, and its tangent is `6x · dx · c + 3x² · dc`.
+        let program = kernel_primal(&cube::definition(&ArrayType::scalar(DataType::F32)).unwrap()).unwrap();
+        let pullback = program.linearize().unwrap().pullback().unwrap().into_program();
+        let binding = interpreting_binding(&Arc::new(AtomicUsize::new(0)));
+        let session = kernel_session(LogicalMesh::new(vec![]).unwrap(), binding);
+        assert_eq!(
+            interpret_elements(&session, &pullback.jvp().unwrap(), &[&[5.], &[2.], &[7.], &[3.]]),
+            vec![vec![60.], vec![264.]],
         );
     }
 
     #[test]
     fn test_kernel_operation_jvp_rematerialize() {
-        let body = kernel_primal(&add_one_definition()).unwrap();
-        let types = body.input_types().into_owned();
+        // The body computes `x w²` with two calls of the same kernel.
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let definition = product::definition(&vector, &vector).unwrap();
+        let types = vec![Type::Array(vector); 2];
+        let body = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
+                let context = inputs[0].context();
+                let product = context.call_kernel(&definition, &inputs)?.remove(0);
+                context.call_kernel(&definition, &[product, inputs[1].clone()])
+            },
+            types.clone(),
+        )
+        .unwrap()
+        .1;
         let mut builder = TestBuilder::new();
         let inputs = types.into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
         let region = builder.import_program(body);
@@ -6903,30 +7460,53 @@ pub(super) mod tests {
         let output =
             builder.add_instruction(Operation::Rematerialize(operation), vec![region], inputs, None).unwrap()[0];
         let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
             .unwrap();
 
-        // Plain forward mode keeps one call in the body. Linearization has to split the body, which the kernel rejects.
+        // Plain forward mode replaces each call in the body with one call.
         let jvp = program.jvp().unwrap();
         let [instruction] = jvp.instructions() else { panic!("expected one rematerialized body") };
         let body = jvp.region_ref(instruction.regions()[0]).unwrap();
         let names = body.instructions().iter().map(|instruction| instruction.operation().name());
-        assert_eq!(names.collect::<Vec<_>>(), vec![KERNEL_CALL_OPERATION_NAME]);
+        assert_eq!(names.collect::<Vec<_>>(), vec![KERNEL_CALL_OPERATION_NAME; 2]);
+
+        // Reverse mode derives a body with separate primal and tangent calls. The second primal call does not depend on
+        // the tangent call of the first one, so the body can be divided. The same holds for the calls of the pullback.
+        let differentiate = |program: &FlatProgram<Session>| {
+            let context = TestContext::new();
+            let inputs = program.input_types().iter().map(|r#type| context.input(r#type.clone())).collect::<Vec<_>>();
+            let destinations = vec![CotangentDestinationKind::Return; inputs.len()];
+            let (_, pullback) = context
+                .vjp(|inputs: Vec<_>, ()| program.interpret_in_context(inputs[0].context(), inputs.clone()), inputs, ())
+                .unwrap();
+            pullback.transposed_program(&destinations).unwrap().into_program()
+        };
+        let pullback = differentiate(&program);
+        let binding = interpreting_binding(&Arc::new(AtomicUsize::new(0)));
+        let session = kernel_session(LogicalMesh::new(vec![]).unwrap(), binding);
+        assert_eq!(
+            interpret_elements(&session, &pullback, &[&[1., 10.], &[2., 3.], &[5., 7.]]),
+            vec![vec![25., 490.], vec![20., 420.]],
+        );
+
+        // The pullback `(c, x, w) ↦ (c w², 2 c x w)` has the pullback `(a, b, x, w, c) ↦ (a w² + 2 b x w, 2 b c w,
+        // 2 a c w + 2 b c x)`, whose inputs after the cotangents are in the order in which the body uses them.
+        assert_eq!(
+            interpret_elements(
+                &session,
+                &differentiate(&pullback),
+                &[&[1., 2.], &[3., -1.], &[2., 3.], &[5., 7.], &[1., 10.]],
+            ),
+            vec![vec![85., 56.], vec![30., -140.], vec![22., 220.]],
+        );
+
+        // Linearization derives the body in one context as forward mode does, and its fused calls cannot be divided.
         assert_eq!(
             program.linearize().unwrap_err(),
             DifferentiationError::from(ProgramError::UnsupportedOperation {
-                message: "peer calls, linearization and reverse mode require an explicit kernel derivative".to_owned(),
-            }),
-        );
-    }
-
-    #[test]
-    fn test_kernel_operation_jvp_rejects_aliases() {
-        let program = kernel_primal(&differentiable_definition()).unwrap();
-        assert_eq!(
-            program.jvp().unwrap_err(),
-            DifferentiationError::from(ProgramError::UnsupportedOperation {
-                message: "kernel differentiation requires separate inputs and outputs without scalar prefetch"
+                message: "`rematerialize` cannot divide the derivative of its body into a primal and a tangent part \
+                          because an operation computes both together or their effects are ordered (differentiate \
+                          the body without `rematerialize` instead)"
                     .to_owned(),
             }),
         );
@@ -6934,13 +7514,375 @@ pub(super) mod tests {
 
     #[test]
     fn test_kernel_operation_transpose() {
-        let program = kernel_primal(&differentiable_definition()).unwrap();
+        // The call is linear in `x` and `y` together for a known `scale`.
+        #[kernel(crate = "ryft_kernels")]
+        fn combine(
+            #[input(data_type = F32, rank = 1)] scale: &Array,
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[input(data_type = F32, rank = 1)] y: &Array,
+            #[output(data_type = F32, shape = [2])] sum: &mut Array,
+            #[output(data_type = F32, shape = [2])] copy: &mut Array,
+        ) {
+            sum.store(scale.load() * x.load() + y.load());
+            copy.store(x.load());
+        }
+
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let definition = combine::definition(&vector, &vector, &vector).unwrap();
+        let verified = definition.verify().unwrap();
+        let binding = interpreting_binding(&Arc::new(AtomicUsize::new(0)));
+        let session = kernel_session(LogicalMesh::new(vec![]).unwrap(), binding);
+
+        let program = kernel_primal(&definition).unwrap();
+        let transposed = program.transpose_with_respect_to(&[1, 2], &[]).unwrap();
+        let key = verified.transpose(&[1, 2], &[0, 1]).unwrap().definitions()[0].semantic_key().unwrap();
+        assert_eq!(kernel_keys(&transposed), vec![key.clone()]);
         assert_eq!(
-            program.transpose().unwrap_err(),
-            DifferentiationError::from(ProgramError::MalformedProgram(
-                "unselected kernel operation `kernel_call` has no transposition rule".to_owned(),
-            )),
+            interpret_elements(&session, &transposed, &[&[1., 10.], &[4., 6.], &[2., 3.]]),
+            vec![vec![6., 36.], vec![1., 10.]],
         );
+
+        // Ignoring one cotangent keeps the call, which must still be linear in both inputs. Ignoring both removes it.
+        let [returned, ignored] = [CotangentDestinationKind::Return, CotangentDestinationKind::Ignore];
+        let transposed = program.transpose_with_respect_to(&[1, 2], &[returned, ignored]).unwrap();
+        assert_eq!((kernel_keys(&transposed), transposed.output_count()), (vec![key], 1));
+        let transposed = program.transpose_with_respect_to(&[1, 2], &[ignored, ignored]).unwrap();
+        assert_eq!((transposed.instructions().len(), transposed.output_count()), (0, 0));
+
+        // The unused `copy` has a zero cotangent and no slot in the transposed call. The repeated input accumulates
+        // the cotangents of both positions.
+        let vector = Type::Array(vector);
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
+                let [scale, x] = inputs.as_slice() else { panic!("expected two inputs") };
+                let mut outputs = scale.context().call_kernel(&definition, &[scale.clone(), x.clone(), x.clone()])?;
+                outputs.truncate(1);
+                Ok(outputs)
+            },
+            vec![vector.clone(), vector],
+        )
+        .unwrap();
+        let transposed = program.transpose_with_respect_to(&[1], &[]).unwrap();
+        let key = verified.transpose(&[1, 2], &[0]).unwrap().definitions()[0].semantic_key().unwrap();
+        assert_eq!(kernel_keys(&transposed), vec![key]);
+        assert_eq!(interpret_elements(&session, &transposed, &[&[1., 10.], &[2., 3.]]), vec![vec![3., 40.]]);
+    }
+
+    #[test]
+    fn test_kernel_operation_transpose_invalid() {
+        // Each grid point stores the cotangent of its window of `x`, which overlaps the window of the next one.
+        #[kernel(crate = "ryft_kernels", grid(i = x.shape()[0] - 1))]
+        fn difference(
+            #[input(data_type = F32, rank = 1, block = [2], start = [i])] x: &Array,
+            #[output(data_type = F32, shape = [x.shape()[0] - 1], block = [1], index = [i])] output: &mut Array,
+        ) {
+            output.store(x.slice([1..2]).load() - x.slice([0..1]).load());
+        }
+
+        // The integer selects a value that the transposed call would need.
+        #[kernel(crate = "ryft_kernels")]
+        fn select(
+            #[input(data_type = I32, rank = 0)] index: &Array,
+            #[input(data_type = F32, rank = 0)] x: &Array,
+            #[output(data_type = I32, shape = [])] saved: &mut Array,
+            #[output(data_type = F32, shape = [])] output: &mut Array,
+        ) {
+            saved.store(index.load());
+            output.store(x.load());
+        }
+
+        let [two, six] = [2, 6].map(|size| ArrayType::new_static(DataType::F32, [size]));
+        let [integer, scalar] = [DataType::I32, DataType::F32].map(ArrayType::scalar);
+        for (definition, inputs, message) in [
+            (
+                product::definition(&two, &two).unwrap(),
+                &[0, 1][..],
+                "operation `mul` does not support transposition for input pattern [left = linear, right = linear]",
+            ),
+            (
+                difference::definition(&six).unwrap(),
+                &[0],
+                "a kernel cannot be transposed with respect to input 0 of type `f32[6]` because the grid points along \
+                 the axes [0] with extents [5] may share elements of it, and a separate cotangent of 24 bytes for each \
+                 of them would exceed the 44 bytes of all arrays of the transpose, unless the body loads the parts of \
+                 an overlapping window as separate tiles (use an explicit kernel derivative or a pure fallback \
+                 instead)",
+            ),
+            (
+                select::definition(&integer, &scalar).unwrap(),
+                &[0, 1],
+                "kernel call cannot be transposed because input 0 of type `i32[]` is unknown and has no cotangent",
+            ),
+            (
+                differentiable_definition(),
+                &[0],
+                "kernel differentiation does not support read-write parameters (use an explicit kernel derivative or \
+                 a pure fallback instead)",
+            ),
+        ] {
+            assert_eq!(
+                kernel_primal(&definition).unwrap().transpose_with_respect_to(inputs, &[]).unwrap_err(),
+                DifferentiationError::from(ProgramError::UnsupportedOperation { message: message.to_owned() }),
+            );
+        }
+    }
+
+    #[test]
+    fn test_kernel_operation_transpose_placement() {
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let explicit = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharded = Sharding::new(explicit.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let manual = test_manual_mesh("x", 2);
+        let varying = Sharding::replicated(manual.clone(), 1).with_varying_manual_axes(["x"]).unwrap();
+        for (x, y) in [
+            (&sharded, Some(sharded.clone())),
+            (&sharded, Some(Sharding::replicated(explicit, 1))),
+            (&sharded, None),
+            (&varying, Some(varying.clone())),
+            (&varying, Some(Sharding::replicated(manual, 1))),
+            (&varying, None),
+        ] {
+            let types = (vector.clone().with_sharding(x.clone()).unwrap(), vector.clone().with_sharding(y).unwrap());
+            let [kernel, array] = [true, false].map(|is_native| {
+                trace_with_context(
+                    |_, (x, y): (ArrayTracer, ArrayTracer)| if is_native { product(&x, &y) } else { Ok(x * y) },
+                    types.clone(),
+                )
+                .unwrap()
+                .into_flat_program()
+                .linearize()
+                .unwrap()
+                .pullback()
+                .unwrap()
+                .into_program()
+            });
+            assert_eq!(kernel.output_types(), array.output_types());
+        }
+    }
+
+    #[test]
+    fn test_kernel_operation_transpose_shared_windows() {
+        // A compiler can be selected for each kernel of the transpose of the matrix product.
+        let types = weighted_product_types(8, 4);
+        let definition = matrix_product::definition(&types[0], &types[1]).unwrap();
+        let transpose = definition.verify().unwrap().pullback(&[0, 1], &[0]).unwrap();
+        let [left_transpose, right_transpose] = transpose.definitions() else { panic!("expected two kernels") };
+        let executions = [(); 3].map(|()| Arc::new(AtomicUsize::new(0)));
+        let binding = interpreting_binding(&executions[0])
+            .with_kernel(left_transpose, interpreting_binding(&executions[1]))
+            .unwrap()
+            .with_kernel(right_transpose, interpreting_binding(&executions[2]))
+            .unwrap();
+        let session = kernel_session(LogicalMesh::new(vec![]).unwrap(), binding);
+        let inputs = [small_integers(32, 1), small_integers(32, 3), small_integers(8, 0)];
+        let inputs = inputs.each_ref().map(Vec::as_slice);
+        let [kernel, array] = [true, false]
+            .map(|is_native| interpret_elements(&session, &weighted_product_gradient(8, 4, is_native), &inputs));
+        assert_eq!(kernel, array);
+        assert_eq!(executions.each_ref().map(|count| count.load(Ordering::Relaxed)), [3, 1, 1]);
+    }
+
+    #[test]
+    fn test_kernel_operation_transpose_shared_windows_compiled() {
+        let executions = Arc::new(AtomicUsize::new(0));
+        let session = kernel_session(LogicalMesh::new(vec![]).unwrap(), interpreting_binding(&executions));
+        let [kernel, array] = [true, false].map(|is_native| weighted_product_gradient(8, 4, is_native));
+        let inputs = [small_integers(32, 1), small_integers(32, 3), small_integers(8, 0)];
+        let inputs = inputs.each_ref().map(Vec::as_slice);
+        assert_eq!(execute_elements(&session, &kernel, &inputs), interpret_elements(&session, &array, &inputs));
+        assert_eq!(executions.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn test_kernel_operation_transpose_carry_axis() {
+        /// Accumulates the products of tiles along `k`. The last tiles along all three axes are partial.
+        #[kernel(
+            crate = "ryft_kernels",
+            grid(
+                i = left.shape()[0].div_ceil(2),
+                j = right.shape()[1].div_ceil(2),
+                k = sequential(left.shape()[1].div_ceil(2)),
+            )
+        )]
+        fn tiled_product(
+            #[input(data_type = F32, rank = 2, block = [2, 2], index = [i, k], boundary = masked)] left: &Array,
+            #[input(data_type = F32, rank = 2, block = [2, 2], index = [k, j], boundary = masked)] right: &Array,
+            #[output(
+                data_type = F32,
+                shape = [left.shape()[0], right.shape()[1]],
+                block = [2, 2],
+                index = [i, j],
+                boundary = masked,
+            )]
+            output: &mut Array,
+        ) {
+            if k == 0 {
+                output.store(zeros::<f32>([2, 2]));
+            }
+            output.accumulate(left.load_or(0.0).dot(right.load_or(0.0)));
+        }
+
+        // The first program returns the gradient of the sum of the squares of the product, and the second one the
+        // gradient of the sum of the squares of that gradient.
+        let [left, right, _] = weighted_product_types(3, 5);
+        let programs = |is_native: bool| {
+            let first = trace_with_context(
+                |_, inputs: (ArrayTracer, ArrayTracer)| {
+                    let (_, gradient) = differentiate_in_parent_at(inputs).value_and_gradient(|(left, right)| {
+                        let output = if is_native {
+                            tiled_product(&left, &right)?
+                        } else {
+                            left.dot(&right, &DotDimensionNumbers::matmul())?
+                        };
+                        (&output * &output).sum(&[0, 1])
+                    })?;
+                    Ok(gradient)
+                },
+                (left.clone(), right.clone()),
+            );
+            let second = trace_with_context(
+                |_, inputs: (ArrayTracer, ArrayTracer)| {
+                    let (_, gradient) = differentiate_in_parent_at(inputs).value_and_gradient(|inputs| {
+                        let (_, (left, right)) =
+                            differentiate_in_parent_at(inputs).value_and_gradient(|(left, right)| {
+                                let output = if is_native {
+                                    tiled_product(&left, &right)?
+                                } else {
+                                    left.dot(&right, &DotDimensionNumbers::matmul())?
+                                };
+                                (&output * &output).sum(&[0, 1])
+                            })?;
+                        Ok((&left * &left).sum(&[0, 1])? + (&right * &right).sum(&[0, 1])?)
+                    })?;
+                    Ok(gradient)
+                },
+                (left.clone(), right.clone()),
+            );
+            [first.unwrap().into_flat_program(), second.unwrap().into_flat_program()]
+        };
+
+        let binding = interpreting_binding(&Arc::new(AtomicUsize::new(0)));
+        let session = kernel_session(LogicalMesh::new(vec![]).unwrap(), binding);
+        let inputs = [small_integers(15, 1), small_integers(15, 3)];
+        let inputs = inputs.each_ref().map(Vec::as_slice);
+        for (kernel, array) in programs(true).iter().zip(&programs(false)) {
+            let expected = interpret_elements(&session, array, &inputs);
+            assert_eq!(interpret_elements(&session, kernel, &inputs), expected);
+            assert_eq!(execute_elements(&session, kernel, &inputs), expected);
+        }
+    }
+
+    #[test]
+    fn test_kernel_operation_transpose_shared_windows_batched() {
+        // Batch the gradient over the left matrix and the scale.
+        let axes = [BatchAxis::new(0), BatchAxis::replicated(), BatchAxis::new(0)];
+        let [left, right, scale] = [small_integers(64, 1), small_integers(32, 3), small_integers(16, 0)];
+        let binding = interpreting_binding(&Arc::new(AtomicUsize::new(0)));
+        let session = kernel_session(LogicalMesh::new(vec![]).unwrap(), binding);
+        let [kernel, array] = [true, false].map(|is_native| {
+            let (program, axes) = batch(&weighted_product_gradient(8, 4, is_native), &axes).unwrap();
+            assert_eq!(axes, vec![BatchAxis::new(0); 3]);
+            let extent = Value::Dimension(crate::Dimension::new(DimensionValue::constant(2).unwrap(), session.clone()));
+            let types = program.input_types();
+            let arrays = types[1..].iter().zip([&left, &right, &scale]).map(|(r#type, elements)| {
+                let r#type = <&ArrayType>::try_from(r#type).unwrap().clone();
+                let bytes = elements.iter().copied().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
+                Value::Array(Array::from_host_buffer(&session, r#type, None, None, bytes).unwrap())
+            });
+            let outputs = program.interpret_in_context(&session, iter::once(extent).chain(arrays).collect()).unwrap();
+            let outputs = outputs.into_iter().filter_map(|output| match output {
+                Value::Array(output) => Some(output.copy_to_host().unwrap().elements::<f32>().unwrap()),
+                _ => None,
+            });
+            outputs.collect::<Vec<_>>()
+        });
+        assert_eq!(kernel, array);
+    }
+
+    #[test]
+    fn test_kernel_operation_transpose_shared_windows_second_derivative() {
+        // The second gradient transposes kernels that come from the first one.
+        let types = weighted_product_types(2, 3);
+        let [kernel, array] = [true, false].map(|is_native| {
+            let [left, right, _] = types.clone();
+            let program = trace_with_context(
+                |_, inputs: (ArrayTracer, ArrayTracer)| {
+                    let (_, gradient) = differentiate_in_parent_at(inputs).value_and_gradient(|inputs| {
+                        let (_, (left, right)) =
+                            differentiate_in_parent_at(inputs).value_and_gradient(|(left, right)| {
+                                let output = if is_native {
+                                    matrix_product(&left, &right)?
+                                } else {
+                                    left.dot(&right, &DotDimensionNumbers::matmul())?
+                                };
+                                (&output * &output * &output).sum(&[0, 1])
+                            })?;
+                        Ok((&left * &left).sum(&[0, 1])? + (&right * &right * &right).sum(&[0, 1])?)
+                    })?;
+                    Ok(gradient)
+                },
+                (left, right),
+            );
+            program.unwrap().into_flat_program()
+        });
+
+        let binding = interpreting_binding(&Arc::new(AtomicUsize::new(0)));
+        let session = kernel_session(LogicalMesh::new(vec![]).unwrap(), binding);
+        let inputs = [small_integers(6, 1), small_integers(6, 3)];
+        let inputs = inputs.each_ref().map(Vec::as_slice);
+        assert_eq!(interpret_elements(&session, &kernel, &inputs), interpret_elements(&session, &array, &inputs));
+    }
+
+    #[test]
+    fn test_kernel_operation_transpose_manual_axes() {
+        // All grid points read the first element of `weight` and none reads the second one.
+        #[kernel(crate = "ryft_kernels", grid(i = x.shape()[0]))]
+        fn scaled(
+            #[input(data_type = F32, rank = 1, block = [1], index = [i])] x: &Array,
+            #[input(data_type = F32, rank = 1, block = [1], index = [0])] weight: &Array,
+            #[output(data_type = F32, shape = [x.shape()[0]], block = [1], index = [i])] y: &mut Array,
+        ) {
+            y.store(x.load() * weight.load());
+        }
+
+        // Each device multiplies its own part of `x` by the same `w`, whose cotangent sums over both devices.
+        let mesh = test_manual_mesh("device", 2);
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["device"])]).unwrap();
+        let replicated = Sharding::replicated(mesh.clone(), 1);
+        let binding = interpreting_binding(&Arc::new(AtomicUsize::new(0)));
+        let session = kernel_session(mesh.clone(), binding);
+        let place = |elements: &[f32], sharding: &Sharding| {
+            let r#type =
+                ArrayType::new_static(DataType::F32, [elements.len()]).with_sharding(sharding.clone()).unwrap();
+            let bytes = elements.iter().copied().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
+            Array::from_host_buffer(&session, r#type, None, None, bytes).unwrap()
+        };
+        for (function, x_cotangent, w_cotangent) in [
+            ("array", [5., 70., 500., 7000.], [402., 6030.]),
+            ("product", [5., 70., 500., 7000.], [402., 6030.]),
+            ("scaled", [5., 50., 500., 5000.], [6432., 0.]),
+        ] {
+            let inputs = (place(&[2., 3., 4., 6.], &sharded), place(&[5., 7.], &replicated));
+            let (_, pullback) = differentiate_in_parent_at(inputs)
+                .vjp(|inputs| {
+                    Ok(shard_map(
+                        |(x, w): (ArrayTracer, ArrayTracer)| match function {
+                            "product" => product(&x, &w),
+                            "scaled" => scaled(&x, &w),
+                            _ => Ok(x * w),
+                        },
+                        inputs,
+                        mesh.clone(),
+                        (sharded.clone(), replicated.clone()),
+                        sharded.clone(),
+                        ShardMapOptions::new(),
+                    )?)
+                })
+                .unwrap();
+            let (x, w) = pullback.apply_materialized(place(&[1., 10., 100., 1000.], &sharded)).unwrap();
+            assert_eq!(x.copy_to_host().unwrap().elements::<f32>(), Ok(x_cotangent.to_vec()));
+            assert_eq!(w.copy_to_host().unwrap().elements::<f32>(), Ok(w_cotangent.to_vec()));
+        }
     }
 
     #[test]
@@ -8267,7 +9209,7 @@ pub(super) mod tests {
         assert_eq!(
             operation.jvp(&context, &EmptyRegionDriver, &[]).map(|_| ()),
             Err(DifferentiationError::from(ProgramError::UnsupportedOperation {
-                message: "peer calls, linearization and reverse mode require an explicit kernel derivative".to_owned(),
+                message: "native peer calls require an explicit kernel derivative".to_owned(),
             })),
         );
 
@@ -8516,6 +9458,62 @@ pub(super) mod tests {
             let backward = pullback.transposed_program(&[CotangentDestinationKind::Return]).unwrap().into_program();
             assert_eq!(execute_derivative(&backward, &[2.0]), vec![6.0]);
         }
+    }
+
+    #[test]
+    fn test_kernel_staging_context_stage_kernel_with_vjp_verification_limit() {
+        // Only an enumeration of the grid can prove that no two grid points load the same tile.
+        #[kernel(crate = "ryft_kernels", grid(i = x.shape()[0]))]
+        fn reversed(
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[output(data_type = F32, shape = [x.shape()[0]], block = [1], index = [i])] y: &mut Array,
+        ) {
+            let tiles = x.tiles([1]);
+            y.store(tiles.load([x.shape()[0] - 1 - i]));
+        }
+
+        let maximum = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
+        let count = maximum + 1;
+        let vector = ArrayType::new_static(DataType::F32, [count]);
+        let definition = reversed::definition(&vector).unwrap();
+        let primal = kernel_primal(&definition).unwrap();
+        assert_eq!(
+            primal.transpose().unwrap_err(),
+            DifferentiationError::from(ProgramError::UnsupportedOperation {
+                message: format!(
+                    "a kernel cannot be transposed with respect to input 0 of type `f32[{count}]` because verification \
+                     must compare the windows of its cotangent at all {count} grid points, which exceeds the limit of \
+                     {maximum} that `KernelDefinition::verify_with_limit` can raise (use an explicit kernel derivative \
+                     or a pure fallback instead)",
+                ),
+            }),
+        );
+
+        // The kernel is linear, so its backward program needs only the cotangent.
+        let transpose = definition.verify_with_limit(count).unwrap().transpose(&[0], &[0]).unwrap();
+        let types = vec![Type::Array(vector)];
+        let (_, backward) = TestContext::trace(
+            |cotangents: Vec<TestTracer>| {
+                let context = cotangents[0].context();
+                transpose.apply(context, &cotangents, |definition, inputs| context.call_kernel(definition, inputs))
+            },
+            types.clone(),
+        )
+        .unwrap();
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
+                inputs[0].context().stage_kernel_with_vjp(&definition, &primal, &backward, &inputs)
+            },
+            types.clone(),
+        )
+        .unwrap();
+        let context = TestContext::new();
+        let input = context.input(types[0].clone());
+        let (_, pullback) = context
+            .vjp(|input, ()| program.interpret_in_context(input.context(), vec![input.clone()]), input, ())
+            .unwrap();
+        let pullback = pullback.transposed_program(&[CotangentDestinationKind::Return]).unwrap().into_program();
+        assert_eq!(kernel_keys(&pullback), vec![transpose.definitions()[0].semantic_key().unwrap()]);
     }
 
     #[test]
