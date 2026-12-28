@@ -1,5 +1,3 @@
-//! Encode and decode text with [`BytePairEncodingTokenizer`] using a vocabulary of ranked byte strings.
-
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::str::from_utf8;
@@ -14,8 +12,6 @@ use crate::tokenizers::{
 };
 use crate::{AlignedOutput, AlignmentBuilder, StreamingProcessor};
 
-// TODO(eaplatanios): Review this module.
-
 /// Error constructing a [`BytePairEncodingTokenizer`] from ranked byte strings and special tokens.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 #[error("{message}")]
@@ -27,11 +23,10 @@ pub struct BytePairEncodingError {
 /// Number of single-byte tokens that precede the longer ordinary tokens in rank order.
 pub(super) const BYTE_TOKEN_COUNT: usize = 256;
 
-/// A [`Tokenizer`] that merges adjacent bytes according to the ranks in a vocabulary.
+/// A [`Tokenizer`] that merges adjacent bytes according to their ranks in a vocabulary.
 ///
 /// Each special token has its position in the special token list as its identifier. Each ordinary token has its rank
-/// plus the number of special tokens as its identifier. To load these lists from a `tekken.json` file, use
-/// [`TekkenTokenizer`](crate::TekkenTokenizer).
+/// plus the number of special tokens as its identifier.
 ///
 /// [`Tokenizer::encode`] encodes each non-empty match of the splitting pattern independently and **drops unmatched
 /// text**. A piece in the vocabulary becomes that token directly. Otherwise, the pair of adjacent tokens whose joined
@@ -74,7 +69,7 @@ impl BytePairEncodingTokenizer {
     /// Creates a tokenizer from ordinary tokens in rank order, a regular expression and special strings in identifier
     /// order. The tokenizer takes ownership of both lists and compiles `pattern` once.
     ///
-    /// The first 256 entries of `vocab` must be single bytes in ascending order. Each remaining entry can be any
+    /// The first 256 entries of `vocabulary` must be single bytes in ascending order. Each remaining entry can be any
     /// distinct non-empty byte string, including invalid UTF-8. The entries of `special_tokens` must be non-empty and
     /// distinct from one another. The list itself can be empty.
     ///
@@ -84,8 +79,7 @@ impl BytePairEncodingTokenizer {
     /// identifier 257.
     ///
     /// ```rust
-    /// use ryft_sequences::{BytePairEncodingTokenizer, SpecialTokenEncoding, Tokenizer};
-    ///
+    /// # use ryft_sequences::{BytePairEncodingTokenizer, SpecialTokenEncoding, Tokenizer};
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let mut ranks = (0..=u8::MAX).map(|byte| vec![byte]).collect::<Vec<_>>();
     /// ranks.push(b"ab".to_vec());
@@ -104,16 +98,16 @@ impl BytePairEncodingTokenizer {
     /// Returns [`BytePairEncodingError`] if the pattern is invalid, the vocabulary violates the requirements above,
     /// the combined size exceeds [`usize::MAX`] or the special token matcher cannot be built.
     pub fn from_ranks(
-        vocab: Vec<Vec<u8>>,
+        vocabulary: Vec<Vec<u8>>,
         pattern: &str,
         special_tokens: Vec<String>,
     ) -> Result<Self, BytePairEncodingError> {
         let pattern = SplitPattern::new(pattern).map_err(|error| BytePairEncodingError {
             message: format!("`pattern` is not a valid regular expression: {error}"),
         })?;
-        let mut vocabulary = RankedVocabulary::new(special_tokens)?;
-        vocabulary.index(vocab)?;
-        vocabulary.finish(pattern, "pattern")
+        let mut ranked_vocabulary = RankedVocabulary::new(special_tokens)?;
+        ranked_vocabulary.index(vocabulary)?;
+        ranked_vocabulary.finish(pattern, "pattern")
     }
 
     /// Encodes `text` and returns the tokens with the number of bytes that they encode. If `finish` is `true`, no more
@@ -172,8 +166,9 @@ impl BytePairEncodingTokenizer {
     ) -> Result<usize, TokenizerError> {
         let special_token_count = self.special_tokens.len();
         let (matches, end) = self.pattern.find_matches(segment, finish).map_err(|error| TokenizerError::Encoding {
-            message: format!("the `{}` regular expression failed: {error}", self.pattern_name),
+            message: format!("the `{}` regular expression failed: {}", self.pattern_name, error),
         })?;
+
         for found in matches {
             let piece = &segment[found.clone()];
 
@@ -190,6 +185,7 @@ impl BytePairEncodingTokenizer {
                 let mismatch = |position| TokenizerError::Encoding {
                     message: format!("the tokens of `{piece}` do not match the input at byte `{position}`"),
                 };
+
                 let mut position = offset + found.start;
                 let mut remaining = piece.as_bytes();
                 for &id in &tokens[start..] {
@@ -336,6 +332,7 @@ impl<'o> BytePairEncodingTokenDecoder<'o> {
         }
 
         self.pending.decode_utf8(finish, &mut text, alignment);
+
         Ok(text)
     }
 }
@@ -352,6 +349,8 @@ impl StreamingProcessor<[TokenId]> for BytePairEncodingTokenDecoder<'_> {
         self.decode_chunk(tokens, true, None)
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Indexes tokens in rank order so a file loader can report a bad entry before parsing the next one.
 pub(super) struct RankedVocabulary {
