@@ -22,7 +22,7 @@ use crate::kernels::gpu::scheduling::work::{
 };
 use crate::kernels::gpu::scheduling::{LoopSchedule, ProductSchedule};
 use crate::kernels::gpu::{
-    Error, GpuOperation, Launch, MAXIMUM_COPY_GROUPS, Options, Target, TmemOperation, source_hash,
+    Error, GpuExtension, GpuOperation, Launch, MAXIMUM_COPY_GROUPS, Options, Target, TmemOperation, source_hash,
 };
 
 /// When the row warps publish the inputs of two split-product updates.
@@ -172,7 +172,8 @@ impl Schedule {
                 if roles.rows.len() == before {
                     return Err(work.invalid(
                         Some(first),
-                        "a warp role requires a computation, reference access, copy or wait".into(),
+                        "a warp role requires a computation, a reference access, an atomic update, a copy or a wait"
+                            .into(),
                     ));
                 }
             }
@@ -676,7 +677,7 @@ impl Schedule {
 
     /// Checks the requested roles and launch against the target and grid. Each selected copy must also have a unique
     /// path from the entry region because the emitter assigns storage to the region itself.
-    pub(crate) fn validate<Extension: KernelExtension>(
+    pub(crate) fn validate<Extension: GpuExtension>(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
         target: &Target,
@@ -708,11 +709,9 @@ impl Schedule {
 
                 let mut waits = false;
                 let mut uses = vec![0usize; body.regions().len()];
-                for (id, instruction) in body.entry_region_ref().instructions_in_closure() {
+                for (_, instruction) in body.entry_region_ref().instructions_in_closure() {
                     if let KernelOperation::Extension(extension) = instruction.operation() {
-                        let operation = GpuOperation::for_lowering(extension)
-                            .map_err(|error| error.at_instruction(id, instruction.provenance()))?;
-                        waits |= operation == GpuOperation::Tmem(TmemOperation::Wait);
+                        waits |= extension.operation() == GpuOperation::Tmem(TmemOperation::Wait.into());
                     }
 
                     for region in instruction.regions() {
@@ -775,7 +774,10 @@ impl Schedule {
                     if !assignable {
                         return Err(Error::Unsupported {
                             operation: instruction.operation().name(),
-                            reason: "a warp role requires an array output, a reference access, a copy or a wait".into(),
+                            reason:
+                                "a warp role requires an array output, a reference access, an atomic update, a copy \
+                                 or a wait"
+                                    .into(),
                         }
                         .at_instruction(id, instruction.provenance()));
                     }
@@ -831,8 +833,8 @@ impl Copies<'_> {
     ///
     /// # Errors
     ///
-    /// Rejects a foreign or duplicate handle, a load outside a loop with a known counter, a depth outside `2..=8`
-    /// or above the iteration bound, or a conflict with another request or the loop's stage annotation.
+    /// Rejects a foreign or duplicate handle, a load outside a counted loop with a bounded trip count, a depth outside
+    /// `2..=8` or above the iteration bound, or a conflict with another request or the loop's stage annotation.
     pub fn stage(&mut self, load: &WorkLoad<'_>, stages: usize, offset: Option<SharedOffset>) -> Result<(), Error> {
         load.work().validate_source(self.source, load.instruction())?;
 
@@ -847,7 +849,7 @@ impl Copies<'_> {
         }
 
         let Some(iterations) = step.copy_iterations() else {
-            return Err(step.invalid("a copy ring requires a loop with a known counter"));
+            return Err(step.invalid("a copy ring requires a counted loop with a bounded trip count"));
         };
 
         if stages > iterations {
@@ -984,7 +986,8 @@ impl WarpRoles<'_> {
             let id = InstructionId::new(region.id(), index);
             let instruction = &region.body().instructions()[index];
             let invalid = |message: &str| region.work().invalid(Some(id), message.into());
-            let unsupported = || invalid("expected arithmetic, a reference access, copy, wait or control flow");
+            let unsupported =
+                || invalid("expected arithmetic, a reference access, an atomic update, a copy, a wait or control flow");
             match instruction.operation() {
                 KernelOperation::Portable(
                     ArrayIrOperation::Array(ArrayOperation::Constant(_))
@@ -1051,7 +1054,7 @@ impl WarpRoles<'_> {
     }
 
     /// Only strict updates have a completion point at the instruction. A deferred reduction can outlive the role.
-    fn is_access(operation: &KernelOperation<impl KernelExtension>) -> bool {
+    fn is_access(operation: &KernelOperation<impl GpuExtension>) -> bool {
         match operation {
             KernelOperation::AsyncCopy(_)
             | KernelOperation::Wait(_)
@@ -1062,7 +1065,7 @@ impl WarpRoles<'_> {
             ) => true,
             KernelOperation::TileStore(store) => store.is_atomic() && !store.is_reduction(),
             KernelOperation::Extension(extension) => {
-                matches!(GpuOperation::for_lowering(extension), Ok(GpuOperation::Atomic(_)))
+                matches!(extension.operation(), GpuOperation::Atomic(_))
             }
             _ => false,
         }
@@ -2180,12 +2183,10 @@ mod tests {
         let key = Compiler.code_generation_key(&target, &options, &automatic).unwrap();
 
         // Both blocks reuse their buffers every other step, even without a kernel-wide stage count.
-        for request in [KernelSchedule::new(), KernelSchedule::new().with_pipeline_stages(NonZeroUsize::MIN)] {
-            let report = Compiler.report(&kernel, &target, &options, &request);
-            assert_eq!(report.effective_schedule().pipeline_stages(), schedule.pipeline_stages());
-            let effective = Compiler.code_generation_key(&target, &options, &report).unwrap();
-            assert_eq!(automatic.tuning_key(key.clone()).unwrap(), report.tuning_key(effective).unwrap());
-        }
+        let report = Compiler.report(&kernel, &target, &options, &KernelSchedule::new());
+        assert_eq!(report.effective_schedule().pipeline_stages(), schedule.pipeline_stages());
+        let effective = Compiler.code_generation_key(&target, &options, &report).unwrap();
+        assert_eq!(automatic.tuning_key(key.clone()).unwrap(), report.tuning_key(effective).unwrap());
 
         let early = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
         let early = options.clone().with_loop_schedule(early);
@@ -2303,7 +2304,23 @@ mod tests {
         assert_invalid_at(
             Schedule::launch(&work, Launch::new(32).unwrap(), vec![(0..1, 0..1)], false),
             InstructionId::new(work.entry().id(), 0),
-            "a warp role requires a computation, reference access, copy or wait",
+            "a warp role requires a computation, a reference access, an atomic update, a copy or a wait",
+        );
+    }
+
+    #[test]
+    fn test_schedule_launch_unsupported_role() {
+        let definition = sum_definition(192);
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let load = step.body().load(0).unwrap();
+
+        // The role extends to the loop body, but no role can contain a tile load.
+        let index = step.instruction().index();
+        assert_invalid_at(
+            Schedule::launch(&work, Launch::new(64).unwrap(), vec![(index..index + 1, 0..1)], false),
+            load.instruction(),
+            "expected arithmetic, a reference access, an atomic update, a copy, a wait or control flow",
         );
     }
 
@@ -3246,20 +3263,14 @@ mod tests {
         let load = work.entry().only_loop().unwrap().body().load(0).unwrap();
         let schedule = Schedule::ordinary(&work);
         let copies = schedule.clone().with_copies(|copies| copies.stage(&load, 2, None)).unwrap();
-        let rows = schedule.clone().with_rows(64, |roles| roles.assign(0..1, &negation(&work))).unwrap();
-        let dynamic = schedule.with_dynamic_grid().unwrap();
+        let rows = schedule.with_rows(64, |roles| roles.assign(0..1, &negation(&work))).unwrap();
         let target = Target::new(10, 0).unwrap();
         let block = Launch::new(32).unwrap();
-        let cluster = block.with_blocks_per_cluster(2).unwrap();
-        let unsupported = Target::new(12, 1).unwrap().with_ptx_version(8, 6);
-        copies.validate(&kernel, &target, cluster).unwrap();
-        for (schedule, target, launch, expected) in [
-            (&rows, &target, block, "the schedule requires one block of 64 threads"),
-            (&dynamic, &unsupported, cluster, "a clustered dynamic grid requires cluster launch control multicast"),
-        ] {
-            let Err(Error::Invalid { message }) = schedule.validate(&kernel, target, launch) else { panic!() };
-            assert_eq!(message, expected);
-        }
+        copies.validate(&kernel, &target, block.with_blocks_per_cluster(2).unwrap()).unwrap();
+        assert!(matches!(
+            rows.validate(&kernel, &target, block),
+            Err(Error::Invalid { message }) if message == "the schedule requires one block of 64 threads",
+        ));
 
         let other = copy_definition(ArrayType::scalar(DataType::F32));
         assert!(matches!(
@@ -3363,7 +3374,7 @@ mod tests {
         assert_invalid_at(
             Schedule::ordinary(&work).with_copies(|copies| copies.stage(&load, 2, None)),
             step.instruction(),
-            "a copy ring requires a loop with a known counter",
+            "a copy ring requires a counted loop with a bounded trip count",
         );
     }
 

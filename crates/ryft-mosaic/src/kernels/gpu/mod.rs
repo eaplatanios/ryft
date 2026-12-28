@@ -17,8 +17,9 @@
 //!
 //! Start with [`Options::default`] and [`KernelSchedule::new`]. The [`Target`] describes the device and toolchain.
 //! The compiler infers the block and cluster dimensions from the operations and the work assigned to each warp.
-//! An unconstrained scalar kernel uses one block of 32 threads per program. Portable matrix products use scalar
-//! accumulation unless [`Options::with_mma`] authorizes a different implementation.
+//! An unconstrained pointwise kernel uses one block of 32, 64 or 128 threads per program, depending on the number of
+//! elements in its largest output window. Other scalar kernels use one block of 32 threads. Portable matrix products
+//! use scalar accumulation unless [`Options::with_mma`] authorizes a different implementation.
 //!
 //! With [`Mma::Tmem`], [`LoopSchedule::Auto`] tries the following implementations in order when the work permits them.
 //! Each product schedule starts with two stages unless the loop or the kernel specifies a depth.
@@ -134,8 +135,9 @@
 //! launch](Options::with_launch) requires this _product stream_, and compilation fails with a reason if the kernel does
 //! not qualify. Without a launch or worker constraint, [`LoopSchedule::Auto`] or a schedule that only selects a dynamic
 //! grid replaces a deferred store with a stream for at least 256 programs on compute capability 10.0. The stream must
-//! keep the number of stages and the asynchronous store. This choice rests on measurements of products over ragged
-//! groups. Dense products showed no measurable difference. The kernel must meet these requirements:
+//! keep the number of stages and the asynchronous store. With [`LoopSchedule::Auto`], pinning the launch of that stream
+//! selects the same plan, including its dynamic grid. This choice rests on measurements of products over ragged groups.
+//! Dense products showed no measurable difference. The kernel must meet these requirements:
 //!
 //!   - The kernel issues its products itself, in loops that copy their tiles ahead with [`Options::with_tma`].
 //!     All loops must copy tiles of the same shapes from the same parameters and have the same number of stages.
@@ -168,8 +170,8 @@
 //! own columns of the right matrix. Other products keep the ordinary loads and packing step.
 //!
 //! A [`TmemOperation::Load`] outside of all loops can write its `F32` result directly to a complete output window.
-//! Each thread can first apply a chain of additions and multiplications to its own row in registers. The right
-//! operand of each operation must be the current value itself or a read-only column with one element per row.
+//! Each thread can first apply a chain of additions and multiplications to its own row in registers. The right-hand
+//! side input of each operation must be the current value itself or a read-only column with one element per row.
 //!
 //! If the kernel converts the result to `F16` or `BF16` before writing it, a block of 128 threads or a product stream
 //! can also use TMA for the store. The tile and the output must both have a multiple of 64 columns. The threads must
@@ -228,8 +230,9 @@
 //! output windows, one accumulator of at most 256 columns and a direct conversion to a complete output tile. A second
 //! warpgroup stores that tile from one half of the allocation while the first computes into the other. If a later
 //! group replaces some rows, the store finishes before the first replacement. Pin 128 threads to store immediately.
-//! With no launch or worker constraint, [`LoopSchedule::Auto`] considers a dynamic grid for this overlap starting at
-//! 256 programs. The claim must fit alongside all selected transfers and stages.
+//! With no worker constraint, [`LoopSchedule::Auto`] considers a dynamic grid for this overlap starting at 256 programs
+//! if the launch is unspecified or pinned to 256 threads per block. The claim must fit alongside all selected transfers
+//! and stages.
 //!
 //! A [loop's own stage count](ryft_core::WhileOperation::pipeline_stages) overrides the schedule for that loop
 //! alone. One disables lookahead. Higher counts require every tile load to run ahead. For example, a load indexed
@@ -279,7 +282,7 @@
 //! Two 128-thread blocks can share two projections when a loop updates two sums and reduces a third product into a
 //! global tile. One block computes both projections and publishes their transformed rows to its peer. It can stream the
 //! third product through two reduction buffers while the peer updates both sums in tensor memory. This division of
-//! work can load nonzero initial sums for `BF16` products.
+//! work can load non-zero initial sums for `BF16` products.
 //!
 //! With 448 threads per block, both blocks contribute 64 rows to each product. Both sums must start at zero. Each
 //! cluster owns up to 256 output channels. For 512 channels each cluster repeats the projections over two panels
@@ -304,7 +307,7 @@
 //! allocation created in the body before that iteration ends. If the compiler overlaps the products of a loop, one wait
 //! after the loop replaces the waits of the individual iterations.
 //!
-//! For a counted loop over a nonempty range starting at zero, [`Accumulation::Runtime`] with a scalar predicate
+//! For a counted loop over a non-empty range starting at zero, [`Accumulation::Runtime`] with a scalar predicate
 //! `step > 0` lets the first product initialize the accumulator. Pass the predicate immediately after the destination.
 //!
 //! When the only use of the result is to convert it to `F16` or `BF16` and write a complete, aligned output tile,
@@ -377,7 +380,7 @@ use ryft_mlir::{Context, Error as MlirError, Module};
 use ryft_xla_sys::mlir::dialects::mosaic::gpu::{MOSAIC_GPU_RESOURCE_SCHEMA_VERSION, MOSAIC_GPU_SERDE_VERSION};
 use ryft_xla_sys::{JAX_COMMIT, XLA_COMMIT};
 
-use crate::kernels::gpu::lowering::Plan;
+use crate::kernels::gpu::lowering::{LoweredKernel, Plan};
 use crate::kernels::gpu::scheduling::explicit::ordered;
 use crate::kernels::gpu::synchronization::SynchronizationError;
 
@@ -396,7 +399,7 @@ pub use authoring::{
     trace_event, with_tmem_accumulator,
 };
 pub use native::{NativeBlock, NativeIntrinsic};
-pub use operations::{AtomicOperation, GpuOperation};
+pub use operations::{AtomicOperation, Exchange, GpuExtension, GpuOperation};
 pub use quantization::{
     QuantizationOperation, mxfp8_dequantize, mxfp8_quantize, nvfp4_dequantize, nvfp4_quantize,
     nvfp4_quantize_with_maximum,
@@ -876,15 +879,12 @@ impl Options {
     }
 
     /// Returns the left input index for both explicit and compiler-selected WGMMA products.
-    fn wgmma_lhs_index<Extension: KernelExtension + Into<GpuOperation>>(
-        &self,
-        operation: &KernelOperation<Extension>,
-    ) -> Option<usize> {
+    fn wgmma_lhs_index<Extension: GpuExtension>(&self, operation: &KernelOperation<Extension>) -> Option<usize> {
         match operation {
             KernelOperation::Portable(ArrayIrOperation::Array(
                 ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_),
             )) => (self.mma == Some(Mma::Wgmma)).then_some(0),
-            KernelOperation::Extension(extension) => match GpuOperation::for_lowering(extension).ok()? {
+            KernelOperation::Extension(extension) => match extension.operation() {
                 GpuOperation::Wgmma { accumulate } => Some(usize::from(accumulate)),
                 _ => None,
             },
@@ -1064,9 +1064,7 @@ impl Compiler {
                 Constant = ArrayIrValue<Array>,
                 Operation = KernelOperation<Extension>,
             >,
-        Extension: KernelExtension
-            + Into<GpuOperation>
-            + InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>,
+        Extension: GpuExtension + InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>,
     {
         #[cfg(feature = "xla")]
         if options.peers.is_some() {
@@ -1093,7 +1091,7 @@ impl Compiler {
     ///
     /// Returns an [`Error`](enum@Error) if admission, MLIR construction or synchronization simulation fails.
     #[inline]
-    pub fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
+    pub fn module<'c, 't, Extension: GpuExtension>(
         &self,
         mlir_context: &'c Context<'t>,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -1101,12 +1099,12 @@ impl Compiler {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<Module<'c, 't>, Error> {
-        lowering::module(mlir_context, kernel, target, options, schedule).map(|(module, _, _, _, _)| module)
+        lowering::module(mlir_context, kernel, target, options, schedule).map(LoweredKernel::into_module)
     }
 
     /// Reports the same plan used by admission and emission. A rejected order refers to the submitted
     /// instructions, even when the error was discovered while planning a different execution order.
-    fn report_plan<Extension: KernelExtension + Into<GpuOperation>>(
+    fn report_plan<Extension: GpuExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
         target: &Target,
         options: &Options,
@@ -1134,7 +1132,7 @@ impl Compiler {
                 });
                 launch
                     .map_or_else(
-                        || lowering::validation::ordinary_launch(kernel, options).map(|(launch, _, _)| launch),
+                        || lowering::validation::ordinary_launch(kernel, options).map(|inferred| inferred.launch()),
                         Ok,
                     )
                     .and_then(|launch| target.validate_wgmma(launch, schedule, None))
@@ -1321,7 +1319,7 @@ impl Compiler {
                     effective: "no committed copy group".into(),
                 }),
                 KernelOperation::Extension(extension) => {
-                    let native = GpuOperation::for_lowering(extension).ok()?;
+                    let native = extension.operation();
                     if native == GpuOperation::BlockScaledMatmul {
                         uses_mma = true;
                         return Some(KernelSetting::Applied(plan.as_ref().ok()?.product_description(id)));
@@ -1335,10 +1333,10 @@ impl Compiler {
                     let name = extension.name().into();
                     if plan.as_ref().is_ok_and(|plan| plan.has_product_ring(id.region())) {
                         let effective = match native {
-                            GpuOperation::Tmem(TmemOperation::Commit) => {
+                            GpuOperation::Tmem(access) if access.operation() == TmemOperation::Commit => {
                                 "one commit for each slot of the copy ring and one after the loop"
                             }
-                            GpuOperation::Tmem(TmemOperation::Wait) => {
+                            GpuOperation::Tmem(access) if access.operation() == TmemOperation::Wait => {
                                 "waits before each slot is reused and one wait after the loop"
                             }
                             _ => return Some(KernelSetting::Applied(name)),
@@ -1442,7 +1440,7 @@ impl Compiler {
                             )))
                         )
                         || matches!(rejected, Some(KernelOperation::Extension(extension))
-                            if matches!(GpuOperation::for_lowering(extension), Ok(GpuOperation::BlockScaledMatmul)))
+                            if extension.operation() == GpuOperation::BlockScaledMatmul)
                         || uses_mma && matches!(error, Error::SharedMemory { .. }) =>
                 {
                     KernelSetting::Rejected { requested: name.into(), reason: error.to_string() }
@@ -1579,7 +1577,7 @@ impl KernelCompilerConfiguration for Compiler {
     }
 }
 
-impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> for Compiler {
+impl<Extension: GpuExtension> KernelCompiler<Extension> for Compiler {
     type Output = CompiledKernel;
 
     fn report(
@@ -1637,20 +1635,19 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         let mlir_context = Context::new();
 
         // Building the module checks admission before emitting MLIR and reuses the validated plan.
-        let (module, buffer_types, parameter_slots, shared_memory_bytes, launch) =
-            lowering::module(&mlir_context, kernel, target, options, schedule)?;
+        let lowered = lowering::module(&mlir_context, kernel, target, options, schedule)?;
 
-        let bytes = lowering::serialize(&module)?;
+        let bytes = lowering::serialize(lowered.module())?;
         Ok(CompiledKernel {
             hash: Sha256::digest(&bytes).into(),
             #[cfg(feature = "xla")]
             source_hash: source_hash(kernel).map_err(Error::from)?,
             module: bytes,
             target: target.clone(),
-            launch,
-            buffer_types,
-            parameter_slots,
-            shared_memory_bytes,
+            launch: lowered.launch(),
+            buffer_types: lowered.buffer_types().to_vec(),
+            parameter_slots: lowered.parameter_slots().to_vec(),
+            shared_memory_bytes: lowered.shared_memory_bytes(),
             #[cfg(feature = "xla")]
             peers: options.peers.clone(),
         })
@@ -1724,7 +1721,7 @@ pub(crate) const DEFAULT_SHARED_MEMORY_BYTES: usize = 48 * 1024;
 
 /// Version of the Mosaic GPU compiler configuration key.
 /// The lowering and analysis digests distinguish development builds that use the same schema.
-const COMPILER_SCHEMA_VERSION: u32 = 2;
+const COMPILER_SCHEMA_VERSION: u32 = 1;
 
 /// Hexadecimal SHA-256 digest of the production Rust tokens in this Mosaic GPU compiler.
 const LOWERING_SHA256: &str = sources_sha256!(
@@ -1734,6 +1731,7 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("authoring/explicit.rs"),
     include_str!("authoring/matrices.rs"),
     include_str!("lowering/mod.rs"),
+    include_str!("lowering/allocations.rs"),
     include_str!("lowering/arrays.rs"),
     include_str!("lowering/dimensions.rs"),
     include_str!("lowering/dual/mod.rs"),
@@ -1816,7 +1814,7 @@ fn source_hash<Extension: KernelExtension>(kernel: &VerifiedKernel<'_, Extension
 
 /// Bounds pipeline and copy depth by the largest number of groups that can be outstanding in this kernel. Returns
 /// the effective kernel-wide WGMMA group limit separately because a deeper copy ring can hide a change in waits.
-fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
+fn effective_schedule<Extension: GpuExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     options: &Options,
     schedule: &KernelSchedule,
@@ -1961,8 +1959,6 @@ fn issues_copy_group<Extension: KernelExtension>(kernel: &VerifiedKernel<'_, Ext
 pub(crate) mod tests {
     use std::collections::HashMap;
     use std::fmt::Debug;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[cfg(feature = "xla")]
     use std::path::PathBuf;
@@ -1970,15 +1966,14 @@ pub(crate) mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, ArrayIrOperation, ArrayOperation, ArrayReferenceTransform, Compare, Context as CoreContext,
-        ConvertElementType, DataType, DimensionBounds, DimensionFromScalarOperation, DimensionVariable, DotOperation,
-        Instruction, LogAddExpOperation, Memory, Mul, Program, ReferenceAccessDescriptor, ReferenceAccessOperation,
-        ReferenceRead, ReferenceWrite, Region, RegionId, RegionInterface, bf16,
+        Add, ArrayIrOperation, ArrayOperation, Compare, Context as CoreContext, ConvertElementType, DataType,
+        DimensionBounds, DimensionFromScalarOperation, DimensionVariable, DotOperation, Instruction,
+        LogAddExpOperation, Memory, Mul, Program, ReferenceRead, ReferenceWrite, Region, RegionId, bf16,
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
-        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition,
-        KernelExtensionMemorySemantics, KernelParameter, KernelParameterAccess, MappingExpression, ParameterWindow,
+        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter,
+        KernelParameterAccess, MappingExpression, ParameterWindow,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_version;
@@ -2266,7 +2261,9 @@ pub(crate) mod tests {
 
         KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context();
-            let tmem = |operation, inputs: &[_]| context.bind(Extension(Tmem(operation)), vec![], inputs);
+            let tmem = |operation: TmemOperation, inputs: &[_]| {
+                context.bind(Extension(Tmem(operation.into())), vec![], inputs)
+            };
             let complete = |token: &[_]| {
                 tmem(TmemOperation::Commit, token)?;
                 tmem(TmemOperation::Wait, token)
@@ -2313,7 +2310,9 @@ pub(crate) mod tests {
             let pending = if operation.accumulation() == Some(Accumulation::Runtime) {
                 values = context.for_loop(0..2, None, values, |step, mut inputs| {
                     let context = step.context();
-                    let bind = |operation, inputs: &[_]| context.bind(Extension(Tmem(operation)), vec![], inputs);
+                    let bind = |operation: TmemOperation, inputs: &[_]| {
+                        context.bind(Extension(Tmem(operation.into())), vec![], inputs)
+                    };
                     inputs.push(step.greater_than(&context.scalar::<i64>(0)?)?);
                     let token = bind(operation, &inputs)?;
                     bind(TmemOperation::Commit, &token)?;
@@ -2409,8 +2408,8 @@ pub(crate) mod tests {
 
         KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context();
-            let bind = |operation, inputs: &[_]| {
-                context.bind(KernelOperation::Extension(GpuOperation::Tmem(operation)), vec![], inputs)
+            let bind = |operation: TmemOperation, inputs: &[_]| {
+                context.bind(KernelOperation::Extension(GpuOperation::Tmem(operation.into())), vec![], inputs)
             };
             // Allocate the wider of the two tiles first. The sum is wider than the metadata but narrower than
             // the scales.
@@ -2424,15 +2423,12 @@ pub(crate) mod tests {
             bind(TmemOperation::Commit, &token)?;
             bind(TmemOperation::Wait, &token)?;
 
-            let mut inputs = vec![references[0].read()?, references[1].read()?, tile.clone()];
-            if product.operation().block_scaled() {
-                inputs.push(tile.clone());
-            }
-            inputs.push(sum[0].clone());
-            if let Some(index) = index {
-                inputs.push(context.lift(ArrayIrValue::Array(Array::scalar(index)?))?);
-            }
-            let token = context.bind(KernelOperation::Extension(GpuOperation::TmemAccess(product)), vec![], &inputs)?;
+            let left = MatrixRef::new(&references[0])?;
+            let right = MatrixRef::new(&references[1])?;
+            let scales = product.operation().block_scaled().then_some([tile, tile]);
+            let index = index.map(|index| context.lift(ArrayIrValue::Array(Array::scalar(index)?))).transpose()?;
+            let indices = index.iter().collect::<Vec<_>>();
+            let token = [product.issue(&left, &right, scales, sparse.then_some(tile), &sum[0], None, &indices)?];
             bind(TmemOperation::Commit, &token)?;
             bind(TmemOperation::Wait, &token)?;
 
@@ -2907,7 +2903,7 @@ pub(crate) mod tests {
         assert_eq!(
             String::from_utf8(key).unwrap(),
             format!(
-                "Mosaic GPU 2; lowering {LOWERING_SHA256}; analysis {KERNEL_ANALYSIS_SHA256}; xla {XLA_COMMIT}; \
+                "Mosaic GPU 1; lowering {LOWERING_SHA256}; analysis {KERNEL_ANALYSIS_SHA256}; xla {XLA_COMMIT}; \
                  jax {JAX_COMMIT}; serde {MOSAIC_GPU_SERDE_VERSION}; resource {MOSAIC_GPU_RESOURCE_SCHEMA_VERSION}; \
                  Target {{ compute_capability: (9, 0), ptx_version: None, maximum_shared_memory_bytes: 49152 }}; \
                  Options {{ maximum_instructions: 16384, tma: false, mma: None, approximate_exp: false, \
@@ -3165,7 +3161,7 @@ pub(crate) mod tests {
         // The keys omit the budget, so only the setting of the store distinguishes them.
         let entry = definition.body().entry_region_ref();
         let load = entry.instructions().iter().position(|instruction| {
-            matches!(instruction.operation(), KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Load)))
+            instruction.operation() == &KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Load.into()))
         });
         let name = format!("product_store[{},{}]", entry.id().index(), load.unwrap());
         let mut settings = streamed.0;
@@ -3905,7 +3901,8 @@ pub(crate) mod tests {
         assert!(matches!(
             Compiler.compile(&kernel, &target, &required, &schedule),
             Err(KernelCompilationError::Unsupported { requested, location: Some(_), .. })
-                if requested == "cannot apply `Products(SingleBlock)` (a read-write parameter can change a staged input)",
+                if requested
+                    == "cannot apply `Products(SingleBlock)` (a read-write parameter can change a staged input)",
         ));
     }
 
@@ -4016,127 +4013,6 @@ pub(crate) mod tests {
             Compiler.admit(&copy.verify().unwrap(), &older, &options, &schedule),
             Err(KernelCompilationError::Compiler(Error::Invalid { message })) if message == reason,
         ));
-    }
-
-    #[test]
-    fn test_compiler_admit_foreign_extension() {
-        // Verification sees a scalar constant. Conversion would change both its signature and its operation.
-        #[derive(Clone, Debug)]
-        struct Foreign(Arc<AtomicUsize>);
-
-        impl CoreOperation for Foreign {
-            type Type = ArrayIrType;
-
-            fn name(&self) -> &'static str {
-                "foreign"
-            }
-
-            fn infer_output_types(
-                &self,
-                input_types: &[ArrayIrType],
-                region_interfaces: &[RegionInterface<ArrayIrType>],
-            ) -> Result<Vec<ArrayIrType>, TypeError> {
-                assert!(input_types.is_empty() && region_interfaces.is_empty());
-                Ok(vec![ArrayType::scalar(DataType::F32).into()])
-            }
-        }
-
-        impl ReferenceAccessOperation for Foreign {
-            type Transform = ArrayReferenceTransform;
-
-            fn base_input_count(&self) -> usize {
-                0
-            }
-
-            fn reference_access_descriptor(
-                &self,
-                input_index: usize,
-            ) -> Option<ReferenceAccessDescriptor<'_, Self::Transform>> {
-                let _ = input_index;
-                None
-            }
-
-            fn with_reference_access_transforms(
-                &self,
-                input_index: usize,
-                transforms: Vec<Self::Transform>,
-            ) -> Result<Self, ProgramError> {
-                let _ = (input_index, transforms);
-                unreachable!()
-            }
-        }
-
-        impl KernelExtension for Foreign {
-            fn semantic_key(
-                &self,
-                identity: &mut dyn FnMut(&DimensionVariable) -> usize,
-            ) -> Result<Vec<u8>, TypeError> {
-                let _ = identity;
-                Ok(b"test.foreign.v1".to_vec())
-            }
-
-            fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
-                Ok(KernelExtensionMemorySemantics::Synchronous)
-            }
-        }
-
-        impl From<Foreign> for GpuOperation {
-            fn from(operation: Foreign) -> Self {
-                match operation.0.fetch_add(1, Ordering::Relaxed) {
-                    0 => Self::Nvfp4 { tensor_scale: false },
-                    _ => Self::WarpMma,
-                }
-            }
-        }
-
-        let conversions = Arc::new(AtomicUsize::new(0));
-        let output = (ArrayType::scalar(DataType::F32), KernelParameterAccess::WriteOnly, ParameterWindow::WholeArray);
-        let call = KernelCallOperation::from_windows(Grid::empty(), vec![output], vec![]).unwrap();
-        let definition = KernelDefinition::trace(call, |(references, _)| {
-            let operation = KernelOperation::Extension(Foreign(conversions.clone()));
-            let value = references[0].context().bind(operation, vec![], &[])?;
-            references[0].write(&value[0])
-        })
-        .unwrap();
-        let kernel = definition.verify().unwrap();
-        let target = Target::new(12, 1).unwrap();
-        let options = Options::default();
-        let schedule = KernelSchedule::new();
-
-        let reason = "kernel extensions must be verified as `GpuOperation`";
-        assert!(matches!(
-            Compiler.admit(&kernel, &target, &options, &schedule),
-            Err(KernelCompilationError::Unsupported { operation: "foreign", requested, location: Some(location), .. })
-                if requested == reason && location.instruction().index() == 0,
-        ));
-
-        let message = format!("Mosaic GPU cannot lower `foreign`: {reason}");
-        let report = Compiler.report(&kernel, &target, &options, &schedule);
-        assert_eq!(
-            report.settings()["instruction[0]"],
-            KernelSetting::Rejected { requested: "foreign".into(), reason: message.clone() },
-        );
-        assert!(matches!(
-            LoopWork::new(&kernel),
-            Err(Error::Program(ProgramError::UnsupportedOperation { message: error })) if error == message,
-        ));
-        assert_eq!(conversions.load(Ordering::Relaxed), 0);
-
-        // Mapping the extension before constructing a definition must also check the new operation's signature.
-        let body = definition
-            .body()
-            .map_operations(|operation| {
-                operation.clone().map_extension(|_| Ok(GpuOperation::Nvfp4 { tensor_scale: false }))
-            })
-            .unwrap();
-        let mapped = KernelDefinition::new(definition.operation().clone(), body).unwrap();
-        assert_eq!(
-            mapped.verify().unwrap_err(),
-            KernelInitializationError::InvalidExtension {
-                instruction: InstructionId::new(mapped.body().entry_region_ref().id(), 0),
-                message: "`mosaic_gpu.nvfp4` expects 5 inputs but got 0".to_owned(),
-            },
-        );
     }
 
     #[test]

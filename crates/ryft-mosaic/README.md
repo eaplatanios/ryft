@@ -217,9 +217,10 @@ the same `F32` shape `[M, N]`. The row count is 64, 128 or 256 and `K` is a posi
 elements and 8 for `F32`. The number of columns `N` is a multiple of 8 up to 256, or exactly 512 in one block. `I8`
 elements and `M = 64` each double this divisor. Two blocks need a multiple of 32 columns. Two signed `I8` matrices
 produce an `I32` sum that wraps on overflow. Only compute capabilities 10.0, 10.1 and 11.0 support these integer
-products. Each block handles 64 or 128 rows, so 128 rows can run in one block or two. For these explicit operations
-a two-block cluster uses 128 threads per block, or 192 in a [product stream](#asynchronous-copies-and-synchronization).
-The GB10 at compute capability 12.1 rejects this protocol.
+products. Each block handles 64 or 128 rows, so 128 rows can run in one block or two. For these explicit operations a
+two-block cluster uses 128 threads per block, 256 when a second warpgroup stores the preceding result, or 192 in a
+[product stream](#asynchronous-copies-and-synchronization). The compiler selects a stream by itself only on compute
+capability 10.0. The GB10 at compute capability 12.1 rejects this protocol.
 
 The hardware multiplies `F32` matrices in its `TF32` format, which keeps 10 of the 23 mantissa bits of each element. For
 example, `1.0 + 2⁻¹¹` counts as `1.0`. The sum still has the precision of `F32`, but each instruction rounds it toward
@@ -235,11 +236,11 @@ A call to `tmem_matmul` inside a loop creates a fresh accumulator each iteration
 the same reference in the same slot each time. Commit and wait for each product in the body, then load the result and
 release the allocation after the loop. If the loop runs zero times, the load returns the initial sum.
 
-For a known nonempty range starting at zero, the first product can initialize the sum. Set `accumulate` to
-`Accumulation::Runtime` and pass `step > 0` as a scalar Boolean after the destination. Step zero replaces the sum,
-and later steps add to it. For eligible dense products, the compiler recognizes this comparison and can overlap
-copies and products just as it can when the first product precedes the loop. Other predicates can restart the
-sum, so each product completes in order.
+For a known non-empty range starting at zero, the first product can initialize the sum. Set `accumulate` to
+`Accumulation::Runtime` and pass `step > 0` as a scalar Boolean after the destination. Step zero replaces the sum, and
+later steps add to it. For eligible dense products, the compiler recognizes this comparison and can overlap copies and
+products just as it can when the first product precedes the loop. Other predicates can restart the sum, so each product
+completes in order.
 
 To store one result while the next product runs, allocate two accumulators and alternate between them. After you commit
 a product into the second one, load the first one, write the result and then wait. A load of the accumulator that the
@@ -254,11 +255,11 @@ always needs 128 rows per block and a multiple of 16 bytes per row, up to 2,048.
 allocation order, scale placement and the rules governing two-block clusters.
 
 To read the second half of a 128-column accumulator with 128 rows per block, use
-`TmemOperation::Load.with_slice(0, TmemSlice::new(64, 64)?)?`. Bind the resulting `GpuOperation::TmemAccess` to the
-original reference. To choose the half at runtime, use `TmemSlice::new(0, 64)?.with_index(64, 2)?` and append a
-scalar `U32` index, e.g., the low bit of a loop counter. The compiler must prove the index is uniform and below two.
-You can read one initialized half while a write to the other is pending. Wait for all pending operations before
-releasing the original allocation.
+`TmemOperation::Load.with_slice(0, TmemSlice::new(64, 64)?)?`. Pass the resulting `TmemAccess` to `GpuOperation::Tmem`
+and bind it to the original reference. For a sliced product, call `TmemAccess::issue` instead. To choose the half at
+runtime, use `TmemSlice::new(0, 64)?.with_index(64, 2)?` and append a scalar `U32` index, e.g., the low bit of a loop
+counter. The compiler must prove the index is uniform and below two. You can read one initialized half while a write to
+the other is pending. Wait for all pending operations before releasing the original allocation.
 
 On compute capability 10.7, `TmemOperation::Allocate` can reserve 544 or 576 columns for an accumulator with 128 rows
 per block. This allocation occupies all tensor memory while live. Use slices for individual products and release the
@@ -271,14 +272,13 @@ Sparse metadata does not support loads. `LoadReduce` also returns the minimum or
 `MmaBlockScaled` multiplies any pair of `F8E4M3FN` and `F8E5M2` matrices with an `F8E8M0FNU` scale per 32 elements.
 `MmaNvfp4` multiplies packed `E2M1` matrices, stored as `U8` pairs, with signed `F8E4M3FN` scales per 16 elements or
 `F8E8M0FNU` scales per 16 or 32 elements. On compute capability 10.7, `MmaNvfp4` also accepts signed `F8E4M3FN` and
-unsigned `F8E5M3FNU` scales per 16 or 32 elements. The corresponding sparse operation, `MmaSparseBlockScaled`, uses
-32 or 64 elements per scale before compression. Both matrices must use the same scale type and block size.
+unsigned `F8E5M3FNU` scales per 16 or 32 elements. The corresponding sparse operation, `MmaSparseBlockScaled`, uses 32
+or 64 elements per scale before compression. Both matrices must use the same scale type and block size.
 
-For both dense products, `N` is a multiple of 8 up to 256, or of 32 in two blocks. With `left_in_tmem`, both read
-the left matrix from an `AllocateInput` reference, which holds packed pairs as `U8`.
-`MmaNvfp4` then ignores the signs of `F8E4M3FN` scales for that matrix, so apply them to its elements before you store
-it. `tmem_scaled_matmul` supports only `F8E4M3FN` elements with `F8E8M0FNU` scales and packed elements with `F8E4M3FN`
-scales.
+For both dense products, `N` is a multiple of 8 up to 256, or of 32 in two blocks. With `left_in_tmem`, both read the
+left matrix from an `AllocateInput` reference, which holds packed pairs as `U8`. `MmaNvfp4` then ignores the signs of
+`F8E4M3FN` scales for that matrix, so apply them to its elements before you store it. `tmem_scaled_matmul` supports only
+`F8E4M3FN` elements with `F8E8M0FNU` scales and packed elements with `F8E4M3FN` scales.
 
 The right scales of `MmaBlockScaled`, `MmaNvfp4` and `MmaSparseBlockScaled` can have 128 or 256 rows for a product with
 fewer output columns, which ignores the other rows. Products of different widths can thus share one copy of the scales.
@@ -290,10 +290,10 @@ allocation or also using it for right scales keeps the ordinary layout.
 
 ## Running a Kernel on CUDA
 
-On Linux with a supported NVIDIA GPU, run `cargo add ryft --features mosaic,cuda-13`. Put this example in
-`src/main.rs` and run `cargo run`. For CUDA 12, use `mosaic,cuda-12`. Compute capability 10.1 requires the pinned
-CUDA 12.9 runtime. Compute capabilities 10.7 and 11.0 require CUDA 13.4. See the
-[native runtime requirements][xla-sys-mosaic] for the supported plugins.
+On Linux with a supported NVIDIA GPU, run `cargo add ryft --features mosaic,cuda-13`. Put this example in `src/main.rs`
+and run `cargo run`. For CUDA 12, use `mosaic,cuda-12`. Compute capability 10.1 requires the pinned CUDA 12.9 runtime.
+Compute capabilities 10.7 and 11.0 require CUDA 13.4. See the [native runtime requirements][xla-sys-mosaic] for the
+supported plugins.
 
 The kernel squares 1,003 samples in tiles of 256. Three full tiles cover 768 samples, leaving 235 for the fourth.
 The load pads the remaining 21 positions with zeros and the masked store writes only the valid results.
@@ -365,8 +365,8 @@ views. The example rejects partial overlap and tensors that require gradients.
 
 Build the shared library from the repository root on Linux. Set `PJRT_PLUGIN_CUDA_13_LIB` to the CUDA 13 PJRT plugin and
 expose one compatible device with `CUDA_VISIBLE_DEVICES`. Run the tests in a CUDA-enabled PyTorch environment. PyTorch
-and the plugin share one CUDA runtime in this process. Check that PyTorch loads the version pinned by the plugin
-(CUDA 13.4) before importing the library.
+and the plugin share one CUDA runtime in this process. Check that PyTorch loads the version pinned by the plugin (CUDA
+13.4) before importing the library.
 
 ```shell
 cargo build --release -p ryft-mosaic --features xla,ryft-pjrt/cuda-13 --example ryft_torch
@@ -384,7 +384,9 @@ functions persist across calls. The borrowed buffers live only for the duration 
 Use the device profiler to measure launches and transfers. To locate a delay inside a single-block program, place
 [`trace_event`][authoring] calls around the work. Give each program its own in-bounds, read-write `U64` window with one
 count followed by pairs of event IDs and device timestamps. Initialize the count to zero. A count of one past capacity
-signals that the window filled and later events were lost.
+signals that the window filled and later events were lost. The compiler accepts markers only in an ordinary schedule
+with one block per cluster and without pipelined loops or peer transfers. That schedule can use a dynamic grid but
+cannot make other explicit choices.
 
 Each marker synchronizes the block. Wait for any asynchronous operations whose completion you want to measure before
 emitting the second marker. Remove both markers and the extra parameter for the final timing run.
@@ -407,9 +409,9 @@ peer outputs to its successor, wrapping at the ends. A single block can run sign
 after the kernel body and at each `ExplicitKernel::exchange`. For a grid of independent blocks, run the body first
 without exchange points. The last block to finish performs the remaining steps for its device.
 
-For example, a collective matrix product can send its left operand to the next device while multiplying by the local
-right operand. Write the tile into a peer output and call `kernel.exchange(&[tile], &[tile])?` once. Each rank signals
-its successor and waits for its predecessor. The second product then reads the incoming tile directly from local memory.
+For example, a collective matrix product can send its left input to the next device while multiplying by the local right
+input. Write the tile into a peer output and call `kernel.exchange(&[tile], &[tile])?` once. Each rank signals its
+successor and waits for its predecessor. The second product then reads the incoming tile directly from local memory.
 This uses one output buffer per device. The verifier rules out further writes to that buffer and any transfer step
 involving it.
 
@@ -421,9 +423,9 @@ Floating-point reductions retain mesh order. To move data with XLA collectives i
 ## Compiling for Mosaic GPU
 
 The GPU compiler normally maps each parallel grid point to a block or a pair of blocks and traverses sequential grid
-axes within it. Use `Launch::new(128)?.with_blocks_per_cluster(6)?` to group three independent pairs. Blocks 0 and 1
-run the first program, 2 and 3 the second, and 4 and 5 the third. Each pair can finish at its own pace. Idle pairs
-in the last cluster still join the cluster at startup, at work claims with a dynamic grid and at shutdown.
+axes within it. Use `Launch::new(128)?.with_blocks_per_cluster(6)?` to group three independent pairs. Blocks 0 and 1 run
+the first program, 2 and 3 the second, and 4 and 5 the third. Each pair can finish at its own pace. Idle pairs in the
+last cluster still join the cluster at startup, at work claims with a dynamic grid and at shutdown.
 
 ### Accumulating Into Global Tiles
 
@@ -467,8 +469,8 @@ elements.
 
 ### Selecting Warp Matrix Products
 
-Use `Options::default().with_mma(Mma::Warp)` for an ordinary `BF16` matrix product with `F32` accumulation. Choose
-a whole number of warps per block, a positive multiple of 16 for the contraction and a positive multiple of 8 for the
+Use `Options::default().with_mma(Mma::Warp)` for an ordinary `BF16` matrix product with `F32` accumulation. Choose a
+whole number of warps per block, a positive multiple of 16 for the contraction and a positive multiple of 8 for the
 column count. Each warp reads its inputs into registers without reserving shared packing buffers. For 1 through 15 rows,
 the warp repeats input rows to fill its 16-row fragment and writes only the requested rows. Larger products and explicit
 `WarpMma` operations require complete 16-row fragments. A product consumed only by an adjacent addition can write the
@@ -577,8 +579,8 @@ The report includes the number of blocks per logical program.
 
 ### Choosing a Loop Schedule
 
-Start with `Options::default()` and `KernelSchedule::new()`. The compiler selects a launch without timing the kernel
-A portable dot uses scalar accumulation by default. To allow tensor memory and its native rounding, select
+Start with `Options::default()` and `KernelSchedule::new()`. The compiler selects a launch without timing the kernel. A
+portable dot uses scalar accumulation by default. To allow tensor memory and its native rounding, select
 `options.with_mma(Mma::Tmem)`. This leaves approximate exponentials disabled. Product pipelines can use TMA internally
 even if you leave explicit asynchronous copies on their default path.
 
@@ -593,16 +595,16 @@ threads per block.
 | `SingleBlock`   | 1 × 192    | One block overlaps copies, row operations and products.     |
 | `Ordinary`      | Varies     | Keep local matrix instruction selection and copy pipelines. |
 
-The loop's own stage count overrides `KernelSchedule::with_pipeline_stages`.
-With neither hint, the three product schedules start with two stages. Ordinary tile loads start with one.
-An [explicit tensor memory product with TMA](#asynchronous-copies-and-synchronization) can use up to six under `Auto`.
-The compiler can try another implementation if a layout exceeds the target limit or the caller's tighter scratch budget.
-Invalid requests and failed synchronization proofs stop compilation.
+The loop's own stage count overrides `KernelSchedule::with_pipeline_stages`. With neither hint, the three product
+schedules start with two stages. Ordinary tile loads start with one. An [explicit tensor memory product with
+TMA](#asynchronous-copies-and-synchronization) can use up to six under `Auto`. The compiler can try another
+implementation if a layout exceeds the target limit or the caller's tighter scratch budget. Invalid requests and failed
+synchronization proofs stop compilation.
 
 For a pointwise kernel, `Auto` uses the largest output window of one program to choose one, two or four warps. For
-example, doubling the number of rows in a grid does not change the launch width if each row still has 128 elements.
-Each thread can evaluate its own element from immutable inputs to a separate output. Reused expressions and the source
-of a bulk store can still need shared memory.
+example, doubling the number of rows in a grid does not change the launch width if each row still has 128 elements. Each
+thread can evaluate its own element from immutable inputs to a separate output. Reused expressions and the source of a
+bulk store can still need shared memory.
 
 With compute capability 10.7 and declared PTX 9.4, an explicit product loop with two stages can start the next left
 transfer as soon as the tensor cores finish reading that input. The right transfer still waits for the product to
@@ -639,8 +641,8 @@ staging the tile in shared memory, use `with_prefetch`.
 
 The choices of an ordinary schedule combine in any order. For example, a schedule can stage two loads with
 `with_copies`, assign rows to warps with `with_rows` and distribute the grid with `with_dynamic_grid`.
-`Schedule::single_block`, `Schedule::whole_products` and `Schedule::split_products` build product schedules,
-which assign their own warps and copies and reject these choices.
+`Schedule::single_block`, `Schedule::whole_products` and `Schedule::split_products` build product schedules, which
+assign their own warps and copies and reject these choices.
 
 Pass the finished schedule to `Options::with_loop_schedule`. A Rust function over the verified kernel can make this
 choice directly, or you can pass it to `KernelDefinition::scheduled`, which returns the definition and the choice
@@ -662,13 +664,13 @@ They assemble both two-block schedules from setup through the final drain. `Whol
 
 With `WholeProducts` the blocks issue independent products. The peer owns both running sums. Use
 `WholeProductBlocks::stage_at` to stage an update's input tile at 64 or 128 KiB in the peer's shared memory. Use
-`WholeProductBlocks::update_at` to pin a sum to a multiple of its width in the peer's 512 tensor memory columns.
-The same columns hold the initial value, every update and the final result. Changing the issue order alone leaves
-the sums in place.
+`WholeProductBlocks::update_at` to pin a sum to a multiple of its width in the peer's 512 tensor memory columns. The
+same columns hold the initial value, every update and the final result. Changing the issue order alone leaves the sums
+in place.
 
 With `SplitProducts`, `SplitProductOrder` describes how the four roles interact. Its `Issue` step runs the products,
-waits and commits of `MatrixOrder`. The two blocks run each role concurrently. For example, the copy warp can stage
-a new tile as soon as the matrix warp releases its slot.
+waits and commits of `MatrixOrder`. The two blocks run each role concurrently. For example, the copy warp can stage a
+new tile as soon as the matrix warp releases its slot.
 
 ```text
   copy warp          stage inputs ──────────────────────────┐
@@ -726,12 +728,12 @@ columns at a time and keeps intermediate values in registers. Only the last oper
 
 To specify warp assignments while defining a kernel, pass a `Launch` as the second argument to `ExplicitKernel::trace`
 and wrap the work in `kernel.warps(range, || ...)`. The trace returns the definition and an ordinary schedule bound to
-that launch, even if all warps do the same work. A conflicting `Options::with_launch` fails admission. Add other
-choices to the schedule with the same `with_*` methods.
+that launch, even if all warps do the same work. A conflicting `Options::with_launch` fails admission. Add other choices
+to the schedule with the same `with_*` methods.
 
-A role can contain reductions, branches and bounded loops. Every warp evaluates the same predicates. To use a
-warp index in a computation, call `kernel.warp_map(1..3, |indices| ...)`. The two selected warps each produce a
-row of the `U32[2, 32]` array. Warp 1 fills its row with zeros and warp 2 fills its row with ones.
+A role can contain reductions, branches and bounded loops. Every warp evaluates the same predicates. To use a warp index
+in a computation, call `kernel.warp_map(1..3, |indices| ...)`. The two selected warps each produce a row of the
+`U32[2, 32]` array. Warp 1 fills its row with zeros and warp 2 fills its row with ones.
 
 The selected warps divide reference accesses, atomic tile additions and elementwise atomic updates among themselves.
 Their first thread issues scalar atomic additions. The entire block joins after each access. Keep deferred reductions
@@ -824,11 +826,11 @@ Neighboring strips run in opposite directions. A tensor memory product can store
 follows the same order. For convolutions, `KernelContextExtension::image_windows` selects a row of channels from a
 padded image window using tile loads.
 
-`TmemOperation::MmaSparse` multiplies a compressed matrix by a dense matrix. The inputs can both use `F16` or `BF16`,
-or each use either `F8E4M3FN` or `F8E5M2`. Compute capabilities 10.0, 10.1 and 11.0 also support two `I8` inputs.
-Each group of four elements in the left input retains two values. Their positions determine which rows of the right
-input to read. For instance, selectors `(0, 2)` retain the first and third rows of each group, even when one retained
-value is zero. Omitted rows contribute nothing, including when they contain NaNs.
+`TmemOperation::MmaSparse` multiplies a compressed matrix by a dense matrix. The inputs can both use `F16` or `BF16`, or
+each use either `F8E4M3FN` or `F8E5M2`. Compute capabilities 10.0, 10.1 and 11.0 also support two `I8` inputs. Each
+group of four elements in the left input retains two values. Their positions determine which rows of the right input to
+read. For instance, selectors `(0, 2)` retain the first and third rows of each group, even when one retained value is
+zero. Omitted rows contribute nothing, including when they contain NaNs.
 
 ```text
 values       [M, K / 2] ──────────────────────────┐
@@ -839,10 +841,10 @@ right input  [K, N] ────────────────────
 Use `M = 128` for one block and `M = 256` for two cooperating blocks. A whole metadata allocation needs a positive
 multiple of 128 contraction positions. For `K = 64`, for example, use a slice of a larger allocation. The output width
 `N` can be any multiple of 16 up to 256, where two blocks have the same additional requirements as in `tmem_matmul`.
-Pack two pairs of positions per byte. For a whole allocation, use `format_tmem_sparse_metadata` to arrange the bytes
-for `CopySparseMetadata` and `AllocateSparseMetadata { rows: M, contraction: K }` to reserve the destination. The copy
-replaces equal or decreasing pairs with `(0, 1)`. With `left_in_tmem`, `MmaSparse` reads the retained values from
-an `AllocateInput` reference of shape `[M, K / 2]` instead.
+Pack two pairs of positions per byte. For a whole allocation, use `format_tmem_sparse_metadata` to arrange the bytes for
+`CopySparseMetadata` and `AllocateSparseMetadata { rows: M, contraction: K }` to reserve the destination. The copy
+replaces equal or decreasing pairs with `(0, 1)`. With `left_in_tmem`, `MmaSparse` reads the retained values from an
+`AllocateInput` reference of shape `[M, K / 2]` instead.
 
 For FP8 inputs, `MmaSparseBlockScaled` also takes `F8E8M0FNU` scale matrices of shapes `[M, K / 64]` and `[N, K / 64]`.
 Each scale covers 32 retained values on the left or 64 dense values on the right. The same operation multiplies packed
@@ -855,11 +857,11 @@ selectors per byte, starting with the low bits.
 | 10.0, 10.1, 10.3, 11.0 | 4:8      | `K / 2`   | `K / 16`      | One of four adjacent pairs         |
 | 10.7                   | 2:4      | `K`       | `K / 8`       | One of four individual elements    |
 
-For example, selectors `(0, 2)` retain elements 0, 1, 4 and 5 of eight in the first format, or elements 0 and 2 of
-four in the second. Align the start, width and stride of each metadata slice to 64 positions for 4:8 and 128 for
-2:4. Use the scale types of `MmaNvfp4` with twice as many logical elements per scale. These products cannot read
-their left matrix from tensor memory. Commit and wait for each copy before issuing the product. Keep the metadata,
-scales and accumulator alive until the product's wait.
+For example, selectors `(0, 2)` retain elements 0, 1, 4 and 5 of eight in the first format, or elements 0 and 2 of four
+in the second. Align the start, width and stride of each metadata slice to 64 positions for 4:8 and 128 for 2:4. Use the
+scale types of `MmaNvfp4` with twice as many logical elements per scale. These products cannot read their left matrix
+from tensor memory. Commit and wait for each copy before issuing the product. Keep the metadata, scales and accumulator
+alive until the product's wait.
 
 Inputs require specialized shapes and dense row-major storage. The compiler checks the input types and layouts of
 each operation. For example, the [paged attention kernel][decoder] uses `BF16` matrix products with explicit `F32`
@@ -875,8 +877,8 @@ identity, except that floating-point mean gives NaN, integer mean gives zero and
 For `F32`, `argmax` selects the first NaN if present and otherwise the first maximum, treating positive and negative
 zero as equal. Ordinary integer subtraction wraps. Use `saturating_sub` to clamp the result.
 
-Converting `F16`, `BF16`, `F32` or `F64` to a signed or unsigned 8-, 32- or 64-bit integer truncates toward zero.
-Values outside the destination range, including infinities, saturate at the nearest endpoint. NaNs convert to zero.
+Converting `F16`, `BF16`, `F32` or `F64` to a signed or unsigned 8-, 32- or 64-bit integer truncates toward zero. Values
+outside the destination range, including infinities, saturate at the nearest endpoint. NaNs convert to zero.
 
 Integer quotients round toward zero and remainders have the sign of the dividend. An integer division by zero returns
 a quotient with all bits set and the dividend as the remainder. The signed minimum divided by -1 wraps to itself. A
@@ -924,30 +926,30 @@ Asynchronous copies move complete selections of read-only global windows into pr
 window, copy the in-bounds prefix and read the remaining elements with a padded load. Transfers of `F16` and `BF16`
 pairs require four-byte alignment. Pad odd-length physical rows to an even width if the next row would be misaligned.
 
-In a single block, use two alternating scratch allocations and set `KernelSchedule::with_buffering_depth` to two
-to overlap a tile's computation with the next transfer. Issue both ordinary copies before waiting for the first.
-Its wait publishes the first tile while the next transfer still reserves its destination. The default depth of one
-drains the previous group before issuing another.
+In a single block, use two alternating scratch allocations and set `KernelSchedule::with_buffering_depth` to two to
+overlap a tile's computation with the next transfer. Issue both ordinary copies before waiting for the first. Its wait
+publishes the first tile while the next transfer still reserves its destination. The default depth of one drains the
+previous group before issuing another.
 
 When two blocks run a program together, the first wait drains all outstanding ordinary copies. Each destination stays
-reserved until the program waits for its token. When the blocks split a pointwise output, the default depth is two
-so the input transfers can overlap. With `Options::with_tma(true)`, one block multicasts the whole parameter to
-both scratch allocations. Each block waits for the full transfer on its own barrier. Other pairs in the same cluster
-use independent transfers.
+reserved until the program waits for its token. When the blocks split a pointwise output, the default depth is two so
+the input transfers can overlap. With `Options::with_tma(true)`, one block multicasts the whole parameter to both
+scratch allocations. Each block waits for the full transfer on its own barrier. Other pairs in the same cluster use
+independent transfers.
 
-The same option lets a pair load replicated scales once. For example, an explicit `TmemOperation::CopyScales` can
-read a complete `[192, 8]` tile of right-hand side scales from a read-only parameter. The tile occupies 1,536
-consecutive bytes, so one bulk transfer suffices even though an individual row is only eight bytes. Both blocks
-pack their local copies after the transfer. The read must be in the entry region and have no other users.
+The same option lets a pair load replicated scales once. For example, an explicit `TmemOperation::CopyScales` can read a
+complete `[192, 8]` tile of right-hand side scales from a read-only parameter. The tile occupies 1,536 consecutive
+bytes, so one bulk transfer suffices even though an individual row is only eight bytes. Both blocks pack their local
+copies after the transfer. The read must be in the entry region and have no other users.
 
 To overlap tile loads across iterations, set `KernelSchedule::with_pipeline_stages` to at least two. Nested bounded
 loops need separate storage for their live tiles and barriers. An explicit asynchronous copy in an inner loop prevents
 prefetching in the enclosing loop because both need the same copy queue.
 
-Use an `I64` or `U32` counter, compare it with an unchanged exclusive limit and increment it by one. The first tile
-can come from a runtime input if the compiler can prove the counter stays non-negative and every tile fits. For
-example, with a `U32` start, a limit of 10 and an iteration bound of 7, a loop starting at 1 visits tiles 1 through 7.
-Starting at 5 visits tiles 5 through 9. Starting at 10 or above issues no copies and leaves the counter unchanged.
+Use an `I64` or `U32` counter, compare it with an unchanged exclusive limit and increment it by one. The first tile can
+come from a runtime input if the compiler can prove the counter stays non-negative and every tile fits. For example,
+with a `U32` start, a limit of 10 and an iteration bound of 7, a loop starting at 1 visits tiles 1 through 7. Starting
+at 5 visits tiles 5 through 9. Starting at 10 or above issues no copies and leaves the counter unchanged.
 
 Each complete, aligned tile from a read-only parameter can use `cp.async` if the compiler can compute its address from
 the future counter, constants and unchanged dimensions. The address can also use an entry in a read-only `U8` table when
@@ -957,15 +959,14 @@ up to eight stages or the maximum trip count, whichever is smaller. With one sta
 place. Successive loops can reuse shared buffers after the last readers finish and all copies complete.
 
 When all prefetched tiles are contiguous, the compiler can issue `cp.async.bulk` copies from one thread and wait on a
-separate barrier for each stage. A single block keeps ordinary copies if one 16-byte transfer per thread suffices or
-the barriers would exceed the scratch budget. Two cooperating blocks need bulk copies for lookahead. Each block waits
-for its own transfer, then the pair publishes the current tile without draining the other slots. If the barriers do
-not fit, the compiler leaves those loads in place or rejects a required ring.
+separate barrier for each stage. A single block keeps ordinary copies if one 16-byte transfer per thread suffices or the
+barriers would exceed the scratch budget. Two cooperating blocks need bulk copies for lookahead. Each block waits for
+its own transfer, then the pair publishes the current tile without draining the other slots. If the barriers do not fit,
+the compiler leaves those loads in place or rejects a required ring.
 
-Paired products use bulk copies for every tile. When a table entry can select a tile wholly outside the input, the
-copy warp fills that slot with the declared padding. A tile that can straddle the boundary prevents pairing. An
-independent calculation such as a mask can run after a matrix product starts and finish before the block waits for
-its result.
+Paired products use bulk copies for every tile. When a table entry can select a tile wholly outside the input, the copy
+warp fills that slot with the declared padding. A tile that can straddle the boundary prevents pairing. An independent
+calculation such as a mask can run after a matrix product starts and finish before the block waits for its result.
 
 A right-hand side input packed in 8 × 8 cells can use the original shared copy directly. For `rows` and `columns`
 divisible by eight, reshape a loaded row to `[columns / 8, rows / 8, 8, 8]`, transpose with `[1, 2, 0, 3]` and reshape
@@ -989,8 +990,8 @@ per cluster, the compiler can copy later tiles while earlier products run. A sin
 wait in each iteration. The product that starts the sum before the loop can join the pipeline if it reads the preceding
 tiles and computes their indices with the same operations as the loop.
 
-Without a stage hint, `LoopSchedule::Auto` tries up to three stages. For longer contractions it considers up to six
-if each slot gets at least two turns, counting any initial product in the pipeline. Each stage holds both tiles, so two
+Without a stage hint, `LoopSchedule::Auto` tries up to three stages. For longer contractions it considers up to six if
+each slot gets at least two turns, counting any initial product in the pipeline. Each stage holds both tiles, so two
 `F16` tiles of shape `[128, 128]` need 64 KiB per stage. If two stages cannot fit, the compiler issues the products in
 order. Request one stage to disable overlap. Selecting only a dynamic grid leaves the stage count automatic. With
 `LoopSchedule::Ordinary` or other explicit schedules, request at least two stages to enable overlap. The report records
@@ -998,9 +999,10 @@ the effective depth under `product_loop[region,instruction]`. If a request canno
 
 When a block can process several tiles, the compiler can also overlap the store of one result with the computation of
 the next. Look for a launch of 256 threads per block and a second warpgroup in the `product_store` setting. The two
-results occupy separate columns in tensor memory. The final store completes before the block releases those columns.
-For an unconstrained launch of at least 256 programs, `Auto` can select a dynamic grid to enable this overlap.
-Look for `dynamic_grid` in the report. A persistent worker count keeps the assignment of tiles to workers static.
+results occupy separate columns in tensor memory. The final store completes before the block releases those columns. For
+at least 256 programs, `Auto` can select a dynamic grid to enable this overlap. Look for `dynamic_grid` in the report. A
+persistent worker count keeps the assignment of tiles to workers static. So does a launch pin, unless it has 256 threads
+per block or selects the stream described below.
 
 To also overlap the copies and products of one tile with the store of the preceding one in a cluster of two blocks, pin
 `Launch::new(192)?.with_blocks_per_cluster(2)?`. One thread per block issues the copies, one thread in the first block
@@ -1009,8 +1011,9 @@ own, and completion barriers connect them. The pin rejects a kernel that does no
 
 Without a launch or worker constraint, `Auto` or a schedule that only selects a dynamic grid replaces a deferred store
 with such a stream for at least 256 programs on compute capability 10.0. The stream must keep the number of stages and
-the asynchronous store. If the compiler tries a stream and keeps the deferred store, `schedule_fallback` can give the
-reason. This choice rests on measurements of products over ragged groups. Dense products showed no measurable
+the asynchronous store. With `Auto`, pinning the launch of the stream makes the same choice. Pinning 256 threads per
+block keeps the deferred store. If the compiler tries a stream and keeps the deferred store, `schedule_fallback` can
+give the reason. This choice rests on measurements of products over ragged groups. Dense products showed no measurable
 difference.
 
 In a stream, all products must run in loops that overlap their copies as described above. Every loop must copy tiles of
@@ -1041,9 +1044,9 @@ The [compiler documentation][gpu] describes how source revisions and lowering ch
 
 The [schedule comparison][schedules] varies pipeline stages and scratch budgets. Pipeline stages also control warpgroup
 matrix products with automatic grouping. A `BF16` product with 32 contracting elements issues two groups of 16.
-Requesting more than two stages for that product leaves the generated waits unchanged, so the compiler reports
-two effective stages. To vary the launch itself, the comparison also tries `options.with_launch(Launch::new(64)?)`.
-The compiler still enforces each operation's thread requirements.
+Requesting more than two stages for that product leaves the generated waits unchanged, so the compiler reports two
+effective stages. To vary the launch itself, the comparison also tries `options.with_launch(Launch::new(64)?)`. The
+compiler still enforces each operation's thread requirements.
 
 ### Verification and Execution
 

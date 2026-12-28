@@ -26,11 +26,11 @@ use std::sync::Arc;
 
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayOperation, AtomId, EagerContext,
-    FlatProgram, Instruction, InstructionId, Operation, Permutation, ProgramError, Region, RegionId, Typed, ValueId,
+    FlatProgram, Instruction, InstructionId, Operation, Permutation, Region, RegionId, Typed, ValueId,
 };
-use ryft_kernels::{KernelExtension, KernelOperation, KernelProducers, VerifiedKernel};
+use ryft_kernels::{KernelOperation, KernelProducers, VerifiedKernel};
 
-use crate::kernels::gpu::operations::GpuOperation;
+use crate::kernels::gpu::operations::{GpuExtension, GpuOperation};
 use crate::kernels::gpu::quantization::QuantizationOperation;
 use crate::kernels::gpu::{Error, source_hash};
 
@@ -66,18 +66,13 @@ impl LoopWork {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Type`] if the kernel has no stable semantic key or [`Error::Program`] if it contains an
-    /// extension other than [`GpuOperation`].
-    pub fn new<Extension: KernelExtension + Into<GpuOperation>>(
-        kernel: &VerifiedKernel<'_, Extension>,
-    ) -> Result<Self, Error> {
+    /// Returns [`Error::Type`] if the kernel has no stable semantic key.
+    pub fn new<Extension: GpuExtension>(kernel: &VerifiedKernel<'_, Extension>) -> Result<Self, Error> {
         let source_hash = source_hash(kernel)?;
-        let body = kernel.definition().body().map_operations(|operation| {
-            operation.clone().map_extension(|extension| {
-                GpuOperation::for_lowering(&extension)
-                    .map_err(|error| ProgramError::UnsupportedOperation { message: error.to_string() })
-            })
-        })?;
+        let body = kernel
+            .definition()
+            .body()
+            .map_operations(|operation| operation.clone().map_extension(|extension| Ok(extension.operation())))?;
 
         let mut producers = Vec::with_capacity(body.regions().len());
         let mut bounds = BTreeMap::new();
@@ -248,8 +243,8 @@ impl<'o> WorkRegion<'o> {
     }
 
     /// Returns the additions that update a carry with a direct product, in addition order. As in
-    /// [`KernelProducers::addition`], either operand can be the old carry. Other changes to the state remain
-    /// visible through [`Self::carries`].
+    /// [`KernelProducers::addition`], either input can be the old carry. Other changes to the state remain visible
+    /// through [`Self::carries`].
     pub fn updates(&self) -> impl Iterator<Item = WorkUpdate<'o>> + '_ {
         let mut updates = self
             .carries()

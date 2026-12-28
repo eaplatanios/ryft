@@ -1368,7 +1368,13 @@ impl<'c, 't> Lowering<'c, 't> {
         match issuer {
             Participants::FirstThread => self.join_threads(block),
             Participants::Thread(128) => self.warp_barrier(block, 2, 128),
-            _ => unreachable!(),
+            Participants::Compute
+            | Participants::TensorWarp
+            | Participants::TensorIssuer
+            | Participants::CopyIssuer
+            | Participants::Thread(_)
+            | Participants::FirstWarp
+            | Participants::PairLeader => unreachable!(),
         }
     }
 
@@ -2816,8 +2822,8 @@ mod tests {
 
     use crate::kernels::gpu::authoring::tmem_matmul;
     use crate::kernels::gpu::lowering::tests::{
-        assert_serializes, evaluate, integer_constant, is_shared, lower_module, lowering, producer, rejection,
-        render_module, tma_definition,
+        assert_serializes, evaluate, global_slot, integer_constant, is_shared, lower_module, lowering, producer,
+        rejection, render_module, tma_definition,
     };
     use crate::kernels::gpu::lowering::{SharedMemory, module};
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
@@ -3115,7 +3121,9 @@ mod tests {
             .unwrap();
             let kernel = definition.verify().unwrap();
             let options = Options::default().with_loop_schedule(choice).with_tma(tma);
-            let (module, .., resolved) = module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+            let lowered = module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+            let resolved = lowered.launch();
+            let module = lowered.into_module();
             assert_eq!(resolved, launch);
 
             // Thread 64 issues a whole TMA transfer or the scalar tail left over after 32 aligned pairs.
@@ -3242,7 +3250,9 @@ mod tests {
         let target = Target::new(9, 0).unwrap();
         let options = Options::default();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
-        let (lowered, _, _, bytes, _) = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
+        let lowered = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
+        let bytes = lowered.shared_memory_bytes();
+        let lowered = lowered.into_module();
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         let bulk = KernelSetting::Applied("cp.async.bulk".into());
         assert_eq!(report.settings().values().filter(|setting| **setting == bulk).count(), 2);
@@ -3291,14 +3301,14 @@ mod tests {
             Compiler.code_generation_key(&target, &options, &report).unwrap(),
         );
 
-        let (fallback, ..) = module(&mlir_context, &kernel, &target, &options, &smaller).unwrap();
+        let fallback = module(&mlir_context, &kernel, &target, &options, &smaller).unwrap().into_module();
         let [_, _, _] = named_operations(&fallback, "nvvm.cp.async.commit.group");
         let [] = named_operations(&fallback, "nvvm.mbarrier.init");
         assert_serializes(&fallback);
 
         // An older toolchain uses the same copy groups even with room for transaction barriers.
         let older = target.with_ptx_version(7, 8);
-        let (fallback, ..) = module(&mlir_context, &kernel, &older, &options, &schedule).unwrap();
+        let fallback = module(&mlir_context, &kernel, &older, &options, &schedule).unwrap().into_module();
         let [_, _, _] = named_operations(&fallback, "nvvm.cp.async.commit.group");
         let [] = named_operations(&fallback, "nvvm.mbarrier.init");
     }
@@ -3324,7 +3334,7 @@ mod tests {
         let launch = Launch::new(32).unwrap().with_blocks_per_cluster(2).unwrap();
         let options = Options::default().with_launch(launch);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
-        let (lowered, ..) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let lowered = module(&context, &kernel, &target, &options, &schedule).unwrap().into_module();
 
         // A write through a reference keeps the cluster barrier inside the loop.
         let [_] = named_operations(&lowered, "nvvm.mbarrier.try_wait.parity");
@@ -3343,7 +3353,9 @@ mod tests {
         let schedule = KernelSchedule::default();
         let context = Context::new();
         let target = Target::new(10, 0).unwrap();
-        let (lowered, _, _, bytes, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let lowered = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let bytes = lowered.shared_memory_bytes();
+        let lowered = lowered.into_module();
         let [_, _, _] = named_operations(&lowered, "nvvm.cp.async.bulk.shared.cluster.global");
         let [wait] = named_operations(&lowered, "nvvm.mbarrier.try_wait.parity");
         let phase = wait.operand_value(1).unwrap();
@@ -3405,10 +3417,16 @@ mod tests {
 
         // Losing one barrier must never put pending ordinary copy groups across a cluster publication.
         let smaller = schedule.with_maximum_scratch_bytes(bytes - 1);
-        assert!(module(&context, &kernel, &target, &options, &smaller).is_err());
+        let error = module(&context, &kernel, &target, &options, &smaller).err().unwrap();
+        assert!(matches!(
+            error.into_cause(),
+            Error::Unsupported { operation: "tile_load", reason }
+                if reason == "the requested load needs a stable source, a known future address and a complete aligned \
+                    tile",
+        ));
         let options = Options::default().with_launch(launch);
         let smaller = smaller.with_pipeline_stages(NonZeroUsize::new(3).unwrap());
-        let (fallback, ..) = module(&context, &kernel, &target, &options, &smaller).unwrap();
+        let fallback = module(&context, &kernel, &target, &options, &smaller).unwrap().into_module();
         let [] = named_operations(&fallback, "nvvm.cp.async.commit.group");
         let [] = named_operations(&fallback, "nvvm.mbarrier.init");
         assert_serializes(&fallback);
@@ -3477,14 +3495,16 @@ mod tests {
             let kernel = definition.verify().unwrap();
 
             // Each scale tile is a single aligned interval even though its rows are narrower than 16 bytes.
-            let (bulk, _, _, bytes, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let lowered = module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let bytes = lowered.shared_memory_bytes();
+            let bulk = lowered.into_module();
             let copies = named_operations::<12>(&bulk, "nvvm.cp.async.bulk.shared.cluster.global");
             let sizes = copies.map(|copy| integer_constant(copy.operand_value(3).unwrap()));
             assert_eq!(sizes.as_slice(), tiles.map(|(_, [rows, columns])| (rows * columns) as i64).repeat(3));
             assert_serializes(&bulk);
 
             let schedule = schedule.with_maximum_scratch_bytes(bytes - 1);
-            let (ordinary, ..) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let ordinary = module(&context, &kernel, &target, &options, &schedule).unwrap().into_module();
 
             // A one-byte row has no ordinary transfer. Dropping the scale rings leaves room for the remaining
             // bulk transfers and their barriers.
@@ -3554,8 +3574,38 @@ mod tests {
         // The first issuer drains both writes before any thread can reuse either source.
         let stores = named_operations::<4>(&module, "nvvm.cp.async.bulk.global.shared.cta");
         assert_eq!(stores[0].parent_operation().unwrap(), stores[1].parent_operation().unwrap());
-        assert_ne!(stores[0].operand_value(0).unwrap(), stores[1].operand_value(0).unwrap());
-        assert_ne!(stores[0].operand_value(1).unwrap(), stores[1].operand_value(1).unwrap());
+
+        // Find the shared address of the snapshot of each input. The two inputs occupy the first two native buffers.
+        let snapshots = operations(&module)
+            .into_iter()
+            .filter(|operation| {
+                operation.name().as_str() == Ok("memref.store") && is_shared(operation.operand_value(1).unwrap())
+            })
+            .map(|store| {
+                let read = producer(store.operand_value(0).unwrap());
+                let load = operations(&module)
+                    .into_iter()
+                    .find(|operation| {
+                        operation.name().as_str() == Ok("memref.load")
+                            && operation.parent_operation().unwrap() == Some(read)
+                    })
+                    .unwrap();
+                let address = evaluate(store.operand_value(1).unwrap(), vec![]);
+                (address, global_slot(load.operand_value(0).unwrap()))
+            })
+            .collect::<HashMap<_, _>>();
+        assert_eq!(snapshots, HashMap::from([(0, 0), (32 * 1024, 1)]));
+
+        // Each output receives the input that the kernel stores there and starts at its first element.
+        let pairs = stores.map(|store| {
+            let destination = producer(producer(store.operand_value(0).unwrap()).operand_value(0).unwrap());
+            let address = producer(destination.operand_value(0).unwrap());
+            assert_eq!(address.name().as_str(), Ok("arith.addi"));
+            assert_eq!(evaluate(address.operand_value(1).unwrap(), vec![]), 0);
+            let output = producer(address.operand_value(0).unwrap()).operand_value(0).unwrap();
+            (snapshots[&evaluate(store.operand_value(1).unwrap(), vec![])], global_slot(output))
+        });
+        assert_eq!(pairs, [(0, 2), (1, 3), (0, 4), (1, 5)]);
 
         let pair = ["fence", "barrier", "store", "store", "commit", "wait", "barrier"];
         let single = ["fence", "barrier", "store", "commit", "wait", "barrier"];
@@ -3947,8 +3997,9 @@ mod tests {
         let verified = definition.verify().unwrap();
         let mlir_context = Context::new();
         let schedule = KernelSchedule::default().with_buffering_depth(NonZeroUsize::new(3).unwrap());
-        let (module, ..) =
-            module(&mlir_context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &schedule).unwrap();
+        let module = module(&mlir_context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &schedule)
+            .unwrap()
+            .into_module();
 
         let mut waits = Vec::new();
         for operation in operations(&module) {
@@ -4019,7 +4070,7 @@ mod tests {
         let launch = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap();
         let options = Options::default().with_tma(true).with_launch(launch);
         let target = Target::new(10, 0).unwrap();
-        let (module, ..) = module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
+        let module = module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap().into_module();
 
         // Each block charges and waits on its own local barrier. The multicast covers both destinations once.
         let [copy] = named_operations(&module, "nvvm.cp.async.bulk.tensor.shared.cluster.global");
@@ -4074,8 +4125,10 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let mlir_context = Context::new();
         let options = Options::default().with_tma(true);
-        let (module, _, _, bytes, _) =
+        let lowered =
             module(&mlir_context, &kernel, &Target::new(9, 0).unwrap(), &options, &KernelSchedule::default()).unwrap();
+        let bytes = lowered.shared_memory_bytes();
+        let module = lowered.into_module();
 
         // The tiles start 128 bytes apart. The two barriers, two snapshots and sum
         // each start on a 16-byte boundary after the second tile.
@@ -4231,7 +4284,7 @@ mod tests {
         let target = Target::new(9, 0).unwrap();
         let options = Options::default().with_tma(true);
         let schedule = KernelSchedule::default();
-        let (lowered, ..) = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
+        let lowered = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap().into_module();
         let [copy] = named_operations(&lowered, "nvvm.cp.async.bulk.tensor.shared.cluster.global");
         assert_eq!(copy.operand_count(), 5);
         assert_serializes(&lowered);
@@ -4274,7 +4327,7 @@ mod tests {
         let target = Target::new(9, 0).unwrap();
         let options = Options::default();
         let schedule = KernelSchedule::new();
-        let (lowered, ..) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let lowered = module(&context, &kernel, &target, &options, &schedule).unwrap().into_module();
 
         // Follow the issued source address back to its row. The zero used to check synchronization must never replace
         // the signed runtime index in the address calculation.
@@ -4635,7 +4688,8 @@ mod tests {
         let aligned = definition(0, source, 8);
         let kernel = aligned.verify().unwrap();
         let mlir_context = Context::new();
-        let (lowered, ..) = module(&mlir_context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
+        let lowered =
+            module(&mlir_context, &kernel, &target, &options, &KernelSchedule::default()).unwrap().into_module();
         assert_serializes(&lowered);
 
         let excessive = definition(0, source, 32);
@@ -4667,7 +4721,8 @@ mod tests {
 
         let kernel = complete.verify().unwrap();
         let options = options.with_launch(launch.with_blocks_per_cluster(4).unwrap());
-        let (lowered, ..) = module(&mlir_context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
+        let lowered =
+            module(&mlir_context, &kernel, &target, &options, &KernelSchedule::default()).unwrap().into_module();
         let [copy] = named_operations(&lowered, "nvgpu.device_async_copy");
         let [wait] = named_operations(&lowered, "nvgpu.device_async_wait");
         let vectors = copy.parent_operation().unwrap().unwrap();

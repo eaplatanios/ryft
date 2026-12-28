@@ -37,7 +37,8 @@
 //!
 //!   - The entry region has no outputs, every grid axis is parallel and no instruction has an ordered assertion.
 //!   - The first loop of the entry region counts up from zero to a non-zero constant bound, optionally shortened by an
-//!     invariant runtime limit. Its own stage count, when present, must be two.
+//!     invariant runtime limit. The stage count that the loop or else the kernel schedule requests, if any, must be
+//!     two.
 //!   - The instructions before the loop are read-only and have no nested regions. The ones that remain after this
 //!     module takes over the matrix reads do not depend on those matrices.
 //!   - The loop body has exactly five products, one additive tile store and otherwise only read-only instructions. A
@@ -165,7 +166,7 @@ use crate::kernels::gpu::lowering::rows::Rows;
 use crate::kernels::gpu::lowering::tiles::transpose_input;
 use crate::kernels::gpu::lowering::validation::read_only;
 use crate::kernels::gpu::lowering::{LoopLoad, Lowered, Lowering, Plan, ScalarView, SharedMemory, Storage, append};
-use crate::kernels::gpu::operations::GpuOperation;
+use crate::kernels::gpu::operations::GpuExtension;
 use crate::kernels::gpu::scheduling::ProductSchedule;
 use crate::kernels::gpu::scheduling::explicit::RowPublication;
 use crate::kernels::gpu::scheduling::placement::{
@@ -397,7 +398,7 @@ impl DualProducts {
     /// Returns the first requirement that the kernel does not meet, along with the instruction that needs it. The
     /// caller can then continue with ordinary planning, which can still reject the kernel (e.g., because ordinary
     /// `F8E4M3FN` products require a split-product schedule or a block-scaled projection).
-    pub(super) fn new<Extension: KernelExtension + Into<GpuOperation>>(
+    pub(super) fn new<Extension: GpuExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
         plan: &Plan,
         options: &Options,
@@ -448,8 +449,9 @@ impl DualProducts {
             return Err(unsupported);
         }
 
-        // Both protocols overlap two iterations. A loop-local count of one explicitly disables lookahead.
-        if operation.pipeline_stages().map_or(plan.default_stages > 2, |stages| stages.get() != 2) {
+        // Both protocols overlap two iterations. Without a request from the loop or the kernel schedule, the default
+        // for a product schedule is two stages. A request for one stage explicitly disables lookahead.
+        if operation.pipeline_stages().map_or(plan.default_stages, |stages| stages.get()) != 2 {
             return Err((id, "requires two pipeline stages for the two-block product loop"));
         }
 
@@ -1031,8 +1033,8 @@ mod tests {
 
     use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, DataType, OneOperation};
     use ryft_kernels::{
-        KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelDefinition, KernelExtension,
-        KernelOperation, KernelSchedule, KernelSetting,
+        KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelDefinition, KernelOperation,
+        KernelSchedule, KernelSetting,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::nvvm;
@@ -1046,7 +1048,7 @@ mod tests {
     use crate::kernels::gpu::scheduling::work::LoopWork;
     use crate::kernels::gpu::scheduling::{LoopSchedule, ProductSchedule};
     use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Compiler, Error, GpuOperation, Launch, Mma, Options, Target};
+    use crate::kernels::gpu::{Compiler, Error, GpuExtension, GpuOperation, Launch, Mma, Options, Target};
 
     /// Makes the full shared memory budget of a Blackwell block available to both two-block schedules.
     pub(super) fn target() -> Target {
@@ -1118,7 +1120,7 @@ mod tests {
     }
 
     /// Checks that pinning the launch selects the same implementation as requiring the two-block schedule.
-    pub(super) fn lower<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
+    pub(super) fn lower<'c, 't, Extension: GpuExtension>(
         context: &'c Context<'t>,
         definition: &KernelDefinition<Extension>,
         selection: ProductSchedule,
@@ -1291,7 +1293,7 @@ mod tests {
             Err(KernelCompilationError::Compiler(Error::Invalid { message })) if message == reason,
         ));
 
-        // Only the whole-product schedule can preload nonzero sums. Keep every other part of the loop unchanged.
+        // Only the whole-product schedule can preload non-zero sums. Keep every other part of the loop unchanged.
         let program = definition
             .body()
             .map_operations(|operation| match operation {
@@ -1394,39 +1396,46 @@ mod tests {
         let target = target();
         for (threads, selection) in [(128, ProductSchedule::WholeProducts), (448, ProductSchedule::SplitProducts)] {
             let options = cluster_options(threads).with_loop_schedule(LoopSchedule::Products(selection));
-            for stages in 1..=3 {
+            for stages in (1..=3).map(|stages| NonZeroUsize::new(stages).unwrap()) {
                 let program = definition
                     .body()
                     .map_operations(|operation| match operation {
                         KernelOperation::Portable(ArrayIrOperation::While(operation)) => {
-                            let operation = operation.with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
+                            let operation = operation.with_pipeline_stages(stages);
                             Ok(KernelOperation::Portable(ArrayIrOperation::While(operation)))
                         }
                         operation => Ok(operation.clone()),
                     })
                     .unwrap();
-                let definition = KernelDefinition::new(definition.operation().clone(), program).unwrap();
-                let kernel = definition.verify().unwrap();
-                let result = Compiler.admit(&kernel, &target, &options, &KernelSchedule::new());
+                let hinted = KernelDefinition::new(definition.operation().clone(), program).unwrap();
 
-                if stages == 2 {
-                    result.unwrap();
-                    continue;
+                // The loop's own count overrides the kernel schedule, which only applies to a loop without one.
+                let default = KernelSchedule::new();
+                let serial = default.with_pipeline_stages(NonZeroUsize::MIN);
+                let requested = default.with_pipeline_stages(stages);
+                for (definition, schedule) in [(&hinted, default), (&hinted, serial), (&definition, requested)] {
+                    let kernel = definition.verify().unwrap();
+                    let result = Compiler.admit(&kernel, &target, &options, &schedule);
+
+                    if stages.get() == 2 {
+                        result.unwrap();
+                        continue;
+                    }
+
+                    let KernelCompilationError::Unsupported { location: Some(location), requested, .. } =
+                        result.unwrap_err()
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(location.instruction(), loop_id(definition));
+                    assert_eq!(
+                        requested,
+                        format!(
+                            "cannot apply `{:?}` (requires two pipeline stages for the two-block product loop)",
+                            options.loop_schedule(),
+                        ),
+                    );
                 }
-
-                let KernelCompilationError::Unsupported { location: Some(location), requested, .. } =
-                    result.unwrap_err()
-                else {
-                    panic!()
-                };
-                assert_eq!(location.instruction(), loop_id(&definition));
-                assert_eq!(
-                    requested,
-                    format!(
-                        "cannot apply `{:?}` (requires two pipeline stages for the two-block product loop)",
-                        options.loop_schedule(),
-                    ),
-                );
             }
         }
     }
@@ -1568,7 +1577,8 @@ mod tests {
         let module = lower(&context, &definition, ProductSchedule::SplitProducts);
 
         // The two blocks each publish their packed inputs to the leader's first load barrier.
-        let barriers = named_operations::<18>(&module, "nvvm.mbarrier.init");
+        let mut barriers = operations(&module);
+        barriers.retain(|operation| operation.name().as_str() == Ok("nvvm.mbarrier.init"));
         assert_eq!(integer_constant(barriers[1].operand_value(1).unwrap()), 2);
 
         // Only the leader waits for scales. Both row expressions need both projections, so one commit covers them.

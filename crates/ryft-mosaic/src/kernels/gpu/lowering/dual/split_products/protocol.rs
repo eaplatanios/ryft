@@ -953,7 +953,7 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use ryft_kernels::{KernelDefinition, KernelExtension, KernelSchedule};
+    use ryft_kernels::{KernelDefinition, KernelSchedule};
     use ryft_mlir::dialects::nvvm::{SharedSpace, Tcgen05FenceKind};
     use ryft_mlir::{Block, Context, Operation, OperationRef, Region};
 
@@ -967,7 +967,7 @@ mod tests {
     use crate::kernels::gpu::scheduling::split_products::tests::{drain_mut, issues_mut, replace_first_panel};
     use crate::kernels::gpu::scheduling::{LoopSchedule, ProductSchedule};
     use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Compiler, GpuOperation};
+    use crate::kernels::gpu::{Compiler, GpuExtension};
 
     use super::*;
 
@@ -1163,9 +1163,7 @@ mod tests {
 
     /// Compares every synchronizing operation of each thread role with the sequence that the proof covers.
     #[track_caller]
-    fn assert_emits_verified_sites<Extension: KernelExtension + Into<GpuOperation>>(
-        definition: &KernelDefinition<Extension>,
-    ) {
+    fn assert_emits_verified_sites<Extension: GpuExtension>(definition: &KernelDefinition<Extension>) {
         let kernel = definition.verify().unwrap();
         let target = target();
         let options = cluster_options(SPLIT_PRODUCT_THREADS)
@@ -1216,9 +1214,7 @@ mod tests {
     }
 
     /// Builds the actual protocol so that a mutation changes a site the emitter consumes.
-    fn split_products<Extension: KernelExtension + Into<GpuOperation>>(
-        definition: KernelDefinition<Extension>,
-    ) -> Box<DualProducts> {
+    fn split_products<Extension: GpuExtension>(definition: KernelDefinition<Extension>) -> Box<DualProducts> {
         let kernel = definition.verify().unwrap();
         let options = cluster_options(SPLIT_PRODUCT_THREADS)
             .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));

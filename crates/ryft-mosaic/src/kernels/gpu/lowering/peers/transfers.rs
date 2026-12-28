@@ -629,27 +629,33 @@ mod tests {
     fn test_peer_memory_transfer_multimem() {
         let context = Context::new();
         let window = PeerWindow::new(1, 1);
-        for (data_type, reduction, instruction) in [
-            (DataType::U32, Some(PeerReduction::Sum), "ld_reduce.relaxed.sys.global.add.u32"),
-            (DataType::I64, Some(PeerReduction::Min), "ld_reduce.relaxed.sys.global.min.s64"),
-            (DataType::U32, Some(PeerReduction::Max), "ld_reduce.relaxed.sys.global.max.u32"),
-            (DataType::I32, Some(PeerReduction::And), "ld_reduce.relaxed.sys.global.and.b32"),
-            (DataType::U64, Some(PeerReduction::Or), "ld_reduce.relaxed.sys.global.or.b64"),
-            (DataType::I64, Some(PeerReduction::Xor), "ld_reduce.relaxed.sys.global.xor.b64"),
-            (DataType::F32, None, "st.relaxed.sys.global.u32"),
-            (DataType::U64, None, "st.relaxed.sys.global.u64"),
+        let alias = context.nvvm_proxy_kind_attribute(nvvm::ProxyKind::Alias).unwrap();
+        for (data_type, reduction, suffix, constraints) in [
+            (DataType::U32, Some(PeerReduction::Sum), "add.u32", "=r,l,~{memory}"),
+            (DataType::I64, Some(PeerReduction::Min), "min.s64", "=l,l,~{memory}"),
+            (DataType::U32, Some(PeerReduction::Max), "max.u32", "=r,l,~{memory}"),
+            (DataType::I32, Some(PeerReduction::And), "and.b32", "=r,l,~{memory}"),
+            (DataType::U64, Some(PeerReduction::Or), "or.b64", "=l,l,~{memory}"),
+            (DataType::I64, Some(PeerReduction::Xor), "xor.b64", "=l,l,~{memory}"),
+            (DataType::F32, None, "u32", "=r,l,0,~{memory}"),
+            (DataType::U64, None, "u64", "=l,l,0,~{memory}"),
+            (DataType::F64, None, "u64", "=l,l,0,~{memory}"),
         ] {
-            let step = match reduction {
-                Some(reduction) => {
-                    PeerStep::LoadReduce { source: window, destination: window, elements: 257, reduction }
-                }
-                None => PeerStep::MulticastStore { source: window, destination: window, elements: 257 },
+            let (step, expected) = match reduction {
+                Some(reduction) => (
+                    PeerStep::LoadReduce { source: window, destination: window, elements: 257, reduction },
+                    format!("multimem.ld_reduce.relaxed.sys.global.{suffix} $0, [$1];"),
+                ),
+                None => (
+                    PeerStep::MulticastStore { source: window, destination: window, elements: 257 },
+                    format!("multimem.st.relaxed.sys.global.{suffix} [$1], $0;"),
+                ),
             };
             let module = transfer_module(&context, data_type, &[step], true);
             assert!(module.as_operation().unwrap().has_attribute("mosaic_gpu.multimem_used"));
             let [native] = named_operations(&module, "llvm.inline_asm");
-            let assembly = native.string_attribute("asm_string").unwrap().string();
-            assert!(assembly.as_str().unwrap().starts_with(&format!("multimem.{instruction} ")));
+            assert_eq!(native.string_attribute("asm_string").unwrap().string().as_str(), Ok(expected.as_str()));
+            assert_eq!(native.string_attribute("constraints").unwrap().string().as_str(), Ok(constraints));
 
             // Both the multicast address and the ordinary address of this rank use the buffer's displacement
             // within its allocation. The window starts one element further along.
@@ -660,7 +666,12 @@ mod tests {
             } else {
                 let [] = stores(&module);
                 let bits = producer(native.operand_value(1).unwrap());
-                let load = if data_type == DataType::F32 { producer(bits.operand_value(0).unwrap()) } else { bits };
+                let load = if data_type.is_floating_point() {
+                    assert_eq!(bits.name().as_str(), Ok("arith.bitcast"));
+                    producer(bits.operand_value(0).unwrap())
+                } else {
+                    bits
+                };
                 assert_eq!(load.name().as_str(), Ok("llvm.load"));
                 load.operand_value(0).unwrap()
             };
@@ -687,6 +698,11 @@ mod tests {
                 .map(Result::unwrap)
                 .filter(|operation| operation.name().as_str() == Ok("nvvm.fence.proxy"));
             assert_eq!(fences.count(), 1);
+            for operation in operations(&module) {
+                if operation.name().as_str() == Ok("nvvm.fence.proxy") {
+                    assert_eq!(operation.attribute("kind").unwrap(), Some(alias.as_ref()));
+                }
+            }
             assert_serializes(&module);
         }
     }
@@ -704,9 +720,29 @@ mod tests {
             };
             let module = transfer_module(&context, DataType::F32, &[step], true);
             let [store] = named_operations(&module, "llvm.inline_asm");
-            let assembly = store.string_attribute("asm_string").unwrap().string();
-            let width = if vector { "v4.f32" } else { "u32" };
-            assert!(assembly.as_str().unwrap().starts_with(&format!("multimem.st.relaxed.sys.global.{width} ")));
+            let (assembly, constraints) = if vector {
+                ("multimem.st.relaxed.sys.global.v4.f32 [$1], {$0, $3, $4, $5};", "=r,l,0,r,r,r,~{memory}")
+            } else {
+                ("multimem.st.relaxed.sys.global.u32 [$1], $0;", "=r,l,0,~{memory}")
+            };
+            assert_eq!(store.string_attribute("asm_string").unwrap().string().as_str(), Ok(assembly));
+            assert_eq!(store.string_attribute("constraints").unwrap().string().as_str(), Ok(constraints));
+
+            // The first word is tied to the output `$0`. The inputs `$3` to `$5` supply the other three in order.
+            if vector {
+                let [pointer, words @ ..] = &store.operand_values().map(Result::unwrap).collect::<Vec<_>>()[..] else {
+                    panic!("missing store inputs")
+                };
+                assert_eq!(producer(*pointer).name().as_str(), Ok("llvm.inttoptr"));
+                let words = words.iter().map(|&word| producer(word)).collect::<Vec<_>>();
+                assert!(words.iter().all(|word| word.name().as_str() == Ok("llvm.extractelement")));
+                let load = words[0].operand_value(0).unwrap();
+                assert_eq!(producer(load).name().as_str(), Ok("llvm.load"));
+                assert!(words.iter().all(|word| word.operand_value(0).unwrap() == load));
+                let positions = words.iter().map(|word| integer_constant(word.operand_value(1).unwrap()));
+                assert_eq!(positions.collect::<Vec<_>>(), [0, 1, 2, 3]);
+            }
+
             assert_serializes(&module);
         }
     }
@@ -778,6 +814,19 @@ mod tests {
                 let threshold = producer(check.operand_value(1).unwrap());
                 assert_eq!(integer_constant(threshold.operand_value(0).unwrap()), i64::from(midpoint.to_bits()));
                 assert_eq!(check.integer_attribute("predicate").unwrap().signless_value(), predicate as i64);
+
+                // `F8E4M3FN` has no infinity, so both overflow and NaN produce its only NaN code.
+                let exceptional = producer(result.operand_value(1).unwrap());
+                assert_eq!(exceptional.name().as_str(), Ok("arith.ori"));
+                let code = exceptional.operand_value(1).unwrap();
+                if data_type == DataType::F8E4M3FN {
+                    assert_eq!(integer_constant(code), 0x7f);
+                } else {
+                    let select = producer(code);
+                    assert_eq!(select.name().as_str(), Ok("arith.select"));
+                    assert_eq!(integer_constant(select.operand_value(1).unwrap()), 0x7e);
+                    assert_eq!(integer_constant(select.operand_value(2).unwrap()), 0x7c);
+                }
             }
 
             assert_serializes(&module);

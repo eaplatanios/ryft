@@ -166,8 +166,8 @@ impl ExplicitKernel {
     }
 
     /// Assigns a [role](Self::warps) and passes its warp indices to `build` as a `U32` array of shape
-    /// `[warps.len(), 32]`. Row `i` contains `i` in every lane of warp `warps.start + i`. For example,
-    /// in `warp_map(1..3, ...)`, warp 1 produces 32 zeros and warp 2 produces 32 ones.
+    /// `[warps.len(), 32]`. Row `i` contains `i` for every thread of warp `warps.start + i`. For example, in
+    /// `warp_map(1..3, ...)`, warp 1 produces 32 zeros and warp 2 produces 32 ones.
     ///
     /// The closure runs once during tracing. Use the indices as array data, e.g., to select one scale per warp.
     /// They keep their values when consumed outside the role. Control flow and barrier participation follow
@@ -218,8 +218,8 @@ impl ExplicitKernel {
     /// # Errors
     ///
     /// Requires at least two complete warps per block. Propagates errors from [`Self::warps`], the tile pipeline and
-    /// both callbacks. Keep deferred reductions and matrix products outside `compute`. A pending copy reserves its source
-    /// against writes and its destination against all accesses.
+    /// both callbacks. Keep deferred reductions and matrix products outside `compute`. A pending copy reserves its
+    /// source against writes and its destination against all accesses.
     pub fn warp_specialized_pipeline<T, const N: usize>(
         &mut self,
         sources: [TileStream<'_, KernelTracer<GpuOperation>>; N],
@@ -585,12 +585,13 @@ mod tests {
             let square = kernel.warps(0..1, || input.mul(&input))?;
 
             let allocate = TmemOperation::Allocate { rows: 128, columns: 32, data_type: DataType::F32 };
-            let allocation = context.bind(KernelOperation::Extension(GpuOperation::Tmem(allocate)), vec![], &[])?;
+            let allocation =
+                context.bind(KernelOperation::Extension(GpuOperation::Tmem(allocate.into())), vec![], &[])?;
             let matrix = MatrixRef::tmem(&allocation[0])?;
             matrix.store(&square)?;
             let rows = matrix.load()?;
             context.bind(
-                KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Release)),
+                KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Release.into())),
                 vec![],
                 &allocation,
             )?;
@@ -826,6 +827,16 @@ mod tests {
         let setting = KernelSetting::Applied("1..3, strip width 1, shared memory".into());
         assert_eq!(report.settings().values().filter(|value| **value == setting).count(), 1);
         Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+
+        // The indices need an input or a grid coordinate to identify the trace.
+        let empty = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
+        let result =
+            ExplicitKernel::trace(empty, Launch::new(128).unwrap(), |kernel, _, _| kernel.warp_map(1..2, |_| Ok(())));
+        assert!(matches!(
+            result,
+            Err(Error::Kernel(KernelError::Program(ProgramError::Type(reason))))
+                if reason == TypeError::invalid("a warp map requires an input"),
+        ));
 
         let error = TypeError::invalid("a warp map requires a non-empty range of warps in the block");
         for warps in [1..1, 3..5] {

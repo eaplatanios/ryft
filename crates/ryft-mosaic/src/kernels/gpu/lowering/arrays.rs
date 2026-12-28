@@ -1496,7 +1496,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     }
                 } else if data_type.is_integer() {
                     // Ordinary floating-point casts produce poison on NaNs and overflow. The saturating intrinsics
-                    // also define those cases. Widen half-precision inputs exactly to a native conversion operand.
+                    // also define those cases. Widen half-precision inputs exactly to a native conversion input.
                     let value = if source_width < 32 {
                         append(block, arith::extf(values[0], self.mlir_context.float32_type(), location)?)?
                     } else {
@@ -3055,7 +3055,7 @@ mod tests {
     #[test]
     fn test_lowering_array_convert_element_type_integer() {
         let context = MlirContext::new();
-        for (source, target, operand, name) in [
+        for (source, target, input, name) in [
             (DataType::F64, DataType::I32, DataType::F64, "llvm.fptosi.sat"),
             (DataType::F64, DataType::U64, DataType::F64, "llvm.fptoui.sat"),
             (DataType::F32, DataType::I64, DataType::F32, "llvm.fptosi.sat"),
@@ -3068,7 +3068,7 @@ mod tests {
             let module = verified_module(&context, &definition);
             let [cast] = named_operations(&module, "llvm.call_intrinsic");
             assert_eq!(cast.string_attribute("intrin").unwrap().string().as_str(), Ok(name));
-            assert_eq!(cast.operand_value(0).unwrap().r#type().unwrap(), element_type(&context, operand).unwrap());
+            assert_eq!(cast.operand_value(0).unwrap().r#type().unwrap(), element_type(&context, input).unwrap());
             assert_eq!(cast.result(0).unwrap().r#type().unwrap(), element_type(&context, target).unwrap());
             assert_serializes(&module);
         }

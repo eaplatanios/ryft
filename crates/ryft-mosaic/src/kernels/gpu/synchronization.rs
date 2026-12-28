@@ -50,9 +50,10 @@
 //! With 128 threads, thread zero issues tensor memory products. In a specialized CTA of 192 threads, thread 128 issues
 //! them and the last warp copies the next tiles of a pipelined loop. Each tile stays reserved until its producer waits
 //! and the CTA publishes the copy. Reuse also requires a barrier after the last reader, including a product that reads
-//! the tile directly. With 256 threads the first 128 run the product ring. Replay checks the logical load before the
-//! next product. The second warpgroup reads the preceding result from one half of the allocation while the next
-//! product writes to the other half.
+//! the tile directly. With 256 threads the first 128 run the product ring. The second warpgroup reads the preceding
+//! result from one half of the allocation while the next product writes to the other half. CTA replay checks the
+//! logical load, which precedes the next product. A separate replay of the deferred store checks when the physical load
+//! reads each half.
 //!
 //! The compiler's private pipeline for dependent products uses per-slot publication between warps. Replay checks
 //! physical column ranges and the generation of each handoff for every possible tail of the copy ring.
@@ -2656,7 +2657,8 @@ pub(super) enum ProductBarrier {
     /// The copy issuer has published the metadata and the transfers for one input slot have finished.
     Input,
 
-    /// The projections have written their intermediate tiles for the computation warps to read.
+    /// The projections have written their intermediate tiles for the computation warps to read. A ring of explicit
+    /// products has no projections and uses these barriers for the early release of its left-hand side inputs.
     Projection,
 
     /// All computation warps have published the converted rows and any changes to the sum.
@@ -2716,6 +2718,13 @@ pub(super) enum ProductAction {
         transferred: usize,
     },
 
+    /// The copy issuer waits for an explicit product to finish reading its left-hand side input. The product can still
+    /// read the right-hand side input of the same slot.
+    WaitForLeft,
+
+    /// The copy issuer starts to refill the left-hand side input of a slot. [`Self::Copy`] publishes the whole slot.
+    CopyLeft,
+
     /// The matrix issuer waits for the invariant input and the initial sum.
     WaitForInitial,
 
@@ -2727,6 +2736,12 @@ pub(super) enum ProductAction {
 
     /// The matrix issuer waits for all converted rows before starting the accumulating product.
     WaitForRows,
+
+    /// The matrix issuer starts the instructions of an explicit product that releases its left-hand side input early.
+    Multiply,
+
+    /// The matrix issuer signals the last read of the left-hand side input by the instructions that it has started.
+    ReleaseLeft,
 
     /// The accumulating product adds to the sum and signals the release of its input slot on completion.
     Accumulate,
@@ -2759,6 +2774,9 @@ pub(super) enum ProductAction {
         warps: usize,
     },
 
+    /// The copy issuer acquires the last early release of every slot before the loop releases its storage.
+    DrainLeft,
+
     /// The computation warps acquire the last accumulation before the loop releases its storage. In a ring of explicit
     /// products, the copy issuer acquires the last accumulation of every slot instead.
     Drain,
@@ -2771,9 +2789,13 @@ impl ProductAction {
             Self::WaitForReuse | Self::Accumulate | Self::Release | Self::WaitForPrevious { .. } | Self::Drain => {
                 ProductBarrier::Release
             }
-            Self::Copy { .. } | Self::WaitForInput | Self::WaitForData => ProductBarrier::Input,
+            Self::Copy { .. } | Self::CopyLeft | Self::WaitForInput | Self::Multiply | Self::WaitForData => {
+                ProductBarrier::Input
+            }
             Self::WaitForInitial | Self::Initialize { .. } => ProductBarrier::Initial,
-            Self::Project | Self::WaitForProjection => ProductBarrier::Projection,
+            Self::Project | Self::WaitForProjection | Self::WaitForLeft | Self::ReleaseLeft | Self::DrainLeft => {
+                ProductBarrier::Projection
+            }
             Self::WaitForRows | Self::Publish { .. } => ProductBarrier::Rows,
         }
     }
@@ -2782,13 +2804,16 @@ impl ProductAction {
     /// final drain as the step just past the last iteration.
     pub(super) fn distance(self, stages: usize) -> usize {
         match self {
-            Self::WaitForReuse => stages,
-            Self::WaitForRows | Self::Accumulate | Self::Release | Self::Drain => 1,
+            Self::WaitForReuse | Self::WaitForLeft => stages,
+            Self::WaitForRows | Self::Accumulate | Self::Release | Self::DrainLeft | Self::Drain => 1,
             Self::WaitForPrevious { distance } => distance,
             Self::Copy { .. }
+            | Self::CopyLeft
             | Self::WaitForInitial
             | Self::WaitForInput
             | Self::Project
+            | Self::Multiply
+            | Self::ReleaseLeft
             | Self::Initialize { .. }
             | Self::WaitForProjection
             | Self::WaitForData
@@ -2801,12 +2826,14 @@ impl ProductAction {
         matches!(
             self,
             Self::WaitForReuse
+                | Self::WaitForLeft
                 | Self::WaitForInitial
                 | Self::WaitForInput
                 | Self::WaitForRows
                 | Self::WaitForProjection
                 | Self::WaitForData
                 | Self::WaitForPrevious { .. }
+                | Self::DrainLeft
                 | Self::Drain,
         )
     }
@@ -2829,7 +2856,7 @@ pub(super) struct ProductSynchronization {
     products: Vec<ProductAction>,
 
     /// Initialization, row updates and final drain in the order shared by all computation warps. A ring of explicit
-    /// products only has the drain, which its copy issuer performs.
+    /// products only has the final waits, which its copy issuer performs.
     rows: Vec<ProductAction>,
 }
 
@@ -2887,18 +2914,24 @@ impl ProductSynchronization {
     /// The three role bodies may be emitted in any order. Preserve the order of each role's actual sites.
     pub(super) fn record(&mut self, action: ProductAction) {
         match action {
-            ProductAction::WaitForReuse | ProductAction::Copy { .. } => self.copies.push(action),
+            ProductAction::WaitForReuse
+            | ProductAction::WaitForLeft
+            | ProductAction::CopyLeft
+            | ProductAction::Copy { .. } => self.copies.push(action),
             ProductAction::WaitForInitial
             | ProductAction::WaitForInput
             | ProductAction::Project
             | ProductAction::WaitForRows
             | ProductAction::Release
+            | ProductAction::Multiply
+            | ProductAction::ReleaseLeft
             | ProductAction::Accumulate => self.products.push(action),
             ProductAction::Initialize { .. }
             | ProductAction::WaitForProjection
             | ProductAction::WaitForData
             | ProductAction::WaitForPrevious { .. }
             | ProductAction::Publish { .. }
+            | ProductAction::DrainLeft
             | ProductAction::Drain => self.rows.push(action),
         }
     }
@@ -2913,15 +2946,29 @@ impl ProductSynchronization {
         }
 
         let instruction = self.instruction;
-        let [reuse @ ProductAction::WaitForReuse, copy @ ProductAction::Copy { expected, transferred }] =
-            self.copies[..]
-        else {
-            return Err(SynchronizationError::Barrier { instruction, reason: "requires input release before reuse" });
+        let reuse = ProductAction::WaitForReuse;
+        let (copy, expected, transferred, early) = match self.copies[..] {
+            [ProductAction::WaitForReuse, copy @ ProductAction::Copy { expected, transferred }] => {
+                (copy, expected, transferred, false)
+            }
+            [
+                ProductAction::WaitForLeft,
+                ProductAction::CopyLeft,
+                ProductAction::WaitForReuse,
+                copy @ ProductAction::Copy { expected, transferred },
+            ] if self.stages == ProductBarrier::Projection.slots(self.stages) => (copy, expected, transferred, true),
+            _ => {
+                // The early release has one barrier for each of the two projection slots.
+                return Err(SynchronizationError::Barrier {
+                    instruction,
+                    reason: "requires input release before reuse",
+                });
+            }
         };
         check_transaction(instruction, expected, transferred)?;
 
-        if self.products == [ProductAction::WaitForInput, ProductAction::Accumulate] {
-            return self.simulate_explicit(copy);
+        if early || self.products == [ProductAction::WaitForInput, ProductAction::Accumulate] {
+            return self.simulate_explicit(copy, early);
         }
 
         // A pipeline can omit either product. The computation warps then read only staged inputs or only store tiles.
@@ -3119,9 +3166,27 @@ impl ProductSynchronization {
 
     /// Replays a ring of explicit products, which read the input slots without any help from computation warps. The
     /// copy issuer waits for each accumulation exactly once, either before it refills the slot or in the final drain.
-    fn simulate_explicit(&self, copy: ProductAction) -> Result<(), SynchronizationError> {
+    /// With an `early` release, it also waits exactly once for the last read of each left-hand side input.
+    fn simulate_explicit(&self, copy: ProductAction, early: bool) -> Result<(), SynchronizationError> {
         let instruction = self.instruction;
-        if self.rows != [ProductAction::Drain] {
+        if early
+            && self.products
+                != [
+                    ProductAction::WaitForInput,
+                    ProductAction::Multiply,
+                    ProductAction::ReleaseLeft,
+                    ProductAction::Accumulate,
+                ]
+        {
+            return Err(SynchronizationError::Barrier {
+                instruction,
+                reason: "requires ordered product issues and waits",
+            });
+        }
+
+        let drains = [ProductAction::DrainLeft, ProductAction::Drain];
+        let drains = if early { &drains[..] } else { &drains[1..] };
+        if self.rows != drains {
             return Err(SynchronizationError::Barrier {
                 instruction,
                 reason: "requires ordered row accesses and drain",
@@ -3143,9 +3208,18 @@ impl ProductSynchronization {
 
             for iteration in 0..count {
                 apply(ProductAction::WaitForInput, iteration)?;
+
+                // The copy issuer can acquire the early release while the rest of the product still runs.
+                let next = iteration + self.stages;
+                if early {
+                    apply(ProductAction::ReleaseLeft, iteration)?;
+                    if next < count {
+                        apply(ProductAction::WaitForLeft, next)?;
+                    }
+                }
+
                 apply(ProductAction::Accumulate, iteration + 1)?;
 
-                let next = iteration + self.stages;
                 if next < count {
                     apply(ProductAction::WaitForReuse, next)?;
                     apply(copy, next)?;
@@ -3153,7 +3227,9 @@ impl ProductSynchronization {
             }
 
             for iteration in count.saturating_sub(self.stages)..count {
-                apply(ProductAction::Drain, iteration + 1)?;
+                for &drain in drains {
+                    apply(drain, iteration + 1)?;
+                }
             }
 
             if slots.iter().any(|slot| slot.readers != [false; 2]) {
@@ -3166,6 +3242,238 @@ impl ProductSynchronization {
 
         Ok(())
     }
+}
+
+/// One step of the handoff between a product ring and the second warpgroup, which stores the preceding result. The two
+/// halves of one tensor memory allocation trade places after every program. The steps that do not concern the threads
+/// of a single block apply to both blocks of a pair.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum StoreAction {
+    /// The next program starts. Its products write the half that the previous program did not use.
+    BeginProgram,
+
+    /// The body of a loop of masked updates starts. Its products write the half that the program did not use so far.
+    BeginUpdates,
+
+    /// The loop of masked updates ends. The rest of the program uses its original half again.
+    EndUpdates,
+
+    /// The last program has ended.
+    BeginDrain,
+
+    /// The matrix issuer starts to write the current half.
+    Multiply,
+
+    /// The matrix issuer waits for all products that write the current half.
+    Wait,
+
+    /// The program leaves its complete result in the current half instead of storing it.
+    Defer,
+
+    /// The second warpgroup reads the pending result from the opposite half, if there is one, and stores it.
+    Load,
+
+    /// All threads of each block join. The second warpgroup has then finished its reads.
+    Join,
+
+    /// Both blocks of a pair join after their own threads.
+    JoinPair,
+
+    /// The first warp releases both halves.
+    Release,
+}
+
+/// Record of the [`StoreAction`]s of one launch. Lowering emits the programs and updates of a launch once as the bodies
+/// of loops, so replay repeats the recorded sections. It covers every order of programs with no update, one update or
+/// several updates.
+pub(super) struct StoreSynchronization {
+    /// Load whose store is deferred, used to attribute synchronization failures.
+    instruction: InstructionId,
+
+    /// Whether two blocks compute each result together.
+    pair: bool,
+
+    /// Steps in emission order.
+    actions: Vec<StoreAction>,
+}
+
+impl StoreSynchronization {
+    /// Starts an empty record for the deferred store of `instruction`.
+    pub(super) fn new(instruction: InstructionId, pair: bool) -> Self {
+        Self { instruction, pair, actions: Vec::new() }
+    }
+
+    /// Appends the next step in emission order.
+    pub(super) fn record(&mut self, action: StoreAction) {
+        self.actions.push(action);
+    }
+
+    /// Checks that no product overwrites a result before the second warpgroup has read it and that the final drain
+    /// stores the last result before the release.
+    pub(super) fn simulate(&self) -> Result<(), SynchronizationError> {
+        let sections = self
+            .actions
+            .split_inclusive(|action| {
+                matches!(
+                    action,
+                    StoreAction::BeginProgram
+                        | StoreAction::BeginUpdates
+                        | StoreAction::EndUpdates
+                        | StoreAction::BeginDrain
+                )
+            })
+            .collect::<Vec<_>>();
+        let markers = sections.iter().filter_map(|section| section.last().copied()).collect::<Vec<_>>();
+        let [program, updates, rest, drain] = match (&markers[..], &sections[..]) {
+            ([StoreAction::BeginProgram, StoreAction::BeginDrain, _], &[_, program, drain]) => {
+                [program, &[], &[], drain]
+            }
+            (
+                [
+                    StoreAction::BeginProgram,
+                    StoreAction::BeginUpdates,
+                    StoreAction::EndUpdates,
+                    StoreAction::BeginDrain,
+                    _,
+                ],
+                &[_, program, updates, rest, drain],
+            ) => [program, updates, rest, drain],
+            _ => {
+                return Err(SynchronizationError::Barrier {
+                    instruction: self.instruction,
+                    reason: "requires one recorded program and a final drain",
+                });
+            }
+        };
+
+        // The last launch contains each ordered pair of these update counts in consecutive programs.
+        for launch in [&[][..], &[0], &[1], &[2], &[0, 0, 1, 0, 2, 1, 1, 2, 2, 0]] {
+            let mut halves = StoreHalves::default();
+            for (index, &count) in launch.iter().enumerate() {
+                let current = index % 2;
+                self.replay(&mut halves, program, current)?;
+
+                // A program without masked updates has no section to repeat.
+                let count = if updates.is_empty() { 0 } else { count };
+                for _ in 0..count {
+                    self.replay(&mut halves, updates, 1 - current)?;
+
+                    // The updates replace rows of the full result, so its store cannot follow any of them.
+                    if halves.pending.is_some() {
+                        return Err(SynchronizationError::Barrier {
+                            instruction: self.instruction,
+                            reason: "leaves a deferred result pending after a masked update",
+                        });
+                    }
+                }
+
+                self.replay(&mut halves, rest, current)?;
+            }
+            self.replay(&mut halves, drain, launch.len() % 2)?;
+        }
+
+        Ok(())
+    }
+
+    /// Applies the steps of one section, whose products write the half at `current`.
+    fn replay(
+        &self,
+        halves: &mut StoreHalves,
+        actions: &[StoreAction],
+        current: usize,
+    ) -> Result<(), SynchronizationError> {
+        let opposite = 1 - current;
+        for action in actions {
+            let error = match action {
+                StoreAction::Multiply => {
+                    let idle = halves.states[current] == StoreHalf::Idle && halves.pending != Some(current);
+                    halves.states[current] = StoreHalf::Writing;
+                    (!idle).then_some("overwrites a tensor memory half before its result is stored")
+                }
+                StoreAction::Wait => {
+                    if halves.states[current] == StoreHalf::Writing {
+                        halves.states[current] = StoreHalf::Written;
+                    }
+                    None
+                }
+                StoreAction::Defer => {
+                    let complete = halves.states[current] == StoreHalf::Idle && halves.pending.is_none();
+                    halves.pending = Some(current);
+                    (!complete).then_some("defers a result before it is complete or the previous one is stored")
+                }
+                StoreAction::Load => match halves.pending.take() {
+                    Some(half) => {
+                        let visible = half == opposite && halves.states[half] == StoreHalf::Idle;
+                        halves.states[half] = StoreHalf::Reading;
+                        (!visible).then_some("stores a deferred result from the wrong tensor memory half")
+                    }
+                    None => None,
+                },
+                StoreAction::Join => {
+                    for state in &mut halves.states {
+                        *state = match *state {
+                            StoreHalf::Written => StoreHalf::Idle,
+                            StoreHalf::Reading if self.pair => StoreHalf::Read,
+                            StoreHalf::Reading => StoreHalf::Idle,
+                            state @ (StoreHalf::Idle | StoreHalf::Writing | StoreHalf::Read) => state,
+                        };
+                    }
+                    None
+                }
+                StoreAction::JoinPair => {
+                    for state in &mut halves.states {
+                        if *state == StoreHalf::Read {
+                            *state = StoreHalf::Idle;
+                        }
+                    }
+                    None
+                }
+                StoreAction::Release => {
+                    let idle = halves.states == [StoreHalf::Idle; 2] && halves.pending.is_none();
+                    (!idle).then_some("releases tensor memory before the last result is stored")
+                }
+                StoreAction::BeginProgram
+                | StoreAction::BeginUpdates
+                | StoreAction::EndUpdates
+                | StoreAction::BeginDrain => None,
+            };
+            if let Some(reason) = error {
+                return Err(SynchronizationError::Barrier { instruction: self.instruction, reason });
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Use of one tensor memory half by a product or by the store of its result.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum StoreHalf {
+    /// No thread or product accesses the half. It can still hold a pending result.
+    #[default]
+    Idle,
+
+    /// Products write the half.
+    Writing,
+
+    /// The matrix issuer has waited for the products, but the other threads cannot read the result yet.
+    Written,
+
+    /// The second warpgroup reads the half.
+    Reading,
+
+    /// This block has finished its reads. Products of the pair write to both blocks, so the peer must finish as well.
+    Read,
+}
+
+/// Replay state of both tensor memory halves.
+#[derive(Default)]
+struct StoreHalves {
+    /// Current use of each half.
+    states: [StoreHalf; 2],
+
+    /// Half that holds a result whose store has not started.
+    pending: Option<usize>,
 }
 
 /// Checks that a transaction barrier can count the bytes that it expects and that the copies transfer exactly as many.
@@ -3394,6 +3702,9 @@ mod tests {
 
     use ryft_core::{AtomId, DataType, Layout, RegionId, StridedLayout};
 
+    use super::StoreAction::{
+        BeginDrain, BeginProgram, BeginUpdates, Defer, EndUpdates, Join, JoinPair, Load, Multiply, Release, Wait,
+    };
     use super::*;
 
     /// Identifies a source instruction in the fixture's single canonical region.
@@ -5375,6 +5686,67 @@ mod tests {
     }
 
     #[test]
+    fn test_cta_synchronization_record_tensor_slice() {
+        // The first product initializes the allocation. The second replaces the selected columns while the load runs.
+        let run = |issue: TmemSlice, load: TmemSlice| {
+            let mut synchronization = tensor_plan();
+            for thread in 0..128 {
+                let event = SynchronizationEvent::StoreTensorMemory { value: value(2) };
+                synchronization.record(thread, instruction(2), event).unwrap();
+            }
+            collective(&mut synchronization, 3, SynchronizationEvent::Barrier { site: 3 });
+
+            let event = SynchronizationEvent::IssueTensorMemory {
+                token: value(5),
+                destination: value(2),
+                left: (value(0), transform(0, 16)),
+                right: (value(1), transform(0, 16)),
+                accumulate: false,
+                scales: None,
+                metadata: None,
+            };
+            synchronization.record_tensor_slice(instruction(4), issue);
+            synchronization.record(0, instruction(4), event).unwrap();
+            let commit = SynchronizationEvent::CommitTensorMemory { token: value(5) };
+            synchronization.record(0, instruction(5), commit).unwrap();
+
+            synchronization.record_tensor_slice(instruction(6), load);
+            for thread in 0..128 {
+                let columns = ArraySliceAxis::new(0, usize::from(load.columns()), 1);
+                let axes = vec![ArraySliceAxis::new(thread as usize, 1, 1), columns];
+                let transform = ArrayReferenceTransform::Slice { axes };
+                let event = SynchronizationEvent::LoadTensorMemory { value: value(2), transform };
+                synchronization.record(thread, instruction(6), event).unwrap();
+            }
+            collective(&mut synchronization, 7, SynchronizationEvent::Barrier { site: 7 });
+
+            let wait = SynchronizationEvent::WaitTensorMemory { token: value(5) };
+            synchronization.record(0, instruction(8), wait).unwrap();
+            collective(&mut synchronization, 9, SynchronizationEvent::Barrier { site: 9 });
+            tensor_release(&mut synchronization, 10);
+            synchronization.simulate().map(|_| ())
+        };
+        let slice = |start, columns| TmemSlice::new(start, columns).unwrap();
+        let pending = Err(SynchronizationError::TensorMemory {
+            value: value(2),
+            instruction: instruction(6),
+            reason: "matrix completion is not published to the CTA",
+        });
+
+        // Adjacent selections share no column. Partial overlaps conflict in either order.
+        assert_eq!(run(slice(0, 4), slice(4, 4)), Ok(()));
+        assert_eq!(run(slice(4, 4), slice(0, 4)), Ok(()));
+        assert_eq!(run(slice(0, 4), slice(2, 4)), pending);
+        assert_eq!(run(slice(2, 4), slice(0, 4)), pending);
+
+        // An index with two values at a distance of two columns can select any of the first four columns.
+        let indexed = slice(0, 2).with_index(2, 2).unwrap();
+        assert_eq!(run(indexed, slice(4, 4)), Ok(()));
+        assert_eq!(run(indexed, slice(2, 2)), pending);
+        assert_eq!(run(slice(2, 2), indexed), pending);
+    }
+
+    #[test]
     fn test_cta_synchronization_simulate_tensor_memory_collective_deadlock() {
         let mut synchronization = with_storage(128, [(value(2), ArrayType::new_static(DataType::F32, [128, 8]))]);
         for thread in 0..31 {
@@ -6614,6 +6986,138 @@ mod tests {
             run(1, &[reuse, copy, input, accumulate, drain]),
             barrier("requires between two and eight input slots")
         );
+    }
+
+    #[test]
+    fn test_product_synchronization_simulate_early_release() {
+        let reuse = ProductAction::WaitForReuse;
+        let left = ProductAction::WaitForLeft;
+        let copy_left = ProductAction::CopyLeft;
+        let copy = ProductAction::Copy { expected: 256, transferred: 256 };
+        let input = ProductAction::WaitForInput;
+        let multiply = ProductAction::Multiply;
+        let release = ProductAction::ReleaseLeft;
+        let accumulate = ProductAction::Accumulate;
+        let drain_left = ProductAction::DrainLeft;
+        let drain = ProductAction::Drain;
+        let run = |stages, copies: &[ProductAction], products: &[ProductAction], drains: &[ProductAction]| {
+            let mut ring = ProductSynchronization::new(instruction(1), stages);
+            for &action in [copies, products, drains].into_iter().flatten() {
+                ring.record(action);
+            }
+            ring.simulate()
+        };
+        let barrier = |reason| Err(SynchronizationError::Barrier { instruction: instruction(1), reason });
+
+        let copies = [left, copy_left, reuse, copy];
+        let products = [input, multiply, release, accumulate];
+        let drains = [drain_left, drain];
+        assert_eq!(run(2, &copies, &products, &drains), Ok(()));
+
+        // The left copy overwrites an input that the product still reads, or the right copy does.
+        for copies in [
+            &[copy_left, left, reuse, copy][..],
+            &[copy_left, reuse, copy],
+            &[left, copy_left, copy, reuse],
+            &[left, copy_left, copy],
+        ] {
+            assert_eq!(run(2, copies, &products, &drains), barrier("requires input release before reuse"));
+        }
+
+        // A commit covers only the instructions before it, so this release would not wait for the product.
+        for products in [
+            &[input, release, multiply, accumulate][..],
+            &[input, multiply, accumulate, release],
+            &[input, multiply, accumulate],
+            &[multiply, release, input, accumulate],
+        ] {
+            assert_eq!(run(2, &copies, products, &drains), barrier("requires ordered product issues and waits"));
+        }
+
+        // The last releases must arrive before the loop gives up the storage of their barriers.
+        for drains in [&[drain][..], &[drain_left], &[drain, drain_left]] {
+            assert_eq!(run(2, &copies, &products, drains), barrier("requires ordered row accesses and drain"));
+        }
+
+        // Only two barriers serve the early release, and a ring that does not wait for them cannot signal them.
+        assert_eq!(run(3, &copies, &products, &drains), barrier("requires input release before reuse"));
+        assert_eq!(run(2, &[reuse, copy], &products, &[drain]), barrier("requires ordered product issues and waits"));
+    }
+
+    #[test]
+    fn test_store_synchronization_simulate() {
+        let run = |pair, actions: &[StoreAction]| {
+            let mut store = StoreSynchronization::new(instruction(1), pair);
+            for &action in actions {
+                store.record(action);
+            }
+            store.simulate()
+        };
+        let barrier = |reason| Err(SynchronizationError::Barrier { instruction: instruction(1), reason });
+        let overwritten = barrier("overwrites a tensor memory half before its result is stored");
+        let released = barrier("releases tensor memory before the last result is stored");
+
+        // The store overlaps the next product, whose wait joins both warpgroups.
+        let program = [BeginProgram, Join, Load, Multiply, Wait, Join, Defer];
+        let drain = [BeginDrain, Load, Join, Release];
+        assert_eq!(run(false, &[&program[..], &drain].concat()), Ok(()));
+
+        // The product must finish and all threads must join before the result counts as complete.
+        let incomplete = barrier("defers a result before it is complete or the previous one is stored");
+        for program in [
+            &[BeginProgram, Join, Load, Multiply, Join, Defer][..],
+            &[BeginProgram, Join, Load, Multiply, Wait, Defer, Join],
+        ] {
+            assert_eq!(run(false, &[program, &drain].concat()), incomplete);
+        }
+
+        // Without a store during the next product, that product replaces the only pending offset.
+        assert_eq!(run(false, &[&[BeginProgram, Multiply, Wait, Join, Defer][..], &drain].concat()), incomplete);
+
+        // The store of a program must precede the point where the program defers its own result.
+        assert_eq!(
+            run(false, &[&[BeginProgram, Join, Multiply, Wait, Join, Defer, Load][..], &drain].concat()),
+            barrier("stores a deferred result from the wrong tensor memory half"),
+        );
+
+        // The allocation holds the last result until the second warpgroup has read it.
+        for drain in
+            [&[BeginDrain, Join, Release][..], &[BeginDrain, Load, Release], &[BeginDrain, Join, Release, Load]]
+        {
+            assert_eq!(run(false, &[&program[..], drain].concat()), released);
+        }
+
+        // In a pair, the next product also writes to the peer, which may still be reading.
+        let paired = [BeginProgram, Join, JoinPair, Load, Multiply, Wait, Join, Defer];
+        let paired_drain = [BeginDrain, Load, Join, JoinPair, Release];
+        assert_eq!(run(true, &[&paired[..], &paired_drain].concat()), Ok(()));
+        assert_eq!(run(true, &[&program[..], &paired_drain].concat()), overwritten);
+        assert_eq!(run(true, &[&paired[..], &drain].concat()), released);
+
+        assert_eq!(run(false, &program), barrier("requires one recorded program and a final drain"));
+    }
+
+    #[test]
+    fn test_store_synchronization_simulate_updates() {
+        let run = |updates: &[StoreAction]| {
+            let mut store = StoreSynchronization::new(instruction(1), false);
+            let program = [BeginProgram, Join, Load, Multiply, Wait, Join, Defer, BeginUpdates];
+            for &action in program.iter().chain(updates).chain(&[EndUpdates, BeginDrain, Load, Join, Release]) {
+                store.record(action);
+            }
+            store.simulate()
+        };
+
+        // The first update stores the full result. The others find nothing pending and reuse the same half.
+        assert_eq!(run(&[Join, Load, Multiply, Wait, Join]), Ok(()));
+
+        // A later store of the full result would undo the update, and an update cannot defer its own rows.
+        let pending = Err(SynchronizationError::Barrier {
+            instruction: instruction(1),
+            reason: "leaves a deferred result pending after a masked update",
+        });
+        assert_eq!(run(&[Join, Multiply, Wait, Join]), pending);
+        assert_eq!(run(&[Join, Load, Multiply, Wait, Join, Defer]), pending);
     }
 
     #[test]

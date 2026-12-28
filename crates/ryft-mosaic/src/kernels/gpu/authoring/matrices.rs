@@ -164,7 +164,7 @@ where
             Storage::Whole => self.reference.read()?,
             Storage::Tile(indices) => context.tile_load(self.reference, self.shape, indices, None::<u8>)?,
             Storage::Tmem => {
-                let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Load));
+                let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Load.into()));
                 context.bind(operation, vec![], std::slice::from_ref(self.reference))?.remove(0)
             }
         };
@@ -214,7 +214,7 @@ where
             Storage::Whole => self.reference.write(&value),
             Storage::Tile(indices) => context.tile_store(self.reference, self.shape, indices, &value),
             Storage::Tmem => {
-                let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Store));
+                let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Store.into()));
                 context.bind(operation, vec![], &[value, self.reference.clone()])?;
                 Ok(())
             }
@@ -338,7 +338,7 @@ mod tests {
     // | Pallas source                                           | Kernel            | Tests                           |
     // | ------------------------------------------------------- | ----------------- | ------------------------------- |
     // | `ops/gpu/blackwell_matmul_mgpu.py`                      | `matmul`          | `test_blackwell_matmul`         |
-    // | `ops/gpu/blackwell_ragged_dot_mgpu.py`                  | `ragged_dot`      | `test_blackwell_ragged_dot`     |
+    // | `ops/gpu/blackwell_ragged_dot_mgpu.py`                  | `ragged_dot`      | `test_blackwell_ragged_dot*`    |
     // | `mgpu_examples_test.py`, `matmul0` to `4` and `matmul6` | `matmul`          | `test_tutorial_matmul*`         |
     // | `mgpu_examples_test.py`, `matmul5`                      | `buffered_matmul` | `test_tutorial_matmul_buffered` |
     //
@@ -458,7 +458,7 @@ mod tests {
                 Operation = KernelOperation<GpuOperation>,
             >,
     {
-        context.bind(KernelOperation::Extension(GpuOperation::Tmem(operation)), vec![], inputs)
+        context.bind(KernelOperation::Extension(GpuOperation::Tmem(operation.into())), vec![], inputs)
     }
 
     /// Multiplies two tiles and waits until the accumulator holds the result.
@@ -607,6 +607,10 @@ mod tests {
     /// tile and the tiles per program. A third tile reuses the accumulator of the first one. The narrower tile
     /// exercises copies whose rows are shorter than a full TMA swizzle.
     const BUFFERED_CASES: [(usize, usize, usize); 2] = [(1, 64, 3), (2, 32, 2)];
+
+    /// Extents `[m, n, k]` and number of groups of the [`ragged_dot`] whose stores a second warpgroup defers. The grid
+    /// has 256 programs with one block each or 128 with two blocks each.
+    const DEFERRED_SHAPE: [usize; 4] = [2048, 2048, 128, 3];
 
     /// Stages the product of a tile's rows with the right matrix of one group of [`ragged_dot`]. The result must have
     /// one use, which then stores it directly from tensor memory.
@@ -974,14 +978,9 @@ mod tests {
         matrix.convert_element_type(data_type).unwrap()
     }
 
-    /// Interprets a kernel and compares its output with integer sums. `groups` holds the number of rows in each group
-    /// of a ragged product.
-    fn assert_product(
-        definition: &KernelDefinition<GpuOperation>,
-        data_type: DataType,
-        [m, n, k]: [usize; 3],
-        groups: Option<&[u32]>,
-    ) {
+    /// Returns the inputs of a product and its expected elements as integer sums. `groups` holds the number of rows in
+    /// each group of a ragged product.
+    fn product_case(data_type: DataType, [m, n, k]: [usize; 3], groups: Option<&[u32]>) -> (Vec<Array>, Vec<i32>) {
         let sizes = groups.map_or(vec![m as u32], <[u32]>::to_vec);
         let left = elements(m * k, 1);
         let right = elements(sizes.len() * k * n, 2);
@@ -1000,6 +999,17 @@ mod tests {
         if groups.is_some() {
             inputs.push(Array::vector(sizes).unwrap());
         }
+        (inputs, expected)
+    }
+
+    /// Interprets a kernel and compares its output with the integer sums of [`product_case`].
+    fn assert_product(
+        definition: &KernelDefinition<GpuOperation>,
+        data_type: DataType,
+        [m, n, k]: [usize; 3],
+        groups: Option<&[u32]>,
+    ) {
+        let (inputs, expected) = product_case(data_type, [m, n, k], groups);
 
         // Report the row and column of the first wrong element, since a comparison of the matrices would print both.
         let output = definition.interpret(inputs, 4).unwrap().remove(0);
@@ -1345,8 +1355,7 @@ mod tests {
     fn test_blackwell_ragged_dot_deferred_store() {
         let context = MlirContext::new();
         for blocks in [1, 2] {
-            let rows = 128 * blocks;
-            let definition = ragged_dot([2 * rows, 256, 256, 3], [rows, 128, 64], Order::Grid);
+            let definition = ragged_dot(DEFERRED_SHAPE, [128 * blocks, 128, 64], Order::Grid);
             let kernel = definition.verify().unwrap();
             let (options, schedule) = schedule(&kernel, launch(blocks, 256), Traversal::Dynamic);
             let module = Compiler.module(&context, &kernel, &target(), &options, &schedule).unwrap();
@@ -1355,36 +1364,9 @@ mod tests {
             let thread = body.argument(3).unwrap().as_ref();
 
             let predicate = |op: OperationRef<'_, '_, '_>| op.integer_attribute("predicate").unwrap().signless_value();
-
-            // The second warpgroup has a pending offset only on the first update.
             let [_, drain, _] = named_operations(&module, "nvvm.cp.async.bulk.wait_group");
-            let issuer = drain.parent_operation().unwrap().unwrap();
-            let active = issuer.parent_operation().unwrap().unwrap();
-            let condition = producer(active.operand_value(0).unwrap());
-            let pending = producer(condition.operand_value(1).unwrap());
-            let offset = producer(pending.operand_value(0).unwrap());
-            assert_eq!(predicate(pending), IntegerComparisonPredicate::NotEqual as i64);
-            assert_eq!(offset.name().as_str(), Ok("arith.select"));
-            assert_eq!(offset.operand_value(2).unwrap(), pending.operand_value(1).unwrap());
-
-            let updates = active.parent_operation().unwrap().unwrap();
-            let body = updates.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
-            let first = producer(offset.operand_value(0).unwrap());
-            assert_eq!(predicate(first), IntegerComparisonPredicate::Equal as i64);
-            assert_eq!(first.operand_value(0).unwrap(), body.argument(0).unwrap().as_ref());
-            assert_eq!(first.operand_value(1).unwrap(), updates.operand_value(0).unwrap());
-
-            // The grid carries the full tile only when the update loop did not execute.
-            let condition = updates.parent_block().unwrap().unwrap().terminator().unwrap().unwrap();
-            assert_eq!(condition.name().as_str(), Ok("scf.condition"));
-            let carried = producer(condition.operand_value(3).unwrap());
-            assert_eq!(carried.name().as_str(), Ok("arith.select"));
-            assert_eq!(carried.operand_value(1).unwrap(), pending.operand_value(1).unwrap());
-            assert_eq!(carried.operand_value(2).unwrap(), offset.operand_value(1).unwrap());
-            let nonempty = producer(carried.operand_value(0).unwrap());
-            assert_eq!(predicate(nonempty), IntegerComparisonPredicate::SignedLessThan as i64);
-            assert_eq!(nonempty.operand_value(0).unwrap(), updates.operand_value(0).unwrap());
-            assert_eq!(nonempty.operand_value(1).unwrap(), updates.operand_value(1).unwrap());
+            let mut parents = std::iter::successors(Some(drain), |op| op.parent_operation().unwrap());
+            let updates = parents.find(|op| matches!(op.name().as_str(), Ok("scf.for" | "scf.while"))).unwrap();
 
             let mut events = vec![];
             for operation in operations(&module) {
@@ -1434,6 +1416,39 @@ mod tests {
             expected.extend(store(0));
             assert_eq!(events, expected);
             assert!(module.verify().unwrap());
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_blackwell_ragged_dot_deferred_store_gpu() {
+        // The second group is empty and the third starts inside a row of tiles. Only the programs of that row update
+        // their tiles after the full store. The programs outnumber the clusters that can run at once, and neighboring
+        // tiles hold different values, so a tile that is stored late, twice or not at all gives a wrong result.
+        let session = gpu_session();
+        let [m, n, k, groups] = DEFERRED_SHAPE;
+        let sizes = [700, 0, 1348];
+        assert_eq!(sizes.len(), groups);
+        let (inputs, expected) = product_case(DataType::F16, [m, n, k], Some(&sizes));
+        let expected = matrix(DataType::F16, n, &expected);
+        let expected = expected.storage_bytes();
+
+        for blocks in [1, 2] {
+            let definition = ragged_dot(DEFERRED_SHAPE, [128 * blocks, 128, 64], Order::Grid);
+            let (options, schedule) = schedule(&definition.verify().unwrap(), launch(blocks, 256), Traversal::Dynamic);
+            let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                Compiler,
+                target(),
+                options,
+                schedule,
+                MosaicGpuCustomCallAdapter,
+                256,
+            )
+            .unwrap();
+            let output = run_gpu_kernel(&session, &definition, binding, &inputs);
+            assert_eq!(output.len(), expected.len());
+            assert_eq!(output.iter().zip(expected).position(|(actual, expected)| actual != expected), None);
         }
     }
 

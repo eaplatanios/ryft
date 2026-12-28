@@ -766,23 +766,23 @@ mod tests {
         Add, Array, ArrayIrType, ArrayIrValue, Broadcast, Compare, CompilationTracer, Context as CoreContext,
         ConvertElementType, Device, DeviceMesh, DimensionValue, LogicalMesh, MeshAxis, MeshAxisType, Mul, Not,
         ParameterProjection, ProjectedValue, ReferenceRead, ReferenceWrite, Reshape, ShardMapOptions, Sharding,
-        ShardingDimension, StagedFunction, Sub, ValueProjection, bf16, shard_map,
+        ShardingDimension, StagedFunction, Sub, TypeError, ValueProjection, bf16, shard_map,
     };
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelDefinition, KernelOperation,
-        KernelParameter, KernelParameterAccess, KernelReferenceTarget, KernelSchedule, KernelSetting, PeerKernel,
-        PeerReduction, PeerWindow,
+        Grid, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelDefinition, KernelError,
+        KernelOperation, KernelParameter, KernelParameterAccess, KernelReferenceTarget, KernelSchedule, KernelSetting,
+        PeerKernel, PeerReduction, PeerWindow,
     };
     use ryft_macros::kernel;
-    use ryft_mlir::Context;
+    use ryft_mlir::{Context, OperationResultRef, ValueRef};
     use ryft_xla::{
         Array as XlaArray, ArrayTracer, CompilationOptions, FromPjrt, KernelCompilerBinding, KernelStagingContext,
         PeerKernelBinding, Session, Value as XlaValue,
     };
 
-    use crate::kernels::gpu::authoring::tmem_matmul;
+    use crate::kernels::gpu::authoring::{tmem_matmul, trace_event};
     use crate::kernels::gpu::lowering::tests::{
-        assert_serializes, double_projection_definition, integer_constant, producer,
+        assert_serializes, double_projection_definition, evaluate, integer_constant, producer,
     };
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
     use crate::kernels::gpu::tests::{gpu_session, named_operations, operations};
@@ -1175,7 +1175,8 @@ mod tests {
         let target = Target::new(9, 0).unwrap();
         assert!(matches!(
             plan.clone().with_multimem(&target.clone().with_ptx_version(8, 0)),
-            Err(Error::Unsupported { operation: "peer protocol", reason }) if reason.contains("PTX 8.1"),
+            Err(Error::Unsupported { operation: "peer protocol", reason })
+                if reason == "multimem requires PTX 8.1 or later",
         ));
 
         // A direct remote write has one owner even when the signal goes to every rank.
@@ -1375,6 +1376,48 @@ mod tests {
                                   bulk stores, or assertions",
             ));
         }
+    }
+
+    #[test]
+    fn test_peer_plan_validate_trace_event() {
+        let array = ArrayType::new_static(DataType::F32, [4]);
+        let events = ArrayType::new_static(DataType::U64, [3]);
+        let parameters = vec![
+            KernelParameter::whole_array(array.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(array, KernelParameterAccess::WriteOnly).unwrap(),
+            KernelParameter::whole_array(events, KernelParameterAccess::ReadWrite).unwrap(),
+        ];
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            references[1].write(&references[0].read()?)?;
+            trace_event(&references[2], 1)
+        })
+        .unwrap();
+
+        // An event updates its buffer in place, which already rules out a peer kernel with the same body.
+        assert_eq!(
+            PeerKernel::new(definition.clone(), vec![PeerBinding::Output { parameter: 1 }]).unwrap_err(),
+            KernelError::Type(TypeError::invalid("peer kernels cannot update inputs")),
+        );
+
+        let verified = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::default();
+        let context = Context::new();
+        Compiler.module(&context, &verified, &target, &options, &schedule).unwrap();
+
+        // Only the plan of another kernel can therefore reach the compiler. The event is rejected before the source.
+        let kernel = pair(DataType::F32, 4);
+        let mesh = mesh(2);
+        let protocol = kernel.verify_protocol(&mesh, [&EXCHANGE, &EXCHANGE]).unwrap();
+        let options = options.with_peers(PeerPlan::new(&protocol).unwrap());
+        assert!(matches!(
+            Compiler.module(&context, &verified, &target, &options, &schedule).unwrap_err().into_cause(),
+            Error::Unsupported { operation: "mosaic_gpu.trace", reason }
+                if reason == "trace events require an ordinary single-block schedule without peer transfers or \
+                              pipelined loops",
+        ));
     }
 
     #[test]
@@ -1596,6 +1639,79 @@ mod tests {
         let groups = names.chunk_by(|left, right| left == right).map(|group| (group[0].as_str(), group.len()));
         let expected = [("nvvm.wgmma.mma_async", 12), ("scf.while", 2), ("nvvm.wgmma.mma_async", 12), ("scf.while", 2)];
         assert_eq!(groups.collect::<Vec<_>>(), expected);
+        assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_lowering_peer_exchange() {
+        let input =
+            KernelParameter::whole_array(ArrayType::new_static(DataType::U32, [4]), KernelParameterAccess::ReadOnly)
+                .unwrap();
+        let output = input.clone().with_access(KernelParameterAccess::WriteOnly);
+        let operation = KernelCallOperation::new(Grid::empty(), vec![input, output.clone(), output]).unwrap();
+        let launch = Launch::new(32).unwrap();
+        let (definition, choice) = ExplicitKernel::trace(operation, launch, |kernel, references, _| {
+            let [local, tile, copy] = references.as_slice() else { unreachable!() };
+            tile.write(&local.read()?)?;
+            kernel.exchange(&[tile], &[tile])?;
+            copy.write(&tile.read()?)
+        })
+        .unwrap();
+        let kernel = PeerKernel::new_with_ranks(definition, vec![PeerBinding::Output { parameter: 1 }], 3).unwrap();
+        let ready = [1, 2, 0].map(|rank| [PeerSignal::Single { rank, semaphore: 0, count: 1 }]);
+        let steps = ready.each_ref().map(|signal| {
+            [PeerStep::Run, PeerStep::Signal(signal), PeerStep::Wait { semaphore: 0, count: 1 }, PeerStep::Run]
+        });
+        let mesh = mesh(3);
+        let protocol = kernel.verify_protocol(&mesh, steps.each_ref().map(|steps| steps.as_slice())).unwrap();
+        let options = Options::default().with_loop_schedule(choice).with_peers(PeerPlan::new(&protocol).unwrap());
+
+        let context = Context::new();
+        let verified = kernel.definition().verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let module = Compiler.module(&context, &verified, &target, &options, &KernelSchedule::default()).unwrap();
+        let operations = operations(&module);
+
+        // The first word of the address table is the rank. Find the table entries that supply the address of a buffer
+        // on ranks zero to two. Buffers in shared memory and the input of this rank do not use the table.
+        let word = operations.iter().find(|operation| operation.name().as_str() == Ok("memref.load")).unwrap();
+        let word = word.result(0).unwrap().as_ref();
+        let entries = |mut value: ValueRef<'_, '_, '_>| {
+            loop {
+                let operation = value.cast::<OperationResultRef>()?.operation().unwrap();
+                let input = |index| operation.operand_value(index).unwrap();
+                value = match operation.name().as_str().unwrap() {
+                    "memref.load" => return Some([0, 1, 2].map(|rank| evaluate(input(1), vec![(word, rank)]))),
+                    "builtin.unrealized_conversion_cast" | "llvm.inttoptr" => input(0),
+                    "llvm.insertvalue" if producer(input(1)).name().as_str() == Ok("llvm.mlir.constant") => input(0),
+                    "llvm.insertvalue" => input(1),
+                    _ => return None,
+                };
+            }
+        };
+
+        let mut accesses = Vec::new();
+        for operation in &operations {
+            let access = match operation.name().as_str().unwrap() {
+                "memref.load" => entries(operation.operand_value(0).unwrap()).map(|entries| ("load", entries)),
+                "memref.store" => entries(operation.operand_value(1).unwrap()).map(|entries| ("store", entries)),
+                "scf.while" => Some(("wait", [0; 3])),
+                _ => None,
+            };
+            accesses.extend(access);
+        }
+        accesses.dedup();
+
+        // Four header words precede one row of three addresses per buffer. Rows two and three belong to the outputs.
+        // Each rank writes the tile of the next rank. After the exchange it reads the tile that it received.
+        let expected = [
+            ("store", [11, 12, 10]),
+            ("wait", [0; 3]),
+            ("load", [10, 11, 12]),
+            ("store", [13, 14, 15]),
+            ("wait", [0; 3]),
+        ];
+        assert_eq!(accesses, expected);
         assert_serializes(&module);
     }
 
@@ -1858,12 +1974,44 @@ mod tests {
 
     #[test]
     #[ignore = "requires two peer-connected B200 GPUs and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_bind_peers_multicast_gpu() {
+        let session = gpu_session();
+        let (mesh, sharding) = vector_mesh(&session, 2);
+
+        // Rank zero replaces the second half of both outputs with the first half of its own. With symmetric memory,
+        // the aligned `F32` elements take the vector form of the store and the others take the scalar forms.
+        let publish = PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]);
+        let ready = PeerStep::Wait { semaphore: 0, count: 2 };
+        let source = PeerWindow::new(1, 0);
+        let destination = PeerWindow::new(1, 512);
+        let sender = [
+            PeerStep::Run,
+            publish,
+            ready,
+            PeerStep::MulticastStore { source, destination, elements: 512 },
+            PeerStep::Signal(&[PeerSignal::Single { rank: 1, semaphore: 1, count: 1 }]),
+        ];
+        let receiver = [PeerStep::Run, publish, ready, PeerStep::Wait { semaphore: 1, count: 1 }];
+        for data_type in [DataType::F32, DataType::F64, DataType::U32] {
+            let kernel = pair(data_type, 1024);
+            let protocol = kernel.verify_protocol(&mesh, [&sender, &receiver]).unwrap();
+            let inputs = [0, 1024].map(|start| {
+                let values = Array::vector((start..start + 1024).map(|value| value as f32).collect()).unwrap();
+                [values.convert_element_type(data_type).unwrap()]
+            });
+            let input_type = ArrayType::new_static(data_type, [2048]).with_sharding(sharding.clone()).unwrap();
+            check_native_peer(&session, &protocol, Options::default(), [input_type], &[inputs]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires two peer-connected B200 GPUs and PJRT_PLUGIN_CUDA_13_LIB"]
     fn test_bind_peers_exchange_sum_gpu() {
         let session = gpu_session();
         let (mesh, sharding) = vector_mesh(&session, 2);
 
-        // Both ranks publish squares twice. Each rank scales the first sum by its own input to form the
-        // second operand. The publication slots cannot be reused until both ranks have read them.
+        // Both ranks publish squares twice. Each rank scales the first sum by its own input before it squares the
+        // result for the second sum. The publication slots cannot be reused until both ranks have read them.
         let array = ArrayType::new_static(DataType::U32, [1000]);
         let input = KernelParameter::whole_array(array, KernelParameterAccess::ReadOnly).unwrap();
         let output = input.clone().with_access(KernelParameterAccess::WriteOnly);
@@ -2100,8 +2248,8 @@ mod tests {
         let (definition, choice) = ExplicitKernel::trace(operation, launch, |kernel, references, _| {
             let [left, right, rank, delay, shard, output] = references.as_slice() else { unreachable!() };
             let context = left.context();
-            let tmem = |operation, inputs: &[_]| {
-                context.bind(KernelOperation::Extension(GpuOperation::Tmem(operation)), vec![], inputs)
+            let tmem = |operation: TmemOperation, inputs: &[_]| {
+                context.bind(KernelOperation::Extension(GpuOperation::Tmem(operation.into())), vec![], inputs)
             };
 
             // Zero and one are their own squares, so the delay does not change the index.

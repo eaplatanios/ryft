@@ -131,9 +131,10 @@ where
 ///
 /// Use this helper in the kernel entry region or in a bounded loop body. Each iteration gets its own accumulator.
 /// Native lowering requires compute capability 10.0, 10.1, 10.3, 10.7 or 11.0. Only 10.0, 10.1 and 11.0 support
-/// `I8` products. Each cluster needs one block of 128 threads per 64 or 128 rows. A single block can also use 192
-/// threads to dedicate separate warps to matrix instructions and copies. Two blocks with 192 threads each reject this
-/// helper, because they only admit sums of several products that a loop adds to one accumulator.
+/// `I8` products. Each cluster needs one block of 128 threads per 64 or 128 rows, or 256 threads per block when a
+/// second warpgroup stores the preceding result. A single block can also use 192 threads to dedicate separate warps to
+/// matrix instructions and copies. Two blocks with 192 threads each reject this helper, because they only admit sums
+/// of several products that a loop adds to one accumulator.
 ///
 /// # Errors
 ///
@@ -332,7 +333,7 @@ where
     /// if the callback catches the error.
     pub fn wait(&mut self) -> Result<(), ProgramError> {
         let Some(token) = self.pending.as_ref().map_err(Clone::clone)? else { return Ok(()) };
-        let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Wait));
+        let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Wait.into()));
         self.pending = token.context().bind(operation, vec![], std::slice::from_ref(token)).map(|_| None);
         self.pending.as_ref().map(|_| ()).map_err(Clone::clone)
     }
@@ -350,7 +351,7 @@ where
 {
     /// Allocates one uninitialized destination.
     fn allocate(context: &C, rows: u16, columns: u16, data_type: DataType) -> Result<Self, ProgramError> {
-        let operation = GpuOperation::Tmem(TmemOperation::Allocate { rows, columns, data_type });
+        let operation = GpuOperation::Tmem(TmemOperation::Allocate { rows, columns, data_type }.into());
         let root = context.bind(KernelOperation::Extension(operation), vec![], &[])?.remove(0);
         Ok(Self { root })
     }
@@ -358,23 +359,24 @@ where
     /// Reserves the allocation and commits the product. Its token remains private until the next wait.
     fn issue(&self, left: &Tracer<C>, right: &Tracer<C>, accumulate: bool) -> Result<Tracer<C>, ProgramError> {
         let inputs = [left.clone(), right.clone(), self.root.clone()];
-        let operation = GpuOperation::Tmem(TmemOperation::Mma { accumulate: accumulate.into(), left_in_tmem: false });
+        let operation =
+            GpuOperation::Tmem(TmemOperation::Mma { accumulate: accumulate.into(), left_in_tmem: false }.into());
         let token = self.root.context().bind(KernelOperation::Extension(operation), vec![], &inputs)?.remove(0);
-        let commit = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Commit));
+        let commit = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Commit.into()));
         self.root.context().bind(commit, vec![], std::slice::from_ref(&token))?;
         Ok(token)
     }
 
     /// Loads an immutable result independent of the allocation's subsequent release.
     fn load(&self) -> Result<ProjectedValue<ArrayType, Tracer<C>>, ProgramError> {
-        let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Load));
+        let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Load.into()));
         let value = self.root.context().bind(operation, vec![], std::slice::from_ref(&self.root))?.remove(0);
         Ok(ValueProjection::<ArrayType>::into_projected(value)?)
     }
 
     /// Consumes the handle explicitly so a failed release propagates to the trace.
     fn release(self) -> Result<(), ProgramError> {
-        let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Release));
+        let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Release.into()));
         self.root.context().bind(operation, vec![], std::slice::from_ref(&self.root))?;
         Ok(())
     }
@@ -401,16 +403,16 @@ mod tests {
 
     use ryft_core::{
         Add, And, Array, ArrayIrValue, Broadcast, Compare, Context, ConvertElementType, DataType, DimensionToScalar,
-        Div, Exp, Log, Maximum, Minimum, Mul, Reduce, ReferenceRead, ReferenceWrite, Reshape, Select, Sub,
-        TracingContext, Transpose, bf16, f16,
+        Div, Exp, InstructionId, Log, Maximum, Minimum, Mul, Reduce, ReferenceRead, ReferenceRoot, ReferenceWrite,
+        Reshape, Select, Sub, TracingContext, Transpose, bf16, f16,
     };
     use ryft_kernels::KernelParameterAccess::{ReadOnly, WriteOnly};
     use ryft_kernels::MappingExpression::{Constant, GridCoordinate};
     use ryft_kernels::authoring::references::KernelReference;
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelDefinition,
-        KernelError, KernelParameter, KernelParameterAccess, KernelReferenceTarget, KernelSchedule,
-        KernelValidationError, MappingExpression, ParameterWindow,
+        KernelError, KernelInitializationError, KernelParameter, KernelParameterAccess, KernelReferenceTarget,
+        KernelSchedule, KernelValidationError, MappingExpression, ParameterWindow,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::nvvm::WgmmaType;
@@ -1148,19 +1150,31 @@ mod tests {
 
     #[test]
     fn test_trace_event() {
-        // The count is read before each event, so the window must be initialized and independently writable.
-        let buffer = ArrayType::new_static(DataType::U64, [5]);
-        let parameter = KernelParameter::whole_array(buffer, ReadOnly).unwrap();
-        let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
-        let definition = KernelDefinition::trace(call, |(references, _)| trace_event(&references[0], 3));
+        // Each event reads the count before it updates the buffer, so the buffer must be writable and initialized.
+        let trace = |access| {
+            let buffer = ArrayType::new_static(DataType::U64, [5]);
+            let parameter = KernelParameter::whole_array(buffer, access).unwrap();
+            let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+            KernelDefinition::trace(call, |(references, _)| trace_event(&references[0], 3))
+        };
         assert!(matches!(
-            definition,
+            trace(ReadOnly),
             Err(KernelError::Validation(KernelValidationError::DisallowedAccess {
                 input_index: 0,
                 operation: "mosaic_gpu.trace",
                 ..
             }))
         ));
+
+        let definition = trace(WriteOnly).unwrap();
+        let region = definition.body().entry_region_ref().id();
+        assert_eq!(
+            definition.verify().unwrap_err(),
+            KernelInitializationError::UninitializedRead {
+                instruction: InstructionId::new(region, 0),
+                root: ReferenceRoot::RegionInput { region, input_index: 0 },
+            },
+        );
     }
 
     #[test]

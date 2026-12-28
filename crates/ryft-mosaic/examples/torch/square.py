@@ -1,6 +1,7 @@
 """Call the Ryft square kernel on tensors owned by PyTorch.
 
-Expose one compatible GPU with CUDA_VISIBLE_DEVICES and set RYFT_TORCH_LIBRARY to the path to libryft_torch.so.
+Expose one compatible GPU with `CUDA_VISIBLE_DEVICES` and set `RYFT_TORCH_LIBRARY` to the path to `libryft_torch.so`.
+The commands at the top of `test_square.py` build that library and run the example.
 """
 
 import ctypes

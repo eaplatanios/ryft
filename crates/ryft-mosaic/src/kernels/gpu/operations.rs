@@ -5,7 +5,6 @@
 //! describes when writes become visible and encodes the payload for the kernel's semantic key.
 //! [`Compiler`](crate::kernels::gpu::Compiler) then checks the target and tile sizes before lowering the kernel.
 
-use std::any::Any;
 use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
 use std::sync::LazyLock;
@@ -17,13 +16,47 @@ use ryft_core::{
     RegionInterface, StagingContext, Tracer, TypeError,
 };
 use ryft_kernels::{
-    KernelExtension, KernelExtensionMemorySemantics, KernelOperation, KernelReferenceSlice, NoKernelExtension,
+    KernelExtension, KernelExtensionMemorySemantics, KernelOperation, KernelReferenceSlice, KernelSliceIndex,
+    NoKernelExtension,
 };
 
 use crate::kernels::gpu::native::NativeBlock;
 use crate::kernels::gpu::quantization::QuantizationOperation;
-use crate::kernels::gpu::tmem::{TmemAccess, TmemOperation, block_scaled_shape};
-use crate::kernels::gpu::{Error, accumulation_type, supports_product};
+use crate::kernels::gpu::tmem::{TmemAccess, block_scaled_shape};
+use crate::kernels::gpu::{accumulation_type, supports_product};
+
+/// Kernel extensions that the Mosaic GPU compiler accepts. [`NoKernelExtension`] is for portable kernels and
+/// [`GpuOperation`] for kernels that select GPU instructions.
+///
+/// This trait is sealed. Verification checks the signature and the effects of the original extension, so the compiler
+/// must lower exactly that operation. A conversion written outside this crate could change either of them.
+pub trait GpuExtension: KernelExtension + sealed::Sealed {
+    /// Returns the operation that the compiler lowers.
+    fn operation(&self) -> GpuOperation;
+}
+
+impl GpuExtension for NoKernelExtension {
+    #[inline]
+    fn operation(&self) -> GpuOperation {
+        match *self {}
+    }
+}
+
+impl GpuExtension for GpuOperation {
+    #[inline]
+    fn operation(&self) -> GpuOperation {
+        *self
+    }
+}
+
+/// Restricts [`GpuExtension`] to the implementations in this module.
+mod sealed {
+    /// Marker for the extensions that the compiler can lower.
+    pub trait Sealed {}
+
+    impl Sealed for ryft_kernels::NoKernelExtension {}
+    impl Sealed for super::GpuOperation {}
+}
 
 /// Operations whose instruction selection is part of the kernel contract.
 ///
@@ -32,12 +65,11 @@ use crate::kernels::gpu::{Error, accumulation_type, supports_product};
 /// participating threads, input shapes and storage before constructing native code.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GpuOperation {
-    /// A [`TmemOperation`] that manages tensor memory or issues an asynchronous product on datacenter Blackwell.
-    Tmem(TmemOperation),
-
-    /// A tensor memory operation with [sliced inputs](TmemOperation::with_slice). Any runtime indices follow the
-    /// ordinary inputs in the order described by [`TmemAccess`].
-    TmemAccess(TmemAccess),
+    /// A [`TmemOperation`](super::TmemOperation) that manages tensor memory or issues an asynchronous
+    /// product on datacenter Blackwell. It acts on whole allocations unless the [`TmemAccess`] has
+    /// [slices](TmemAccess::with_slice). Any runtime indices of the slices follow the ordinary inputs
+    /// in the order that [`TmemAccess`] describes.
+    Tmem(TmemAccess),
 
     /// Encodes a tile of activations or weights, or reconstructs one for a matrix product.
     Quantization(QuantizationOperation),
@@ -102,11 +134,13 @@ pub enum GpuOperation {
     /// shape `[M, N]` with native rounding. The accumulator starts at zero unless the product accumulates directly into
     /// an exclusive loop sum. Apply any outer scales separately.
     ///
-    ///   - `MXFP8` uses [`TmemOperation::MmaBlockScaled`] with `F8E4M3FN` arrays `[M, K]` and `[K, N]`, followed by
-    ///     `F8E8M0FNU` scales `[M, K / 32]` and `[N, K / 32]`. Only the right scales are transposed.
-    ///   - `NVFP4` uses [`TmemOperation::MmaNvfp4`] with packed `U8` arrays `[M, K / 2]` and `[N, K / 2]`, followed by
-    ///     signed `F8E4M3FN` scales `[M, K / 16]` and `[N, K / 16]`. Both right inputs are transposed. Each byte holds
-    ///     two `E2M1` values with the earlier contraction element in the low nibble.
+    ///   - `MXFP8` uses [`TmemOperation::MmaBlockScaled`](super::TmemOperation::MmaBlockScaled) with `F8E4M3FN` arrays
+    ///     `[M, K]` and `[K, N]`, followed by `F8E8M0FNU` scales `[M, K / 32]` and `[N, K / 32]`. Only the right scales
+    ///     are transposed.
+    ///   - `NVFP4` uses [`TmemOperation::MmaNvfp4`](super::TmemOperation::MmaNvfp4) with packed `U8` arrays
+    ///     `[M, K / 2]` and `[N, K / 2]`, followed by signed `F8E4M3FN` scales `[M, K / 16]` and `[N, K / 16]`. Both
+    ///     right inputs are transposed. Each byte holds two `E2M1` values with the earlier contraction element in the
+    ///     low nibble.
     ///
     /// `M` must be 128 or 256, `N` a power of two from 32 through 512, and `K` a positive multiple of 32 for `MXFP8` or
     /// 64 for `NVFP4`. Scale storage supports up to 128 blocks along `K`. The compiler may split the output columns and
@@ -167,22 +201,6 @@ impl GpuOperation {
             Some(_) => Ok(Self::Exchange(Exchange { publish, receive })),
         }
     }
-
-    /// Verification checks the original operation's signature and effects. A foreign `Into` implementation can
-    /// change either of them or even return a different operation on each call.
-    pub(super) fn for_lowering(extension: &impl KernelExtension) -> Result<Self, Error> {
-        (extension as &dyn Any).downcast_ref::<Self>().copied().ok_or_else(|| Error::Unsupported {
-            operation: extension.name(),
-            reason: "kernel extensions must be verified as `GpuOperation`".into(),
-        })
-    }
-}
-
-impl From<NoKernelExtension> for GpuOperation {
-    #[inline]
-    fn from(extension: NoKernelExtension) -> Self {
-        match extension {}
-    }
 }
 
 impl Display for GpuOperation {
@@ -197,8 +215,7 @@ impl Operation for GpuOperation {
 
     fn name(&self) -> &'static str {
         match self {
-            Self::Tmem(operation) => operation.name(),
-            Self::TmemAccess(access) => access.operation().name(),
+            Self::Tmem(access) => access.operation().name(),
             Self::Quantization(operation) => operation.name(),
             Self::Atomic(operation) => match operation {
                 AtomicOperation::Add => "mosaic_gpu.atomic_add",
@@ -230,8 +247,7 @@ impl Operation for GpuOperation {
         }
 
         match self {
-            Self::Tmem(operation) => operation.infer_output_types(input_types, region_interfaces),
-            Self::TmemAccess(access) => access.infer_output_types(input_types),
+            Self::Tmem(access) => access.infer_output_types(input_types),
             Self::Quantization(operation) => operation.infer_output_types(input_types),
             Self::Atomic(operation) => {
                 let [ArrayIrType::Reference(destination), ArrayIrType::Array(update)] = input_types else {
@@ -493,8 +509,7 @@ impl Operation for GpuOperation {
         static TRACE: LazyLock<Effects> = LazyLock::new(|| update(ReferenceAccessMode::ReadWrite));
 
         match self {
-            Self::Tmem(operation) => operation.effects(),
-            Self::TmemAccess(access) => access.effects(),
+            Self::Tmem(access) => access.effects(),
             Self::Atomic(_) => Cow::Borrowed(&ATOMIC),
             Self::Trace { .. } => Cow::Borrowed(&TRACE),
             Self::Quantization(_)
@@ -519,8 +534,7 @@ impl Operation for GpuOperation {
 
     fn render(&self, formatter: &mut Formatter<'_>, indentation: usize) -> std::fmt::Result {
         match self {
-            Self::Tmem(operation) => operation.render(formatter, indentation),
-            Self::TmemAccess(access) => access.render(formatter, indentation),
+            Self::Tmem(access) => access.render(formatter, indentation),
             Self::Quantization(QuantizationOperation::Nvfp4Quantize { global_scaling, scale_selection }) => {
                 OperationFormatter::new(formatter, indentation, self.name())?.bracketed(|operation| {
                     operation.field("global_scaling", format_args!("{global_scaling:?}"))?;
@@ -564,8 +578,7 @@ impl ReferenceAccessOperation for GpuOperation {
 
     fn base_input_count(&self) -> usize {
         match self {
-            Self::Tmem(operation) => operation.base_input_count(),
-            Self::TmemAccess(access) => access.input_count(),
+            Self::Tmem(access) => access.input_count(),
             Self::Quantization(operation) => operation.base_input_count(),
             Self::Atomic(_) => 2,
             Self::Native(block) => block.input_count(),
@@ -584,11 +597,17 @@ impl ReferenceAccessOperation for GpuOperation {
         input_index: usize,
     ) -> Option<ReferenceAccessDescriptor<'_, Self::Transform>> {
         let reference = match self {
-            Self::Tmem(operation) => return operation.reference_access_descriptor(input_index),
-            Self::TmemAccess(access) => access.operation().reference_access_descriptor(input_index).is_some(),
+            Self::Tmem(access) => access.operation().reference_access_descriptor(input_index).is_some(),
             Self::Atomic(_) | Self::Trace { .. } => input_index == 0,
             Self::Exchange(_) => input_index < self.base_input_count(),
-            _ => false,
+            Self::Quantization(_)
+            | Self::Native(_)
+            | Self::Swizzle { .. }
+            | Self::WarpMma
+            | Self::Wgmma { .. }
+            | Self::BlockScaledMatmul
+            | Self::Nvfp4 { .. }
+            | Self::Nvfp4Sparse { .. } => false,
         };
         reference.then(|| {
             let count = self.base_input_count();
@@ -602,10 +621,7 @@ impl ReferenceAccessOperation for GpuOperation {
         transforms: Vec<Self::Transform>,
     ) -> Result<Self, ProgramError> {
         match self {
-            Self::Tmem(operation) => {
-                operation.with_reference_access_transforms(input_index, transforms).map(Self::Tmem)
-            }
-            Self::TmemAccess(access) => {
+            Self::Tmem(access) => {
                 access.operation().with_reference_access_transforms(input_index, transforms).map(|_| *self)
             }
             Self::Atomic(_) | Self::Trace { .. } if input_index == 0 && transforms.is_empty() => Ok(*self),
@@ -626,8 +642,7 @@ impl ReferenceAccessOperation for GpuOperation {
 impl KernelExtension for GpuOperation {
     fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
         match self {
-            Self::Tmem(operation) => operation.semantic_key(identity),
-            Self::TmemAccess(access) => access.semantic_key(identity),
+            Self::Tmem(access) => access.semantic_key(identity),
             Self::Quantization(operation) => {
                 let mut key = format!("ryft-mosaic.gpu.operations.v1\0{}\0", operation.name()).into_bytes();
                 // Preserve the four-over-six keys, including the empty suffix for a supplied maximum.
@@ -687,18 +702,35 @@ impl KernelExtension for GpuOperation {
 
     fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
         match self {
-            Self::Tmem(operation) => operation.memory_semantics(),
-            Self::TmemAccess(access) => access.operation().memory_semantics(),
+            Self::Tmem(access) => access.operation().memory_semantics(),
+            Self::Quantization(_)
+            | Self::Atomic(_)
+            | Self::Trace { .. }
+            | Self::Native(_)
+            | Self::Swizzle { .. }
+            | Self::WarpMma
+            | Self::Wgmma { .. }
+            | Self::BlockScaledMatmul
+            | Self::Nvfp4 { .. }
+            | Self::Nvfp4Sparse { .. } => Ok(KernelExtensionMemorySemantics::Synchronous),
             Self::Exchange(_) => Ok(KernelExtensionMemorySemantics::Exchange),
-            _ => Ok(KernelExtensionMemorySemantics::Synchronous),
         }
     }
 
     fn read_condition_input(&self) -> Option<usize> {
         match self {
-            Self::Tmem(operation) => operation.read_condition_input(),
-            Self::TmemAccess(access) => access.operation().read_condition_input(),
-            _ => None,
+            Self::Tmem(access) => access.operation().read_condition_input(),
+            Self::Quantization(_)
+            | Self::Atomic(_)
+            | Self::Trace { .. }
+            | Self::Native(_)
+            | Self::Swizzle { .. }
+            | Self::WarpMma
+            | Self::Wgmma { .. }
+            | Self::BlockScaledMatmul
+            | Self::Nvfp4 { .. }
+            | Self::Nvfp4Sparse { .. }
+            | Self::Exchange(_) => None,
         }
     }
 
@@ -706,12 +738,22 @@ impl KernelExtension for GpuOperation {
         match self {
             // The slice selects positions inside packed metadata. Both element and pair selectors occupy tiles
             // of 16 bytes per row. Only a whole copy can write them, so reserve every tile and check the index.
-            Self::TmemAccess(access) if access.metadata_input() == Some(input_index) => {
-                let (index, _, count) = access.reference_slice(input_index)?.index()?;
-                Some(KernelReferenceSlice::new(3, 0, 16).with_index(index, 0, count))
+            Self::Tmem(access) if access.metadata_input() == Some(input_index) => {
+                let index = access.reference_slice(input_index)?.index()?;
+                Some(KernelReferenceSlice::new(3, 0, 16).with_index(KernelSliceIndex { stride: 0, ..index }))
             }
-            Self::TmemAccess(access) => access.reference_slice(input_index),
-            _ => None,
+            Self::Tmem(access) => access.reference_slice(input_index),
+            Self::Quantization(_)
+            | Self::Atomic(_)
+            | Self::Trace { .. }
+            | Self::Native(_)
+            | Self::Swizzle { .. }
+            | Self::WarpMma
+            | Self::Wgmma { .. }
+            | Self::BlockScaledMatmul
+            | Self::Nvfp4 { .. }
+            | Self::Nvfp4Sparse { .. }
+            | Self::Exchange(_) => None,
         }
     }
 
@@ -738,13 +780,8 @@ pub struct Exchange {
 
 impl Exchange {
     /// Returns the number of leading inputs that the exchange publishes to the group.
-    pub fn publish_count(self) -> usize {
+    pub(super) fn publish_count(self) -> usize {
         self.publish
-    }
-
-    /// Returns the number of trailing inputs that receive values from the group.
-    pub fn receive_count(self) -> usize {
-        self.receive
     }
 }
 
@@ -846,7 +883,7 @@ mod tests {
     use ryft_core::ReferenceType;
 
     use crate::kernels::gpu::native::NativeIntrinsic;
-    use crate::kernels::gpu::tmem::{Accumulation, TmemSlice};
+    use crate::kernels::gpu::tmem::{Accumulation, TmemOperation, TmemSlice};
 
     use super::*;
 
@@ -854,10 +891,10 @@ mod tests {
     fn test_gpu_operation() {
         assert_eq!(GpuOperation::Atomic(AtomicOperation::And).to_string(), "mosaic_gpu.atomic_and");
         assert_eq!(GpuOperation::Trace { id: 17 }.to_string(), "mosaic_gpu.trace [id=17]");
-        assert_eq!(GpuOperation::Tmem(TmemOperation::Wait).to_string(), "mosaic_gpu.tmem.wait");
+        assert_eq!(GpuOperation::Tmem(TmemOperation::Wait.into()).to_string(), "mosaic_gpu.tmem.wait");
 
         let slice = TmemSlice::new(16, 16).unwrap().with_index(32, 2).unwrap();
-        let load = GpuOperation::TmemAccess(TmemOperation::Load.with_slice(0, slice).unwrap());
+        let load = GpuOperation::Tmem(TmemOperation::Load.with_slice(0, slice).unwrap());
         assert_eq!(load.to_string(), "mosaic_gpu.tmem.load [slice[0]=16..32 + 32 * input[1] in 0..2]");
 
         let quantize = QuantizationOperation::Nvfp4Quantize {
@@ -931,7 +968,7 @@ mod tests {
 
         let operation = GpuOperation::exchange(1, 2).unwrap();
         let GpuOperation::Exchange(exchange) = operation else { unreachable!() };
-        assert_eq!((exchange.publish_count(), exchange.receive_count()), (1, 2));
+        assert_eq!(exchange.publish_count(), 1);
         assert_ne!(
             operation.semantic_key(&mut |_| 0).unwrap(),
             GpuOperation::exchange(2, 1).unwrap().semantic_key(&mut |_| 0).unwrap(),
@@ -1355,7 +1392,7 @@ mod tests {
             GpuOperation::Trace { id: 0 }.effects().reference_accesses().collect::<Vec<_>>(),
             vec![(0, ReferenceAccessMode::ReadWrite)],
         );
-        assert_eq!(GpuOperation::Tmem(TmemOperation::Release).effects(), TmemOperation::Release.effects());
+        assert_eq!(GpuOperation::Tmem(TmemOperation::Release.into()).effects(), TmemOperation::Release.effects());
         assert_eq!(GpuOperation::WarpMma.effects().as_ref(), Effects::empty());
         assert_eq!(GpuOperation::Wgmma { accumulate: true }.effects().as_ref(), Effects::empty());
         assert_eq!(GpuOperation::BlockScaledMatmul.effects().as_ref(), Effects::empty());
@@ -1369,7 +1406,7 @@ mod tests {
     #[test]
     fn test_gpu_operation_base_input_count() {
         assert_eq!(GpuOperation::Atomic(AtomicOperation::Or).base_input_count(), 2);
-        assert_eq!(GpuOperation::Tmem(TmemOperation::CopyScales).base_input_count(), 2);
+        assert_eq!(GpuOperation::Tmem(TmemOperation::CopyScales.into()).base_input_count(), 2);
         assert_eq!(GpuOperation::WarpMma.base_input_count(), 3);
         assert_eq!(GpuOperation::Wgmma { accumulate: false }.base_input_count(), 2);
         assert_eq!(GpuOperation::Wgmma { accumulate: true }.base_input_count(), 3);
@@ -1389,7 +1426,7 @@ mod tests {
         assert_eq!(trace.reference_access_descriptor(0), Some(ReferenceAccessDescriptor::new(&[], 1..1)));
         assert_eq!(trace.reference_access_descriptor(1), None);
         assert_eq!(
-            GpuOperation::Tmem(TmemOperation::CopyScales).reference_access_descriptor(1),
+            GpuOperation::Tmem(TmemOperation::CopyScales.into()).reference_access_descriptor(1),
             Some(ReferenceAccessDescriptor::new(&[], 2..2)),
         );
         assert_eq!(GpuOperation::Wgmma { accumulate: true }.reference_access_descriptor(0), None);
@@ -1407,10 +1444,10 @@ mod tests {
             }),
         );
 
-        let copy = GpuOperation::Tmem(TmemOperation::CopyScales);
+        let copy = GpuOperation::Tmem(TmemOperation::CopyScales.into());
         assert_eq!(copy.with_reference_access_transforms(1, vec![]), Ok(copy));
         let slice = TmemSlice::new(4, 4).unwrap();
-        let access = GpuOperation::TmemAccess(TmemOperation::CopyScales.with_slice(1, slice).unwrap());
+        let access = GpuOperation::Tmem(TmemOperation::CopyScales.with_slice(1, slice).unwrap());
         assert_eq!(access.with_reference_access_transforms(1, vec![]), Ok(access));
         assert_eq!(
             access.with_reference_access_transforms(1, vec![ArrayReferenceTransform::Slice { axes: vec![] }]),
@@ -1437,7 +1474,7 @@ mod tests {
             (GpuOperation::Atomic(AtomicOperation::And), b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.atomic_and\0"),
             (GpuOperation::Atomic(AtomicOperation::Or), b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.atomic_or\0"),
             (GpuOperation::Atomic(AtomicOperation::Xor), b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.atomic_xor\0"),
-            (GpuOperation::Tmem(TmemOperation::Commit), b"ryft-mosaic.gpu.tmem.v1\0\x02"),
+            (GpuOperation::Tmem(TmemOperation::Commit.into()), b"ryft-mosaic.gpu.tmem.v1\0\x02"),
             (
                 GpuOperation::Quantization(QuantizationOperation::Nvfp4Quantize {
                     global_scaling: Nvfp4GlobalScaling::PerSlice,
@@ -1495,7 +1532,7 @@ mod tests {
     #[test]
     fn test_gpu_operation_memory_semantics() {
         assert_eq!(
-            GpuOperation::Tmem(TmemOperation::Commit).memory_semantics(),
+            GpuOperation::Tmem(TmemOperation::Commit.into()).memory_semantics(),
             TmemOperation::Commit.memory_semantics(),
         );
         for operation in [
@@ -1515,10 +1552,9 @@ mod tests {
     fn test_gpu_operation_read_condition_input() {
         let product = TmemOperation::Mma { accumulate: Accumulation::Runtime, left_in_tmem: false };
         let slice = TmemSlice::new(0, 32).unwrap().with_index(32, 2).unwrap();
-        let access = GpuOperation::TmemAccess(product.with_slice(2, slice).unwrap());
-        assert_eq!(GpuOperation::Tmem(product).read_condition_input(), Some(3));
+        let access = GpuOperation::Tmem(product.with_slice(2, slice).unwrap());
+        assert_eq!(GpuOperation::Tmem(product.into()).read_condition_input(), Some(3));
         assert_eq!(access.read_condition_input(), Some(3));
-        assert_eq!(access.reference_slice(2), Some(KernelReferenceSlice::new(1, 0, 32).with_index(4, 32, 2)));
         assert_eq!(GpuOperation::Wgmma { accumulate: true }.read_condition_input(), None);
     }
 
@@ -1531,17 +1567,26 @@ mod tests {
         let destination = TmemSlice::new(0, 32).unwrap().with_index(32, 3).unwrap();
         let access = product.with_slice(4, destination).unwrap().with_slice(3, right_scales).unwrap();
         let access = access.with_slice(2, left_scales).unwrap().with_slice(0, left).unwrap();
-        let operation = GpuOperation::TmemAccess(access);
+        let operation = GpuOperation::Tmem(access);
 
         // Index inputs follow ordinary inputs in reference order even when slices were added in reverse.
         assert_eq!(operation.base_input_count(), 8);
-        assert_eq!(operation.reference_slice(0), Some(KernelReferenceSlice::new(1, 0, 128).with_index(5, 128, 2)));
+        assert_eq!(
+            operation.reference_slice(0),
+            Some(KernelReferenceSlice::new(1, 0, 128).with_index(KernelSliceIndex { input: 5, stride: 128, count: 2 }))
+        );
         assert_eq!(operation.reference_slice(1), None);
         assert_eq!(operation.reference_slice(2), Some(KernelReferenceSlice::new(1, 4, 4)));
-        assert_eq!(operation.reference_slice(3), Some(KernelReferenceSlice::new(1, 0, 4).with_index(6, 4, 2)));
-        assert_eq!(operation.reference_slice(4), Some(KernelReferenceSlice::new(1, 0, 32).with_index(7, 32, 3)));
+        assert_eq!(
+            operation.reference_slice(3),
+            Some(KernelReferenceSlice::new(1, 0, 4).with_index(KernelSliceIndex { input: 6, stride: 4, count: 2 }))
+        );
+        assert_eq!(
+            operation.reference_slice(4),
+            Some(KernelReferenceSlice::new(1, 0, 32).with_index(KernelSliceIndex { input: 7, stride: 32, count: 3 }))
+        );
         assert_eq!(operation.reference_slice(5), None);
-        assert_eq!(GpuOperation::Tmem(product).reference_slice(4), None);
+        assert_eq!(GpuOperation::Tmem(product.into()).reference_slice(4), None);
 
         // Slices retain the product's reference modes and completion token without adding reference transforms.
         assert_eq!(operation.effects(), product.effects());
@@ -1557,7 +1602,7 @@ mod tests {
         let native = unsafe { NativeBlock::new(1, CALLS) }.unwrap();
         assert_eq!(GpuOperation::Native(native).replay_cost(), None);
         for operation in [
-            GpuOperation::Tmem(TmemOperation::Commit),
+            GpuOperation::Tmem(TmemOperation::Commit.into()),
             GpuOperation::Quantization(QuantizationOperation::Mxfp8Quantize),
             GpuOperation::Atomic(AtomicOperation::Or),
             GpuOperation::Wgmma { accumulate: true },

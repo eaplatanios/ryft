@@ -224,10 +224,11 @@ impl PeerAdapter {
         let counters = u32::try_from(self.0.counter_words()).map_err(|_| KernelCallError::Invalid {
             message: "Mosaic GPU peer counter count exceeds the supported range".into(),
         })?;
+        let plan = self.0.clone();
         let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
             Compiler,
             target,
-            options.with_peers(self.0.clone()),
+            options.with_peers(plan.clone()),
             schedule,
             self,
             1,
@@ -235,7 +236,7 @@ impl PeerAdapter {
 
         // SAFETY: The compiler and adapter retain the same immutable plan. Its key includes the peer bindings and
         // instructions, and its terminal rendezvous protects every buffer through the last remote access.
-        unsafe { PeerKernelBinding::new(protocol, binding, counters) }
+        unsafe { PeerKernelBinding::new(protocol, binding, counters, plan.symmetric_outputs()) }
     }
 }
 
@@ -981,7 +982,7 @@ mod tests {
     fn test_kernel_extension_from_gpu_operation() {
         let product = TmemOperation::Mma { accumulate: Accumulation::Runtime, left_in_tmem: false };
         for (operation, condition) in
-            [(GpuOperation::Wgmma { accumulate: false }, None), (GpuOperation::Tmem(product), Some(3))]
+            [(GpuOperation::Wgmma { accumulate: false }, None), (GpuOperation::Tmem(product.into()), Some(3))]
         {
             let extension = XlaKernelExtension::from(operation);
             assert_eq!(extension, XlaKernelExtension::new(operation));
@@ -1021,8 +1022,8 @@ mod tests {
 
     #[test]
     fn test_gpu_operation_try_from() {
-        let extension = XlaKernelExtension::new(GpuOperation::Tmem(TmemOperation::CopyScales));
-        assert_eq!(GpuOperation::try_from(extension), Ok(GpuOperation::Tmem(TmemOperation::CopyScales)));
+        let extension = XlaKernelExtension::new(GpuOperation::Tmem(TmemOperation::CopyScales.into()));
+        assert_eq!(GpuOperation::try_from(extension), Ok(GpuOperation::Tmem(TmemOperation::CopyScales.into())));
 
         // The same instruction from another extension family has a different carrier.
         assert!(matches!(

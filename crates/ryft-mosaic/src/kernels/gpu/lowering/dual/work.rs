@@ -13,12 +13,12 @@
 use std::cell::OnceCell;
 
 use ryft_core::{ArrayIrOperation, ArrayMemberType, ArrayOperation, AtomId, DataType, InstructionId, Typed};
-use ryft_kernels::{KernelExtension, KernelOperation, KernelProducers, VerifiedKernel};
+use ryft_kernels::{KernelOperation, KernelProducers, VerifiedKernel};
 
 use crate::kernels::gpu::lowering::memory::{Reduction, plan_reduction, plan_split_product_reduction};
 use crate::kernels::gpu::lowering::tiles::transpose_input;
 use crate::kernels::gpu::lowering::validation::read_only;
-use crate::kernels::gpu::operations::GpuOperation;
+use crate::kernels::gpu::operations::{GpuExtension, GpuOperation};
 use crate::kernels::gpu::quantization::QuantizationOperation;
 
 /// The two-block recognizer requires two projections, two updates and one reduction. Keep the instruction
@@ -81,7 +81,7 @@ impl<'a> ProductLoop<'a> {
     ///
     /// Returns the first requirement that the loop does not meet, along with the instruction that needs it. The
     /// compiler reports an unsupported instruction at its source even when the work cannot use either schedule.
-    pub(super) fn new<Extension: KernelExtension + Into<GpuOperation>>(
+    pub(super) fn new<Extension: GpuExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
         id: InstructionId,
         counter: usize,
@@ -105,7 +105,7 @@ impl<'a> ProductLoop<'a> {
                 KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_))) => {
                     products.push(instruction)
                 }
-                KernelOperation::Extension(extension) if split_products => match extension.clone().into() {
+                KernelOperation::Extension(extension) if split_products => match extension.operation() {
                     GpuOperation::BlockScaledMatmul => {
                         scaled += 1;
                         products.push(instruction);
@@ -150,7 +150,7 @@ impl<'a> ProductLoop<'a> {
             if let Some(encoder) = producers.get(inputs[0]).map(|index| &instructions[index])
                 && encoder.outputs() == [inputs[0], inputs[2]]
                 && let KernelOperation::Extension(operation) = encoder.operation()
-                && matches!(operation.clone().into(), GpuOperation::Quantization(QuantizationOperation::Mxfp8Quantize))
+                && matches!(operation.operation(), GpuOperation::Quantization(QuantizationOperation::Mxfp8Quantize))
             {
                 return Ok(encoder.inputs()[0]);
             }

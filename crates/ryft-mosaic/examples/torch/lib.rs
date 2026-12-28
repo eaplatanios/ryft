@@ -1,4 +1,5 @@
-//! Runs a Mosaic GPU kernel on storage borrowed from PyTorch. See `square.py` for the caller's side of the borrow.
+//! Runs a Mosaic GPU kernel on storage borrowed from PyTorch. See `square.py` for the caller's side of the borrow and
+//! `test_square.py` for the commands that build this library and run the example by hand.
 
 use std::env;
 use std::error::Error;
@@ -17,8 +18,10 @@ use ryft_pjrt::{
 };
 use ryft_xla::{Array as XlaArray, CompilationOptions, CompiledFunction, KernelCompilerBinding, Session};
 
+/// Number of elements in every vector that the kernels accept.
 const ELEMENTS: usize = 512;
 
+/// Squares a vector into a separate output, with one program per block of 128 elements.
 #[kernel(crate = "ryft_kernels", grid(i = 4))]
 fn square(
     #[input(data_type = F32, rank = 1, block = [128], index = [i])] input: &Array,
@@ -28,14 +31,14 @@ fn square(
     output.store(x * x);
 }
 
+/// Squares a vector in its own storage.
 #[kernel(crate = "ryft_kernels", grid(i = 4))]
 fn square_in_place(#[inout(data_type = F32, rank = 1, block = [128], index = [i])] input: &mut Array) {
     let x = input.load();
     input.store(x * x);
 }
 
-// Only the executables and their device context survive a call. Import each allocation once, even if the caller
-// supplied two different tensors pointing at the same storage.
+/// Compiled kernels that every call shares. Only the executables and their device context survive a call.
 struct Square {
     /// Session that owns the device context of both executables.
     session: Session,
@@ -48,6 +51,7 @@ struct Square {
 }
 
 impl Square {
+    /// Compiles both kernels for the only visible CUDA device, which must be `cuda:0`.
     fn compile() -> Result<Self, Box<dyn Error>> {
         let path = PathBuf::from(env::var_os("PJRT_PLUGIN_CUDA_13_LIB").ok_or("set PJRT_PLUGIN_CUDA_13_LIB")?);
         let session = Session::builder()
@@ -97,7 +101,11 @@ impl Square {
         Ok(Self { session, separate, in_place })
     }
 
-    // The caller upholds the storage and stream requirements of `ryft_square`.
+    /// Runs the kernel that matches the two addresses and waits for its result.
+    ///
+    /// # Safety
+    ///
+    /// The caller upholds the storage and stream requirements of [`ryft_square`].
     unsafe fn execute(&self, input: *mut c_void, output: *mut c_void) -> Result<(), Box<dyn Error>> {
         let device = self.session.client().lookup_addressable_device(0)?;
         let borrow = |pointer, mutable| -> Result<XlaArray, Box<dyn Error>> {
@@ -121,6 +129,8 @@ impl Square {
                 vec![buffer],
             )?)
         };
+
+        // Import each allocation once, even if the caller supplied two different tensors pointing at the same storage.
         let destination = borrow(output, true)?;
         let result = if input == output {
             self.in_place.executable().execute_async(&self.session, destination).r#await()?
