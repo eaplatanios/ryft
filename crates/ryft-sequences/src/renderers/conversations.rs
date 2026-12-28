@@ -1,5 +1,5 @@
-//! Inputs to a [renderer](crate::renderers::Renderer). A [`Conversation`] keeps the original order of the
-//! [`MessagePart`]s in each [`Message`], including calls and results of the [`Tool`]s it declares.
+//! Inputs to a [renderer](crate::Renderer). A [`Conversation`] keeps the original order of the [`MessagePart`]s
+//! in each [`Message`], including calls and results of the [`Tool`]s it declares.
 
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter, Result as FormatResult};
@@ -9,9 +9,7 @@ use crate::TokenId;
 use crate::renderers::json::{JsonError, JsonValue};
 use crate::renderers::{RenderedConversation, RendererError, unsupported};
 
-// TODO(eaplatanios): Review this module.
-
-/// Author of a [`Message`].
+/// Role of the author of a [`Message`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     /// Instructions that configure the behavior of the model.
@@ -54,6 +52,7 @@ pub struct VideoFrame {
 
 impl VideoFrame {
     /// Creates a frame at `timestamp` seconds with `token_count` feature tokens, excluding timestamps and delimiters.
+    #[inline]
     pub fn new(timestamp: u64, token_count: usize) -> Self {
         Self { timestamp, token_count }
     }
@@ -109,6 +108,7 @@ pub enum ContentPart {
 impl ContentPart {
     /// Creates a [video](Self::Video) with `token_count` feature tokens per frame. Supply the `timestamps` in whole
     /// seconds in presentation order.
+    #[inline]
     pub fn video(token_count: usize, timestamps: impl IntoIterator<Item = u64>) -> Self {
         Self::Video {
             frames: timestamps.into_iter().map(|timestamp| VideoFrame::new(timestamp, token_count)).collect(),
@@ -139,6 +139,7 @@ impl ToolCall {
     ///
     /// Returns [`RendererError::InvalidConversation`] if `arguments` is not a [`JsonValue::Object`] or any object in it
     /// contains a repeated key.
+    #[inline]
     pub fn new(name: impl Into<String>, arguments: JsonValue) -> Result<Self, RendererError> {
         Self::from_arguments(name.into(), arguments, None)
     }
@@ -168,6 +169,7 @@ impl ToolCall {
                 message: format!("the arguments of the tool call of `{name}` must be a JSON object"),
             });
         }
+
         if arguments_json.is_none()
             && let Some(key) = arguments.duplicate_key()
         {
@@ -180,6 +182,7 @@ impl ToolCall {
     }
 
     /// Returns this [`ToolCall`] with the identifier `id`.
+    #[inline]
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
         self
@@ -204,6 +207,7 @@ impl ToolCall {
     }
 
     /// Returns the exact JSON string supplied to [`Self::from_json`], or [`None`] for structured arguments.
+    #[inline]
     pub fn arguments_json(&self) -> Option<&str> {
         self.arguments_json.as_deref()
     }
@@ -266,11 +270,13 @@ pub struct ToolResult {
 impl ToolResult {
     /// Creates the result of a successful call from its `output`, which can be a string, a list of [`ContentPart`]s or
     /// a [`JsonValue`].
+    #[inline]
     pub fn new(output: impl Into<ToolOutput>) -> Self {
         Self { call_id: None, name: None, output: output.into(), is_error: false }
     }
 
     /// Returns this [`ToolResult`] with `call_id`, the [identifier](ToolCall::with_id) of the call.
+    #[inline]
     pub fn with_call_id(mut self, call_id: impl Into<String>) -> Self {
         self.call_id = Some(call_id.into());
         self
@@ -278,12 +284,14 @@ impl ToolResult {
 
     /// Returns this [`ToolResult`] with the function name `name`. Use a non-empty name to prevent a later call with the
     /// same identifier from changing the rendered name in Inkling 2 or Muse Glimmer 1.5.
+    #[inline]
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self
     }
 
     /// Returns this [`ToolResult`] with `is_error`, which determines whether the call failed.
+    #[inline]
     pub fn with_is_error(mut self, is_error: bool) -> Self {
         self.is_error = is_error;
         self
@@ -340,6 +348,7 @@ pub struct Tool {
 impl Tool {
     /// Creates a [`Tool`] for function `name` with an empty description, an empty object as its parameter schema, and
     /// the type `function`.
+    #[inline]
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -352,12 +361,14 @@ impl Tool {
     }
 
     /// Returns this [`Tool`] with the description `description`.
+    #[inline]
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = description.into();
         self
     }
 
     /// Returns this [`Tool`] with the JSON schema `parameters` for the arguments of its function.
+    #[inline]
     pub fn with_parameters(mut self, parameters: JsonValue) -> Self {
         self.parameters = parameters;
         self
@@ -365,6 +376,7 @@ impl Tool {
 
     /// Declares the JSON schema of the value that this function returns. The template determines which fields the
     /// model sees. The renderer does not check the [`ToolOutput`] of a call against this schema.
+    #[inline]
     pub fn with_return_schema(mut self, schema: JsonValue) -> Self {
         self.return_schema = Some(schema);
         self
@@ -372,6 +384,7 @@ impl Tool {
 
     /// Requests deferred loading of this function's declaration when `defer_loading` is `true`. In a deferred
     /// [`ToolNamespace`], some templates distinguish an explicit `false` from an omitted flag.
+    #[inline]
     pub fn with_defer_loading(mut self, defer_loading: bool) -> Self {
         self.defer_loading = Some(defer_loading);
         self
@@ -379,6 +392,7 @@ impl Tool {
 
     /// Sets the type tag that some templates write for this function. Use [`ToolNamespace`] to declare a namespace
     /// with member functions.
+    #[inline]
     pub fn with_type(mut self, r#type: impl Into<String>) -> Self {
         self.r#type = r#type.into();
         self
@@ -403,11 +417,13 @@ impl Tool {
     }
 
     /// Returns the declared schema of the return value, or [`None`] if the declaration omits it.
+    #[inline]
     pub fn return_schema(&self) -> Option<&JsonValue> {
         self.return_schema.as_ref()
     }
 
     /// Returns the explicit loading preference of this function, or [`None`] to inherit the namespace's preference.
+    #[inline]
     pub fn defer_loading(&self) -> Option<bool> {
         self.defer_loading
     }
@@ -419,8 +435,8 @@ impl Tool {
     }
 }
 
-/// A group of functions that the model can call by qualified name (e.g., `travel.weather`). Each member has its
-/// local name (e.g., `weather`). A namespace can contain only [`Tool`]s, so namespaces cannot nest.
+/// A group of functions that the model can call by qualified name (e.g., `travel.weather`). Each member has its local
+/// name (e.g., `weather`). A namespace can contain only [`Tool`]s, so namespaces cannot nest.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolNamespace {
     /// Name that qualifies the functions of this namespace.
@@ -438,17 +454,20 @@ pub struct ToolNamespace {
 
 impl ToolNamespace {
     /// Creates an empty namespace with the given name, an empty description and eager loading.
+    #[inline]
     pub fn new(name: impl Into<String>) -> Self {
         Self { name: name.into(), description: String::new(), tools: Vec::new(), defer_loading: false }
     }
 
     /// Returns this namespace with the description `description`.
+    #[inline]
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = description.into();
         self
     }
 
     /// Appends `tool` to this namespace's functions.
+    #[inline]
     pub fn with_tool(mut self, tool: Tool) -> Self {
         self.tools.push(tool);
         self
@@ -456,27 +475,32 @@ impl ToolNamespace {
 
     /// Requests deferred loading of this namespace's functions when `defer_loading` is `true`. The template determines
     /// how this interacts with each member's [loading preference](Tool::with_defer_loading).
+    #[inline]
     pub fn with_defer_loading(mut self, defer_loading: bool) -> Self {
         self.defer_loading = defer_loading;
         self
     }
 
     /// Returns the name of this namespace.
+    #[inline]
     pub fn name(&self) -> &str {
         &self.name
     }
 
     /// Returns the description of this namespace.
+    #[inline]
     pub fn description(&self) -> &str {
         &self.description
     }
 
     /// Returns the member functions in declaration order.
+    #[inline]
     pub fn tools(&self) -> &[Tool] {
         &self.tools
     }
 
     /// Returns whether this namespace requests deferred loading.
+    #[inline]
     pub fn defer_loading(&self) -> bool {
         self.defer_loading
     }
@@ -504,12 +528,14 @@ impl ToolDeclaration {
 }
 
 impl From<Tool> for ToolDeclaration {
+    #[inline]
     fn from(tool: Tool) -> Self {
         Self::Function(tool)
     }
 }
 
 impl From<ToolNamespace> for ToolDeclaration {
+    #[inline]
     fn from(namespace: ToolNamespace) -> Self {
         Self::Namespace(namespace)
     }
@@ -533,6 +559,8 @@ pub enum MessagePart {
     /// Result of a tool call.
     ToolResult(ToolResult),
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Exact tokens of an assistant response, including any part of the response that the caller supplied before sampling.
 /// Attach the recording to a [`Message`] with [`Message::with_recorded_response`] to replay the model's context.
