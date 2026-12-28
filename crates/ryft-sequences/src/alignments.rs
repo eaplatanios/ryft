@@ -861,7 +861,7 @@ fn difference(range: &Range<usize>, ranges: &[Range<usize>]) -> Vec<Range<usize>
 
 #[allow(clippy::single_range_in_vec_init)]
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
 
     use pretty_assertions::assert_eq;
@@ -872,7 +872,7 @@ mod tests {
     use super::*;
 
     /// Reference implementation of an [`Alignment`] that lists every contributor of every output position.
-    struct Contributors {
+    pub(crate) struct Contributors {
         /// Number of elements in the input.
         source_extent: usize,
 
@@ -885,7 +885,7 @@ mod tests {
 
     impl Contributors {
         /// Lists the contributors that `builder` records for sequences with the given extents.
-        fn new(builder: &AlignmentBuilder, source_extent: usize, target_extent: usize) -> Self {
+        pub(crate) fn new(builder: &AlignmentBuilder, source_extent: usize, target_extent: usize) -> Self {
             let mut origins = vec![(BTreeSet::new(), false); target_extent];
             let mut boundaries = BTreeSet::new();
             for (target, origin) in &builder.boundaries {
@@ -908,7 +908,7 @@ mod tests {
         }
 
         /// Joins the contributors of this transformation with those of the `next` one.
-        fn then(&self, next: &Self) -> Self {
+        pub(crate) fn then(&self, next: &Self) -> Self {
             let mut origins = Vec::new();
             for (intermediates, next_generated) in &next.origins {
                 let mut sources = BTreeSet::new();
@@ -933,7 +933,7 @@ mod tests {
         }
 
         /// Checks every query of `alignment`, including those for all sets of input positions and output positions.
-        fn assert_matches(&self, alignment: &Alignment<Bytes, Bytes>) {
+        pub(crate) fn assert_matches<Source, Target>(&self, alignment: &Alignment<Source, Target>) {
             assert_eq!(alignment.source_extent(), self.source_extent);
             assert_eq!(alignment.target_extent(), self.origins.len());
             for (position, (_, generated)) in self.origins.iter().enumerate() {
@@ -1136,7 +1136,7 @@ mod tests {
                             boundaries.map(|(source, target)| (source + source_offset, target + target_offset)),
                         );
                     }
-                    expected.assert_matches(&builder.build(8, target_offsets[1] + 4).unwrap());
+                    expected.assert_matches(&builder.build::<Bytes, Bytes>(8, target_offsets[1] + 4).unwrap());
                 }
             }
         }
@@ -1164,16 +1164,16 @@ mod tests {
     fn test_alignment_builder_build() {
         for builder in builders() {
             let contributors = Contributors::new(&builder, 4, 4);
-            contributors.assert_matches(&builder.build(4, 4).unwrap());
+            contributors.assert_matches(&builder.build::<Bytes, Bytes>(4, 4).unwrap());
         }
 
         // An empty output needs no origins, and the output for an empty input can be generated.
         let mut builder = AlignmentBuilder::new();
         builder.add_consecutive(2, 0..0);
-        Contributors::new(&builder, 2, 0).assert_matches(&builder.build(2, 0).unwrap());
+        Contributors::new(&builder, 2, 0).assert_matches(&builder.build::<Bytes, Bytes>(2, 0).unwrap());
         let mut builder = AlignmentBuilder::new();
         builder.add_generated(0..2);
-        Contributors::new(&builder, 0, 2).assert_matches(&builder.build(0, 2).unwrap());
+        Contributors::new(&builder, 0, 2).assert_matches(&builder.build::<Bytes, Bytes>(0, 2).unwrap());
     }
 
     #[test]
@@ -1391,8 +1391,9 @@ mod tests {
         for first in &builders {
             for second in &builders {
                 for third in &builders {
-                    let [first, second, third] = [first, second, third]
-                        .map(|builder| (Contributors::new(builder, 4, 4), builder.clone().build(4, 4).unwrap()));
+                    let [first, second, third] = [first, second, third].map(|builder| {
+                        (Contributors::new(builder, 4, 4), builder.clone().build::<Bytes, Bytes>(4, 4).unwrap())
+                    });
                     let expected = first.0.then(&second.0).then(&third.0);
                     expected.assert_matches(&first.1.then(&second.1).unwrap().then(&third.1).unwrap());
                     expected.assert_matches(&first.1.then(&second.1.then(&third.1).unwrap()).unwrap());
@@ -1434,7 +1435,7 @@ mod tests {
                 let expected = Contributors::new(&first, 4, 4).then(&Contributors::new(&second, 4, 4));
                 let first = first.clone().build::<Bytes, Bytes>(4, 4).unwrap();
                 let alignment = first.then(&second.build::<Bytes, Bytes>(4, 4).unwrap()).unwrap();
-                expected.assert_matches(&from_value(to_value(&alignment).unwrap()).unwrap());
+                expected.assert_matches::<Bytes, Bytes>(&from_value(to_value(&alignment).unwrap()).unwrap());
             }
         }
 
