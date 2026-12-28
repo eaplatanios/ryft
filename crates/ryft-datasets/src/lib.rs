@@ -86,8 +86,8 @@
 //!
 //! A [`BatchPlanner`] assigns the examples to the rows of every training step before any of them is loaded.
 //! [`FixedPlanner`] places the same number of examples in each row. [`PackedPlanner`] packs examples of different sizes
-//! into rows with fixed capacities and balances the cost of the rows in a step. [`BucketedPlanner`] gives batches of
-//! short rows a smaller shape. Refer to the documentation of the [`planners`] module for more information.
+//! into rows with fixed capacities and balances the cost of the rows in a step. [`BatchPlanner::bucket`] gives batches
+//! of short rows a smaller shape. Refer to the documentation of the [`planners`] module for more information.
 //!
 //! # Loading Batches
 //!

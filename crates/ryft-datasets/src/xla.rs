@@ -37,14 +37,14 @@
 //!
 //! # Batches With Several Shapes
 //!
-//! A training step is compiled again for every new shape of its inputs. By default, all batches must therefore have the
-//! shapes of the first one. Wrap the planner of a [`DataLoader`] in a [`BucketedPlanner`](crate::BucketedPlanner) to
-//! use a few shapes instead. The `collate` function pads its row to the [capacities](BatchPlan::capacities) of the
-//! batch.
+//! A training step is compiled again for every new shape of its inputs. By default, all batches must therefore
+//! have the shapes of the first one. Call [`BatchPlanner::bucket`](crate::BatchPlanner::bucket) on the planner
+//! of a [`DataLoader`] to use a few shapes instead. The `collate` function pads its row to the
+//! [capacities](BatchPlan::capacities) of the batch.
 //!
 //! ```rust
 //! # use ryft_core::{Array, MeshAxis, MeshAxisType, Typed};
-//! # use ryft_datasets::{BucketedPlanner, DataLoader, ExampleSize, ExampleStatistics, FixedPlanner};
+//! # use ryft_datasets::{BatchPlanner, DataLoader, ExampleSize, ExampleStatistics, FixedPlanner};
 //! # use ryft_datasets::{PlacedDataLoader, Remainder};
 //! # use ryft_pjrt::{ClientOptions, CpuClientOptions};
 //! # use ryft_xla::{Platform, Session};
@@ -56,8 +56,8 @@
 //! let sizes = documents.iter().map(|tokens| ExampleSize::new([tokens.len() as u64], 1)).collect::<Vec<_>>();
 //!
 //! // Each row has space for four or for eight tokens.
-//! let planner = FixedPlanner::new(&documents, 1, 2, Remainder::Drop)?;
-//! let planner = BucketedPlanner::new(planner, ExampleStatistics::new(sizes), [[4], [8]])?;
+//! let planner = FixedPlanner::new(&documents, 1, 2, Remainder::Drop)?
+//!     .bucket(ExampleStatistics::new(sizes), [[4], [8]])?;
 //! let loader = DataLoader::new(documents, planner, |context, documents| {
 //!     let mut tokens = documents.concat();
 //!     tokens.resize(context.plan().capacities()[0] as usize, 0);
@@ -804,7 +804,7 @@ pub(crate) mod tests {
     use ryft_xla::{DistributedRuntime, Platform};
 
     use crate::streams::tests::Shards;
-    use crate::{BucketedPlanner, ExampleSize, ExampleStatistics, FixedPlanner, Order, Remainder};
+    use crate::{BatchPlanner, ExampleSize, ExampleStatistics, FixedPlanner, Order, Remainder};
 
     use super::*;
 
@@ -992,7 +992,7 @@ pub(crate) mod tests {
         let loader = |has_error: bool| {
             let sizes = lengths.iter().map(|length| ExampleSize::new([*length], 1)).collect::<Vec<_>>();
             let planner = FixedPlanner::new(&lengths, 1, 2, Remainder::Drop).unwrap();
-            let planner = BucketedPlanner::new(planner, ExampleStatistics::new(sizes), [[4], [8]]).unwrap();
+            let planner = planner.bucket(ExampleStatistics::new(sizes), [[4], [8]]).unwrap();
             DataLoader::new(lengths.clone(), planner, move |context, examples| {
                 let capacity = context.plan().capacities()[0] as usize;
                 let is_last = (context.step(), context.row()) == (3, 1);
@@ -1226,7 +1226,7 @@ pub(crate) mod tests {
             let lengths = vec![3, 1, 5, 2];
             let sizes = lengths.iter().map(|length| ExampleSize::new([*length], 1)).collect::<Vec<_>>();
             let planner = FixedPlanner::new(&lengths, 1, 2, Remainder::Drop).unwrap();
-            let planner = BucketedPlanner::new(planner, ExampleStatistics::new(sizes), [[4], [8]]).unwrap();
+            let planner = planner.bucket(ExampleStatistics::new(sizes), [[4], [8]]).unwrap();
             let loader = DataLoader::new(lengths, planner, |context, examples| {
                 Ok(HostArray::vector(vec![examples[0]; context.plan().capacities()[0] as usize]).unwrap())
             })

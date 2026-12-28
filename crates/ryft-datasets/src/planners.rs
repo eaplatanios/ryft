@@ -16,7 +16,7 @@
 //! | [`PackedPlanner`]   | As many examples as fit into the row     | Examples of different sizes             |
 //! | [`RecordedPlanner`] | The examples that the caller recorded    | Repeating the batches of an earlier run |
 //!
-//! Wrap any of them in a [`BucketedPlanner`] to give batches of short rows [a smaller shape](#bucketing). Implement
+//! Call [`BatchPlanner::bucket`] on any of them to give batches of short rows [a smaller shape](#bucketing). Implement
 //! [`BatchPlanner`] and [`EpochPlan`] for another strategy.
 //!
 //! # Packing
@@ -37,8 +37,8 @@
 //! # Bucketing
 //!
 //! A training step is compiled for one shape, so batches usually have the same shape. If the longest row of one batch
-//! has 3 tokens and that of another one has 7, a common length of 8 more than doubles the size of the first batch. A
-//! [`BucketedPlanner`] selects one of a few shapes for each batch instead. With the lengths 4 and 8, the step is
+//! has 3 tokens and that of another one has 7, a common length of 8 more than doubles the size of the first batch.
+//! [`BatchPlanner::bucket`] selects one of a few shapes for each batch instead. With the lengths 4 and 8, the step is
 //! compiled twice and the first batch takes half the space.
 //!
 //! ```text
@@ -93,6 +93,27 @@ pub trait BatchPlanner: Send + Sync {
     ///
     /// Returns a [`DatasetError`] if there is no plan for `epoch`.
     fn plan(&self, epoch: u64) -> Result<Self::Plan, DatasetError>;
+
+    /// Gives each batch the capacities of one of the `buckets` and keeps its rows. The examples have the given `sizes`,
+    /// whose costs do not matter here. Refer to [`BucketedPlanner`] for an example and for help with choosing buckets.
+    ///
+    /// A batch uses the first bucket that has enough space for every row, so list small buckets before large ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatasetError::InvalidArgument`] if this planner and `sizes` are for different numbers of examples,
+    /// if there are no buckets, or if a bucket has no capacities or a capacity of zero. [`BatchPlanner::plan`] returns
+    /// this error if the rows of a batch do not fit into any bucket.
+    fn bucket<const N: usize, B: Into<Arc<[[u64; N]]>>>(
+        self,
+        sizes: ExampleStatistics<ExampleSize<N>>,
+        buckets: B,
+    ) -> Result<BucketedPlanner<Self, N>, DatasetError>
+    where
+        Self: Sized,
+    {
+        BucketedPlanner::new(self, sizes, buckets)
+    }
 }
 
 /// Assignment of examples to the rows of every step in one epoch. Call [`BatchPlanner::plan`] to create it.
@@ -704,17 +725,18 @@ impl<const N: usize> EpochPlan for PackedEpochPlan<N> {
 /// rows fits. A `collate` function reads it from [`BatchPlan::capacities`] and pads its row to that size. Batches in
 /// the same bucket have the same shape, so a compiled training step needs at most one version for each bucket.
 ///
+/// Call [`BatchPlanner::bucket`] to create this planner.
+///
 /// ```rust
-/// # use ryft_datasets::{BatchPlanner, BucketedPlanner, DataLoader, DatasetError, EpochPlan, ExampleSize};
-/// # use ryft_datasets::{ExampleStatistics, FixedPlanner, IndexedDataset, Remainder};
+/// # use ryft_datasets::{BatchPlanner, DataLoader, DatasetError, EpochPlan, ExampleSize, ExampleStatistics};
+/// # use ryft_datasets::{FixedPlanner, IndexedDataset, Remainder};
 /// # fn main() -> Result<(), DatasetError> {
 /// let examples = vec![vec![1, 2, 3], vec![4], vec![5, 6, 7, 8, 9], vec![10, 11]];
 /// let sizes = examples.iter().map(|tokens| ExampleSize::new([tokens.len() as u64], tokens.len() as u64));
 /// let sizes = ExampleStatistics::new(sizes.collect::<Vec<_>>());
 ///
 /// // Place one example in each of two rows. A batch has space for four or for eight tokens per row.
-/// let planner = FixedPlanner::new(&examples, 1, 2, Remainder::Drop)?;
-/// let planner = BucketedPlanner::new(planner, sizes, [[4], [8]])?;
+/// let planner = FixedPlanner::new(&examples, 1, 2, Remainder::Drop)?.bucket(sizes, [[4], [8]])?;
 /// assert_eq!(planner.plan(0)?.padding_fractions(), [1.0 - 11.0 / 24.0]);
 ///
 /// let loader = DataLoader::new(examples, planner, |context, examples| {
@@ -737,7 +759,7 @@ impl<const N: usize> EpochPlan for PackedEpochPlan<N> {
 /// that grow by a constant factor bound the padding of the longest row in each batch relative to its size. For example,
 /// the lengths 512, 724, and 1024 grow by a factor of about 1.41.
 ///
-/// To pack the examples as well, wrap a [`PackedPlanner`] and use its capacities as the last bucket.
+/// To pack the examples as well, bucket a [`PackedPlanner`] and use its capacities as the last bucket.
 #[derive(Clone, Debug)]
 pub struct BucketedPlanner<P, const N: usize> {
     /// Planner that assigns the examples to rows.
@@ -751,17 +773,8 @@ pub struct BucketedPlanner<P, const N: usize> {
 }
 
 impl<P: BatchPlanner, const N: usize> BucketedPlanner<P, N> {
-    /// Creates a planner that keeps the rows of `planner` and gives each batch the capacities of one of the `buckets`.
-    /// The examples have the given `sizes`, whose costs do not matter here.
-    ///
-    /// A batch uses the first bucket that has enough space for every row, so list small buckets before large ones.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DatasetError::InvalidArgument`] if `planner` and `sizes` are for different numbers of examples, if
-    /// there are no buckets, or if a bucket has no capacities or a capacity of zero. [`BatchPlanner::plan`] returns
-    /// this error if the rows of a batch do not fit into any bucket.
-    pub fn new<B: Into<Arc<[[u64; N]]>>>(
+    /// Creates a planner from the arguments of [`BatchPlanner::bucket`].
+    pub(crate) fn new<B: Into<Arc<[[u64; N]]>>>(
         planner: P,
         sizes: ExampleStatistics<ExampleSize<N>>,
         buckets: B,
@@ -1425,20 +1438,20 @@ mod tests {
     }
 
     #[test]
-    fn test_bucketed_planner_new() {
+    fn test_batch_planner_bucket() {
         let sizes = sizes(10);
         let planner = FixedPlanner::new(&[(); 10][..], 1, 2, Remainder::Pad).unwrap();
         assert!(matches!(
-            BucketedPlanner::new(planner.clone(), self::sizes(9), [[1_024, 1_024]]),
+            planner.clone().bucket(self::sizes(9), [[1_024, 1_024]]),
             Err(DatasetError::InvalidArgument { message })
                 if message == "the planner is for 10 examples but there are 9 sizes",
         ));
         assert!(matches!(
-            BucketedPlanner::new(planner.clone(), sizes.clone(), []),
+            planner.clone().bucket(sizes.clone(), []),
             Err(DatasetError::InvalidArgument { message }) if message == "there must be at least one bucket",
         ));
         assert!(matches!(
-            BucketedPlanner::new(planner, sizes, [[1_024, 1_024], [2_048, 0]]),
+            planner.bucket(sizes, [[1_024, 1_024], [2_048, 0]]),
             Err(DatasetError::InvalidArgument { message })
                 if message == "a row must have at least one capacity and none of them can be zero",
         ));
@@ -1449,18 +1462,17 @@ mod tests {
         // Compare the exact result, because a changed fingerprint breaks saved states.
         let examples = vec![(); 10];
         let inner = FixedPlanner::new(&examples, 1, 2, Remainder::Pad).unwrap();
-        let planner = BucketedPlanner::new(inner.clone(), sizes(10), [[512, 512], [1_024, 1_024]]).unwrap();
+        let planner = inner.clone().bucket(sizes(10), [[512, 512], [1_024, 1_024]]).unwrap();
         assert_eq!(planner.fingerprint(), 0x9da261ac82f795cc);
 
         let other_inner = inner.clone().with_order(Order::Shuffled { seed: 0 });
         let mut other_sizes = sizes(10).to_vec();
         other_sizes[9] = ExampleSize::new([1, 1], 1);
         for other in [
-            BucketedPlanner::new(other_inner, sizes(10), [[512, 512], [1_024, 1_024]]).unwrap(),
-            BucketedPlanner::new(inner.clone(), ExampleStatistics::new(other_sizes), [[512, 512], [1_024, 1_024]])
-                .unwrap(),
-            BucketedPlanner::new(inner.clone(), sizes(10), [[512, 512], [1_024, 1_025]]).unwrap(),
-            BucketedPlanner::new(inner, sizes(10), [[1_024, 1_024]]).unwrap(),
+            other_inner.bucket(sizes(10), [[512, 512], [1_024, 1_024]]).unwrap(),
+            inner.clone().bucket(ExampleStatistics::new(other_sizes), [[512, 512], [1_024, 1_024]]).unwrap(),
+            inner.clone().bucket(sizes(10), [[512, 512], [1_024, 1_025]]).unwrap(),
+            inner.bucket(sizes(10), [[1_024, 1_024]]).unwrap(),
         ] {
             assert_ne!(other.fingerprint(), planner.fingerprint());
         }
@@ -1473,7 +1485,7 @@ mod tests {
             .unwrap()
             .with_order(Order::Shuffled { seed: 42 });
         let buckets = [[1_536, 1_100], [2_048, 800], [2_048, 1_100]];
-        let planner = BucketedPlanner::new(inner.clone(), sizes.clone(), buckets).unwrap();
+        let planner = inner.clone().bucket(sizes.clone(), buckets).unwrap();
         assert_eq!(planner.example_count(), 5_000);
         assert_eq!(planner.row_count(), 8);
 
@@ -1501,7 +1513,7 @@ mod tests {
         let sizes = ExampleStatistics::new([4, 1, 8, 2].map(|usage| ExampleSize::new([usage], 1)));
         let planner = FixedPlanner::new(&examples, 2, 1, Remainder::Drop).unwrap();
         assert_eq!(
-            BucketedPlanner::new(planner, sizes, [[4], [8]]).unwrap().plan(0).unwrap_err(),
+            planner.bucket(sizes, [[4], [8]]).unwrap().plan(0).unwrap_err(),
             DatasetError::InvalidArgument {
                 message: "the rows of step 1 in epoch 0 need the capacities [10] but no bucket has that much space"
                     .to_string(),
@@ -1511,7 +1523,7 @@ mod tests {
         // The usage of a row can exceed the range of a `u64`.
         let sizes = ExampleStatistics::new([ExampleSize::new([u64::MAX], 1); 2]);
         let planner = FixedPlanner::new(&examples[..2], 2, 1, Remainder::Drop).unwrap();
-        assert!(BucketedPlanner::new(planner, sizes, [[u64::MAX]]).unwrap().plan(0).is_err());
+        assert!(planner.bucket(sizes, [[u64::MAX]]).unwrap().plan(0).is_err());
     }
 
     #[test]
@@ -1520,11 +1532,11 @@ mod tests {
         let examples = vec![(); 3];
         let sizes = ExampleStatistics::new([4, 1, 7].map(|usage| ExampleSize::new([usage], 1)));
         let planner = FixedPlanner::new(&examples, 1, 2, Remainder::Pad).unwrap();
-        let planner = BucketedPlanner::new(planner, sizes, [[4], [8]]).unwrap();
+        let planner = planner.bucket(sizes, [[4], [8]]).unwrap();
         assert_eq!(planner.plan(0).unwrap().padding_fractions(), [0.5]);
 
         let planner = FixedPlanner::new(&examples[..0], 1, 2, Remainder::Pad).unwrap();
-        let planner = BucketedPlanner::new(planner, ExampleStatistics::new([]), [[4], [8]]).unwrap();
+        let planner = planner.bucket(ExampleStatistics::new([]), [[4], [8]]).unwrap();
         assert_eq!(planner.plan(0).unwrap().padding_fractions(), [0.0]);
     }
 

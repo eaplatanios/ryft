@@ -1268,13 +1268,11 @@ mod gpu {
         Device, DeviceMesh, DimensionBounds, DimensionFromScalarOperation, DimensionVariable, ExecutableFunction,
         LogicalMesh, MeshAxis, MeshAxisType, ProgramError, ScaledDotOperation, StagedFunction, bf16,
     };
-    use ryft_kernels::{
-        KernelCallContext, KernelCompilationError, KernelExtension as PortableKernelExtension, KernelOperation,
-        KernelSchedule,
-    };
+    use ryft_kernels::{KernelCallContext, KernelCompilationError, KernelOperation, KernelSchedule};
     use ryft_mlir::{Operation, WalkOrder, WalkResult};
     use ryft_mosaic::kernels::gpu::{
-        Compiler, Error as MosaicError, GpuOperation, Launch, Mma, Options as MosaicOptions, Target, tmem_matmul,
+        Compiler, Error as MosaicError, GpuExtension, GpuOperation, Launch, Mma, Options as MosaicOptions, Target,
+        tmem_matmul,
     };
     use ryft_mosaic::xla::MosaicGpuCustomCallAdapter;
     use ryft_xla::{
@@ -1358,8 +1356,7 @@ mod gpu {
         Extension: 'static
             + Send
             + Sync
-            + PortableKernelExtension
-            + Into<GpuOperation>
+            + GpuExtension
             + Into<KernelExtension>
             + TryFrom<KernelExtension, Error = ProgramError>,
     {
@@ -2017,7 +2014,8 @@ mod gpu {
             }
             let kernel = definition.verify().unwrap();
             let compiled = kernel.compile(&Compiler, &target, &options, &schedule);
-            let supported = if tensor { matches!(capability, (10, 0 | 1) | (11, 0)) } else { capability == (9, 0) };
+            let supported =
+                if tensor { matches!(capability, (10, 0 | 1 | 3 | 7) | (11, 0)) } else { capability == (9, 0) };
             if !supported {
                 // Explicit GPU instructions report missing operation support. A portable dot requests WGMMA
                 // through the compiler options, so the same target mismatch invalidates that configuration.
@@ -2026,7 +2024,7 @@ mod gpu {
                     Product::TensorMemory => assert!(matches!(
                         compiled,
                         Err(KernelCompilationError::Unsupported { operation: "mosaic_gpu.tmem", requested, .. })
-                            if requested == "`tcgen05` requires compute capability 10.0, 10.1, or 11.0 \
+                            if requested == "`tcgen05` requires compute capability 10.0, 10.1, 10.3, 10.7, or 11.0 \
                                              in the pinned compiler",
                     )),
                     Product::Dot | Product::ScaledDot => assert!(matches!(
@@ -2088,7 +2086,7 @@ mod gpu {
 
     #[test]
     fn test_native_products() {
-        for (major, minor) in [(9, 0), (10, 0), (10, 1), (11, 0), (12, 1)] {
+        for (major, minor) in [(9, 0), (10, 0), (10, 1), (10, 3), (10, 7), (11, 0), (12, 1)] {
             check_native_products(Target::new(major, minor).unwrap(), None);
         }
     }
