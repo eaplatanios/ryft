@@ -161,8 +161,8 @@ devices. Timings on resident inputs exclude uploads and result readback.
   three warmed page programs. Both workloads use 39 ticks with 66 active rows. Validation checks the published cache,
   retained inputs, replacements and generations, cancellation and attention. Cache bytes and zero results must match
   exactly. The `BF16` attention relative error limit is 1/128. Both workloads request `Mma::Warp` for Mosaic. The
-  decoder multiplies four query rows at a time with `F32` accumulation. Mosaic infers the block size from the number
-  of independent output fragments.
+  decoder multiplies four query rows at a time with `F32` accumulation. Mosaic infers the block size from the number of
+  independent output fragments.
 - [Matrix](kernels/matrix/mod.rs) runs 1,024 `BF16` products per launch on Mosaic GPU for six contraction lengths. The
   scalar `F32` oracle must agree exactly on the original inputs and a second sample with a padded tail. Four warmups
   precede 32 synchronized calls per schedule. Each round rotates the first schedule. A finite schedule that exceeds

@@ -38,8 +38,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   `ryft_core::CountLeadingZeros`.
 - Added `KernelDefinition::scheduled` to verify a definition and build its schedule with a Rust function over the
   `VerifiedKernel`.
-- Tile helpers can use dimensions for indices with `KernelRead<V, I>` and `KernelWrite<V, I>`. The index type `I`
-  defaults to the array type `V`.
+- Tile helpers can use dimensions for indices with `TileRead<V, I>` and `TileWrite<V, I>`. The index type `I` defaults
+  to the array type `V`.
 - Added `VerifiedKernel::jvp` to compute a portable kernel's outputs and their forward derivatives in one launch.
 - Batching a staged kernel call now supports scalar prefetch inputs shared across the batch or mapped per item.
   `GridAxis::with_prefetch` lets each item supply its own bounded grid extent through one of those inputs.
@@ -69,14 +69,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   valid and invalid indices.
 - Residual policies now classify a kernel launch as one producer. A rematerialized computation can recreate its known
   outputs from the inputs when the launch has only confined, deterministic reference effects.
-- Implementations of `KernelWrite` must provide `tile_atomic_accumulate` and `tile_reduce_sum` for tile updates.
+- Rust helpers now access tile views through `TileRead` and `TileWrite`, which replace the tile functions of
+  `KernelRead` and `KernelWrite`. Implementations must provide `tile_atomic_accumulate` and `tile_reduce_sum`.
 - `BlockMapping::has_complete_tiles` now also accepts other block indices whose bounds keep every block inside the
   array. Compilers can then access tiles that follow a snake traversal without staging or masking them.
 - Batching a read-only input can now reuse a mixed-radix tiling proof across batch items without enumerating the grid.
 
 ### Fixed
 
-- Positional decoding of `TileStoreOperation` now reads the runtime check flag and update mode in the order written.
 - A `KernelSubmission` now waits for the remaining stages before releasing the selected program if an earlier stage's
   error mapper panics.
 - `BlockMapping::new` now rejects remapped instructions whose signatures disagree with the index program.

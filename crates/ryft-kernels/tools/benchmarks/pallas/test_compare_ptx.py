@@ -28,6 +28,8 @@ class PtxTest(unittest.TestCase):
     ld.shared.v2.b32
         {%r1, %r2}, [%rd1];
     /* { */ @%p2 ld.shared.v2.b32 {%r3, %r4}, [%rd2];
+    prototype_0 : .callprototype ()_ (.param .b64 _);
+    call (), %rd3, (param0), prototype_0;
     bar.sync 0; ret;
 $L__func_end0:
 }
@@ -41,14 +43,15 @@ $L__func_end0:
             self.assertEqual(info["sha256"], hashlib.sha256(data).hexdigest())
             self.assertEqual((info["target"], info["version"]), ("sm_100a", "9.4"))
             self.assertEqual(info["directives"], [".maxntid 128, 1, 1"])
-            self.assertEqual(info["lines"], [5, 17])
+            self.assertEqual(info["lines"], [5, 19])
             self.assertEqual(info["module_ptxas"]["sha256"], hashlib.sha256(log.read_bytes()).hexdigest())
             self.assertEqual(info["module_ptxas"]["resources"], ["ptxas info : Used 48 registers"])
             self.assertEqual(instructions, {
                 "bra.uni": dict(count=1, predicated=1, first_line=11),
                 "ld.shared.v2.b32": dict(count=2, predicated=1, first_line=12),
-                "bar.sync": dict(count=1, predicated=0, first_line=15),
-                "ret": dict(count=1, predicated=0, first_line=15),
+                "call": dict(count=1, predicated=0, first_line=16),
+                "bar.sync": dict(count=1, predicated=0, first_line=17),
+                "ret": dict(count=1, predicated=0, first_line=17),
             })
 
     def test_read_entry_requires_one_complete_definition(self):

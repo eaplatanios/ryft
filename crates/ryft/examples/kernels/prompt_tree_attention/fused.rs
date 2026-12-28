@@ -12,11 +12,9 @@ use ryft::{ConvertElementType, DataType, Div, OneLike, ProgramError, ZeroLike, k
 #[cfg(feature = "mosaic")]
 use ryft::ArrayType;
 #[cfg(feature = "mosaic")]
-use ryft::kernels::{
-    DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelDefinition, KernelError, KernelExtension, KernelSchedule,
-};
+use ryft::kernels::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelDefinition, KernelError, KernelSchedule};
 #[cfg(feature = "mosaic")]
-use ryft::mosaic::kernels::gpu::{Compiler, GpuOperation, LoopSchedule, Mma, Options, ProductSchedule, Target};
+use ryft::mosaic::kernels::gpu::{Compiler, GpuExtension, LoopSchedule, Mma, Options, ProductSchedule, Target};
 #[cfg(feature = "mosaic")]
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 #[cfg(feature = "mosaic")]
@@ -168,7 +166,7 @@ pub(super) fn attach<Extension>(
     definition: &KernelDefinition<Extension>,
 ) -> Result<KernelCompilerBinding, Box<dyn Error>>
 where
-    Extension: KernelExtension + Into<GpuOperation> + TryFrom<XlaKernelExtension, Error = ProgramError> + Send + Sync,
+    Extension: GpuExtension + TryFrom<XlaKernelExtension, Error = ProgramError> + Send + Sync,
 {
     let (options, schedule) = configuration();
     let backward = KernelCompilerBinding::new_with_extensions::<_, _, Extension>(

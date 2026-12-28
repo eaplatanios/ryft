@@ -8,10 +8,9 @@
 //!
 //! # Entry Points
 //!
-//! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] checks the attached body against the
-//! [`KernelCallOperation`] that launches it. [`KernelDefinition::verify`](crate::KernelDefinition::verify) requires
-//! this proof before compiler admission. [`KernelDefinition::interpret`](crate::KernelDefinition::interpret) and
-//! [`KernelDefinition::interpret_interleavings`](crate::KernelDefinition::interpret_interleavings) run the same checks
+//! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] checks the attached body against
+//! the [`KernelCallOperation`] that launches it. [`KernelDefinition::verify`] requires this proof before compiler
+//! admission. [`KernelDefinition::interpret`] and [`KernelDefinition::interpret_interleavings`] run the same checks
 //! and reuse the returned [`KernelReferenceSummary`] when they replay the body.
 //!
 //! # Coverage State
@@ -1609,7 +1608,7 @@ impl<'o> Initialization<'o> {
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Compare(operation))) => {
                 let [left, right] = *instruction.inputs() else { return None };
 
-                // Mixed integer comparisons can promote an operand before comparing it.
+                // Mixed integer comparisons can promote an input before comparing it.
                 let left_type = target_region.atoms()[left.index()].r#type();
                 let right_type = target_region.atoms()[right.index()].r#type();
                 if left_type.as_array_type().ok()?.data_type() != right_type.as_array_type().ok()?.data_type() {
@@ -1779,8 +1778,8 @@ impl<'o> Initialization<'o> {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelInitializationError::InvalidExtension`] if this attachment binds a sliced access to a parameter
-    /// or a transformed view.
+    /// Returns [`KernelInitializationError::InvalidExtension`] if this use of the region binds a sliced access to a
+    /// parameter or a transformed view.
     fn reference_selection(
         &self,
         instruction_id: InstructionId,
@@ -1793,7 +1792,7 @@ impl<'o> Initialization<'o> {
         self.initialized_ranges_by_root.get(&root).unwrap();
         let path = self.references.path(instruction_id, input_index).unwrap();
 
-        // Different attachments of a shared region can bind the same input to an allocation or to a parameter.
+        // Different uses of a shared region can bind the same input to an allocation or to a parameter.
         if let Some(declaration) = self.extensions.get(&instruction_id)
             && let Some((_, slice)) = declaration.slices.iter().find(|(input, _)| *input == input_index)
         {
@@ -2490,8 +2489,8 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
             slice
                 .validate_index(&inputs[..operation.base_input_count()])
                 .map_err(|error| invalid(error.to_string()))?;
-            let index = if let Some((index, _, _)) = slice.index() {
-                let atom = instruction.inputs()[index];
+            let index = if let Some(index) = slice.index() {
+                let atom = instruction.inputs()[index.input];
                 if let Atom::Constant(ArrayIrValue::Array(value)) = &self.atoms()[atom.index()] {
                     Some(value.concretize()?)
                 } else {
@@ -2510,7 +2509,7 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
             };
 
             let axes = slice.axes(reference.referent(), index).map_err(|error| invalid(error.to_string()))?;
-            let exact = index.is_some() || slice.index().is_none_or(|(_, _, count)| count == 1);
+            let exact = index.is_some() || slice.index().is_none_or(|index| index.count == 1);
             slices.push((input_index, AccessSelection { axes, exact }));
         }
 
@@ -2652,7 +2651,7 @@ mod tests {
         MaskedSwapOperation, ScratchOperation, WaitOperation, WindowMaskOperation,
     };
     use crate::operations::tests::TestExtension;
-    use crate::operations::{KernelReferenceSlice, NoKernelExtension};
+    use crate::operations::{KernelReferenceSlice, KernelSliceIndex, NoKernelExtension};
     use crate::validation::KernelValidationError;
 
     use super::*;
@@ -2692,6 +2691,9 @@ mod tests {
 
         /// A single access to part of a local allocation. Consuming the reference requests a release.
         Slice(ReferenceAccessMode, KernelReferenceSlice),
+
+        /// A slice of an input without a reference access.
+        SliceWithoutAccess(KernelReferenceSlice),
 
         /// Two simultaneous writes, one indexed and one fixed.
         SlicePair([KernelReferenceSlice; 2]),
@@ -2745,6 +2747,7 @@ mod tests {
                 Self::SynchronousNonAccess => "test_synchronous_non_access",
                 Self::SynchronousConsume => "test_synchronous_consume",
                 Self::Slice(..) => "test_slice",
+                Self::SliceWithoutAccess(_) => "test_slice_without_access",
                 Self::SlicePair(_) => "test_slice_pair",
                 Self::SliceCopy(_) => "test_slice_copy",
                 Self::ConditionalUpdate(_) => "test_conditional_update",
@@ -2781,6 +2784,7 @@ mod tests {
                 | Self::SynchronousNonAccess
                 | Self::SynchronousConsume
                 | Self::Slice(..)
+                | Self::SliceWithoutAccess(_)
                 | Self::SlicePair(_)
                 | Self::Wait
                 | Self::AllocationWithoutEffect
@@ -2819,6 +2823,7 @@ mod tests {
                 | Self::SynchronousShapeMismatchAlias
                 | Self::SynchronousNonReferenceAlias
                 | Self::SynchronousNonAccess
+                | Self::SliceWithoutAccess(_)
                 | Self::AllocationWithoutEffect => return Cow::Borrowed(Effects::empty()),
                 Self::AliasedAllocation | Self::AsynchronousOutput(_) => {
                     vec![ReferenceEffect::Allocate { output_index: 0 }]
@@ -2872,6 +2877,7 @@ mod tests {
                 | Self::SynchronousNonReferenceAlias
                 | Self::SynchronousNonAccess
                 | Self::SynchronousConsume
+                | Self::SliceWithoutAccess(_)
                 | Self::Wait
                 | Self::AliasedAllocation
                 | Self::AllocationWithAccess
@@ -2929,6 +2935,7 @@ mod tests {
                 | Self::SynchronousNonReferenceAlias
                 | Self::SynchronousNonAccess
                 | Self::SynchronousConsume
+                | Self::SliceWithoutAccess(_)
                 | Self::SlicePair(_)
                 | Self::Slice(..) => KernelExtensionMemorySemantics::Synchronous,
                 Self::AllocationWithoutEffect | Self::AliasedAllocation | Self::AllocationWithAccess => {
@@ -2959,7 +2966,11 @@ mod tests {
 
         fn reference_slice(&self, input_index: usize) -> Option<KernelReferenceSlice> {
             match self {
-                Self::Slice(_, slice) | Self::SliceCopy(slice) if input_index == 0 => Some(*slice),
+                Self::Slice(_, slice) | Self::SliceWithoutAccess(slice) | Self::SliceCopy(slice)
+                    if input_index == 0 =>
+                {
+                    Some(*slice)
+                }
                 Self::SlicePair(slices) => slices.get(input_index).copied(),
                 _ => None,
             }
@@ -6244,16 +6255,13 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_extension_slices() {
-        use DeclarationExtension::{Slice, SliceCopy, Wait};
-        use ReferenceAccessMode::{Read, Write};
-
         let first = KernelReferenceSlice::new(0, 0, 1);
-        let indexed = first.with_index(1, 1, 2);
+        let indexed = first.with_index(KernelSliceIndex { input: 1, stride: 1, count: 2 });
         for initialized in [1, 2] {
             let (call, body) = slice_body(|builder, scratch, index| {
                 let prefix = KernelReferenceSlice::new(0, 0, initialized);
-                let write = KernelOperation::Extension(Slice(Write, prefix));
-                let read = KernelOperation::Extension(Slice(Read, indexed));
+                let write = KernelOperation::Extension(DeclarationExtension::Slice(ReferenceAccessMode::Write, prefix));
+                let read = KernelOperation::Extension(DeclarationExtension::Slice(ReferenceAccessMode::Read, indexed));
                 builder.add_instruction(write, vec![], vec![scratch], None).unwrap();
                 builder.add_instruction(read, vec![], vec![scratch, index], None).unwrap();
             });
@@ -6279,14 +6287,19 @@ mod tests {
 
         // A selector with a single choice and a copy with a known selector each establish one exact write.
         let (call, body) = slice_body(|builder, scratch, index| {
-            let single = KernelOperation::Extension(Slice(Write, first.with_index(1, 1, 1)));
+            let single = KernelOperation::Extension(DeclarationExtension::Slice(
+                ReferenceAccessMode::Write,
+                first.with_index(KernelSliceIndex { input: 1, stride: 1, count: 1 }),
+            ));
             builder.add_instruction(single, vec![], vec![scratch, index], None).unwrap();
             let one = ArrayOperation::Constant(ConstantOperation::new(Array::scalar(1u32).unwrap()));
             let one = builder.add_instruction(ArrayIrOperation::Array(one), vec![], vec![], None).unwrap()[0];
-            let copy = KernelOperation::Extension(SliceCopy(indexed));
+            let copy = KernelOperation::Extension(DeclarationExtension::SliceCopy(indexed));
             let token = builder.add_instruction(copy, vec![], vec![scratch, one], None).unwrap()[0];
-            builder.add_instruction(KernelOperation::Extension(Wait), vec![], vec![token], None).unwrap();
-            let read = KernelOperation::Extension(Slice(Read, indexed));
+            builder
+                .add_instruction(KernelOperation::Extension(DeclarationExtension::Wait), vec![], vec![token], None)
+                .unwrap();
+            let read = KernelOperation::Extension(DeclarationExtension::Slice(ReferenceAccessMode::Read, indexed));
             builder.add_instruction(read, vec![], vec![scratch, index], None).unwrap();
         });
         body.entry_region_ref().validate_kernel_initialization(&call, 1).unwrap();
@@ -6294,7 +6307,7 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_extension_slice_overlap() {
-        let indexed = KernelReferenceSlice::new(0, 0, 1).with_index(2, 1, 2);
+        let indexed = KernelReferenceSlice::new(0, 0, 1).with_index(KernelSliceIndex { input: 2, stride: 1, count: 2 });
         for start in [1, 2] {
             let (call, body) = slice_body(|builder, scratch, index| {
                 let fixed = KernelReferenceSlice::new(0, start, 1);
@@ -6320,19 +6333,21 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_extension_slice_reservations() {
-        use DeclarationExtension::{Slice, SliceCopy, SynchronousAlias, Wait};
-        use ReferenceAccessMode::{Read, Write};
-
-        let indexed = KernelReferenceSlice::new(0, 0, 1).with_index(1, 1, 2);
+        let indexed = KernelReferenceSlice::new(0, 0, 1).with_index(KernelSliceIndex { input: 1, stride: 1, count: 2 });
         for start in [1, 2] {
             let (call, body) = slice_body(|builder, scratch, index| {
-                let alias = KernelOperation::Extension(SynchronousAlias);
+                let alias = KernelOperation::Extension(DeclarationExtension::SynchronousAlias);
                 let other = builder.add_instruction(alias, vec![], vec![scratch], None).unwrap()[0];
-                let copy = KernelOperation::Extension(SliceCopy(indexed));
+                let copy = KernelOperation::Extension(DeclarationExtension::SliceCopy(indexed));
                 let token = builder.add_instruction(copy, vec![], vec![scratch, index], None).unwrap()[0];
-                let write = KernelOperation::Extension(Slice(Write, KernelReferenceSlice::new(0, start, 1)));
+                let write = KernelOperation::Extension(DeclarationExtension::Slice(
+                    ReferenceAccessMode::Write,
+                    KernelReferenceSlice::new(0, start, 1),
+                ));
                 builder.add_instruction(write, vec![], vec![other], None).unwrap();
-                builder.add_instruction(KernelOperation::Extension(Wait), vec![], vec![token], None).unwrap();
+                builder
+                    .add_instruction(KernelOperation::Extension(DeclarationExtension::Wait), vec![], vec![token], None)
+                    .unwrap();
             });
 
             // The alias shares the reservation of elements 0 and 1. Element 2 is free before the wait.
@@ -6357,16 +6372,23 @@ mod tests {
         // Neither an immediate write nor a wait publishes the whole range of possible destinations.
         for deferred in [false, true] {
             let (call, body) = slice_body(|builder, scratch, index| {
-                let write = if deferred { SliceCopy(indexed) } else { Slice(Write, indexed) };
+                let write = if deferred {
+                    DeclarationExtension::SliceCopy(indexed)
+                } else {
+                    DeclarationExtension::Slice(ReferenceAccessMode::Write, indexed)
+                };
                 let operation = KernelOperation::Extension(write);
                 let outputs = builder.add_instruction(operation, vec![], vec![scratch, index], None).unwrap();
                 if deferred {
                     let token = outputs[0];
-                    let wait = KernelOperation::Extension(Wait);
+                    let wait = KernelOperation::Extension(DeclarationExtension::Wait);
                     builder.add_instruction(wait, vec![], vec![token], None).unwrap();
                 }
 
-                let read = KernelOperation::Extension(Slice(Read, KernelReferenceSlice::new(0, 0, 1)));
+                let read = KernelOperation::Extension(DeclarationExtension::Slice(
+                    ReferenceAccessMode::Read,
+                    KernelReferenceSlice::new(0, 0, 1),
+                ));
                 builder.add_instruction(read, vec![], vec![scratch], None).unwrap();
             });
             let region = body.entry_region_ref();
@@ -6385,13 +6407,10 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_extension_slice_rejections() {
-        use DeclarationExtension::Slice;
-        use ReferenceAccessMode::{Consume, Read};
-
         let call = call(4, 4, 1);
         let first = KernelReferenceSlice::new(0, 0, 1);
         let parameter = build_body(&call, |builder, inputs| {
-            let read = KernelOperation::Extension(Slice(Read, first));
+            let read = KernelOperation::Extension(DeclarationExtension::Slice(ReferenceAccessMode::Read, first));
             builder.add_instruction(read, vec![], vec![inputs[0]], None).unwrap();
         });
         let region = parameter.entry_region_ref();
@@ -6404,13 +6423,30 @@ mod tests {
         );
 
         let empty = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
-        let release = extension_body(Slice(Consume, first), Some(Array::vector(vec![1i32]).unwrap()));
+        let release = extension_body(
+            DeclarationExtension::Slice(ReferenceAccessMode::Consume, first),
+            Some(Array::vector(vec![1i32]).unwrap()),
+        );
         let region = release.entry_region_ref();
         assert_eq!(
             region.validate_kernel_initialization(&empty, 1),
             Err(KernelInitializationError::InvalidExtension {
                 instruction: InstructionId::new(region.id(), 1),
                 message: "a reference slice requires a declared access to a whole physical allocation".to_owned(),
+            }),
+        );
+
+        let value = build_body(&empty, |builder, _| {
+            let value = builder.add_constant(TestValue::Array(Array::vector(vec![1i32]).unwrap()));
+            let operation = KernelOperation::Extension(DeclarationExtension::SliceWithoutAccess(first));
+            builder.add_instruction(operation, vec![], vec![value], None).unwrap();
+        });
+        let region = value.entry_region_ref();
+        assert_eq!(
+            region.validate_kernel_initialization(&empty, 1),
+            Err(KernelInitializationError::InvalidExtension {
+                instruction: InstructionId::new(region.id(), 0),
+                message: "a reference slice requires a reference input".to_owned(),
             }),
         );
 
@@ -6422,7 +6458,10 @@ mod tests {
                 let value = builder.add_constant(TestValue::Array(Array::vector(vec![0i32; 2]).unwrap()));
                 let root = builder.add_instruction(ReferenceNewOperation::new(), vec![], vec![value], None).unwrap()[0];
                 let index = builder.add_constant(TestValue::Array(selector));
-                let read = KernelOperation::Extension(Slice(Read, first.with_index(1, 1, 2)));
+                let read = KernelOperation::Extension(DeclarationExtension::Slice(
+                    ReferenceAccessMode::Read,
+                    first.with_index(KernelSliceIndex { input: 1, stride: 1, count: 2 }),
+                ));
                 builder.add_instruction(read, vec![], vec![root, index], None).unwrap();
             });
             let region = body.entry_region_ref();
@@ -6946,8 +6985,6 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_extension_read_condition() {
-        use DeclarationExtension::{ConditionalUpdate, Wait};
-
         for (condition, early_read) in [(Some(false), false), (Some(false), true), (Some(true), false), (None, false)] {
             let (call, body) = slice_body(|builder, scratch, index| {
                 let condition = if let Some(value) = condition {
@@ -6958,12 +6995,14 @@ mod tests {
                     builder.add_instruction(compare, vec![], vec![index, zero], None).unwrap()[0]
                 };
 
-                let update = KernelOperation::Extension(ConditionalUpdate(1));
+                let update = KernelOperation::Extension(DeclarationExtension::ConditionalUpdate(1));
                 let token = builder.add_instruction(update, vec![], vec![scratch, condition], None).unwrap()[0];
                 if early_read {
                     builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![scratch], None).unwrap();
                 }
-                builder.add_instruction(KernelOperation::Extension(Wait), vec![], vec![token], None).unwrap();
+                builder
+                    .add_instruction(KernelOperation::Extension(DeclarationExtension::Wait), vec![], vec![token], None)
+                    .unwrap();
                 builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![scratch], None).unwrap();
             });
 
@@ -7243,18 +7282,16 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_while_first_iteration() {
-        use ComparisonDirection::{Equal, GreaterThan, NotEqual};
-
         // The update reads only when the comparison holds. A long, odd chain of negations of equality must
         // prove the same first overwrite as inequality without growing the verifier stack.
         for (start, limit, direction, threshold) in [
-            (0, Some(3u32), GreaterThan, 0u32),
-            (0, Some(3), NotEqual, 0),
-            (0, Some(3), Equal, 0),
-            (0, Some(3), GreaterThan, 1),
-            (1, Some(3), GreaterThan, 0),
-            (0, Some(0), GreaterThan, 0),
-            (0, None, GreaterThan, 0),
+            (0, Some(3u32), ComparisonDirection::GreaterThan, 0u32),
+            (0, Some(3), ComparisonDirection::NotEqual, 0),
+            (0, Some(3), ComparisonDirection::Equal, 0),
+            (0, Some(3), ComparisonDirection::GreaterThan, 1),
+            (1, Some(3), ComparisonDirection::GreaterThan, 0),
+            (0, Some(0), ComparisonDirection::GreaterThan, 0),
+            (0, None, ComparisonDirection::GreaterThan, 0),
         ] {
             let (call, body) = slice_body(|builder, scratch, runtime| {
                 let limit = limit
@@ -7264,7 +7301,7 @@ mod tests {
                     let compare = ArrayOperation::Compare(CompareOperation::new(direction));
                     let mut condition =
                         builder.add_instruction(compare, vec![], vec![inputs[1], rhs], None).unwrap()[0];
-                    if direction == Equal {
+                    if direction == ComparisonDirection::Equal {
                         for _ in 0..4097 {
                             let not = ArrayOperation::Not(NotOperation::new());
                             condition = builder.add_instruction(not, vec![], vec![condition], None).unwrap()[0];
@@ -7346,6 +7383,48 @@ mod tests {
                 );
             } else {
                 result.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn test_region_ref_validate_kernel_initialization_while_first_iteration_budget() {
+        /// Nests loops that each analyze their first iteration separately. The innermost body allocates fresh scratch
+        /// on every iteration and overwrites it on the first iteration of one more loop.
+        fn add_nested_loops(
+            builder: &mut TestBuilder<DeclarationExtension>,
+            scratch: AtomId,
+            limit: AtomId,
+            depth: usize,
+        ) {
+            add_update_loop(builder, scratch, 0, limit, |builder, inputs| {
+                let zero = builder.add_constant(TestValue::Array(Array::scalar(0u32).unwrap()));
+                let compare = ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::GreaterThan));
+                let later = builder.add_instruction(compare, vec![], vec![inputs[1], zero], None).unwrap()[0];
+                add_conditional_update(builder, inputs[0], later);
+                if depth > 1 {
+                    let allocation = ScratchOperation::new(ArrayType::new_static(DataType::I32, [4]), 4).unwrap();
+                    let fresh = builder.add_instruction(allocation, vec![], vec![], None).unwrap()[0];
+                    add_nested_loops(builder, fresh, inputs[2], depth - 1);
+                }
+            });
+        }
+
+        // Every level analyzes the loop inside it twice, so the first iterations to analyze double with the depth while
+        // the instructions that bound them only grow linearly. Beyond the bound, an inner loop is no longer known to
+        // overwrite its scratch before reading it.
+        for depth in [3, 8] {
+            let (call, body) = slice_body(|builder, scratch, _| {
+                let limit = builder.add_constant(TestValue::Array(Array::scalar(3u32).unwrap()));
+                add_nested_loops(builder, scratch, limit, depth);
+            });
+
+            let region = body.entry_region_ref();
+            let result = region.validate_kernel_initialization(&call, 1);
+            if depth == 3 {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(KernelInitializationError::UninitializedRead { .. })));
             }
         }
     }

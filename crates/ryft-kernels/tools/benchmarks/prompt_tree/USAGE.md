@@ -59,8 +59,8 @@ with 512 channels.
   `ProductSchedule::SplitProducts`. Mosaic chooses the launch so the blocks cooperate on 256 output channels. The global
   layer repeats the score products for the second set of 256 channels. Within each set all three gradients reuse the
   probabilities. The backward pass computes one reciprocal per query row and uses the hardware approximation for F32
-  exponentials. The query and key gradients also share the score derivatives. Programs reduce partial query gradients
-  in F32. The order can vary between calls and the GPU can flush subnormals to zero.
+  exponentials. The query and key gradients also share the score derivatives. Programs reduce partial query gradients in
+  F32. The order can vary between calls and the GPU can flush subnormals to zero.
 
 For a quick check, run the [example](../../../../ryft/examples/kernels/prompt_tree_attention/main.rs) with
 `--cuda --fused`. Add `--global` for 512 channels. Both check every output and gradient on a 256-token tree with

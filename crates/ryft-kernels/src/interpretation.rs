@@ -1381,8 +1381,8 @@ impl<Extension: KernelExtension> KernelContext<Extension> {
 
     /// Resolves the views used for tracing, initialization and outstanding reservations. A failed binding still traces
     /// the selections resolved before the error. Interpretation receives the original inputs so that the operation
-    /// applies its transforms or slice exactly once. A slice is rejected unless its access is untransformed, synchronous
-    /// or asynchronous, and selects from a whole local physical allocation.
+    /// applies its transforms or slice exactly once. A slice is rejected unless its access is untransformed,
+    /// synchronous or asynchronous, and selects from a whole local physical allocation.
     fn select_references(
         &self,
         operation: &KernelOperation<Extension>,
@@ -1992,7 +1992,12 @@ where
                     (destination.id(), destination_axes, ReferenceAccessMode::Write),
                 ];
 
-                validate_disjoint_reservations(reported_name, &reservations, true)?;
+                if reservations_overlap(&reservations) {
+                    return Err(ProgramError::custom(KernelInterpretationError::OverlappingCopy {
+                        operation: reported_name,
+                    }));
+                }
+
                 self.validate_initialized(reported_name, source, None)?;
 
                 let captured = source.read()?;
@@ -2377,7 +2382,18 @@ where
                         })
                         .collect::<Result<Vec<_>, ProgramError>>()?;
 
-                    validate_disjoint_reservations(reported_name, &reservations, asynchronous)?;
+                    if reservations_overlap(&reservations) {
+                        return Err(if asynchronous {
+                            ProgramError::custom(KernelInterpretationError::OverlappingCopy {
+                                operation: reported_name,
+                            })
+                        } else {
+                            ProgramError::MalformedProgram(format!(
+                                "extension `{reported_name}` has a sliced write overlapping another access to the same \
+                                 allocation",
+                            ))
+                        });
+                    }
                 }
 
                 self.validate_unmasked_inputs(effects, reported_name, selected_references, read_condition)?;
@@ -3365,28 +3381,15 @@ fn writes_only(mode: ReferenceAccessMode, read_condition: Option<bool>) -> bool 
     mode == ReferenceAccessMode::Write || (mode == ReferenceAccessMode::ReadWrite && read_condition == Some(false))
 }
 
-/// Rejects overlapping views of one root in a copy or sliced extension unless both are reads.
-fn validate_disjoint_reservations(
-    operation: &'static str,
-    reservations: &[(ReferenceId, Vec<ArraySliceAxis>, ReferenceAccessMode)],
-    asynchronous: bool,
-) -> Result<(), ProgramError> {
-    for (first_index, (first_id, first_axes, first_mode)) in reservations.iter().enumerate() {
-        for (second_id, second_axes, second_mode) in &reservations[first_index + 1..] {
-            if first_id == second_id
+/// Returns whether two of the views in `reservations` overlap in one root and are not both reads.
+fn reservations_overlap(reservations: &[(ReferenceId, Vec<ArraySliceAxis>, ReferenceAccessMode)]) -> bool {
+    reservations.iter().enumerate().any(|(first_index, (first_id, first_axes, first_mode))| {
+        reservations[first_index + 1..].iter().any(|(second_id, second_axes, second_mode)| {
+            first_id == second_id
                 && !(*first_mode == ReferenceAccessMode::Read && *second_mode == ReferenceAccessMode::Read)
                 && slice_axes_overlap(first_axes, second_axes)
-            {
-                if !asynchronous {
-                    return Err(ProgramError::MalformedProgram(format!(
-                        "extension `{operation}` has a sliced write overlapping another access to the same allocation",
-                    )));
-                }
-                return Err(ProgramError::custom(KernelInterpretationError::OverlappingCopy { operation }));
-            }
-        }
-    }
-    Ok(())
+        })
+    })
 }
 
 /// Checks liveness by locking the root. For a view, only the selected elements can be read to check liveness.
@@ -3459,7 +3462,7 @@ mod tests {
         ScratchOperation, WAIT_OPERATION_NAME, WaitOperation, WindowMaskOperation,
     };
     use crate::operations::tests::TestExtension;
-    use crate::operations::{KernelReferenceSlice, NoKernelExtension};
+    use crate::operations::{KernelReferenceSlice, KernelSliceIndex, NoKernelExtension};
 
     use super::*;
 
@@ -4105,6 +4108,9 @@ mod tests {
         /// Pair a synchronous read with a second access, optionally selecting slices of the two inputs.
         Pair { second: ReferenceAccessMode, slices: [Option<KernelReferenceSlice>; 2] },
 
+        /// Select a slice of one read, with the supplied transforms and memory semantics.
+        Slice { transforms: Vec<ArrayReferenceTransform>, semantics: KernelExtensionMemorySemantics },
+
         /// Record a new allocation's identity even if consuming an extra input prevents its registration.
         Allocation { allocated: Rc<RefCell<Option<ReferenceId>>>, freeze_input: bool },
 
@@ -4126,7 +4132,7 @@ mod tests {
 
         fn name(&self) -> &'static str {
             match self {
-                Self::Synchronous { .. } | Self::Pair { .. } => "test_invariant_sync",
+                Self::Synchronous { .. } | Self::Pair { .. } | Self::Slice { .. } => "test_invariant_sync",
                 Self::Allocation { .. } => "test_invariant_allocate",
                 Self::Asynchronous(_) => "test_invariant_async",
                 Self::Commit(_) => "test_invariant_commit",
@@ -4151,6 +4157,7 @@ mod tests {
                 | Self::Wait { action: CompletionAction::Return { inferred, .. }, .. } => inferred.clone(),
                 Self::Synchronous { .. }
                 | Self::Pair { .. }
+                | Self::Slice { .. }
                 | Self::Commit(_)
                 | Self::Wait { .. }
                 | Self::Release { .. } => vec![],
@@ -4182,7 +4189,9 @@ mod tests {
                     ReferenceEffect::Allocate { output_index: 0 },
                 ],
                 Self::Allocation { .. } | Self::Asynchronous(_) => vec![ReferenceEffect::Allocate { output_index: 0 }],
-                Self::Commit(_) => vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Read }],
+                Self::Slice { .. } | Self::Commit(_) => {
+                    vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Read }]
+                }
                 Self::Wait { .. } | Self::Release { .. } => {
                     vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Consume }]
                 }
@@ -4213,7 +4222,11 @@ mod tests {
         ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
             self.effects().reference_accesses().any(|(index, _)| index == input_index).then(|| {
                 let end = self.base_input_count();
-                ReferenceAccessDescriptor::new(&[], end..end)
+                let transforms = match self {
+                    Self::Slice { transforms, .. } => transforms.as_slice(),
+                    _ => &[],
+                };
+                ReferenceAccessDescriptor::new(transforms, end..end)
             })
         }
 
@@ -4232,6 +4245,7 @@ mod tests {
             let protocol = KernelExtensionCompletionProtocol::new("test.invariants").with_required_commit();
             Ok(match self {
                 Self::Synchronous { .. } | Self::Pair { .. } => KernelExtensionMemorySemantics::Synchronous,
+                Self::Slice { semantics, .. } => *semantics,
                 Self::Allocation { .. } => KernelExtensionMemorySemantics::Allocation { output_index: 0 },
                 Self::Asynchronous(_) => {
                     KernelExtensionMemorySemantics::Asynchronous { completion_output_index: 0, protocol }
@@ -4252,8 +4266,13 @@ mod tests {
         fn reference_slice(&self, input_index: usize) -> Option<KernelReferenceSlice> {
             match self {
                 Self::Pair { slices, .. } => slices.get(input_index).copied().flatten(),
+                Self::Slice { .. } => Some(KernelReferenceSlice::new(0, 0, 1)),
                 Self::Asynchronous(TokenSource::ReserveSlice) if input_index == 0 => {
-                    Some(KernelReferenceSlice::new(0, 0, 1).with_index(1, 1, 2))
+                    Some(KernelReferenceSlice::new(0, 0, 1).with_index(KernelSliceIndex {
+                        input: 1,
+                        stride: 1,
+                        count: 2,
+                    }))
                 }
                 _ => None,
             }
@@ -4278,7 +4297,7 @@ mod tests {
                         reference.freeze()?;
                     }
                 }
-                Self::Pair { .. } => {}
+                Self::Pair { .. } | Self::Slice { .. } => {}
                 Self::Allocation { allocated, freeze_input } => {
                     if *freeze_input {
                         let TestValue::Reference(extra) = &inputs[0] else { unreachable!() };
@@ -10194,7 +10213,7 @@ mod tests {
             context.bind(KernelOperation::Extension(operation), vec![], &inputs)
         };
 
-        // The padding can receive a replacement but cannot supply either operand of an addition.
+        // The padding can receive a replacement but cannot supply either input of an addition.
         let error =
             Err(ProgramError::custom(KernelMemoryError::UnmaskedWindowAccess { operation: "test_invariant_async" }));
         assert_eq!(update(0, 1, true), error);
@@ -10248,6 +10267,52 @@ mod tests {
                 )),
             );
         }
+    }
+
+    #[test]
+    fn test_kernel_context_bind_extension_slice_requires_untransformed_access() {
+        let context = test_context::<InvariantExtension>();
+        let scratch = scratch_vector(&context);
+        let value = TestValue::Array(Array::vector(vec![1i32, 2]).unwrap());
+        assert_eq!(context.bind(ReferenceWriteOperation::new(), vec![], &[scratch.clone(), value]), Ok(vec![]));
+
+        let TestValue::Reference(root) = scratch else { unreachable!() };
+        let read = |transforms, semantics| {
+            bind_invariant(&context, InvariantExtension::Slice { transforms, semantics }, &[&root])
+        };
+        let error = Err(ProgramError::MalformedProgram(
+            "extension `test_invariant_sync` slice at input 0 requires an untransformed synchronous or asynchronous \
+             access"
+                .to_owned(),
+        ));
+        assert_eq!(read(vec![], KernelExtensionMemorySemantics::Synchronous), Ok(vec![]));
+        assert_eq!(read(vector_slice(0, 1), KernelExtensionMemorySemantics::Synchronous), error);
+        assert_eq!(read(vec![], KernelExtensionMemorySemantics::Exchange), error);
+    }
+
+    #[test]
+    fn test_kernel_context_bind_synchronous_extension_accumulation_numerics() {
+        // The rule itself leaves the infinity in place, so only the check after an accumulation can report it.
+        let mut context = test_context::<InvariantExtension>();
+        Rc::get_mut(&mut context.state).unwrap().infinity_checks = true;
+        let update = |value: f32, mode| {
+            let reference = ArrayReference::new(Array::scalar(value).unwrap());
+            let operation = InvariantExtension::Synchronous { access_mode: Some(mode), freeze_input: false };
+            bind_invariant(&context, operation, &[&reference])
+        };
+        let error = Err(ProgramError::custom(KernelInterpretationError::Infinity {
+            operation: "test_invariant_sync",
+            position: "output",
+            value: 0,
+            element: 0,
+            data_type: DataType::F32,
+            coordinate: vec![],
+            provenance: Provenance::unknown(),
+        }));
+        assert_eq!(update(1.0, ReferenceAccessMode::AtomicAccumulate), Ok(vec![]));
+        assert_eq!(update(f32::INFINITY, ReferenceAccessMode::Accumulate), error);
+        assert_eq!(update(f32::INFINITY, ReferenceAccessMode::AtomicAccumulate), error);
+        assert_eq!(update(f32::INFINITY, ReferenceAccessMode::Write), Ok(vec![]));
     }
 
     #[test]

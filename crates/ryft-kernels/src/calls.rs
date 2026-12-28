@@ -84,7 +84,6 @@ use ryft_core::{
 use crate::authoring::{MAXIMUM_UNROLLED_ITERATIONS, with_kernel_unroll_budget};
 use crate::grids::{Grid, GridError, SerializedGridAxis};
 use crate::initialization::DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
-use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS;
 use crate::mappings::{BlockMapping, BlockMappingError, BoundaryPolicy};
 use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::serialization::KernelSerializationError;
@@ -1531,7 +1530,9 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// For a [counted loop](crate::KernelContextExtension::for_loop) in the entry region with
     /// [exchange points](crate::PeerKernel::exchange_points) directly in its body, each iteration becomes a sequence
     /// of entry instructions. This gives verification, scheduling and execution the same ordered set of points.
-    /// The trip counts must be known and total at most 1024 iterations. Other loops stay intact.
+    /// The trip counts must be known and total at most 1024 iterations. Other loops stay intact. A body that defines
+    /// dimensions (e.g., by decoding a scalar index) gets fresh identities for them in every iteration, and expansion
+    /// then takes time that grows with the square of their total number.
     ///
     /// # Errors
     ///
@@ -1539,8 +1540,8 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// `shard_map` in the simplified body, [`KernelError::Type`] when the body interface does not match the call
     /// signature, and [`KernelError::Validation`] when [`RegionRefKernelValidationExtension::validate_kernel_body`]
     /// rejects the reference accesses of the simplified body. Expansion returns [`KernelError::Type`] for an
-    /// unknown trip count or work exceeding the unrolling or host replay budget and [`KernelError::Program`] for
-    /// structural errors in the original loop.
+    /// unknown trip count or more than 1024 iterations and [`KernelError::Program`] for structural errors in the
+    /// original loop.
     #[inline]
     pub fn new(
         operation: KernelCallOperation,
@@ -1608,18 +1609,6 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         // Even a discarded iteration has to obey operation, reference and asynchronous completion contracts.
         self.validate_structure().map_err(ProgramError::custom)?;
 
-        // Splicing scans the destination for existing type identities. Charge the entire growing program on each
-        // pass, conservatively including the original loops and all their attachments.
-        let size = |program: &FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>| {
-            program
-                .regions()
-                .iter()
-                .map(|region| 1 + region.atoms().len() + region.instructions().len())
-                .sum::<usize>()
-        };
-        let mut scanned = size(program);
-        let mut remaining = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS;
-
         // Map each entry atom to its replacement. Splicing threads all carries through the iterations, including
         // forwarded references, and gives each iteration fresh identities for dimensions defined inside the body.
         let mut builder = ProgramBuilder::new();
@@ -1633,7 +1622,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
             }
         }
 
-        // Import the other attachments together to preserve sharing across instructions.
+        // Import the regions of the other instructions together to preserve sharing across those instructions.
         let regions = entry
             .instructions()
             .iter()
@@ -1654,12 +1643,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
                 Some((_, 0)) => {}
                 Some(&(body, count)) => {
                     let body = body.to_program();
-                    let added = size(&body);
                     for _ in 0..count {
-                        scanned = scanned.saturating_add(added);
-                        remaining = remaining.checked_sub(scanned).ok_or_else(|| {
-                            TypeError::invalid("expanding exchange loops exceeds the host replay budget")
-                        })?;
                         values = builder.splice_program(&body, &values)?;
                     }
                 }
@@ -5321,8 +5305,9 @@ mod tests {
             })
         };
 
-        // Only the final publication survives an empty range. The last carry feeds that publication in both cases.
-        for count in [0, 3] {
+        // Only the final publication survives an empty range. The last carry feeds that publication in every case. The
+        // largest accepted count is the limit on the iterations and does not depend on the size of the expanded body.
+        for count in [0, 3, 1024] {
             let definition = definition(count).unwrap();
             definition.verify().unwrap();
             let points =
@@ -5330,14 +5315,54 @@ mod tests {
             assert_eq!(points.count(), count + 1);
         }
 
-        // A small loop body can still require too many scans of previously expanded iterations.
-        assert_eq!(
-            definition(1024).unwrap_err(),
-            KernelError::Type(TypeError::invalid("expanding exchange loops exceeds the host replay budget")),
-        );
         assert_eq!(
             definition(1025).unwrap_err(),
             KernelError::Type(TypeError::invalid("exchange loops exceed the limit of 1024 unrolled iterations")),
+        );
+
+        // Expansion leaves an ordinary loop as it is, together with its regions.
+        let definition = KernelDefinition::trace(call.clone(), |(references, _)| {
+            let context = references[0].context().clone();
+            let state = context.for_loop(0..2, None, references, |_, state| {
+                state[1].write(&state[0].read()?)?;
+                state[0].context().bind(point.clone(), vec![], &state[1..])?;
+                Ok(state)
+            })?;
+            context.for_loop(0..3, None, state, |_, state| {
+                state[1].write(&state[2].read()?)?;
+                Ok(state)
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            definition.body().to_string(),
+            indoc! {"
+                lambda %0:ref<bool[]>, %1:ref<bool[]>, %2:ref<bool[]> .
+                let %3:bool[] = reference_read %0
+                    () = reference_write %1 %3
+                    () = test_exchange %1 %2
+                    %4:bool[] = reference_read %0
+                    %5:i64[] = const 0
+                    () = reference_write %1 %4
+                    () = test_exchange %1 %2
+                    %6:i64[], %7:ref<bool[]>, %8:ref<bool[]> = while [iteration_bound=3] %5 %1 %2 [
+                        condition={
+                            lambda %0:i64[], %1:ref<bool[]>, %2:ref<bool[]> .
+                            let %3:i64[] = const 3
+                                %4:bool[] = compare [direction=LessThan] %0 %3
+                            in (%4)
+                        },
+                        body={
+                            lambda %0:i64[], %1:ref<bool[]>, %2:ref<bool[]> .
+                            let %3:bool[] = reference_read %2
+                                %4:i64[] = const 1
+                                () = reference_write %1 %3
+                                %5:i64[] = add %0 %4
+                            in (%5, %1, %2)
+                        },
+                    ]
+                in ()"},
         );
 
         // A maximum number of iterations does not say how many times each rank will publish.
@@ -5374,6 +5399,41 @@ mod tests {
         });
         let KernelError::Program(error) = definition.unwrap_err() else { unreachable!() };
         assert!(matches!(error.downcast_custom(), Some(KernelInitializationError::UnwaitedCopy { .. })));
+    }
+
+    #[test]
+    fn test_kernel_definition_new_exchange_loop_dimensions() {
+        let parameters = [
+            (DataType::U32, KernelParameterAccess::ReadOnly),
+            (DataType::Boolean, KernelParameterAccess::WriteOnly),
+            (DataType::Boolean, KernelParameterAccess::WriteOnly),
+        ]
+        .map(|(data_type, access)| KernelParameter::whole_array(ArrayType::scalar(data_type), access).unwrap());
+        let call = KernelCallOperation::new(Grid::empty(), parameters.to_vec()).unwrap();
+        let point = KernelOperation::Extension(TestExtension::Exchange { publish: 1, receive: 1 });
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context().clone();
+            context.for_loop(0..3, None, references, |index, state| {
+                let context = index.context();
+                let scalar = state[0].read()?;
+                for _ in 0..2 {
+                    let dimension = DimensionVariable::new("index", DimensionBounds::new(0, Some(5)).unwrap());
+                    let decode = DimensionFromScalarOperation::new(dimension.into());
+                    context.bind(decode, vec![], std::slice::from_ref(&scalar))?;
+                }
+
+                state[1].write(&context.lift(TestValue::Array(Array::scalar(true)?))?)?;
+                context.bind(point.clone(), vec![], &state[1..])?;
+                Ok(state)
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Each iteration decodes its own two dimensions, so no two iterations share an identity.
+        let identities = definition.body().type_identity_signature().internal_identities();
+        assert_eq!(identities.len(), 6);
+        assert_eq!(identities.iter().collect::<HashSet<_>>().len(), 6);
     }
 
     #[test]

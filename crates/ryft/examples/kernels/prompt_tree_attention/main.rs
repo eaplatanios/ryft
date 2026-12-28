@@ -652,7 +652,7 @@ mod cuda {
             target = target.with_maximum_shared_memory_bytes(usize::try_from(*bytes)?)?;
         }
 
-        // Four warps compute one row per lane and two issue copies and matrix instructions. The fused backward kernel
+        // Four warps compute 32 rows each and two issue copies and matrix instructions. The fused backward kernel
         // chooses its own launch.
         let stages = if SIZE == 512 || precision.is_native() { 2 } else { 3 };
         let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(

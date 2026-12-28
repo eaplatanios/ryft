@@ -1871,7 +1871,7 @@ sources = ["mosaic/run.rs:imports", "kernels/square_samples.rs:kernel", "mosaic/
 dependencies = "mosaic-cuda-13"
 group = "xla-cpu"
 check = "environment-required"
-environment = "Linux with a Hopper or Blackwell GPU and the CUDA 13 PJRT plugin"
+environment = "Linux with a supported NVIDIA GPU and the CUDA 13 PJRT plugin"
 type-check = false
 shown-in = ["kernels/mosaic-gpu.md"]
 
@@ -2653,6 +2653,14 @@ group = "host"
 check = "run"
 
 [[cases]]
+id = "datasets-bucketing-batches"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Bucketing Batches", index = 1 }
+dependencies = "reference-datasets"
+group = "host"
+check = "run"
+
+[[cases]]
 id = "datasets-loading-batches"
 owner = "ryft-datasets"
 markdown = { path = "crates/ryft-datasets/README.md", heading = "Loading Batches", index = 1 }
@@ -2948,7 +2956,7 @@ markdown = { path = "crates/ryft-mosaic/README.md", heading = "Running a Kernel 
 dependencies = "mosaic-cuda-13"
 group = "xla-cpu"
 check = "environment-required"
-environment = "Linux with a Hopper or Blackwell GPU and the CUDA 13 PJRT plugin"
+environment = "Linux with a supported NVIDIA GPU and the CUDA 13 PJRT plugin"
 type-check = false
 
 [[cases]]

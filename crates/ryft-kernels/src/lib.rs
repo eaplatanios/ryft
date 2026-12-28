@@ -577,7 +577,8 @@ pub mod validation;
 
 pub use authoring::{
     ImageWindows, KernelCall, KernelCallContext, KernelCallOperationFamily, KernelContextExtension, KernelFill,
-    KernelRead, KernelReferenceTarget, KernelWrite, MappingExpression, ParameterWindow, TileStep, TileStream,
+    KernelRead, KernelReferenceTarget, KernelWrite, MappingExpression, ParameterWindow, TileRead, TileStep, TileStream,
+    TileWrite,
 };
 pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,
@@ -613,7 +614,7 @@ pub use memory::{
 };
 pub use operations::{
     KernelExtension, KernelExtensionCompletionProtocol, KernelExtensionMemorySemantics, KernelOperation,
-    KernelOperationKey, KernelReferenceSlice, NoKernelExtension, SerializedKernelOperation,
+    KernelOperationKey, KernelReferenceSlice, KernelSliceIndex, NoKernelExtension, SerializedKernelOperation,
 };
 pub use pages::{KernelPageAccess, KernelPageError, KernelPagePool, KernelPageSubmission, KernelPageUpdate};
 pub use peers::{

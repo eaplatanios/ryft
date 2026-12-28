@@ -19,7 +19,8 @@
 //!     [`KernelReferenceTarget::slice_ranges`] selects a static subwindow of either. [`KernelFill`] supplies fill
 //!     values for masked loads and swaps.
 //!   - [`KernelRead`] and [`KernelWrite`] let Rust functions borrow references and views from a kernel body. The caller
-//!     selects the view and its access. The function stages operations through the borrowed handle.
+//!     selects the view and its access. The function stages operations through the borrowed handle. [`TileRead`] and
+//!     [`TileWrite`] do the same for tile views.
 //!   - [`KernelContextExtension`] stages operations in a kernel body. [`KernelContextExtension::zeros`],
 //!     [`KernelContextExtension::ones`], [`KernelContextExtension::full`], and [`KernelContextExtension::iota`] build
 //!     tiles. [`KernelContextExtension::scalar`] lifts static shape metadata into a rank-0 array.
@@ -101,7 +102,7 @@ pub mod references;
 pub mod tiles;
 
 pub use pipelines::{TileStep, TileStream};
-pub use references::{KernelRead, KernelWrite};
+pub use references::{KernelRead, KernelWrite, TileRead, TileWrite};
 pub use tiles::ImageWindows;
 
 /// Operation family over [`ArrayIrType`] that represents a [`KernelDefinition`] as a call operation and an attached

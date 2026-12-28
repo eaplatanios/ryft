@@ -972,7 +972,8 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
     /// position of an invariant runtime limit. The predicate compares the counter with the limit using strict
     /// less-than, and each iteration adds one. The limit is either the returned constant bound or, for a runtime limit,
     /// a carry of the same type as the counter. In the latter case the bound is the largest value of that type. Returns
-    /// [`None`] if the bound does not fit in a [`usize`].
+    /// [`None`] for other instructions or when this cannot be proved (e.g., for a loop without an iteration bound, a
+    /// counter that is not a scalar `I64` or `U32`, or a predicate with effects or extra instructions).
     ///
     /// Unlike [`Self::loop_bounds`], this proof places no restrictions on the initial counter. A compiler must also
     /// respect the loop's iteration bound and preserve the initial counter when the loop takes no steps. Include
@@ -1057,10 +1058,10 @@ impl KernelProducers {
         self.instructions.get(atom.index()).copied().flatten()
     }
 
-    /// If the output at `position` directly adds the input at the same position to another operand, returns the
-    /// addition's instruction index and the other operand. Accepts either operand order.
+    /// If the output at `position` directly adds the input at the same position to another value, returns the
+    /// addition's instruction index and the other value. Accepts the two values in either order.
     ///
-    /// Only in a loop body does this identify an update to a loop carry. The other operand can itself depend on the
+    /// Only in a loop body does this identify an update to a loop carry. The other value can itself depend on the
     /// carry, so this match alone does not justify reassociating additions, reordering work or overlapping iterations.
     #[inline]
     pub fn addition(&self, position: usize) -> Option<(usize, AtomId)> {
@@ -1139,10 +1140,10 @@ pub trait KernelCompilerConfiguration {
 ///
 /// The [`KernelExtension`] bound matches the contract that verification requires. Making `Extension` a trait parameter
 /// lets each compiler choose which extensions it accepts. For example, Mosaic GPU implements
-/// `KernelCompiler<Extension>` for `Extension: KernelExtension + Into<GpuOperation>`. This covers both portable kernels
-/// using [`NoKernelExtension`] and kernels using `ryft_mosaic::kernels::gpu::GpuOperation`. If each method were generic
-/// over `Extension`, every implementation would have to accept all extensions allowed by the method's bounds. Mosaic
-/// GPU could then no longer add its own `Into<GpuOperation>` bound.
+/// `KernelCompiler<Extension>` for `Extension: GpuExtension`. This sealed trait covers both portable kernels using
+/// [`NoKernelExtension`] and kernels using `ryft_mosaic::kernels::gpu::GpuOperation`. If each method were generic over
+/// `Extension`, every implementation would have to accept all extensions allowed by the method's bounds. Mosaic GPU
+/// could then no longer add its own `GpuExtension` bound.
 ///
 /// Implementations are trusted compiler code. Before looking up a cached artifact, callers must invoke [`Self::admit`]
 /// to check that the compiler supports every operation in the kernel, including the exact semantics of any extensions.

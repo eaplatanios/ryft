@@ -671,8 +671,8 @@ prefetched scalars before verification. Array shapes and window sizes remain sta
 
 If each call supplies a different count, use `grid(i = prefetch(count, samples.shape()[0]))` with a
 `#[prefetch(data_type = U32)] count: &Array` parameter. The macro also generates the callable in this case. The
-interpreter reads the count on each call, including a count of zero. For compilation, use `specialize_prefetch`
-with a host value to fix the extent before staging the kernel.
+interpreter reads the count on each call, including a count of zero. For compilation, use `specialize_prefetch` with a
+host value to fix the extent before staging the kernel.
 
 ## Communicating Across Devices
 
@@ -1035,9 +1035,9 @@ for projected arrays. The context must support the definition's extension family
 ### Differentiating a Call
 
 For the [square kernel](#example), `definition.verify()?.jvp(&[0])?` builds a kernel that takes the samples and a
-direction and returns both the squares and their directional derivatives. Each grid point computes both tiles, using
-the same windows as the original kernel. [`VerifiedKernel::jvp`][transforms] numbers the inputs in call order. Pass
-all original inputs, then the tangents in selection order. Integer arrays need no tangent.
+direction and returns both the squares and their directional derivatives. Each grid point computes both tiles, using the
+same windows as the original kernel. [`VerifiedKernel::jvp`][transforms] numbers the inputs in call order. Pass all
+original inputs, then the tangents in selection order. Integer arrays need no tangent.
 
 XLA forward mode applies this transform automatically when the body has supported portable operations, separate inputs
 and outputs and only local array effects. Specialize scalar prefetch values first. Supply a rule for an `inout`
@@ -1099,8 +1099,8 @@ With zero tokens, the first predicate is false and the kernel stores zero. With 
 needed, but the loop reaches its bound and returns three without testing the predicate again. Validate lengths against
 capacity before processing real data and ensure the token offsets fit in `U32`. Initialize any required outputs even
 when the body never runs. If a counter comparison proves that the body runs at least once, a write on its first
-iteration can initialize an output. For example, a loop starting with `step = 0u32` and testing `step < 3u32`
-can initialize a scalar output with `output.store(step)`. A copy started in a loop body must finish in that body.
+iteration can initialize an output. For example, a loop starting with `step = 0u32` and testing `step < 3u32` can
+initialize a scalar output with `output.store(step)`. A copy started in a loop body must finish in that body.
 
 For an explicit trace, [`KernelContextExtension::while_loop`][authoring] takes the bound, an optional pipeline depth,
 the initial state and two closures. Pass `None` to inherit the kernel schedule or `Some(stages)` to override it for
@@ -1301,8 +1301,8 @@ tracing functions are `KernelContextExtension::tile_pipeline_loop` and, for the 
   stage a nested launch, which verification rejects. Use `#[specialize]` on an `if` or `#[unroll]` on a bounded `for` to
   choose which helper calls run while tracing. A reference used only in an inactive static branch or an empty unroll
   adds no state to an enclosing staged loop. If you define an [inline helper named `power`][loop] with a constant
-  exponent, list its path in `#[kernel(inline(power))]` and call it as `power::<2>(value)`. The macro infers the
-  staging parameters. Other Rust paths keep their ordinary generic arguments.
+  exponent, list its path in `#[kernel(inline(power))]` and call it as `power::<2>(value)`. The macro infers the staging
+  parameters. Other Rust paths keep their ordinary generic arguments.
 - Call `window_mask()` on a view to get its validity mask. Given a readable view `source` and a writable view `buffer`,
   use `let token = source.slice([0..2]).copy_to(buffer.slice([2..4]));` to start a copy. Ryft returns a token so you can
   do independent work before calling `token.wait();`. Wait in the same region that started the copy. Leave the source

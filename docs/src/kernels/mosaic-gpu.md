@@ -4,10 +4,10 @@
 whose upstream interface remains experimental. Ryft pins the XLA and JAX revisions and checks the format version, so the
 supported operations and their behavior can change when Ryft moves to newer revisions.
 
-This chapter compiles the `square_samples` kernel from [The Kernel Language](kernel-language.md) for NVIDIA Hopper and
-Blackwell GPUs with Mosaic GPU, inspects what the compiler produces and shows which targets reject a kernel that uses
-GPU instructions directly. It assumes The Kernel Language, and its GPU program selects the compiler with the binding
-from [Using Kernels in Programs](using-kernels-in-programs.md#compiling-the-call).
+This chapter compiles the `square_samples` kernel from [The Kernel Language](kernel-language.md) with Mosaic GPU for
+NVIDIA GPUs of compute capabilities 9.0 through 12.9, inspects what the compiler produces and shows which targets reject
+a kernel that uses GPU instructions directly. It assumes The Kernel Language, and its GPU program selects the compiler
+with the binding from [Using Kernels in Programs](using-kernels-in-programs.md#compiling-the-call).
 
 Mosaic GPU splits the work between Ryft and the CUDA PJRT plugin:
 
@@ -55,16 +55,16 @@ instruction on `10.0` and `12.1`. The rejection names `tcgen05` and the compute 
 ### Target Constraints
 
 [`Target::new`](../api/ryft_mosaic/kernels/gpu/struct.Target.html#method.new) accepts an exact compute capability with a
-major version from 9 through 12 and rejects everything older, as the first line shows for Ampere `8.0`. The target
-also describes the available shared memory per block, which defaults to 48 KiB, and the PTX version if known. Each
+major version from 9 through 12 and rejects everything older, as the first line shows for Ampere `8.0`. The target also
+describes the available shared memory per block, which defaults to 48 KiB, and the PTX version if known. Each
 instruction family checks its own requirements during admission.
 
 A [`Launch`][launch] specifies how many threads run in each block and how many blocks cooperate in each cluster. Leave
 both dimensions to the compiler or pass an exact launch to `Options::with_launch`. For example, `Launch::new(128)?`
-requests one block per cluster with 128 threads. Add `.with_blocks_per_cluster(2)?` to have two blocks cooperate on
-one program. With 4, 6 or 8 blocks, each consecutive pair runs a separate program. Increasing the cluster size to
-six triples the number of programs in a cluster while keeping the tile size per program unchanged. Schedules with
-fixed participant counts still require their exact launch. Inspect `compiled.launch()` for the selected dimensions.
+requests one block per cluster with 128 threads. Add `.with_blocks_per_cluster(2)?` to have two blocks cooperate on one
+program. With 4, 6 or 8 blocks, each consecutive pair runs a separate program. Increasing the cluster size to six
+triples the number of programs in a cluster while keeping the tile size per program unchanged. Schedules with fixed
+participant counts still require their exact launch. Inspect `compiled.launch()` for the selected dimensions.
 
 ### Lowering
 
@@ -94,8 +94,8 @@ an `F32` accumulator in Blackwell tensor memory. Such a kernel is tied to Mosaic
 definition, not a function you can call on host arrays.
 
 The table shows example configurations for explicit matrix instructions.
-[`GpuOperation::Wgmma`](../api/ryft_mosaic/kernels/gpu/operations/enum.GpuOperation.html#variant.Wgmma)
-also accepts mixed FP8 inputs, integer products with an `I32` sum and selected products with an `F16` sum.
+[`GpuOperation::Wgmma`](../api/ryft_mosaic/kernels/gpu/operations/enum.GpuOperation.html#variant.Wgmma) also accepts
+mixed FP8 inputs, integer products with an `I32` sum and selected products with an `F16` sum.
 
 | Family           | Compute capability           | Threads per block | Inputs                              |
 |------------------|------------------------------|-------------------|-------------------------------------|
@@ -104,14 +104,14 @@ also accepts mixed FP8 inputs, integer products with an `I32` sum and selected p
 | `tmem_matmul`    | 10.0, 10.1, 10.3, 10.7, 11.0 | 128 or 192        | `F16` or `BF16`, `F32` accumulation |
 
 For the `[128, 16]` and `[16, 32]` matrices in `product`, the compiler infers 128 threads per block. Compute capability
-`10.0` admits the kernel. The GB10 of the DGX Spark, compute capability `12.1`, is also a Blackwell GPU, but the
-pinned compiler rejects `tcgen05` on that target. The rejection names the operation, the requirement and the
-location of the `tmem_matmul` call in `src/main.rs`. Verification succeeds independently of the target.
+`10.0` admits the kernel. The GB10 of the DGX Spark, compute capability `12.1`, is also a Blackwell GPU, but the pinned
+compiler rejects `tcgen05` on that target. The rejection names the operation, the requirement and the location of the
+`tmem_matmul` call in `src/main.rs`. Verification succeeds independently of the target.
 
 Keep the extension and run it on a device that supports `tcgen05`, or express the product with the portable `dot`,
-which the host interpreter can run and Mosaic GPU lowers with scalar accumulation by default. The [`ryft-mosaic`
-README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md#staging-gpu-operations) shows how to
-call an extension kernel from a traced program, where its definition is all you have.
+which the host interpreter can run and Mosaic GPU lowers with scalar accumulation by default. The
+[`ryft-mosaic` README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md#staging-gpu-operations)
+shows how to call an extension kernel from a traced program, where its definition is all you have.
 
 ### Selecting Tensor Memory for a Portable Product
 
@@ -232,21 +232,21 @@ matrix of shape `[128, 64]` occupies 32 physical columns because each column hol
 accumulator of shape `[128, 32]` also occupies 32 columns. The compiler normally rounds each allocation up to a power
 of two of at least 32 columns, so an accumulator of shape `[128, 96]` occupies 128 of the 512 available columns.
 
-Compute capability `10.7` adds an exclusive allocation of 544 or 576 columns with 128 rows per block. Use it for
-a single accumulator, slice the columns for individual products and release the whole allocation. It cannot share
-tensor memory with other live allocations or compiler-managed products.
+Compute capability `10.7` adds an exclusive allocation of 544 or 576 columns with 128 rows per block. Use it for a
+single accumulator, slice the columns for individual products and release the whole allocation. It cannot share tensor
+memory with other live allocations or compiler-managed products.
 
 Allocate the left input with `AllocateInput` and the accumulator with `Allocate`. Initialize each with `Store` and pass
 both references to [`while_loop`][while-loop]. In the body, pass the left reference, a `BF16` array of shape `[64, 32]`
-and the accumulator reference to `Mma` with `accumulate: Accumulation::Constant(true)` and `left_in_tmem: true`.
-Commit and wait for the product, then return both references unchanged. After the loop, load the accumulator, write it
-to the output and release both allocations. A false initial predicate leaves the initial sum intact.
+and the accumulator reference to `Mma` with `accumulate: Accumulation::Constant(true)` and `left_in_tmem: true`. Commit
+and wait for the product, then return both references unchanged. After the loop, load the accumulator, write it to the
+output and release both allocations. A false initial predicate leaves the initial sum intact.
 
-If the loop starts at zero and has a known positive trip count, you can omit the initial accumulator store.
-Use `Accumulation::Runtime` and pass the scalar Boolean `step > 0` immediately after the destination. The first
-product replaces the accumulator, and the others add to it. When the product is the only user of that comparison,
-the compiler can pipeline eligible dense products just as it can if you issue the first product before the loop.
-Other predicates can restart the sum in the middle of the loop and require ordered issue.
+If the loop starts at zero and has a known positive trip count, you can omit the initial accumulator store. Use
+`Accumulation::Runtime` and pass the scalar Boolean `step > 0` immediately after the destination. The first product
+replaces the accumulator, and the others add to it. When the product is the only user of that comparison, the compiler
+can pipeline eligible dense products just as it can if you issue the first product before the loop. Other predicates can
+restart the sum in the middle of the loop and require ordered issue.
 
 `MmaSparse`, `MmaBlockScaled` and `MmaNvfp4` have the same `left_in_tmem` field to read the left input of a sparse or
 block-scaled product from this kind of allocation. `MmaNvfp4` then ignores the signs of the left block scales, so apply
@@ -254,9 +254,9 @@ them to the packed elements before you store the input.
 
 A kernel that computes several tiles can alternate between two accumulators. Commit the first product of the next tile
 into one accumulator, then load the finished tile from the other one and write it to the output before you wait. Array
-operations, complete writes, tile stores and loads of initialized columns outside the pending write can run between
-the commit and the wait. For example, a product can write columns `0..64` while a load reads columns `64..128` of
-the same accumulator. Wait before reading any column the product writes or releasing the allocation.
+operations, complete writes, tile stores and loads of initialized columns outside the pending write can run between the
+commit and the wait. For example, a product can write columns `0..64` while a load reads columns `64..128` of the same
+accumulator. Wait before reading any column the product writes or releasing the allocation.
 
 ### Prefetching Tiles Across Iterations
 
@@ -296,18 +296,19 @@ one stage to disable overlap. Selecting just the dynamic grid leaves the stage c
 explicit schedules, request at least two stages to enable overlap. Check `product_loop[region,instruction]` in the
 report for the applied depth or the reason a requested overlap could not apply.
 
-On a persistent or dynamic grid, a block can start computing the next tile while a second warpgroup stores the
-previous one. This requires disjoint output windows and space for both accumulators in tensor memory. For example,
-two results of 192 columns each occupy all 512 physical columns after rounding. Look for 256 threads per block and
-the second warpgroup in `product_store[region,instruction]`. Pin 128 threads to compare with an immediate store.
+On a persistent or dynamic grid, a block can start computing the next tile while a second warpgroup stores the previous
+one. This requires disjoint output windows and space for both accumulators in tensor memory. For example, two results of
+192 columns each occupy all 512 physical columns after rounding. Look for 256 threads per block and the second warpgroup
+in `product_store[region,instruction]`. Pin 128 threads to compare with an immediate store.
 
 Two blocks can overlap more of this work if you pin `Launch::new(192)?.with_blocks_per_cluster(2)?`. One thread per
 block then issues the copies, one thread of the first block issues the products, and the first four warps of each block
 store the results. Each group runs through the tiles on its own. The pin rejects a kernel that does not qualify and
 gives the reason. Without a launch or worker constraint, `Auto` or a schedule that only selects a dynamic grid replaces
 a second warpgroup that stores results with such a stream for at least 256 programs on compute capability 10.0. The
-stream must keep the number of stages and the asynchronous store. This choice rests on measurements of products over
-ragged groups, and dense products showed no measurable difference.
+stream must keep the number of stages and the asynchronous store. With `Auto`, pinning the launch of the stream makes
+the same choice. Pinning 256 threads per block keeps the second warpgroup. This choice rests on measurements of products
+over ragged groups, and dense products showed no measurable difference.
 
 The products of a stream must all run in overlapping loops that copy tiles of the same shapes from the same parameters.
 They must add to a single `F32` accumulator, and one load after each loop must write the whole result to an output tile.
@@ -347,8 +348,8 @@ its loops, loads and products. Start from `Schedule::ordinary` and add choices s
 the warps that compute a row or an L2 prefetch. A schedule records instruction positions and a digest of the kernel,
 so the compiler rejects it for any other definition. `KernelDefinition::scheduled` verifies a definition and calls
 the function that builds its schedule in one step. The [scheduling module][scheduling] lists every choice, and the
-[schedule example](https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/mosaic_schedule.rs)
-stages two loads of one loop.
+[schedule example](https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/mosaic_schedule.rs) stages
+two loads of one loop.
 
 ## Running on a GPU
 

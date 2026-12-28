@@ -52,7 +52,7 @@ def read_entry(path, name=None):
     body = re.sub(r"(?m)^[ \t]*\.loc\b[^\n]*", "", source[entry.end():brace.start()])
     line = source.count("\n", 0, entry.end()) + 1
     instructions = {}
-    prefix = r"(?:[\s{}]|[\w$]+:(?!:))*"
+    prefix = r"(?:[\s{}]|[\w$]+\s*:(?!:))*"
     statements = body.split(";")
     if not re.fullmatch(prefix, statements.pop()):
         raise ValueError(f"unterminated statement in entry {entry[1]} in {path}")

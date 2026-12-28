@@ -138,6 +138,12 @@ for the slowest one. A size can also list several kinds of space, such as the nu
 targets. Counting the tokens of a large dataset takes time. Use [`ExampleStatistics::load_or_compute`][statistics]
 to do it in parallel and keep the results in a file.
 
+All batches above have rows of six places. If some batches are much shorter than others, call
+[`bucket`](../api/ryft_datasets/planners/trait.BatchPlanner.html#method.bucket) on the planner. It selects one of a
+few row lengths for each batch, and a training step is compiled once for each length. The function that combines the
+examples then reads the length from
+[`RowContext::plan`](../api/ryft_datasets/loaders/struct.RowContext.html#method.plan).
+
 ## Reading From the Hugging Face Hub
 
 With the `datasets` and `hugging-face` features of `ryft`, a

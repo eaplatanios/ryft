@@ -1,17 +1,17 @@
 # Using Kernels in Programs
 
 A verified kernel definition is not tied to the host interpreter. Called with host arrays, a kernel runs in the
-interpreter, as in [The Kernel Language](kernel-language.md). Called inside a traced XLA function, the same call
-becomes one instruction of a larger computation. Batching can add an axis to the kernel's grid. Forward mode can
-compute the value and its tangent in the same kernel.
+interpreter, as in [The Kernel Language](kernel-language.md). Called inside a traced XLA function, the same call becomes
+one instruction of a larger computation. Batching can add an axis to the kernel's grid. Forward mode can compute the
+value and its tangent in the same kernel.
 
-This chapter computes the average power of a signal with the `square_samples` kernel and traces the computation for
-XLA. It shows how to batch signals, call a kernel that has no inputs and differentiate `square_samples`. It assumes
-The Kernel Language and [Just-In-Time Compilation](../compilation/just-in-time-compilation.md).
+This chapter computes the average power of a signal with the `square_samples` kernel and traces the computation for XLA.
+It shows how to batch signals, call a kernel that has no inputs and differentiate `square_samples`. It assumes The
+Kernel Language and [Just-In-Time Compilation](../compilation/just-in-time-compilation.md).
 
-Every program except one runs on a host with XLA's CPU plugin. XLA runs a kernel only after a _kernel compiler_
-turns it into device code, and no kernel compiler targets the CPU. On the host, the interpreter computes every
-kernel result, and the programs show where XLA stops. The programs that run on the host use this dependency entry:
+Every program except one runs on a host with XLA's CPU plugin. XLA runs a kernel only after a _kernel compiler_ turns it
+into device code, and no kernel compiler targets the CPU. On the host, the interpreter computes every kernel result, and
+the programs show where XLA stops. The programs that run on the host use this dependency entry:
 
 ```toml
 {{#include ../../generated/kernels-programs.toml}}
@@ -171,19 +171,18 @@ batch axis for each parameter, the output included. The batched definition is ve
 grid points for the $3 \times 2$ grid. Interpreting it gives both rows of squares, and the loop checks each row against
 an ordinary call of `square_samples`.
 
-The signals share the same grid bounds. A kernel can also share a scalar prefetch input across the batch. If each
-signal supplies its own prefetched scalar, batching stages a `scan` that calls the original kernel once per signal
-and stacks the results along a leading axis. For example, each signal can select a different starting offset for
-its first tile. To vary the number of tiles too, use a bounded dimension as the extent and bind it to a prefetched
-scalar. For example, `GridAxis::parallel(count).with_prefetch(0)` takes its extent from the first prefetched scalar.
-A zero extent skips the body. An `inout` array retains its original values outside the updated prefix. Every element
-of a fresh output must still be initialized.
+The signals share the same grid bounds. A kernel can also share a scalar prefetch input across the batch. If each signal
+supplies its own prefetched scalar, batching stages a `scan` that calls the original kernel once per signal and stacks
+the results along a leading axis. For example, each signal can select a different starting offset for its first tile.
+To vary the number of tiles too, use a bounded dimension as the extent and bind it to a prefetched scalar. For example,
+`GridAxis::parallel(count).with_prefetch(0)` takes its extent from the first prefetched scalar. A zero extent skips the
+body. An `inout` array retains its original values outside the updated prefix. Every element of a fresh output must
+still be initialized.
 
-Native compilation needs static grid bounds and known prefetch values. When these vary, specialize each call on
-the host with
-[`specialize_grid`](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.specialize_grid) and
-[`specialize_prefetch`](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.specialize_prefetch)
-before staging it.
+Native compilation needs static grid bounds and known prefetch values. When these vary, specialize each call on the host
+with [`specialize_grid`](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.specialize_grid) and
+[`specialize_prefetch`](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.specialize_prefetch) before
+staging it.
 
 ### Kernels Without Inputs
 
@@ -243,11 +242,10 @@ asks for the derivative with respect to the first input. The new definition acce
 tangents. Each of the three grid points writes a tile of squares and a tile of tangents. Both stores skip the sixth
 position, which lies outside the five-element signal.
 
-Automatic forward mode requires separate inputs and outputs, effects confined to local array state and a forward
-rule for each operation in the body. Specialize scalar prefetch values first. A tiled body can use masks and
-non-atomic loads and stores. Structured control flow requires a body expressed entirely in array IR. For a kernel
-that updates an input in place, supply an explicit derivative. Peer calls, linearization and reverse mode also
-require explicit rules.
+Automatic forward mode requires separate inputs and outputs, effects confined to local array state and a forward rule
+for each operation in the body. Specialize scalar prefetch values first. A tiled body can use masks and non-atomic loads
+and stores. Structured control flow requires a body expressed entirely in array IR. For a kernel that updates an input
+in place, supply an explicit derivative. Peer calls, linearization and reverse mode also require explicit rules.
 
 [`trace_projected`](../api/ryft/struct.TracingContext.html#method.trace_projected) traces the fallback
 $x \mapsto x \cdot x$ for the type of `samples`, and

@@ -89,10 +89,10 @@ Use [the offline comparison](compare_ptx.py) to locate differences in transfers,
 two matched launches. Keep the original dumps. The comparison reads them with the Python standard library and writes
 JSON to standard output.
 
-To capture fresh PTX on a B200, run `tools=crates/ryft-kernels/tools/benchmarks` from the checkout root before the
-[Rust build instructions](../USAGE.md#check-tensor-memory-on-b200). This puts `run.py` on the builder's Python path.
-Keep `build` set to the directory containing `test-A`. Select the same GPU and environment as in
-[the host timing run](#measure-both-orders-on-one-gpu). Capture in separate processes with empty dump directories.
+To capture fresh PTX on a B200, run `tools=crates/ryft-kernels/tools/benchmarks` from the checkout root before the [Rust
+build instructions](../USAGE.md#check-tensor-memory-on-b200). This puts `run.py` on the builder's Python path. Keep
+`build` set to the directory containing `test-A`. Select the same GPU and environment as in [the host timing
+run](#measure-both-orders-on-one-gpu). Capture in separate processes with empty dump directories.
 
 ```sh
 tools=crates/ryft-kernels/tools/benchmarks/pallas
@@ -109,24 +109,24 @@ mkdir "$out/pallas" "$out/ryft"
 ```
 
 Check both logs for successful compilation and validation, including one passing Rust test. Match `products` and
-`samples_sha256` before pairing Ryft's `tmem` with `serial`, `shared` with `pipeline` and `specialized` with `warp`.
-The last two pairs apply only to two products.
+`samples_sha256` before pairing Ryft's `tmem` with `serial`, `shared` with `pipeline` and `specialized` with `warp`. The
+last two pairs apply only to two products.
 
 Several modules can share an entry name. Use the [Ryft](../USAGE.md#compare-tensor-memory-with-xla) and
 [Pallas](#add-gpu-timings) profiling instructions to trace the launch sequence for each variant. Record the module,
-launch role, grid and block dimensions with the compiler versions and flags. Exclude setup and reference kernels. If
-the trace cannot identify a unique module, isolate each variant in a separate capture and verify its digest against
-the original dump. Leave ambiguous launches unpaired. Set `pallas` and `ryft` to the matched `.ptx` paths and use a
-separate output file for each pair.
+launch role, grid and block dimensions with the compiler versions and flags. Exclude setup and reference kernels. If the
+trace cannot identify a unique module, isolate each variant in a separate capture and verify its digest against the
+original dump. Leave ambiguous launches unpaired. Set `pallas` and `ryft` to the matched `.ptx` paths and use a separate
+output file for each pair.
 
 ```sh
 python3 -B "$tools/compare_ptx.py" "$pallas" "$ryft" > "$out/pair.json"
 ```
 
 For a module with several entries, pass `--pallas-entry NAME` or `--ryft-entry NAME` to select the traced symbol. Each
-side reports the raw module SHA-256, PTX version, target, entry line range and launch directives. A neighboring
-`.ptxas` file contributes its digest and resource lines for the entire module. Check the function name before comparing
-register counts and spills. If a dump is missing, check the compiler cache and dump directory before rerunning.
+side reports the raw module SHA-256, PTX version, target, entry line range and launch directives. A neighboring `.ptxas`
+file contributes its digest and resource lines for the entire module. Check the function name before comparing register
+counts and spills. If a dump is missing, check the compiler cache and dump directory before rerunning.
 
 `static_instructions` pairs full opcodes and gives each side's count, predicated count and first source line. A missing
 opcode appears as `null`. Inspect the raw instructions for addressing, ordering, loop trips and participating threads.

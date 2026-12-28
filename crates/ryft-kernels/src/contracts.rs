@@ -1269,7 +1269,9 @@ struct SubmissionDrain<'o, T, E> {
 
 impl<T, E> Drop for SubmissionDrain<'_, T, E> {
     fn drop(&mut self) {
-        // A predecessor can still be using the program even if the next stage failed to submit.
+        // A predecessor can still be using the program even if the next stage failed to submit. Keep waiting while
+        // unwinding from a panicking error mapper, because the program must outlive its users. If a second mapper
+        // panics during that wait, the process aborts.
         for execution in self.predecessors.by_ref() {
             let _ = execution.r#await();
         }

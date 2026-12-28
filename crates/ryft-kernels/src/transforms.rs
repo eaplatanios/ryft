@@ -63,6 +63,7 @@
 //! Kernel-specific body operations can only be batched as part of their complete kernel call.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -119,9 +120,10 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
     /// Arrays with zero differential space (e.g., integers) have no tangent slot on either side. An inexact output
     /// retains its tangent slot even when independent of the selected inputs.
     ///
-    /// A tiled body can combine array operations and dimension arithmetic with reference reads, writes, window masks
-    /// and non-atomic tile or masked loads and stores. Its padding can carry a tangent only if the reference has a
-    /// tangent too. Structured control flow requires a body entirely in array IR.
+    /// A tiled body can combine array operations, dimension arithmetic and comparisons with reference reads, writes,
+    /// window masks and non-atomic tile or masked loads and stores. Its padding can carry a tangent only if the
+    /// reference has a tangent too. Structured control flow requires a body entirely in array IR. A loop computes
+    /// its tangents in the same iterations as its primal state.
     ///
     /// Like any new definition, the result needs [verification](KernelDefinition::verify) before compilation.
     ///
@@ -186,14 +188,28 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
             .flat_map(|region| region.instructions())
             .all(|instruction| matches!(instruction.operation(), KernelOperation::Portable(_)))
         {
+            // The forward rule of a bounded loop computes the tangents in a separate scan that supports reverse mode
+            // but has no kernel lowering. The rule of an unbounded loop adds them to the state of one loop with the
+            // same number of iterations. Apply that rule and restore the original operation afterwards. The rule copies
+            // the pipelining hint to its loop, so the hint can hold the position of the original in the meantime.
+            let mut loops = Vec::new();
             let body = body
-                .map_operations(|operation| match operation {
-                    KernelOperation::Portable(operation) => Ok(operation.clone()),
-                    _ => unreachable!(),
+                .map_operations(|operation| {
+                    let KernelOperation::Portable(operation) = operation else { unreachable!() };
+                    let ArrayIrOperation::While(operation) = operation else { return Ok(operation.clone()) };
+                    loops.push(*operation);
+                    let position = NonZeroUsize::new(loops.len()).unwrap();
+                    Ok(operation.with_iteration_bound(None)?.with_pipeline_stages(position).into())
                 })
                 .map_err(KernelError::from)?;
             body.jvp_with_respect_to(&tangents)?
-                .map_operations(|operation| Ok(KernelOperation::Portable(operation.clone())))
+                .map_operations(|operation| {
+                    let ArrayIrOperation::While(operation) = operation else {
+                        return Ok(KernelOperation::Portable(operation.clone()));
+                    };
+                    let position = operation.pipeline_stages().unwrap().get();
+                    Ok(KernelOperation::Portable(loops[position - 1].into()))
+                })
                 .map_err(KernelError::from)?
         } else {
             let body = body
@@ -210,11 +226,6 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
                 .map_operations(|operation| Ok(operation.clone().with_extension()))
                 .map_err(KernelError::from)?
         };
-        if KernelEffects::from(jvp.effects()) != KernelEffects::Local {
-            return Err(KernelTransformError::Unsupported {
-                message: "kernel derivative has effects outside the kernel's arrays".to_owned(),
-            });
-        }
 
         let operation = KernelCallOperation::from_parts(
             call.grid().clone(),
@@ -263,14 +274,54 @@ where
                 | ArrayIrOperation::DimensionToScalar(_)
                 | ArrayIrOperation::Zero(_)
                 | ArrayIrOperation::One(_)
-                | ArrayIrOperation::Iota(_),
+                | ArrayIrOperation::Iota(_)
+                | ArrayIrOperation::Compare(_),
             )
             | Self::WindowMask(_) => return context.jvp_structural_operation(self.clone(), inputs),
             Self::TileLoad(operation) => 1 + operation.block_shape().len(),
             Self::TileStore(operation) if !operation.is_atomic() => 1 + operation.block_shape().len(),
             Self::MaskedLoad(_) => 2,
             Self::MaskedStore(_) => 1,
-            _ => {
+            Self::Portable(
+                ArrayIrOperation::ReferenceNew(_)
+                | ArrayIrOperation::ReferenceSwap(_)
+                | ArrayIrOperation::ReferenceAddUpdate(_)
+                | ArrayIrOperation::ReferenceAtomicAddUpdate(_)
+                | ArrayIrOperation::ReferenceFreeze(_)
+                | ArrayIrOperation::ParallelAllGather(_)
+                | ArrayIrOperation::ParallelSumScatter(_)
+                | ArrayIrOperation::ParallelAllToAll(_)
+                | ArrayIrOperation::ParallelRaggedAllToAll(_)
+                | ArrayIrOperation::Reshape(_)
+                | ArrayIrOperation::Broadcast(_)
+                | ArrayIrOperation::Pad(_)
+                | ArrayIrOperation::Concatenate(_)
+                | ArrayIrOperation::DynamicSlice(_)
+                | ArrayIrOperation::ShardMap(_)
+                | ArrayIrOperation::Condition(_)
+                | ArrayIrOperation::While(_)
+                | ArrayIrOperation::Scan(_)
+                | ArrayIrOperation::Rematerialize(_)
+                | ArrayIrOperation::LinearCall(_)
+                | ArrayIrOperation::Call(_)
+                | ArrayIrOperation::RngBitGenerator(_)
+                | ArrayIrOperation::Assert(_)
+                | ArrayIrOperation::Guard(_)
+                | ArrayIrOperation::Cast(_)
+                | ArrayIrOperation::CustomCall(_)
+                | ArrayIrOperation::Composite(_)
+                | ArrayIrOperation::LiftedComposite(_)
+                | ArrayIrOperation::CompositeTranspose(_)
+                | ArrayIrOperation::LiftedCompositeTranspose(_),
+            )
+            | Self::Call(_)
+            | Self::Scratch(_)
+            | Self::TileStore(_)
+            | Self::AsyncCopy(_)
+            | Self::Wait(_)
+            | Self::MaskedSwap(_)
+            | Self::MaskedAtomicAddUpdate(_)
+            | Self::Extension(_) => {
                 return Err(ProgramError::UnsupportedOperation {
                     message: format!("kernel differentiation does not support `{}`", self.name()),
                 }
@@ -684,7 +735,10 @@ where
             .map_err(|error| match error {
                 KernelTransformError::Kernel(KernelError::Type(error)) => error.into(),
                 KernelTransformError::Batching(error) => error,
-                error => ProgramError::custom(error).into(),
+                error @ (KernelTransformError::Kernel(_)
+                | KernelTransformError::Initialization(_)
+                | KernelTransformError::Differentiation(_)
+                | KernelTransformError::Unsupported { .. }) => ProgramError::custom(error).into(),
             })?;
 
         let values = context.parent().bind(
@@ -1424,12 +1478,12 @@ mod tests {
         CALL_OPERATION_NAME, COMPOSITE_OPERATION_NAME, CallOperation, CollectiveOptions, ComparisonDirection,
         CompositeJvpRule, CompositeOperation, Condition, ConditionOperation, DimensionAddOperation, DimensionValue,
         DimensionVariable, Dot, DotDimensionNumbers, EffectClass, EmptyRegionDriver, GUARD_OPERATION_NAME,
-        GuardOperation, Layout, MeshAxis, NegOperation, NestedTracingContext, PARALLEL_ALL_GATHER_OPERATION_NAME,
-        ParallelAllGatherOperation, ParallelAllGatherOutputVariance, PartialValue, ProgramBatchingOutputAxesPolicy,
-        RecursiveBatchingDriver, ReferenceAddUpdate, ReferenceAtomicAddUpdate, ReferenceDischargeContext,
-        ReferenceDischargeValue, ReferenceDischargeableOperation, ReferenceRead, ReferenceWrite,
-        ReferenceWriteOperation, SCAN_OPERATION_NAME, SemanticKeyEncoder, Shape, StagingContext, TiledLayout, Tracer,
-        TracingContext, ZeroOperation,
+        GuardOperation, Layout, MeshAxis, MulOperation, NegOperation, NestedTracingContext,
+        PARALLEL_ALL_GATHER_OPERATION_NAME, ParallelAllGatherOperation, ParallelAllGatherOutputVariance, PartialValue,
+        ProgramBatchingOutputAxesPolicy, RecursiveBatchingDriver, ReferenceAddUpdate, ReferenceAtomicAddUpdate,
+        ReferenceDischargeContext, ReferenceDischargeValue, ReferenceDischargeableOperation, ReferenceRead,
+        ReferenceWrite, ReferenceWriteOperation, SCAN_OPERATION_NAME, SemanticKeyEncoder, Shape, StagingContext,
+        TiledLayout, Tracer, TracingContext, WhileOperation, ZeroOperation,
     };
 
     use ryft_macros::kernel;
@@ -1941,7 +1995,7 @@ mod tests {
         .unwrap();
 
         // The first output exposes the padding and its zero tangent. Each store to the second output
-        // initializes exactly its own valid lanes, which the verifier checks on both references.
+        // initializes exactly its own valid elements, which the verifier checks on both references.
         let jvp = definition.verify().unwrap().jvp(&[0]).unwrap();
         jvp.verify().unwrap();
         let x = Array::vector(vec![1f32, 2., 3.]).unwrap();
@@ -1955,6 +2009,149 @@ mod tests {
                 dx
             ]),
         );
+    }
+
+    #[test]
+    fn test_verified_kernel_jvp_dimension_comparison() {
+        let vector = ArrayType::new_static(DataType::F32, [4]);
+        let window = ParameterWindow::BlockIndices {
+            block_shape: vec![2],
+            boundary: BoundaryPolicy::InBounds,
+            indices: vec![MappingExpression::GridCoordinate(0)],
+        };
+        let call = KernelCallOperation::from_windows(
+            Grid::new(vec![GridAxis::sequential(2)]).unwrap(),
+            vec![
+                (vector.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
+                (vector, KernelParameterAccess::WriteOnly, window),
+                (ArrayType::scalar(DataType::Boolean), KernelParameterAccess::WriteOnly, ParameterWindow::WholeArray),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, coordinates)| {
+            let context = references[0].context();
+            let tile = context.tile_load(&references[0], [2], &coordinates[..1], Some(0f32))?;
+            references[1].write(&tile)?;
+            references[2].write(&context.compare_dimension(&coordinates[0], ComparisonDirection::NotEqual, 0)?)
+        })
+        .unwrap();
+
+        // The comparison belongs to the primal body, and its Boolean output has no tangent slot. The flag holds the
+        // value from the last step.
+        let jvp = definition.verify().unwrap().jvp(&[0]).unwrap();
+        let x = Array::vector(vec![1f32, 2., 3., 4.]).unwrap();
+        let dx = Array::vector(vec![5f32, 6., 7., 8.]).unwrap();
+        assert_eq!(jvp.interpret(vec![x.clone(), dx.clone()], 2), Ok(vec![x, Array::scalar(true).unwrap(), dx]));
+    }
+
+    #[test]
+    fn test_verified_kernel_jvp_control_flow() {
+        #[kernel(crate = "crate")]
+        fn rectified_square(
+            #[input(data_type = F32, rank = 0)] x: &Array,
+            #[output(data_type = F32, shape = [])] output: &mut Array,
+        ) {
+            let base = x.load();
+            let mut total = base;
+            if base > 0.0 {
+                total = total * base;
+            }
+            output.store(total);
+        }
+
+        // Each branch of a body entirely in array IR computes its own tangent.
+        let definition = rectified_square::definition(&ArrayType::scalar(DataType::F32)).unwrap();
+        let jvp = definition.verify().unwrap().jvp(&[0]).unwrap();
+        for (x, y, dy) in [(2f32, 4f32, 20f32), (-3.0, -3.0, 5.0)] {
+            assert_eq!(
+                jvp.interpret(vec![Array::scalar(x).unwrap(), Array::scalar(5f32).unwrap()], 1),
+                Ok(vec![Array::scalar(y).unwrap(), Array::scalar(dy).unwrap()]),
+            );
+        }
+    }
+
+    #[test]
+    fn test_verified_kernel_jvp_loops() {
+        #[kernel(crate = "crate")]
+        fn looped(
+            #[input(data_type = F32, rank = 0)] x: &Array,
+            #[output(data_type = F32, shape = [])] output: &mut Array,
+        ) {
+            let base = x.load();
+            let mut total = base;
+            for outer in 0..2 {
+                for inner in 0..3 {
+                    total = total * base;
+                }
+                total = total + base;
+                output.store(total);
+            }
+        }
+
+        #[kernel(crate = "crate")]
+        fn written_out(
+            #[input(data_type = F32, rank = 0)] x: &Array,
+            #[output(data_type = F32, shape = [])] output: &mut Array,
+        ) {
+            let base = x.load();
+            let first = base * base * base * base + base;
+            output.store(first * base * base * base + base);
+        }
+
+        // The loops carry the tangent of the product and the tangent reference of the output.
+        let scalar = ArrayType::scalar(DataType::F32);
+        let inputs = vec![Array::scalar(2f32).unwrap(), Array::scalar(5f32).unwrap()];
+        let expected = Ok(vec![Array::scalar(146f32).unwrap(), Array::scalar(2405f32).unwrap()]);
+        for definition in [looped::definition(&scalar).unwrap(), written_out::definition(&scalar).unwrap()] {
+            let jvp = definition.verify().unwrap().jvp(&[0]).unwrap();
+            jvp.verify().unwrap();
+            assert_eq!(jvp.interpret(inputs.clone(), 1), expected);
+        }
+
+        // Only the bound stops this loop, which computes the fourth power. The derivative keeps the bound and the hint.
+        let input = KernelParameter::whole_array(scalar.clone(), KernelParameterAccess::ReadOnly).unwrap();
+        let output = KernelParameter::whole_array(scalar, KernelParameterAccess::WriteOnly).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![input, output]).unwrap();
+        let mut body = TestBuilder::new();
+        let references = call.parameters().iter().map(|parameter| body.add_input(parameter.body_type()));
+        let references = references.collect::<Vec<_>>();
+        let base = body.add_instruction(ReferenceReadOperation::new(), vec![], vec![references[0]], None).unwrap()[0];
+        let r#type = body.atoms()[base.index()].r#type().into_owned();
+
+        let mut condition = TestBuilder::new();
+        let state = [condition.add_input(r#type.clone()), condition.add_input(r#type.clone())];
+        let predicate = condition.add_constant(TestValue::Array(Array::scalar(true).unwrap()));
+        let condition: FlatProgram<TestEagerContext> =
+            condition.build(vec![predicate], vec![Placeholder; state.len()], vec![Placeholder]).unwrap();
+
+        let mut step = TestBuilder::new();
+        let state = [step.add_input(r#type.clone()), step.add_input(r#type)];
+        let multiply = ArrayIrOperation::Array(ArrayOperation::Mul(MulOperation::new()));
+        let product = step.add_instruction(multiply, vec![], state.to_vec(), None).unwrap()[0];
+        let step: FlatProgram<TestEagerContext> =
+            step.build(vec![state[0], product], vec![Placeholder; 2], vec![Placeholder; 2]).unwrap();
+
+        let operation = WhileOperation::<ArrayIrType>::new()
+            .with_iteration_bound(3)
+            .unwrap()
+            .with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let regions = vec![body.import_program(condition), body.import_program(step)];
+        let result = body.add_instruction(operation, regions, vec![base; 2], None).unwrap()[1];
+        body.add_instruction(ReferenceWriteOperation::new(), vec![], vec![references[1], result], None)
+            .unwrap();
+        let body = body.build(vec![], vec![Placeholder; 2], vec![]).unwrap();
+        let definition = KernelDefinition::new(call, body).unwrap();
+        let jvp = definition.verify().unwrap().jvp(&[0]).unwrap();
+
+        let loops = jvp.body().instructions().iter().filter_map(|instruction| {
+            let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() else {
+                return None;
+            };
+            Some(*operation)
+        });
+        assert_eq!(loops.collect::<Vec<_>>(), vec![operation]);
+        assert_eq!(jvp.interpret(inputs, 1), Ok(vec![Array::scalar(16f32).unwrap(), Array::scalar(160f32).unwrap()]),);
     }
 
     #[test]
@@ -1982,6 +2179,63 @@ mod tests {
             KernelTransformError::Unsupported {
                 message: "kernel differentiation requires effects confined to the kernel's arrays".to_owned(),
             },
+        );
+
+        // A target operation has no forward rule, even when it only accesses the kernel's arrays.
+        let operation = TestExtension::CopyInto { source_first: true, transforms: [vec![], vec![]] };
+        let extension = KernelDefinition::trace(copy_call(ArrayType::scalar(DataType::I32)), |(references, _)| {
+            references[0].context().bind(KernelOperation::Extension(operation), vec![], &references)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            extension.verify().unwrap().jvp(&[0]).unwrap_err(),
+            KernelTransformError::Kernel(KernelError::Program(ProgramError::UnsupportedOperation {
+                message: "kernel differentiation does not support `test_copy_into`".to_owned(),
+            })),
+        );
+
+        // The padding comes from the second input, which has a tangent, while the masked reference has none.
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let input = KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap();
+        let output = KernelParameter::whole_array(vector, KernelParameterAccess::WriteOnly).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![input.clone(), input, output]).unwrap();
+        let padded: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let mask = context.window_mask(&references[0])?;
+            let inputs = [references[0].clone(), mask, references[1].read()?];
+            let loaded = context.bind(MaskedLoadOperation::new(), vec![], &inputs)?;
+            references[2].write(&loaded[0])
+        })
+        .unwrap();
+        let verified = padded.verify().unwrap();
+        assert_eq!(
+            verified.jvp(&[1]).unwrap_err(),
+            KernelTransformError::Differentiation(DifferentiationError::Program(ProgramError::UnsupportedOperation {
+                message: "`masked_load` requires a tangent reference for a live value tangent".to_owned(),
+            })),
+        );
+        verified.jvp(&[0, 1]).unwrap();
+
+        // A masked load keeps the body out of array IR, whose rules the loop needs.
+        let looped: KernelDefinition =
+            KernelDefinition::trace(copy_call(ArrayType::scalar(DataType::F32)), |(references, _)| {
+                let context = references[0].context();
+                let mask = context.window_mask(&references[0])?;
+                let inputs = [references[0].clone(), mask, references[0].read()?];
+                let loaded = context.bind(MaskedLoadOperation::new(), vec![], &inputs)?.remove(0);
+                context.for_loop(0..2, None, vec![references[1].clone(), loaded], |_, state| {
+                    state[0].write(&state[1])?;
+                    Ok(state)
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            looped.verify().unwrap().jvp(&[0]).unwrap_err(),
+            KernelTransformError::Differentiation(DifferentiationError::Program(ProgramError::UnsupportedOperation {
+                message: "kernel differentiation does not support `while`".to_owned(),
+            })),
         );
     }
 
@@ -4392,7 +4646,17 @@ mod tests {
         let operation = KernelOperation::Call(call.clone());
         let body = definition.body().clone();
 
-        assert_eq!(batch.scan(&context, &EmptyRegionDriver, call, operation, body), Ok(vec![mapped]));
+        assert_eq!(batch.scan(&context, &EmptyRegionDriver, call, operation.clone(), body.clone()), Ok(vec![mapped]));
+
+        // A fully replicated batch runs the kernel once, so there is no axis to scan.
+        let input = TestBatch::replicated(TestValue::Array(Array::scalar(7i32).unwrap()));
+        let replicated = KernelBatch::new(&batching_context(2), &definition, vec![input]).unwrap();
+        assert_eq!(
+            replicated.scan(&context, &EmptyRegionDriver, call, operation, body),
+            Err(BatchingError::UnsupportedOperation {
+                message: "sequential kernel batching requires an explicit batch size".to_owned(),
+            }),
+        );
     }
 
     #[test]

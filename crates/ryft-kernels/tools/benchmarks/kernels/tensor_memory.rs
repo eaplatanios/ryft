@@ -410,9 +410,9 @@ where
     C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
 {
     let context = inputs[0].context();
-    let token = context.bind(Extension(Tmem(operation)), vec![], inputs)?;
-    context.bind(Extension(Tmem(TmemOperation::Commit)), vec![], &token)?;
-    context.bind(Extension(Tmem(TmemOperation::Wait)), vec![], &token)?;
+    let token = context.bind(Extension(Tmem(operation.into())), vec![], inputs)?;
+    context.bind(Extension(Tmem(TmemOperation::Commit.into())), vec![], &token)?;
+    context.bind(Extension(Tmem(TmemOperation::Wait.into())), vec![], &token)?;
     Ok(())
 }
 
@@ -431,26 +431,27 @@ fn continued_product(sample: &Sample, transfer: Option<TmemOperation>) -> Kernel
         let mut left = left.read()?;
         let mut product = TmemOperation::Mma { accumulate: true.into(), left_in_tmem: false };
         if let Some(transfer) = transfer {
-            let input = context.bind(Extension(Tmem(input)), vec![], &[])?.remove(0);
+            let input = context.bind(Extension(Tmem(input.into())), vec![], &[])?.remove(0);
             let inputs = [left, input.clone()];
             if transfer == TmemOperation::Copy {
                 issue_and_wait(transfer, &inputs)?;
             } else {
-                context.bind(Extension(Tmem(transfer)), vec![], &inputs)?;
+                context.bind(Extension(Tmem(transfer.into())), vec![], &inputs)?;
             }
             left = input;
             product = TmemOperation::Mma { accumulate: true.into(), left_in_tmem: true };
         }
 
-        let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
-        context.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[initial.read()?, accumulator.clone()])?;
+        let accumulator = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?.remove(0);
+        context.bind(Extension(Tmem(TmemOperation::Store.into())), vec![], &[initial.read()?, accumulator.clone()])?;
         issue_and_wait(product, &[left.clone(), right.read()?, accumulator.clone()])?;
 
-        let result = context.bind(Extension(Tmem(TmemOperation::Load)), vec![], std::slice::from_ref(&accumulator))?;
+        let result =
+            context.bind(Extension(Tmem(TmemOperation::Load.into())), vec![], std::slice::from_ref(&accumulator))?;
         output.write(&result[0])?;
-        context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &[accumulator])?;
+        context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], &[accumulator])?;
         if transfer.is_some() {
-            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &[left])?;
+            context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], &[left])?;
         }
 
         Ok(())
@@ -495,11 +496,11 @@ fn loop_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
             TmemOperation::AllocateInput { rows: ROWS as u16, columns: COLUMNS as u16, data_type: DataType::BF16 };
         let allocation =
             TmemOperation::Allocate { rows: ROWS as u16, columns: COLUMNS as u16, data_type: DataType::F32 };
-        let operand = context.bind(Extension(Tmem(input)), vec![], &[])?.remove(0);
-        let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
+        let operand = context.bind(Extension(Tmem(input.into())), vec![], &[])?.remove(0);
+        let accumulator = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?.remove(0);
 
-        context.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[left.read()?, operand.clone()])?;
-        context.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[initial.read()?, accumulator.clone()])?;
+        context.bind(Extension(Tmem(TmemOperation::Store.into())), vec![], &[left.read()?, operand.clone()])?;
+        context.bind(Extension(Tmem(TmemOperation::Store.into())), vec![], &[initial.read()?, accumulator.clone()])?;
 
         let state = vec![context.scalar::<i64>(0)?, limit.read()?, accumulator, operand, first.clone(), second.clone()];
         let results = context.while_loop(
@@ -515,9 +516,13 @@ fn loop_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
                 issue_and_wait(product, &[left.clone(), first, accumulator.clone()])?;
 
                 let sum = body
-                    .bind(Extension(Tmem(TmemOperation::Load)), vec![], std::slice::from_ref(accumulator))?
+                    .bind(Extension(Tmem(TmemOperation::Load.into())), vec![], std::slice::from_ref(accumulator))?
                     .remove(0);
-                body.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[sum.add(&sum)?, accumulator.clone()])?;
+                body.bind(
+                    Extension(Tmem(TmemOperation::Store.into())),
+                    vec![],
+                    &[sum.add(&sum)?, accumulator.clone()],
+                )?;
 
                 let second = body.tile_load(second, [COLUMNS, COLUMNS], &indices, None::<bf16>)?;
                 issue_and_wait(product, &[left.clone(), second, accumulator.clone()])?;
@@ -527,10 +532,10 @@ fn loop_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
             },
         )?;
 
-        let result = context.bind(Extension(Tmem(TmemOperation::Load)), vec![], &results[2..3])?;
+        let result = context.bind(Extension(Tmem(TmemOperation::Load.into())), vec![], &results[2..3])?;
         output.write(&result[0])?;
         for allocation in &results[2..4] {
-            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], std::slice::from_ref(allocation))?;
+            context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], std::slice::from_ref(allocation))?;
         }
         Ok(())
     })
@@ -725,11 +730,11 @@ fn explicit_scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
 
         // Tensor memory allocations must be issued in nonincreasing column order.
         let allocation = TmemOperation::Allocate { rows, columns, data_type: DataType::F32 };
-        let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
+        let accumulator = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?.remove(0);
         for (index, rows) in [(2, rows), (3, columns)] {
             let source = references[index].read()?;
             let allocation = TmemOperation::AllocateScales { rows, blocks, data_type };
-            let scales = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
+            let scales = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?.remove(0);
             issue_and_wait(TmemOperation::CopyScales, &[source, scales.clone()])?;
             operands.push(scales);
         }
@@ -742,10 +747,10 @@ fn explicit_scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
         };
         issue_and_wait(product, &operands)?;
 
-        let result = context.bind(Extension(Tmem(TmemOperation::Load)), vec![], &operands[4..])?.remove(0);
+        let result = context.bind(Extension(Tmem(TmemOperation::Load.into())), vec![], &operands[4..])?.remove(0);
         references[4].write(&result)?;
         for allocation in &operands[2..] {
-            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], std::slice::from_ref(allocation))?;
+            context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], std::slice::from_ref(allocation))?;
         }
         Ok(())
     })

@@ -232,9 +232,9 @@ the weights on unused outputs as structural zeros.
 - [Rematerialization](rematerialization.md) decides which values reverse mode keeps for the backward computation, and
   explains how it treats composite calls.
 - The [kernel rules example](https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/rules.rs) gives
-  a square kernel a JVP rule with `composite`. It computes both results with ordinary array operations. Compare it
-  with [automatic forward mode](../kernels/using-kernels-in-programs.md#derivative-rules-and-pure-fallbacks), which
-  computes both results inside the kernel.
+  a square kernel a JVP rule with `composite`. It computes both results with ordinary array operations. Compare it with
+  [automatic forward mode](../kernels/using-kernels-in-programs.md#derivative-rules-and-pure-fallbacks), which computes
+  both results inside the kernel.
 - The API reference for [`composite`](../api/ryft/fn.composite.html#transform-semantics) explains how composites
   interact with batching, partial evaluation and rematerialization, and lists the remaining configurations, including
   batching rules.

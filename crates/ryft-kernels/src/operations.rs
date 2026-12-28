@@ -185,9 +185,9 @@ impl Display for KernelExtensionCompletionProtocol {
 /// one, along which it covers `size` consecutive elements. Its start can be fixed or selected at runtime by a scalar
 /// input of the operation. All selections share the allocation's identity and lifetime.
 ///
-/// For example, `KernelReferenceSlice::new(1, 4, 2).with_index(2, 4, 3)` selects columns `4..6`, `8..10` or `12..14`
-/// according to input 2. With the index unknown, [`Self::axes`] covers columns `4..14`, including the gaps. A write
-/// initializes only the selected columns.
+/// For example, `KernelReferenceSlice::new(1, 4, 2).with_index(KernelSliceIndex { input: 2, stride: 4, count: 3 })`
+/// selects columns `4..6`, `8..10` or `12..14` according to input 2. With the index unknown, [`Self::axes`] covers
+/// columns `4..14`, including the gaps. A write initializes only the selected columns.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelReferenceSlice {
     /// Axis along which the operation selects a slice.
@@ -199,8 +199,8 @@ pub struct KernelReferenceSlice {
     /// Number of consecutive coordinates in each slice.
     size: usize,
 
-    /// Input position, distance between starts and number of possible starts.
-    index: Option<(usize, usize, usize)>,
+    /// Runtime index that offsets the start, or `None` for a fixed slice.
+    index: Option<KernelSliceIndex>,
 }
 
 impl KernelReferenceSlice {
@@ -210,11 +210,9 @@ impl KernelReferenceSlice {
         Self { axis, start, size, index: None }
     }
 
-    /// Returns this slice with its start offset by `index * stride`. The operation's input at position `input` supplies
-    /// the index as a `U32` scalar in `0..count`. A zero stride reserves the same storage for every index (e.g., when
-    /// reading different fields of a packed tile).
-    pub const fn with_index(self, input: usize, stride: usize, count: usize) -> Self {
-        Self { index: Some((input, stride, count)), ..self }
+    /// Returns this slice with its start offset at runtime by the value of `index` times its stride.
+    pub const fn with_index(self, index: KernelSliceIndex) -> Self {
+        Self { index: Some(index), ..self }
     }
 
     /// Returns the axis along which the slice is selected.
@@ -232,8 +230,8 @@ impl KernelReferenceSlice {
         self.size
     }
 
-    /// Returns the index input position, stride and count, or [`None`] for a fixed slice.
-    pub const fn index(&self) -> Option<(usize, usize, usize)> {
+    /// Returns the runtime index, or [`None`] for a fixed slice.
+    pub const fn index(&self) -> Option<KernelSliceIndex> {
         self.index
     }
 
@@ -243,7 +241,7 @@ impl KernelReferenceSlice {
     ///
     /// Returns a [`TypeError`] if the input is missing or is not a `U32` scalar.
     pub fn validate_index(&self, inputs: &[ArrayIrType]) -> Result<(), TypeError> {
-        if let Some((input, _, _)) = self.index {
+        if let Some(KernelSliceIndex { input, .. }) = self.index {
             let valid = matches!(inputs.get(input), Some(ArrayIrType::Array(array)) if Self::is_index(array));
             if !valid {
                 return Err(Self::invalid_index(input));
@@ -272,7 +270,7 @@ impl KernelReferenceSlice {
             TypeError::invalid(format!("kernel reference slice axis {} is outside 0..{}", self.axis, root.rank()))
         })?;
 
-        let (stride, count) = self.index.map_or((1, 1), |(_, stride, count)| (stride, count));
+        let (stride, count) = self.index.map_or((1, 1), |index| (index.stride, index.count));
         if self.size == 0 || count == 0 {
             return Err(TypeError::invalid("kernel reference slice size and count must be positive"));
         }
@@ -322,7 +320,7 @@ impl KernelReferenceSlice {
             return Err(TypeError::invalid("kernel reference slice requires a whole allocation").into());
         }
 
-        let index = if let Some((input, _, _)) = self.index {
+        let index = if let Some(KernelSliceIndex { input, .. }) = self.index {
             match inputs.get(input) {
                 Some(ArrayIrValue::Array(value)) if Self::is_index(&value.r#type()) => Some(value.concretize()?),
                 _ => return Err(Self::invalid_index(input).into()),
@@ -345,6 +343,21 @@ impl KernelReferenceSlice {
     fn invalid_index(input: usize) -> TypeError {
         TypeError::invalid(format!("kernel reference slice requires a `U32` scalar at input {input}"))
     }
+}
+
+/// Runtime index of a [`KernelReferenceSlice`]. The named fields keep the stride and the count apart, since a slice
+/// with the two exchanged can still be valid.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KernelSliceIndex {
+    /// Position of the operation's input that supplies the index as a `U32` scalar.
+    pub input: usize,
+
+    /// Distance between consecutive starts. A zero stride reserves the same storage for every index (e.g., when reading
+    /// different fields of a packed tile).
+    pub stride: usize,
+
+    /// Number of possible starts. The index must lie in `0..count`.
+    pub count: usize,
 }
 
 /// Family of extra operations that a kernel body may use in addition to the portable ones. Every target shares the
@@ -1821,43 +1834,25 @@ pub(crate) mod tests {
     #[test]
     fn test_kernel_reference_slice_new() {
         const SLICE: KernelReferenceSlice = KernelReferenceSlice::new(1, 4, 2);
-        assert_eq!(SLICE, KernelReferenceSlice { axis: 1, start: 4, size: 2, index: None });
+        assert_eq!((SLICE.axis(), SLICE.start(), SLICE.size(), SLICE.index()), (1, 4, 2, None));
     }
 
     #[test]
     fn test_kernel_reference_slice_with_index() {
         let fixed = KernelReferenceSlice::new(1, 4, 2);
-        let indexed = fixed.with_index(2, 4, 3);
-        assert_eq!(indexed, KernelReferenceSlice { index: Some((2, 4, 3)), ..fixed });
-        assert_eq!(indexed.with_index(0, 2, 4), fixed.with_index(0, 2, 4));
-    }
-
-    #[test]
-    fn test_kernel_reference_slice_axis() {
-        assert_eq!(KernelReferenceSlice::new(1, 4, 2).axis(), 1);
-    }
-
-    #[test]
-    fn test_kernel_reference_slice_start() {
-        assert_eq!(KernelReferenceSlice::new(1, 4, 2).start(), 4);
-    }
-
-    #[test]
-    fn test_kernel_reference_slice_size() {
-        assert_eq!(KernelReferenceSlice::new(1, 4, 2).size(), 2);
-    }
-
-    #[test]
-    fn test_kernel_reference_slice_index() {
-        let fixed = KernelReferenceSlice::new(1, 4, 2);
-        assert_eq!(fixed.index(), None);
-        assert_eq!(fixed.with_index(2, 4, 3).index(), Some((2, 4, 3)));
+        let indexed = fixed.with_index(KernelSliceIndex { input: 2, stride: 4, count: 3 });
+        assert_eq!((indexed.axis(), indexed.start(), indexed.size()), (1, 4, 2));
+        assert_eq!(indexed.index(), Some(KernelSliceIndex { input: 2, stride: 4, count: 3 }));
+        assert_eq!(
+            indexed.with_index(KernelSliceIndex { input: 0, stride: 2, count: 4 }),
+            fixed.with_index(KernelSliceIndex { input: 0, stride: 2, count: 4 })
+        );
     }
 
     #[test]
     fn test_kernel_reference_slice_validate_index() {
         let fixed = KernelReferenceSlice::new(1, 4, 2);
-        let indexed = fixed.with_index(0, 4, 3);
+        let indexed = fixed.with_index(KernelSliceIndex { input: 0, stride: 4, count: 3 });
         assert_eq!(fixed.validate_index(&[]), Ok(()));
         assert_eq!(indexed.validate_index(&[ArrayIrType::Array(ArrayType::scalar(DataType::U32))]), Ok(()));
 
@@ -1871,7 +1866,7 @@ pub(crate) mod tests {
     fn test_kernel_reference_slice_axes() {
         let root = ArrayType::new_static(DataType::F32, [8, 14]);
         let fixed = KernelReferenceSlice::new(1, 4, 2);
-        let indexed = fixed.with_index(2, 4, 3);
+        let indexed = fixed.with_index(KernelSliceIndex { input: 2, stride: 4, count: 3 });
         let rows = ArraySliceAxis::new(0, 8, 1);
         assert_eq!(fixed.axes(&root, None), Ok(vec![rows, ArraySliceAxis::new(4, 2, 1)]));
         assert_eq!(indexed.axes(&root, Some(2)), Ok(vec![rows, ArraySliceAxis::new(12, 2, 1)]));
@@ -1905,19 +1900,28 @@ pub(crate) mod tests {
 
         let empty = Err(TypeError::invalid("kernel reference slice size and count must be positive"));
         assert_eq!(KernelReferenceSlice::new(0, 1, 0).axes(&root, None), empty);
-        assert_eq!(fixed.with_index(0, 0, 2).axes(&root, None), fixed.axes(&root, None));
-        assert_eq!(fixed.with_index(0, 2, 0).axes(&root, None), empty);
+        assert_eq!(
+            fixed.with_index(KernelSliceIndex { input: 0, stride: 0, count: 2 }).axes(&root, None),
+            fixed.axes(&root, None)
+        );
+        assert_eq!(fixed.with_index(KernelSliceIndex { input: 0, stride: 2, count: 0 }).axes(&root, None), empty);
 
         // A valid first selection cannot hide an invalid last one, even when the index is known.
         let outside = Err(TypeError::invalid("kernel reference slice exceeds axis 0 of `f32[8]`"));
-        assert_eq!(fixed.with_index(0, 3, 3).axes(&root, Some(0)), outside);
-        assert_eq!(fixed.with_index(0, usize::MAX, 3).axes(&root, None), outside);
-        assert_eq!(fixed.with_index(0, usize::MAX, 2).axes(&root, None), outside);
+        assert_eq!(fixed.with_index(KernelSliceIndex { input: 0, stride: 3, count: 3 }).axes(&root, Some(0)), outside);
+        assert_eq!(
+            fixed.with_index(KernelSliceIndex { input: 0, stride: usize::MAX, count: 3 }).axes(&root, None),
+            outside
+        );
+        assert_eq!(
+            fixed.with_index(KernelSliceIndex { input: 0, stride: usize::MAX, count: 2 }).axes(&root, None),
+            outside
+        );
         assert_eq!(KernelReferenceSlice::new(0, usize::MAX, 1).axes(&root, None), outside);
 
         if let Some(count) = (u32::MAX as usize).checked_add(2) {
             assert_eq!(
-                fixed.with_index(0, 1, count).axes(&root, None),
+                fixed.with_index(KernelSliceIndex { input: 0, stride: 1, count }).axes(&root, None),
                 Err(TypeError::invalid("kernel reference slice index range exceeds `U32`")),
             );
         }
@@ -1926,7 +1930,7 @@ pub(crate) mod tests {
     #[test]
     fn test_kernel_reference_slice_select() {
         let root = ArrayReference::new(Array::vector(vec![1i32, 2, 3, 4]).unwrap());
-        let indexed = KernelReferenceSlice::new(0, 0, 2).with_index(1, 2, 2);
+        let indexed = KernelReferenceSlice::new(0, 0, 2).with_index(KernelSliceIndex { input: 1, stride: 2, count: 2 });
         let mut inputs = [ArrayIrValue::Reference(root.clone()), ArrayIrValue::Array(Array::scalar(1u32).unwrap())];
         let view = indexed.select(&root, &inputs).unwrap();
         assert_eq!(view.id(), root.id());
