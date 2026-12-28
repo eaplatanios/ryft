@@ -105,12 +105,8 @@ impl BytePairEncodingTokenizer {
         let pattern = SplitPattern::new(pattern).map_err(|error| BytePairEncodingError {
             message: format!("`pattern` is not a valid regular expression: {error}"),
         })?;
-        let mut builder = BytePairEncodingTokenizerBuilder::new(special_tokens)?;
-        builder.reserve(vocabulary.len())?;
-        for bytes in &vocabulary {
-            builder.index(bytes)?;
-        }
-        builder.build(vocabulary, pattern, "pattern")
+        let builder = BytePairEncodingTokenizerBuilder::from_ranks(vocabulary, special_tokens)?;
+        builder.build(pattern, "pattern")
     }
 
     /// Encodes `text` and returns the tokens with the number of bytes that they encode. If `finish` is `true`, no more
@@ -353,14 +349,18 @@ impl StreamingProcessor<[TokenId]> for BytePairEncodingTokenDecoder<'_> {
     }
 }
 
-/// Builds a [`BytePairEncodingTokenizer`] from special tokens and ordinary byte strings in rank order. The caller keeps
-/// the ordinary tokens so it can reuse an existing vocabulary or validate each entry as it decodes a file.
+/// Builds a [`BytePairEncodingTokenizer`] from special tokens and ordinary byte strings in rank order.
+/// [`Self::from_ranks`] takes ownership of a complete vocabulary. A loader can use [`Self::new`] and [`Self::push`]
+/// to validate each entry before reading the next one.
 pub(super) struct BytePairEncodingTokenizerBuilder {
     /// Strings of the special tokens, indexed by identifier.
     special_tokens: Vec<String>,
 
     /// Identifiers of special tokens by spelling.
     special_token_ids: HashMap<String, TokenId>,
+
+    /// Ordinary byte strings in rank order.
+    tokens: Vec<Vec<u8>>,
 
     /// Ordinary token identifiers by byte string.
     token_ids: HashMap<Vec<u8>, TokenId>,
@@ -384,11 +384,62 @@ impl BytePairEncodingTokenizerBuilder {
             }
         }
 
-        Ok(Self { special_tokens, special_token_ids, token_ids: HashMap::new() })
+        Ok(Self { special_tokens, special_token_ids, tokens: Vec::new(), token_ids: HashMap::new() })
+    }
+
+    /// Creates a builder from a complete ordinary vocabulary in rank order, retaining its allocation for the tokenizer.
+    fn from_ranks(tokens: Vec<Vec<u8>>, special_tokens: Vec<String>) -> Result<Self, BytePairEncodingError> {
+        let mut builder = Self::new(special_tokens)?;
+        builder.reserve_ids(tokens.len())?;
+        for bytes in &tokens {
+            builder.index_token(bytes)?;
+        }
+        builder.tokens = tokens;
+
+        Ok(builder)
+    }
+
+    /// Reserves space for the ordinary tokens that a file loader will supply through [`Self::push`].
+    pub(super) fn reserve(&mut self, count: usize) -> Result<(), BytePairEncodingError> {
+        self.reserve_ids(count)?;
+        self.tokens.reserve(count);
+
+        Ok(())
+    }
+
+    /// Validates and stores the next ordinary token in rank order.
+    pub(super) fn push(&mut self, bytes: Vec<u8>) -> Result<(), BytePairEncodingError> {
+        self.index_token(&bytes)?;
+        self.tokens.push(bytes);
+
+        Ok(())
+    }
+
+    /// Builds the merge table and special token matcher from the indexed vocabulary.
+    pub(super) fn build(
+        self,
+        pattern: SplitPattern,
+        pattern_name: &'static str,
+    ) -> Result<BytePairEncodingTokenizer, BytePairEncodingError> {
+        let Self { special_tokens, special_token_ids, tokens, token_ids } = self;
+        let special_token_matcher =
+            LiteralTokenMatcher::from_strings(&special_tokens).map_err(|error| BytePairEncodingError {
+                message: format!("failed to build the literal token matcher for `special_tokens`: {error}"),
+            })?;
+        let model = BytePairEncoding::new(tokens, token_ids, special_tokens.len());
+
+        Ok(BytePairEncodingTokenizer {
+            pattern,
+            pattern_name,
+            special_tokens,
+            special_token_ids,
+            special_token_matcher,
+            model,
+        })
     }
 
     /// Validates the number of ordinary entries before reserving space for the reverse index.
-    pub(super) fn reserve(&mut self, count: usize) -> Result<(), BytePairEncodingError> {
+    fn reserve_ids(&mut self, count: usize) -> Result<(), BytePairEncodingError> {
         if count < BYTE_TOKEN_COUNT {
             return Err(BytePairEncodingError {
                 message: format!("`vocab` must have at least `{BYTE_TOKEN_COUNT}` entries but has `{count}`"),
@@ -405,7 +456,7 @@ impl BytePairEncodingTokenizerBuilder {
     }
 
     /// Validates a byte string and assigns it the next rank.
-    pub(super) fn index(&mut self, bytes: &[u8]) -> Result<(), BytePairEncodingError> {
+    fn index_token(&mut self, bytes: &[u8]) -> Result<(), BytePairEncodingError> {
         let rank = self.token_ids.len();
         let special_token_count = self.special_tokens.len();
         if bytes.is_empty() {
@@ -429,32 +480,6 @@ impl BytePairEncodingTokenizerBuilder {
         }
 
         Ok(())
-    }
-
-    /// Builds the tokenizer from the ordinary `tokens`, which must appear in the order passed to [`Self::index`].
-    pub(super) fn build(
-        self,
-        tokens: Vec<Vec<u8>>,
-        pattern: SplitPattern,
-        pattern_name: &'static str,
-    ) -> Result<BytePairEncodingTokenizer, BytePairEncodingError> {
-        debug_assert_eq!(tokens.len(), self.token_ids.len());
-
-        let Self { special_tokens, special_token_ids, token_ids } = self;
-        let special_token_matcher =
-            LiteralTokenMatcher::from_strings(&special_tokens).map_err(|error| BytePairEncodingError {
-                message: format!("failed to build the literal token matcher for `special_tokens`: {error}"),
-            })?;
-        let model = BytePairEncoding::new(tokens, token_ids, special_tokens.len());
-
-        Ok(BytePairEncodingTokenizer {
-            pattern,
-            pattern_name,
-            special_tokens,
-            special_token_ids,
-            special_token_matcher,
-            model,
-        })
     }
 }
 

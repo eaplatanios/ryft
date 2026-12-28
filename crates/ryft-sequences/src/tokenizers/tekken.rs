@@ -178,7 +178,6 @@ impl TekkenTokenizer {
         }
 
         builder.reserve(ordinary_token_count).map_err(serialization_error)?;
-        let mut tokens = Vec::with_capacity(ordinary_token_count);
         for (rank, entry) in token_entries[..ordinary_token_count].iter().enumerate() {
             let Value::Object(entry) = entry else {
                 return Err(TokenizerError::Serialization { message: format!("`vocab[{rank}]` must be an object") });
@@ -197,11 +196,10 @@ impl TekkenTokenizer {
             .ok_or_else(|| TokenizerError::Serialization {
                 message: format!("`vocab[{rank}].token_bytes` must be a non-empty base64 string"),
             })?;
-            builder.index(&bytes).map_err(serialization_error)?;
-            tokens.push(bytes);
+            builder.push(bytes).map_err(serialization_error)?;
         }
 
-        let tokenizer = builder.build(tokens, pattern, "config.pattern").map_err(serialization_error)?;
+        let tokenizer = builder.build(pattern, "config.pattern").map_err(serialization_error)?;
         Ok(Self { tokenizer })
     }
 }
