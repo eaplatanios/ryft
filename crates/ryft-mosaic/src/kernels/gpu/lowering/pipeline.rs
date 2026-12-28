@@ -82,6 +82,10 @@
 //!     their own barrier. When only local arithmetic consumes the tiles, each block can advance independently
 //!     until the drain. Otherwise the blocks also publish the current tile to each other. Transfers into other
 //!     slots can continue. Ordinary copy groups would have to drain at every such rendezvous.
+//!   - **Neighbors:** Two blocks that [run one program each](Launch::with_blocks_per_program) share a tile if its
+//!     position depends neither on the last parallel axis nor on a value that the loop captures. Each block copies one
+//!     half of the rows to both blocks. The loop belongs to the entry region and has a constant trip count, so both
+//!     blocks reach the cluster barrier before each refill equally often.
 //!   - **Source:** The reference names a kernel parameter directly, without transforms. The parameter is read-only.
 //!     A product pipeline also accepts a read-write parameter whose tile it replaces in place, provided that the read
 //!     precedes the store, both cover the same tile and different iterations write disjoint tiles.
@@ -96,8 +100,9 @@
 //!     tile.
 //!
 //! In an ordinary loop, a load that fails a condition stays in its own iteration while the others run ahead. For tiles
-//! with 8-bit elements, the planner records the reason as [`LoopLoad::Fallback`]. If the loop itself requests several
-//! stages, [`Plan`] turns the failure into an error. In a product pipeline or a reducing loop, one ineligible load
+//! with 8-bit elements, the planner records the reason as [`LoopLoad::Fallback`]. If the blocks of a cluster run
+//! separate programs, it does so for all tiles. If the loop itself requests several stages or the blocks run separate
+//! programs, [`Plan`] turns the failure into an error. In a product pipeline or a reducing loop, one ineligible load
 //! rejects the whole schedule. See [`CopySchedule`].
 //!
 //! An explicit tensor memory product can also use [`MatrixCopy`] without lookahead. [`matrix_transfers`]
@@ -115,7 +120,8 @@ use ryft_core::{
     Operation, RegionRef, Typed, ValueId,
 };
 use ryft_kernels::{
-    BoundaryPolicy, KernelDefinition, KernelExtension, KernelOperation, KernelParameterAccess, VerifiedKernel,
+    BoundaryPolicy, GridExecution, KernelDefinition, KernelExtension, KernelOperation, KernelParameterAccess,
+    VerifiedKernel,
 };
 use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
@@ -123,10 +129,11 @@ use ryft_mlir::dialects::{arith, llvm, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Type, Value};
 
 use crate::kernels::gpu::lowering::allocations::tmem_operation;
+use crate::kernels::gpu::lowering::memory::TmaLoad;
 use crate::kernels::gpu::lowering::module::TmaWindow;
 use crate::kernels::gpu::lowering::validation::atom_use_counts;
 use crate::kernels::gpu::lowering::{
-    KernelValue, LoopLoad, Lowered, Lowering, Participants, Plan, Reference, append, arrays,
+    KernelValue, LoopLoad, Lowered, Lowering, Participants, Plan, Reference, append, arrays, shape,
 };
 use crate::kernels::gpu::operations::GpuExtension;
 use crate::kernels::gpu::tmem::TmemOperation;
@@ -150,13 +157,33 @@ pub(super) const fn swizzle_columns(data_type: DataType) -> usize {
 
 /// Returns the number of columns in one swizzle group of a matrix with the given number of columns.
 ///
-/// This is [`swizzle_columns`] except for a 64-column matrix with 8-bit elements. A block that owns half of a
-/// 128-column FP8 matrix transfers one 64-byte swizzle per row.
+/// The hardware swizzles groups of 128, 64 or 32 bytes per row. This is the widest group that divides the rows of the
+/// matrix, or [`swizzle_columns`] if none does. Tensor memory products read 128-byte groups, except that a block that
+/// owns half of a 128-column FP8 matrix transfers one 64-byte group per row. The matrices of a WGMMA product can be
+/// narrower and use all three.
 pub(super) fn panel_columns(data_type: DataType, columns: usize) -> usize {
-    if columns == 64 && data_type.bit_width() == 8 { 64 } else { swizzle_columns(data_type) }
+    let widest = swizzle_columns(data_type);
+    [widest, widest / 2, widest / 4]
+        .into_iter()
+        .find(|&group| columns.is_multiple_of(group))
+        .unwrap_or(widest)
 }
 
-/// A matrix tile that a TMA copy transfers from a complete parameter into swizzled shared memory.
+/// Order in which a [`MatrixCopy`] stores the elements of its tile. The variants select the [`TmaWindow`] variants of
+/// the same names, which describe them.
+#[derive(Copy, Clone)]
+enum MatrixLayout {
+    /// Swizzled groups of columns, one after the other. Tensor core instructions read this layout.
+    Swizzled,
+
+    /// Swizzled groups of columns that alternate after every eight rows.
+    Interleaved,
+
+    /// Dense rows, as in any other shared array.
+    Rows,
+}
+
+/// A matrix tile that a TMA copy transfers from a complete parameter into shared memory.
 ///
 /// The rows of the tile can be strided in global memory. The tensor map gathers them, so a tile does not need to be
 /// contiguous like a [bulk copy](Lowering::bulk_copy). The planners create one instance per matrix, `module.rs` builds
@@ -164,9 +191,9 @@ pub(super) fn panel_columns(data_type: DataType, columns: usize) -> usize {
 /// tensor map of a parameter. A [slab](Self::slab) describes the opposite direction, in which
 /// [`Lowering::store_product`] writes a part of an output tile from shared to global memory.
 ///
-/// The transfer splits the columns into groups of [`panel_columns`] and stores all rows of one group before the next
-/// group. Within a group, the 16-byte sectors of each row are permuted. With the 128-byte swizzle, the sector index is
-/// combined by exclusive or with the row index modulo eight.
+/// By default, the transfer splits the columns into groups of [`panel_columns`] and stores all rows of one group before
+/// the next group. Within a group, the 16-byte sectors of each row are permuted. With the 128-byte swizzle, the sector
+/// index is combined by exclusive or with the row index modulo eight.
 ///
 /// ```text
 /// shared memory order of a matrix with R rows
@@ -186,7 +213,8 @@ pub(super) fn panel_columns(data_type: DataType, columns: usize) -> usize {
 /// row 7 mod 8      7    6    5    4    3    2    1    0
 /// ```
 ///
-/// The copies of a product stream [interleave](Self::interleave) the groups after every eight rows instead.
+/// The copies of a product stream [interleave](Self::interleave) the groups after every eight rows instead. The copies
+/// of [strided tiles](Self::rows) for ordinary consumers keep dense rows.
 ///
 /// The matrix descriptors name the same swizzle, so either orientation of a product can read the same tile.
 #[derive(Copy, Clone)]
@@ -207,8 +235,8 @@ pub(super) struct MatrixCopy {
     /// here are equal, since they can [share](Self::share) a tensor map and its buffers.
     aligned_rows: bool,
 
-    /// Whether the copy uses a [`TmaWindow::Interleaved`] instead of a [`TmaWindow::Swizzled`].
-    interleaved: bool,
+    /// Order of the elements in shared memory.
+    layout: MatrixLayout,
 }
 
 impl MatrixCopy {
@@ -228,15 +256,52 @@ impl MatrixCopy {
             return None;
         }
 
-        Some(Self { input, parameter, data_type, shape: [rows, columns], aligned_rows: false, interleaved: false })
+        let layout = MatrixLayout::Swizzled;
+        Some(Self { input, parameter, data_type, shape: [rows, columns], aligned_rows: false, layout })
+    }
+
+    /// Describes a copy that stores a strided tile, or one half of its rows, as dense rows.
+    ///
+    /// Returns `None` if one tensor map box cannot express the transfer or if its size is not a multiple of 128 bytes,
+    /// since the other half would then start at an unaligned address. The `column` is the start of the tile within its
+    /// window.
+    fn rows<Extension: KernelExtension>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        parameter: usize,
+        tile: &[usize],
+        column: &Start,
+    ) -> Option<Self> {
+        let &[rows, columns] = tile else { return None };
+        let definition = kernel.definition();
+        let source = &definition.operation().parameters()[parameter];
+        let array = source.r#type();
+        let data_type = array.data_type();
+        let entry = definition.body().entry_region_ref();
+        let matrix = Self {
+            input: ValueId::new(entry.id(), entry.input_ids()[parameter]),
+            parameter,
+            data_type,
+            shape: [rows, columns],
+            aligned_rows: false,
+            layout: MatrixLayout::Rows,
+        };
+
+        let group = matrix.group();
+        let extents = [columns, array.static_shape()?.dimensions()[1], source.mapping().block_shape()[1]];
+        (rows <= 256
+            && columns / group <= 256
+            && (group * (data_type.bit_width() / 8)).is_multiple_of(16)
+            && matrix.bytes().is_multiple_of(128)
+            && extents.iter().all(|extent| extent.is_multiple_of(group))
+            && column.is_multiple_of(group))
+        .then_some(matrix)
     }
 
     /// Describes the tile that the block mapping of a read-only entry input selects from the full parameter.
     ///
     /// Returns `None` if `input` is not an entry input, the parameter is not read-only, its mapping can select a
-    /// partial tile, its elements are not `BF16` or FP8 or the shape does not fit one tensor map box. Complete tiles
-    /// start at multiples of their extents, so the only remaining stride to check is the physical row pitch, which must
-    /// span whole swizzle groups.
+    /// partial tile or the shape does not fit one tensor map box. Complete tiles start at multiples of their extents,
+    /// so the only remaining stride to check is the physical row pitch, which must span whole swizzle groups.
     pub(super) fn entry<Extension: KernelExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
         input: ValueId,
@@ -254,9 +319,8 @@ impl MatrixCopy {
         let matrix = Self::new(input, position, array.data_type(), mapping.block_shape())?;
         let shape = array.static_shape()?;
         if parameter.access() != KernelParameterAccess::ReadOnly
-            || !matches!(array.data_type(), DataType::BF16 | DataType::F8E4M3FN | DataType::F8E5M2)
             || !mapping.has_complete_tiles(call.grid(), shape.dimensions())
-            || !shape.dimensions()[1].is_multiple_of(swizzle_columns(matrix.data_type))
+            || !shape.dimensions()[1].is_multiple_of(panel_columns(matrix.data_type, matrix.shape[1]))
         {
             return None;
         }
@@ -266,7 +330,7 @@ impl MatrixCopy {
 
     /// Describes this block's part of a tile load from a complete read-only parameter window. The grid mapping,
     /// the start within the window and the split between blocks must all preserve whole swizzle groups.
-    fn tile<Extension: KernelExtension>(
+    pub(super) fn tile<Extension: KernelExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
         id: InstructionId,
         starts: &[Option<Start>],
@@ -286,25 +350,26 @@ impl MatrixCopy {
         let shape = array.static_shape()?;
         let row = starts[instruction.inputs()[1].index()]?;
         let column = starts[instruction.inputs()[2].index()]?;
+
+        let mut tile = [rows, columns];
+        tile[axis] /= blocks;
+
+        let group = panel_columns(array.data_type(), tile[1]);
         if parameter.access() != KernelParameterAccess::ReadOnly
             || !matches!(array.data_type(), DataType::BF16 | DataType::F16)
             || !load.transforms().is_empty()
             || !mapping.has_complete_tiles(call.grid(), shape.dimensions())
-            || !shape.dimensions()[1].is_multiple_of(MATRIX_COLUMNS)
-            || !mapping.block_shape()[1].is_multiple_of(MATRIX_COLUMNS)
+            || !shape.dimensions()[1].is_multiple_of(group)
+            || !mapping.block_shape()[1].is_multiple_of(group)
             || row.maximum.checked_add(rows)? > mapping.block_shape()[0]
             || column.maximum.checked_add(columns)? > mapping.block_shape()[1]
-            || !column.is_multiple_of(MATRIX_COLUMNS)
+            || !column.is_multiple_of(group)
         {
             return None;
         }
 
         let entry = definition.body().entry_region_ref();
         let input = ValueId::new(entry.id(), entry.input_ids()[position]);
-
-        let mut tile = [rows, columns];
-        tile[axis] /= blocks;
-
         let matrix = Self::new(input, position, array.data_type(), &tile)?;
         let aligned_rows = row.is_multiple_of(8) && mapping.block_shape()[0].is_multiple_of(8);
         Some(Self { aligned_rows, ..matrix })
@@ -360,12 +425,24 @@ impl MatrixCopy {
     /// Selects the [interleaved](TmaWindow::Interleaved) order if every window that the copy can select permits it. The
     /// product that reads the tile must use the layout that [`Self::window`] names.
     pub(super) fn interleave(self) -> Self {
-        Self { interleaved: self.aligned_rows, ..self }
+        if self.aligned_rows { Self { layout: MatrixLayout::Interleaved, ..self } } else { self }
     }
 
     /// Returns the window of the tensor map, whose variant determines the layout in shared memory.
     pub(super) fn window(self) -> TmaWindow {
-        if self.interleaved { TmaWindow::Interleaved(self.shape) } else { TmaWindow::Swizzled(self.shape) }
+        match self.layout {
+            MatrixLayout::Swizzled => TmaWindow::Swizzled(self.shape),
+            MatrixLayout::Interleaved => TmaWindow::Interleaved(self.shape),
+            MatrixLayout::Rows => TmaWindow::Rows(self.shape),
+        }
+    }
+
+    /// Returns the number of columns along the innermost dimension of the tensor map.
+    pub(super) fn group(self) -> usize {
+        match self.layout {
+            MatrixLayout::Rows => self.shape[1].min(256),
+            MatrixLayout::Swizzled | MatrixLayout::Interleaved => panel_columns(self.data_type, self.shape[1]),
+        }
     }
 
     /// Returns the number of bytes that one transfer credits to its completion barrier.
@@ -387,8 +464,7 @@ impl PartialEq for MatrixCopy {
         self.input == other.input
             && self.parameter == other.parameter
             && self.data_type == other.data_type
-            && self.shape == other.shape
-            && self.interleaved == other.interleaved
+            && self.window() == other.window()
     }
 }
 
@@ -408,7 +484,7 @@ pub(super) struct Pipeline {
     /// Whether to read the first counter from the incoming carry and clip the trip count at runtime.
     runtime_start: bool,
 
-    /// Whether two blocks share a program and require bulk transfers.
+    /// Whether two blocks share a program or tiles and require bulk transfers.
     paired_blocks: bool,
 
     /// Position of the invariant exclusive runtime limit in the loop state, if present.
@@ -450,6 +526,27 @@ impl Pipeline {
     /// Returns whether the incoming counter supplies the first iteration at runtime.
     pub(super) fn runtime_start(&self) -> bool {
         self.runtime_start
+    }
+
+    /// Returns whether two blocks with separate programs send halves of a tile to each other.
+    pub(super) fn shares_tiles(&self) -> bool {
+        self.loads.iter().any(|load| load.shared)
+    }
+
+    /// Returns whether the copies of the given load use a tensor map.
+    pub(super) fn uses_tensor_map(&self, id: InstructionId) -> bool {
+        self.loads.iter().any(|load| load.instruction == id && load.matrix.is_some())
+    }
+
+    /// Returns whether an iteration copies tiles into slots that an earlier iteration has read.
+    pub(super) fn refills_slots(&self) -> bool {
+        self.range.len() > self.stages
+    }
+
+    /// Returns whether two blocks must meet before each refill, because each of them also overwrites the slots of the
+    /// other one.
+    pub(super) fn joins_before_refill(&self) -> bool {
+        self.shares_tiles() && self.refills_slots()
     }
 
     /// Returns the position of the invariant exclusive runtime limit, if present.
@@ -496,7 +593,7 @@ impl Pipeline {
     /// groups.
     ///
     /// The transaction barrier has a 20-bit byte count, which bounds the size from above. Ordinary copies are kept when
-    /// one 16-byte transfer per thread suffices for the iteration, unless two blocks share the program.
+    /// one 16-byte transfer per thread suffices for the iteration, unless two blocks share the program or tiles.
     /// [`Plan::build`](crate::kernels::gpu::lowering::Plan::build) reserves transaction barriers only for pipelines for
     /// which this returns a size. Without room for them, only a single block can fall back to copy groups.
     pub(super) fn bulk_bytes(&self, threads: u32) -> Option<usize> {
@@ -623,8 +720,12 @@ pub(super) struct PipelineLoad {
     /// Type of one ring slot, after any partitioning.
     tile: ArrayType,
 
-    /// Tensor map for a matrix transferred in swizzled order, which both orientations of a product can read directly.
+    /// Tensor map for a matrix. An ordinary loop only copies strided tiles as dense rows. Every other schedule uses the
+    /// swizzled order, which both orientations of a product can read directly.
     matrix: Option<MatrixCopy>,
+
+    /// Whether two blocks with separate programs need this tile and each of them copies one half of its rows to both.
+    shared: bool,
 
     /// Elements per output channel in a partitioned copy, or zero for a complete tile. Emission multiplies it by the
     /// first channel owned by the block to shift the second coordinate.
@@ -661,9 +762,14 @@ impl PipelineLoad {
         &self.tile
     }
 
-    /// Returns the tensor map box if the copy feeds a swizzled matrix input.
+    /// Returns the tensor map box if the copy feeds a swizzled matrix input or a strided tile of a cluster.
     pub(super) fn matrix(&self) -> Option<MatrixCopy> {
         self.matrix
+    }
+
+    /// Whether each block of a cluster copies one half of this tile to both blocks.
+    pub(super) fn shared(&self) -> bool {
+        self.shared
     }
 
     /// Whether this load can read its complete window without a table lookup, a channel offset or padding.
@@ -773,8 +879,9 @@ impl Plan {
 /// Returns the loads of both inputs of the explicit product `id` and the copies that can replace them.
 ///
 /// Returns `None` unless each block owns 128 output rows and each input comes from a tile load without another use that
-/// [`MatrixCopy::tile`] accepts. The `starts` come from [`capture_starts`] and `counts` from [`atom_use_counts`], both
-/// for the region of the product. If two `blocks` share the program, each copy describes the part of one block.
+/// [`MatrixCopy::tile`] accepts and that spans whole 128-byte swizzle groups. The `starts` come from [`capture_starts`]
+/// and `counts` from [`atom_use_counts`], both for the region of the product. If two `blocks` share the program, each
+/// copy describes the part of one block.
 pub(super) fn matrix_transfers<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
@@ -791,7 +898,9 @@ pub(super) fn matrix_transfers<Extension: KernelExtension>(
         (counts[input.index()] == 1).then_some((load, copy))
     };
     let ((left, rows), (right, columns)) = (transfer(0)?, transfer(1)?);
-    (rows.shape()[0] == 128).then_some(([left, right], [rows, columns]))
+    let copies = [rows, columns];
+    let grouped = copies.iter().all(|copy| copy.shape()[1].is_multiple_of(MATRIX_COLUMNS));
+    (rows.shape()[0] == 128 && grouped).then_some(([left, right], copies))
 }
 
 /// Bounds the scalars of the region containing a loop, before the loop is analyzed.
@@ -799,6 +908,9 @@ pub(super) fn matrix_transfers<Extension: KernelExtension>(
 /// Returns one entry per atom of `region`. An entry is `None` if the value has no proven form or maximum. Grid
 /// coordinates and the enclosing loop's counter keep their bounds through exact conversions and arithmetic. The
 /// optional `induction` gives the position and range of that enclosing counter in the region inputs.
+///
+/// A kernel can bound an unknown unsigned scalar with a minimum. For example, a loop limit of `min(end, tiles)` proves
+/// that the loop never copies a tile past the end of its source, even if `end` comes from a parameter.
 ///
 /// [`plan_loop`] and [`plan_product_loop`] use the result to bound the values that the loop captures. Other planners
 /// use it to check that a coordinate is zero or a multiple of a tile extent.
@@ -824,12 +936,23 @@ pub(super) fn capture_starts<Extension: KernelExtension>(
 
     for instruction in region.instructions() {
         if let [output] = instruction.outputs() {
-            // A captured dimension is already evaluated. Its verified bound also covers expressions such as
-            // the quotient and remainder of a grid coordinate, which the copy issuer cannot reconstruct.
+            // A captured value is already evaluated, so a bound suffices even if the copy issuer cannot reconstruct the
+            // expression. The verified bound of a dimension covers the quotient and remainder of a grid coordinate. An
+            // unsigned minimum cannot exceed the bound of either input, whatever the other one holds.
             starts[output.index()] = start(region, instruction, &starts, &[]).or_else(|| {
-                let r#type = region.atoms()[output.index()].r#type();
-                let ArrayIrType::Dimension(dimension) = r#type.as_ref() else { return None };
-                Some(Start::new(Index::Capture, dimension.maximum_extent()?))
+                let maximum = match (region.atoms()[output.index()].r#type().as_ref(), instruction.operation()) {
+                    (ArrayIrType::Dimension(dimension), _) => dimension.maximum_extent()?,
+                    (
+                        ArrayIrType::Array(array),
+                        KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Min(_))),
+                    ) if array.rank() == 0 && array.data_type().is_unsigned() => instruction
+                        .inputs()
+                        .iter()
+                        .filter_map(|input| starts[input.index()].map(|start| start.maximum))
+                        .min()?,
+                    _ => return None,
+                };
+                Some(Start::new(Index::Capture, maximum))
             });
         }
     }
@@ -851,8 +974,8 @@ pub(super) fn capture_starts<Extension: KernelExtension>(
 ///   - `requested`: Number of stages before clipping.
 ///   - `captures`: Scalar bounds in the region containing the loop, from [`capture_starts`].
 ///   - `bulk_launch`: Physical launch if tiles without a legal row-wise transfer are allowed.
-///   - `decisions`: Receives the reason why a packed tile or scale must stay in the original iteration, even if no
-///     other tile can run ahead.
+///   - `decisions`: Receives the reason why a load must stay in its original iteration, even if no other tile can run
+///     ahead. Only tiles with 8-bit elements and clusters whose blocks run separate programs record it.
 pub(super) fn plan_loop<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
@@ -966,7 +1089,17 @@ fn plan_copies<Extension: KernelExtension>(
         CopySchedule::Product { swizzled, reducing } => (true, *reducing, None, *swizzled),
         CopySchedule::Ordinary { bulk_launch, .. } => (false, false, *bulk_launch, &[][..]),
     };
-    let paired_blocks = bulk_launch.is_some_and(|launch| launch.blocks_per_program() == 2);
+    let paired_blocks = bulk_launch.is_some_and(|launch| launch.blocks_per_cluster() > 1);
+
+    // The programs of neighboring blocks differ in the last parallel coordinate. Both must execute every iteration.
+    let axes = kernel.definition().operation().grid().axes();
+    let neighbors = axes
+        .iter()
+        .rposition(|axis| axis.execution() == GridExecution::Parallel)
+        .filter(|_| bulk_launch.is_some_and(|launch| launch.shares_tiles()));
+    let constant = id.region() == program.entry()
+        && bounds.2.is_none()
+        && !matches!(schedule, CopySchedule::Ordinary { runtime_start: true, .. });
 
     if product && id.region() != program.entry() {
         return None;
@@ -1167,11 +1300,17 @@ fn plan_copies<Extension: KernelExtension>(
         let tile = body.atoms()[output.index()].r#type().as_array_type().unwrap().clone();
         let mut fallback = |reason| {
             if let CopySchedule::Ordinary { decisions, .. } = &mut schedule
-                && tile.data_type().bit_width() == 8
+                && (tile.data_type().bit_width() == 8 || neighbors.is_some())
             {
                 decisions.insert(instruction, LoopLoad::Fallback(reason));
             }
         };
+
+        if neighbors.is_some() && !constant {
+            fallback("blocks with separate programs need an entry loop with a constant number of iterations");
+            continue;
+        }
+
         if !mapping.has_complete_tiles(call.grid(), shape.dimensions()) {
             fallback("the mapped window may extend beyond the source");
             continue;
@@ -1261,7 +1400,10 @@ fn plan_copies<Extension: KernelExtension>(
             DataType::BF16 | DataType::F16 => 2,
             DataType::I32 | DataType::U32 | DataType::F32 => 4,
             DataType::I64 | DataType::U64 | DataType::F64 => 8,
-            _ => continue,
+            _ => {
+                fallback("tiles with this element type cannot run ahead");
+                continue;
+            }
         };
         let last = block.len() - 1;
 
@@ -1289,6 +1431,8 @@ fn plan_copies<Extension: KernelExtension>(
         let contiguous = block[first + 1..] == shape.dimensions()[first + 1..];
         let size = block.iter().try_fold(bytes, |size, &extent| size.checked_mul(extent))?;
 
+        let mut shared = false;
+
         // Every matrix spans complete swizzle patterns in the ring. A reducing loop stages its matrices
         // in separate aligned slots.
         let matrix = if swizzled.contains(&ValueId::new(body.id(), *output)) {
@@ -1303,6 +1447,26 @@ fn plan_copies<Extension: KernelExtension>(
             }
             matrices_first |= !reducing && !bulk_bytes?.is_multiple_of(MATRIX_ALIGNMENT);
             Some(matrix)
+        } else if let Some(axis) = neighbors {
+            // Both programs read the same tile in every iteration if only the counter moves it.
+            shared = mapping.tiling_axes().is_some_and(|axes| !axes.contains(&Some(axis)))
+                && coordinates.iter().all(|start| {
+                    start.scale == 0 || matches!(start.index, Index::Counter(_, None) | Index::Masked(_, None))
+                });
+            if shared && !(block[0].is_multiple_of(2) && size.is_multiple_of(32)) {
+                fallback("a tile that both blocks need must have two halves of complete rows and 16-byte units");
+                continue;
+            }
+
+            let mut transfer = block.to_vec();
+            transfer[0] /= 1 + usize::from(shared);
+            let matrix = MatrixCopy::rows(kernel, position, &transfer, &coordinates[last]).filter(|_| !contiguous);
+            if !contiguous && matrix.is_none() {
+                fallback("a strided tile in a cluster does not fit one tensor map transfer");
+                continue;
+            }
+
+            matrix
         } else {
             None
         };
@@ -1344,6 +1508,7 @@ fn plan_copies<Extension: KernelExtension>(
             source,
             tile,
             matrix,
+            shared,
             channel_stride: 0,
             width,
             starts: coordinates,
@@ -1424,7 +1589,8 @@ impl<'c, 't> Lowering<'c, 't> {
         let row = append(block, arith::addi(top, row, self.location)?)?;
         let column = append(block, arith::addi(left, column, self.location)?)?;
         let destination = self.shared_pointer_at(block, destination)?;
-        self.copy_matrix(block, matrix, &[row, column], destination, barrier, nvvm::CtaGroupKind::Cta2)
+        let load = TmaLoad::Matrix(nvvm::CtaGroupKind::Cta2);
+        self.copy_matrix(block, matrix, &[row, column], destination, barrier, load)
     }
 
     /// Stages complete matrices in swizzled shared memory and waits for them.
@@ -1439,21 +1605,36 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         self.initialize_barrier(block, barrier)?;
         self.with_participants(block, Participants::FirstThread, |lowering, body| {
-            let bytes = copies.iter().map(|(matrix, _, _)| matrix.bytes()).sum::<usize>();
-            let bytes = lowering.integer(body, 32, bytes as u64)?;
-            lowering.expect_transfer(body, barrier, bytes)?;
-
-            for &(matrix, source, destination) in copies {
-                let starts = lowering.matrix_origin(body, source)?;
-                lowering.copy_matrix(body, matrix, &starts, destination, barrier, nvvm::CtaGroupKind::Cta1)?;
-            }
-
-            let phase = lowering.integer(body, 32, 0)?;
-            lowering.await_transfer(body, barrier, phase)?;
+            lowering.transfer_matrices(body, copies, barrier, TmaLoad::Matrix(nvvm::CtaGroupKind::Cta1))?;
             body.append_operation(nvvm::mbarrier_inval(&[barrier], &[], &[], false, lowering.location)?)?;
             Ok(())
         })?;
         self.barrier(block)
+    }
+
+    /// Issues several matrix copies as the first transaction of `barrier` and waits for all of them.
+    ///
+    /// Each copy pairs a tensor map box with the global window that it reads and the shared pointer that receives it.
+    /// Only one thread may run this code. The caller must have [initialized](Self::initialize_barrier) the barrier and
+    /// publishes the matrices to the other threads with a block barrier.
+    pub(super) fn transfer_matrices(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        copies: &[(MatrixCopy, &Reference<'c, 't>, KernelValue<'c, 't>)],
+        barrier: KernelValue<'c, 't>,
+        load: TmaLoad,
+    ) -> Result<(), Error> {
+        let bytes = copies.iter().map(|(matrix, _, _)| matrix.bytes()).sum::<usize>();
+        let bytes = self.integer(block, 32, bytes as u64)?;
+        self.expect_transfer(block, barrier, bytes)?;
+
+        for &(matrix, source, destination) in copies {
+            let starts = self.matrix_origin(block, source)?;
+            self.copy_matrix(block, matrix, &starts, destination, barrier, load)?;
+        }
+
+        let phase = self.integer(block, 32, 0)?;
+        self.await_transfer(block, barrier, phase)
     }
 
     /// Stages one 32-bit value per thread from consecutive elements of `source`. The thread index selects both the
@@ -1562,19 +1743,45 @@ impl<'c, 't> Lowering<'c, 't> {
         self.expect_transfer(block, ready, bytes)?;
         for (load, source, starts, address, valid) in transfers {
             let copy = |body: &mut DetachedBlock<'c, 't>| {
-                let destination = self.shared_pointer_at(body, address)?;
-                if let Some(matrix) = load.matrix {
-                    // Apply the channel offset only after testing the original tile for padding.
-                    let mut starts = starts;
-                    if load.channel_stride != 0 {
-                        self.shift_channels(body, &mut starts, load.channel_stride)?;
-                    }
-                    return self.copy_matrix(body, matrix, &starts, destination, ready, nvvm::CtaGroupKind::Cta1);
+                let mut starts = starts;
+                let mut address = address;
+                let mut dimensions = shape(&load.tile)?;
+                let mut bytes = load.bytes();
+                if load.shared {
+                    // The halves have equal sizes, so each barrier still expects the bytes of the whole tile.
+                    dimensions[0] /= 2;
+                    bytes /= 2;
+                    let rank = self.cluster_rank.unwrap();
+                    let [rows, size] = [self.index(body, dimensions[0])?, self.index(body, bytes)?];
+                    let rows = append(body, arith::muli(rank, rows, self.location)?)?;
+                    starts[0] = append(body, arith::addi(starts[0], rows, self.location)?)?;
+                    let offset = append(body, arith::muli(rank, size, self.location)?)?;
+                    let word = self.mlir_context.signless_integer_type(32);
+                    let offset = append(body, arith::index_castui(offset, word, self.location)?)?;
+                    address = append(body, arith::addi(address, offset, self.location)?)?;
                 }
 
-                let dimensions = load.tile.static_shape().unwrap();
-                let source = self.window(body, source, &starts, dimensions.dimensions())?;
-                self.bulk_copy(body, &source, destination, ready, load.bytes(), false)
+                let destination = self.shared_pointer_at(body, address)?;
+                match load.matrix {
+                    Some(matrix) if matches!(matrix.window(), TmaWindow::Rows(_)) => {
+                        let window = self.window(body, source, &starts, &dimensions)?;
+                        let starts = self.matrix_origin(body, &window)?;
+                        let mode = if load.shared { TmaLoad::Multicast } else { TmaLoad::Tile };
+                        self.copy_matrix(body, matrix, &starts, destination, ready, mode)
+                    }
+                    Some(matrix) => {
+                        // Apply the channel offset only after testing the original tile for padding.
+                        if load.channel_stride != 0 {
+                            self.shift_channels(body, &mut starts, load.channel_stride)?;
+                        }
+                        let mode = TmaLoad::Matrix(nvvm::CtaGroupKind::Cta1);
+                        self.copy_matrix(body, matrix, &starts, destination, ready, mode)
+                    }
+                    None => {
+                        let source = self.window(body, source, &starts, &dimensions)?;
+                        self.bulk_copy(body, &source, destination, ready, bytes, load.shared)
+                    }
+                }
             };
 
             if let Some(valid) = valid {
@@ -1583,6 +1790,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 copy(block)?;
             }
         }
+
         Ok(())
     }
 
@@ -2246,8 +2454,8 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, Compare, Context as CoreContext, DimensionBounds, DimensionFromScalarOperation, DimensionValue,
-        DimensionVariable, Mul, ReferenceRead, Reshape, bf16,
+        Add, And, Compare, Context as CoreContext, ConvertElementType, DimensionBounds, DimensionFromScalarOperation,
+        DimensionValue, DimensionVariable, Minimum, Mul, ReferenceRead, Reshape, bf16,
     };
     use ryft_kernels::{
         Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelInstructionLocation,
@@ -2280,31 +2488,84 @@ mod tests {
     }
 
     #[test]
+    fn test_panel_columns() {
+        for (data_type, columns, group) in [
+            (DataType::BF16, 128, 64),
+            (DataType::BF16, 96, 32),
+            (DataType::BF16, 48, 16),
+            (DataType::F8E4M3FN, 64, 64),
+            (DataType::F8E4M3FN, 32, 32),
+        ] {
+            assert_eq!(panel_columns(data_type, columns), group);
+        }
+
+        // No group divides these rows, so the caller rejects the matrix.
+        assert_eq!(panel_columns(DataType::BF16, 24), 64);
+    }
+
+    #[test]
+    fn test_matrix_copy_rows() {
+        // Copies a tile from the given source and window columns. The tile starts at the last argument.
+        let rows = |source: usize, window: usize, tile: [usize; 2], column: usize| {
+            let source = ArrayType::new_static(DataType::F32, [tile[0], source]);
+            let window = ParameterWindow::BlockIndices {
+                block_shape: vec![tile[0], window],
+                boundary: BoundaryPolicy::InBounds,
+                indices: vec![MappingExpression::Constant(0); 2],
+            };
+            let parameters = vec![(source, KernelParameterAccess::ReadOnly, window)];
+            let call = KernelCallOperation::from_windows(Grid::empty(), parameters, vec![]).unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
+            let start =
+                Start { index: Index::Counter(0, None), scale: 0, offset: column, maximum: column, limit: None };
+            MatrixCopy::rows(&definition.verify().unwrap(), 0, &tile, &start).map(MatrixCopy::window)
+        };
+        assert_eq!(rows(256, 192, [8, 64], 64), Some(TmaWindow::Rows([8, 64])));
+        assert_eq!(rows(1024, 1024, [256, 512], 256), Some(TmaWindow::Rows([256, 512])));
+
+        // Each tile breaks one requirement, namely at most 256 rows and 256 groups of columns, groups of 16-byte units,
+        // a multiple of 128 bytes and complete groups in the tile, the source, the window and the start.
+        for (source, window, tile, column) in [
+            (256, 192, [257, 64], 64),
+            (131584, 131584, [1, 65792], 0),
+            (24, 12, [32, 6], 6),
+            (64, 32, [2, 8], 8),
+            (1024, 1024, [32, 300], 0),
+            (200, 128, [8, 64], 64),
+            (256, 100, [8, 64], 0),
+            (256, 192, [8, 64], 4),
+        ] {
+            assert_eq!(rows(source, window, tile, column), None);
+        }
+    }
+
+    #[test]
     fn test_matrix_copy_entry() {
         let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::parallel(2)]).unwrap();
         let parameters = [
-            (DataType::BF16, [255, 512]),
-            (DataType::BF16, [256, 513]),
-            (DataType::BF16, [256, 512]),
-            (DataType::F8E4M3FN, [256, 576]),
-            (DataType::F8E4M3FN, [256, 512]),
+            (DataType::BF16, [255, 512], KernelParameterAccess::ReadOnly),
+            (DataType::BF16, [256, 513], KernelParameterAccess::ReadOnly),
+            (DataType::BF16, [256, 512], KernelParameterAccess::ReadOnly),
+            (DataType::F8E4M3FN, [256, 576], KernelParameterAccess::ReadOnly),
+            (DataType::F8E4M3FN, [256, 512], KernelParameterAccess::ReadOnly),
+            (DataType::BF16, [256, 512], KernelParameterAccess::ReadWrite),
         ]
         .into_iter()
-        .map(|(data_type, shape)| {
+        .map(|(data_type, shape, access)| {
             let window = ParameterWindow::BlockIndices {
                 block_shape: vec![128, 256],
                 boundary: BoundaryPolicy::Masked,
                 indices: vec![MappingExpression::GridCoordinate(0), MappingExpression::GridCoordinate(1)],
             };
-            (ArrayType::new_static(data_type, shape), KernelParameterAccess::ReadOnly, window)
+            (ArrayType::new_static(data_type, shape), access, window)
         })
         .collect();
         let call = KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
         let kernel = definition.verify().unwrap();
         let entry = definition.body().entry_region_ref();
-        let [partial, unaligned, complete, half_swizzle, narrow] =
-            [0, 1, 2, 3, 4].map(|index| ValueId::new(entry.id(), entry.input_ids()[index]));
+        let [partial, unaligned, complete, half_swizzle, narrow, writable] =
+            [0, 1, 2, 3, 4, 5].map(|index| ValueId::new(entry.id(), entry.input_ids()[index]));
 
         // A complete last tile and an aligned physical row pitch are independent requirements.
         assert!(MatrixCopy::entry(&kernel, partial).is_none());
@@ -2314,6 +2575,9 @@ mod tests {
         assert_eq!(matrix.parameter(), 2);
         assert_eq!(matrix.shape(), [128, 256]);
         assert_eq!(matrix.bytes(), 128 * 256 * 2);
+
+        // Another program could write the window while the copy reads it.
+        assert!(MatrixCopy::entry(&kernel, writable).is_none());
 
         // A 64-element pitch increment is only half a swizzle for an 8-bit matrix.
         assert!(MatrixCopy::entry(&kernel, half_swizzle).is_none());
@@ -2343,21 +2607,37 @@ mod tests {
                 context.tile_load(reference, [64, 256], &index, None::<bf16>)?;
             }
 
-            // The third copy reads the first parameter from row four.
+            // The third copy reads the first parameter from row four. The last two read narrow tiles, whose groups have
+            // 32 columns, from the start and the middle of a group.
             let context = references[0].context();
-            let load = KernelOperation::TileLoad(TileLoadOperation::new(vec![64, 256], BoundaryPolicy::InBounds)?);
-            let [row, column] =
-                [4, 0].map(|start| context.lift(ArrayIrValue::Dimension(DimensionValue::constant(start)?)));
-            context.bind(load, vec![], &[references[0].clone(), row?, column?, context.scalar::<bf16>(0)?])?;
+            for (columns, starts) in [(256, [4, 0]), (32, [0, 32]), (32, [0, 16])] {
+                let load = TileLoadOperation::new(vec![64, columns], BoundaryPolicy::InBounds)?;
+                let [row, column] =
+                    starts.map(|start| context.lift(ArrayIrValue::Dimension(DimensionValue::constant(start)?)));
+                let inputs = [references[0].clone(), row?, column?, context.scalar::<bf16>(0)?];
+                context.bind(KernelOperation::TileLoad(load), vec![], &inputs)?;
+            }
             Ok(())
         })
         .unwrap();
         let kernel = definition.verify().unwrap();
         let entry = definition.body().entry_region_ref();
         let starts = capture_starts(entry, None);
-        let copies = (0..entry.instructions().len())
-            .filter_map(|index| MatrixCopy::tile(&kernel, InstructionId::new(entry.id(), index), &starts, 1, 2))
-            .collect::<Vec<_>>();
+        let tiles = |blocks| {
+            (0..entry.instructions().len())
+                .filter_map(|index| {
+                    MatrixCopy::tile(&kernel, InstructionId::new(entry.id(), index), &starts, 1, blocks)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            tiles(1).iter().map(|copy| copy.shape()).collect::<Vec<_>>(),
+            [[64, 256], [64, 256], [64, 256], [64, 32]],
+        );
+
+        // Half of a narrow tile only needs groups of 16 columns, which both starts satisfy.
+        let mut copies = tiles(2);
+        assert_eq!(copies.split_off(3).iter().map(|copy| copy.shape()).collect::<Vec<_>>(), [[64, 16]; 2]);
 
         let swizzled = TmaWindow::Swizzled([64, 128]);
         assert_eq!(copies.iter().map(|copy| copy.window()).collect::<Vec<_>>(), [swizzled; 3]);
@@ -2458,6 +2738,96 @@ mod tests {
         assert_eq!(load.starts[1].scale, 2);
         assert_eq!(load.starts[1].offset, 1);
         assert_eq!(load.starts[1].maximum, 7);
+    }
+
+    #[test]
+    fn test_plan_loop_shared_tiles() {
+        // Plans three tiles per source. The names select what the start along each axis of a tile depends on.
+        let loads = |sources: &[([usize; 2], [usize; 2], [&str; 2])]| {
+            let grid = Grid::new(vec![GridAxis::parallel(2)]).unwrap();
+            let parameters = sources.iter().map(|(shape, _, _)| {
+                let source = ArrayType::new_static(DataType::F32, *shape);
+                (source, KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray)
+            });
+            let call = KernelCallOperation::from_windows(grid, parameters.collect(), vec![]).unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, coordinates)| {
+                let context = references[0].context();
+                let state = [references.clone(), vec![coordinates[0].clone()]].concat();
+                context.for_loop(0..3, None, state, |index, state| {
+                    let context = index.context();
+                    for (source, (_, tile, names)) in state.iter().zip(sources) {
+                        let mut indices = Vec::new();
+                        for name in names {
+                            indices.push(match *name {
+                                "counter" => index.clone(),
+                                "parity" => {
+                                    let counter = index.convert_element_type(DataType::U32)?;
+                                    counter.and(&context.scalar::<u32>(1)?)?.convert_element_type(DataType::I64)?
+                                }
+                                "program" => state[sources.len()].clone(),
+                                _ => context.scalar::<i64>(0)?,
+                            });
+                        }
+                        context.tile_load(source, *tile, &indices, Some(0f32))?;
+                    }
+                    Ok(state)
+                })?;
+                Ok(())
+            })
+            .unwrap();
+
+            let kernel = definition.verify().unwrap();
+            let id = loop_id(&definition);
+            let launch = Launch::new(32).unwrap().with_blocks_per_cluster(2).unwrap();
+            let launch = launch.with_blocks_per_program(1).unwrap();
+            let captures = capture_starts(definition.body().entry_region_ref(), None);
+            let mut decisions = HashMap::new();
+            let pipeline = plan_loop(&kernel, id, kernel.loop_bounds(id), 2, &captures, Some(launch), &mut decisions);
+            let reasons = decisions.into_values().map(|load| match load {
+                LoopLoad::Fallback(reason) => reason,
+                _ => unreachable!(),
+            });
+            (pipeline, reasons.collect::<Vec<_>>())
+        };
+
+        // A contiguous tile needs no tensor map. The coordinate of the program selects the rows of the last tile, so
+        // the blocks do not share it.
+        let (pipeline, reasons) = loads(&[
+            ([24, 64], [8, 64], ["counter", "zero"]),
+            ([24, 192], [8, 64], ["counter", "counter"]),
+            ([16, 192], [8, 64], ["parity", "counter"]),
+            ([16, 192], [8, 64], ["program", "counter"]),
+        ]);
+        let pipeline = pipeline.unwrap();
+        assert!(reasons.is_empty());
+        assert!(pipeline.joins_before_refill() && pipeline.requires_bulk());
+        assert_eq!(
+            pipeline
+                .loads()
+                .iter()
+                .map(|load| (load.shared(), load.matrix().map(MatrixCopy::window)))
+                .collect::<Vec<_>>(),
+            [
+                (true, None),
+                (true, Some(TmaWindow::Rows([4, 64]))),
+                (true, Some(TmaWindow::Rows([4, 64]))),
+                (false, Some(TmaWindow::Rows([8, 64]))),
+            ],
+        );
+
+        // None of these tiles has two halves that one transfer each can copy.
+        let halves = "a tile that both blocks need must have two halves of complete rows and 16-byte units";
+        let window = "a strided tile in a cluster does not fit one tensor map transfer";
+        for (source, tile, names, reason) in [
+            ([21, 64], [7, 64], ["counter", "zero"], halves),
+            ([21, 192], [7, 64], ["counter", "counter"], halves),
+            ([24, 18], [8, 6], ["counter", "counter"], window),
+            ([6, 192], [2, 16], ["counter", "counter"], window),
+        ] {
+            let (pipeline, reasons) = loads(&[(source, tile, names)]);
+            assert!(pipeline.is_none());
+            assert_eq!(reasons, [reason]);
+        }
     }
 
     #[test]
@@ -2830,21 +3200,29 @@ mod tests {
     fn test_plan_loop_runtime_start() {
         // The trip budget limits the number of transfers, but a start supplied by the caller can still
         // reach the last tile. An unrestricted signed start can also select a negative index.
-        let pipeline = |data_type, rows| {
-            let parameters = [ArrayType::new_static(DataType::F32, [rows, 4]), ArrayType::scalar(data_type)]
+        let pipeline = |data_type, rows, maximum: Option<usize>| {
+            let source = ArrayType::new_static(DataType::F32, [rows, 4]);
+            let parameters = [source, ArrayType::scalar(data_type), ArrayType::scalar(data_type)]
                 .into_iter()
                 .map(|array| KernelParameter::whole_array(array, KernelParameterAccess::ReadOnly).unwrap())
                 .collect();
             let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
             let definition = KernelDefinition::trace(call, |(references, _)| {
                 let context = references[0].context();
-                let state = vec![references[0].clone(), references[1].read()?];
+                let mut state = vec![references[0].clone(), references[1].read()?];
+                if let Some(maximum) = maximum {
+                    let maximum = context.scalar::<u32>(maximum)?.convert_element_type(data_type)?;
+                    state[1] = state[1].minimum(&maximum)?;
+                    state.push(references[2].read()?.minimum(&maximum)?);
+                }
                 context.while_loop(
                     2,
                     None,
                     state,
                     |condition, state| {
-                        let limit = if data_type == DataType::U32 {
+                        let limit = if let Some(limit) = state.get(2) {
+                            limit.clone()
+                        } else if data_type == DataType::U32 {
                             condition.scalar::<u32>(5)?
                         } else {
                             condition.scalar::<i64>(5)?
@@ -2866,11 +3244,21 @@ mod tests {
             plan(&definition)
         };
 
-        assert!(pipeline(DataType::I64, 5).is_none());
-        assert!(pipeline(DataType::U32, 4).is_none());
-        let pipeline = pipeline(DataType::U32, 5).unwrap();
-        assert_eq!(pipeline.range(), 0..5);
-        assert_eq!(pipeline.stages(), 2);
+        assert!(pipeline(DataType::I64, 5, None).is_none());
+        assert!(pipeline(DataType::U32, 4, None).is_none());
+        let constant = pipeline(DataType::U32, 5, None).unwrap();
+        assert_eq!(constant.range(), 0..5);
+        assert_eq!(constant.limit(), None);
+        assert_eq!(constant.stages(), 2);
+
+        // A minimum bounds unknown unsigned values. A signed one can still be negative.
+        assert!(pipeline(DataType::I64, 5, Some(5)).is_none());
+        assert!(pipeline(DataType::U32, 4, Some(5)).is_none());
+        assert!(pipeline(DataType::U32, 5, Some(u32::MAX as usize)).is_none());
+        let bounded = pipeline(DataType::U32, 5, Some(5)).unwrap();
+        assert_eq!(bounded.range(), 0..5);
+        assert_eq!(bounded.limit(), Some(2));
+        assert_eq!(bounded.stages(), 2);
     }
 
     #[test]

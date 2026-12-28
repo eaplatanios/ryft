@@ -71,6 +71,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Fixed cuTile kernels that load an output again after storing it (e.g., `output.store(output.load_or(0.0) + product)`
+  in a sequential grid step). They could read the elements from before the store because `tileiras` does not invalidate
+  the first level cache after a store that uses the Tensor Memory Accelerator. Ryft now disables the accelerator for
+  every store whose array a later load can read.
 - Fixed the DGX Spark launch benchmark to keep overlapping views aligned to 16 bytes and apply the graph crossover patch
   with GNU `patch`.
 - Fixed the error for a counted loop whose index selects a tile inside a nested condition or loop.

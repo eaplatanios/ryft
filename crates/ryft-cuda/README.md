@@ -652,6 +652,10 @@ Within a block, the Tile IR lowering treats all parameters as potentially aliase
 the last store, atomic update or acquire. A staged producer uses system release after copying its chunk. The consumer
 uses system acquire before reading it. Tokens alone provide no ordering between blocks.
 
+A store through the Tensor Memory Accelerator bypasses the first level cache, and `tileiras` 13.3 does not invalidate
+that cache before a later load. The lowering therefore disables the accelerator for each store whose parameter a later
+load can read, including a load in the next iteration of a loop or sequential grid axis. Other stores keep it.
+
 When the compiler splits a whole-array map across blocks, the direct launcher and graph capture compare the device
 address ranges of the output and each input. Read-only inputs may overlap freely. Disjoint buffers and exact in-place
 updates require no extra device work. XLA already manages functional buffers and their declared aliases.
@@ -712,7 +716,8 @@ For matrix products, `#[unroll(2)]` on a reduction loop exposes two consecutive 
 their additions in order. An odd number of tiles leaves a final iteration with just one product. Try
 `Options::with_occupancy(Some(2))` to request two resident blocks per multiprocessor. If copying an output tile competes
 with the inputs for shared memory, `Options::with_tma_stores(false)` disables the Tensor Memory Accelerator for ordinary
-partition stores. Loads and publication flags are unaffected.
+partition stores. Loads and publication flags are unaffected. A kernel that adds to an output in every step can avoid
+the loads with `accumulate`, or keep the sum in a local value and store it once.
 
 With `grid(row = grouped(rows, 2), column = columns)`, consecutive blocks can reuse the right tile across two rows. For
 a kernel whose first two parameters are the left and right matrices, `Options::with_pointer_loads([1])` asks cuTile to
@@ -917,6 +922,14 @@ slices and concatenations with the host interpreter.
 ```sh
 timeout 600 cargo test --locked -p ryft-cuda --features cutile --lib \
   kernels::cutile::lowering::tests::test_lowering_array_gpu -- --exact --ignored --nocapture
+```
+
+The next test repeatedly stores tiles and loads them again through element pointers and narrower tiles. It compares the
+results with exact sums.
+
+```sh
+timeout 600 cargo test --locked -p ryft-cuda --features cutile --lib \
+  kernels::cutile::lowering::tests::test_lowering_stored_tiles_gpu -- --exact --ignored --nocapture
 ```
 
 Two [graphs](#direct-cuda-graphs) that snapshot the same overlapping inputs can replay at different speeds because each

@@ -142,7 +142,7 @@ pub(super) struct Function {
     /// Blocks under construction, from the entry block to the innermost nested one, which receives appended operations.
     blocks: Vec<Block>,
 
-    /// Whether ordinary partition stores may use shared memory for a TMA transfer.
+    /// Whether ordinary partition stores that no later load can observe may use shared memory for a TMA transfer.
     tma_stores: bool,
 
     /// Optional cooperating blocks per tile block.
@@ -2622,6 +2622,13 @@ mod tests {
         body(&module)
     }
 
+    /// Returns whether each partition store of `function` in program order must not use TMA after all passes.
+    fn restricted_stores(function: Function) -> Vec<bool> {
+        let text = finished(function);
+        let stores = text.lines().filter(|line| line.contains("store_view_tko"));
+        stores.map(|line| line.contains("allow_tma = false")).collect()
+    }
+
     /// Returns the diagnostic for malformed Tile IR, failing the test for any other outcome.
     fn failure<T>(result: Result<T, Error>) -> String {
         match result {
@@ -4375,6 +4382,122 @@ mod tests {
     }
 
     #[test]
+    fn test_function_restrict_tma_stores() {
+        // Only the first store precedes a load of the same parameter. A load of the other parameter does not matter.
+        let (mut function, source, target, index, _) = views();
+        let value = function.full(&[4], ScalarType::F32, 0).unwrap();
+        function.store(source, &[index], value).unwrap();
+        let loaded = function.load(source, &[index]).unwrap();
+        function.store(source, &[index], loaded).unwrap();
+        let loaded = function.load(target, &[index]).unwrap();
+        function.store(target, &[index], loaded).unwrap();
+        assert_eq!(restricted_stores(function), [true, false, false]);
+
+        // The options restrict every ordinary store and keep the lowering of a publication flag.
+        let mut inputs = vec![pointer(ScalarType::F32), pointer(ScalarType::I32)];
+        inputs.push(tile(&[], ScalarType::I32));
+        let (function, arguments) = Function::new(inputs);
+        let mut function = function.with_tma_stores(false);
+        let [output, flags] = [0, 1].map(|parameter| {
+            let view = function.tensor_view(arguments[parameter], &[arguments[2]], &[1]).unwrap();
+            function.partition_view(view, &[1], None).unwrap()
+        });
+        let value = function.full(&[1], ScalarType::F32, 0).unwrap();
+        function.store(output, &[arguments[2]], value).unwrap();
+        function.release(flags, arguments[2]).unwrap();
+        assert_eq!(restricted_stores(function), [true, false]);
+    }
+
+    #[test]
+    fn test_function_restrict_tma_stores_pointers() {
+        // The pointer load reaches the parameter of the first store through an assumption, a broadcast and an offset.
+        let (mut function, arguments) = pointers();
+        let [first, second, extent] = arguments[..] else { unreachable!() };
+        let [output, other] = [first, second].map(|pointer| {
+            let view = function.tensor_view(pointer, &[extent], &[1]).unwrap();
+            function.partition_view(view, &[4], None).unwrap()
+        });
+        let value = function.full(&[4], ScalarType::F32, 0).unwrap();
+        function.store(output, &[extent], value).unwrap();
+        function.store(other, &[extent], value).unwrap();
+
+        let base = function.assume_divisible_by(first, 16).unwrap();
+        let offsets = function.iota(4, ScalarType::I64).unwrap();
+        let elements = function.offset(base, offsets).unwrap();
+        let mask = function.full(&[4], ScalarType::I1, 1).unwrap();
+        let padding = function.scalar(ScalarType::F32, 0).unwrap();
+        let loaded = function.load_pointers(elements, mask, padding).unwrap();
+        function.store(other, &[extent], loaded).unwrap();
+        assert_eq!(restricted_stores(function), [true, false, false]);
+
+        // Atomic updates bypass the cache, and dead code elimination removes a load without uses.
+        let (mut function, arguments) = pointers();
+        let view = function.tensor_view(arguments[0], &[arguments[2]], &[1]).unwrap();
+        let output = function.partition_view(view, &[4], None).unwrap();
+        let value = function.full(&[4], ScalarType::F32, 0).unwrap();
+        function.store(output, &[arguments[2]], value).unwrap();
+        function.reduce_sum(output, &[arguments[2]], value).unwrap();
+        function.load(output, &[arguments[2]]).unwrap();
+        assert_eq!(restricted_stores(function), [false]);
+    }
+
+    #[test]
+    fn test_function_restrict_tma_stores_loop() {
+        // The next iteration loads the first parameter after the store of the current one. The load in the nested loop
+        // also follows a store later in the outer body, while nothing reads the second parameter.
+        for nested in [false, true] {
+            let (mut function, source, target, index, _) = views();
+            let [start, end, step] = [0, 3, 1].map(|bound| function.scalar(ScalarType::I32, bound).unwrap());
+            function.begin(&[tile(&[], ScalarType::I32)]);
+            if nested {
+                function.begin(&[tile(&[], ScalarType::I32)]);
+            }
+            let loaded = function.load(source, &[index]).unwrap();
+            function.store(target, &[index], loaded).unwrap();
+            if nested {
+                function.continue_with(&[]);
+                let body = function.end();
+                function.repeat(start, end, step, &[], body).unwrap();
+            }
+            let value = function.full(&[4], ScalarType::F32, 0).unwrap();
+            function.store(source, &[index], value).unwrap();
+            function.continue_with(&[]);
+            let body = function.end();
+            function.repeat(start, end, step, &[], body).unwrap();
+            assert_eq!(restricted_stores(function), [false, true]);
+        }
+    }
+
+    #[test]
+    fn test_function_restrict_tma_stores_condition() {
+        // A load in the other branch never follows the store, unlike a load after the condition.
+        for after in [false, true] {
+            let (mut function, source, target, index, scalar) = views();
+            let value = function.full(&[4], ScalarType::F32, 0).unwrap();
+            let zero = function.scalar(ScalarType::I32, 0).unwrap();
+            let condition = function.compare(ComparisonDirection::LessThan, scalar, zero, Signedness::Signed).unwrap();
+
+            function.begin(&[]);
+            function.store(source, &[index], value).unwrap();
+            function.yield_with(&[]);
+            let then = function.end();
+
+            function.begin(&[]);
+            let loaded = function.load(source, &[index]).unwrap();
+            function.store(target, &[index], loaded).unwrap();
+            function.yield_with(&[]);
+            let otherwise = function.end();
+
+            function.branch(condition, then, otherwise, &[]).unwrap();
+            if after {
+                let loaded = function.load(source, &[index]).unwrap();
+                function.store(target, &[index], loaded).unwrap();
+            }
+            assert_eq!(restricted_stores(function), if after { vec![true, false, false] } else { vec![false, false] });
+        }
+    }
+
+    #[test]
     fn test_function_order_memory() {
         // Two loads wait on the preceding store without serializing against one another, and the final store waits on
         // both loads.
@@ -4391,7 +4514,8 @@ mod tests {
             indoc! {"
                 %4 = make_token : token
                 %5 = constant <f32: 0.0> : tile<4xf32>
-                %6 = store_view_tko weak %5, %0[%2] token = %4 : \
+                %6 = store_view_tko weak %5, %0[%2] token = %4 \
+                    optimization_hints = #cuda_tile.optimization_hints<default = {allow_tma = false}> : \
                     tile<4xf32>, partition_view<tile=(4), tensor_view<?xf32, strides=[1]>>, tile<i32> -> token
                 %7, %8 = load_view_tko weak %0[%2] token = %6 : \
                     partition_view<tile=(4), tensor_view<?xf32, strides=[1]>>, tile<i32> -> tile<4xf32>, token
@@ -4439,7 +4563,8 @@ mod tests {
                   %15 = reshape %14 : tile<f32> -> tile<1xf32>
                   %16 = broadcast %15 : tile<1xf32> -> tile<4xf32>
                   %17 = addf %11, %16 : tile<4xf32>
-                  %18 = store_view_tko weak %17, %0[%2] token = %13 : \
+                  %18 = store_view_tko weak %17, %0[%2] token = %13 \
+                      optimization_hints = #cuda_tile.optimization_hints<default = {allow_tma = false}> : \
                       tile<4xf32>, partition_view<tile=(4), tensor_view<?xf32, strides=[1]>>, tile<i32> -> token
                   continue %18, %18 : token, token
                 }
@@ -4476,7 +4601,8 @@ mod tests {
             indoc! {"
                 %4 = make_token : token
                 %5 = constant <f32: 0.0> : tile<4xf32>
-                %6 = store_view_tko weak %5, %0[%2] token = %4 : \
+                %6 = store_view_tko weak %5, %0[%2] token = %4 \
+                    optimization_hints = #cuda_tile.optimization_hints<default = {allow_tma = false}> : \
                     tile<4xf32>, partition_view<tile=(4), tensor_view<?xf32, strides=[1]>>, tile<i32> -> token
                 %7 = constant <i32: 0> : tile<i32>
                 %8 = constant <i32: 1> : tile<i32>
@@ -4527,7 +4653,8 @@ mod tests {
                 %6 = constant <i32: 0> : tile<i32>
                 %7 = cmpi less_than %3, %6, signed : tile<i32> -> tile<i1>
                 %9, %10 = if %7 -> (token, token) {
-                  %8 = store_view_tko weak %5, %0[%2] token = %4 : \
+                  %8 = store_view_tko weak %5, %0[%2] token = %4 \
+                      optimization_hints = #cuda_tile.optimization_hints<default = {allow_tma = false}> : \
                       tile<4xf32>, partition_view<tile=(4), tensor_view<?xf32, strides=[1]>>, tile<i32> -> token
                   yield %8, %8 : token, token
                 } else {

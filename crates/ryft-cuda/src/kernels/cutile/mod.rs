@@ -493,7 +493,8 @@ impl Options {
     }
 
     /// Controls whether the assembler may use the Tensor Memory Accelerator (TMA) for stores through partition views.
-    /// The default allows TMA. Disabling it can free shared memory for input tiles when a kernel also copies large
+    /// The default allows TMA except for stores to an array that a later load can read, whose result could otherwise
+    /// miss the stored elements. Disabling it can free shared memory for input tiles when a kernel also copies large
     /// tiles to an output. Loads, multicast stores, pointer stores, atomics and publication flags keep their original
     /// lowering.
     pub fn with_tma_stores(mut self, enabled: bool) -> Self {
