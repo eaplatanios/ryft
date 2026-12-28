@@ -827,7 +827,7 @@ pub(crate) mod tests {
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
-    use indoc::indoc;
+    use indoc::{formatdoc, indoc};
     use libloading::Library;
     use pretty_assertions::assert_eq;
 
@@ -1458,11 +1458,18 @@ pub(crate) mod tests {
     /// Creates a PTX kernel that adds the grid width and optionally uses the last word of a 64 KiB shared memory
     /// allocation. Only the single thread in block zero writes to the output.
     fn test_ptx(shared_memory: bool) -> CudaKernelArtifact {
-        let body = if shared_memory {
-            "st.shared.u32 [scratch+65532], value; ld.shared.u32 value, [scratch+65532];"
-        } else {
-            ""
-        };
+        test_ptx_with_body(
+            if shared_memory {
+                "st.shared.u32 [scratch+65532], value; ld.shared.u32 value, [scratch+65532];"
+            } else {
+                ""
+            },
+            if shared_memory { 65_536 } else { 0 },
+        )
+    }
+
+    /// Creates the kernel of [`test_ptx`] with the statements `body`, which can replace `value`.
+    fn test_ptx_with_body(body: &str, dynamic_shared_memory_bytes: u32) -> CudaKernelArtifact {
         let source = format!(
             indoc! {"
                 .version 8.0
@@ -1493,7 +1500,7 @@ pub(crate) mod tests {
             source.into_bytes(),
             "add_grid_width",
             "compute_80",
-            CudaKernelLaunchDimensions::new([1; 3], [1; 3], if shared_memory { 65_536 } else { 0 }).unwrap(),
+            CudaKernelLaunchDimensions::new([1; 3], [1; 3], dynamic_shared_memory_bytes).unwrap(),
             test_abi(),
         )
         .unwrap()
@@ -2483,6 +2490,42 @@ pub(crate) mod tests {
         assert_eq!(unsafe { launcher.launch(&larger, &context.launch(51)) }, Ok(()));
         assert_eq!(context.read(), 52);
         assert_eq!(launcher.cache_statistics().misses(), 2);
+        assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
+    }
+
+    #[test]
+    fn test_cuda_kernel_launcher_launch_gpu_local_memory() {
+        let Some(context) = TestContext::new() else { return };
+        let mut launcher = CudaKernelLauncher::new(CudaVersion::CUDA_12_0).unwrap();
+
+        // The offsets depend on the launch, so the driver cannot remove the array.
+        let artifact = |bytes: u32| {
+            let body = formatdoc! {"
+                .local .align 8 .b8 depot[{bytes}];
+                .reg .u64 base, stored, loaded;
+                .reg .u32 offset;
+                mov.u64 base, depot;
+                cvt.u64.u32 stored, value;
+                add.u64 stored, stored, base;
+                mov.u32 offset, %nctaid.x;
+                mul.lo.u32 offset, offset, 40;
+                cvt.u64.u32 loaded, offset;
+                add.u64 loaded, loaded, base;
+                st.local.u32 [stored], value;
+                ld.local.u32 value, [loaded];
+            "};
+            test_ptx_with_body(&body, 0)
+        };
+
+        assert_eq!(unsafe { launcher.launch(&artifact(262_144), &context.launch(40)) }, Ok(()));
+        assert_eq!(context.read(), 41);
+
+        // The driver loads this kernel but would reject its launch without naming the resource.
+        assert!(matches!(
+            unsafe { launcher.launch(&artifact(524_296), &context.launch(40)) },
+            Err(Error::InvalidArgument { message, .. })
+                if message.starts_with("CUDA kernel `add_grid_width` requires 524296 bytes of local memory per thread"),
+        ));
         assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
     }
 

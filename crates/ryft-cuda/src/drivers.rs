@@ -18,6 +18,12 @@ use crate::{
     CudaArtifactFormat, CudaComputeCapability, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaVersion, Error, ffi,
 };
 
+/// Maximum local memory of a thread, which holds its stack and spilled registers. CUDA has no device attribute for this
+/// limit, but [documents][limits] the same value for every compute capability.
+///
+/// [limits]: https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html
+const MAXIMUM_LOCAL_MEMORY_BYTES: i32 = 512 * 1024;
+
 /// Failure classification when retiring an idle module and its stream resources in the owning context.
 #[derive(Debug)]
 pub(super) enum CudaUnloadError {
@@ -745,21 +751,33 @@ impl CudaDriverApi for CudaDriver {
             });
 
         let function_result = function_result.and_then(|()| {
-            let mut static_shared_memory_bytes = 0;
+            let attribute = |name: i32| -> Result<i32, Error> {
+                let mut value = 0;
 
-            // SAFETY: `function` is a non-null function handle from `module` and `&mut static_shared_memory_bytes` is a
-            // valid output pointer.
-            self.api.validate_status(
-                unsafe {
-                    self.api.function_get_attribute()(
-                        &mut static_shared_memory_bytes,
-                        ffi::FUNCTION_ATTRIBUTE_SHARED_SIZE_BYTES,
-                        function,
-                    )
-                },
-                "cuFuncGetAttribute",
-            )?;
+                // SAFETY: `function` is a non-null function handle from `module` and `&mut value` is a valid output
+                // pointer.
+                self.api.validate_status(
+                    unsafe { self.api.function_get_attribute()(&mut value, name, function) },
+                    "cuFuncGetAttribute",
+                )?;
 
+                Ok(value)
+            };
+
+            // The driver loads such a kernel, but every launch fails with `CUDA_ERROR_INVALID_VALUE`.
+            let local_memory_bytes = attribute(ffi::FUNCTION_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
+            if local_memory_bytes > MAXIMUM_LOCAL_MEMORY_BYTES {
+                return Err(Error::invalid_argument(format!(
+                    "CUDA kernel `{}` requires {} bytes of local memory per thread, exceeding the {}-byte limit of \
+                     CUDA. For a cuTile kernel, use smaller tiles, `Options::with_pointer_loads` or \
+                     `Options::with_worker_warps(Some(8))`",
+                    artifact.symbol(),
+                    local_memory_bytes,
+                    MAXIMUM_LOCAL_MEMORY_BYTES,
+                )));
+            }
+
+            let static_shared_memory_bytes = attribute(ffi::FUNCTION_ATTRIBUTE_SHARED_SIZE_BYTES)?;
             let mut default_shared_memory_limit = 0;
 
             // SAFETY: `&mut default_shared_memory_limit` is a valid output pointer for `context.device`.
@@ -1463,6 +1481,9 @@ pub(super) mod tests {
         /// Device default, device opt-in, and kernel static shared memory byte counts.
         shared_memory: [i32; 3],
 
+        /// Local memory bytes that the kernel needs per thread.
+        local_memory: i32,
+
         /// Context handles passed to the setter.
         selected_contexts: Vec<usize>,
 
@@ -1546,6 +1567,7 @@ pub(super) mod tests {
                 capture_status: 0,
                 capability: [9, 0],
                 shared_memory: [49_152, 98_304, 1_024],
+                local_memory: 524_288,
                 selected_contexts: Vec::new(),
                 image_length: None,
                 image_address: 0,
@@ -1846,7 +1868,7 @@ pub(super) mod tests {
         result
     }
 
-    /// Returns a kernel's static shared memory requirement.
+    /// Returns a kernel's static shared memory or local memory requirement.
     unsafe extern "C" fn function_get_attribute(value: *mut i32, attribute: i32, function: *mut ffi::CUfunc_st) -> i32 {
         let result = record("cuFuncGetAttribute");
         if STATE.with_borrow(|state| state.live_modules.is_empty()) {
@@ -1854,7 +1876,11 @@ pub(super) mod tests {
         }
         STATE.with_borrow_mut(|state| {
             state.function_attribute_queries.push((attribute, function as usize));
-            unsafe { *value = state.shared_memory[2] };
+            let bytes = match attribute {
+                ffi::FUNCTION_ATTRIBUTE_LOCAL_SIZE_BYTES => state.local_memory,
+                _ => state.shared_memory[2],
+            };
+            unsafe { *value = bytes };
         });
         result
     }
@@ -2427,13 +2453,14 @@ pub(super) mod tests {
         assert_eq!(STATE.with_borrow(|state| state.load_options), (0, 0, 0));
         assert_eq!(STATE.with_borrow(|state| state.function_attributes.clone()), Vec::<(usize, i32, i32)>::new());
         assert_eq!(STATE.with_borrow(|state| state.device_attributes.clone()), [(8, 2), (97, 2)]);
-        assert_eq!(STATE.with_borrow(|state| state.function_attribute_queries.clone()), [(1, 33)]);
+        assert_eq!(STATE.with_borrow(|state| state.function_attribute_queries.clone()), [(3, 33), (1, 33)]);
         assert_eq!(STATE.with_borrow(|state| state.inspected_modules.clone()), [22]);
         assert_eq!(
             STATE.with_borrow(|state| state.calls.clone()),
             [
                 "cuModuleLoadDataEx",
                 "cuModuleGetFunction",
+                "cuFuncGetAttribute",
                 "cuFuncGetAttribute",
                 "cuDeviceGetAttribute",
                 "cuDeviceGetAttribute",
@@ -2583,6 +2610,7 @@ pub(super) mod tests {
         for (failed, results) in [
             ("cuModuleGetFunction", &[701][..]),
             ("cuFuncGetAttribute", &[701]),
+            ("cuFuncGetAttribute", &[0, 701]),
             ("cuDeviceGetAttribute", &[701]),
             ("cuDeviceGetAttribute", &[0, 701]),
             ("cuFuncSetAttribute", &[701]),
@@ -2657,6 +2685,31 @@ pub(super) mod tests {
                 if message
                     == "CUDA kernel `test_kernel` requires 1024 bytes of static shared memory, exceeding the 512-byte \
                         limit on CUDA device 2",
+        ));
+        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
+    }
+
+    #[test]
+    fn test_cuda_driver_load_kernel_excessive_local_memory() {
+        let driver = test_driver();
+        let artifact = test_artifact(Vec::new());
+        STATE.with_borrow_mut(|state| {
+            state.image_length = Some(artifact.bytes().len());
+            state.local_memory = 524_289;
+        });
+
+        let CudaKernelLoadError::NoModule(error) =
+            unsafe { driver.load_kernel(test_kernel().context, &artifact) }.err().unwrap()
+        else {
+            panic!("module was not released")
+        };
+        assert!(matches!(
+            error,
+            Error::InvalidArgument { message, .. }
+                if message
+                    == "CUDA kernel `test_kernel` requires 524289 bytes of local memory per thread, exceeding the \
+                        524288-byte limit of CUDA. For a cuTile kernel, use smaller tiles, \
+                        `Options::with_pointer_loads` or `Options::with_worker_warps(Some(8))`",
         ));
         assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
     }

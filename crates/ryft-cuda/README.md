@@ -732,6 +732,13 @@ with the inputs for shared memory, `Options::with_tma_stores(false)` disables th
 partition stores. Loads and publication flags are unaffected. A kernel that adds to an output in every step can avoid
 the loads with `accumulate`, or keep the sum in a local value and store it once.
 
+CUDA limits each thread to 512 KiB of local memory, which holds the values that do not fit in registers. `tileiras` 13.3
+exceeds this limit without an error for some large tiles (e.g., for `x.load() + sums.broadcast([128, 128], [0])` with
+the row sums of a second 128x128 tile). CUDA rejects every launch of such a kernel, so Ryft returns an error with the
+required size when it first loads the kernel. Use smaller tiles, load one of the arrays with
+`Options::with_pointer_loads`, or request `Options::with_worker_warps(Some(8))`. On a DGX Spark,
+each of them reduced the local memory of these kernels to less than 16 KiB.
+
 With `grid(row = grouped(rows, 2), column = columns)`, consecutive blocks can reuse the right tile across two rows. For
 a kernel whose first two parameters are the left and right matrices, `Options::with_pointer_loads([1])` asks cuTile to
 load the right matrix through element pointers. The left tile remains eligible for a partition load. This gives the

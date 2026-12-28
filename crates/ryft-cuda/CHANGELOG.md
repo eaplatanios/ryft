@@ -82,6 +82,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `tileiras` omits a barrier for some tile shapes (e.g., 8x8, 16x4 and 32x2). Ryft now loads such a tile through a view
   that starts at the tile. In-place updates of small tiles with row or column reductions can take up to 2.6 times as
   long as before.
+- Loading a kernel that needs more than 512 KiB of local memory per thread now returns an error with the required size.
+  Some cuTile kernels with 128x128 tiles and row sums compile to such code, and each launch failed with
+  `CUDA_ERROR_INVALID_VALUE`.
 - Fixed the DGX Spark launch benchmark to keep overlapping views aligned to 16 bytes and apply the graph crossover patch
   with GNU `patch`.
 - Fixed the error for a counted loop whose index selects a tile inside a nested condition or loop.
