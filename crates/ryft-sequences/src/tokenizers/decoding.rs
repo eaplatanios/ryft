@@ -1,12 +1,8 @@
-//! Decode runs of bytes incrementally and track which tokens contribute to each output character.
-
 use std::collections::VecDeque;
 use std::mem::take;
 use std::str::from_utf8;
 
 use crate::AlignmentBuilder;
-
-// TODO(eaplatanios): Review this module.
 
 /// Bytes of tokens that are not decoded yet, together with the positions that align the decoded text with the tokens.
 /// All positions count from the start of the stream.
@@ -31,6 +27,7 @@ pub(super) struct PendingBytes {
 
 impl PendingBytes {
     /// Returns the bytes that have yet to contribute to the text.
+    #[inline]
     pub(super) fn bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -130,8 +127,8 @@ impl PendingBytes {
         self.token_count += 1;
     }
 
-    /// Appends `decoded`, the text of the next `length` bytes, to `text` and adds its origins to `alignment`, if
-    /// present. The caller removes the consumed bytes from the buffer.
+    /// Appends `decoded`, the text of the next `length` bytes, to `text` and adds its origins to `alignment`,
+    /// if present. The caller removes the consumed bytes from the buffer.
     #[inline]
     fn push_text(&mut self, length: usize, decoded: &str, text: &mut String, alignment: Option<&mut AlignmentBuilder>) {
         text.push_str(decoded);
@@ -177,7 +174,9 @@ impl PendingBytes {
             if is_boundary {
                 alignment.add_boundary(token + 1, text_start + text_end);
             }
+
             self.tokens.pop_front();
+
             token_start = end;
         }
     }

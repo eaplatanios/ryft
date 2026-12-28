@@ -1,5 +1,3 @@
-//! Normalize text to NFC and trace the normalized bytes back to the original text.
-
 use std::borrow::Cow;
 use std::iter::once;
 use std::ops::Range;
@@ -7,8 +5,6 @@ use std::sync::LazyLock;
 
 use unicode_normalization::char::{canonical_combining_class, decompose_canonical};
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
-
-// TODO(eaplatanios): Review this module.
 
 /// Normalized form of an original text, which knows the original bytes that each normalized byte comes from.
 ///
@@ -131,6 +127,7 @@ impl<'o> NormalizedText<'o> {
             Some(replacement) => replacement.original.end + position - replacement.normalized.end,
             None => position,
         };
+
         start..start + 1
     }
 }

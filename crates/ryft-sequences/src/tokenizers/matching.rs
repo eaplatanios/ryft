@@ -1,6 +1,3 @@
-//! Find literal tokens and regular expression matches. During streaming, leave any suffix whose matches can still
-//! change for the next chunk.
-
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -31,8 +28,8 @@ pub(super) struct LiteralTokenMatcher {
 }
 
 impl LiteralTokenMatcher {
-    /// Creates a [`LiteralTokenMatcher`] for the token strings in `contents`, or returns [`None`] for an empty list. If
-    /// construction fails, `path` identifies the field of the serialized tokenizer that supplied the strings.
+    /// Creates a [`LiteralTokenMatcher`] for the token strings in `contents`, or returns [`None`] for an empty list.
+    /// If construction fails, `path` identifies the field of the serialized tokenizer that supplied the strings.
     pub(super) fn new(contents: &[impl AsRef<str>], path: &str) -> Result<Option<Self>, TokenizerError> {
         Self::from_strings(contents).map_err(|error| TokenizerError::Serialization {
             message: format!("failed to build the literal token matcher for `{path}`: {error}"),
@@ -51,6 +48,7 @@ impl LiteralTokenMatcher {
 
         let mut contents = contents.iter().map(|content| content.as_ref().to_string()).collect::<Vec<_>>();
         contents.sort_unstable();
+
         Ok(Some(Self { matcher, contents, maximum_length }))
     }
 
@@ -69,11 +67,14 @@ impl LiteralTokenMatcher {
             if found.start >= end {
                 break;
             }
+
             if found.end > end {
                 end = self.unsettled_start(text, found.end);
             }
+
             matches.push(found);
         }
+
         (matches, end)
     }
 
@@ -94,7 +95,7 @@ impl LiteralTokenMatcher {
     }
 }
 
-/// Regular expression that splits text into the pieces that BPE encodes independently.
+/// Regular expression that splits text into the pieces that Byte Pair Encoding (BPE) encodes independently.
 #[derive(Clone, Debug)]
 pub(super) struct SplitPattern {
     /// Regular expression that matches the pieces.
@@ -103,8 +104,8 @@ pub(super) struct SplitPattern {
     /// Whether complete inputs can use the native Tekken splitter. Mistral 5 uses a different digit rule.
     tekken: bool,
 
-    /// Regular expression that matches from any position where `pattern` can read up to the end of the text, or
-    /// [`None`] if Ryft cannot derive it from `pattern`.
+    /// Regular expression that matches from any position where `pattern` can read up to the end of the text,
+    /// or [`None`] if Ryft cannot derive it from `pattern`.
     unsettled_pattern: Option<Regex>,
 }
 
@@ -120,9 +121,9 @@ impl SplitPattern {
         Ok(Self { pattern: Regex::new(pattern)?, tekken: pattern == TEKKEN, unsettled_pattern })
     }
 
-    /// Returns the ranges of the matches in `text` from left to right and the position up to which they are final. If
-    /// `finish` is `true`, no more text follows, and this position is the end of `text`. Otherwise, later text can
-    /// affect whether and how the pattern matches from this position, but it cannot change anything earlier.
+    /// Returns the ranges of the matches in `text` from left to right and the position up to which they are final.
+    /// If `finish` is `true`, no more text follows, and this position is the end of `text`. Otherwise, later text
+    /// can affect whether and how the pattern matches from this position, but it cannot change anything earlier.
     pub(super) fn find_matches(&self, text: &str, finish: bool) -> Result<(Vec<Range<usize>>, usize), RegexError> {
         if self.tekken && finish && can_split_natively(text) {
             return Ok((tekken_matches(text), text.len()));
@@ -140,14 +141,18 @@ impl SplitPattern {
                     break;
                 }
             };
+
             if found.start >= end {
                 break;
             }
+
             if found.end > end {
                 end = self.unsettled_start(text, found.end);
             }
+
             matches.push(found);
         }
+
         Ok((matches, end))
     }
 
@@ -183,8 +188,10 @@ impl SplitPattern {
             ),
             Expr::Concat(children) => Expr::Concat(children.iter().map(Self::read_past_end).collect::<Option<_>>()?),
             Expr::Alt(children) => Expr::Alt(children.iter().map(Self::read_past_end).collect::<Option<_>>()?),
-            // Keep the group around an empty expression, or its quantifier would apply to the previous expression.
-            Expr::Group(child) => Expr::Group(Arc::new(Self::read_past_end(child)?)),
+            Expr::Group(child) => {
+                // Keep the group around an empty expression, or its quantifier would apply to the previous expression.
+                Expr::Group(Arc::new(Self::read_past_end(child)?))
+            }
             Expr::AtomicGroup(child) => Expr::Group(Arc::new(Self::read_past_end(child)?)),
             Expr::Repeat { child, lo, hi, greedy } => {
                 Expr::Repeat { child: Box::new(Self::read_past_end(child)?), lo: *lo, hi: *hi, greedy: *greedy }
@@ -204,6 +211,7 @@ impl SplitPattern {
 /// leaving room for the fixed number of branches in the other alternatives and the lookahead.
 pub(super) fn can_split_natively(mut text: &str) -> bool {
     const LIMIT: usize = 500_000;
+
     if text.len() > u32::MAX as usize {
         return false;
     }
@@ -215,8 +223,10 @@ pub(super) fn can_split_natively(mut text: &str) -> bool {
         if end == 0 {
             return false;
         }
+
         text = &text[end..];
     }
+
     true
 }
 
