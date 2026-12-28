@@ -6,6 +6,8 @@
 //! elements in it. An empty range `p..p` is a _point_ that labels the boundary before the element at position `p`,
 //! or the end of the sequence. Entries can nest, overlap, coincide or leave gaps.
 //!
+//! Use [`AnnotatedText`] to label a text while you write it, instead of computing the ranges yourself.
+//!
 //! # Example
 //!
 //! The text `football` consists of 8 bytes. In the following example, one label covers the word, two cover its halves
@@ -69,7 +71,7 @@ use std::slice::from_ref;
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
-use crate::{Alignment, Projection};
+use crate::{Alignment, Bytes, Projection};
 
 /// Error produced when constructing, querying or projecting [`Annotations`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
@@ -88,7 +90,7 @@ pub enum AnnotationError {
 }
 
 /// Labels of type `A` on spans and points of a sequence. `Unit` says what the positions of the sequence count
-/// (e.g., [`Bytes`](crate::Bytes)).
+/// (e.g., [`Bytes`]).
 ///
 /// Each entry pairs a range of positions with its label. The collection orders its entries by start, then by end and
 /// then by insertion, and every query returns them in that order with their original ranges. Queries take time
@@ -263,6 +265,136 @@ impl<'o, Unit, A> ProjectedAnnotations<'o, Unit, A> {
     }
 }
 
+/// Identifier of an annotation in the [`AnnotatedText`] that returned it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AnnotationId(usize);
+
+/// Text that a renderer writes from start to end, with labels of type `A` on parts of it.
+///
+/// [`Self::annotate`] starts an annotation at the current end of the text. After writing the text that belongs to it,
+/// call [`Self::extend`] to move its end to the new end of the text. Annotations can nest, and none of them ever starts
+/// or ends inside a character. An annotation that is never extended stays empty and marks a point, such as the place of
+/// an action that the text leaves out.
+///
+/// To start from existing text, convert a [`str`] or a [`String`], which gives a text without annotations. Use a
+/// [`SplitEncoder`](crate::SplitEncoder) to encode the text such that no token crosses the start or the end of the
+/// annotations that you select.
+///
+/// # Example
+///
+/// In the following example, a turn contains a reply and a call that the text leaves out:
+///
+/// ```rust
+/// # use ryft_sequences::AnnotatedText;
+/// //                0 1 2 3 4 5 6 7
+/// // Text:          |b|o|t|:|h|i|.|
+/// // Turn:          |             |
+/// // Reply:                 |   |
+/// // Omitted call:              ^
+/// let mut text = AnnotatedText::new();
+/// let turn = text.annotate("turn");
+/// text.push_str("bot:");
+///
+/// let reply = text.annotate("reply");
+/// text.push_str("hi");
+/// text.extend(reply);
+/// text.annotate("omitted call");
+///
+/// // The turn also covers the period, which comes after everything else in it.
+/// text.push_str(".");
+/// text.extend(turn);
+///
+/// assert_eq!(text.text(), "bot:hi.");
+/// assert_eq!(text.annotations().entries(), [(0..7, &"turn"), (4..6, &"reply"), (6..6, &"omitted call")]);
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnnotatedText<A> {
+    /// Text written so far.
+    text: String,
+
+    /// Annotations with the ranges of bytes that they cover, in the order in which they were added. The value of an
+    /// [`AnnotationId`] is an index into this vector.
+    annotations: Vec<(Range<usize>, A)>,
+}
+
+impl<A> AnnotatedText<A> {
+    /// Creates an empty [`AnnotatedText`].
+    #[inline]
+    pub fn new() -> Self {
+        Self::from(String::new())
+    }
+
+    /// Returns the text without its annotations.
+    #[inline]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Returns the annotations of the bytes of the text. Each call sorts them, so keep the result to query it
+    /// repeatedly.
+    pub fn annotations(&self) -> Annotations<Bytes, &A> {
+        let entries = self.annotations.iter().map(|(range, annotation)| (range.clone(), annotation));
+        Annotations { extent: self.text.len(), entries: IntervalIndex::new(entries.collect()), marker: PhantomData }
+    }
+
+    /// Adds `text` at the end. This does not change any annotation.
+    #[inline]
+    pub fn push_str(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    /// Adds `other` at the end, along with its annotations. The identifiers that `other` returned are not valid for
+    /// this text, so extend the annotations of `other` before this call.
+    pub fn append(&mut self, other: Self) {
+        let offset = self.text.len();
+        self.text.push_str(&other.text);
+        let annotations = other.annotations.into_iter();
+        self.annotations
+            .extend(annotations.map(|(range, annotation)| (range.start + offset..range.end + offset, annotation)));
+    }
+
+    /// Starts an annotation at the current end of the text. It stays empty until [`Self::extend`] moves its end.
+    pub fn annotate(&mut self, annotation: A) -> AnnotationId {
+        let id = AnnotationId(self.annotations.len());
+        self.annotations.push((self.text.len()..self.text.len(), annotation));
+        id
+    }
+
+    /// Moves the end of the annotation `id` to the current end of the text. A later call can extend the same annotation
+    /// again, which then also covers everything that was written in between.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this text has no annotation `id`. This only happens if the identifier comes from another text. This
+    /// function cannot detect such an identifier if this text has as many annotations itself, so only pass identifiers
+    /// that this text returned.
+    #[inline]
+    pub fn extend(&mut self, id: AnnotationId) {
+        self.annotations[id.0].0.end = self.text.len();
+    }
+}
+
+impl<A> Default for AnnotatedText<A> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<A> From<&str> for AnnotatedText<A> {
+    #[inline]
+    fn from(text: &str) -> Self {
+        Self::from(text.to_string())
+    }
+}
+
+impl<A> From<String> for AnnotatedText<A> {
+    #[inline]
+    fn from(text: String) -> Self {
+        Self { text, annotations: Vec::new() }
+    }
+}
+
 /// Values on ranges of positions, ordered by start, end and insertion, with an index for overlap queries.
 ///
 /// The entries form a balanced binary tree. The middle entry of a slice is the root of its tree, and the entries before
@@ -356,7 +488,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::{from_value, json, to_value};
 
-    use crate::{AlignmentBuilder, Bytes, Tokens};
+    use crate::{AlignmentBuilder, Tokens};
 
     use super::*;
 
@@ -631,6 +763,106 @@ mod tests {
             let expected = indexed.entries().iter().filter(|(range, _)| *range == (boundary..boundary));
             assert_eq!(indexed.points_at(boundary).unwrap().collect::<Vec<_>>(), expected.collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn test_annotated_text_new() {
+        let text = AnnotatedText::<&str>::new();
+        assert_eq!(text.text(), "");
+        assert_eq!(text.annotations(), Annotations::new(0, []).unwrap());
+        assert_eq!(text, AnnotatedText::default());
+    }
+
+    #[test]
+    fn test_annotated_text_text() {
+        let mut text = AnnotatedText::from("foot");
+        text.annotate("point");
+        assert_eq!(text.text(), "foot");
+    }
+
+    #[test]
+    fn test_annotated_text_annotations() {
+        // The annotations are in the order of their ranges, and not in the order in which the text received them.
+        let mut text = AnnotatedText::new();
+        let word = text.annotate("word");
+        let prefix = text.annotate("prefix");
+        text.push_str("foot");
+        text.extend(prefix);
+        text.annotate("middle");
+        text.push_str("ball");
+        text.extend(word);
+        let expected = [(0..4, &"prefix"), (0..8, &"word"), (4..4, &"middle")];
+        assert_eq!(text.annotations(), Annotations::new(8, expected).unwrap());
+    }
+
+    #[test]
+    fn test_annotated_text_push_str() {
+        let mut text = AnnotatedText::from("foot");
+        text.annotate("point");
+        text.push_str("ball");
+        assert_eq!(text.text(), "football");
+        assert_eq!(text.annotations().entries(), [(4..4, &"point")]);
+    }
+
+    #[test]
+    fn test_annotated_text_append() {
+        let mut other = AnnotatedText::new();
+        let suffix = other.annotate("suffix");
+        other.push_str("ball");
+        other.extend(suffix);
+        other.annotate("end");
+
+        // The annotations of both texts stay separate, and the ones of this text can still grow.
+        let mut text = AnnotatedText::new();
+        let word = text.annotate("word");
+        text.push_str("foot");
+        text.append(other);
+        text.extend(word);
+        let start = text.annotate("start");
+        text.push_str("!");
+        text.extend(start);
+        assert_eq!(text.text(), "football!");
+        assert_eq!(
+            text.annotations().entries(),
+            [(0..8, &"word"), (4..8, &"suffix"), (8..8, &"end"), (8..9, &"start")],
+        );
+    }
+
+    #[test]
+    fn test_annotated_text_annotate() {
+        // Annotations at the same place stay separate, even if they are equal.
+        let mut text = AnnotatedText::from("é");
+        assert_ne!(text.annotate("point"), text.annotate("point"));
+        assert_eq!(text.annotations().entries(), [(2..2, &"point"), (2..2, &"point")]);
+    }
+
+    #[test]
+    fn test_annotated_text_extend() {
+        let mut text = AnnotatedText::new();
+        let action = text.annotate("action");
+        text.push_str("foot");
+        text.extend(action);
+        text.push_str("ball");
+        assert_eq!(text.annotations().entries(), [(0..4, &"action")]);
+
+        // The annotation also covers the text since the last call.
+        text.push_str("!");
+        text.extend(action);
+        assert_eq!(text.annotations().entries(), [(0..9, &"action")]);
+    }
+
+    #[test]
+    #[should_panic(expected = "index out of bounds")]
+    fn test_annotated_text_extend_unknown_annotation() {
+        let id = AnnotatedText::new().annotate("action");
+        AnnotatedText::<&str>::new().extend(id);
+    }
+
+    #[test]
+    fn test_annotated_text_from() {
+        let text = AnnotatedText::<&str>::from("foot");
+        assert_eq!(text, AnnotatedText { text: "foot".to_string(), annotations: Vec::new() });
+        assert_eq!(text, AnnotatedText::from("foot".to_string()));
     }
 
     #[test]

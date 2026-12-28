@@ -644,7 +644,7 @@ impl BlockMapping {
     }
 
     /// Evaluates this mapping at the concrete grid `coordinates` for an array with `array_shape`.
-    fn evaluate_window(
+    pub(crate) fn evaluate_window(
         &self,
         coordinates: &[usize],
         array_shape: &[usize],
@@ -2005,7 +2005,7 @@ struct PendingCopy {
 
 /// How to check one parameter's windows over a static grid.
 #[derive(Copy, Clone)]
-enum WindowQualification {
+pub(crate) enum WindowQualification {
     /// A separable or mixed-radix tiling uses each grid axis at most once, so unequal windows are disjoint.
     Tiled(WindowOrder),
 
@@ -2019,7 +2019,7 @@ enum WindowQualification {
 impl WindowQualification {
     /// Chooses how to check the windows of `declaration` on the static `grid`. Only non-atomic mutations require a
     /// proof that overlapping windows execute in order.
-    fn new(grid: &Grid, declaration: &KernelParameter, non_atomic_mutable: bool) -> Self {
+    pub(crate) fn new(grid: &Grid, declaration: &KernelParameter, non_atomic_mutable: bool) -> Self {
         let mapping = declaration.mapping();
 
         if declaration.access() == KernelParameterAccess::ReadOnly {
@@ -2074,7 +2074,7 @@ impl WindowQualification {
     /// parameter has such a *carry axis* when its separable tiling leaves exactly one varying grid axis unused and that
     /// axis is sequential. In all other cases, returns [`None`]. With the other grid coordinates fixed, the step at
     /// coordinate zero must initialize the window. Each later step can then read the values left by the preceding step.
-    fn carry_axis(self, access: KernelParameterAccess) -> Option<usize> {
+    pub(crate) fn carry_axis(self, access: KernelParameterAccess) -> Option<usize> {
         match (self, access) {
             (Self::Tiled(WindowOrder::Sequential(axis)), KernelParameterAccess::WriteOnly) => Some(axis),
             _ => None,
@@ -2084,7 +2084,7 @@ impl WindowQualification {
 
 /// Ordering of grid points whose windows the mapping does not prove disjoint.
 #[derive(Copy, Clone)]
-enum WindowOrder {
+pub(crate) enum WindowOrder {
     /// Every varying grid axis separates windows.
     Disjoint,
 
@@ -9346,6 +9346,41 @@ mod tests {
 
         first.intersect(&InitializedRanges::default());
         assert!(first.ranges.is_empty());
+    }
+
+    #[test]
+    fn test_window_qualification_carry_axis() {
+        let window = |boundary: BoundaryPolicy, starts| ParameterWindow::ElementStarts {
+            block_shape: vec![2],
+            boundary,
+            starts: vec![starts],
+        };
+        let step = MappingExpression::GridCoordinate(0) * MappingExpression::Constant(2);
+        let tiled = window(BoundaryPolicy::InBounds, step.clone());
+        let shifted = window(BoundaryPolicy::Masked, step + MappingExpression::Constant(2));
+        let whole = ParameterWindow::WholeArray;
+
+        // The shifted windows do not depend on the second axis either, but they are no tiling.
+        let [parallel, sequential] = [GridAxis::parallel(2), GridAxis::sequential(2)];
+        for (axes, window, expected) in [
+            (vec![sequential.clone()], whole.clone(), Some(0)),
+            (vec![GridAxis::sequential(1)], whole.clone(), None),
+            (vec![parallel.clone()], whole.clone(), None),
+            (vec![sequential.clone(), sequential.clone()], whole, None),
+            (vec![sequential.clone()], tiled.clone(), None),
+            (vec![parallel.clone(), sequential.clone()], tiled, Some(1)),
+            (vec![parallel, sequential], shifted, None),
+        ] {
+            let grid = Grid::new(axes).unwrap();
+            for (access, expected) in
+                [(KernelParameterAccess::WriteOnly, expected), (KernelParameterAccess::ReadWrite, None)]
+            {
+                let parameters = vec![(ArrayType::new_static(DataType::I32, [4]), access, window.clone())];
+                let call = KernelCallOperation::from_windows(grid.clone(), parameters, vec![]).unwrap();
+                let qualification = WindowQualification::new(&grid, &call.parameters()[0], true);
+                assert_eq!(qualification.carry_axis(access), expected);
+            }
+        }
     }
 
     #[test]

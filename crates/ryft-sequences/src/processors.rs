@@ -6,9 +6,9 @@
 //! output to the original input. A [`StreamingProcessor`] transforms a sequence as its chunks arrive.
 //!
 //! The type parameters of an alignment name what the positions on each side count. This crate defines
-//! [`Bytes`](crate::Bytes) and [`Tokens`](crate::Tokens). An application adds a type for its own values, such as
-//! `Words` in the following example. Derive [`Clone`] and [`Debug`] for that type if you need them for the values
-//! that refer to it.
+//! [`Bytes`](crate::Bytes), [`Tokens`](crate::Tokens), [`Messages`](crate::Messages), and [`Nodes`](crate::Nodes). An
+//! application adds a type for its own values, such as `Words` in the following example. Derive [`Clone`] and [`Debug`]
+//! for that type if you need them for the values that refer to it.
 //!
 //! # Tracing an Output to Its Input
 //!

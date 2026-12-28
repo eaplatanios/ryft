@@ -37,9 +37,9 @@ Its three main modules are:
 The crate also defines `Processor`, a transformation that can return its output with an `Alignment` between the
 positions of the output and the input. `Processor::then` joins several transformations, such as your own text formatting
 and normalization followed by a tokenizer. The result of `process_with_alignment` tells you which of your values each
-token came from. `Annotations` attaches labels to parts of a sequence and finds the corresponding parts of the output. A
-`StreamingProcessor` transforms a sequence as its chunks arrive. The [API documentation](https://docs.rs/ryft-sequences)
-has examples.
+token came from. `Annotations` attaches labels to parts of a sequence and finds the corresponding parts of the output.
+`AnnotatedText` labels the parts of a text while you write it. A `StreamingProcessor` transforms a sequence as its
+chunks arrive. The [API documentation](https://docs.rs/ryft-sequences) has examples.
 
 The crate runs on the host and depends on no other Ryft crate. Add it on its own with `cargo add ryft-sequences` and
 import its types from `ryft_sequences`, or enable the `sequences` feature of `ryft` and import the same types from
@@ -62,6 +62,10 @@ example, `[a-z]+` splits `ab-cd` into `ab` and `cd`. The second piece still star
 `Tokenizer::encode` takes a `SpecialTokenEncoding` argument. Pass `SpecialTokenEncoding::Literal` for user input so that
 a string spelling a special token stays ordinary text. Pass `SpecialTokenEncoding::Parse` to recognize special tokens in
 trusted text.
+
+Some models do not flag all the markers of their chat format as special tokens, so `SpecialTokenEncoding::Literal`
+still recognizes `<think>`, for example. Use `HuggingFaceTokenizer::with_special_tokens` to flag them after loading. The
+renderers for these models require it, and their modules have the list (e.g., `renderers::glm_5_2::SPECIAL_TOKENS`).
 
 Encoding never adds tokens that the text does not contain. If a model expects a token at the start of its input, insert
 it before the tokens of the text. `HuggingFaceTokenizer::start_token` returns the one that a `tokenizer.json` names in
@@ -138,14 +142,15 @@ when skipping special tokens, because none of these identifiers is special. Remo
 Use `HuggingFaceTokenizer::from_file` for a `tokenizer.json` with a byte level alphabet or Unicode characters with
 byte fallback. The Hugging Face [`tokenizers` crate](https://crates.io/crates/tokenizers) encodes ordinary text. Ryft
 preserves the identifiers in the file, including gaps, and handles added tokens and streams. Load a tokenizer once and
-reuse it across inputs to share its vocabulary, merge tables and encoding cache.
+reuse it across inputs to share its vocabulary, merge tables and encoding cache. Some files (e.g., those of Qwen 3)
+normalize text to [NFC](https://unicode.org/reports/tr15/), so decoding returns `é` as one character even if the input
+spelled it as `e` and a combining accent. Alignments still refer to the bytes of the input.
 
 Use `TekkenTokenizer::from_file` for a `tekken.json` that assigns a rank to each ordinary byte string. Both loaders
 return `TokenizerError::Serialization` if the file is malformed or requires an unsupported feature, such as dropout in
 a `tokenizer.json`.
 
-If `T` implements `Tokenizer`, so do `&T`, `Box<T>`, `Rc<T>` and `Arc<T>`. Use `Rc<T>` to share a tokenizer on one
-thread or `Arc<T>` to share a thread-safe tokenizer across threads.
+If `T` implements `Tokenizer`, so do `&T`, `Box<T>` and `Arc<T>`. Use `Arc<T>` to share a tokenizer across threads.
 
 ### Looking Up Tokens
 
@@ -201,6 +206,12 @@ Use `encode` and `decode` when you do not need the alignment, since recording it
 Use `Tokenizer::encoding_processor` and `Tokenizer::decoding_processor` to combine these steps with other processors.
 Both return a `Processor`. The encoder and the decoder of a stream do not record an alignment.
 
+A token can merge the end of one part of a text with the start of the next one. If you need separate tokens for each
+part, write the text and the labels of its parts to an `AnnotatedText` and encode it with a `SplitEncoder`. The encoder
+splits the text at the start and the end of the labels that you select and encodes each piece on its own. A label can
+also be empty to mark where your application left something out. It then keeps its place between two tokens. The
+[`SplitEncoder` documentation][split-encoder] has an example that follows labels from the text to the tokens.
+
 ## Rendering a Conversation
 
 In the `renderers` module, a `Conversation` holds `Message`s, the `Tool`s that the model may call and an optional
@@ -210,9 +221,36 @@ text in the format.
 | Renderer                 | Format                                                              |
 | ------------------------ | ------------------------------------------------------------------- |
 | `Gemma4Renderer`         | Instruction-tuned Gemma 4, with a `Gemma4Template` for each release |
+| `Glm5_2Renderer`         | GLM 5.2                                                             |
 | `Inkling2Renderer`       | Inkling 2                                                           |
+| `KimiK2_6Renderer`       | Kimi K2.6                                                           |
 | `Mistral5Renderer`       | Mistral 5                                                           |
 | `MuseGlimmer1_5Renderer` | Muse Glimmer 1.5                                                    |
+
+A `Message` is a list of `MessagePart`s, which are text or media, commentary, reasoning, tool calls and tool results.
+`Message::text` creates a message with a single text, and functions such as `Message::with_reasoning` and
+`Message::with_tool_call` append one part each. The parts keep the order in which you append them:
+
+```rust
+use ryft::sequences::{JsonValue, Message, RendererError, Role, ToolCall, ToolResult};
+
+fn main() -> Result<(), RendererError> {
+    let call = ToolCall::new("weather", JsonValue::parse(r#"{"city": "Paris"}"#)?)?.with_id("call_1");
+    let messages = [
+        Message::text(Role::User, "Do I need an umbrella in Paris?"),
+        Message::new(Role::Assistant).with_reasoning("The weather decides that.").with_tool_call(call),
+        Message::new(Role::Tool).with_tool_result(ToolResult::new("Rain").with_call_id("call_1")),
+        Message::text(Role::Assistant, "Yes."),
+    ];
+    assert_eq!(messages[1].parts().len(), 2);
+
+    Ok(())
+}
+```
+
+A format cannot represent every part in every order. For example, only Muse Glimmer 1.5 has commentary, and only another
+tool call can follow a tool call in GLM 5.2, Kimi K2.6 and Mistral 5. A renderer returns an error for a message that its
+format cannot represent. The [`renderers` documentation][message-parts] has a table of what each format accepts.
 
 Use `JsonValue::parse` for tool arguments and parameter schemas. It preserves the key order and the distinction between
 integers and floats that affect how the template spells JSON. Pass the values to `ToolCall::new` and
@@ -224,23 +262,30 @@ integers and floats that affect how the template spells JSON. Pass the values to
   that marks the tokens of the assistant messages, and the ranges of the placeholder tokens that the features of images,
   audio and video replace.
 - `Renderer::render_prompt` returns the context for sampling the next response, including the generation prefix of the
-  format, if it has one.
+  format, if it has one. To choose how the response starts, end the conversation with an assistant message that has the
+  first parts of the response and `Message::with_is_complete(false)`. If the last part is text, commentary or reasoning,
+  the model continues it in the middle. To resume a response after a token limit, give such a message the tokens so far
+  with `Message::with_sampled_tokens`. The [`renderers` documentation][sampled-tokens] has an example.
 - `Renderer::stop_tokens` returns the tokens that end a response.
-- `Renderer::parse` turns a response into an assistant `Message` with reasoning, text and tool calls.
-  `Renderer::parse_with_regions` also labels the sampled tokens of each of these parts. For Gemma 4,
-  `Gemma4Renderer::parse_response` and `Gemma4Renderer::parse_response_with_regions` also take the prompt so they can
-  detect a thought left unfinished after tool results.
+- `Renderer::parse` turns a response into an assistant `Message` with its parts in the order in which the model sampled
+  them. `Renderer::parse_with_regions` also labels the sampled tokens of each part.
+- `Renderer::response_parser` returns a `ResponseParser` for the response to a given prompt. It takes tokens as the
+  model samples them and returns `ResponseEvent`s, such as the next piece of text or a finished tool call. The last
+  event has the message. If the prompt continues a message or opens a thought, which GLM 5.2 and Kimi K2.6 do by default
+  and Gemma 4 does after tool results, also use it for a complete response, with `ResponseParser::parse`. The
+  [`responses` documentation][responses] describes the events.
 
 ### Renderer Example
 
 This example defines a small `tokenizer.json` in memory. Its vocabulary has the special tokens of Mistral 5, one token
 for each character that the example uses, with `Ġ` as the byte level space, and the merged token `hi`. The example
-renders a prompt, parses the response that a model sampled from it and renders the next prompt.
+renders a prompt, parses the response that a model sampled from it, both at once and as a stream, and renders the next
+prompt.
 
 ```rust
 use ryft::sequences::{
-    ContentPart, Conversation, HuggingFaceTokenizer, Message, Mistral5Renderer, Renderer, Role, SpecialTokenDecoding,
-    Tokenizer,
+    Conversation, HuggingFaceTokenizer, Message, Mistral5Renderer, Renderer, ResponseEvent, Role, SpecialTokenDecoding,
+    StreamingProcessor, Tokenizer,
 };
 
 const DEFINITION: &str = r#"{
@@ -286,7 +331,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A model samples `h`, `i`, ` `, `t`, `h`, `e`, `r`, `e` and `</s>` from the prompt.
     let sampled = vec![11, 12, 5, 17, 11, 8, 15, 8, 20];
     let response = renderer.parse(&sampled)?;
-    assert_eq!(response.content(), &[ContentPart::Text("hi there".to_string())]);
+    assert_eq!(response, Message::text(Role::Assistant, "hi there"));
+
+    // An application can also show the text while the model is sampling.
+    let mut parser = renderer.response_parser(&prompt)?;
+    let mut text = String::new();
+    for token in &sampled {
+        for event in parser.process(&[*token])? {
+            match event {
+                ResponseEvent::Delta { text: delta, .. } => text.push_str(&delta),
+                ResponseEvent::End { message } => assert_eq!(message, response),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(text, "hi there");
 
     // The next prompt starts with the first prompt and the sampled tokens.
     let next_conversation = conversation
@@ -309,7 +368,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The first prompt is the 34 tokens of `<s>`, the model settings block and the user message. Mistral 5 has no generation
 prefix, so the model samples its response right after `[/INST]`. The response has nine tokens, which `Renderer::parse`
-reads as the text `hi there` up to the stop token `</s>`.
+reads as the text `hi there` up to the stop token `</s>`. The `ResponseParser` returns one letter or space after each
+token, and the same message after `</s>`. If sampling stops without a stop token, call `finish` to get the message so
+far.
 
 `Message::with_sampled_tokens` keeps those nine tokens with the parsed message. The next prompt then holds them at
 positions 34 to 42, where the first prompt ended, and `RenderedConversation::sampled_spans` reports that range. The user
@@ -340,14 +401,15 @@ every sampled response and give every tool result a non-empty name.
   Use the ranges to line up per-token values from sampling, such as log probabilities, with the rendered tokens.
 - Keep the parsed message when possible. Gemma 4 uses its tool calls to name subsequent results. You can also retain
   a malformed response for training by attaching the sampled tokens to `Message::new(Role::Assistant)`.
-- Authored assistant messages can render differently as the conversation grows. For example, Gemma 4 drops reasoning
-  before the last user message. Inkling 2 and Muse Glimmer 1.5 search the whole conversation for the names of unnamed
-  tool results, so reusing a call identifier can change a previous result.
+- Authored assistant messages can render differently as the conversation grows. For example, Gemma 4 and GLM 5.2 drop
+  reasoning before the last user message, and Kimi K2.6 drops it up to the last assistant message without tool calls.
+  Inkling 2 and Muse Glimmer 1.5 search the whole conversation for the names of unnamed tool results, so reusing a call
+  identifier can change a previous result.
 - If sampling stops early, the renderer still preserves the sampled tokens. When another message follows, the renderer
   supplies the missing terminators as context. Neither a prompt nor another sampled response can follow unfinished
   tokens directly. Muse Glimmer 1.5 permits both after `<|eom|>` because the model continues its turn after that marker.
 - Rendering rejects empty samples, identifiers outside the vocabulary, tokens after a stop token and messages after
-  sampled tokens that end the conversation (e.g., `<eos>` in Gemma 4).
+  sampled tokens that end the conversation (e.g., `<eos>` in Gemma 4 and `<|endoftext|>` in GLM 5.2).
 
 The documentation of each renderer describes where its format puts sampled tokens.
 
@@ -359,8 +421,8 @@ The documentation of each renderer describes where its format puts sampled token
 - `AnnotatedConversation::rendered` is the conversation that `render` or `render_prompt` returns.
 - `AnnotatedConversation::turns` gives the tokens and the messages of each turn, including the delimiters that the
   format adds.
-- `AnnotatedConversation::regions` labels the tokens of each reasoning text, content part, tool call, tool result,
-  tool declaration, setting and generation prefix.
+- `AnnotatedConversation::regions` labels the tokens of each message part, tool declaration, setting and generation
+  prefix.
 - `Alignment::sources` finds the messages that a token comes from and `Alignment::targets` finds the tokens that come
   from a message. Special tokens and other text that the format adds come from none.
 
@@ -463,10 +525,6 @@ for example.
 [`ryft-models`][ryft-models] pack rendered conversations into batches and weight the loss with that mask, as its
 [scoring example][scoring-example] shows.
 
-[ryft-models]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-models/README.md
-[scoring-example]:
-  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-models/README.md#scoring-a-document-with-gemma-4
-
 ## Joining Sequences With a Common Start
 
 You may want to train a model on several responses to the same prompt, or on conversations that branch off from one
@@ -558,6 +616,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 The tree has one copy of a node for each path that leads to it, so its size can grow exponentially with the number of
 times that branches join again. Remove branches that you do not need with `filter` first. It also removes everything
 that only the removed nodes lead to.
+
+In this example each node has the same tokens on every path. In a chat format, the tokens can also depend on the nodes
+before it, such as a header that only appears where the speaker changes. In that case, implement a `Processor` that
+turns a whole path into tokens, run it on each of the `graph.paths()` and pass its output to `Tree::insert_path`. This
+function finds the node that each token comes from, cuts the tokens where that node changes and joins equal starts.
+If the paths share a long context, insert it once and add the rest of each path below it.
+The [`trees` documentation][trees-module] has an example.
+
+[split-encoder]: https://docs.rs/ryft-sequences/latest/ryft_sequences/struct.SplitEncoder.html
+[message-parts]: https://docs.rs/ryft-sequences/latest/ryft_sequences/renderers/index.html#message-parts
+[sampled-tokens]: https://docs.rs/ryft-sequences/latest/ryft_sequences/renderers/index.html#sampled-tokens
+[responses]: https://docs.rs/ryft-sequences/latest/ryft_sequences/renderers/responses/index.html
+[ryft-models]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-models/README.md
+[scoring-example]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-models/README.md#scoring-a-document-with-gemma-4
+[trees-module]: https://docs.rs/ryft-sequences/latest/ryft_sequences/trees/index.html
 
 #### License
 

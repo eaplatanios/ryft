@@ -6,7 +6,8 @@
 //!
 //! An element of a sequence can only have one position and one history when a model processes it. A node that several
 //! paths lead to has more than one. [`Graph::unfold`] therefore copies it once for each path, and [`Tree::layout`]
-//! places the resulting tree in a single sequence.
+//! places the resulting tree in a single sequence. If the elements of a node also depend on the nodes before it,
+//! process each of the [`Graph::paths`] as a whole and add the output with [`Tree::insert_path`] instead.
 //!
 //! # Example
 //!

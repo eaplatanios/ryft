@@ -240,7 +240,7 @@ impl Tokenizer for TekkenTokenizer {
     fn encoder(
         &self,
         special_tokens: SpecialTokenEncoding,
-    ) -> impl StreamingProcessor<str, Output = Vec<TokenId>, Error = TokenizerError> {
+    ) -> impl StreamingProcessor<str, Output = Vec<TokenId>, Error = TokenizerError> + Send {
         self.tokenizer.encoder(special_tokens)
     }
 
@@ -259,7 +259,7 @@ impl Tokenizer for TekkenTokenizer {
     fn decoder(
         &self,
         special_tokens: SpecialTokenDecoding,
-    ) -> impl StreamingProcessor<[TokenId], Output = String, Error = TokenizerError> {
+    ) -> impl StreamingProcessor<[TokenId], Output = String, Error = TokenizerError> + Send {
         self.tokenizer.decoder(special_tokens)
     }
 }

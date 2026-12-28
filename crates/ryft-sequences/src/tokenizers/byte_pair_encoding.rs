@@ -254,7 +254,7 @@ impl Tokenizer for BytePairEncodingTokenizer {
     fn encoder(
         &self,
         special_tokens: SpecialTokenEncoding,
-    ) -> impl StreamingProcessor<str, Output = Vec<TokenId>, Error = TokenizerError> {
+    ) -> impl StreamingProcessor<str, Output = Vec<TokenId>, Error = TokenizerError> + Send {
         PendingTextEncoder::new(move |text, finish| self.encode_text(text, special_tokens, finish, None))
     }
 
@@ -276,7 +276,7 @@ impl Tokenizer for BytePairEncodingTokenizer {
     fn decoder(
         &self,
         special_tokens: SpecialTokenDecoding,
-    ) -> impl StreamingProcessor<[TokenId], Output = String, Error = TokenizerError> {
+    ) -> impl StreamingProcessor<[TokenId], Output = String, Error = TokenizerError> + Send {
         BytePairEncodingTokenDecoder::new(self, special_tokens)
     }
 }

@@ -1190,6 +1190,18 @@ impl BlockMapping {
         self.program.output_ids().iter().map(|output| expressions[output.index()]).collect()
     }
 
+    /// Returns the element start of this mapping along `axis`.
+    pub(crate) fn start(&self, axis: usize) -> Result<BlockStart, ProgramError> {
+        let program = self.program.clone().with_outputs(&[axis])?.into_simplified()?;
+        let start = Self { program, block_shape: vec![1], boundary_policy: BoundaryPolicy::InBounds };
+        if let Some([AffineWindowAxis { offset, term: None }]) = start.affine_axes().as_deref() {
+            return Ok(BlockStart::Constant(*offset));
+        }
+
+        // Dimension arithmetic always has a key.
+        Ok(BlockStart::Varying(start.program.encode_semantic_key(&mut SemanticKeyEncoder::new()).unwrap()))
+    }
+
     /// Validates the number of starts and the block extents before constructing a mapping or computing starts from
     /// block indices.
     pub(crate) fn validate_block_shape(block_shape: &[usize], output_count: usize) -> Result<(), BlockMappingError> {
@@ -1370,6 +1382,16 @@ impl AffineWindowAxis {
             None => 0,
         }
     }
+}
+
+/// Element start of a [`BlockMapping`] along one axis.
+#[derive(PartialEq)]
+pub(crate) enum BlockStart {
+    /// The start is the same for all mapping inputs.
+    Constant(usize),
+
+    /// The start depends on the mapping inputs. Equal keys identify equal expressions.
+    Varying(ProgramKey<ArrayIrValue<Array>, ArrayIrOperation<Array>>),
 }
 
 /// Returns the largest extent that `r#type` admits, or [`None`] when its bounds have no finite upper bound or its
@@ -2371,6 +2393,21 @@ mod tests {
             mapping.evaluate(&inputs(&mapping, &[1, steps - 1]), &[1]),
             Err(BlockMappingError::WindowLimitOverflow { axis: 0, start: MAX_DIMENSION_EXTENT - 1, block_extent: 2 }),
         );
+    }
+
+    #[test]
+    fn test_block_mapping_start() {
+        let grid = Grid::new(vec![GridAxis::parallel(4), GridAxis::parallel(4)]).unwrap();
+        let indices = vec![GridCoordinate(0), Constant(2), GridCoordinate(0), GridCoordinate(1), GridCoordinate(0)];
+        let mapping = indexed_mapping(&grid, vec![2, 3, 2, 2, 1], indices);
+        let starts = (0..mapping.rank()).map(|axis| mapping.start(axis).unwrap()).collect::<Vec<_>>();
+        assert!(starts[1] == BlockStart::Constant(6));
+        assert!(starts[0] == starts[2]);
+
+        // The coordinate or its factor differs.
+        assert!(starts[0] != starts[3]);
+        assert!(starts[0] != starts[4]);
+        assert!(matches!(starts[0], BlockStart::Varying(_)));
     }
 
     #[test]

@@ -585,7 +585,8 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// and some affine mappings without enumeration. Other mappings require one check per grid point. Sequential axes
     /// that carry a window may also require separate body checks for the first and later steps. These two checks each
     /// have their own limit of `maximum_programs`. A single body check is always permitted, even at zero. The limit
-    /// affects verification only and contributes to neither the semantic key nor the compiler configuration.
+    /// affects verification only and contributes to neither the semantic key nor the compiler configuration. The
+    /// [`VerifiedKernel`] retains it for the kernels that its transforms verify (e.g., [`VerifiedKernel::transpose`]).
     ///
     /// # Parameters
     ///
@@ -602,7 +603,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         maximum_programs: usize,
     ) -> Result<VerifiedKernel<'_, Extension>, KernelInitializationError> {
         self.body().entry_region_ref().validate_kernel_initialization(self.operation(), maximum_programs)?;
-        Ok(VerifiedKernel { definition: self })
+        Ok(VerifiedKernel { definition: self, maximum_programs })
     }
 
     /// [Verifies](Self::verify) this definition, calls `schedule` once with the verified kernel and returns the
@@ -808,12 +809,21 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
 pub struct VerifiedKernel<'o, Extension: KernelExtension = NoKernelExtension> {
     /// Underlying [`KernelDefinition`].
     definition: &'o KernelDefinition<Extension>,
+
+    /// Limit that the definition was [verified with](KernelDefinition::verify_with_limit). It also applies to kernels
+    /// that are derived and verified in one step.
+    maximum_programs: usize,
 }
 
 impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
     /// Returns the exact immutable definition covered by this [`VerifiedKernel`].
     pub const fn definition(&self) -> &'o KernelDefinition<Extension> {
         self.definition
+    }
+
+    /// Returns the verification limit that transforms reuse when they verify derived kernels.
+    pub(crate) const fn maximum_programs(&self) -> usize {
+        self.maximum_programs
     }
 
     /// Returns the effect classes of the verified [`KernelCallOperation`](crate::KernelCallOperation) itself, excluding
@@ -1824,6 +1834,7 @@ mod tests {
 
         let verified = definition.verify_with_limit(2).unwrap();
         assert!(ptr::eq(verified.definition(), &definition));
+        assert_eq!(verified.maximum_programs(), 2);
     }
 
     #[test]
@@ -1833,7 +1844,13 @@ mod tests {
         let copied = verified;
         assert!(ptr::eq(verified.definition(), &definition));
         assert!(ptr::eq(copied.definition(), &definition));
-        assert_eq!(format!("{verified:?}"), format!("VerifiedKernel {{ definition: {definition:?} }}"));
+        assert_eq!(
+            format!("{verified:?}"),
+            format!(
+                "VerifiedKernel {{ definition: {definition:?}, maximum_programs: \
+                 {DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS} }}",
+            ),
+        );
     }
 
     #[test]

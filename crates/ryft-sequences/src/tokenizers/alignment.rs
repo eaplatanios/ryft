@@ -9,10 +9,10 @@ use crate::{AlignmentBuilder, Processed};
 
 /// Origin of each token, i.e., the range of bytes in the original text that the token comes from.
 ///
-/// An origin can start or end inside a character. If the origins of two neighboring tokens overlap, the tokens split
-/// the replacement of one space, and the boundary between them has no position in the original text. Any other boundary
-/// corresponds to the end of the first origin and to the start of the second. These positions differ if the tokenizer
-/// dropped the text between them.
+/// An origin can start or end inside a character. If the origins of two neighboring tokens overlap, the tokens split a
+/// replacement of the same original text (e.g., the marker for a space or a character that NFC composed), and the
+/// boundary between them has no position in the original text. Any other boundary corresponds to the end of the first
+/// origin and to the start of the second. These positions differ if the tokenizer dropped the text between them.
 pub(super) type TokenOrigins = Vec<Range<usize>>;
 
 /// Cursor that recovers the origins of tokens from the symbols that BPE merged into them.
@@ -94,7 +94,7 @@ pub(super) fn align_tokens(
     let mut builder = AlignmentBuilder::new();
     let mut end = 0;
     for (position, source) in origins.into_iter().enumerate() {
-        // Overlapping origins split the replacement of one space, and the text has no boundary there. If the tokenizer
+        // Tokens with overlapping origins split a replacement, and the text has no boundary there. If the tokenizer
         // dropped the text between two origins, both ends of that text correspond to the boundary between the tokens.
         if end <= source.start {
             builder.add_boundary(end, position);

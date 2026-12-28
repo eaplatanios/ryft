@@ -101,13 +101,10 @@ impl<'t, T: Tokenizer + ?Sized> BatchEncoder<'t, T> {
         Self { tokenizer }
     }
 
-    /// Starts a private pool for this encoder. Reuse it across batches to amortize worker startup.
-    /// Requires the `parallel` feature and a tokenizer that supports concurrent calls.
+    /// Starts a private pool for this encoder. Reuse it across batches to amortize worker startup. Requires the
+    /// `parallel` feature.
     #[cfg(feature = "parallel")]
-    pub fn with_workers(self, count: NonZeroUsize) -> Result<ParallelBatchEncoder<'t, T>, BatchEncodingError>
-    where
-        T: Sync,
-    {
+    pub fn with_workers(self, count: NonZeroUsize) -> Result<ParallelBatchEncoder<'t, T>, BatchEncodingError> {
         let pool = ThreadPoolBuilder::new()
             .num_threads(count.get())
             .build()
@@ -155,7 +152,7 @@ pub struct ParallelBatchEncoder<'t, T: ?Sized> {
 }
 
 #[cfg(feature = "parallel")]
-impl<T: Tokenizer + Sync + ?Sized> ParallelBatchEncoder<'_, T> {
+impl<T: Tokenizer + ?Sized> ParallelBatchEncoder<'_, T> {
     /// Encodes independent documents as in [`BatchEncoder::encode`].
     pub fn encode(
         &self,
@@ -288,7 +285,6 @@ fn pack<A>(
 
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
     use std::slice::from_ref;
     #[cfg(feature = "parallel")]
     use std::thread::scope;
@@ -376,8 +372,8 @@ mod tests {
 
     #[test]
     fn test_batch_encoder_new() {
-        // Serial encoding accepts a non-Sync pointer and a tokenizer implementing only the required functions.
-        let tokenizer = Rc::new(CharacterTokenizer);
+        // Serial encoding accepts a tokenizer that implements only the required functions.
+        let tokenizer = CharacterTokenizer;
         let encoder = BatchEncoder::new(&tokenizer);
         let texts: [&str; 0] = [];
         let (batch, maps) = encoder.encode_with_alignment(&texts, SpecialTokenEncoding::Parse).unwrap();

@@ -54,6 +54,11 @@ impl LiteralTokenMatcher {
         Ok(Some(Self { matcher, contents, maximum_length }))
     }
 
+    /// Returns the token strings in lexicographic order.
+    pub(super) fn contents(&self) -> &[String] {
+        &self.contents
+    }
+
     /// Returns the ranges of the tokens in `text` from left to right and the position up to which they are final. If
     /// `finish` is `true`, no more text follows, and this position is the end of `text`. Otherwise, later text can
     /// complete a token that starts at this position, but it cannot change anything earlier.

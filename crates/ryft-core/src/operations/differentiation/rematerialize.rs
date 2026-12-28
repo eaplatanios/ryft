@@ -635,11 +635,21 @@ where
 
             // An operation can support a fused derivative that this partition cannot split. Its rule rejects the body
             // only when linearizing it directly, so prefer that error, which names the operation's actual limitation.
+            // If the body can be linearized directly, then only this boundary prevents its differentiation.
             let (partition, _) = match partition {
                 Ok(partition) => partition,
                 Err(error) => {
                     driver.linearize_program(body, active_input_indices.as_slice(), Some(&[]))?;
-                    return Err(error.into());
+                    return Err(match error {
+                        ProgramError::MalformedProgram(_) => ProgramError::UnsupportedOperation {
+                            message: "`rematerialize` cannot divide the derivative of its body into a primal and a \
+                                      tangent part because an operation computes both together or their effects are \
+                                      ordered (differentiate the body without `rematerialize` instead)"
+                                .to_owned(),
+                        },
+                        error => error,
+                    }
+                    .into());
                 }
             };
 
@@ -2681,6 +2691,30 @@ mod tests {
             (Array::scalar(0.5f64.sin()).unwrap(), Array::scalar(2.0 * 0.5f64.cos()).unwrap()),
         );
         assert_eq!(differentiate_at(x).gradient(|x| function.call(x)), Ok(Array::scalar(3.0 * 0.5f64.cos()).unwrap()));
+    }
+
+    #[test]
+    fn test_rematerialize_differentiation_indivisible_body() {
+        // The JVP rule prints the tangent before the body prints its output. Prints keep their order, so the output
+        // cannot be computed ahead of the tangent.
+        let sine = composite(|x: TestTracer| x.sin()).with_jvp(|x, tangent| {
+            let tangent = tangent.print("tangent")?;
+            Ok((x.sin()?, x.cos()? * tangent))
+        });
+        let function = rematerialize(move |x: TestTracer| sine.call(x)?.print("output"));
+        assert_eq!(
+            differentiate_at(Array::scalar(0.5f64).unwrap())
+                .linearize(|x| function.call(x))
+                .map(|_| ())
+                .unwrap_err(),
+            ProgramError::UnsupportedOperation {
+                message: "`rematerialize` cannot divide the derivative of its body into a primal and a tangent part \
+                          because an operation computes both together or their effects are ordered (differentiate \
+                          the body without `rematerialize` instead)"
+                    .to_owned(),
+            }
+            .into(),
+        );
     }
 
     #[test]

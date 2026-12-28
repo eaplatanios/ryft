@@ -138,6 +138,7 @@ tokenizers = { version = "1.0.0", default-features = false, features = ["bpe"] }
 tokio = { version = "1.54.2", default-features = false, features = ["rt"] }
 toml = { version = "1.0.3", features = ["preserve_order"] }
 trybuild = "1.0.127"
+unicode-normalization = "0.1.26"
 zip = "9.9.0"
 zstd = "0.14.5"
 # Riegeli uses Zstandard's static-only API. Keep the bundled version in sync with `ryft-xla-sys/MODULE.bazel`.

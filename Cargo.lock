@@ -3374,6 +3374,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tk-convert",
  "tokenizers",
+ "unicode-normalization",
 ]
 
 [[package]]

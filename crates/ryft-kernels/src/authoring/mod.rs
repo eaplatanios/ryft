@@ -3081,7 +3081,7 @@ where
 
 /// Converts the rank-0 scalar `value` to the element data type, memory placement, and rank-0 sharding metadata of
 /// `r#type`, rejecting unreduced shardings because a constant scalar cannot represent an unreduced partial sum.
-fn scalar_for_type(value: Array, r#type: &ArrayType) -> Result<Array, ProgramError> {
+pub(crate) fn scalar_for_type(value: Array, r#type: &ArrayType) -> Result<Array, ProgramError> {
     // A custom `KernelFill` can return a one-element vector with the same byte length as a scalar.
     if value.r#type().rank() != 0 {
         return Err(TypeError::invalid("kernel fill must be a rank-0 array").into());
@@ -3119,25 +3119,28 @@ where
     Ok(outputs.remove(0))
 }
 
-/// Stages an all-`true` Boolean mask compatible with `referent` for loads and accumulations on masked windows.
-fn full_mask<C: Context<Type = ArrayIrType>>(context: &C, referent: &ArrayType) -> Result<C::Value, ProgramError>
-where
-    C::Operation: From<ArrayIrOperation<Array>>,
-{
+/// Returns the type of a Boolean mask compatible with `referent` for loads and accumulations on masked windows.
+pub(crate) fn full_mask_type(referent: &ArrayType) -> Result<ArrayType, ProgramError> {
     let sharding = referent
         .sharding()
         .filter(|sharding| sharding.dimensions().iter().any(|dimension| *dimension != ShardingDimension::Replicated))
         .map(|sharding| Sharding::new(sharding.mesh().clone(), sharding.dimensions().to_vec()))
         .transpose()
         .map_err(TypeError::from)?;
-    let mask_type = ArrayType::new(DataType::Boolean, referent.shape().clone())
+    Ok(ArrayType::new(DataType::Boolean, referent.shape().clone())
         .with_memory(referent.memory())
         .with_sharding(sharding)
-        .map_err(TypeError::from)?;
+        .map_err(TypeError::from)?)
+}
 
-    let value = Array::scalar(true)?;
+/// Stages an all-`true` Boolean mask of the type that [`full_mask_type`] returns for `referent`.
+fn full_mask<C: Context<Type = ArrayIrType>>(context: &C, referent: &ArrayType) -> Result<C::Value, ProgramError>
+where
+    C::Operation: From<ArrayIrOperation<Array>>,
+{
+    let mask_type = full_mask_type(referent)?;
     validate_tile_shape(&mask_type)?;
-    let value = scalar_for_type(value, &mask_type)?;
+    let value = scalar_for_type(Array::scalar(true)?, &mask_type)?;
     broadcast_scalar(context, value, mask_type)
 }
 

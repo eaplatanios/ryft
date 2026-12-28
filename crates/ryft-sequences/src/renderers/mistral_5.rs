@@ -1,14 +1,22 @@
 //! [`Mistral5Renderer`] implements [`Renderer`] for Mistral 5 with a limit of [`MAXIMUM_SEQUENCE_LENGTH`] tokens.
 
+use std::mem::take;
+use std::ops::Range;
 use std::slice::from_ref;
 
 use crate::renderers::json::{JsonError, JsonFormat, JsonValue, write_string};
-use crate::renderers::{
-    AnnotatedConversation, ContentPart, Conversation, Message, Messages, ReasoningEffort, Region, RenderedConversation,
-    RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall, describe_token, next_special_token,
-    special_token, tokens_before_stop_token, validate_message_fields,
+use crate::renderers::responses::ResponsePiece::{Marker, Text};
+use crate::renderers::responses::{
+    ResponseBuilder, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, malformed, unexpected_marker,
 };
-use crate::{Annotations, Processed, SpecialTokenDecoding, TokenId, Tokenizer, Tokens};
+use crate::renderers::{
+    AnnotatedConversation, Conversation, Message, MessagePart, Messages, ReasoningEffort, Region, RenderedConversation,
+    RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall, content_output, require_text,
+    special_token, unsupported, validate_messages,
+};
+use crate::{Processed, TokenId, Tokenizer, Tokens};
+
+use self::Mistral5ResponseState::{Arguments, Content, Reasoning, ToolName};
 
 // TODO(eaplatanios): Review this module.
 
@@ -33,35 +41,54 @@ pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
 ///     `parameters`. The effort is `high` by default, and the other named efforts are `low` and `max`. Numeric efforts
 ///     are not supported. A conversation without user messages has neither block.
 ///   - Every user message is `[INST]` text `[/INST]`.
-///   - An assistant message starts with `[THINK]` reasoning `[/THINK]` if its reasoning is not empty, continues with
-///     its text and with `[TOOL_CALLS]` name `[ARGS]` arguments for each tool call, and ends with `</s>`, which is also
-///     the stop token. It must have reasoning, content or tool calls. An empty [`Message::text`] string counts as
-///     absent, but an explicit empty [`ContentPart::Text`] counts as a part and can produce just `</s>`.
-///   - A tool message is `[TOOL_RESULTS]` text `[/TOOL_RESULTS]`.
+///   - An assistant message starts with its text and its reasoning in any order, where non-empty reasoning is `[THINK]`
+///     reasoning `[/THINK]`. It continues with `[TOOL_CALLS]` name `[ARGS]` arguments for each tool call and ends with
+///     `</s>`, which is also the stop token. It must have reasoning, content or tool calls. An empty [`Message::text`]
+///     string counts as absent, but an explicit empty [`ContentPart::Text`](crate::ContentPart::Text) counts as a part
+///     and can produce just `</s>`.
+///   - Each result in a tool message is `[TOOL_RESULTS]` text `[/TOOL_RESULTS]`.
 ///
 /// The format omits author names and tool call identifiers. The renderer accepts calls without identifiers and
 /// preserves the order and boundaries of messages. Apply any `mistral-common` normalization (e.g., merging consecutive
 /// messages of the same role or reordering tool results) before rendering. The renderer rejects media parts because
-/// Mistral images need row break tokens that [`ContentPart::Image`] cannot express. [`JsonFormat::Spaced`] preserves
-/// the insertion order of keys and uses the default separators of Python's `json.dumps` with `ensure_ascii=False`.
+/// Mistral images need row break tokens that [`ContentPart::Image`](crate::ContentPart::Image) cannot express.
+/// [`JsonFormat::Spaced`] preserves the insertion order of keys and uses the default separators of Python's
+/// `json.dumps` with `ensure_ascii=False`.
 ///
 /// The supervision mask is `true` for exactly the tokens of assistant messages, through `</s>`. The model samples its
 /// response right after the last message, so [`Renderer::render_prompt`] requires a conversation that ends with a user
-/// or tool message.
+/// or tool message, optionally followed by an incomplete message.
+///
+/// # Message Parts
+///
+/// An assistant message can have text and reasoning in any order before its tool calls. Nothing marks the end of the
+/// arguments of a tool call, so only another call can follow it in the same message. The renderer rejects text and
+/// reasoning there.
+///
+/// The encoding has no commentary, so the renderer rejects it.
+///
+/// A result is text. The renderer rejects JSON results and failed results, because the encoding has no form for them.
+///
+/// An [incomplete message](Message::with_is_complete) has no `</s>` and, if its last part is reasoning, no `[/THINK]`,
+/// like the prefix messages and open thinking chunks of the encoding. If its only part is a
+/// [string](Message::string_content), the renderer also strips trailing spaces, because most tokens for words start
+/// with a space. The encoding strips them from a complete string too, but the renderer keeps them there, so that
+/// rendering a parsed response returns its tokens.
 ///
 /// # Sampled Tokens
 ///
 /// An assistant message with [sampled tokens](Message::with_sampled_tokens) must follow a user or tool message. Its
 /// tokens take the place of everything that the format renders for an assistant message, including `</s>`. If sampling
-/// ended before `</s>` and another message follows, the renderer appends `</s>` as context.
+/// ended before `</s>` and another message follows, the renderer appends `</s>` as context. To continue sampling
+/// instead, mark the message as [incomplete](Message::with_is_complete).
 ///
 /// # Parsing
 ///
-/// [`Renderer::parse`] reads an optional leading `[THINK]` reasoning `[/THINK]` span, then text, then any number of
-/// `[TOOL_CALLS]` name `[ARGS]` arguments blocks, until the end of the tokens or `</s>`. The span forms the reasoning
-/// of the message, non-empty text becomes a text part, and each block becomes a tool call whose arguments must be a
-/// JSON object. A lone `</s>` parses as an empty assistant message. Use [`Message::with_sampled_tokens`] to retain that
-/// response for the next prompt.
+/// [`Renderer::parse`] reads text and `[THINK]` reasoning `[/THINK]` spans in any order, then any number of
+/// `[TOOL_CALLS]` name `[ARGS]` arguments blocks, until the end of the tokens or `</s>`. Each span becomes reasoning,
+/// the text before, between and after the spans becomes text parts, and each block becomes a tool call whose arguments
+/// must be a JSON object. A lone `</s>` parses as an empty assistant message. Use [`Message::with_sampled_tokens`] to
+/// retain that response for the next prompt.
 #[derive(Clone, Debug)]
 pub struct Mistral5Renderer<T: Tokenizer> {
     /// Tokenizer of the model.
@@ -130,13 +157,13 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
             }
         };
 
+        let messages = conversation.messages();
+        validate_messages(messages)?;
+
         rendering.push_tokens(&[special_tokens.sequence_start])?;
 
-        let messages = conversation.messages();
         let mut settings_pending = true;
         for (index, message) in messages.iter().enumerate() {
-            validate_message_fields(message)?;
-
             // The tool declarations and the settings are blocks of their own before the first user turn.
             if settings_pending && message.role() == Role::User {
                 if !conversation.tools().is_empty() {
@@ -162,6 +189,17 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
                 settings_pending = false;
             }
 
+            // The model samples a response only where a prompt can end.
+            let previous = index.checked_sub(1).map(|previous| messages[previous].role());
+            if message.is_response() && !matches!(previous, Some(Role::User | Role::Tool)) {
+                return Err(RendererError::InvalidConversation {
+                    message: format!(
+                        "the response in the `assistant` message at index {index} must follow a `user` or `tool` \
+                        message",
+                    ),
+                });
+            }
+
             rendering.begin_turn();
             rendering.add_message(index);
             match message.role() {
@@ -185,19 +223,9 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
                 }
                 Role::Assistant => match message.sampled_tokens() {
                     Some(tokens) => {
-                        // The model samples a response only where a prompt can end.
-                        let previous = index.checked_sub(1).map(|previous| messages[previous].role());
-                        if !matches!(previous, Some(Role::User | Role::Tool)) {
-                            return Err(RendererError::InvalidConversation {
-                                message: format!(
-                                    "the sampled tokens of the `assistant` message at index {index} must follow a \
-                                    `user` or `tool` message",
-                                ),
-                            });
-                        }
-
                         // A response that sampling left unfinished gets its end as context before a later message.
-                        let stop_token = rendering.push_sampled_tokens(tokens, self.stop_tokens(), index)?;
+                        let stop_token =
+                            rendering.push_sampled_tokens(tokens, self.stop_tokens(), index, message.is_complete())?;
                         if stop_token.is_none() && index + 1 < messages.len() {
                             rendering.push_tokens(&[special_tokens.sequence_end])?;
                         }
@@ -205,29 +233,32 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
                     None => self.render_assistant_message(rendering, message, index)?,
                 },
                 Role::Tool => {
-                    rendering.begin_region(Region::ToolResult { message: index });
-                    self.render_block(
-                        rendering,
-                        special_tokens.tool_results_start,
-                        message,
-                        index,
-                        special_tokens.tool_results_end,
-                    )?;
-                    rendering.end_region();
+                    for (part, result) in message.tool_results().enumerate() {
+                        rendering.begin_region(Region::Part { message: index, part });
+                        rendering.push_tokens(&[special_tokens.tool_results_start])?;
+                        for content in content_output(result, "Mistral 5")? {
+                            rendering.push_text(require_text(content, "Mistral 5")?, Some(index));
+                            rendering.end_fragment()?;
+                        }
+                        rendering.push_tokens(&[special_tokens.tool_results_end])?;
+                        rendering.end_region();
+                    }
                 }
             }
             rendering.end_turn();
         }
 
-        if prompt && !matches!(messages.last().map(Message::role), Some(Role::User | Role::Tool)) {
+        let last = messages.last();
+        if prompt && !last.is_some_and(|last| matches!(last.role(), Role::User | Role::Tool) || !last.is_complete()) {
             return Err(RendererError::InvalidConversation {
-                message: "a prompt must end with a `user` or `tool` message".to_string(),
+                message: "a prompt must end with a `user` or `tool` message or an incomplete message".to_string(),
             });
         }
         Ok(())
     }
 
-    /// Appends `start`, the text parts of `message`, whose index is `index`, and `end` to `rendering`.
+    /// Appends `start`, the text parts of the system or user `message`, whose index is `index`, and `end` to
+    /// `rendering`, encoding each part on its own.
     fn render_block(
         &self,
         rendering: &mut RenderedConversationBuilder<'_, T>,
@@ -237,31 +268,11 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
         end: TokenId,
     ) -> Result<(), RendererError> {
         rendering.push_tokens(&[start])?;
-        self.render_content(rendering, message, index)?;
-        rendering.push_tokens(&[end])
-    }
-
-    /// Appends the text parts of `message`, whose index is `index`, to `rendering`, encoding each part on its own.
-    fn render_content(
-        &self,
-        rendering: &mut RenderedConversationBuilder<'_, T>,
-        message: &Message,
-        index: usize,
-    ) -> Result<(), RendererError> {
-        for (part_index, part) in message.content().iter().enumerate() {
-            match part {
-                ContentPart::Text(text) => {
-                    rendering.push_content(text, index, part_index);
-                    rendering.end_fragment()?;
-                }
-                ContentPart::Image { .. } | ContentPart::Audio { .. } | ContentPart::Video { .. } => {
-                    return Err(RendererError::InvalidConversation {
-                        message: "the Mistral 5 renderer accepts only text".to_string(),
-                    });
-                }
-            }
+        for (part, content) in message.content().enumerate() {
+            rendering.push_part(require_text(content, "Mistral 5")?, index, part);
+            rendering.end_fragment()?;
         }
-        Ok(())
+        rendering.push_tokens(&[end])
     }
 
     /// Appends the tokens of `message`, an assistant message whose index is `index`, to `rendering`, supervising all of
@@ -273,37 +284,66 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
         index: usize,
     ) -> Result<(), RendererError> {
         let special_tokens = &self.special_tokens;
-        let reasoning = message.reasoning().unwrap_or_default();
-        let empty_content = message.content().is_empty() || message.string_content() == Some("");
-        if reasoning.is_empty() && empty_content && message.tool_calls().is_empty() {
+        let is_empty = message.parts().iter().all(|part| match part {
+            MessagePart::Content(_) => message.string_content() == Some(""),
+            MessagePart::Reasoning(reasoning) => reasoning.is_empty(),
+            MessagePart::Commentary(_) | MessagePart::ToolCall(_) | MessagePart::ToolResult(_) => false,
+        });
+        if is_empty && message.is_complete() {
             return Err(RendererError::InvalidConversation {
                 message: "`assistant` messages must have reasoning, content or tool calls".to_string(),
             });
         }
 
-        rendering.set_supervised(true);
-        if !reasoning.is_empty() {
-            rendering.begin_region(Region::Reasoning { message: index });
-            rendering.push_tokens(&[special_tokens.think_start])?;
-            rendering.push_text(reasoning, Some(index));
-            rendering.push_tokens(&[special_tokens.think_end])?;
-            rendering.end_region();
+        rendering.set_supervised(true)?;
+        let mut has_calls = false;
+        for (part_index, part) in message.parts().iter().enumerate() {
+            if has_calls && !matches!(part, MessagePart::ToolCall(_)) {
+                return Err(unsupported("Mistral 5", "text or reasoning after a tool call of the same message"));
+            }
+
+            let is_open = message.open_part() == Some(part_index);
+            match part {
+                MessagePart::Content(content) => {
+                    let mut text = require_text(content, "Mistral 5")?;
+                    if is_open && message.parts().len() == 1 && message.string_content().is_some() {
+                        text = text.trim_end_matches(' ');
+                    }
+                    rendering.push_part(text, index, part_index);
+                    rendering.end_fragment()?;
+                }
+                MessagePart::Commentary(_) => return Err(unsupported("Mistral 5", "commentary")),
+                MessagePart::Reasoning(reasoning) => {
+                    if reasoning.is_empty() && !is_open {
+                        continue;
+                    }
+
+                    rendering.begin_region(Region::Part { message: index, part: part_index });
+                    rendering.push_tokens(&[special_tokens.think_start])?;
+                    rendering.push_text(reasoning, Some(index));
+                    if !is_open {
+                        rendering.push_tokens(&[special_tokens.think_end])?;
+                    }
+                    rendering.end_region();
+                }
+                MessagePart::ToolCall(tool_call) => {
+                    has_calls = true;
+                    rendering.begin_region(Region::Part { message: index, part: part_index });
+                    rendering.push_tokens(&[special_tokens.tool_calls])?;
+                    rendering.push_text(tool_call.name(), Some(index));
+                    rendering.push_tokens(&[special_tokens.arguments])?;
+                    rendering.push_text(&tool_call.arguments().to_json(JsonFormat::Spaced)?, Some(index));
+                    rendering.end_fragment()?;
+                    rendering.end_region();
+                }
+                MessagePart::ToolResult(_) => unreachable!("only tool messages have tool results"),
+            }
         }
 
-        self.render_content(rendering, message, index)?;
-
-        for (call_index, tool_call) in message.tool_calls().iter().enumerate() {
-            rendering.begin_region(Region::ToolCall { message: index, call: call_index });
-            rendering.push_tokens(&[special_tokens.tool_calls])?;
-            rendering.push_text(tool_call.name(), Some(index));
-            rendering.push_tokens(&[special_tokens.arguments])?;
-            rendering.push_text(&tool_call.arguments().to_json(JsonFormat::Spaced)?, Some(index));
-            rendering.end_region();
+        if message.is_complete() {
+            rendering.push_tokens(&[special_tokens.sequence_end])?;
         }
-
-        rendering.push_tokens(&[special_tokens.sequence_end])?;
-        rendering.set_supervised(false);
-        Ok(())
+        rendering.set_supervised(false)
     }
 }
 
@@ -350,88 +390,93 @@ impl<T: Tokenizer> Renderer for Mistral5Renderer<T> {
         from_ref(&self.special_tokens.sequence_end)
     }
 
-    fn parse_with_regions(&self, tokens: &[TokenId]) -> Result<(Message, Annotations<Tokens, Region>), RendererError> {
-        let special_tokens = &self.special_tokens;
-        let extent = tokens.len();
-        let tokens = tokens_before_stop_token(&self.tokenizer, tokens, self.stop_tokens())?;
+    #[inline]
+    fn response_parser(&self, prompt: &RenderedConversation) -> Result<ResponseParser<'_>, RendererError> {
+        let continued_tokens = prompt.continued_tokens(self.stop_tokens());
+        ResponseParser::new(&self.tokenizer, Mistral5ResponseFormat::default(), continued_tokens)
+    }
+}
 
-        let mut message = Message::new(Role::Assistant);
-        let mut regions = Vec::new();
-        let mut position = 0;
-        if tokens.first() == Some(&special_tokens.think_start) {
-            position = next_special_token(&self.tokenizer, tokens, 1);
-            match tokens.get(position) {
-                Some(token) if *token == special_tokens.think_end => {}
-                Some(token) => {
-                    return Err(RendererError::MalformedResponse {
-                        message: format!(
-                            "expected `[/THINK]` at position {position} but found {}",
-                            describe_token(&self.tokenizer, *token),
-                        ),
-                    });
-                }
-                None => {
-                    return Err(RendererError::MalformedResponse {
-                        message: "the reasoning at position 0 ends without `[/THINK]`".to_string(),
-                    });
-                }
+/// [`ResponseFormat`] of Mistral 5, which starts at the beginning of a response.
+///
+/// A response has text and `[THINK]` reasoning `[/THINK]` in any order, followed by `[TOOL_CALLS]` name `[ARGS]`
+/// arguments for each tool call. The next `[TOOL_CALLS]` or the end of the response ends the arguments.
+#[derive(Clone, Debug, Default)]
+pub struct Mistral5ResponseFormat {
+    /// Part of the response that comes next.
+    state: Mistral5ResponseState,
+}
+
+impl ResponseFormat for Mistral5ResponseFormat {
+    #[inline]
+    fn markers(&self) -> &'static [&'static str] {
+        &["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>"]
+    }
+
+    fn process(
+        &mut self,
+        piece: ResponsePiece<'_>,
+        range: Range<usize>,
+        builder: &mut ResponseBuilder,
+    ) -> Result<(), RendererError> {
+        match (&mut self.state, piece) {
+            (_, Marker("</s>")) => {
+                self.finish(range.start, builder)?;
+                builder.end_response();
             }
-            message = message.with_reasoning(self.tokenizer.decode(&tokens[1..position], SpecialTokenDecoding::Keep)?);
-            position += 1;
-            regions.push((0..position, Region::Reasoning { message: 0 }));
-        }
-
-        let text_end = next_special_token(&self.tokenizer, tokens, position);
-        let text = self.tokenizer.decode(&tokens[position..text_end], SpecialTokenDecoding::Keep)?;
-        if !text.is_empty() {
-            message = message.with_content_part(ContentPart::Text(text));
-            regions.push((position..text_end, Region::Content { message: 0, part: 0 }));
-        }
-
-        position = text_end;
-        while position < tokens.len() {
-            let call_start = position;
-            if tokens[position] != special_tokens.tool_calls {
-                return Err(RendererError::MalformedResponse {
-                    message: format!(
-                        "unexpected token {} at position {position}",
-                        describe_token(&self.tokenizer, tokens[position]),
-                    ),
-                });
-            }
-
-            let name_end = next_special_token(&self.tokenizer, tokens, position + 1);
-            match tokens.get(name_end) {
-                Some(token) if *token == special_tokens.arguments => {}
-                Some(token) => {
-                    return Err(RendererError::MalformedResponse {
-                        message: format!(
-                            "expected `[ARGS]` at position {name_end} but found {}",
-                            describe_token(&self.tokenizer, *token),
-                        ),
-                    });
+            (Content, Text(text)) => {
+                if builder.open_part().is_none() {
+                    builder.start_part(ResponsePartKind::Text, range.start);
                 }
-                None => {
-                    return Err(RendererError::MalformedResponse {
-                        message: format!("the tool call at position {call_start} ends without `[ARGS]`"),
-                    });
-                }
+                builder.push_text(text);
             }
-            let name = self.tokenizer.decode(&tokens[position + 1..name_end], SpecialTokenDecoding::Keep)?;
-
-            position = next_special_token(&self.tokenizer, tokens, name_end + 1);
-            let arguments = self.tokenizer.decode(&tokens[name_end + 1..position], SpecialTokenDecoding::Keep)?;
-            let arguments = JsonValue::parse(&arguments).map_err(|error| RendererError::MalformedResponse {
-                message: format!("the arguments of the tool call at position {call_start} are not valid: {error}"),
-            })?;
-            let call = ToolCall::new(name, arguments).map_err(|_| RendererError::MalformedResponse {
-                message: format!("the arguments of the tool call at position {call_start} must be a JSON object"),
-            })?;
-            regions.push((call_start..position, Region::ToolCall { message: 0, call: message.tool_calls().len() }));
-            message = message.with_tool_call(call);
+            (Content, Marker("[THINK]")) => {
+                builder.end_part(range.start);
+                builder.start_part(ResponsePartKind::Reasoning, range.start);
+                self.state = Reasoning;
+            }
+            (Reasoning, Text(text)) => builder.push_text(text),
+            (Reasoning, Marker("[/THINK]")) => {
+                builder.end_part(range.end);
+                self.state = Content;
+            }
+            (Content | Arguments(_), Marker("[TOOL_CALLS]")) => {
+                self.finish(range.start, builder)?;
+                builder.start_part(ResponsePartKind::ToolCall, range.start);
+                self.state = ToolName(String::new());
+            }
+            (ToolName(name), Text(text)) => name.push_str(text),
+            (ToolName(name), Marker("[ARGS]")) => {
+                builder.push_tool_name(name.as_str());
+                self.state = Arguments(take(name));
+            }
+            (Arguments(_), Text(text)) => builder.push_text(text),
+            (_, Marker(_)) => return Err(unexpected_marker(range.start)),
         }
+        Ok(())
+    }
 
-        Ok(message.into_parsed(extent, regions))
+    fn finish(&mut self, position: usize, builder: &mut ResponseBuilder) -> Result<(), RendererError> {
+        let start = builder.part_start();
+        match &self.state {
+            Content => builder.end_part(position),
+            Reasoning => {
+                return Err(malformed(format!("the reasoning at position {start} ends without `[/THINK]`")));
+            }
+            ToolName(_) => {
+                return Err(malformed(format!("the tool call at position {start} ends without `[ARGS]`")));
+            }
+            Arguments(name) => {
+                let arguments = JsonValue::parse(builder.text()).map_err(|error| {
+                    malformed(format!("the arguments of the tool call at position {start} are not valid: {error}"))
+                })?;
+                let call = ToolCall::new(name, arguments).map_err(|_| {
+                    malformed(format!("the arguments of the tool call at position {start} must be a JSON object"))
+                })?;
+                builder.end_tool_call(call, position);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -456,10 +501,10 @@ struct Mistral5SpecialTokens {
     /// Token that ends the tool declarations, `[/AVAILABLE_TOOLS]`.
     available_tools_end: TokenId,
 
-    /// Token that starts tool messages, `[TOOL_RESULTS]`.
+    /// Token that starts a tool result, `[TOOL_RESULTS]`.
     tool_results_start: TokenId,
 
-    /// Token that ends tool messages, `[/TOOL_RESULTS]`.
+    /// Token that ends a tool result, `[/TOOL_RESULTS]`.
     tool_results_end: TokenId,
 
     /// Token that starts each tool call, `[TOOL_CALLS]`.
@@ -487,6 +532,23 @@ struct Mistral5SpecialTokens {
     model_settings_end: TokenId,
 }
 
+/// State of a [`Mistral5ResponseFormat`].
+#[derive(Clone, Debug, Default)]
+enum Mistral5ResponseState {
+    /// Text, or the start of another part, before the tool calls.
+    #[default]
+    Content,
+
+    /// Reasoning before `[/THINK]`.
+    Reasoning,
+
+    /// Function name of a tool call before `[ARGS]`, with the name so far.
+    ToolName(String),
+
+    /// Arguments of a tool call, with the name of its function.
+    Arguments(String),
+}
+
 /// Formats the declaration of `tool` in the order of the V15 tool schema, preserving the key order in the parameter
 /// schema.
 fn format_tool(tool: &Tool) -> Result<String, JsonError> {
@@ -507,11 +569,13 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    use crate::renderers::Turn;
+    use crate::renderers::responses::ResponseEvent;
     use crate::renderers::tests::{
-        CheckedRenderer, TestTokenizer, assert_labels, assert_origins, assert_parsed_regions, assert_response_regions,
-        assert_sampled_response, object, rendered, supervised_tokens, tokens,
+        CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
+        assert_response_regions, assert_resumed, assert_sampled_response, assert_streamed, object, rendered,
+        supervised_tokens, tokens,
     };
+    use crate::renderers::{ContentPart, ToolResult, Turn};
     use crate::{HuggingFaceTokenizer, TokenizerError};
 
     use super::*;
@@ -576,12 +640,14 @@ mod tests {
             Message::text(Role::Assistant, "A1")
                 .with_tool_call(ToolCall::new("F1", empty.clone()).unwrap().with_id("c1"))
                 .with_tool_call(ToolCall::new("F2", empty).unwrap().with_id("c2")),
-            Message::text(Role::Tool, "R1").with_tool_call_id("c1"),
-            Message::text(Role::Tool, "R2").with_tool_call_id("c2"),
+            Message::new(Role::Tool)
+                .with_tool_result(ToolResult::new("R1").with_call_id("c1"))
+                .with_tool_result(ToolResult::new("R2").with_call_id("c2")),
             Message::text(Role::Assistant, "A2"),
             Message::text(Role::User, "U2"),
         ]);
 
+        // One message can hold both results, which render like the separate tool messages of the fixture.
         assert_eq!(
             renderer.render(&conversation),
             rendered(
@@ -627,9 +693,9 @@ mod tests {
         assert_eq!(
             processed.output().regions().entries(),
             &[
-                (2..3, Region::Content { message: 0, part: 0 }),
-                (3..4, Region::Content { message: 0, part: 1 }),
-                (5..6, Region::Content { message: 1, part: 0 }),
+                (2..3, Region::Part { message: 0, part: 0 }),
+                (3..4, Region::Part { message: 0, part: 1 }),
+                (5..6, Region::Part { message: 1, part: 0 }),
             ],
         );
     }
@@ -650,7 +716,7 @@ mod tests {
             Message::text(Role::System, "Be brief."),
             Message::text(Role::User, "Paris?"),
             Message::new(Role::Assistant).with_tool_call(ToolCall::new("get_weather", arguments).unwrap()),
-            Message::text(Role::Tool, "sunny"),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("sunny")),
             Message::text(Role::User, "Thanks."),
         ])
         .with_tool(Tool::new("get_weather").with_description("Weather — précis.").with_parameters(parameters))
@@ -729,8 +795,8 @@ mod tests {
         let renderer = renderer();
         let tool_call = ToolCall::new("f", object(vec![("x", JsonValue::Integer(1))])).unwrap();
         let conversation = Conversation::new(vec![
-            Message::text(Role::Assistant, "Hi").with_reasoning("Think."),
-            Message::text(Role::Assistant, "Hi").with_reasoning(""),
+            Message::new(Role::Assistant).with_reasoning("Think.").with_text("Hi"),
+            Message::new(Role::Assistant).with_reasoning("").with_text("Hi"),
             Message::new(Role::Assistant).with_reasoning("Think."),
             Message::text(Role::Assistant, "").with_tool_call(tool_call),
             Message::new(Role::Assistant).with_content_part(ContentPart::Text(String::new())),
@@ -765,7 +831,7 @@ mod tests {
         let call = tokens(tokenizer, "[TOOL_CALLS]f[ARGS]{\"x\":1}</s>");
         let conversation = conversation
             .with_message(renderer.parse(&call).unwrap().with_sampled_tokens(call.clone()))
-            .with_message(Message::text(Role::Tool, "done"));
+            .with_message(Message::new(Role::Tool).with_tool_result(ToolResult::new("done")));
 
         // Each prompt extends the previous prompt and the response that the model sampled from it.
         let next_prompt = renderer.render_prompt(&conversation).unwrap();
@@ -792,10 +858,11 @@ mod tests {
         let malformed = tokens(renderer.tokenizer(), "[TOOL_CALLS]f[ARGS]{</s>");
         let conversation = Conversation::new(vec![
             Message::text(Role::User, "Hi"),
-            Message::text(Role::Assistant, "Ignored")
+            Message::new(Role::Assistant)
                 .with_reasoning("Ignored")
+                .with_text("Ignored")
                 .with_sampled_tokens(malformed.clone()),
-            Message::text(Role::Tool, "done"),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("done")),
         ]);
         let rendered = renderer.render(&conversation).unwrap();
         assert_eq!(supervised_tokens(&rendered), malformed);
@@ -837,14 +904,14 @@ mod tests {
         assert!(matches!(
             renderer.render(&Conversation::new(vec![sampled.clone()])),
             Err(RendererError::InvalidConversation { message })
-                if message == "the sampled tokens of the `assistant` message at index 0 must follow a `user` or `tool` \
+                if message == "the response in the `assistant` message at index 0 must follow a `user` or `tool` \
                     message",
         ));
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi"), sampled.clone(), sampled.clone()]);
         assert!(matches!(
             renderer.render(&conversation),
             Err(RendererError::InvalidConversation { message })
-                if message == "the sampled tokens of the `assistant` message at index 2 must follow a `user` or `tool` \
+                if message == "the response in the `assistant` message at index 2 must follow a `user` or `tool` \
                     message",
         ));
 
@@ -854,7 +921,7 @@ mod tests {
         assert!(matches!(
             renderer.render(&conversation),
             Err(RendererError::InvalidConversation { message })
-                if message == "the sampled tokens of the `assistant` message at index 2 must follow a `user` or `tool` \
+                if message == "the response in the `assistant` message at index 2 must follow a `user` or `tool` \
                     message",
         ));
 
@@ -903,9 +970,33 @@ mod tests {
 
         // An empty string contributes no content to an assistant message.
         assert!(matches!(
-            renderer.render(&Conversation::new(vec![Message::text(Role::Assistant, "").with_reasoning("")])),
+            renderer.render(&Conversation::new(vec![Message::new(Role::Assistant).with_reasoning("").with_text("")])),
             Err(RendererError::InvalidConversation { message })
                 if message == "`assistant` messages must have reasoning, content or tool calls",
+        ));
+
+        // The arguments of a call have no end, so only another call can follow it.
+        let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
+        for message in [
+            Message::new(Role::Assistant).with_tool_call(call.clone()).with_text("A"),
+            Message::new(Role::Assistant).with_tool_call(call).with_reasoning("A"),
+        ] {
+            assert!(matches!(
+                renderer.render(&Conversation::new(vec![message])),
+                Err(RendererError::InvalidConversation { message })
+                    if message == "the Mistral 5 format has no text or reasoning after a tool call of the same message",
+            ));
+        }
+        let message = Message::new(Role::Assistant).with_commentary("A");
+        assert!(matches!(
+            renderer.render(&Conversation::new(vec![message])),
+            Err(RendererError::InvalidConversation { message }) if message == "the Mistral 5 format has no commentary",
+        ));
+        let message = Message::new(Role::Tool).with_tool_result(ToolResult::new(JsonValue::Null));
+        assert!(matches!(
+            renderer.render(&Conversation::new(vec![message])),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the Mistral 5 format has no JSON tool results",
         ));
 
         // Non-finite numbers cannot be serialized as JSON arguments.
@@ -925,8 +1016,8 @@ mod tests {
         let conversation = Conversation::new(vec![
             Message::text(Role::System, "a").with_content_part(ContentPart::Text("b".to_string())),
             Message::text(Role::User, "Hi"),
-            Message::text(Role::Assistant, "C").with_reasoning("Hm").with_tool_call(call),
-            Message::text(Role::Tool, "x"),
+            Message::new(Role::Assistant).with_reasoning("Hm").with_text("C").with_tool_call(call),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("x")),
             Message::new(Role::Assistant).with_sampled_tokens(tokens(renderer.tokenizer(), "D")),
             Message::text(Role::User, "E"),
         ])
@@ -985,18 +1076,17 @@ mod tests {
             processed.output().rendered(),
             processed.output().regions(),
             &[
-                ("a", Region::Content { message: 0, part: 0 }),
-                ("b", Region::Content { message: 0, part: 1 }),
+                ("a", Region::Part { message: 0, part: 0 }),
+                ("b", Region::Part { message: 0, part: 1 }),
                 (f, Region::ToolDeclaration { tool: 0 }),
                 (g, Region::ToolDeclaration { tool: 1 }),
                 (DEFAULT_SETTINGS, Region::Setting),
-                ("Hi", Region::Content { message: 1, part: 0 }),
-                ("[THINK]Hm[/THINK]", Region::Reasoning { message: 2 }),
-                ("C", Region::Content { message: 2, part: 0 }),
-                (r#"[TOOL_CALLS]f[ARGS]{"k": 1}"#, Region::ToolCall { message: 2, call: 0 }),
-                ("[TOOL_RESULTS]x[/TOOL_RESULTS]", Region::ToolResult { message: 3 }),
-                ("x", Region::Content { message: 3, part: 0 }),
-                ("E", Region::Content { message: 5, part: 0 }),
+                ("Hi", Region::Part { message: 1, part: 0 }),
+                ("[THINK]Hm[/THINK]", Region::Part { message: 2, part: 0 }),
+                ("C", Region::Part { message: 2, part: 1 }),
+                (r#"[TOOL_CALLS]f[ARGS]{"k": 1}"#, Region::Part { message: 2, part: 2 }),
+                ("[TOOL_RESULTS]x[/TOOL_RESULTS]", Region::Part { message: 3, part: 0 }),
+                ("E", Region::Part { message: 5, part: 0 }),
             ],
         );
     }
@@ -1013,8 +1103,36 @@ mod tests {
 
         let conversation = conversation
             .with_message(Message::new(Role::Assistant).with_tool_call(ToolCall::new("f", object(vec![])).unwrap()))
-            .with_message(Message::text(Role::Tool, "done"));
+            .with_message(Message::new(Role::Tool).with_tool_result(ToolResult::new("done")));
         assert_eq!(renderer.render_prompt(&conversation), Ok(renderer.render(&conversation).unwrap()));
+    }
+
+    #[test]
+    fn test_mistral_5_renderer_render_prompt_incomplete_sampled_tokens() {
+        let renderer = renderer();
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        let response = "[THINK]Hm[/THINK]A[TOOL_CALLS]f[ARGS]{}</s>";
+        assert_resumed(&renderer, &conversation, &tokens(renderer.tokenizer(), response));
+    }
+
+    #[test]
+    fn test_mistral_5_renderer_render_prompt_incomplete_message() {
+        let renderer = renderer();
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        let assistant = Message::new(Role::Assistant);
+        let call = ToolCall::new("f", object(vec![])).unwrap();
+        for (message, expected) in [
+            (assistant.clone().with_reasoning("Hm"), "[THINK]Hm"),
+            (assistant.clone().with_reasoning(""), "[THINK]"),
+            (assistant.clone().with_reasoning("Hm").with_text("The answer is"), "[THINK]Hm[/THINK]The answer is"),
+            (assistant.clone().with_text("A").with_tool_call(call), "A[TOOL_CALLS]f[ARGS]{}"),
+            // Only a string without other parts loses its trailing spaces, like a prefix message in `mistral-common`.
+            (assistant.clone().with_text("A  "), "A"),
+            (assistant.clone().with_reasoning("Hm").with_text("A  "), "[THINK]Hm[/THINK]A  "),
+            (assistant.with_content_part(ContentPart::Text("A  ".to_string())), "A  "),
+        ] {
+            assert_continued(&renderer, renderer.tokenizer(), &conversation, message, expected);
+        }
     }
 
     #[test]
@@ -1025,24 +1143,34 @@ mod tests {
         assert!(matches!(
             renderer.render_prompt(&Conversation::default()),
             Err(RendererError::InvalidConversation { message })
-                if message == "a prompt must end with a `user` or `tool` message",
+                if message == "a prompt must end with a `user` or `tool` message or an incomplete message",
         ));
         let conversation =
             Conversation::new(vec![Message::text(Role::User, "Hi"), Message::text(Role::Assistant, "A")]);
         assert!(matches!(
             renderer.render_prompt(&conversation),
             Err(RendererError::InvalidConversation { message })
-                if message == "a prompt must end with a `user` or `tool` message",
+                if message == "a prompt must end with a `user` or `tool` message or an incomplete message",
+        ));
+
+        // An incomplete message is a response, which cannot start the conversation.
+        let conversation = Conversation::new(vec![Message::text(Role::Assistant, "A").with_is_complete(false)]);
+        assert!(matches!(
+            renderer.render_prompt(&conversation),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the response in the `assistant` message at index 0 must follow a `user` or `tool` \
+                    message",
         ));
 
         // Message validation takes precedence over the prompt ending.
         let conversation = Conversation::new(vec![
-            Message::text(Role::User, "Hi").with_reasoning("Hmm."),
+            Message::new(Role::User).with_reasoning("Hmm.").with_text("Hi"),
             Message::text(Role::Assistant, "A"),
         ]);
         assert!(matches!(
             renderer.render_prompt(&conversation),
-            Err(RendererError::InvalidConversation { message }) if message == "`user` messages cannot have reasoning",
+            Err(RendererError::InvalidConversation { message })
+                if message == "the `user` message at index 0 cannot have reasoning",
         ));
     }
 
@@ -1063,7 +1191,7 @@ mod tests {
         assert!(matches!(
             renderer.render_prompt_with_alignment(&conversation),
             Err(RendererError::InvalidConversation { message })
-                if message == "a prompt must end with a `user` or `tool` message",
+                if message == "a prompt must end with a `user` or `tool` message or an incomplete message",
         ));
     }
 
@@ -1082,8 +1210,9 @@ mod tests {
             ("city", JsonValue::String("Tokyo".to_string())),
             ("nested", object(vec![("b", JsonValue::Array(vec![JsonValue::Float(1.0)])), ("a", JsonValue::Null)])),
         ]);
-        let message = Message::text(Role::Assistant, "Checking.")
+        let message = Message::new(Role::Assistant)
             .with_reasoning("Let me check.")
+            .with_text("Checking.")
             .with_tool_call(ToolCall::new("get_weather", arguments).unwrap())
             .with_tool_call(ToolCall::new("get_time", JsonValue::Object(Vec::new())).unwrap());
         let rendered = renderer.render(&Conversation::new(vec![message.clone()])).unwrap();
@@ -1098,7 +1227,7 @@ mod tests {
         // An explicit empty reasoning block survives parsing.
         assert_eq!(
             renderer.parse(&tokens(renderer.tokenizer(), "[THINK][/THINK]Hi")),
-            Ok(Message::text(Role::Assistant, "Hi").with_reasoning("")),
+            Ok(Message::new(Role::Assistant).with_reasoning("").with_text("Hi")),
         );
     }
 
@@ -1110,10 +1239,10 @@ mod tests {
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "</s>x")),
             Err(RendererError::MalformedResponse { message })
-                if message == "unexpected token `x` at position 1 after the stop token",
+                if message == "unexpected token at position 1 after the stop token",
         ));
 
-        // Reasoning must start the response and end before the next block.
+        // Reasoning must end before the next block.
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "[THINK]a")),
             Err(RendererError::MalformedResponse { message })
@@ -1122,11 +1251,11 @@ mod tests {
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "[THINK]a[INST]")),
             Err(RendererError::MalformedResponse { message })
-                if message == "expected `[/THINK]` at position 2 but found `[INST]`",
+                if message == "unexpected control token at position 2",
         ));
         assert!(matches!(
-            renderer.parse(&tokens(renderer.tokenizer(), "a[THINK]b[/THINK]")),
-            Err(RendererError::MalformedResponse { message }) if message == "unexpected token `[THINK]` at position 1",
+            renderer.parse(&tokens(renderer.tokenizer(), "a[/THINK]b")),
+            Err(RendererError::MalformedResponse { message }) if message == "unexpected control token at position 1",
         ));
 
         // A tool call has a name followed by an arguments block.
@@ -1138,11 +1267,11 @@ mod tests {
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "[TOOL_CALLS]f[TOOL_CALLS]")),
             Err(RendererError::MalformedResponse { message })
-                if message == "expected `[ARGS]` at position 2 but found `[TOOL_CALLS]`",
+                if message == "unexpected control token at position 2",
         ));
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "[TOOL_CALLS]f[ARGS]{}[INST]")),
-            Err(RendererError::MalformedResponse { message }) if message == "unexpected token `[INST]` at position 5",
+            Err(RendererError::MalformedResponse { message }) if message == "unexpected control token at position 5",
         ));
 
         // The arguments must form a single JSON object.
@@ -1168,13 +1297,44 @@ mod tests {
     #[test]
     fn test_mistral_5_renderer_parse_with_regions() {
         let call = ToolCall::new("f", object(vec![("x", JsonValue::Integer(1))])).unwrap();
-        let message = Message::text(Role::Assistant, "Hi")
+        let message = Message::new(Role::Assistant)
             .with_reasoning("Hm.")
+            .with_text("Hi")
             .with_tool_call(call.clone())
             .with_tool_call(call);
         assert_parsed_regions(&renderer(), &message);
 
+        // Text and reasoning can alternate.
+        let message = Message::text(Role::Assistant, "A")
+            .with_reasoning("B")
+            .with_reasoning("C")
+            .with_text("D")
+            .with_reasoning("E");
+        assert_parsed_regions(&renderer(), &message);
+
         // An empty response has no regions, even if it has a stop token.
         assert_response_regions(&renderer(), renderer().tokenizer(), "</s>", &[]);
+    }
+
+    #[test]
+    fn test_mistral_5_response_format() {
+        let call = ToolCall::new("q", object(vec![("é", JsonValue::String("q".to_string()))])).unwrap();
+        let message = Message::text(Role::Assistant, "qé")
+            .with_reasoning("é q")
+            .with_reasoning("")
+            .with_text("q")
+            .with_tool_call(call.clone())
+            .with_tool_call(call);
+        assert_streamed(
+            renderer().tokenizer(),
+            Mistral5ResponseFormat::default(),
+            "qé[THINK]é q[/THINK][THINK][/THINK]q[TOOL_CALLS]q[ARGS]{\"é\": \"q\"}\
+            [TOOL_CALLS]q[ARGS]{\"é\": \"q\"}</s>",
+            &message,
+            &[
+                ResponseEvent::ToolName { name: "q".to_string() },
+                ResponseEvent::Delta { kind: ResponsePartKind::ToolCall, text: "{\"é\": \"q\"}".to_string() },
+            ],
+        );
     }
 }

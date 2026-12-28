@@ -10,7 +10,8 @@ use thiserror::Error;
 
 // TODO(eaplatanios): Review this module.
 
-/// Error returned when JSON text cannot be parsed or when a [`JsonValue`] cannot be serialized.
+/// Error returned when JSON text cannot be parsed or when a [`JsonValue`] cannot be serialized. A parsing error
+/// contains the position of the problem but none of the text, which can be private.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum JsonError {
     #[error("invalid JSON: {message}")]
@@ -408,9 +409,8 @@ impl<'o> JsonParser<'o> {
         }
 
         let number = &self.json[start..self.position];
-        let invalid_number = |description: &str| JsonError::Invalid {
-            message: format!("number `{number}` at byte {start} {description}"),
-        };
+        let invalid_number =
+            |description: &str| JsonError::Invalid { message: format!("the number at byte {start} {description}") };
         if float {
             // Rust parses decimal numbers with correct rounding, so the result matches Python's `float`.
             let value = number.parse::<f64>().unwrap();
@@ -522,8 +522,8 @@ impl<'o> JsonParser<'o> {
 
     /// Returns the error for the unexpected character, or the unexpected end of the input, at the current position.
     fn unexpected_character(&self) -> JsonError {
-        match self.json[self.position..].chars().next() {
-            Some(character) => self.error(format!("unexpected character `{character}`")),
+        match self.peek() {
+            Some(_) => self.error("unexpected character"),
             None => self.error("unexpected end of input"),
         }
     }
@@ -654,19 +654,19 @@ mod tests {
         ));
         assert!(matches!(
             JsonValue::parse("NaN"),
-            Err(JsonError::Invalid { message }) if message == "unexpected character `N` at byte 0",
+            Err(JsonError::Invalid { message }) if message == "unexpected character at byte 0",
         ));
         assert!(matches!(
             JsonValue::parse("[1,]"),
-            Err(JsonError::Invalid { message }) if message == "unexpected character `]` at byte 3",
+            Err(JsonError::Invalid { message }) if message == "unexpected character at byte 3",
         ));
         assert!(matches!(
             JsonValue::parse("{\"a\" 1}"),
-            Err(JsonError::Invalid { message }) if message == "unexpected character `1` at byte 5",
+            Err(JsonError::Invalid { message }) if message == "unexpected character at byte 5",
         ));
         assert!(matches!(
             JsonValue::parse(r#"{"a":1 "b":2}"#),
-            Err(JsonError::Invalid { message }) if message == "unexpected character `\"` at byte 7",
+            Err(JsonError::Invalid { message }) if message == "unexpected character at byte 7",
         ));
         assert!(matches!(
             JsonValue::parse(r#"{"a":1"#),
@@ -674,17 +674,17 @@ mod tests {
         ));
         assert!(matches!(
             JsonValue::parse("{1: 2}"),
-            Err(JsonError::Invalid { message }) if message == "unexpected character `1` at byte 1",
+            Err(JsonError::Invalid { message }) if message == "unexpected character at byte 1",
         ));
         assert!(matches!(
             JsonValue::parse("[1] x"),
-            Err(JsonError::Invalid { message }) if message == "unexpected character `x` at byte 4",
+            Err(JsonError::Invalid { message }) if message == "unexpected character at byte 4",
         ));
 
         // Numbers.
         assert!(matches!(
             JsonValue::parse("01"),
-            Err(JsonError::Invalid { message }) if message == "unexpected character `1` at byte 1",
+            Err(JsonError::Invalid { message }) if message == "unexpected character at byte 1",
         ));
         assert!(matches!(
             JsonValue::parse("-"),
@@ -700,12 +700,12 @@ mod tests {
         ));
         assert!(matches!(
             JsonValue::parse("1e400"),
-            Err(JsonError::Invalid { message }) if message == "number `1e400` at byte 0 is not finite",
+            Err(JsonError::Invalid { message }) if message == "the number at byte 0 is not finite",
         ));
         assert!(matches!(
             JsonValue::parse("9223372036854775808"),
             Err(JsonError::Invalid { message })
-                if message == "number `9223372036854775808` at byte 0 does not fit in an `i64`",
+                if message == "the number at byte 0 does not fit in an `i64`",
         ));
 
         // Strings.

@@ -36,6 +36,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tk-convert.workspace = true
 tokenizers.workspace = true
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 base64.workspace = true

@@ -1,8 +1,8 @@
 # Sequence Benchmarks
 
 Run from the repository root with the workspace Rust toolchain. The default suite needs no model files. It compares
-the first and repeated calls for encoding, decoding, rendering, alignment and annotation queries. Enable
-`benchmark-allocations` to collect memory statistics for repeated calls in a separate build.
+the first and repeated calls for encoding, decoding, rendering, response parsing, alignment and annotation queries.
+Enable `benchmark-allocations` to collect memory statistics for repeated calls in a separate build.
 
 ```sh
 cargo bench --locked -p ryft-sequences --bench sequences

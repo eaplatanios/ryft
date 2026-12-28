@@ -17,6 +17,7 @@ use tokenizers::{EncodeOptions, Token, Tokenizer as Encoder, from_json as load_e
 use crate::tokenizers::alignment::{OriginCursor, TokenOrigins, align_text, align_tokens};
 use crate::tokenizers::decoding::PendingBytes;
 use crate::tokenizers::matching::{LiteralTokenMatcher, MAXIMUM_NATIVE_SPLIT_BYTES, SplitPattern};
+use crate::tokenizers::normalization::NormalizedText;
 use crate::tokenizers::{
     Bytes, PendingTextEncoder, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, TokenizerError, Tokens,
 };
@@ -38,7 +39,9 @@ use crate::{AlignmentBuilder, Processed, StreamingProcessor};
 ///
 ///   - `ByteLevel` represents each byte by a character. Optional `Split` steps isolate regular expression matches
 ///     before `ByteLevel`, which must disable `add_prefix_space` and `use_regex`. A piece in the vocabulary bypasses
-///     merging when `ignore_merges` is set. Decoding replaces invalid UTF-8 as in [`String::from_utf8_lossy`].
+///     merging when `ignore_merges` is set. Decoding replaces invalid UTF-8 as in [`String::from_utf8_lossy`]. An
+///     optional `NFC` normalizer first composes the characters of each span between added tokens (e.g., `e` and a
+///     combining accent become `é`). Decoding returns the composed characters.
 ///   - Unicode BPE replaces each space with a single character and falls back to the UTF-8 bytes of characters outside
 ///     the vocabulary. Decoding replaces the marker with a space before `ByteFallback` and `Fuse`, so the marker itself
 ///     need not round trip. An invalid run of fallback tokens decodes to one `U+FFFD` per byte.
@@ -47,15 +50,18 @@ use crate::{AlignmentBuilder, Processed, StreamingProcessor};
 /// holds back the last piece. It holds back all ordinary text up to the next added token if there is no `Split` step,
 /// if a pattern depends on the text before its matches (e.g., through a look-behind), or if a pattern has a construct
 /// that Ryft cannot analyze (e.g., a backreference). With Unicode BPE, it holds back the last characters for as long as
-/// merges can join them with the next ones. Every chunk goes over the text that is held back again, so prefer larger
-/// chunks for a tokenizer that holds back all ordinary text.
+/// merges can join them with the next ones. With an `NFC` normalizer, it also holds back the last character and the
+/// combining characters after it, because the next ones can still change them. It holds back more text in the rare case
+/// that a piece ends between characters that normalization replaced together. Every chunk goes over the text that is
+/// held back again, so prefer larger chunks for a tokenizer that holds back all ordinary text.
 ///
 /// [`Tokenizer::token_bytes`] preserves the UTF-8 spelling of each vocabulary entry, including space markers. The
 /// exception is a Unicode BPE fallback token such as `<0xC3>`, which contributes the single byte `0xc3`.
 ///
 /// Encoding does not apply the `TemplateProcessing` post-processor, which can only prepend one special token to
-/// sequence `A`. Insert [`Self::start_token`] before a complete input yourself. Dropout, truncation, padding and
-/// context-dependent added tokens are unsupported. Each ordinary model token must fit in the encoder's limit of
+/// sequence `A` and can follow a `ByteLevel` step in a `Sequence`. Insert [`Self::start_token`] before a complete input
+/// yourself. Dropout, truncation, padding and context-dependent added tokens are unsupported, and so are added tokens
+/// with `normalized: true` in a file with a normalizer. Each ordinary model token must fit in the encoder's limit of
 /// 65,535 bytes.
 #[derive(Clone)]
 pub struct HuggingFaceTokenizer {
@@ -155,6 +161,72 @@ impl HuggingFaceTokenizer {
         Self::from_json(&json)
     }
 
+    /// Returns this tokenizer with `tokens` as special tokens, as if its file had flagged them as such. Tokens that are
+    /// already special stay special. The identifiers of all tokens stay the same.
+    ///
+    /// Some releases list the markers of their chat format (e.g., `<think>` and `<tool_call>`) as added tokens that are
+    /// not special. [`SpecialTokenEncoding::Literal`] recognizes such tokens, so the content of a message could inject
+    /// a marker. Flag these markers before passing the tokenizer to a [`Renderer`](crate::Renderer), which requires
+    /// that the tokens of its format are special.
+    ///
+    /// The tokenizer does not treat every added token as special, because some vocabularies also have added tokens for
+    /// ordinary text. For example, those of Gemma 3 include runs of newlines and tabs. Literal text must keep these
+    /// tokens, and [`SpecialTokenDecoding::Skip`] must not omit them.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use ryft_sequences::{HuggingFaceTokenizer, SpecialTokenEncoding, Tokenizer, TokenizerError};
+    /// #
+    /// # fn main() -> Result<(), TokenizerError> {
+    /// let tokenizer = HuggingFaceTokenizer::from_json(r#"{
+    ///     "added_tokens": [{"id": 3, "content": "<a>", "special": false}],
+    ///     "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+    ///     "decoder": {"type": "ByteLevel"},
+    ///     "model": {"type": "BPE", "vocab": {"<": 0, "a": 1, ">": 2}, "merges": []}
+    /// }"#)?;
+    /// assert_eq!(tokenizer.encode("<a>", SpecialTokenEncoding::Literal)?, &[3]);
+    ///
+    /// let tokenizer = tokenizer.with_special_tokens(&["<a>"])?;
+    /// assert_eq!(tokenizer.encode("<a>", SpecialTokenEncoding::Literal)?, &[0, 1, 2]);
+    /// assert_eq!(tokenizer.encode("<a>", SpecialTokenEncoding::Parse)?, &[3]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenizerError::InvalidSpecialToken`] if the vocabulary lacks one of `tokens` or if the BPE model of
+    /// the file also has it. Ordinary text could still produce a token of the model, so it must be flagged in the file.
+    pub fn with_special_tokens(mut self, tokens: &[&str]) -> Result<Self, TokenizerError> {
+        for &token in tokens {
+            let error = |message: &str| TokenizerError::InvalidSpecialToken {
+                token: token.to_string(),
+                message: message.to_string(),
+            };
+            let id = self.vocabulary.get(token).ok_or_else(|| error("the vocabulary does not contain it"))?;
+
+            // The encoder also has placeholders for the bytes that the model lacks, which have no original identifier.
+            let index = self.encoder.token_to_id(token);
+            if index.is_some_and(|index| (index as usize) < self.encoder_vocabulary.ids.len()) {
+                return Err(error("the BPE model contains it"));
+            }
+            self.entries.get_mut(id).unwrap().special = true;
+        }
+
+        // Like the special tokens of a file, the new ones match in the first pass and only in parsed text.
+        let other_contents = |matcher: &Option<LiteralTokenMatcher>| {
+            let contents = matcher.iter().flat_map(LiteralTokenMatcher::contents);
+            contents.filter(|content| !tokens.contains(&content.as_str())).cloned().collect::<Vec<_>>()
+        };
+        let mut unnormalized = other_contents(&self.unnormalized_matcher);
+        unnormalized.extend(tokens.iter().map(|token| token.to_string()));
+        self.unnormalized_matcher = LiteralTokenMatcher::new(&unnormalized, "added_tokens")?;
+        self.literal_matcher = LiteralTokenMatcher::new(&other_contents(&self.literal_matcher), "added_tokens")?;
+        self.normalized_matcher = LiteralTokenMatcher::new(&other_contents(&self.normalized_matcher), "added_tokens")?;
+        Ok(self)
+    }
+
     /// Returns the special token that the `TemplateProcessing` post-processor of the tokenizer prepends to a complete
     /// input, such as a standalone prompt, or [`None`] if it prepends none. [`Tokenizer::encode`] never adds this token
     /// itself. Do not insert it again before text that already spells it if you encode that text with
@@ -189,7 +261,9 @@ impl HuggingFaceTokenizer {
             for key in ["single_word", "lstrip", "rstrip"] {
                 validate_boolean(token.get(key), Some(false), false, &format!("{path}.{key}"))?;
             }
-            if normalize && (special || matches!(alphabet, Alphabet::Unicode(_))) {
+            if normalize
+                && (special || matches!(alphabet, Alphabet::ByteLevel { nfc: true, .. } | Alphabet::Unicode(_)))
+            {
                 return Err(TokenizerError::Serialization {
                     message: format!("`{path}.normalized` must be `false` but is `true`"),
                 });
@@ -335,26 +409,35 @@ impl HuggingFaceTokenizer {
         offset: usize,
         finish: bool,
         tokens: &mut Vec<TokenId>,
-        origins: Option<&mut TokenOrigins>,
+        mut origins: Option<&mut TokenOrigins>,
     ) -> Result<usize, TokenizerError> {
+        let normalized = match &self.alphabet {
+            Alphabet::ByteLevel { nfc: true, .. } => NormalizedText::nfc(segment, finish),
+            _ => NormalizedText::unchanged(segment),
+        };
+
+        let text = normalized.text();
         let mut pieces = Vec::new();
         let encoded_length = match &self.alphabet {
-            Alphabet::ByteLevel { delegation_limit: Some(limit), .. } if finish && segment.len() <= *limit => {
-                pieces.push(segment);
-                segment.len()
+            Alphabet::ByteLevel { delegation_limit: Some(limit), .. } if finish && text.len() <= *limit => {
+                pieces.push(text);
+                text.len()
             }
             Alphabet::ByteLevel { split_patterns, .. } => {
                 // An encoder that splits text itself leaves each of these pieces whole. The only lookahead in the
                 // patterns that it recognizes is `\s+(?!\S)`, which also matches at the end of a piece.
-                Self::split_segment(segment, split_patterns, finish, &mut pieces)?
+                Self::split_segment(text, split_patterns, finish, &mut pieces)?
             }
             Alphabet::Unicode(space_marker) => {
-                let end = if finish { segment.len() } else { self.merge_boundary(segment, *space_marker) };
-                pieces.push(&segment[..end]);
+                let end = if finish { text.len() } else { self.merge_boundary(text, *space_marker) };
+                pieces.push(&text[..end]);
                 end
             }
         };
-        if encoded_length == 0 {
+
+        // The next chunk of a stream normalizes the rest of the original text again, so that rest cannot start between
+        // characters that a replacement covers together. Keep the entire segment pending in this rare case.
+        if encoded_length == 0 || !normalized.can_split(encoded_length) {
             return Ok(0);
         }
 
@@ -365,8 +448,18 @@ impl HuggingFaceTokenizer {
                 .map_err(|error| TokenizerError::Encoding { message: error.to_string() })?;
         }
 
-        self.append_tokens(&segment[..encoded_length], offset, &encoded, tokens, origins)?;
-        Ok(encoded_length)
+        let origin_count = origins.as_deref().map_or(0, Vec::len);
+        self.append_tokens(&text[..encoded_length], offset, &encoded, tokens, origins.as_deref_mut())?;
+        if !normalized.is_changed() {
+            return Ok(encoded_length);
+        }
+
+        // The origins of the new tokens still refer to the normalized text.
+        for origin in origins.into_iter().flat_map(|origins| &mut origins[origin_count..]) {
+            let range = normalized.original_range(origin.start - offset..origin.end - offset);
+            *origin = offset + range.start..offset + range.end;
+        }
+        Ok(normalized.original_range(0..encoded_length).end)
     }
 
     /// Translates the dense identifiers in `encoded` to the original ones and appends them to `tokens`. When requested,
@@ -588,7 +681,7 @@ impl Tokenizer for HuggingFaceTokenizer {
     fn encoder(
         &self,
         special_tokens: SpecialTokenEncoding,
-    ) -> impl StreamingProcessor<str, Output = Vec<TokenId>, Error = TokenizerError> {
+    ) -> impl StreamingProcessor<str, Output = Vec<TokenId>, Error = TokenizerError> + Send {
         PendingTextEncoder::new(move |text, finish| self.encode_text(text, special_tokens, finish, None))
     }
 
@@ -610,7 +703,7 @@ impl Tokenizer for HuggingFaceTokenizer {
     fn decoder(
         &self,
         special_tokens: SpecialTokenDecoding,
-    ) -> impl StreamingProcessor<[TokenId], Output = String, Error = TokenizerError> {
+    ) -> impl StreamingProcessor<[TokenId], Output = String, Error = TokenizerError> + Send {
         HuggingFaceTokenDecoder::new(self, special_tokens)
     }
 }
@@ -722,6 +815,9 @@ impl StreamingProcessor<[TokenId]> for HuggingFaceTokenDecoder<'_> {
 enum Alphabet {
     /// GPT-2 byte level alphabet.
     ByteLevel {
+        /// Whether to normalize the text between added tokens to NFC before splitting it.
+        nfc: bool,
+
         /// Patterns of the `Split` steps, which apply in order.
         split_patterns: Vec<SplitPattern>,
 
@@ -748,10 +844,13 @@ impl Alphabet {
         }
         validate_disabled(&model["dropout"], "model.dropout", "a number", Value::is_number)?;
         for key in ["continuing_subword_prefix", "end_of_word_suffix"] {
-            validate_disabled(&model[key], &format!("model.{key}"), "a string", Value::is_string)?;
+            // An empty string adds nothing to a symbol, like `null`.
+            if model[key] != "" {
+                validate_disabled(&model[key], &format!("model.{key}"), "a string", Value::is_string)?;
+            }
         }
 
-        if normalizer.is_null() {
+        if normalizer.is_null() || normalizer["type"] == "NFC" {
             validate_component(decoder, "decoder", "ByteLevel")?;
             validate_disabled(&model["unk_token"], "model.unk_token", "a string", Value::is_string)?;
             validate_boolean(model.get("byte_fallback"), Some(false), false, "model.byte_fallback")?;
@@ -812,7 +911,7 @@ impl Alphabet {
         Ok(Self::Unicode(marker))
     }
 
-    /// Extracts the isolated regular expression splits that precede the byte level alphabet.
+    /// Extracts the normalizer and the isolated regular expression splits that precede the byte level alphabet.
     fn from_byte_level(definition: &Value) -> Result<Self, TokenizerError> {
         let pre_tokenizer = &definition["pre_tokenizer"];
         let (byte_level, splits, path) = if pre_tokenizer["type"] == "Sequence" {
@@ -853,7 +952,9 @@ impl Alphabet {
                 message: format!("`{path}.pattern` is not a valid regular expression: {error}"),
             })?);
         }
-        Ok(Self::ByteLevel { split_patterns, delegation_limit })
+
+        let nfc = definition["normalizer"]["type"] == "NFC";
+        Ok(Self::ByteLevel { nfc, split_patterns, delegation_limit })
     }
 
     /// Builds the ordinary encoder and maps its dense identifiers back to the original vocabulary.
@@ -863,8 +964,12 @@ impl Alphabet {
         vocabulary: &mut HashMap<String, TokenId>,
         entries: &mut HashMap<TokenId, VocabularyEntry>,
     ) -> Result<(Encoder, EncoderVocabulary), TokenizerError> {
-        if matches!(self, Self::ByteLevel { split_patterns, delegation_limit: None } if !split_patterns.is_empty()) {
-            definition["pre_tokenizer"] = Value::Null;
+        if let Self::ByteLevel { split_patterns, delegation_limit, .. } = self {
+            // Ryft normalizes the text itself because it has to know where each normalized character comes from.
+            definition["normalizer"] = Value::Null;
+            if delegation_limit.is_none() && !split_patterns.is_empty() {
+                definition["pre_tokenizer"] = Value::Null;
+            }
         }
 
         let model = &mut definition["model"];
@@ -1184,11 +1289,31 @@ fn parse_start_token(
     if processor.is_null() || processor["type"] == "ByteLevel" {
         return Ok(None);
     }
-    validate_component(processor, "post_processor", "TemplateProcessing")?;
-    let single = &processor["single"];
-    let pieces = single.as_array().ok_or_else(|| TokenizerError::Serialization {
-        message: "`post_processor.single` must be an array".to_string(),
-    })?;
+
+    // `ByteLevel` only changes the offsets of the tokens, which Ryft computes itself.
+    let (template, path) = if processor["type"] == "Sequence" {
+        match processor["processors"].as_array().map(Vec::as_slice) {
+            Some([byte_level, template]) if byte_level["type"] == "ByteLevel" => {
+                (template, "post_processor.processors[1]")
+            }
+            _ => {
+                return Err(TokenizerError::Serialization {
+                    message: "`post_processor.processors` must be a `ByteLevel` step followed by a \
+                        `TemplateProcessing` step"
+                        .to_string(),
+                });
+            }
+        }
+    } else {
+        (processor, "post_processor")
+    };
+
+    validate_component(template, path, "TemplateProcessing")?;
+
+    let single = &template["single"];
+    let pieces = single
+        .as_array()
+        .ok_or_else(|| TokenizerError::Serialization { message: format!("`{path}.single` must be an array") })?;
     let sequence = json!({"Sequence": {"id": "A", "type_id": 0}});
     let name = match pieces.as_slice() {
         [only] if only == &sequence => return Ok(None),
@@ -1199,13 +1324,13 @@ fn parse_start_token(
     }
     .ok_or_else(|| TokenizerError::Serialization {
         message: format!(
-            "`post_processor.single` must be `[Sequence A]` or `[SpecialToken, Sequence A]` with \
+            "`{path}.single` must be `[Sequence A]` or `[SpecialToken, Sequence A]` with \
             `type_id` `0` but is `{single}`"
         ),
     })?;
 
     // The template name may differ from the spelling in the added vocabulary.
-    let token = &processor["special_tokens"][name];
+    let token = &template["special_tokens"][name];
     let mapping = token["ids"].as_array().zip(token["tokens"].as_array());
     let Some((ids, tokens)) = mapping.filter(|(ids, tokens)| {
         token["id"] == name
@@ -1214,7 +1339,7 @@ fn parse_start_token(
             && tokens.iter().all(Value::is_string)
     }) else {
         return Err(TokenizerError::Serialization {
-            message: format!("invalid token mapping for `{name}` in `post_processor.special_tokens`"),
+            message: format!("invalid token mapping for `{name}` in `{path}.special_tokens`"),
         });
     };
     let ([id], [Value::String(content)]) = (ids.as_slice(), tokens.as_slice()) else {
@@ -1373,6 +1498,22 @@ mod tests {
         HuggingFaceTokenizer::from_json(&definition.to_string())
     }
 
+    /// Returns a tokenizer that adds an `NFC` normalizer to [`definition`] and splits text with [`CL100K`]. Each byte
+    /// without a token in that definition has a token whose identifier is `256` plus the byte.
+    fn nfc_tokenizer() -> HuggingFaceTokenizer {
+        modified_tokenizer(|definition| {
+            definition["normalizer"] = json!({"type": "NFC"});
+            definition["added_tokens"][2]["normalized"] = json!(false);
+            definition["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(CL100K);
+
+            let vocabulary = definition["model"]["vocab"].as_object_mut().unwrap();
+            for (byte, character) in BYTE_CHARACTERS.into_iter().enumerate() {
+                vocabulary.entry(character.to_string()).or_insert(json!(256 + byte));
+            }
+        })
+        .unwrap()
+    }
+
     /// Returns a Unicode BPE definition with complete byte fallback and a start token.
     fn unicode_definition() -> Value {
         let mut vocabulary = json!({"▁": 256, "a": 257, "▁a": 258, "<bos>": 259, "<unk>": 260});
@@ -1470,6 +1611,14 @@ mod tests {
         .unwrap();
         assert_eq!(tokenizer.vocabulary_size(), 15);
         assert_eq!(tokenizer.encode("<c>", SpecialTokenEncoding::Parse), Ok(vec![5, 2, 6]));
+
+        // An empty prefix or suffix has no effect.
+        let tokenizer = modified_tokenizer(|definition| {
+            definition["model"]["continuing_subword_prefix"] = json!("");
+            definition["model"]["end_of_word_suffix"] = json!("");
+        })
+        .unwrap();
+        assert_eq!(tokenizer.encode("ca abc", SpecialTokenEncoding::Parse), Ok(vec![13, 9, 2]));
     }
 
     #[test]
@@ -1491,6 +1640,11 @@ mod tests {
             modified_tokenizer(|definition| definition["normalizer"] = json!({ "type": "Lowercase" })),
             Err(TokenizerError::Serialization { message })
                 if message == "`normalizer` of type `Lowercase` is not supported",
+        ));
+        assert!(matches!(
+            modified_tokenizer(|definition| definition["normalizer"] = json!({ "type": "NFC" })),
+            Err(TokenizerError::Serialization { message })
+                if message == "`added_tokens[2].normalized` must be `false` but is `true`",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["truncation"] = json!({ "max_length": 8 })),
@@ -1852,6 +2006,30 @@ mod tests {
                 if message == "the template entry `<bos>` must represent exactly one token",
         ));
 
+        // A sequence must have a template after its only `ByteLevel` step.
+        for steps in [
+            json!(null),
+            json!([{"type": "ByteLevel"}]),
+            json!([{"type": "TemplateProcessing"}, {"type": "ByteLevel"}]),
+        ] {
+            assert!(matches!(
+                modified_tokenizer(|definition| {
+                    definition["post_processor"] = json!({"type": "Sequence", "processors": steps});
+                }),
+                Err(TokenizerError::Serialization { message })
+                    if message == "`post_processor.processors` must be a `ByteLevel` step followed by a \
+                        `TemplateProcessing` step",
+            ));
+        }
+        assert!(matches!(
+            modified_tokenizer(|definition| {
+                let steps = json!([{"type": "ByteLevel"}, {"type": "BertProcessing"}]);
+                definition["post_processor"] = json!({"type": "Sequence", "processors": steps});
+            }),
+            Err(TokenizerError::Serialization { message })
+                if message == "`post_processor.processors[1]` of type `BertProcessing` is not supported",
+        ));
+
         assert!(matches!(
             modified_unicode_tokenizer(|definition| definition["added_tokens"] = json!([])),
             Err(TokenizerError::Serialization { message })
@@ -1920,6 +2098,107 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn test_hugging_face_tokenizer_with_special_tokens() {
+        // The first added token stays special, and the others match in different passes until they become special.
+        let tokenizer =
+            modified_tokenizer(|definition| definition["added_tokens"][1]["special"] = json!(false)).unwrap();
+        let text = "abc<c>! ab<b><c>";
+        assert_eq!(tokenizer.encode(text, SpecialTokenEncoding::Literal), Ok(vec![8, 16, 9, 17, 5, 2, 6]));
+        assert_eq!(tokenizer.decode(&[8, 16, 17, 15], SpecialTokenDecoding::Skip), Ok("abc<c>!<b>".to_string()));
+
+        let flagged_tokenizer = tokenizer.clone().with_special_tokens(&["<c>!", "<b>", "<c>"]).unwrap();
+        assert_eq!(
+            encode_with_origins(&flagged_tokenizer, text, SpecialTokenEncoding::Literal),
+            &[
+                (8, 0..3),
+                (5, 3..4),
+                (2, 4..5),
+                (6, 5..6),
+                (4, 6..7),
+                (9, 7..10),
+                (5, 10..11),
+                (1, 11..12),
+                (6, 12..13),
+                (5, 13..14),
+                (2, 14..15),
+                (6, 15..16),
+            ],
+        );
+        assert_eq!(
+            encode_with_origins(&flagged_tokenizer, text, SpecialTokenEncoding::Parse),
+            &[(8, 0..3), (16, 3..7), (9, 7..10), (17, 10..13), (15, 13..16)],
+        );
+        assert_eq!(
+            decode_with_origins(&flagged_tokenizer, &[7, 16, 17, 15, 2], SpecialTokenDecoding::Skip),
+            &[('a', vec![0..1]), ('b', vec![0..1]), ('c', vec![4..5])],
+        );
+        assert_eq!(
+            flagged_tokenizer.decode(&[8, 16, 17, 15], SpecialTokenDecoding::Keep),
+            Ok("abc<c>!<b><c>".to_string()),
+        );
+
+        // Tokens that are not in the list keep their meaning.
+        let tokenizer = tokenizer.with_special_tokens(&["<b>"]).unwrap();
+        assert_eq!(tokenizer.encode("<c>!<b>", SpecialTokenEncoding::Literal), Ok(vec![16, 5, 1, 6]));
+        assert_eq!(tokenizer.encode("<c><b>", SpecialTokenEncoding::Parse), Ok(vec![15, 17]));
+
+        // An added token can be a character that the model lacks or that the file already flags as special.
+        let tokenizer = modified_tokenizer(|definition| {
+            let tokens = definition["added_tokens"].as_array_mut().unwrap();
+            tokens.push(json!({"content": "z", "id": 18, "special": false}));
+            tokens.push(json!({"content": "!", "id": 4, "special": true}));
+        })
+        .unwrap();
+        assert_eq!(tokenizer.encode("z", SpecialTokenEncoding::Literal), Ok(vec![18]));
+        let tokenizer = tokenizer.with_special_tokens(&["z", "!"]).unwrap();
+        assert_eq!(tokenizer.encode("z!", SpecialTokenEncoding::Parse), Ok(vec![18, 4]));
+        assert!(matches!(
+            tokenizer.encode("z", SpecialTokenEncoding::Literal),
+            Err(TokenizerError::Encoding { message }) if message == "the vocabulary has no token for the byte `0x7a`",
+        ));
+
+        // The Unicode alphabet has the same rules.
+        let tokenizer = modified_unicode_tokenizer(|definition| {
+            let tokens = definition["added_tokens"].as_array_mut().unwrap();
+            tokens.push(json!({"content": "<a>", "id": 261, "special": false, "normalized": false}));
+        })
+        .unwrap();
+        assert_eq!(tokenizer.encode("<a> a", SpecialTokenEncoding::Literal), Ok(vec![261, 258]));
+        let tokenizer = tokenizer.with_special_tokens(&["<a>"]).unwrap();
+        assert_eq!(
+            encode_with_origins(&tokenizer, "<a> a", SpecialTokenEncoding::Literal),
+            &[(0x3c, 0..1), (257, 1..2), (0x3e, 2..3), (258, 3..5)],
+        );
+        assert_eq!(encode_with_origins(&tokenizer, "<a> a", SpecialTokenEncoding::Parse), &[(261, 0..3), (258, 3..5)]);
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_with_special_tokens_errors() {
+        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
+        assert!(matches!(
+            tokenizer.clone().with_special_tokens(&["<b>", "<d>"]),
+            Err(TokenizerError::InvalidSpecialToken { token, message })
+                if token == "<d>" && message == "the vocabulary does not contain it",
+        ));
+
+        // Merges can produce a token of the model, even if it is also an added token.
+        assert!(matches!(
+            tokenizer.with_special_tokens(&["ab"]),
+            Err(TokenizerError::InvalidSpecialToken { token, message })
+                if token == "ab" && message == "the BPE model contains it",
+        ));
+        let tokenizer = modified_tokenizer(|definition| {
+            definition["added_tokens"][2] = json!({"content": "ab", "id": 7, "special": false});
+        });
+        assert!(matches!(
+            tokenizer.unwrap().with_special_tokens(&["ab"]),
+            Err(TokenizerError::InvalidSpecialToken { token, message })
+                if token == "ab" && message == "the BPE model contains it",
+        ));
+    }
+
+    #[test]
     fn test_hugging_face_tokenizer_start_token() {
         let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
         assert_eq!(tokenizer.start_token(), None);
@@ -1948,6 +2227,14 @@ mod tests {
         })
         .unwrap();
         assert_eq!(tokenizer.start_token(), Some(15));
+
+        // The template can follow a `ByteLevel` step.
+        let tokenizer = modified_unicode_tokenizer(|definition| {
+            let template = definition["post_processor"].take();
+            definition["post_processor"] = json!({"type": "Sequence", "processors": [{"type": "ByteLevel"}, template]});
+        })
+        .unwrap();
+        assert_eq!(tokenizer.start_token(), Some(259));
     }
 
     #[test]
@@ -2279,6 +2566,41 @@ mod tests {
     }
 
     #[test]
+    fn test_hugging_face_tokenizer_encode_with_alignment_nfc() {
+        // The composed `é` comes from `e` and its accent. Unchanged text keeps its own bytes, even inside a character.
+        let tokenizer = nfc_tokenizer();
+        assert_eq!(
+            encode_with_origins(&tokenizer, "abe\u{301} aÅ", SpecialTokenEncoding::Parse),
+            vec![(7, 0..2), (12, 2..5), (3, 5..6), (0, 6..7), (10, 7..8), (0x185, 8..9)],
+        );
+
+        // If several tokens encode a character that replaces others, each of them comes from all of the others.
+        assert_eq!(
+            encode_with_origins(&tokenizer, "a\u{212b}", SpecialTokenEncoding::Parse),
+            vec![(0, 0..1), (10, 1..4), (0x185, 1..4)],
+        );
+        assert_eq!(
+            encode_with_origins(&tokenizer, "\u{1100}\u{1161}\u{11a8}a", SpecialTokenEncoding::Parse),
+            vec![(0x1ea, 0..9), (0x1b0, 0..9), (0x181, 0..9), (0, 9..10)],
+        );
+        assert_eq!(
+            encode_with_origins(&tokenizer, "b\u{302}\u{316}b", SpecialTokenEncoding::Parse),
+            vec![(1, 0..1), (0x1cc, 1..5), (0x196, 1..5), (0x1cc, 1..5), (0x182, 1..5), (1, 5..6)],
+        );
+
+        // Added tokens match the original text, so a mark cannot combine with their last character. In literal text, it
+        // combines with `>` to `≯`.
+        assert_eq!(
+            encode_with_origins(&tokenizer, "e\u{301}<c>\u{338}<b>\u{338}", SpecialTokenEncoding::Parse),
+            vec![(12, 0..3), (15, 3..6), (0x1cc, 6..7), (0x1b8, 7..8), (17, 8..11), (0x1cc, 11..12), (0x1b8, 12..13)],
+        );
+        assert_eq!(
+            encode_with_origins(&tokenizer, "<c>\u{338}", SpecialTokenEncoding::Literal),
+            vec![(5, 0..1), (2, 1..2), (0x1e2, 2..5), (0x189, 2..5), (0x1af, 2..5)],
+        );
+    }
+
+    #[test]
     fn test_hugging_face_tokenizer_encode_with_alignment_sparse_identifiers() {
         let tokenizer = modified_tokenizer(|definition| {
             definition["model"]["vocab"]["d"] = json!(TokenId::MAX - 2);
@@ -2485,6 +2807,39 @@ mod tests {
             let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Parse);
             assert_eq!(encoder.process("ca ca "), Ok(vec![]));
             assert_streamed_encoding(&tokenizer, "abc ab<c>ab c", SpecialTokenEncoding::Parse);
+        }
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_encoder_nfc() {
+        // The next chunk can combine with the last character, or with the last character and its accents.
+        let tokenizer = nfc_tokenizer();
+        let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Parse);
+        assert_eq!(encoder.process("ab e"), Ok(vec![7]));
+        assert_eq!(encoder.process("\u{301}"), Ok(vec![]));
+        assert_eq!(encoder.process(" a"), Ok(vec![3, 12]));
+        assert_eq!(encoder.finish(""), Ok(vec![3, 0]));
+
+        // Normalization moves the mark `U+0316` behind `â`, and the pattern splits the text between them. The encoder
+        // cannot stop there, because the original mark is between the two characters that compose `â`. It holds back
+        // all text until a later chunk ends the last piece somewhere else.
+        let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Parse);
+        assert_eq!(encoder.process("ab a\u{316}\u{302}a\u{316}\u{302}a\u{316}\u{302}"), Ok(vec![]));
+        assert_eq!(
+            encoder.process("! b"),
+            Ok(vec![7, 3, 10, 0x1a2, 0x1cc, 0x196, 10, 0x1a2, 0x1cc, 0x196, 10, 0x1a2, 0x1cc, 0x196, 4]),
+        );
+        assert_eq!(encoder.finish(""), Ok(vec![3, 1]));
+
+        for text in [
+            "a\u{316}\u{302}b",
+            "ab a\u{316}\u{302}a\u{316}\u{302}!",
+            "ab e\u{301}\u{316}!\u{338} ca",
+            "<c>\u{338}\u{338}<c",
+            "\u{1100}\u{1161}<b>\u{11a8}!",
+        ] {
+            assert_streamed_encoding(&tokenizer, text, SpecialTokenEncoding::Parse);
+            assert_streamed_encoding(&tokenizer, text, SpecialTokenEncoding::Literal);
         }
     }
 

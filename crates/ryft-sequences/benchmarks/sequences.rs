@@ -1,4 +1,4 @@
-//! Time and memory benchmarks for encoding, rendering and querying sequences.
+//! Time and memory benchmarks for encoding, rendering, parsing and querying sequences.
 //!
 //! Run `cargo bench -p ryft-sequences --bench sequences` for first and repeated calls on synthetic data. Add
 //! `--features benchmark-allocations` for a separate memory report on repeated calls. See `benchmarks/USAGE.md` for
@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 
 use ryft_sequences::{
     AlignmentBuilder, Annotations, Bytes, ContentPart, Conversation, HuggingFaceTokenizer, Inkling2Renderer, JsonValue,
-    Message, Projection, Renderer, Role, SpecialTokenDecoding, SpecialTokenEncoding, StreamingProcessor, Tokenizer,
-    Tokens, Tool, ToolCall,
+    Message, Projection, RenderedConversation, Renderer, Role, SpecialTokenDecoding, SpecialTokenEncoding,
+    StreamingProcessor, Tokenizer, Tokens, Tool, ToolCall, ToolResult,
 };
 
 /// Special tokens that [`Inkling2Renderer`] needs.
@@ -171,7 +171,7 @@ fn conversations() -> Vec<(&'static str, Conversation)> {
         [
             user.clone(),
             Message::new(Role::Assistant).with_tool_call(call.clone().with_id(id.as_str())),
-            Message::text(Role::Tool, response.as_str()).with_tool_call_id(id),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new(response.as_str()).with_call_id(id)),
             answer.clone(),
         ]
     });
@@ -186,6 +186,17 @@ fn conversations() -> Vec<(&'static str, Conversation)> {
         ("tool payloads", tools),
         ("sampled tokens", Conversation::new(vec![[user, sampled]; 500].concat())),
         ("media", Conversation::new(vec![[image, answer]; 1_000].concat())),
+    ]
+}
+
+/// Returns a named response with one long part and one with many short parts.
+fn responses() -> [(&'static str, String); 2] {
+    let call = r#"{"name":"get_forecast","args":{"city":"Paris","days":[1,2,3]}}"#;
+    let call = format!("<|message_model|><|content_invoke_tool_json|>{call}<|end_message|>");
+    let text = MULTILINGUAL_TEXT.repeat(2_000);
+    [
+        ("text", format!("<|content_text|>{text}<|end_message|><|content_model_end_sampling|>")),
+        ("tool calls", format!("{}<|content_model_end_sampling|>", call.repeat(2_000))),
     ]
 }
 
@@ -234,6 +245,15 @@ fn main() {
         measure(&format!("render / {name}"), renderer, |renderer| renderer.render(conversation).unwrap());
         measure(&format!("render / {name} / aligned"), renderer, |renderer| {
             renderer.render_with_alignment(conversation).unwrap()
+        });
+    }
+
+    for (name, response) in responses() {
+        let tokens = tokenizer().encode(&response, SpecialTokenEncoding::Parse).unwrap();
+        measure(&format!("parse / {name}"), renderer, |renderer| renderer.parse(&tokens).unwrap());
+        measure(&format!("parse / {name} / streamed"), renderer, |renderer| {
+            let mut parser = renderer.response_parser(&RenderedConversation::default()).unwrap();
+            tokens.chunks(1).map(|token| parser.process(token).unwrap().len()).sum::<usize>()
         });
     }
 

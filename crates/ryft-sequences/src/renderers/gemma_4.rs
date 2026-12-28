@@ -3,16 +3,22 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::mem::take;
+use std::ops::Range;
 
-use serde_json::to_string;
-
-use crate::renderers::json::{JsonFormat, JsonValue};
-use crate::renderers::{
-    AnnotatedConversation, ContentPart, Conversation, MediaKind, Message, Messages, ReasoningEffort, Region,
-    RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall, is_special_token,
-    special_token, tokens_before_stop_token, validate_message_fields,
+use crate::renderers::json::{JsonFormat, JsonValue, write_string};
+use crate::renderers::responses::ResponsePiece::{Marker, Text};
+use crate::renderers::responses::{
+    ResponseBuilder, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, malformed, unexpected_marker,
 };
-use crate::{Annotations, Processed, SpecialTokenDecoding, TokenId, Tokenizer, Tokens};
+use crate::renderers::{
+    AnnotatedConversation, ContentPart, Conversation, MediaKind, Message, MessagePart, Messages, ReasoningEffort,
+    Region, RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall,
+    ToolOutput, ToolResult, is_special_token, special_token, unsupported, validate_messages,
+};
+use crate::{Annotations, Processed, TokenId, Tokenizer, Tokens};
+
+use self::Gemma4ResponseState::{Arguments, ChannelName, Content, Start, Thought, ToolName};
 
 // TODO(eaplatanios): Review this module.
 
@@ -72,12 +78,42 @@ impl Gemma4Template {
 /// newlines after completed turns are context. A video occupies one timestamped span per sampled frame. Audio is
 /// supported on E2B, E4B and Unified 12B. Supply counts from the corresponding processor before rendering.
 ///
-/// Tool declarations use typed parameter schemas. Tool results use text content in a [`Role::Tool`] message after the
-/// corresponding assistant call. For parallel calls, identify each result with [`Message::with_tool_call_id`] matching
-/// a unique [`ToolCall::with_id`]. The literal string delimiter `<|"|>` cannot be escaped in a tool payload, and a
-/// `null` argument is spelled as in JSON. Consecutive assistant messages, with the tool results between them, form one
-/// model turn that only the last of them ends. That turn stays open if it ends with tool results and no content at the
-/// end of the conversation.
+/// Tool declarations use typed parameter schemas. The literal string delimiter `<|"|>` cannot be escaped in a tool
+/// payload, and a `null` argument is spelled as in JSON. Consecutive assistant messages, with the tool results between
+/// them, form one model turn that only the last of them ends. That turn stays open if it ends with tool results and no
+/// content at the end of the conversation.
+///
+/// # Message Parts
+///
+/// The template writes the parts of an assistant message in a fixed order, and the results of its tool calls, which are
+/// in the [`Role::Tool`] messages after it, come before its text:
+///
+/// ```text
+/// Messages                                 Tokens of the turn
+/// ────────────────────────────────────     ──────────────────────────────────────────────────────────
+/// Assistant  Reasoning("Hm")               <|channel>thought\nHm\n<channel|>
+///            Text("Let me look.") ───┐
+///            ToolCall(f({}))         │     <|tool_call>call:f{}<tool_call|>
+/// Tool       ToolResult("A")         │     <|tool_response>response:f{value:<|"|>A<|"|>}<tool_response|>
+///                                    └───► Let me look.
+/// ```
+///
+/// The renderer keeps this order, so text before or between tool calls moves behind them. It rejects reasoning after
+/// another part, because the format has no place for it. To put text, or more reasoning, after specific results, start
+/// a new assistant message there.
+///
+/// The format has no commentary, so the renderer rejects it.
+///
+/// A result is text or JSON. The template writes text and JSON values other than objects as `{value:…}` and the entries
+/// of a JSON object as `{key:…}` in sorted order. The renderer rejects failed results because the template cannot mark
+/// them, so put the error into the output of a result instead. If the calls have identifiers or there are several of
+/// them, identify each result with [`ToolResult::with_call_id`] matching a unique [`ToolCall::with_id`]. The template
+/// calls the function `unknown` if the only call has another identifier than its result and the result has no name.
+///
+/// An [incomplete message](Message::with_is_complete) starts after the generation prompt for the messages before it,
+/// and its last part stays open if it is text or reasoning. The text is trimmed at both ends, like all other text.
+/// Because the format writes text last, no tool call can follow the text of an incomplete message. Reasoning in it
+/// requires that thinking is enabled, since the generation prompt can otherwise contain an empty thought channel.
 ///
 /// # Sampled Tokens
 ///
@@ -86,14 +122,15 @@ impl Gemma4Template {
 /// thought channel, tool calls and content, including the stop token, which decides what follows them.
 ///
 ///   - After `<|tool_response>`, the sampled marker starts the first result. Give each result a non-empty
-///     [name](Message::with_name) or a [call identifier](Message::with_tool_call_id) matching one unique call of the
+///     [name](ToolResult::with_name) or a [call identifier](ToolResult::with_call_id) matching one unique call of the
 ///     sampled assistant message. Alternatively, omit both fields from all results and supply one result per call, in
 ///     order. This works with the message returned by [`Renderer::parse`], whose tool calls have no identifiers.
 ///   - After `<turn|>`, the renderer appends the newline that follows a completed turn as context.
 ///   - After `<eos>`, no message can follow and no prompt can be rendered.
 ///   - If sampling ended before a stop token and another message follows, the renderer appends `<turn|>` and a newline
 ///     as context, after a `<channel|>` if the sampled tokens end inside the thought channel. Neither a prompt nor
-///     other sampled tokens can follow such tokens directly.
+///     other sampled tokens can follow such tokens directly. To continue sampling instead, mark the message as
+///     [incomplete](Message::with_is_complete).
 ///
 /// Sampled tokens keep their thought channel in the context of later turns, unlike the reasoning of the other assistant
 /// messages. A later user message removes that reasoning, which changes the tokens before any sampled tokens that
@@ -101,10 +138,10 @@ impl Gemma4Template {
 ///
 /// # Parsing
 ///
-/// Use [`Self::parse_response`] with the generation prompt to parse one sampled response, with or without a final stop
-/// token. The prompt can open a thought channel after tool results. Without the prompt, [`Renderer::parse`] recognizes
-/// reasoning before a lone `<channel|>` but cannot distinguish an unfinished thought from visible text if the model
-/// never closes that channel. Both functions recognize Gemma's unquoted argument keys and reject incomplete calls.
+/// The prompt can open a thought channel after tool results, so use [`Renderer::response_parser`] with the prompt to
+/// parse a response. Without the prompt, [`Renderer::parse`] recognizes reasoning before a lone `<channel|>` but cannot
+/// distinguish an unfinished thought from visible text if the model never closes that channel. After the optional
+/// thought channel, both accept text and tool calls in any order and recognize Gemma's unquoted argument keys.
 #[derive(Clone, Debug)]
 pub struct Gemma4Renderer<T: Tokenizer> {
     /// Tokenizer for the instruction-tuned checkpoint.
@@ -185,31 +222,6 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
         self.preserve_reasoning
     }
 
-    /// Parses the `tokens` sampled from the `prompt` returned by [`Renderer::render_prompt`]. If the prompt opened the
-    /// thought channel, the response must close it before supplying visible text or tool calls.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RendererError::MalformedResponse`] for an incomplete channel, an invalid tool call or unexpected
-    /// control tokens, and [`RendererError::Tokenizer`] if the tokenizer cannot decode the response.
-    pub fn parse_response(&self, prompt: &RenderedConversation, tokens: &[TokenId]) -> Result<Message, RendererError> {
-        Ok(self.parse_response_with_regions(prompt, tokens)?.0)
-    }
-
-    /// Parses `tokens` like [`Self::parse_response`] and labels them like [`Renderer::parse_with_regions`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`Self::parse_response`].
-    pub fn parse_response_with_regions(
-        &self,
-        prompt: &RenderedConversation,
-        tokens: &[TokenId],
-    ) -> Result<(Message, Annotations<Tokens, Region>), RendererError> {
-        let last_control = prompt.tokens().iter().rev().find(|&&token| is_special_token(&self.tokenizer, token));
-        self.parse_message(tokens, last_control == Some(&self.special_tokens.channel_start))
-    }
-
     /// Appends the turns of `conversation` to `rendering`, followed by the generation prefix if `prompt` is `true`. A
     /// prompt cannot follow sampled tokens that end the conversation or that end without a stop token.
     fn render_turns(
@@ -230,9 +242,11 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
             }
         };
 
+        let messages = conversation.messages();
+        validate_messages(messages)?;
+
         rendering.push_tokens(&[special_tokens.sequence_start])?;
 
-        let messages = conversation.messages();
         let mut index = 0;
         let system = messages.first().filter(|message| message.role() == Role::System);
         if thinking || system.is_some() || !conversation.tools().is_empty() {
@@ -247,7 +261,6 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
             }
 
             if let Some(system) = system {
-                validate_message_fields(system)?;
                 rendering.add_message(index);
                 self.render_content(rendering, system, index)?;
                 index += 1;
@@ -267,10 +280,9 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
         let last_user = messages.iter().rposition(|message| message.role() == Role::User);
         let mut state = TurnState::Closed;
 
-        // The template output is encoded as a whole, so a fragment stays open until a special token follows it, which
-        // lets merges cross message boundaries. No fragment mixes context and supervised text, so each token has a
-        // single supervision value. A user turn is all context, the text of consecutive assistant messages is all
-        // supervised, and a model header is encoded alone, which also lets it end the prompt before sampling.
+        // The template output is encoded as a whole, so a fragment stays open until a special token or a change of
+        // supervision follows it, which lets merges cross message boundaries. A model header is not supervised, so it
+        // is encoded alone, which also lets it end the prompt before sampling.
         while let Some(message) = messages.get(index) {
             if state == TurnState::Ended {
                 return Err(RendererError::InvalidConversation {
@@ -281,103 +293,50 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                     ),
                 });
             }
-            validate_message_fields(message)?;
-
-            if let Some(tokens) = message.sampled_tokens() {
-                if state == TurnState::Unfinished {
-                    return Err(RendererError::InvalidConversation {
-                        message: format!(
-                            "the sampled tokens of the `assistant` message at index {index} follow sampled tokens that \
-                            do not end with a stop token",
-                        ),
-                    });
-                }
-
-                // Sampled tokens always start at the end of the prompt for the preceding messages.
-                let channel_open = self.render_generation_prefix(rendering, state, thinking)?;
-                (index, state) = self.render_sampled_turn(rendering, messages, index, tokens, channel_open)?;
-                continue;
+            if message.is_response() && state == TurnState::Unfinished {
+                return Err(RendererError::InvalidConversation {
+                    message: format!(
+                        "the response in the `assistant` message at index {index} follows sampled tokens that do not \
+                        end with a stop token",
+                    ),
+                });
             }
 
-            let is_assistant = match message.role() {
-                Role::User => false,
-                Role::Assistant => true,
+            match message.role() {
+                Role::User => {
+                    rendering.begin_turn();
+                    rendering.push_tokens(&[special_tokens.turn_start])?;
+                    rendering.push_text("user\n", None);
+                    rendering.add_message(index);
+                    self.render_content(rendering, message, index)?;
+                    self.render_turn_end(rendering)?;
+                    (index, state) = (index + 1, TurnState::Closed);
+                }
+                Role::Assistant => {
+                    // A response starts at the end of the prompt for the preceding messages.
+                    let mut channel_open = false;
+                    if message.is_response() {
+                        channel_open = self.render_generation_prefix(rendering, state, thinking)?;
+                    } else if matches!(state, TurnState::Closed | TurnState::Unfinished) {
+                        rendering.begin_turn();
+                        rendering.push_tokens(&[special_tokens.turn_start])?;
+                        rendering.push_text("model\n", None);
+                    }
+
+                    (index, state) = if let Some(tokens) = message.sampled_tokens() {
+                        self.render_sampled_message(rendering, messages, index, tokens, channel_open)?
+                    } else {
+                        validate_parts(message, thinking)?;
+                        let after_last_user = last_user.is_none_or(|last| index > last);
+                        self.render_assistant_message(rendering, messages, index, channel_open, after_last_user)?
+                    };
+                }
                 Role::System | Role::Tool => {
                     return Err(RendererError::InvalidConversation {
                         message: format!("unexpected `{}` turn at index {index}", message.role()),
                     });
                 }
-            };
-
-            let continuing = matches!(state, TurnState::Continuing | TurnState::ToolCall | TurnState::ToolResponse);
-            if !is_assistant || !continuing {
-                rendering.begin_turn();
-                rendering.push_tokens(&[special_tokens.turn_start])?;
-                if is_assistant {
-                    rendering.push_text("model\n", None);
-                    rendering.end_fragment()?;
-                } else {
-                    rendering.push_text("user\n", None);
-                }
             }
-
-            rendering.add_message(index);
-            rendering.set_supervised(is_assistant);
-            let calls = message.tool_calls();
-            let reasoning = message.reasoning().filter(|reasoning| {
-                !reasoning.is_empty()
-                    && (last_user.is_none_or(|last| index > last) || (self.preserve_reasoning && !calls.is_empty()))
-            });
-            if let Some(reasoning) = reasoning {
-                rendering.begin_region(Region::Reasoning { message: index });
-                rendering.push_tokens(&[special_tokens.channel_start])?;
-                rendering.push_text("thought\n", None);
-                rendering.push_text(reasoning, Some(index));
-                rendering.push_text("\n", None);
-                rendering.push_tokens(&[special_tokens.channel_end])?;
-                rendering.end_region();
-            }
-
-            for (call_index, call) in calls.iter().enumerate() {
-                // Earlier text can still be open. Encode it first, so that its errors precede those of the call.
-                rendering.end_fragment()?;
-                validate_name(call.name())?;
-                rendering.begin_region(Region::ToolCall { message: index, call: call_index });
-                rendering.push_tokens(&[special_tokens.tool_call_start])?;
-                let mut arguments = String::new();
-                write_argument(call.arguments(), false, &mut arguments)?;
-                rendering.push_text("call:", None);
-                rendering.push_text(call.name(), Some(index));
-                self.render_payload(rendering, &arguments, Some(index))?;
-                rendering.push_tokens(&[special_tokens.tool_call_end])?;
-                rendering.end_region();
-            }
-
-            let next_index =
-                if calls.is_empty() { index + 1 } else { self.render_tool_results(rendering, messages, index)? };
-            rendering.set_supervised(is_assistant);
-            let has_content = self.render_content(rendering, message, index)?;
-            let has_tool_responses = next_index > index + 1;
-            index = next_index;
-
-            // Consecutive authored assistant messages share a turn. A sampled response instead requires the exact
-            // prefix of a prompt ending here, so ignore it when deciding whether to close the current turn.
-            let next_role = messages.get(index).filter(|next| next.sampled_tokens().is_none()).map(Message::role);
-            if !calls.is_empty() && !has_tool_responses {
-                rendering.push_tokens(&[special_tokens.tool_response_start])?;
-                state = TurnState::ToolCall;
-            } else if is_assistant && next_role == Some(Role::Assistant) {
-                state = TurnState::Continuing;
-            } else {
-                if !has_tool_responses || has_content || next_role.is_some() {
-                    self.render_turn_end(rendering)?;
-                }
-
-                // The release selects the generation prefix from the last block type even if assistant text after the
-                // tool results closed the turn.
-                state = if has_tool_responses { TurnState::ToolResponse } else { TurnState::Closed };
-            }
-            rendering.set_supervised(false);
         }
 
         if prompt {
@@ -391,17 +350,112 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                     message: "a prompt cannot follow sampled tokens that do not end with a stop token".to_string(),
                 });
             }
-            rendering.begin_region(Region::GenerationPrefix);
-            self.render_generation_prefix(rendering, state, thinking)?;
-            rendering.end_region();
+            if state != TurnState::Incomplete {
+                rendering.begin_region(Region::GenerationPrefix);
+                self.render_generation_prefix(rendering, state, thinking)?;
+                rendering.end_region();
+            }
         }
 
         Ok(())
     }
 
-    /// Renders the response sampled at `index` and its tool results, returning the index of the next message and the
-    /// state of the turn. The generation prefix may already have opened the thought channel.
-    fn render_sampled_turn(
+    /// Renders the parts of the assistant message at `index`, which has no sampled tokens, and its tool results,
+    /// returning the index of the next message and the state of the turn.
+    ///
+    /// # Parameters
+    ///
+    ///   - `rendering`: Conversation under construction, which already has the header of the turn.
+    ///   - `messages`: Messages of the conversation.
+    ///   - `index`: Index of the assistant message.
+    ///   - `channel_open`: Whether the generation prefix opened the thought channel.
+    ///   - `after_last_user`: Whether the message comes after the last user message, in which case the template keeps
+    ///     its reasoning.
+    fn render_assistant_message(
+        &self,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+        messages: &[Message],
+        index: usize,
+        channel_open: bool,
+        after_last_user: bool,
+    ) -> Result<(usize, TurnState), RendererError> {
+        let special_tokens = &self.special_tokens;
+        let message = &messages[index];
+        let has_calls = message.tool_calls().next().is_some();
+        rendering.add_message(index);
+        rendering.set_supervised(true)?;
+
+        // Only the first part can be non-empty reasoning, and empty reasoning renders nothing unless the model
+        // continues it.
+        let is_open = message.open_part() == Some(0);
+        let keeps_reasoning = after_last_user || (self.preserve_reasoning && has_calls);
+        let reasoning = message.reasoning().next();
+        if let Some(reasoning) = reasoning.filter(|text| is_open || (keeps_reasoning && !text.is_empty())) {
+            rendering.begin_region(Region::Part { message: index, part: 0 });
+            if !channel_open {
+                rendering.push_tokens(&[special_tokens.channel_start])?;
+                rendering.push_text("thought\n", None);
+            }
+            rendering.push_text(reasoning, Some(index));
+            if !is_open {
+                rendering.push_text("\n", None);
+                rendering.push_tokens(&[special_tokens.channel_end])?;
+            }
+            rendering.end_region();
+        } else if channel_open {
+            rendering.push_tokens(&[special_tokens.channel_end])?;
+        }
+
+        for (part_index, part) in message.parts().iter().enumerate() {
+            let MessagePart::ToolCall(call) = part else { continue };
+
+            // Earlier text can still be open. Encode it first, so that its errors precede those of the call.
+            rendering.end_fragment()?;
+            validate_name(call.name())?;
+            rendering.begin_region(Region::Part { message: index, part: part_index });
+            rendering.push_tokens(&[special_tokens.tool_call_start])?;
+            let mut arguments = String::new();
+            write_argument(call.arguments(), false, &mut arguments)?;
+            rendering.push_text("call:", None);
+            rendering.push_text(call.name(), Some(index));
+            self.render_payload(rendering, &arguments, Some(index))?;
+            rendering.push_tokens(&[special_tokens.tool_call_end])?;
+            rendering.end_region();
+        }
+
+        let next = if has_calls { self.render_tool_results(rendering, messages, index)? } else { index + 1 };
+        let has_results = next > index + 1;
+        rendering.set_supervised(true)?;
+        let has_content = self.render_content(rendering, message, index)?;
+
+        // Consecutive assistant messages share a turn, and the open text of this one can merge with that of the next
+        // one. A response to a prompt instead requires the exact prefix of a prompt ending here, so ignore it when
+        // deciding whether to close the current turn.
+        let next_role = messages.get(next).filter(|next| !next.is_response()).map(Message::role);
+        let state = if !message.is_complete() {
+            TurnState::Incomplete
+        } else if has_calls && !has_results {
+            rendering.push_tokens(&[special_tokens.tool_response_start])?;
+            TurnState::ToolCall
+        } else if next_role == Some(Role::Assistant) {
+            return Ok((next, TurnState::Continuing));
+        } else {
+            if !has_results || has_content || next_role.is_some() {
+                self.render_turn_end(rendering)?;
+            }
+
+            // The release selects the generation prefix from the last block type even if assistant text after the tool
+            // results closed the turn.
+            if has_results { TurnState::ToolResponse } else { TurnState::Closed }
+        };
+        rendering.set_supervised(false)?;
+        Ok((next, state))
+    }
+
+    /// Renders the sampled `tokens` of the assistant message at `index` and its tool results, returning the index of
+    /// the next message and the state of the turn. `channel_open` is whether the generation prefix opened the thought
+    /// channel.
+    fn render_sampled_message(
         &self,
         rendering: &mut RenderedConversationBuilder<'_, T>,
         messages: &[Message],
@@ -410,8 +464,9 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
         channel_open: bool,
     ) -> Result<(usize, TurnState), RendererError> {
         let special_tokens = &self.special_tokens;
+        let is_complete = messages[index].is_complete();
         rendering.add_message(index);
-        let stop = rendering.push_sampled_tokens(tokens, &self.stop_tokens, index)?;
+        let stop = rendering.push_sampled_tokens(tokens, &self.stop_tokens, index, is_complete)?;
         let next = index + 1;
         if stop == Some(special_tokens.sequence_end) {
             return Ok((next, TurnState::Ended));
@@ -446,7 +501,7 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
             }
             self.render_turn_end(rendering)?;
         }
-        Ok((next, TurnState::Unfinished))
+        Ok((next, if is_complete { TurnState::Unfinished } else { TurnState::Incomplete }))
     }
 
     /// Ends the open turn with its delimiter and separates it from the next one.
@@ -459,12 +514,13 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
     /// neither turn, is not supervised and is encoded alone.
     fn render_turn_separator(&self, rendering: &mut RenderedConversationBuilder<'_, T>) -> Result<(), RendererError> {
         rendering.end_turn();
-        rendering.set_supervised(false);
+        rendering.set_supervised(false)?;
         rendering.push_text("\n", None);
         rendering.end_fragment()
     }
 
-    /// Appends the generation prefix for `state` and returns whether the prompt opens the thought channel.
+    /// Appends the generation prefix for `state` and returns whether it opens the thought channel. The model samples
+    /// the text after the prefix, so the prefix is encoded alone.
     fn render_generation_prefix(
         &self,
         rendering: &mut RenderedConversationBuilder<'_, T>,
@@ -507,9 +563,10 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
     ) -> Result<bool, RendererError> {
         let special_tokens = &self.special_tokens;
         let mut has_content = false;
-        for (part_index, part) in message.content().iter().enumerate() {
-            let region = Region::Content { message: index, part: part_index };
-            match part {
+        for (part_index, part) in message.parts().iter().enumerate() {
+            let MessagePart::Content(content) = part else { continue };
+            let region = Region::Part { message: index, part: part_index };
+            match content {
                 ContentPart::Text(value) => {
                     let mut value = Cow::Borrowed(value.as_str());
                     if message.role() == Role::Assistant
@@ -521,7 +578,7 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                     }
 
                     let text = value.trim();
-                    rendering.push_content(text, index, part_index);
+                    rendering.push_part(text, index, part_index);
                     has_content |= !text.is_empty();
 
                     // System text in a list gets a trailing space even if the list has only one part.
@@ -603,7 +660,8 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
         Ok(())
     }
 
-    /// Renders the consecutive tool results of the assistant message at `index` and returns the index after them.
+    /// Renders the results in the consecutive tool messages after the assistant message at `index` and returns the
+    /// index after these messages.
     fn render_tool_results(
         &self,
         rendering: &mut RenderedConversationBuilder<'_, T>,
@@ -616,27 +674,32 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
             return Ok(start);
         }
 
+        // Each result with the indices of its message and part, which form its region.
+        let end = start + count;
+        let results = (start..end)
+            .flat_map(|message| {
+                messages[message].tool_results().enumerate().map(move |(part, result)| (message, part, result))
+            })
+            .collect::<Vec<_>>();
+
         // Parsed calls have no identifiers. Positions are reliable only when all results are anonymous and ordered.
-        let results = &messages[start..start + count];
-        let calls = messages[index].tool_calls();
+        let calls = messages[index].tool_calls().collect::<Vec<_>>();
         let sampled = messages[index].sampled_tokens().is_some();
         let positional = sampled
-            && count == calls.len()
+            && results.len() == calls.len()
             && results
                 .iter()
-                .all(|result| result.name().is_none_or(str::is_empty) && result.tool_call_id().is_none());
+                .all(|(_, _, result)| result.name().is_none_or(str::is_empty) && result.call_id().is_none());
 
         let mut names = None;
-        for (position, result) in results.iter().enumerate() {
-            validate_message_fields(result)?;
-            let result_index = start + position;
+        for (position, &(result_index, part, result)) in results.iter().enumerate() {
             let name = result.name().filter(|name| !name.is_empty());
-            let id = result.tool_call_id();
+            let id = result.call_id();
 
             // The name of the function comes from the message with the call or from the result itself.
             let (function, source) = if positional {
                 (calls[position].name(), Some(index))
-            } else if !sampled && let [call] = calls {
+            } else if !sampled && let [call] = calls.as_slice() {
                 // The template falls back to the supplied name if the single call's identifier differs.
                 if call.id() == id {
                     (call.name(), Some(index))
@@ -651,7 +714,7 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                 // removing a match prevents two results from claiming the same call.
                 let names = names.get_or_insert_with(|| {
                     let mut by_id = HashMap::new();
-                    for call in calls {
+                    for call in &calls {
                         if let Some(id) = call.id() {
                             by_id.entry(id).and_modify(|name| *name = None).or_insert(Some(call.name()));
                         }
@@ -660,183 +723,88 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                 });
                 let function = id.and_then(|id| names.remove(id)).flatten();
                 let function = function.ok_or_else(|| RendererError::InvalidConversation {
-                    message: format!("the `tool` message at index {result_index} does not identify a unique call"),
+                    message: format!(
+                        "a tool result in the message at index {result_index} does not identify a unique call",
+                    ),
                 })?;
                 (function, Some(index))
             };
 
+            if part == 0 {
+                rendering.add_message(result_index);
+            }
+            rendering.begin_region(Region::Part { message: result_index, part });
+
             // Sampling stops at the first marker. Only authored calls still need that marker, and later markers belong
             // to the observations.
-            rendering.add_message(result_index);
-            rendering.begin_region(Region::ToolResult { message: result_index });
             if !sampled || position != 0 {
                 rendering.push_tokens(&[self.special_tokens.tool_response_start])?;
             }
-            rendering.set_supervised(false);
+            rendering.set_supervised(false)?;
             self.render_named_response(rendering, function, source, result, result_index)?;
             rendering.end_region();
         }
 
-        Ok(start + count)
+        Ok(end)
     }
 
-    /// Appends `response`, which holds the result of a call of the function `name`, to `rendering`.
+    /// Appends `result`, the result of a call of the function `name`, to `rendering`.
     ///
     /// # Parameters
     ///
     ///   - `rendering`: Conversation under construction.
     ///   - `name`: Name of the function.
     ///   - `source`: Index of the message that supplied `name`, or [`None`] if the format generated it.
-    ///   - `response`: Tool message with the result.
-    ///   - `index`: Index of `response`.
+    ///   - `result`: Result of the call.
+    ///   - `index`: Index of the message that contains `result`.
     fn render_named_response(
         &self,
         rendering: &mut RenderedConversationBuilder<'_, T>,
         name: &str,
         source: Option<usize>,
-        response: &Message,
+        result: &ToolResult,
         index: usize,
     ) -> Result<(), RendererError> {
         validate_name(name)?;
-        let mut texts = Vec::new();
-        for part in response.content() {
-            let ContentPart::Text(value) = part else {
-                return Err(RendererError::InvalidConversation { message: "tool results require text".to_string() });
-            };
-            texts.push(value.as_str());
+        if result.is_error() {
+            return Err(unsupported("Gemma 4", "failed tool results"));
         }
 
-        // Adjacent parts are encoded together, so a delimiter can start in one part and end in the next.
-        validate_quoted(&texts.concat())?;
+        // The text parts of a result form a single string.
+        let mut payload = String::new();
+        match result.output() {
+            ToolOutput::Content(content) => {
+                let mut text = String::new();
+                for part in content {
+                    let ContentPart::Text(value) = part else {
+                        return Err(RendererError::InvalidConversation {
+                            message: "the Gemma 4 renderer accepts only text and JSON in tool results".to_string(),
+                        });
+                    };
+                    text.push_str(value);
+                }
+                write_quoted(&text, &mut payload)?;
+            }
+            ToolOutput::Json(value) => {
+                if let Some(key) = value.duplicate_key() {
+                    return Err(RendererError::InvalidConversation {
+                        message: format!("the result of a call of `{name}` contains the repeated key `{key}`"),
+                    });
+                }
+                write_argument(value, false, &mut payload)?;
+            }
+        }
 
         rendering.push_text("response:", None);
         rendering.push_text(name, source);
-        rendering.push_text("{value:", None);
-        rendering.push_tokens(&[self.special_tokens.quote])?;
-        for (part, text) in texts.into_iter().enumerate() {
-            rendering.push_content(text, index, part);
+        if matches!(result.output(), ToolOutput::Json(JsonValue::Object(_))) {
+            self.render_payload(rendering, &payload, Some(index))?;
+        } else {
+            rendering.push_text("{value:", None);
+            self.render_payload(rendering, &payload, Some(index))?;
+            rendering.push_text("}", None);
         }
-        rendering.push_tokens(&[self.special_tokens.quote])?;
-        rendering.push_text("}", None);
         rendering.push_tokens(&[self.special_tokens.tool_response_end])
-    }
-
-    /// Parses one response, requiring a closing marker if the prompt opened the thought channel.
-    fn parse_message(
-        &self,
-        tokens: &[TokenId],
-        starts_inside: bool,
-    ) -> Result<(Message, Annotations<Tokens, Region>), RendererError> {
-        let special_tokens = &self.special_tokens;
-        let extent = tokens.len();
-        let tokens = tokens_before_stop_token(&self.tokenizer, tokens, &self.stop_tokens)?;
-        let mut message = Message::new(Role::Assistant);
-        let mut regions = Vec::new();
-        let mut position = 0;
-
-        // Returns the position of the first `token` at or after `start`.
-        let find = |token: TokenId, start: usize| {
-            tokens[start..].iter().position(|&candidate| candidate == token).map(|offset| start + offset)
-        };
-
-        if starts_inside || tokens.first() == Some(&special_tokens.channel_start) {
-            let start = if starts_inside { 0 } else { 1 };
-            let end = find(special_tokens.channel_end, start).ok_or_else(|| RendererError::MalformedResponse {
-                message: "unterminated thought channel".to_string(),
-            })?;
-            let channel = self.decode_text(&tokens[start..end])?;
-            let thought = if starts_inside {
-                channel.as_str()
-            } else {
-                channel.strip_prefix("thought\n").ok_or_else(|| RendererError::MalformedResponse {
-                    message: "expected a `thought` channel".to_string(),
-                })?
-            };
-
-            position = end + 1;
-            if !thought.is_empty() {
-                message = message.with_reasoning(thought.strip_suffix('\n').unwrap_or(thought));
-                regions.push((0..position, Region::Reasoning { message: 0 }));
-            }
-        }
-
-        while tokens.get(position) == Some(&special_tokens.tool_call_start) {
-            let end = find(special_tokens.tool_call_end, position + 1)
-                .ok_or_else(|| RendererError::MalformedResponse { message: "unterminated tool call".to_string() })?;
-            let call = message.tool_calls().len();
-            message = message.with_tool_call(self.parse_call(&tokens[position + 1..end])?);
-            regions.push((position..end + 1, Region::ToolCall { message: 0, call }));
-            position = end + 1;
-        }
-
-        if position < tokens.len() {
-            message = message.with_content_part(ContentPart::Text(self.decode_text(&tokens[position..])?));
-            regions.push((position..tokens.len(), Region::Content { message: 0, part: 0 }));
-        }
-        Ok(message.into_parsed(extent, regions))
-    }
-
-    /// Decodes sampled `tokens` as plain text, rejecting special tokens because they would change the interpretation of
-    /// the message.
-    fn decode_text(&self, tokens: &[TokenId]) -> Result<String, RendererError> {
-        if tokens.iter().any(|&token| is_special_token(&self.tokenizer, token)) {
-            return Err(RendererError::MalformedResponse {
-                message: "unexpected control token in assistant text".to_string(),
-            });
-        }
-        Ok(self.tokenizer.decode(tokens, SpecialTokenDecoding::Keep)?)
-    }
-
-    /// Parses the `tokens` of one sampled tool call into a [`ToolCall`]. The quote delimiters and bare keys of the call
-    /// are converted to JSON, and [`JsonValue::parse`] validates its structure, numbers and nesting depth.
-    fn parse_call(&self, tokens: &[TokenId]) -> Result<ToolCall, RendererError> {
-        let mut parts = tokens.split(|&token| token == self.special_tokens.quote);
-        let payload = self.decode_text(parts.next().unwrap())?;
-        let Some((name, arguments)) = payload.strip_prefix("call:").and_then(|call| call.split_once('{')) else {
-            return Err(RendererError::MalformedResponse { message: "expected a `call:name{...}` block".to_string() });
-        };
-        if validate_name(name).is_err() {
-            return Err(RendererError::MalformedResponse { message: format!("invalid function name `{name}`") });
-        }
-
-        let mut json = String::from("{");
-        let mut syntax = arguments.to_string();
-        loop {
-            if syntax.contains('"') {
-                return Err(RendererError::MalformedResponse {
-                    message: "expected a Gemma 4 string delimiter".to_string(),
-                });
-            }
-
-            let mut start = 0;
-            for (index, delimiter) in syntax.match_indices(['{', '}', '[', ']', ':', ',']).chain([(syntax.len(), "")]) {
-                let word = syntax[start..index].trim();
-                if delimiter == ":" {
-                    if validate_name(word).is_err() {
-                        return Err(RendererError::MalformedResponse {
-                            message: format!("invalid argument name `{word}`"),
-                        });
-                    }
-                    json.push_str(&to_string(word).unwrap());
-                } else {
-                    json.push_str(word);
-                }
-                json.push_str(delimiter);
-                start = index + delimiter.len();
-            }
-
-            let Some(text) = parts.next() else { break };
-            let Some(rest) = parts.next() else {
-                return Err(RendererError::MalformedResponse { message: "unterminated tool string".to_string() });
-            };
-            json.push_str(&to_string(&self.decode_text(text)?).unwrap());
-            syntax = self.decode_text(rest)?;
-        }
-
-        let arguments = JsonValue::parse(&json).map_err(|error| RendererError::MalformedResponse {
-            message: format!("invalid tool arguments for `{name}`: {error}"),
-        })?;
-        ToolCall::new(name, arguments)
     }
 }
 
@@ -885,9 +853,173 @@ impl<T: Tokenizer> Renderer for Gemma4Renderer<T> {
 
     fn parse_with_regions(&self, tokens: &[TokenId]) -> Result<(Message, Annotations<Tokens, Region>), RendererError> {
         // Without a prompt, only a lone channel end identifies a response starting inside a thought.
-        let starts_inside = !tokens.starts_with(&[self.special_tokens.channel_start])
+        let in_thought = !tokens.starts_with(&[self.special_tokens.channel_start])
             && tokens.contains(&self.special_tokens.channel_end);
-        self.parse_message(tokens, starts_inside)
+        ResponseParser::new(&self.tokenizer, Gemma4ResponseFormat::new(in_thought), &[])?.parse(tokens)
+    }
+
+    fn response_parser(&self, prompt: &RenderedConversation) -> Result<ResponseParser<'_>, RendererError> {
+        // The generation prefix leaves the thought channel open if nothing follows the token that opens it.
+        let continued_tokens = prompt.continued_tokens(&self.stop_tokens);
+        let prefix = &prompt.tokens()[..prompt.tokens().len() - continued_tokens.len()];
+        let last_marker = prefix.iter().rev().find(|&&token| is_special_token(&self.tokenizer, token));
+        let format = Gemma4ResponseFormat::new(last_marker == Some(&self.special_tokens.channel_start));
+        ResponseParser::new(&self.tokenizer, format, continued_tokens)
+    }
+}
+
+/// [`ResponseFormat`] of Gemma 4.
+///
+/// A response can start with the thought channel `<|channel>thought\n{reasoning}\n<channel|>`, which the prompt may
+/// already have opened. Text and tool calls follow in any order. A call is `<|tool_call>call:{name}{{arguments}}` up to
+/// `<tool_call|>`, where the arguments are an object with unquoted keys and `<|"|>` around each string.
+#[derive(Clone, Debug, Default)]
+pub struct Gemma4ResponseFormat {
+    /// Part of the response that comes next.
+    state: Gemma4ResponseState,
+}
+
+impl Gemma4ResponseFormat {
+    /// Creates a [`Gemma4ResponseFormat`]. `in_thought` is whether the generation prefix of the prompt opens the
+    /// thought channel, which it does after tool results if thinking is enabled.
+    #[inline]
+    pub fn new(in_thought: bool) -> Self {
+        let state = if in_thought { Thought { ends_with_newline: false } } else { Start };
+        Self { state }
+    }
+}
+
+impl ResponseFormat for Gemma4ResponseFormat {
+    fn markers(&self) -> &'static [&'static str] {
+        if let Arguments { in_string: true, .. } = self.state {
+            return &[QUOTE];
+        }
+        &["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", QUOTE, "<eos>", "<turn|>", "<|tool_response>"]
+    }
+
+    fn process(
+        &mut self,
+        piece: ResponsePiece<'_>,
+        range: Range<usize>,
+        builder: &mut ResponseBuilder,
+    ) -> Result<(), RendererError> {
+        match (&mut self.state, piece) {
+            (_, Marker("<eos>" | "<turn|>" | "<|tool_response>")) => {
+                self.finish(range.start, builder)?;
+                builder.end_response();
+            }
+            (Start, Marker("<|channel>")) => self.state = ChannelName { length: 0 },
+            (ChannelName { length }, Text(text)) => {
+                let expected = &"thought\n"[*length..];
+                if let Some(thought) = text.strip_prefix(expected) {
+                    self.state = Thought { ends_with_newline: false };
+                    if !thought.is_empty() {
+                        return self.process(Text(thought), range, builder);
+                    }
+                } else if expected.starts_with(text) {
+                    *length += text.len();
+                } else {
+                    return Err(malformed(
+                        "the thought channel at position 0 does not start with `thought` and a newline",
+                    ));
+                }
+            }
+            (Thought { ends_with_newline }, Text(text)) => {
+                // The channel can only be at the start of the response. An empty one is not a part.
+                if builder.open_part().is_none() {
+                    builder.start_part(ResponsePartKind::Reasoning, 0);
+                }
+
+                // The last newline before `<channel|>` belongs to the format, so hold it back until more text follows.
+                if *ends_with_newline {
+                    builder.push_text("\n");
+                }
+                let thought = text.strip_suffix('\n');
+                *ends_with_newline = thought.is_some();
+                builder.push_text(thought.unwrap_or(text));
+            }
+            (Thought { .. }, Marker("<channel|>")) => {
+                builder.end_part(range.end);
+                self.state = Content;
+            }
+            (Start | Content, Text(text)) => {
+                if builder.open_part().is_none() {
+                    builder.start_part(ResponsePartKind::Text, range.start);
+                }
+                builder.push_text(text);
+                self.state = Content;
+            }
+            (Start | Content, Marker("<|tool_call>")) => {
+                builder.end_part(range.start);
+                builder.start_part(ResponsePartKind::ToolCall, range.start);
+                self.state = ToolName(String::new());
+            }
+            (ToolName(prefix), Text(text)) => {
+                let (name, arguments) = text.split_at(text.find('{').unwrap_or(text.len()));
+                prefix.push_str(name);
+                let start = builder.part_start();
+                let Some(name) = prefix.strip_prefix("call:") else {
+                    if arguments.is_empty() && "call:".starts_with(prefix.as_str()) {
+                        return Ok(());
+                    }
+                    return Err(malformed(format!("the tool call at position {start} does not start with `call:`")));
+                };
+                if !arguments.is_empty() {
+                    if validate_name(name).is_err() {
+                        return Err(malformed(format!("invalid function name in the tool call at position {start}")));
+                    }
+                    builder.push_tool_name(name);
+                    let name = name.to_string();
+                    self.state = Arguments { name, json: String::new(), converted_length: 0, in_string: false };
+                    return self.process(Text(arguments), range, builder);
+                }
+            }
+            (Arguments { .. }, Text(text)) => builder.push_text(text),
+            (Arguments { json, converted_length, in_string, .. }, Marker(QUOTE)) => {
+                let text = &builder.text()[*converted_length..];
+                if *in_string {
+                    write_string(text, json);
+                } else {
+                    write_json_syntax(text, builder.part_start(), json)?;
+                }
+                *in_string = !*in_string;
+                builder.push_text(QUOTE);
+                *converted_length = builder.text().len();
+            }
+            (Arguments { in_string: true, .. }, Marker("<tool_call|>")) => {
+                let start = builder.part_start();
+                return Err(malformed(format!("the tool call at position {start} ends inside a string")));
+            }
+            (Arguments { name, json, converted_length, .. }, Marker("<tool_call|>")) => {
+                let start = builder.part_start();
+                write_json_syntax(&builder.text()[*converted_length..], start, json)?;
+                let arguments = JsonValue::parse(json).map_err(|error| {
+                    malformed(format!("the arguments of the tool call at position {start} are not valid: {error}"))
+                })?;
+                builder.end_tool_call(ToolCall::new(take(name), arguments)?, range.end);
+                self.state = Content;
+            }
+            (_, Marker(_)) => return Err(unexpected_marker(range.start)),
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, position: usize, builder: &mut ResponseBuilder) -> Result<(), RendererError> {
+        match self.state {
+            Start | Content => builder.end_part(position),
+            ChannelName { .. } | Thought { .. } => {
+                // Without `<channel|>`, the last newline belongs to the reasoning.
+                if let Thought { ends_with_newline: true } = self.state {
+                    builder.push_text("\n");
+                }
+                return Err(malformed("the thought channel at position 0 ends without `<channel|>`"));
+            }
+            ToolName(_) | Arguments { .. } => {
+                let start = builder.part_start();
+                return Err(malformed(format!("the tool call at position {start} ends without `<tool_call|>`")));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -905,6 +1037,9 @@ enum TurnState {
 
     /// The last assistant message has calls with results.
     ToolResponse,
+
+    /// The last message is incomplete, so the model continues it.
+    Incomplete,
 
     /// Sampling stopped without a stop token.
     Unfinished,
@@ -980,6 +1115,79 @@ struct Gemma4SpecialTokens {
     audio_end: TokenId,
 }
 
+/// State of a [`Gemma4ResponseFormat`].
+#[derive(Clone, Debug, Default)]
+enum Gemma4ResponseState {
+    /// Start of the response, where a thought channel can open.
+    #[default]
+    Start,
+
+    /// Name of the thought channel.
+    ChannelName {
+        /// Number of bytes of `thought\n` so far.
+        length: usize,
+    },
+
+    /// Reasoning before `<channel|>`.
+    Thought {
+        /// Whether the reasoning so far ends with a newline that is not in the output yet.
+        ends_with_newline: bool,
+    },
+
+    /// Text, or the start of a tool call, after the thought channel.
+    Content,
+
+    /// Tool call before its arguments, with its text so far.
+    ToolName(String),
+
+    /// Arguments of a tool call.
+    Arguments {
+        /// Name of the function.
+        name: String,
+
+        /// JSON for the arguments before the last `<|"|>`.
+        json: String,
+
+        /// Number of bytes of the arguments that [`Self::Arguments::json`] represents.
+        converted_length: usize,
+
+        /// Whether the arguments so far end inside a string.
+        in_string: bool,
+    },
+}
+
+/// Validates the parts of `message`, which has no sampled tokens, and their order. `thinking` is whether thinking is
+/// enabled.
+fn validate_parts(message: &Message, thinking: bool) -> Result<(), RendererError> {
+    let mut has_content = false;
+    for (index, part) in message.parts().iter().enumerate() {
+        match part {
+            MessagePart::Content(_) => has_content = true,
+            MessagePart::Commentary(_) => return Err(unsupported("Gemma 4", "commentary")),
+            // Empty reasoning renders nothing unless the model continues it.
+            MessagePart::Reasoning(text) if text.is_empty() && message.open_part() != Some(index) => {}
+            MessagePart::Reasoning(_) if index > 0 => {
+                return Err(unsupported("Gemma 4", "reasoning after another part of the same message"));
+            }
+            MessagePart::Reasoning(_) if !message.is_complete() && !thinking => {
+                return Err(RendererError::InvalidConversation {
+                    message: "reasoning in an incomplete Gemma 4 message requires the reasoning effort `enabled`"
+                        .to_string(),
+                });
+            }
+            MessagePart::ToolCall(_) if !message.is_complete() && has_content => {
+                return Err(RendererError::InvalidConversation {
+                    message: "a tool call cannot follow text in an incomplete Gemma 4 message, because the format \
+                        writes the text after the calls"
+                        .to_string(),
+                });
+            }
+            MessagePart::Reasoning(_) | MessagePart::ToolCall(_) | MessagePart::ToolResult(_) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Checks a function name or an unquoted object key before embedding it in the tool grammar.
 fn validate_name(name: &str) -> Result<(), RendererError> {
     if name.is_empty() || name.contains(['{', '}', '[', ']', ',', ':', '"', '\\']) || name.trim() != name {
@@ -988,6 +1196,30 @@ fn validate_name(name: &str) -> Result<(), RendererError> {
         });
     }
 
+    Ok(())
+}
+
+/// Appends `syntax`, the text of tool arguments between two strings, to `json` with quotes around its keys. The text
+/// belongs to the call at position `start`. [`JsonValue::parse`] validates everything except the keys.
+fn write_json_syntax(syntax: &str, start: usize, json: &mut String) -> Result<(), RendererError> {
+    if syntax.contains('"') {
+        return Err(malformed(format!("the tool call at position {start} has a string without `{QUOTE}`")));
+    }
+
+    let mut word_start = 0;
+    for (index, delimiter) in syntax.match_indices(['{', '}', '[', ']', ':', ',']).chain([(syntax.len(), "")]) {
+        let word = syntax[word_start..index].trim();
+        if delimiter == ":" {
+            if validate_name(word).is_err() {
+                return Err(malformed(format!("invalid argument name in the tool call at position {start}")));
+            }
+            write_string(word, json);
+        } else {
+            json.push_str(word);
+        }
+        json.push_str(delimiter);
+        word_start = index + delimiter.len();
+    }
     Ok(())
 }
 
@@ -1185,19 +1417,14 @@ fn write_argument(value: &JsonValue, quote_keys: bool, text: &mut String) -> Res
     Ok(())
 }
 
-/// Checks that a tool string does not contain a literal delimiter, which has no escape in the template.
-fn validate_quoted(value: &str) -> Result<(), RendererError> {
+/// Writes a quoted tool string, which cannot contain the delimiter because the template has no escape for it.
+fn write_quoted(value: &str, text: &mut String) -> Result<(), RendererError> {
     if value.contains(QUOTE) {
         return Err(RendererError::InvalidConversation {
             message: format!("a Gemma 4 tool string cannot contain `{QUOTE}`"),
         });
     }
-    Ok(())
-}
 
-/// Writes a quoted tool string.
-fn write_quoted(value: &str, text: &mut String) -> Result<(), RendererError> {
-    validate_quoted(value)?;
     text.push_str(QUOTE);
     text.push_str(value);
     text.push_str(QUOTE);
@@ -1228,11 +1455,13 @@ mod tests {
     use serde_json::json;
 
     use crate::renderers::Turn;
+    use crate::renderers::responses::{ResponseEvent, ResponseTextParser};
     use crate::renderers::tests::{
-        CheckedRenderer, TestTokenizer, assert_labels, assert_origins, assert_parsed_regions, assert_response_regions,
-        assert_sampled_response, rendered, supervised_tokens, tokens,
+        CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
+        assert_response_regions, assert_resumed, assert_sampled_response, assert_streamed, final_message, rendered,
+        supervised_tokens, tokens,
     };
-    use crate::{HuggingFaceTokenizer, Projection};
+    use crate::{HuggingFaceTokenizer, Projection, StreamingProcessor};
 
     use super::*;
 
@@ -1312,8 +1541,8 @@ mod tests {
         let call = ToolCall::new("weather", arguments).unwrap().with_id("f");
         Conversation::new(vec![
             Message::text(Role::User, " Paris? "),
-            Message::text(Role::Assistant, "").with_reasoning("Find it.").with_tool_call(call),
-            Message::text(Role::Tool, "Sunny!").with_tool_call_id("f"),
+            Message::new(Role::Assistant).with_reasoning("Find it.").with_text("").with_tool_call(call),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("Sunny!").with_call_id("f")),
             Message::text(Role::Assistant, " Done. "),
         ])
         .with_tool(tool)
@@ -1344,7 +1573,7 @@ mod tests {
     fn test_gemma_4_renderer_with_preserve_reasoning() {
         let renderer = CheckedRenderer(renderer(Gemma4Template::E2B).0.with_preserve_reasoning(true));
         let mut history = tool_conversation().messages().to_vec();
-        history[3] = history[3].clone().with_reasoning("Answer.");
+        history[3] = Message::new(Role::Assistant).with_reasoning("Answer.").with_text("Done.");
         history.push(Message::text(Role::User, "Tomorrow?"));
 
         // Only the reasoning of tool calls survives a later user message.
@@ -1383,72 +1612,6 @@ mod tests {
         let renderer = renderer(Gemma4Template::E2B);
         assert!(!renderer.preserve_reasoning());
         assert!(renderer.0.with_preserve_reasoning(true).preserve_reasoning());
-    }
-
-    #[test]
-    fn test_gemma_4_renderer_parse_response() {
-        let renderer = renderer(Gemma4Template::Dense31B);
-        let tokenizer = renderer.tokenizer();
-        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")])
-            .with_reasoning_effort(ReasoningEffort::Named("enabled".into()));
-
-        // The same tokens are visible text in a fresh turn and an unfinished thought after a tool result.
-        let prompt = renderer.render_prompt(&conversation).unwrap();
-        let response = tokens(tokenizer, "Hm<turn|>");
-        assert_eq!(renderer.parse_response(&prompt, &response), Ok(Message::text(Role::Assistant, "Hm")));
-
-        let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
-        let conversation = conversation
-            .with_message(Message::new(Role::Assistant).with_tool_call(call))
-            .with_message(Message::text(Role::Tool, "A"));
-        let prompt = renderer.render_prompt(&conversation).unwrap();
-        assert!(matches!(
-            renderer.parse_response(&prompt, &response),
-            Err(RendererError::MalformedResponse { message }) if message == "unterminated thought channel",
-        ));
-        assert!(matches!(
-            renderer.parse_response(&prompt, &response[..response.len() - 1]),
-            Err(RendererError::MalformedResponse { message }) if message == "unterminated thought channel",
-        ));
-        assert_eq!(
-            renderer.parse_response(&prompt, &tokens(tokenizer, "Hm\n<channel|>Yes<turn|>")),
-            Ok(Message::text(Role::Assistant, "Yes").with_reasoning("Hm")),
-        );
-    }
-
-    #[test]
-    fn test_gemma_4_renderer_parse_response_with_regions() {
-        // The end of a channel that the prompt did not open is malformed only with the prompt.
-        let renderer = renderer(Gemma4Template::Dense31B);
-        let prompt = renderer.render_prompt(&Conversation::new(vec![Message::text(Role::User, "Hi")])).unwrap();
-        let mut tokens = self::tokens(renderer.tokenizer(), "Hm<channel|>Hi<turn|>");
-        assert!(renderer.parse_with_regions(&tokens).is_ok());
-        assert_eq!(
-            renderer.parse_response_with_regions(&prompt, &tokens).map(|(message, _)| message),
-            Err(RendererError::MalformedResponse { message: "unexpected control token in assistant text".to_string() }),
-        );
-
-        tokens.drain(..3);
-        let (message, regions) = renderer.parse_response_with_regions(&prompt, &tokens).unwrap();
-        assert_eq!(message, Message::text(Role::Assistant, "Hi"));
-        assert_eq!(regions.entries(), &[(0..2, Region::Content { message: 0, part: 0 })]);
-
-        // The prompt after a tool result opens the thought channel that the response closes.
-        let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
-        let conversation = Conversation::new(vec![
-            Message::text(Role::User, "Hi"),
-            Message::new(Role::Assistant).with_tool_call(call),
-            Message::text(Role::Tool, "A"),
-        ])
-        .with_reasoning_effort(ReasoningEffort::Named("enabled".into()));
-        let prompt = renderer.render_prompt(&conversation).unwrap();
-        let tokens = self::tokens(renderer.tokenizer(), "Hm\n<channel|>Yes<turn|>");
-        let (message, regions) = renderer.parse_response_with_regions(&prompt, &tokens).unwrap();
-        assert_eq!(message, Message::text(Role::Assistant, "Yes").with_reasoning("Hm"));
-        assert_eq!(
-            regions.entries(),
-            &[(0..4, Region::Reasoning { message: 0 }), (4..7, Region::Content { message: 0, part: 0 })],
-        );
     }
 
     #[test]
@@ -1538,9 +1701,9 @@ mod tests {
             conversation.rendered(),
             conversation.regions(),
             &[
-                ("Hi", Region::Content { message: 0, part: 0 }),
-                ("AB", Region::Content { message: 1, part: 0 }),
-                ("AB", Region::Content { message: 2, part: 0 }),
+                ("Hi", Region::Part { message: 0, part: 0 }),
+                ("AB", Region::Part { message: 1, part: 0 }),
+                ("AB", Region::Part { message: 2, part: 0 }),
             ],
         );
 
@@ -1606,7 +1769,7 @@ mod tests {
         let conversation = Conversation::new(vec![
             Message::text(Role::User, "Paris?"),
             Message::new(Role::Assistant).with_tool_call(call),
-            Message::text(Role::Tool, "Sunny!").with_name(""),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("Sunny!").with_name("")),
             Message::text(Role::User, "Thanks."),
         ]);
         assert_eq!(
@@ -1653,8 +1816,8 @@ mod tests {
             .with_tool_call(second.clone().with_id("b"));
         let conversation = Conversation::new(vec![
             calls,
-            Message::text(Role::Tool, "Noon").with_tool_call_id("b"),
-            Message::text(Role::Tool, "Sunny").with_tool_call_id("a"),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("Noon").with_call_id("b")),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("Sunny").with_call_id("a")),
         ]);
         assert_eq!(
             renderer.render(&conversation),
@@ -1676,13 +1839,108 @@ mod tests {
         // Two absent identifiers must not associate both observations with the last function.
         let ambiguous = Conversation::new(vec![
             Message::new(Role::Assistant).with_tool_call(first).with_tool_call(second),
-            Message::text(Role::Tool, "Sunny").with_name("weather"),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("Sunny").with_name("weather")),
         ]);
         assert!(matches!(
             renderer.render(&ambiguous),
             Err(RendererError::InvalidConversation { message })
-                if message == "the `tool` message at index 1 does not identify a unique call",
+                if message == "a tool result in the message at index 1 does not identify a unique call",
         ));
+    }
+
+    #[test]
+    fn test_gemma_4_renderer_render_tool_results() {
+        let renderer = renderer(Gemma4Template::E2B);
+        let value = JsonValue::parse(r#"{"b":[1.5,"x"],"a":{"c":null}}"#).unwrap();
+        let first = ToolResult::new(value).with_call_id("a");
+        let second = ToolResult::new(JsonValue::Boolean(true)).with_call_id("b");
+        let calls = Message::new(Role::Assistant)
+            .with_tool_call(ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap().with_id("a"))
+            .with_tool_call(ToolCall::new("g", JsonValue::Object(Vec::new())).unwrap().with_id("b"));
+
+        // An object supplies the entries of the response, and every other value is the entry `value`.
+        let separate = Conversation::new(vec![
+            calls.clone(),
+            Message::new(Role::Tool).with_tool_result(first.clone()),
+            Message::new(Role::Tool).with_tool_result(second.clone()),
+        ]);
+        let expected = rendered(
+            renderer.tokenizer(),
+            &[
+                ("<bos><|turn>model\n", false),
+                ("<|tool_call>call:f{}<tool_call|><|tool_call>call:g{}<tool_call|><|tool_response>", true),
+                ("response:f{a:{c:null},b:[1.5,<|\"|>x<|\"|>]}<tool_response|>", false),
+                ("<|tool_response>response:g{value:true}<tool_response|>", false),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(renderer.render(&separate), expected);
+
+        // One message can hold both results.
+        let combined = Message::new(Role::Tool).with_tool_result(first).with_tool_result(second);
+        assert_eq!(renderer.render(&Conversation::new(vec![calls, combined])), expected);
+
+        // The template does not name the function if the identifier of its only call does not match.
+        let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap().with_id("a");
+        let conversation = Conversation::new(vec![
+            Message::new(Role::Assistant).with_tool_call(call),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("1")),
+        ]);
+        assert_eq!(
+            renderer.render(&conversation),
+            rendered(
+                renderer.tokenizer(),
+                &[
+                    ("<bos><|turn>model\n", false),
+                    ("<|tool_call>call:f{}<tool_call|><|tool_response>", true),
+                    ("response:unknown{value:<|\"|>1<|\"|>}<tool_response|>", false),
+                ],
+                Vec::new(),
+            ),
+        );
+    }
+
+    #[test]
+    fn test_gemma_4_renderer_render_part_order() {
+        let renderer = renderer(Gemma4Template::E2B);
+        let first = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap().with_id("f");
+        let second = ToolCall::new("g", JsonValue::Object(Vec::new())).unwrap().with_id("g");
+        let conversation = Conversation::new(vec![
+            Message::new(Role::Assistant)
+                .with_reasoning("Hm")
+                .with_text("A")
+                .with_tool_call(first)
+                .with_text("B")
+                .with_tool_call(second)
+                .with_reasoning(""),
+            Message::new(Role::Tool)
+                .with_tool_result(ToolResult::new("1").with_call_id("f"))
+                .with_tool_result(ToolResult::new("2").with_call_id("g")),
+        ]);
+
+        // The template writes all text after the results, and the regions still refer to the parts of the message.
+        // Empty reasoning renders nothing, so it can follow other parts.
+        let (conversation, _) = renderer.render_with_alignment(&conversation).unwrap().into_parts();
+        assert_labels(
+            renderer.tokenizer(),
+            conversation.rendered(),
+            conversation.regions(),
+            &[
+                ("<|channel>thought\nHm\n<channel|>", Region::Part { message: 0, part: 0 }),
+                ("<|tool_call>call:f{}<tool_call|>", Region::Part { message: 0, part: 2 }),
+                ("<|tool_call>call:g{}<tool_call|>", Region::Part { message: 0, part: 4 }),
+                (
+                    "<|tool_response>response:f{value:<|\"|>1<|\"|>}<tool_response|>",
+                    Region::Part { message: 1, part: 0 },
+                ),
+                (
+                    "<|tool_response>response:g{value:<|\"|>2<|\"|>}<tool_response|>",
+                    Region::Part { message: 1, part: 1 },
+                ),
+                ("A", Region::Part { message: 0, part: 1 }),
+                ("B", Region::Part { message: 0, part: 3 }),
+            ],
+        );
     }
 
     #[test]
@@ -1711,7 +1969,7 @@ mod tests {
         // The reasoning of every assistant message after the last user message is retained, with or without calls.
         let conversation = Conversation::new(vec![
             Message::text(Role::User, "Hi"),
-            Message::text(Role::Assistant, "A").with_reasoning("R"),
+            Message::new(Role::Assistant).with_reasoning("R").with_text("A"),
         ]);
         assert_eq!(
             renderer.render(&conversation),
@@ -1728,7 +1986,7 @@ mod tests {
 
         // Neither dropped reasoning nor an embedded thought channel has tokens that come from the message.
         let conversation = Conversation::new(vec![
-            Message::text(Role::Assistant, "A<|channel>thought\nR\n<channel|>B").with_reasoning("R"),
+            Message::new(Role::Assistant).with_reasoning("R").with_text("A<|channel>thought\nR\n<channel|>B"),
             Message::text(Role::User, "C"),
         ]);
         let processed = renderer.render_with_alignment(&conversation).unwrap();
@@ -1747,7 +2005,7 @@ mod tests {
             renderer.tokenizer(),
             processed.output().rendered(),
             processed.output().regions(),
-            &[("AB", Region::Content { message: 0, part: 0 }), ("C", Region::Content { message: 1, part: 0 })],
+            &[("AB", Region::Part { message: 0, part: 1 }), ("C", Region::Part { message: 1, part: 0 })],
         );
     }
 
@@ -1773,12 +2031,13 @@ mod tests {
         // opens the thought channel, and the response that continues the turn starts inside it.
         let conversation = conversation
             .with_message(call_message.with_sampled_tokens(call.clone()))
-            .with_message(Message::text(Role::Tool, "Sunny!"));
+            .with_message(Message::new(Role::Tool).with_tool_result(ToolResult::new("Sunny!")));
         let next_prompt = renderer.render_prompt(&conversation).unwrap();
         let answer_text = "Done.\n<channel|>It is sunny.<turn|>";
         let answer = tokens(tokenizer, answer_text);
-        let answer_message = Message::text(Role::Assistant, "It is sunny.").with_reasoning("Done.");
-        assert_eq!(renderer.parse_response(&next_prompt, &answer), Ok(answer_message.clone()));
+        let answer_message = Message::new(Role::Assistant).with_reasoning("Done.").with_text("It is sunny.");
+        let parser = renderer.response_parser(&next_prompt).unwrap();
+        assert_eq!(parser.parse(&answer).unwrap().0, answer_message);
 
         // Each prompt extends the previous prompt and the response that the model sampled from it.
         let conversation = conversation.with_message(answer_message.with_sampled_tokens(answer.clone()));
@@ -1858,8 +2117,8 @@ mod tests {
         let conversation = Conversation::new(vec![
             Message::text(Role::User, "Hi"),
             renderer.parse(&calls).unwrap().with_sampled_tokens(calls.clone()),
-            Message::text(Role::Tool, "1"),
-            Message::text(Role::Tool, "2"),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("1")),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("2")),
         ]);
         let rendered_conversation = renderer.render(&conversation).unwrap();
         let expected = rendered(
@@ -1889,8 +2148,8 @@ mod tests {
                 .with_tool_call(first)
                 .with_tool_call(second)
                 .with_sampled_tokens(calls),
-            Message::text(Role::Tool, "2").with_tool_call_id("y"),
-            Message::text(Role::Tool, "1").with_name("a"),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("2").with_call_id("y")),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("1").with_name("a")),
             Message::text(Role::User, "Thanks"),
         ]);
         let rendered_conversation = renderer.render(&conversation).unwrap();
@@ -1922,7 +2181,7 @@ mod tests {
         let conversation = Conversation::new(vec![
             Message::text(Role::User, "Hi"),
             Message::new(Role::Assistant).with_tool_call(ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap()),
-            Message::text(Role::Tool, "A"),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("A")),
         ]);
         let prompt = renderer.render_prompt(&conversation).unwrap();
         let conversation = conversation
@@ -1950,8 +2209,8 @@ mod tests {
         let conversation = Conversation::new(vec![
             Message::text(Role::User, "Hi"),
             renderer.parse(&calls).unwrap().with_sampled_tokens(calls.clone()),
-            Message::text(Role::Tool, "1"),
-            Message::text(Role::Tool, "2"),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("1")),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("2")),
             Message::text(Role::Assistant, "Done"),
         ]);
         let rendered_conversation = renderer.render(&conversation).unwrap();
@@ -2001,12 +2260,13 @@ mod tests {
         let malformed = tokens(tokenizer, "<|tool_call>call:f{<|tool_response>");
         assert!(matches!(
             renderer.parse(&malformed),
-            Err(RendererError::MalformedResponse { message }) if message == "unterminated tool call",
+            Err(RendererError::MalformedResponse { message })
+                if message == "the tool call at position 0 ends without `<tool_call|>`",
         ));
         let conversation = Conversation::new(vec![
             Message::text(Role::User, "Hi"),
             Message::new(Role::Assistant).with_sampled_tokens(malformed),
-            Message::text(Role::Tool, "A").with_name("f"),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("A").with_name("f")),
         ]);
         let rendered_conversation = renderer.render(&conversation).unwrap();
         let expected = rendered(
@@ -2069,12 +2329,12 @@ mod tests {
         );
         assert_eq!(rendered_conversation.sampled_spans(), &[start..start + 11, next_start..next_start + 3]);
 
-        // Outside the thought channel, the end of the turn is enough.
+        // Outside the thought channel, the end of the turn is enough. An assistant message starts a new turn after it.
         let conversation = Conversation::new(vec![
             Message::text(Role::User, "Hi"),
             Message::new(Role::Assistant)
                 .with_sampled_tokens(tokens(tokenizer, "<|channel>thought\nHm\n<channel|>Hel")),
-            Message::text(Role::User, "Go on"),
+            Message::text(Role::Assistant, "Hello"),
         ]);
         let rendered_conversation = renderer.render(&conversation).unwrap();
         let expected = rendered(
@@ -2082,7 +2342,9 @@ mod tests {
             &[
                 (user, false),
                 ("<|channel>thought\nHm\n<channel|>Hel", true),
-                ("<turn|>\n<|turn>user\nGo on<turn|>\n", false),
+                ("<turn|>\n<|turn>model\n", false),
+                ("Hello<turn|>", true),
+                ("\n", false),
             ],
             Vec::new(),
         )
@@ -2095,7 +2357,7 @@ mod tests {
         let conversation = Conversation::new(vec![
             Message::text(Role::User, "Hi"),
             Message::new(Role::Assistant).with_tool_call(ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap()),
-            Message::text(Role::Tool, "A"),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("A")),
             Message::new(Role::Assistant).with_sampled_tokens(tokens(tokenizer, "Hm")),
             Message::text(Role::User, "Go on"),
         ])
@@ -2154,13 +2416,14 @@ mod tests {
         assert!(matches!(
             renderer.render(&conversation),
             Err(RendererError::InvalidConversation { message })
-                if message == "the sampled tokens of the `assistant` message at index 3 follow sampled tokens that do \
-                    not end with a stop token",
+                if message == "the response in the `assistant` message at index 3 follows sampled tokens that do not \
+                    end with a stop token",
         ));
 
         // Tool results follow only sampled tokens that end with the response marker.
         let finished = Message::new(Role::Assistant).with_sampled_tokens(tokens(tokenizer, "Done<turn|>"));
-        let conversation = Conversation::new(vec![user, finished, Message::text(Role::Tool, "A")]);
+        let conversation =
+            Conversation::new(vec![user, finished, Message::new(Role::Tool).with_tool_result(ToolResult::new("A"))]);
         assert!(matches!(
             renderer.render(&conversation),
             Err(RendererError::InvalidConversation { message }) if message == "unexpected `tool` turn at index 2",
@@ -2176,11 +2439,12 @@ mod tests {
         let calls =
             tokens(tokenizer, "<|tool_call>call:a{}<tool_call|><|tool_call>call:b{}<tool_call|><|tool_response>");
         let assistant = renderer.parse(&calls).unwrap().with_sampled_tokens(calls.clone());
-        let conversation = Conversation::new(vec![assistant, Message::text(Role::Tool, "1")]);
+        let conversation =
+            Conversation::new(vec![assistant, Message::new(Role::Tool).with_tool_result(ToolResult::new("1"))]);
         assert!(matches!(
             renderer.render(&conversation),
             Err(RendererError::InvalidConversation { message })
-                if message == "the `tool` message at index 1 does not identify a unique call",
+                if message == "a tool result in the message at index 1 does not identify a unique call",
         ));
 
         // Mixing positions with identifiers would assign both results to `b`.
@@ -2188,18 +2452,23 @@ mod tests {
             .with_tool_call(ToolCall::new("a", JsonValue::Object(Vec::new())).unwrap().with_id("x"))
             .with_tool_call(ToolCall::new("b", JsonValue::Object(Vec::new())).unwrap().with_id("y"))
             .with_sampled_tokens(calls);
-        let conversation = Conversation::new(vec![assistant, Message::text(Role::Tool, "2").with_tool_call_id("y")]);
+        let conversation = Conversation::new(vec![
+            assistant,
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("2").with_call_id("y")),
+        ]);
+        let unidentified = Message::new(Role::Tool).with_tool_result(ToolResult::new("1"));
         assert!(matches!(
-            renderer.render(&conversation.clone().with_message(Message::text(Role::Tool, "1"))),
+            renderer.render(&conversation.clone().with_message(unidentified)),
             Err(RendererError::InvalidConversation { message })
-                if message == "the `tool` message at index 2 does not identify a unique call",
+                if message == "a tool result in the message at index 2 does not identify a unique call",
         ));
 
         // A call identifier can account for at most one result.
+        let repeated = Message::new(Role::Tool).with_tool_result(ToolResult::new("1").with_call_id("y"));
         assert!(matches!(
-            renderer.render(&conversation.with_message(Message::text(Role::Tool, "1").with_tool_call_id("y"))),
+            renderer.render(&conversation.with_message(repeated)),
             Err(RendererError::InvalidConversation { message })
-                if message == "the `tool` message at index 2 does not identify a unique call",
+                if message == "a tool result in the message at index 2 does not identify a unique call",
         ));
     }
 
@@ -2226,7 +2495,6 @@ mod tests {
     #[test]
     fn test_gemma_4_renderer_render_errors() {
         let renderer = renderer(Gemma4Template::Dense31B);
-        let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
 
         // Only the named efforts of this template are valid.
         let conversation = Conversation::default().with_reasoning_effort(ReasoningEffort::Named("high".into()));
@@ -2246,7 +2514,10 @@ mod tests {
             renderer.render(&conversation),
             Err(RendererError::InvalidConversation { message }) if message == "unexpected `system` turn at index 2",
         ));
-        let conversation = Conversation::new(vec![Message::text(Role::User, "A"), Message::text(Role::Tool, "B")]);
+        let conversation = Conversation::new(vec![
+            Message::text(Role::User, "A"),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("B")),
+        ]);
         assert!(matches!(
             renderer.render(&conversation),
             Err(RendererError::InvalidConversation { message }) if message == "unexpected `tool` turn at index 1",
@@ -2257,26 +2528,46 @@ mod tests {
         let conversation = Conversation::new(vec![Message::text(Role::User, "A").with_tool_call(invalid)]);
         assert!(matches!(
             renderer.render(&conversation),
-            Err(RendererError::InvalidConversation { message }) if message == "`user` messages cannot have tool calls",
+            Err(RendererError::InvalidConversation { message })
+                if message == "the `user` message at index 0 cannot have tool calls",
         ));
 
-        // Tool results carry text and cannot themselves request another tool.
-        let conversation = Conversation::new(vec![
-            Message::new(Role::Assistant).with_tool_call(call.clone()),
-            Message::text(Role::Tool, "A").with_tool_call(call.clone()),
-        ]);
-        assert!(matches!(
-            renderer.render(&conversation),
-            Err(RendererError::InvalidConversation { message }) if message == "`tool` messages cannot have tool calls",
-        ));
-        let conversation = Conversation::new(vec![
-            Message::new(Role::Assistant).with_tool_call(call),
-            Message::new(Role::Tool).with_content_part(ContentPart::Image { token_count: 1 }),
-        ]);
-        assert!(matches!(
-            renderer.render(&conversation),
-            Err(RendererError::InvalidConversation { message }) if message == "tool results require text",
-        ));
+        // The format has a single thought channel, which starts the message, and no place for commentary.
+        for (message, expected) in [
+            (
+                Message::text(Role::Assistant, "A").with_reasoning("B"),
+                "the Gemma 4 format has no reasoning after another part of the same message",
+            ),
+            (Message::new(Role::Assistant).with_commentary("A"), "the Gemma 4 format has no commentary"),
+        ] {
+            assert!(matches!(
+                renderer.render(&Conversation::new(vec![message])),
+                Err(RendererError::InvalidConversation { message }) if message == expected,
+            ));
+        }
+    }
+
+    #[test]
+    fn test_gemma_4_renderer_render_tool_result_errors() {
+        let renderer = renderer(Gemma4Template::E2B);
+        let repeated = JsonValue::Object(vec![("x".to_string(), JsonValue::Null), ("x".to_string(), JsonValue::Null)]);
+        for (result, expected) in [
+            (
+                ToolResult::new(vec![ContentPart::Image { token_count: 1 }]),
+                "the Gemma 4 renderer accepts only text and JSON in tool results",
+            ),
+            (ToolResult::new("A").with_is_error(true), "the Gemma 4 format has no failed tool results"),
+            (ToolResult::new(repeated), "the result of a call of `f` contains the repeated key `x`"),
+        ] {
+            let conversation = Conversation::new(vec![
+                Message::new(Role::Assistant).with_tool_call(ToolCall::new("f", JsonValue::Object(vec![])).unwrap()),
+                Message::new(Role::Tool).with_tool_result(result),
+            ]);
+            assert!(matches!(
+                renderer.render(&conversation),
+                Err(RendererError::InvalidConversation { message }) if message == expected,
+            ));
+        }
     }
 
     #[test]
@@ -2371,7 +2662,10 @@ mod tests {
         let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
         let conversation = Conversation::new(vec![
             Message::new(Role::Assistant).with_tool_call(call),
-            Message::text(Role::Tool, "<|").with_content_part(ContentPart::Text("\"|>".to_string())),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new(vec![
+                ContentPart::Text("<|".to_string()),
+                ContentPart::Text("\"|>".to_string()),
+            ])),
         ]);
         assert!(matches!(
             renderer.render(&conversation),
@@ -2436,12 +2730,14 @@ mod tests {
                 .with_content_part(ContentPart::Text(" ".to_string()))
                 .with_content_part(ContentPart::Image { token_count: 2 })
                 .with_content_part(ContentPart::Video { token_count: 1, timestamps: vec![1, 65] }),
-            Message::text(Role::Assistant, "Done")
+            Message::new(Role::Assistant)
                 .with_reasoning("Hm")
+                .with_text("Done")
                 .with_tool_call(ToolCall::new("f", arguments).unwrap().with_id("call")),
-            Message::text(Role::Tool, "x")
-                .with_content_part(ContentPart::Text("y".to_string()))
-                .with_tool_call_id("call"),
+            Message::new(Role::Tool).with_tool_result(
+                ToolResult::new(vec![ContentPart::Text("x".to_string()), ContentPart::Text("y".to_string())])
+                    .with_call_id("call"),
+            ),
             Message::text(Role::Assistant, "Bye"),
         ])
         .with_tool(Tool::new("f"))
@@ -2511,21 +2807,22 @@ mod tests {
             processed.output().regions(),
             &[
                 ("<|think|>", Region::Setting),
-                ("Hi", Region::Content { message: 0, part: 0 }),
+                ("Hi", Region::Part { message: 0, part: 0 }),
                 ("<|tool>declaration:f{description:<|\"|><|\"|>}<tool|>", Region::ToolDeclaration { tool: 0 }),
-                ("See", Region::Content { message: 1, part: 0 }),
-                ("<|image><|image|><|image|><image|>", Region::Content { message: 1, part: 2 }),
+                ("See", Region::Part { message: 1, part: 0 }),
+                ("<|image><|image|><|image|><image|>", Region::Part { message: 1, part: 2 }),
                 (
                     "00:01 <|image><|video|><image|> 01:05 <|image><|video|><image|>",
-                    Region::Content { message: 1, part: 3 },
+                    Region::Part { message: 1, part: 3 },
                 ),
-                ("<|channel>thought\nHm\n<channel|>", Region::Reasoning { message: 2 }),
-                ("<|tool_call>call:f{a:<|\"|>b<|\"|>}<tool_call|>", Region::ToolCall { message: 2, call: 0 }),
-                ("<|tool_response>response:f{value:<|\"|>xy<|\"|>}<tool_response|>", Region::ToolResult { message: 3 }),
-                ("x", Region::Content { message: 3, part: 0 }),
-                ("y", Region::Content { message: 3, part: 1 }),
-                ("Done", Region::Content { message: 2, part: 0 }),
-                ("Bye", Region::Content { message: 4, part: 0 }),
+                ("<|channel>thought\nHm\n<channel|>", Region::Part { message: 2, part: 0 }),
+                ("<|tool_call>call:f{a:<|\"|>b<|\"|>}<tool_call|>", Region::Part { message: 2, part: 2 }),
+                (
+                    "<|tool_response>response:f{value:<|\"|>xy<|\"|>}<tool_response|>",
+                    Region::Part { message: 3, part: 0 },
+                ),
+                ("Done", Region::Part { message: 2, part: 1 }),
+                ("Bye", Region::Part { message: 4, part: 0 }),
             ],
         );
     }
@@ -2553,7 +2850,7 @@ mod tests {
         let conversation = Conversation::new(vec![
             Message::text(Role::User, "Hi"),
             Message::text(Role::Assistant, " ").with_tool_call(call),
-            Message::text(Role::Tool, "A"),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("A")),
         ])
         .with_reasoning_effort(ReasoningEffort::Named("enabled".into()));
         assert_eq!(
@@ -2579,7 +2876,7 @@ mod tests {
         let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
         let conversation = Conversation::new(vec![
             Message::text(Role::Assistant, "answer").with_tool_call(call),
-            Message::text(Role::Tool, "A"),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("A")),
         ]);
         let prompt = renderer.render_prompt(&conversation).unwrap();
         assert!(prompt.tokens().ends_with(&tokens(tokenizer, "answer<turn|>\n")));
@@ -2587,6 +2884,80 @@ mod tests {
         let conversation = conversation.with_reasoning_effort(ReasoningEffort::Named("enabled".into()));
         let prompt = renderer.render_prompt(&conversation).unwrap();
         assert!(prompt.tokens().ends_with(&tokens(tokenizer, "answer<turn|>\n<|channel>thought\n")));
+    }
+
+    #[test]
+    fn test_gemma_4_renderer_render_prompt_incomplete_message() {
+        let small_renderer = renderer(Gemma4Template::E2B);
+        let renderer = renderer(Gemma4Template::Dense31B);
+        let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
+        let assistant = Message::new(Role::Assistant);
+        let user = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        let thinking = user.clone().with_reasoning_effort(ReasoningEffort::Named("enabled".to_string()));
+        let results = thinking
+            .clone()
+            .with_message(assistant.clone().with_tool_call(call.clone()))
+            .with_message(Message::new(Role::Tool).with_tool_result(ToolResult::new("1")));
+        for (conversation, message, expected) in [
+            // Without thinking, the prompt ends with an empty thought channel, so the message starts with its text.
+            (&user, assistant.clone().with_text(" The answer is "), "The answer is"),
+            (&user, assistant.clone().with_tool_call(call), "<|tool_call>call:f{}<tool_call|>"),
+            // Reasoning stays open if it is the last part, and any part after it closes its channel.
+            (&thinking, assistant.clone().with_reasoning("Hm"), "<|channel>thought\nHm"),
+            (&thinking, assistant.clone().with_reasoning(""), "<|channel>thought\n"),
+            (&thinking, assistant.clone().with_reasoning("Hm").with_text("A"), "<|channel>thought\nHm\n<channel|>A"),
+            // After tool results, the prompt already opens the thought channel.
+            (&results, assistant.clone().with_reasoning("Hm"), "Hm"),
+            (&results, assistant.with_text("A"), "<channel|>A"),
+        ] {
+            assert_continued(&renderer, renderer.tokenizer(), conversation, message, expected);
+        }
+
+        // The smaller models have no thought channel after the header, which still stays apart from the text.
+        let message = Message::text(Role::Assistant, "A");
+        assert_continued(&small_renderer, small_renderer.tokenizer(), &user, message, "A");
+    }
+
+    #[test]
+    fn test_gemma_4_renderer_render_prompt_incomplete_sampled_tokens() {
+        let renderer = renderer(Gemma4Template::Dense31B);
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        for response in ["The answer is<turn|>", "<|tool_call>call:f{}<tool_call|><|tool_response>"] {
+            assert_resumed(&renderer, &conversation, &tokens(renderer.tokenizer(), response));
+        }
+    }
+
+    #[test]
+    fn test_gemma_4_renderer_render_prompt_incomplete_message_errors() {
+        let renderer = renderer(Gemma4Template::Dense31B);
+        let user = Message::text(Role::User, "Hi");
+        let sampled = Message::new(Role::Assistant).with_sampled_tokens(tokens(renderer.tokenizer(), "A"));
+        let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
+        for (messages, expected) in [
+            (
+                vec![user.clone(), Message::new(Role::Assistant).with_reasoning("Hm").with_is_complete(false)],
+                "reasoning in an incomplete Gemma 4 message requires the reasoning effort `enabled`",
+            ),
+            (
+                vec![user.clone(), Message::text(Role::Assistant, "A").with_reasoning("").with_is_complete(false)],
+                "the Gemma 4 format has no reasoning after another part of the same message",
+            ),
+            (
+                vec![user.clone(), Message::text(Role::Assistant, "A").with_tool_call(call).with_is_complete(false)],
+                "a tool call cannot follow text in an incomplete Gemma 4 message, because the format writes the text \
+                after the calls",
+            ),
+            (
+                vec![user, sampled, Message::text(Role::Assistant, "B").with_is_complete(false)],
+                "the response in the `assistant` message at index 2 follows sampled tokens that do not end with a stop \
+                token",
+            ),
+        ] {
+            assert!(matches!(
+                renderer.render_prompt(&Conversation::new(messages)),
+                Err(RendererError::InvalidConversation { message }) if message == expected,
+            ));
+        }
     }
 
     #[test]
@@ -2624,7 +2995,7 @@ mod tests {
         let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
         let conversation = Conversation::new(vec![
             Message::text(Role::Assistant, "answer").with_tool_call(call),
-            Message::text(Role::Tool, "A"),
+            Message::new(Role::Tool).with_tool_result(ToolResult::new("A")),
         ])
         .with_reasoning_effort(ReasoningEffort::Named("enabled".to_string()));
         let processed = renderer.render_prompt_with_alignment(&conversation).unwrap();
@@ -2687,11 +3058,31 @@ mod tests {
         // the channel.
         assert_eq!(
             renderer.parse(&tokens(renderer.tokenizer(), "Think.\n<channel|>Visible.<turn|>")),
-            Ok(Message::text(Role::Assistant, "Visible.").with_reasoning("Think.")),
+            Ok(Message::new(Role::Assistant).with_reasoning("Think.").with_text("Visible.")),
         );
         assert_eq!(
             renderer.parse(&tokens(renderer.tokenizer(), "<channel|>Visible.")),
             Ok(Message::text(Role::Assistant, "Visible.")),
+        );
+    }
+
+    #[test]
+    fn test_gemma_4_renderer_parse_part_order() {
+        // The model can write text before and between its tool calls, although the template moves it behind them.
+        let renderer = renderer(Gemma4Template::E2B);
+        let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
+        assert_eq!(
+            renderer.parse(&tokens(
+                renderer.tokenizer(),
+                "<|channel>thought\nHm\n<channel|>A<|tool_call>call:f{}<tool_call|>B<|tool_call>call:f{}<tool_call|>\
+                <|tool_response>",
+            )),
+            Ok(Message::new(Role::Assistant)
+                .with_reasoning("Hm")
+                .with_text("A")
+                .with_tool_call(call.clone())
+                .with_text("B")
+                .with_tool_call(call)),
         );
     }
 
@@ -2703,64 +3094,79 @@ mod tests {
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "Hi<turn|><eos>")),
             Err(RendererError::MalformedResponse { message })
-                if message == "unexpected token `<eos>` at position 3 after the stop token",
+                if message == "unexpected token at position 3 after the stop token",
         ));
 
         // Only a complete thought channel can precede visible output.
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "<|channel>thought\nHmm")),
-            Err(RendererError::MalformedResponse { message }) if message == "unterminated thought channel",
+            Err(RendererError::MalformedResponse { message })
+                if message == "the thought channel at position 0 ends without `<channel|>`",
         ));
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "<|channel>idea\n<channel|>")),
-            Err(RendererError::MalformedResponse { message }) if message == "expected a `thought` channel",
+            Err(RendererError::MalformedResponse { message })
+                if message == "the thought channel at position 0 does not start with `thought` and a newline",
         ));
 
         // Tool calls require balanced markers and ordinary payload text between delimiters.
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "<|tool_call>")),
-            Err(RendererError::MalformedResponse { message }) if message == "unterminated tool call",
+            Err(RendererError::MalformedResponse { message })
+                if message == "the tool call at position 0 ends without `<tool_call|>`",
         ));
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "<|tool_call>call:f{x:<|turn>}<tool_call|>")),
             Err(RendererError::MalformedResponse { message })
-                if message == "unexpected control token in assistant text",
+                if message == "unexpected control token at position 10",
+        ));
+        assert!(matches!(
+            renderer.parse(&tokens(renderer.tokenizer(), "<|tool_call>call:f<tool_call|>")),
+            Err(RendererError::MalformedResponse { message })
+                if message == "unexpected control token at position 7",
         ));
 
         // The function and argument names must fit the unquoted grammar.
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "<|tool_call>f{}<tool_call|>")),
-            Err(RendererError::MalformedResponse { message }) if message == "expected a `call:name{...}` block",
+            Err(RendererError::MalformedResponse { message })
+                if message == "the tool call at position 0 does not start with `call:`",
         ));
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "<|tool_call>call:f:g{}<tool_call|>")),
-            Err(RendererError::MalformedResponse { message }) if message == "invalid function name `f:g`",
+            Err(RendererError::MalformedResponse { message })
+                if message == "invalid function name in the tool call at position 0",
         ));
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "<|tool_call>call:f{a\\b:1}<tool_call|>")),
-            Err(RendererError::MalformedResponse { message }) if message == "invalid argument name `a\\b`",
+            Err(RendererError::MalformedResponse { message })
+                if message == "invalid argument name in the tool call at position 0",
         ));
 
         // String values require Gemma delimiters.
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "<|tool_call>call:f{a:\"x\"}<tool_call|>")),
-            Err(RendererError::MalformedResponse { message }) if message == "expected a Gemma 4 string delimiter",
+            Err(RendererError::MalformedResponse { message })
+                if message == "the tool call at position 0 has a string without `<|\"|>`",
         ));
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "<|tool_call>call:f{a:<|\"|>x}<tool_call|>")),
-            Err(RendererError::MalformedResponse { message }) if message == "unterminated tool string",
+            Err(RendererError::MalformedResponse { message })
+                if message == "the tool call at position 0 ends inside a string",
         ));
 
         // The converted argument object must be valid JSON.
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "<|tool_call>call:f{a:1<tool_call|>")),
             Err(RendererError::MalformedResponse { message })
-                if message == "invalid tool arguments for `f`: invalid JSON: unexpected end of input at byte 6",
+                if message == "the arguments of the tool call at position 0 are not valid: invalid JSON: unexpected \
+                end of input at byte 6",
         ));
         assert!(matches!(
             renderer.parse(&tokens(renderer.tokenizer(), "<|tool_call>call:f{a:None}<tool_call|>")),
             Err(RendererError::MalformedResponse { message })
-                if message == "invalid tool arguments for `f`: invalid JSON: unexpected character `N` at byte 5",
+                if message == "the arguments of the tool call at position 0 are not valid: invalid JSON: unexpected \
+                character at byte 5",
         ));
     }
 
@@ -2773,20 +3179,114 @@ mod tests {
             .with_tool_call(call.clone())
             .with_tool_call(call);
         assert_parsed_regions(&renderer, &message);
-        assert_parsed_regions(&renderer, &Message::text(Role::Assistant, "Hi").with_reasoning("Hm."));
+        assert_parsed_regions(&renderer, &Message::new(Role::Assistant).with_reasoning("Hm.").with_text("Hi"));
 
         // The prompt can already contain the start of the thought channel. An empty channel has no region.
         assert_response_regions(
             &renderer,
             renderer.tokenizer(),
             "Hm.\n<channel|>Hi<turn|>",
-            &[("Hm.\n<channel|>", Region::Reasoning { message: 0 }), ("Hi", Region::Content { message: 0, part: 0 })],
+            &[("Hm.\n<channel|>", Region::Part { message: 0, part: 0 }), ("Hi", Region::Part { message: 0, part: 1 })],
         );
         assert_response_regions(
             &renderer,
             renderer.tokenizer(),
             "<|channel>thought\n<channel|>Hi",
-            &[("Hi", Region::Content { message: 0, part: 0 })],
+            &[("Hi", Region::Part { message: 0, part: 0 })],
         );
+    }
+
+    #[test]
+    fn test_gemma_4_renderer_response_parser() {
+        let renderer = renderer(Gemma4Template::Dense31B);
+        let parse = |prompt: &RenderedConversation, response: &str| {
+            let tokens = tokens(renderer.tokenizer(), response);
+            renderer.response_parser(prompt).unwrap().parse(&tokens)
+        };
+
+        // The same tokens are visible text in a fresh turn and an unfinished thought after a tool result.
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")])
+            .with_reasoning_effort(ReasoningEffort::Named("enabled".into()));
+        let prompt = renderer.render_prompt(&conversation).unwrap();
+        let (message, regions) = parse(&prompt, "Hm<turn|>").unwrap();
+        assert_eq!(message, Message::text(Role::Assistant, "Hm"));
+        assert_eq!(regions.entries(), &[(0..2, Region::Part { message: 0, part: 0 })]);
+
+        // The end of a channel that the prompt did not open is malformed only with the prompt.
+        let response = "Hm\n<channel|>Yes<turn|>";
+        assert!(renderer.parse(&tokens(renderer.tokenizer(), response)).is_ok());
+        assert!(matches!(
+            parse(&prompt, response),
+            Err(RendererError::MalformedResponse { message }) if message == "unexpected control token at position 3",
+        ));
+
+        // The prompt after a tool result opens the thought channel, which the response must close.
+        let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
+        let conversation = conversation
+            .with_message(Message::new(Role::Assistant).with_tool_call(call))
+            .with_message(Message::new(Role::Tool).with_tool_result(ToolResult::new("A")));
+        let prompt = renderer.render_prompt(&conversation).unwrap();
+        for response in ["Hm<turn|>", "Hm"] {
+            assert!(matches!(
+                parse(&prompt, response),
+                Err(RendererError::MalformedResponse { message })
+                    if message == "the thought channel at position 0 ends without `<channel|>`",
+            ));
+        }
+        let (message, regions) = parse(&prompt, response).unwrap();
+        assert_eq!(message, Message::new(Role::Assistant).with_reasoning("Hm").with_text("Yes"));
+        assert_eq!(
+            regions.entries(),
+            &[(0..4, Region::Part { message: 0, part: 0 }), (4..7, Region::Part { message: 0, part: 1 })],
+        );
+        assert_resumed(&renderer, &conversation, &tokens(renderer.tokenizer(), response));
+    }
+
+    #[test]
+    fn test_gemma_4_response_format() {
+        let arguments = "{é:<|\"|>q {q}: \"é\"<|\"|>,q:[1,{q:true}]}";
+        let call = JsonValue::parse(r#"{"é": "q {q}: \"é\"", "q": [1, {"q": true}]}"#).unwrap();
+        let call = ToolCall::new("q", call).unwrap();
+        let message = Message::new(Role::Assistant)
+            .with_reasoning("\né\n\nq\n")
+            .with_text("q\n")
+            .with_tool_call(call.clone())
+            .with_tool_call(call)
+            .with_text("é");
+        let call_events = [
+            ResponseEvent::ToolName { name: "q".to_string() },
+            ResponseEvent::Delta { kind: ResponsePartKind::ToolCall, text: arguments.to_string() },
+        ];
+        let rest = format!(
+            "\né\n\nq\n\n<channel|>q\n<|tool_call>call:q{arguments}<tool_call|>\
+            <|tool_call>call:q{arguments}<tool_call|>é<turn|>",
+        );
+
+        // Either the response or the prompt opens the thought channel.
+        let tokenizer = TestTokenizer::new(&SPECIAL_TOKENS);
+        let response = format!("<|channel>thought\n{rest}");
+        assert_streamed(&tokenizer, Gemma4ResponseFormat::default(), &response, &message, &call_events);
+        assert_streamed(&tokenizer, Gemma4ResponseFormat::new(true), &rest, &message, &call_events);
+
+        // In text, only the end of a string is a marker inside that string.
+        let response = "<|tool_call>call:q{q:<|\"|><turn|><tool_call|><|\"|>}<tool_call|><turn|>";
+        let arguments = JsonValue::parse(r#"{"q": "<turn|><tool_call|>"}"#).unwrap();
+        let message = Message::new(Role::Assistant).with_tool_call(ToolCall::new("q", arguments).unwrap());
+        let parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+        assert_eq!(final_message(&parser.finish(response).unwrap()), message);
+
+        // Only `<channel|>` shows that the last newline is not part of the reasoning.
+        let parser = ResponseTextParser::new(Gemma4ResponseFormat::new(true));
+        let message = Message::new(Role::Assistant).with_reasoning("q\n").with_is_complete(false);
+        assert_eq!(final_message(&parser.finish("q\n").unwrap()), message);
+
+        // A wrong start of a tool call is an error as soon as it arrives.
+        let mut parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+        assert!(parser.process("<|tool_call>ca").is_ok());
+        assert!(matches!(
+            parser.process("q"),
+            Err(RendererError::MalformedResponse { message })
+                if message == "the tool call at position 0 does not start with `call:`",
+        ));
     }
 }
