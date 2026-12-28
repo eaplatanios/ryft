@@ -15,7 +15,7 @@ use crate::renderers::{
     Region, RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall,
     ToolResult, content_output, special_token, unsupported, validate_messages,
 };
-use crate::{Annotations, Processed, TokenId, Tokenizer, Tokens};
+use crate::{AlignedOutput, Annotations, TokenId, Tokenizer, Tokens};
 
 use self::KimiK2_6ResponseState::{Arguments, Calls, Content, End, Identifier, Reasoning};
 
@@ -568,7 +568,7 @@ impl<T: Tokenizer> Renderer for KimiK2_6Renderer<T> {
     fn render_with_alignment(
         &self,
         conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
         let capacity = self.maximum_sequence_length();
         let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
         self.render_turns(&mut rendering, conversation, false)?;
@@ -584,7 +584,7 @@ impl<T: Tokenizer> Renderer for KimiK2_6Renderer<T> {
     fn render_prompt_with_alignment(
         &self,
         conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
         let capacity = self.maximum_sequence_length();
         let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
         self.render_turns(&mut rendering, conversation, true)?;
@@ -1603,8 +1603,8 @@ mod tests {
         ])
         .with_tool(Tool::new("f"))
         .with_tool(Tool::new("g"));
-        let processed = renderer.render_with_alignment(&conversation).unwrap();
-        assert_eq!(processed.output().rendered(), &renderer.render(&conversation).unwrap());
+        let aligned = renderer.render_with_alignment(&conversation).unwrap();
+        assert_eq!(aligned.output().rendered(), &renderer.render(&conversation).unwrap());
 
         let f = "type f = (_: {}) => any;";
         let g = "type g = (_: {}) => any;";
@@ -1614,7 +1614,7 @@ mod tests {
         );
         assert_origins(
             renderer.tokenizer(),
-            &processed,
+            &aligned,
             &[
                 (&format!("{declarations}<|im_user|>"), &[]),
                 ("ann", &[0]),
@@ -1661,8 +1661,8 @@ mod tests {
         let start = "<|im_assistant|>assistant<|im_middle|>";
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().turns(),
+            aligned.output().rendered(),
+            aligned.output().turns(),
             &[
                 (&declarations, Turn::new(0, vec![])),
                 ("<|im_user|>ann<|im_middle|>ab<|im_end|>", Turn::new(1, vec![0])),
@@ -1683,8 +1683,8 @@ mod tests {
         // The omitted reasoning of message 1 has no region.
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().regions(),
+            aligned.output().rendered(),
+            aligned.output().regions(),
             &[
                 (f, Region::ToolDeclaration { tool: 0 }),
                 (g, Region::ToolDeclaration { tool: 1 }),
@@ -1793,24 +1793,24 @@ mod tests {
     fn test_kimi_k2_6_renderer_render_prompt_with_alignment() {
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::System, "S")]);
-        let processed = renderer.render_prompt_with_alignment(&conversation).unwrap();
-        assert_eq!(processed.output().rendered(), &renderer.render_prompt(&conversation).unwrap());
+        let aligned = renderer.render_prompt_with_alignment(&conversation).unwrap();
+        assert_eq!(aligned.output().rendered(), &renderer.render_prompt(&conversation).unwrap());
         let prefix = "<|im_assistant|>assistant<|im_middle|><think>";
         assert_origins(
             renderer.tokenizer(),
-            &processed,
+            &aligned,
             &[("<|im_system|>system<|im_middle|>", &[]), ("S", &[0]), (&format!("<|im_end|>{prefix}"), &[])],
         );
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().turns(),
+            aligned.output().rendered(),
+            aligned.output().turns(),
             &[("<|im_system|>system<|im_middle|>S<|im_end|>", Turn::new(0, vec![0])), (prefix, Turn::new(1, vec![]))],
         );
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().regions(),
+            aligned.output().rendered(),
+            aligned.output().regions(),
             &[("S", Region::Part { message: 0, part: 0 }), (prefix, Region::GenerationPrefix)],
         );
     }

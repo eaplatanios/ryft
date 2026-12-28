@@ -18,7 +18,7 @@ use crate::renderers::{
     Region, RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall,
     ToolResult, content_output, special_token, validate_messages,
 };
-use crate::{Processed, TokenId, Tokenizer, Tokens};
+use crate::{AlignedOutput, TokenId, Tokenizer, Tokens};
 
 use self::MuseGlimmer1_5ResponseState::{Body, End, Header, Start};
 
@@ -702,7 +702,7 @@ impl<T: Tokenizer> Renderer for MuseGlimmer1_5Renderer<T> {
     fn render_with_alignment(
         &self,
         conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
         let capacity = self.maximum_sequence_length();
         let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
         self.render_turns(&mut rendering, conversation, false)?;
@@ -718,7 +718,7 @@ impl<T: Tokenizer> Renderer for MuseGlimmer1_5Renderer<T> {
     fn render_prompt_with_alignment(
         &self,
         conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
         let capacity = self.maximum_sequence_length();
         let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
         self.render_turns(&mut rendering, conversation, true)?;
@@ -1908,13 +1908,13 @@ mod tests {
             Message::text(Role::Assistant, "D"),
             Message::new(Role::Tool).with_tool_result(ToolResult::new("x").with_call_id("call")),
         ]);
-        let processed = renderer.render_with_alignment(&conversation).unwrap();
-        assert_eq!(processed.output().rendered(), &renderer.render(&conversation).unwrap());
+        let aligned = renderer.render_with_alignment(&conversation).unwrap();
+        assert_eq!(aligned.output().rendered(), &renderer.render(&conversation).unwrap());
 
         // The renamed phrase crosses content parts, and the first of them ends inside the new word.
         assert_origins(
             renderer.tokenizer(),
-            &processed,
+            &aligned,
             &[
                 (&format!("{PREAMBLE}\n\nCurrent date: 2026-12-19.\n\n"), &[]),
                 ("Reasoning strength: 7", &[0]),
@@ -1952,8 +1952,8 @@ mod tests {
         let result = "<|start|>tool f<|message|><tool_output name=\"f\">\nx\n</tool_output><|eot|>";
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().turns(),
+            aligned.output().rendered(),
+            aligned.output().turns(),
             &[
                 (system.strip_prefix("<|begin_of_text|>").unwrap(), Turn::new(0, vec![0])),
                 (
@@ -1972,8 +1972,8 @@ mod tests {
         );
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().regions(),
+            aligned.output().rendered(),
+            aligned.output().regions(),
             &[
                 ("Current date: 2026-12-19.", Region::Setting),
                 ("Reasoning str", Region::Part { message: 0, part: 0 }),
@@ -1990,8 +1990,8 @@ mod tests {
 
         // The regions of the tool declarations contain only their JSON objects.
         let conversation = tool_conversation();
-        let processed = renderer.render_with_alignment(&conversation).unwrap();
-        let conversation = processed.output();
+        let aligned = renderer.render_with_alignment(&conversation).unwrap();
+        let conversation = aligned.output();
         let entries = conversation.regions().entries().iter();
         let entries = entries.filter(|(_, region)| matches!(region, Region::ToolDeclaration { .. })).cloned();
         assert_labels(
@@ -2122,8 +2122,8 @@ mod tests {
     fn test_muse_glimmer_1_5_renderer_render_prompt_with_alignment() {
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
-        let processed = renderer.render_prompt_with_alignment(&conversation).unwrap();
-        assert_eq!(processed.output().rendered(), &renderer.render_prompt(&conversation).unwrap());
+        let aligned = renderer.render_prompt_with_alignment(&conversation).unwrap();
+        assert_eq!(aligned.output().rendered(), &renderer.render_prompt(&conversation).unwrap());
 
         // The prompt starts a turn that has no message yet.
         let system = system_block("Reasoning strength: 512.");
@@ -2131,8 +2131,8 @@ mod tests {
         let user_turn = "<|start|>user<|message|>Hi<|eot|>";
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().turns(),
+            aligned.output().rendered(),
+            aligned.output().turns(),
             &[
                 (system_turn, Turn::new(0, vec![])),
                 (user_turn, Turn::new(1, vec![0])),
@@ -2141,8 +2141,8 @@ mod tests {
         );
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().regions(),
+            aligned.output().rendered(),
+            aligned.output().regions(),
             &[
                 ("Reasoning strength: 512.", Region::Setting),
                 ("Hi", Region::Part { message: 0, part: 0 }),
@@ -2153,10 +2153,10 @@ mod tests {
         // After `<|eom|>` the prompt continues the turn of the sampled response, whose own opener is generated.
         let sampled = tokens(renderer.tokenizer(), " to=self<|message|>Hm<|eom|>");
         let conversation = conversation.with_message(Message::new(Role::Assistant).with_sampled_tokens(sampled));
-        let processed = renderer.render_prompt_with_alignment(&conversation).unwrap();
+        let aligned = renderer.render_prompt_with_alignment(&conversation).unwrap();
         assert_origins(
             renderer.tokenizer(),
-            &processed,
+            &aligned,
             &[
                 (&format!("{system}<|start|>user<|message|>"), &[]),
                 ("Hi", &[0]),
@@ -2167,8 +2167,8 @@ mod tests {
         );
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().turns(),
+            aligned.output().rendered(),
+            aligned.output().turns(),
             &[
                 (system_turn, Turn::new(0, vec![])),
                 (user_turn, Turn::new(1, vec![0])),

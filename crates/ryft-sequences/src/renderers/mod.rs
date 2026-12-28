@@ -201,7 +201,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    Alignment, AlignmentBuilder, AlignmentError, Annotations, Bytes, Processed, Processor, Projection,
+    AlignedOutput, Alignment, AlignmentBuilder, AlignmentError, Annotations, Bytes, Processor, Projection,
     SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, TokenizerError, Tokens,
 };
 
@@ -365,7 +365,7 @@ pub trait Renderer {
     fn render_with_alignment(
         &self,
         conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError>;
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError>;
 
     /// Renders the context for a new assistant response, including the model's generation prefix, if any. The prefix
     /// itself is never supervised.
@@ -408,7 +408,7 @@ pub trait Renderer {
     fn render_prompt_with_alignment(
         &self,
         conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError>;
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError>;
 
     /// Returns a [`Processor`] that calls [`Self::render_with_alignment`].
     #[inline]
@@ -508,7 +508,7 @@ impl<R: Renderer> Processor<Conversation> for ConversationProcessor<'_, R> {
     fn process_with_alignment(
         &self,
         conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
         if self.prompt {
             self.renderer.render_prompt_with_alignment(conversation)
         } else {
@@ -536,7 +536,7 @@ macro_rules! impl_renderer_for_pointer {
             fn render_with_alignment(
                 &self,
                 conversation: &Conversation,
-            ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+            ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
                 (**self).render_with_alignment(conversation)
             }
 
@@ -549,7 +549,7 @@ macro_rules! impl_renderer_for_pointer {
             fn render_prompt_with_alignment(
                 &self,
                 conversation: &Conversation,
-            ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+            ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
                 (**self).render_prompt_with_alignment(conversation)
             }
 
@@ -1845,7 +1845,9 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
     }
 
     /// Returns the completed conversation with everything that [`Self::with_alignment`] recorded.
-    fn finish_with_alignment(mut self) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+    fn finish_with_alignment(
+        mut self,
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
         self.end_fragment()?;
         self.end_turn();
         let recording = self.recording.expect("the builder should have been created with an alignment");
@@ -1858,7 +1860,7 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
         let regions = recording.regions.into_iter().chain(recording.closed_regions);
         let regions = Annotations::new(extent, regions).unwrap();
         let conversation = AnnotatedConversation::new(self.output, turns, regions)?;
-        Ok(Processed::new(recording.message_count, extent, conversation, alignment)?)
+        Ok(AlignedOutput::new(recording.message_count, extent, conversation, alignment)?)
     }
 
     /// Appends `tokens` with the current supervision if they fit in the remaining context.
@@ -2114,7 +2116,7 @@ mod tests {
             &self,
             text: &str,
             special_tokens: SpecialTokenEncoding,
-        ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
+        ) -> Result<AlignedOutput<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
             let bytes = text.as_bytes();
             let mut builder = AlignmentBuilder::new();
             let mut tokens = Vec::new();
@@ -2132,7 +2134,7 @@ mod tests {
                 tokens.push(special_token.unwrap_or(TokenId::from(bytes[start])));
             }
             let alignment = builder.build(text.len(), tokens.len()).unwrap();
-            Ok(Processed::new(text.len(), tokens.len(), tokens, alignment).unwrap())
+            Ok(AlignedOutput::new(text.len(), tokens.len(), tokens, alignment).unwrap())
         }
 
         /// Aligns the entire text with all tokens.
@@ -2140,7 +2142,7 @@ mod tests {
             &self,
             tokens: &[TokenId],
             special_tokens: SpecialTokenDecoding,
-        ) -> Result<Processed<Tokens, Bytes, String>, TokenizerError> {
+        ) -> Result<AlignedOutput<Tokens, Bytes, String>, TokenizerError> {
             let mut bytes = Vec::new();
             for id in tokens {
                 match *id {
@@ -2161,7 +2163,7 @@ mod tests {
                 builder.add_shared(0..tokens.len(), 0..text.len());
             }
             let alignment = builder.build(tokens.len(), text.len()).unwrap();
-            Ok(Processed::new(tokens.len(), text.len(), text, alignment).unwrap())
+            Ok(AlignedOutput::new(tokens.len(), text.len(), text, alignment).unwrap())
         }
 
         fn decoder(
@@ -2187,7 +2189,7 @@ mod tests {
         fn render_with_alignment(
             &self,
             conversation: &Conversation,
-        ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
             let tokenizer = TestTokenizer::new(&[]);
             let mut rendering = RenderedConversationBuilder::with_alignment(&tokenizer, 8, conversation);
             rendering.push_tokens(&[4])?;
@@ -2201,7 +2203,7 @@ mod tests {
         fn render_prompt_with_alignment(
             &self,
             conversation: &Conversation,
-        ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
             let tokenizer = TestTokenizer::new(&[]);
             let mut rendering = RenderedConversationBuilder::with_alignment(&tokenizer, 8, conversation);
             rendering.push_tokens(&[5])?;
@@ -2244,10 +2246,10 @@ mod tests {
             renderer.response_parser(&RenderedConversation::default()),
             Err(RendererError::MalformedResponse { message }) if message == "C",
         ));
-        let processed = renderer.render_with_alignment(&conversation).unwrap();
-        assert_eq!(processed.output().rendered().tokens(), &[4]);
-        let processed = renderer.render_prompt_with_alignment(&conversation).unwrap();
-        assert_eq!(processed.output().rendered().tokens(), &[5]);
+        let aligned = renderer.render_with_alignment(&conversation).unwrap();
+        assert_eq!(aligned.output().rendered().tokens(), &[4]);
+        let aligned = renderer.render_prompt_with_alignment(&conversation).unwrap();
+        assert_eq!(aligned.output().rendered().tokens(), &[5]);
     }
 
     /// [`Renderer`] that also renders with an alignment and checks that the conversation or error is the same. It also
@@ -2272,14 +2274,14 @@ mod tests {
         fn render(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
             let rendered = self.0.render(conversation);
             let aligned = self.0.render_with_alignment(conversation);
-            assert_eq!(aligned.map(|processed| processed.into_parts().0.into_rendered()), rendered);
+            assert_eq!(aligned.map(|output| output.into_parts().0.into_rendered()), rendered);
             rendered
         }
 
         fn render_with_alignment(
             &self,
             conversation: &Conversation,
-        ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
             self.0.render_with_alignment(conversation)
         }
 
@@ -2287,14 +2289,14 @@ mod tests {
         fn render_prompt(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
             let rendered = self.0.render_prompt(conversation);
             let aligned = self.0.render_prompt_with_alignment(conversation);
-            assert_eq!(aligned.map(|processed| processed.into_parts().0.into_rendered()), rendered);
+            assert_eq!(aligned.map(|output| output.into_parts().0.into_rendered()), rendered);
             rendered
         }
 
         fn render_prompt_with_alignment(
             &self,
             conversation: &Conversation,
-        ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
             self.0.render_prompt_with_alignment(conversation)
         }
 
@@ -2439,19 +2441,19 @@ mod tests {
         assert!(rendered.supervision()[span].iter().all(|&supervised| supervised));
     }
 
-    /// Checks the messages that the tokens of `processed` come from. `expected` pairs the text of each run of tokens
-    /// that come from the same messages with the indices of these messages, where generated tokens have none.
+    /// Checks which messages each token in `aligned` comes from. Each entry in `expected` pairs the text of a run of
+    /// tokens with the indices of their source messages. Generated tokens have no source messages.
     #[track_caller]
     pub(super) fn assert_origins(
         tokenizer: &impl Tokenizer,
-        processed: &Processed<Messages, Tokens, AnnotatedConversation>,
+        aligned: &AlignedOutput<Messages, Tokens, AnnotatedConversation>,
         expected: &[(&str, &[usize])],
     ) {
         let mut runs = Vec::<(Vec<TokenId>, Vec<usize>)>::new();
-        for (position, &token) in processed.output().rendered().tokens().iter().enumerate() {
-            let messages = processed.alignment().sources(from_ref(&(position..position + 1))).unwrap();
+        for (position, &token) in aligned.output().rendered().tokens().iter().enumerate() {
+            let messages = aligned.alignment().sources(from_ref(&(position..position + 1))).unwrap();
             let messages = messages.into_iter().flatten().collect::<Vec<_>>();
-            assert!(!messages.is_empty() || processed.alignment().has_generated_part(position).unwrap());
+            assert!(!messages.is_empty() || aligned.alignment().has_generated_part(position).unwrap());
             match runs.last_mut().filter(|(_, last)| *last == messages) {
                 Some((tokens, _)) => tokens.push(token),
                 None => runs.push((vec![token], messages)),
@@ -2682,14 +2684,14 @@ mod tests {
             fn render_with_alignment(
                 &self,
                 conversation: &Conversation,
-            ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+            ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
                 TestRenderer.render_with_alignment(conversation)
             }
 
             fn render_prompt_with_alignment(
                 &self,
                 conversation: &Conversation,
-            ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+            ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
                 TestRenderer.render_prompt_with_alignment(conversation)
             }
 
@@ -2713,14 +2715,14 @@ mod tests {
 
     #[test]
     fn test_renderer_conversation_processor() {
-        let processed = TestRenderer.conversation_processor().process_with_alignment(&Conversation::default()).unwrap();
-        assert_eq!(processed.output().rendered().tokens(), &[4]);
+        let aligned = TestRenderer.conversation_processor().process_with_alignment(&Conversation::default()).unwrap();
+        assert_eq!(aligned.output().rendered().tokens(), &[4]);
     }
 
     #[test]
     fn test_renderer_prompt_processor() {
-        let processed = TestRenderer.prompt_processor().process_with_alignment(&Conversation::default()).unwrap();
-        assert_eq!(processed.output().rendered().tokens(), &[5]);
+        let aligned = TestRenderer.prompt_processor().process_with_alignment(&Conversation::default()).unwrap();
+        assert_eq!(aligned.output().rendered().tokens(), &[5]);
     }
 
     #[test]
@@ -3343,10 +3345,10 @@ mod tests {
         rendering.end_region();
         rendering.push_text("j", None);
 
-        let processed = rendering.finish_with_alignment().unwrap();
+        let aligned = rendering.finish_with_alignment().unwrap();
         assert_origins(
             &tokenizer,
-            &processed,
+            &aligned,
             &[
                 ("<s>a:", &[]),
                 ("bc", &[1]),
@@ -3367,8 +3369,8 @@ mod tests {
         );
         assert_labels(
             &tokenizer,
-            processed.output().rendered(),
-            processed.output().turns(),
+            aligned.output().rendered(),
+            aligned.output().turns(),
             &[
                 ("<s>a:bcd</s>ef\u{7}\u{7}", Turn::new(0, vec![1])),
                 ("gh</s>gh", Turn::new(2, vec![2])),
@@ -3377,8 +3379,8 @@ mod tests {
         );
         assert_labels(
             &tokenizer,
-            processed.output().rendered(),
-            processed.output().regions(),
+            aligned.output().rendered(),
+            aligned.output().regions(),
             &[("bc", Region::Part { message: 1, part: 0 }), ("</s>e", Region::Part { message: 0, part: 0 })],
         );
     }
@@ -3405,7 +3407,7 @@ mod tests {
                 &self,
                 _text: &str,
                 special_tokens: SpecialTokenEncoding,
-            ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
+            ) -> Result<AlignedOutput<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
                 self.0.encode_with_alignment("abc", special_tokens)
             }
 
@@ -3413,7 +3415,7 @@ mod tests {
                 &self,
                 tokens: &[TokenId],
                 special_tokens: SpecialTokenDecoding,
-            ) -> Result<Processed<Tokens, Bytes, String>, TokenizerError> {
+            ) -> Result<AlignedOutput<Tokens, Bytes, String>, TokenizerError> {
                 self.0.decode_with_alignment(tokens, special_tokens)
             }
         }

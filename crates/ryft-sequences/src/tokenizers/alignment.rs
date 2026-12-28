@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use crate::tokenizers::{Bytes, TokenId, TokenizerError, Tokens};
-use crate::{AlignmentBuilder, Processed};
+use crate::{AlignedOutput, AlignmentBuilder};
 
 /// Origin of each token (i.e., the range of bytes in the original text that the token comes from).
 ///
@@ -132,7 +132,7 @@ pub(super) fn align_tokens(
     text: &str,
     tokens: Vec<TokenId>,
     origins: TokenOrigins,
-) -> Processed<Bytes, Tokens, Vec<TokenId>> {
+) -> AlignedOutput<Bytes, Tokens, Vec<TokenId>> {
     let mut builder = AlignmentBuilder::new();
     let mut end = 0;
     for (position, source) in origins.into_iter().enumerate() {
@@ -155,7 +155,7 @@ pub(super) fn align_tokens(
     // The encoder records one entry per token, which is a non-empty range of `text`.
     let alignment = builder.build(text.len(), tokens.len()).unwrap();
 
-    Processed::new(text.len(), tokens.len(), tokens, alignment).unwrap()
+    AlignedOutput::new(text.len(), tokens.len(), tokens, alignment).unwrap()
 }
 
 /// Aligns the `token_count` input tokens with the bytes of the decoded `text`. The decoder has already recorded the
@@ -180,10 +180,10 @@ pub(super) fn align_text(
     token_count: usize,
     text: String,
     builder: AlignmentBuilder,
-) -> Processed<Tokens, Bytes, String> {
+) -> AlignedOutput<Tokens, Bytes, String> {
     // The decoder adds the origins in order, and each one is within the tokens and the text.
     let alignment = builder.build(token_count, text.len()).unwrap();
-    Processed::new(token_count, text.len(), text, alignment).unwrap()
+    AlignedOutput::new(token_count, text.len(), text, alignment).unwrap()
 }
 
 #[allow(clippy::single_range_in_vec_init)]

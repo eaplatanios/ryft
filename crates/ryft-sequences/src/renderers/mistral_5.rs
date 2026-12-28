@@ -14,7 +14,7 @@ use crate::renderers::{
     RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall, content_output, require_text,
     special_token, unsupported, validate_messages,
 };
-use crate::{Processed, TokenId, Tokenizer, Tokens};
+use crate::{AlignedOutput, TokenId, Tokenizer, Tokens};
 
 use self::Mistral5ResponseState::{Arguments, Content, Reasoning, ToolName};
 
@@ -362,7 +362,7 @@ impl<T: Tokenizer> Renderer for Mistral5Renderer<T> {
     fn render_with_alignment(
         &self,
         conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
         let capacity = self.maximum_sequence_length();
         let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
         self.render_turns(&mut rendering, conversation, false)?;
@@ -378,7 +378,7 @@ impl<T: Tokenizer> Renderer for Mistral5Renderer<T> {
     fn render_prompt_with_alignment(
         &self,
         conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
         let capacity = self.maximum_sequence_length();
         let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
         self.render_turns(&mut rendering, conversation, true)?;
@@ -687,11 +687,11 @@ mod tests {
             Message::text(Role::System, "h").with_content_part(ContentPart::Text("i".to_string())),
             Message::text(Role::Assistant, "hi"),
         ]);
-        let processed = renderer.render_with_alignment(&conversation).unwrap();
-        assert_eq!(processed.output().rendered(), &renderer.render(&conversation).unwrap());
-        assert_eq!(processed.output().rendered().tokens(), &[1, 17, 1104, 1105, 18, 4420, 2]);
+        let aligned = renderer.render_with_alignment(&conversation).unwrap();
+        assert_eq!(aligned.output().rendered(), &renderer.render(&conversation).unwrap());
+        assert_eq!(aligned.output().rendered().tokens(), &[1, 17, 1104, 1105, 18, 4420, 2]);
         assert_eq!(
-            processed.output().regions().entries(),
+            aligned.output().regions().entries(),
             &[
                 (2..3, Region::Part { message: 0, part: 0 }),
                 (3..4, Region::Part { message: 0, part: 1 }),
@@ -1023,14 +1023,14 @@ mod tests {
         ])
         .with_tool(Tool::new("f"))
         .with_tool(Tool::new("g"));
-        let processed = renderer.render_with_alignment(&conversation).unwrap();
-        assert_eq!(processed.output().rendered(), &renderer.render(&conversation).unwrap());
+        let aligned = renderer.render_with_alignment(&conversation).unwrap();
+        assert_eq!(aligned.output().rendered(), &renderer.render(&conversation).unwrap());
 
         let f = r#"{"type": "function", "function": {"name": "f", "description": "", "parameters": {}}}"#;
         let g = r#"{"type": "function", "function": {"name": "g", "description": "", "parameters": {}}}"#;
         assert_origins(
             renderer.tokenizer(),
-            &processed,
+            &aligned,
             &[
                 ("<s>[SYSTEM_PROMPT]", &[]),
                 ("ab", &[0]),
@@ -1060,8 +1060,8 @@ mod tests {
         // Every message is a turn. The turn of the sampled response includes the end that the format supplies.
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().turns(),
+            aligned.output().rendered(),
+            aligned.output().turns(),
             &[
                 ("[SYSTEM_PROMPT]ab[/SYSTEM_PROMPT]", Turn::new(0, vec![0])),
                 ("[INST]Hi[/INST]", Turn::new(1, vec![1])),
@@ -1073,8 +1073,8 @@ mod tests {
         );
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().regions(),
+            aligned.output().rendered(),
+            aligned.output().regions(),
             &[
                 ("a", Region::Part { message: 0, part: 0 }),
                 ("b", Region::Part { message: 0, part: 1 }),
@@ -1179,11 +1179,11 @@ mod tests {
         // The format has no generation prefix, so a valid prompt has the same tokens and labels as the conversation.
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
-        let processed = renderer.render_prompt_with_alignment(&conversation).unwrap();
-        assert_eq!(processed.output(), renderer.render_with_alignment(&conversation).unwrap().output());
+        let aligned = renderer.render_prompt_with_alignment(&conversation).unwrap();
+        assert_eq!(aligned.output(), renderer.render_with_alignment(&conversation).unwrap().output());
         assert_origins(
             renderer.tokenizer(),
-            &processed,
+            &aligned,
             &[(&format!("<s>{DEFAULT_SETTINGS}[INST]"), &[]), ("Hi", &[0]), ("[/INST]", &[])],
         );
 

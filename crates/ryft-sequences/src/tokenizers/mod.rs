@@ -136,7 +136,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::{AlignmentBuilder, AnnotatedText, Processed, Processor, StreamingProcessor};
+use crate::{AlignedOutput, AlignmentBuilder, AnnotatedText, Processor, StreamingProcessor};
 
 /// Error produced when loading a serialized tokenizer, encoding text, or decoding tokens.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
@@ -280,7 +280,7 @@ pub trait Tokenizer: Send + Sync {
         &self,
         text: &str,
         special_tokens: SpecialTokenEncoding,
-    ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError>;
+    ) -> Result<AlignedOutput<Bytes, Tokens, Vec<TokenId>>, TokenizerError>;
 
     /// Starts an incremental encoder, which returns tokens as chunks of text arrive. Together, the chunks yield the
     /// same tokens as calling [`Self::encode`] on the complete text with `special_tokens`. Later text can change the
@@ -348,7 +348,7 @@ pub trait Tokenizer: Send + Sync {
         &self,
         tokens: &[TokenId],
         special_tokens: SpecialTokenDecoding,
-    ) -> Result<Processed<Tokens, Bytes, String>, TokenizerError>;
+    ) -> Result<AlignedOutput<Tokens, Bytes, String>, TokenizerError>;
 
     /// Starts an incremental decoder, which returns text as chunks of tokens arrive. Together, the chunks yield the
     /// same text as calling [`Self::decode`] on the complete sequence with `special_tokens`. A character may span
@@ -416,7 +416,7 @@ macro_rules! impl_tokenizer_for_pointer {
                 &self,
                 text: &str,
                 special_tokens: SpecialTokenEncoding,
-            ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
+            ) -> Result<AlignedOutput<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
                 (**self).encode_with_alignment(text, special_tokens)
             }
 
@@ -442,7 +442,7 @@ macro_rules! impl_tokenizer_for_pointer {
                 &self,
                 tokens: &[TokenId],
                 special_tokens: SpecialTokenDecoding,
-            ) -> Result<Processed<Tokens, Bytes, String>, TokenizerError> {
+            ) -> Result<AlignedOutput<Tokens, Bytes, String>, TokenizerError> {
                 (**self).decode_with_alignment(tokens, special_tokens)
             }
 
@@ -520,7 +520,10 @@ impl<Text: AsRef<str> + ?Sized, T: Tokenizer + ?Sized> Processor<Text> for Token
         self.tokenizer.encode(text.as_ref(), self.special_tokens)
     }
 
-    fn process_with_alignment(&self, text: &Text) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
+    fn process_with_alignment(
+        &self,
+        text: &Text,
+    ) -> Result<AlignedOutput<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
         self.tokenizer.encode_with_alignment(text.as_ref(), self.special_tokens)
     }
 }
@@ -573,7 +576,7 @@ impl<Ids: AsRef<[TokenId]> + ?Sized, T: Tokenizer + ?Sized> Processor<Ids> for T
         self.tokenizer.decode(tokens.as_ref(), self.special_tokens)
     }
 
-    fn process_with_alignment(&self, tokens: &Ids) -> Result<Processed<Tokens, Bytes, String>, TokenizerError> {
+    fn process_with_alignment(&self, tokens: &Ids) -> Result<AlignedOutput<Tokens, Bytes, String>, TokenizerError> {
         self.tokenizer.decode_with_alignment(tokens.as_ref(), self.special_tokens)
     }
 }
@@ -753,7 +756,7 @@ impl<A, T: Tokenizer + ?Sized, F: Fn(&A) -> bool> Processor<AnnotatedText<A>> fo
     fn process_with_alignment(
         &self,
         text: &AnnotatedText<A>,
-    ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
+    ) -> Result<AlignedOutput<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
         let mut tokens = Vec::new();
         let mut builder = AlignmentBuilder::new();
 
@@ -787,7 +790,7 @@ impl<A, T: Tokenizer + ?Sized, F: Fn(&A) -> bool> Processor<AnnotatedText<A>> fo
         // The pieces cover the text, and the alignment of each piece covers its tokens.
         let extent = text.text().len();
         let alignment = builder.build(extent, tokens.len()).unwrap();
-        Ok(Processed::new(extent, tokens.len(), tokens, alignment).unwrap())
+        Ok(AlignedOutput::new(extent, tokens.len(), tokens, alignment).unwrap())
     }
 }
 
@@ -841,11 +844,11 @@ mod tests {
             source_extent: usize,
             target_extent: usize,
             output: Output,
-        ) -> Processed<Source, Target, Output> {
+        ) -> AlignedOutput<Source, Target, Output> {
             let mut builder = AlignmentBuilder::new();
             builder.add_shared(0..source_extent, 0..target_extent);
             let alignment = builder.build(source_extent, target_extent).unwrap();
-            Processed::new(source_extent, target_extent, output, alignment).unwrap()
+            AlignedOutput::new(source_extent, target_extent, output, alignment).unwrap()
         }
     }
 
@@ -866,7 +869,7 @@ mod tests {
             &self,
             text: &str,
             _special_tokens: SpecialTokenEncoding,
-        ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
+        ) -> Result<AlignedOutput<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
             if !text.is_ascii() {
                 return Err(TokenizerError::Encoding { message: format!("`{text}` is not ASCII") });
             }
@@ -877,7 +880,7 @@ mod tests {
             &self,
             tokens: &[TokenId],
             _special_tokens: SpecialTokenDecoding,
-        ) -> Result<Processed<Tokens, Bytes, String>, TokenizerError> {
+        ) -> Result<AlignedOutput<Tokens, Bytes, String>, TokenizerError> {
             if let Some(id) = tokens.iter().find(|id| **id >= 128) {
                 return Err(TokenizerError::Decoding { message: format!("unknown token identifier {id}") });
             }
@@ -1077,7 +1080,7 @@ mod tests {
             fn process_with_alignment(
                 &self,
                 actions: &[char; 4],
-            ) -> Result<Processed<Actions, Bytes, String>, AlignmentError> {
+            ) -> Result<AlignedOutput<Actions, Bytes, String>, AlignmentError> {
                 let mut text = String::from("a");
                 let mut builder = AlignmentBuilder::new();
                 builder.add_generated(0..1);
@@ -1090,7 +1093,7 @@ mod tests {
                 }
 
                 let alignment = builder.build(actions.len(), text.len())?;
-                Processed::new(actions.len(), text.len(), text, alignment)
+                AlignedOutput::new(actions.len(), text.len(), text, alignment)
             }
         }
 
@@ -1126,9 +1129,9 @@ mod tests {
             let composed = contributors.then(&expected);
             composed.assert_matches(&rendering.then(encoded.alignment()).unwrap());
             let pipeline = RenderActions.then(tokenizer.encoding_processor(mode));
-            let processed = pipeline.process_with_alignment(&actions).unwrap();
-            assert_eq!(processed.output(), &tokens);
-            composed.assert_matches(processed.alignment());
+            let aligned = pipeline.process_with_alignment(&actions).unwrap();
+            assert_eq!(aligned.output(), &tokens);
+            composed.assert_matches(aligned.alignment());
         }
     }
 
@@ -1185,9 +1188,9 @@ mod tests {
         // The processor also accepts the output of the processor that encodes text.
         let pipeline = tokenizer.encoding_processor(SpecialTokenEncoding::Parse).then(processor);
         assert_eq!(pipeline.process("<s>ab"), Ok("ab".to_string()));
-        let processed = pipeline.process_with_alignment("<s>ab").unwrap();
-        assert_eq!(processed.output(), "ab");
-        assert_eq!(processed.alignment().sources(&[0..2]), Ok(vec![3..5]));
+        let aligned = pipeline.process_with_alignment("<s>ab").unwrap();
+        assert_eq!(aligned.output(), "ab");
+        assert_eq!(aligned.alignment().sources(&[0..2]), Ok(vec![3..5]));
     }
 
     #[test]
@@ -1220,7 +1223,7 @@ mod tests {
                 &self,
                 _text: &str,
                 _special_tokens: SpecialTokenEncoding,
-            ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
+            ) -> Result<AlignedOutput<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
                 unimplemented!()
             }
 
@@ -1236,7 +1239,7 @@ mod tests {
                 &self,
                 _tokens: &[TokenId],
                 _special_tokens: SpecialTokenDecoding,
-            ) -> Result<Processed<Tokens, Bytes, String>, TokenizerError> {
+            ) -> Result<AlignedOutput<Tokens, Bytes, String>, TokenizerError> {
                 unimplemented!()
             }
         }

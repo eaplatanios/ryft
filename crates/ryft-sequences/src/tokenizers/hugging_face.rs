@@ -24,7 +24,7 @@ use crate::tokenizers::normalization::NormalizedText;
 use crate::tokenizers::{
     Bytes, PendingTextEncoder, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, TokenizerError, Tokens,
 };
-use crate::{AlignmentBuilder, Processed, StreamingProcessor};
+use crate::{AlignedOutput, AlignmentBuilder, StreamingProcessor};
 
 // TODO(eaplatanios): Review this module.
 
@@ -753,7 +753,7 @@ impl Tokenizer for HuggingFaceTokenizer {
         &self,
         text: &str,
         special_tokens: SpecialTokenEncoding,
-    ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
+    ) -> Result<AlignedOutput<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
         let mut origins = Vec::new();
         let (tokens, _) = self.encode_text(text, special_tokens, true, Some(&mut origins))?;
         Ok(align_tokens(text, tokens, origins))
@@ -774,7 +774,7 @@ impl Tokenizer for HuggingFaceTokenizer {
         &self,
         tokens: &[TokenId],
         special_tokens: SpecialTokenDecoding,
-    ) -> Result<Processed<Tokens, Bytes, String>, TokenizerError> {
+    ) -> Result<AlignedOutput<Tokens, Bytes, String>, TokenizerError> {
         let mut builder = AlignmentBuilder::new();
         let mut decoder = HuggingFaceTokenDecoder::new(self, special_tokens);
         let text = decoder.decode_chunk(tokens, true, Some(&mut builder))?;

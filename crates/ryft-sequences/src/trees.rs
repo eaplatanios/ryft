@@ -63,7 +63,7 @@
 //! # Ok::<(), ryft_sequences::TreeError>(())
 //! ```
 //!
-//! # Trees of Processed Paths
+//! # Building a Tree from Paths
 //!
 //! The tokens of a node can depend on the nodes before it. For example, a chat format may only write a header where the
 //! speaker changes. A [`Processor`](crate::Processor) for such a format needs whole sequences instead of single nodes.
@@ -93,8 +93,8 @@
 //!
 //! ```rust
 //! # use ryft_sequences::{
-//! #     AlignmentBuilder, AlignmentError, AnnotatedText, BytePairEncodingTokenizer, Bytes, Graph, GraphNodeId,
-//! #     PathNodes, Processed, Processor, SpecialTokenEncoding, SplitTokenEncoder, Tree,
+//! #     AlignedOutput, AlignmentBuilder, AlignmentError, AnnotatedText, BytePairEncodingTokenizer, Bytes, Graph,
+//! #     GraphNodeId, PathNodes, Processor, SpecialTokenEncoding, SplitTokenEncoder, Tree,
 //! # };
 //!
 //! /// Renders the messages on a path through a graph, which pairs the speaker of each message with its text.
@@ -109,7 +109,7 @@
 //!     fn process_with_alignment(
 //!         &self,
 //!         path: &[GraphNodeId],
-//!     ) -> Result<Processed<PathNodes, Bytes, AnnotatedText<GraphNodeId>>, AlignmentError> {
+//!     ) -> Result<AlignedOutput<PathNodes, Bytes, AnnotatedText<GraphNodeId>>, AlignmentError> {
 //!         let mut text = AnnotatedText::new();
 //!         let mut builder = AlignmentBuilder::new();
 //!         let mut last_speaker = "user";
@@ -132,7 +132,7 @@
 //!
 //!         let extent = text.text().len();
 //!         let alignment = builder.build(path.len(), extent)?;
-//!         Processed::new(path.len(), extent, text, alignment)
+//!         AlignedOutput::new(path.len(), extent, text, alignment)
 //!     }
 //! }
 //!
@@ -184,7 +184,7 @@ use std::slice::from_ref;
 
 use thiserror::Error;
 
-use crate::{AlignmentError, Processed, Projection};
+use crate::{AlignedOutput, AlignmentError, Projection};
 
 /// Error returned when adding nodes to a [`Tree`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
@@ -513,13 +513,13 @@ impl<N: Clone + PartialEq, T: PartialEq> Tree<ProcessedTreeNode<N, T>> {
         &mut self,
         mut parent: Option<TreeNodeId>,
         path: &[N],
-        output: Processed<PathNodes, Target, Vec<T>>,
+        output: AlignedOutput<PathNodes, Target, Vec<T>>,
     ) -> Result<Option<TreeNodeId>, TreeError> {
-        // Find all errors before adding the first node. The output can have another extent than its alignment,
-        // because `Processed` relies on the extent that its creator states.
+        // Find all errors before adding the first node. Check the actual length of the output because `AlignedOutput`
+        // relies on the extent that its creator states.
         self.children_of(parent)?;
         let (elements, alignment) = output.into_parts();
-        let (elements, alignment) = Processed::new(path.len(), elements.len(), elements, alignment)?.into_parts();
+        let (elements, alignment) = AlignedOutput::new(path.len(), elements.len(), elements, alignment)?.into_parts();
 
         // Find the node that each element belongs to. Going backwards lets the first node of a shared element replace
         // the others.
@@ -691,7 +691,7 @@ mod tests {
 
     /// Returns the output of a processor for a path of `node_count` nodes. Each element comes with the positions of the
     /// nodes that it comes from. An element without any is generated.
-    fn processed(node_count: usize, elements: &[(char, &[usize])]) -> Processed<PathNodes, Tokens, Vec<char>> {
+    fn aligned_output(node_count: usize, elements: &[(char, &[usize])]) -> AlignedOutput<PathNodes, Tokens, Vec<char>> {
         let mut builder = AlignmentBuilder::new();
         for (position, (_, nodes)) in elements.iter().enumerate() {
             if nodes.is_empty() {
@@ -702,7 +702,7 @@ mod tests {
 
         let alignment = builder.build(node_count, elements.len()).unwrap();
         let output = elements.iter().map(|(element, _)| *element).collect();
-        Processed::new(node_count, elements.len(), output, alignment).unwrap()
+        AlignedOutput::new(node_count, elements.len(), output, alignment).unwrap()
     }
 
     /// Returns the nodes of `tree` in depth-first order, each with its elements and the range of those that come from
@@ -718,7 +718,7 @@ mod tests {
     /// Returns the nodes of the tree for a single `path` whose output has the given `elements`.
     fn process_path(path: &[&'static str], elements: &[(char, &[usize])]) -> Vec<(&'static str, String, Range<usize>)> {
         let mut tree = Tree::new();
-        tree.insert_path(None, path, processed(path.len(), elements)).unwrap();
+        tree.insert_path(None, path, aligned_output(path.len(), elements)).unwrap();
         processed_nodes(&tree)
     }
 
@@ -895,15 +895,15 @@ mod tests {
     fn test_tree_insert_path() {
         // The processor writes `>` before the node that follows `q`, which is the parent of the first two paths.
         let mut tree = Tree::new();
-        let q = tree.insert_path(None, &["q"], processed(1, &[('q', &[0])])).unwrap();
-        let x_y = processed(2, &[('>', &[]), ('x', &[0]), ('y', &[1])]);
+        let q = tree.insert_path(None, &["q"], aligned_output(1, &[('q', &[0])])).unwrap();
+        let x_y = aligned_output(2, &[('>', &[]), ('x', &[0]), ('y', &[1])]);
         let x_y = tree.insert_path(q, &["x", "y"], x_y).unwrap();
-        let y = tree.insert_path(q, &["y"], processed(1, &[('>', &[]), ('y', &[0])])).unwrap();
+        let y = tree.insert_path(q, &["y"], aligned_output(1, &[('>', &[]), ('y', &[0])])).unwrap();
 
         // A path from the root shares the nodes of the other paths, and a repeated path adds nothing.
-        let q_x_z = processed(3, &[('q', &[0]), ('>', &[]), ('x', &[1]), ('z', &[2])]);
+        let q_x_z = aligned_output(3, &[('q', &[0]), ('>', &[]), ('x', &[1]), ('z', &[2])]);
         let q_x_z = tree.insert_path(None, &["q", "x", "z"], q_x_z).unwrap();
-        assert_eq!(tree.insert_path(q, &["y"], processed(1, &[('>', &[]), ('y', &[0])])), Ok(y));
+        assert_eq!(tree.insert_path(q, &["y"], aligned_output(1, &[('>', &[]), ('y', &[0])])), Ok(y));
 
         let names = [q, x_y, y, q_x_z].map(|id| *tree.node(id.unwrap()).unwrap().value().node());
         assert_eq!(names, ["q", "y", "y", "z"]);
@@ -917,8 +917,9 @@ mod tests {
     fn test_tree_insert_path_different_elements() {
         // The processor ends each path with `.`, so `b` has other elements at the end of a path than before `c`.
         let mut tree = Tree::new();
-        tree.insert_path(None, &["a", "b"], processed(2, &[('a', &[0]), ('b', &[1]), ('.', &[])])).unwrap();
-        let output = processed(3, &[('a', &[0]), ('b', &[1]), ('c', &[2]), ('.', &[])]);
+        tree.insert_path(None, &["a", "b"], aligned_output(2, &[('a', &[0]), ('b', &[1]), ('.', &[])]))
+            .unwrap();
+        let output = aligned_output(3, &[('a', &[0]), ('b', &[1]), ('c', &[2]), ('.', &[])]);
         tree.insert_path(None, &["a", "b", "c"], output).unwrap();
         let expected = [("a", "a", 0..1), ("b", "b.", 0..1), ("b", "b", 0..1), ("c", "c.", 0..1)];
         assert_eq!(processed_nodes(&tree), expected.map(|(node, elements, range)| (node, elements.to_string(), range)));
@@ -928,11 +929,11 @@ mod tests {
     fn test_tree_insert_path_empty_path() {
         // An empty path has no node that could hold the elements of its output.
         let mut tree = Tree::new();
-        assert_eq!(tree.insert_path(None, &[], processed(0, &[('<', &[])])), Ok(None));
+        assert_eq!(tree.insert_path(None, &[], aligned_output(0, &[('<', &[])])), Ok(None));
         assert!(tree.roots().is_empty());
 
-        let parent = tree.insert_path(None, &["a"], processed(1, &[('a', &[0])])).unwrap();
-        assert_eq!(tree.insert_path(parent, &[], processed(0, &[('<', &[])])), Ok(parent));
+        let parent = tree.insert_path(None, &["a"], aligned_output(1, &[('a', &[0])])).unwrap();
+        assert_eq!(tree.insert_path(parent, &[], aligned_output(0, &[('<', &[])])), Ok(parent));
         assert_eq!(processed_nodes(&tree), [("a", "a".to_string(), 0..1)]);
     }
 
@@ -1027,20 +1028,20 @@ mod tests {
     #[test]
     fn test_tree_insert_path_errors() {
         let mut tree = Tree::new();
-        let parent = tree.insert_path(None, &["a"], processed(1, &[('a', &[0])])).unwrap();
+        let parent = tree.insert_path(None, &["a"], aligned_output(1, &[('a', &[0])])).unwrap();
         let original = tree.clone();
 
         // An empty path also needs a parent that exists.
         let unknown = Some(TreeNodeId(1));
         let error = TreeError::UnknownParent { parent: 1, node_count: 1 };
-        assert_eq!(tree.insert_path(unknown, &["b"], processed(1, &[('b', &[0])])), Err(error.clone()));
-        assert_eq!(tree.insert_path(unknown, &[], processed(0, &[])), Err(error));
+        assert_eq!(tree.insert_path(unknown, &["b"], aligned_output(1, &[('b', &[0])])), Err(error.clone()));
+        assert_eq!(tree.insert_path(unknown, &[], aligned_output(0, &[])), Err(error));
 
         // The first alignment is for two nodes instead of one, and the second one is for no elements instead of one.
         let error = TreeError::Alignment(AlignmentError::ExtentMismatch { expected: 1, actual: 2 });
-        assert_eq!(tree.insert_path(parent, &["b"], processed(2, &[('b', &[0])])), Err(error));
+        assert_eq!(tree.insert_path(parent, &["b"], aligned_output(2, &[('b', &[0])])), Err(error));
         let alignment = AlignmentBuilder::new().build(1, 0).unwrap();
-        let output = Processed::<_, Tokens, _>::new(1, 0, vec!['b'], alignment).unwrap();
+        let output = AlignedOutput::<_, Tokens, _>::new(1, 0, vec!['b'], alignment).unwrap();
         let error = TreeError::Alignment(AlignmentError::ExtentMismatch { expected: 1, actual: 0 });
         assert_eq!(tree.insert_path(parent, &["b"], output), Err(error));
 

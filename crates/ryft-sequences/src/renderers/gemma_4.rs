@@ -16,7 +16,7 @@ use crate::renderers::{
     Region, RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall,
     ToolOutput, ToolResult, is_special_token, special_token, unsupported, validate_messages,
 };
-use crate::{Annotations, Processed, TokenId, Tokenizer, Tokens};
+use crate::{AlignedOutput, Annotations, TokenId, Tokenizer, Tokens};
 
 use self::Gemma4ResponseState::{Arguments, ChannelName, Content, Start, Thought, ToolName};
 
@@ -823,7 +823,7 @@ impl<T: Tokenizer> Renderer for Gemma4Renderer<T> {
     fn render_with_alignment(
         &self,
         conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
         let capacity = self.maximum_sequence_length();
         let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
         self.render_turns(&mut rendering, conversation, false)?;
@@ -839,7 +839,7 @@ impl<T: Tokenizer> Renderer for Gemma4Renderer<T> {
     fn render_prompt_with_alignment(
         &self,
         conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
         let capacity = self.maximum_sequence_length();
         let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
         self.render_turns(&mut rendering, conversation, true)?;
@@ -1689,8 +1689,8 @@ mod tests {
         );
 
         // Both messages contribute to the shared token, which belongs to the content of both.
-        let processed = renderer.render_with_alignment(&conversation).unwrap();
-        let (conversation, alignment) = processed.into_parts();
+        let aligned = renderer.render_with_alignment(&conversation).unwrap();
+        let (conversation, alignment) = aligned.into_parts();
         assert_eq!(alignment.sources(&[18..19]), Ok(vec![1..3]));
         assert_eq!(alignment.targets(&[1..2], Projection::Overlapping), Ok(vec![18..19]));
         assert_eq!(alignment.targets(&[2..3], Projection::Overlapping), Ok(vec![18..19]));
@@ -1989,10 +1989,10 @@ mod tests {
             Message::new(Role::Assistant).with_reasoning("R").with_text("A<|channel>thought\nR\n<channel|>B"),
             Message::text(Role::User, "C"),
         ]);
-        let processed = renderer.render_with_alignment(&conversation).unwrap();
+        let aligned = renderer.render_with_alignment(&conversation).unwrap();
         assert_origins(
             renderer.tokenizer(),
-            &processed,
+            &aligned,
             &[
                 ("<bos><|turn>model\n", &[]),
                 ("AB", &[0]),
@@ -2003,8 +2003,8 @@ mod tests {
         );
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().regions(),
+            aligned.output().rendered(),
+            aligned.output().regions(),
             &[("AB", Region::Part { message: 0, part: 1 }), ("C", Region::Part { message: 1, part: 0 })],
         );
     }
@@ -2742,13 +2742,13 @@ mod tests {
         ])
         .with_tool(Tool::new("f"))
         .with_reasoning_effort(ReasoningEffort::Named("enabled".to_string()));
-        let processed = renderer.render_with_alignment(&conversation).unwrap();
-        assert_eq!(processed.output().rendered(), &renderer.render(&conversation).unwrap());
+        let aligned = renderer.render_with_alignment(&conversation).unwrap();
+        assert_eq!(aligned.output().rendered(), &renderer.render(&conversation).unwrap());
 
         // The tool result repeats the name of the call, so the name comes from the message with the call.
         assert_origins(
             renderer.tokenizer(),
-            &processed,
+            &aligned,
             &[
                 ("<bos><|turn>system\n<|think|>\n", &[]),
                 ("Hi", &[0]),
@@ -2782,8 +2782,8 @@ mod tests {
         // A call, its results and the next response share a turn. The line breaks between turns belong to none.
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().turns(),
+            aligned.output().rendered(),
+            aligned.output().turns(),
             &[
                 (
                     "<|turn>system\n<|think|>\nHi <|tool>declaration:f{description:<|\"|><|\"|>}<tool|><turn|>",
@@ -2803,8 +2803,8 @@ mod tests {
         );
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().regions(),
+            aligned.output().rendered(),
+            aligned.output().regions(),
             &[
                 ("<|think|>", Region::Setting),
                 ("Hi", Region::Part { message: 0, part: 0 }),
@@ -2998,32 +2998,32 @@ mod tests {
             Message::new(Role::Tool).with_tool_result(ToolResult::new("A")),
         ])
         .with_reasoning_effort(ReasoningEffort::Named("enabled".to_string()));
-        let processed = renderer.render_prompt_with_alignment(&conversation).unwrap();
-        assert_eq!(processed.output().rendered(), &renderer.render_prompt(&conversation).unwrap());
+        let aligned = renderer.render_prompt_with_alignment(&conversation).unwrap();
+        assert_eq!(aligned.output().rendered(), &renderer.render_prompt(&conversation).unwrap());
 
         let answer = "<|turn>model\n<|tool_call>call:f{}<tool_call|><|tool_response>response:f{value:<|\"|>A<|\"|>}\
             <tool_response|>answer<turn|>";
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().turns(),
+            aligned.output().rendered(),
+            aligned.output().turns(),
             &[
                 ("<|turn>system\n<|think|>\n<turn|>", Turn::new(0, vec![])),
                 (answer, Turn::new(1, vec![0, 1])),
                 ("<|channel>thought\n", Turn::new(1, vec![0, 1])),
             ],
         );
-        let (range, region) = processed.output().regions().entries().last().unwrap();
+        let (range, region) = aligned.output().regions().entries().last().unwrap();
         assert_eq!(*region, Region::GenerationPrefix);
-        assert_eq!(processed.output().turns().entries().last().unwrap().0, *range);
+        assert_eq!(aligned.output().turns().entries().last().unwrap().0, *range);
 
         // The prefix belongs to the turn of a sampled response but does not come from its message.
         let sampled = tokens(renderer.tokenizer(), "Hm\n<channel|>B<turn|>");
         let conversation = conversation.with_message(Message::new(Role::Assistant).with_sampled_tokens(sampled));
-        let processed = renderer.render_with_alignment(&conversation).unwrap();
-        let conversation = processed.output();
+        let aligned = renderer.render_with_alignment(&conversation).unwrap();
+        let conversation = aligned.output();
         assert_eq!(
-            processed.alignment().targets(from_ref(&(2..3)), Projection::Contained).as_deref(),
+            aligned.alignment().targets(from_ref(&(2..3)), Projection::Contained).as_deref(),
             Ok(conversation.rendered().sampled_spans()),
         );
         assert_labels(

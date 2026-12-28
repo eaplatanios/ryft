@@ -1,7 +1,7 @@
 //! Transform sequences in steps and trace the final output back to the original input.
 //!
 //! A [`Processor`] transforms one sequence into another. [`Processor::process`] returns only the output, and
-//! [`Processor::process_with_alignment`] returns a [`Processed`] value, which pairs the output with its [`Alignment`].
+//! [`Processor::process_with_alignment`] returns an [`AlignedOutput`] that pairs the output with its [`Alignment`].
 //! [`Processor::then`] runs another processor on the output and joins both alignments, so the result relates the final
 //! output to the original input. A [`StreamingProcessor`] transforms a sequence as its chunks arrive.
 //!
@@ -17,7 +17,7 @@
 //!
 //! ```rust
 //! # use ryft_sequences::{
-//! #     AlignmentBuilder, AlignmentError, Bytes, HuggingFaceTokenizer, Processed, Processor, Projection,
+//! #     AlignedOutput, AlignmentBuilder, AlignmentError, Bytes, HuggingFaceTokenizer, Processor, Projection,
 //! #     SpecialTokenEncoding, Tokenizer,
 //! # };
 //!
@@ -40,7 +40,7 @@
 //!     fn process_with_alignment(
 //!         &self,
 //!         words: &[&str],
-//!     ) -> Result<Processed<Words, Bytes, String>, AlignmentError> {
+//!     ) -> Result<AlignedOutput<Words, Bytes, String>, AlignmentError> {
 //!         let mut text = String::new();
 //!         let mut builder = AlignmentBuilder::new();
 //!         for (index, word) in words.iter().enumerate() {
@@ -52,7 +52,7 @@
 //!         }
 //!
 //!         let alignment = builder.build(words.len(), text.len())?;
-//!         Processed::new(words.len(), text.len(), text, alignment)
+//!         AlignedOutput::new(words.len(), text.len(), text, alignment)
 //!     }
 //! }
 //!
@@ -171,7 +171,7 @@ pub enum CompositionError<First, Second> {
 /// check that the output has the extent that the alignment expects.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(bound(serialize = "Output: Serialize", deserialize = "Output: Deserialize<'de>"))]
-pub struct Processed<Source, Target, Output> {
+pub struct AlignedOutput<Source, Target, Output> {
     /// Transformed sequence.
     output: Output,
 
@@ -179,8 +179,8 @@ pub struct Processed<Source, Target, Output> {
     alignment: Alignment<Source, Target>,
 }
 
-impl<Source, Target, Output> Processed<Source, Target, Output> {
-    /// Creates a [`Processed`] value from an `output` and its `alignment`.
+impl<Source, Target, Output> AlignedOutput<Source, Target, Output> {
+    /// Creates an [`AlignedOutput`] from an `output` and its `alignment`.
     ///
     /// # Parameters
     ///
@@ -270,7 +270,7 @@ pub trait Processor<Input: ?Sized> {
     fn process_with_alignment(
         &self,
         input: &Input,
-    ) -> Result<Processed<Self::Source, Self::Target, Self::Output>, Self::Error>;
+    ) -> Result<AlignedOutput<Self::Source, Self::Target, Self::Output>, Self::Error>;
 
     /// Returns a processor that applies this one and passes its output to `next`. The composed processor aligns the
     /// output of `next` with the input of this processor and drops the intermediate sequence. To inspect or annotate
@@ -320,7 +320,7 @@ impl<Input: ?Sized, P: Processor<Input> + ?Sized> Processor<Input> for &P {
     fn process_with_alignment(
         &self,
         input: &Input,
-    ) -> Result<Processed<Self::Source, Self::Target, Self::Output>, Self::Error> {
+    ) -> Result<AlignedOutput<Self::Source, Self::Target, Self::Output>, Self::Error> {
         (**self).process_with_alignment(input)
     }
 }
@@ -354,10 +354,10 @@ impl<Input: ?Sized, First: Processor<Input>, Second: Processor<First::Output, So
     fn process_with_alignment(
         &self,
         input: &Input,
-    ) -> Result<Processed<Self::Source, Self::Target, Self::Output>, Self::Error> {
+    ) -> Result<AlignedOutput<Self::Source, Self::Target, Self::Output>, Self::Error> {
         let first = self.first.process_with_alignment(input).map_err(CompositionError::First)?;
         let second = self.second.process_with_alignment(&first.output).map_err(CompositionError::Second)?;
-        Ok(Processed { output: second.output, alignment: first.alignment.then(&second.alignment)? })
+        Ok(AlignedOutput { output: second.output, alignment: first.alignment.then(&second.alignment)? })
     }
 }
 
@@ -480,7 +480,7 @@ mod tests {
         type Output = String;
         type Error = usize;
 
-        fn process_with_alignment(&self, text: &Text) -> Result<Processed<Bytes, Bytes, String>, usize> {
+        fn process_with_alignment(&self, text: &Text) -> Result<AlignedOutput<Bytes, Bytes, String>, usize> {
             let text = text.as_ref();
             let mut output = String::new();
             let mut builder = AlignmentBuilder::new();
@@ -490,7 +490,7 @@ mod tests {
             }
 
             let alignment = builder.build(text.len(), output.len()).unwrap();
-            Ok(Processed::new(text.len(), output.len(), output, alignment).unwrap())
+            Ok(AlignedOutput::new(text.len(), output.len(), output, alignment).unwrap())
         }
     }
 
@@ -534,7 +534,7 @@ mod tests {
         fn process_with_alignment(
             &self,
             request: &Request,
-        ) -> Result<Processed<Actions, Bytes, String>, AlignmentError> {
+        ) -> Result<AlignedOutput<Actions, Bytes, String>, AlignmentError> {
             let mut text = String::new();
             let mut builder = AlignmentBuilder::new();
             let mut programs = BTreeMap::new();
@@ -565,7 +565,7 @@ mod tests {
             }
 
             let alignment = builder.build(request.actions.len(), text.len())?;
-            Processed::new(request.actions.len(), text.len(), text, alignment)
+            AlignedOutput::new(request.actions.len(), text.len(), text, alignment)
         }
     }
 
@@ -578,7 +578,7 @@ mod tests {
         type Output = String;
         type Error = AlignmentError;
 
-        fn process_with_alignment(&self, text: &String) -> Result<Processed<Bytes, Bytes, String>, AlignmentError> {
+        fn process_with_alignment(&self, text: &String) -> Result<AlignedOutput<Bytes, Bytes, String>, AlignmentError> {
             let mut output = String::new();
             let mut builder = AlignmentBuilder::new();
             for (position, character) in text.char_indices() {
@@ -590,7 +590,7 @@ mod tests {
             }
 
             let alignment = builder.build(text.len(), output.len())?;
-            Processed::new(text.len(), output.len(), output, alignment)
+            AlignedOutput::new(text.len(), output.len(), output, alignment)
         }
     }
 
@@ -662,7 +662,7 @@ mod tests {
         fn process_with_alignment(
             &self,
             segment: &Segment,
-        ) -> Result<Processed<Leaves, Tokens, Self::Output>, Self::Error> {
+        ) -> Result<AlignedOutput<Leaves, Tokens, Self::Output>, Self::Error> {
             let (mut runs, mut groups) = (vec![Vec::new()], Vec::new());
             Self::visit(segment, &mut runs, &mut groups);
             let (mut tokens, mut leaf_count) = (Vec::new(), 0);
@@ -687,7 +687,7 @@ mod tests {
             }
 
             let alignment = builder.build(leaf_count, tokens.len())?;
-            Ok(Processed::new(leaf_count, tokens.len(), (tokens, groups), alignment)?)
+            Ok(AlignedOutput::new(leaf_count, tokens.len(), (tokens, groups), alignment)?)
         }
     }
 
@@ -728,42 +728,42 @@ mod tests {
     }
 
     #[test]
-    fn test_processed_new() {
-        assert!(Processed::<Bytes, Bytes, _>::new(2, 2, "ab", Alignment::identity(2)).is_ok());
+    fn test_aligned_output_new() {
+        assert!(AlignedOutput::<Bytes, Bytes, _>::new(2, 2, "ab", Alignment::identity(2)).is_ok());
         assert_eq!(
-            Processed::<Bytes, Bytes, _>::new(3, 2, "ab", Alignment::identity(2)).unwrap_err(),
+            AlignedOutput::<Bytes, Bytes, _>::new(3, 2, "ab", Alignment::identity(2)).unwrap_err(),
             AlignmentError::ExtentMismatch { expected: 3, actual: 2 },
         );
         assert_eq!(
-            Processed::<Bytes, Bytes, _>::new(2, 1, "a", Alignment::identity(2)).unwrap_err(),
+            AlignedOutput::<Bytes, Bytes, _>::new(2, 1, "a", Alignment::identity(2)).unwrap_err(),
             AlignmentError::ExtentMismatch { expected: 1, actual: 2 },
         );
     }
 
     #[test]
-    fn test_processed_output() {
-        let processed = Processed::<Bytes, Bytes, _>::new(2, 2, "ab", Alignment::identity(2)).unwrap();
-        assert_eq!(processed.output(), &"ab");
+    fn test_aligned_output_output() {
+        let aligned = AlignedOutput::<Bytes, Bytes, _>::new(2, 2, "ab", Alignment::identity(2)).unwrap();
+        assert_eq!(aligned.output(), &"ab");
     }
 
     #[test]
-    fn test_processed_alignment() {
-        let processed = Processed::<Bytes, Bytes, _>::new(2, 2, "ab", Alignment::identity(2)).unwrap();
-        assert_eq!(processed.alignment().sources(&[1..2]), Ok(vec![1..2]));
+    fn test_aligned_output_alignment() {
+        let aligned = AlignedOutput::<Bytes, Bytes, _>::new(2, 2, "ab", Alignment::identity(2)).unwrap();
+        assert_eq!(aligned.alignment().sources(&[1..2]), Ok(vec![1..2]));
     }
 
     #[test]
-    fn test_processed_into_parts() {
-        let processed = Processed::<Bytes, Bytes, _>::new(2, 2, "ab", Alignment::identity(2)).unwrap();
-        let (output, alignment) = processed.into_parts();
+    fn test_aligned_output_into_parts() {
+        let aligned = AlignedOutput::<Bytes, Bytes, _>::new(2, 2, "ab", Alignment::identity(2)).unwrap();
+        let (output, alignment) = aligned.into_parts();
         assert_eq!(output, "ab");
         assert_eq!(alignment.sources(&[1..2]), Ok(vec![1..2]));
     }
 
     #[test]
-    fn test_processed_serialization() {
+    fn test_aligned_output_serialization() {
         let output = "ab".to_string();
-        let processed = Processed::<Bytes, Bytes, _>::new(2, 2, output, Alignment::identity(2)).unwrap();
+        let aligned = AlignedOutput::<Bytes, Bytes, _>::new(2, 2, output, Alignment::identity(2)).unwrap();
         let serialized = json!({
             "output": "ab",
             "alignment": {
@@ -773,8 +773,8 @@ mod tests {
                 "boundaries": [[{"start": 0, "end": 3}, {"Consecutive": 0}]],
             },
         });
-        assert_eq!(to_value(&processed).unwrap(), serialized);
-        let deserialized = from_value::<Processed<Bytes, Bytes, String>>(serialized.clone()).unwrap();
+        assert_eq!(to_value(&aligned).unwrap(), serialized);
+        let deserialized = from_value::<AlignedOutput<Bytes, Bytes, String>>(serialized.clone()).unwrap();
         assert_eq!(to_value(&deserialized).unwrap(), serialized);
     }
 
@@ -788,13 +788,13 @@ mod tests {
         let right = first.then(second.then(third));
         assert_eq!(left.process("abc"), Ok("bab".to_string()));
         assert_eq!(right.process("abc"), Ok("bab".to_string()));
-        for processed in [left.process_with_alignment("abc").unwrap(), right.process_with_alignment("abc").unwrap()] {
-            assert_eq!(processed.output(), "bab");
-            assert_eq!(processed.alignment().source_extent(), 3);
-            assert_eq!(processed.alignment().sources(&[0..1]), Ok(vec![1..2]));
-            assert_eq!(processed.alignment().sources(&[1..2]), Ok(vec![0..1]));
-            assert_eq!(processed.alignment().targets(&[1..2], Projection::Contained), Ok(vec![0..1, 2..3]));
-            assert_eq!(processed.alignment().targets(&[2..3], Projection::Overlapping), Ok(vec![]));
+        for aligned in [left.process_with_alignment("abc").unwrap(), right.process_with_alignment("abc").unwrap()] {
+            assert_eq!(aligned.output(), "bab");
+            assert_eq!(aligned.alignment().source_extent(), 3);
+            assert_eq!(aligned.alignment().sources(&[0..1]), Ok(vec![1..2]));
+            assert_eq!(aligned.alignment().sources(&[1..2]), Ok(vec![0..1]));
+            assert_eq!(aligned.alignment().targets(&[1..2], Projection::Contained), Ok(vec![0..1, 2..3]));
+            assert_eq!(aligned.alignment().targets(&[2..3], Projection::Overlapping), Ok(vec![]));
         }
     }
 
@@ -804,9 +804,9 @@ mod tests {
         let pipeline = Select(vec![1, 0]).then(Select(vec![1]));
         for length in 2..4 {
             let text = "abc"[..length].to_string();
-            let processed = pipeline.process_with_alignment(&text).unwrap();
-            assert_eq!(processed.output(), "a");
-            assert_eq!(processed.alignment().source_extent(), length);
+            let aligned = pipeline.process_with_alignment(&text).unwrap();
+            assert_eq!(aligned.output(), "a");
+            assert_eq!(aligned.alignment().source_extent(), length);
         }
     }
 
@@ -824,8 +824,8 @@ mod tests {
             fn process_with_alignment(
                 &self,
                 _text: &String,
-            ) -> Result<Processed<Bytes, Bytes, String>, AlignmentError> {
-                Processed::new(0, 0, String::new(), Alignment::identity(0))
+            ) -> Result<AlignedOutput<Bytes, Bytes, String>, AlignmentError> {
+                AlignedOutput::new(0, 0, String::new(), Alignment::identity(0))
             }
         }
 
@@ -871,7 +871,7 @@ mod tests {
             fn process_with_alignment(
                 &self,
                 _text: &String,
-            ) -> Result<Processed<Bytes, Bytes, String>, AlignmentError> {
+            ) -> Result<AlignedOutput<Bytes, Bytes, String>, AlignmentError> {
                 unimplemented!()
             }
         }
@@ -897,14 +897,14 @@ mod tests {
         let actions =
             vec![Action::Say("ball"), Action::Program("kick"), Action::Note, Action::Note, Action::Execute("kick")];
         let request = Request { actions, library: BTreeMap::from([("kick", "foot  ")]) };
-        let processed = RenderActions.then(CollapseSpaces).then(processor).process_with_alignment(&request).unwrap();
-        assert_eq!(processed.output(), &[9, 0, 12, 9, 0]);
+        let aligned = RenderActions.then(CollapseSpaces).then(processor).process_with_alignment(&request).unwrap();
+        assert_eq!(aligned.output(), &[9, 0, 12, 9, 0]);
 
         // The program moves to the front, and its text appears again in the execution. The two notes have no text, but
         // both keep their point between the tokens.
         let labels = [(0..1, "say"), (1..2, "program"), (2..2, "first note"), (3..3, "second note"), (4..5, "execute")];
         let annotations = Annotations::<Actions, _>::new(5, labels).unwrap();
-        let projected = annotations.project(processed.alignment(), Projection::Overlapping).unwrap();
+        let projected = annotations.project(aligned.alignment(), Projection::Overlapping).unwrap();
         let ranges = projected.groups().iter().map(|((_, label), ranges)| (*label, ranges.clone())).collect::<Vec<_>>();
         assert_eq!(
             ranges,
@@ -1011,9 +1011,9 @@ mod tests {
     fn test_processor_forwarding() {
         // Both steps of the pipeline borrow the same processor.
         let rotate = Select(vec![1, 2, 0]);
-        let processed = (&rotate).then(&rotate).process_with_alignment("abc").unwrap();
-        assert_eq!(processed.output(), "cab");
-        assert_eq!(processed.alignment().sources(&[0..1]), Ok(vec![2..3]));
+        let aligned = (&rotate).then(&rotate).process_with_alignment("abc").unwrap();
+        assert_eq!(aligned.output(), "cab");
+        assert_eq!(aligned.alignment().sources(&[0..1]), Ok(vec![2..3]));
     }
 
     #[test]

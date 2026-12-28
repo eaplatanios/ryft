@@ -14,7 +14,7 @@ use crate::renderers::{
     ReasoningEffort, Region, RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool,
     ToolCall, ToolResult, content_output, special_token, unsupported, validate_messages,
 };
-use crate::{Processed, TokenId, Tokenizer, Tokens};
+use crate::{AlignedOutput, TokenId, Tokenizer, Tokens};
 
 use self::Inkling2ResponseState::{Header, Payload};
 
@@ -439,7 +439,7 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
     fn render_with_alignment(
         &self,
         conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
         let capacity = self.maximum_sequence_length();
         let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
         self.render_turns(&mut rendering, conversation, false)?;
@@ -455,7 +455,7 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
     fn render_prompt_with_alignment(
         &self,
         conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
         let capacity = self.maximum_sequence_length();
         let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
         self.render_turns(&mut rendering, conversation, true)?;
@@ -1600,14 +1600,14 @@ mod tests {
             Message::text(Role::User, "C"),
         ])
         .with_tool(Tool::new("f"));
-        let processed = renderer.render_with_alignment(&conversation).unwrap();
-        assert_eq!(processed.output().rendered(), &renderer.render(&conversation).unwrap());
+        let aligned = renderer.render_with_alignment(&conversation).unwrap();
+        assert_eq!(aligned.output().rendered(), &renderer.render(&conversation).unwrap());
 
         // Both calls with the identifier of the tool result supply its author, which every block of the result repeats.
         let declaration = r#"{"description":"","name":"f","parameters":{},"type":"function"}"#;
         assert_origins(
             renderer.tokenizer(),
-            &processed,
+            &aligned,
             &[
                 (
                     &format!(
@@ -1659,8 +1659,8 @@ mod tests {
         let image = "<|message_tool|>fg<|content_image|><|unused_200054|><|end_message|>";
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().turns(),
+            aligned.output().rendered(),
+            aligned.output().turns(),
             &[
                 ("<|message_system|><|content_text|>S<|end_message|>", Turn::new(0, vec![0])),
                 (&format!("{reasoning}{first_call}<|content_model_end_sampling|>"), Turn::new(1, vec![1])),
@@ -1676,8 +1676,8 @@ mod tests {
         );
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().regions(),
+            aligned.output().rendered(),
+            aligned.output().regions(),
             &[
                 (declaration, Region::ToolDeclaration { tool: 0 }),
                 ("<|message_system|><|content_text|>S<|end_message|>", Region::Part { message: 0, part: 0 }),
@@ -1807,11 +1807,11 @@ mod tests {
         // The format has no generation prefix, so a valid prompt has the same tokens and labels as the conversation.
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
-        let processed = renderer.render_prompt_with_alignment(&conversation).unwrap();
-        assert_eq!(processed.output(), renderer.render_with_alignment(&conversation).unwrap().output());
+        let aligned = renderer.render_prompt_with_alignment(&conversation).unwrap();
+        assert_eq!(aligned.output(), renderer.render_with_alignment(&conversation).unwrap().output());
         assert_origins(
             renderer.tokenizer(),
-            &processed,
+            &aligned,
             &[
                 (&format!("{DEFAULT_EFFORT}<|message_user|><|content_text|>"), &[]),
                 ("Hi", &[0]),

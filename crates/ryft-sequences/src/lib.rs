@@ -43,7 +43,7 @@ pub use alignments::{Alignment, AlignmentBuilder, AlignmentError, Projection};
 pub use annotations::{AnnotatedText, AnnotationError, AnnotationId, Annotations, ProjectedAnnotations};
 pub use graphs::{Graph, GraphError, GraphNode, GraphNodeId};
 pub use processors::{
-    ComposedProcessor, ComposedStreamingProcessor, CompositionError, Processed, Processor, StreamingProcessor,
+    AlignedOutput, ComposedProcessor, ComposedStreamingProcessor, CompositionError, Processor, StreamingProcessor,
 };
 pub use renderers::{
     AnnotatedConversation, ContentPart, Conversation, ConversationProcessor, Gemma4Renderer, Gemma4ResponseFormat,

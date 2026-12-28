@@ -422,8 +422,8 @@ The documentation of each renderer describes where its format puts sampled token
 
 ### Tracing Tokens to Messages
 
-`Renderer::render_with_alignment` and `Renderer::render_prompt_with_alignment` return a `Processed` value, whose
-`into_parts` function gives an `AnnotatedConversation` and an `Alignment`.
+`Renderer::render_with_alignment` and `Renderer::render_prompt_with_alignment` return an `AlignedOutput`. Call
+`into_parts` to get the `AnnotatedConversation` and its `Alignment`.
 
 - `AnnotatedConversation::rendered` is the conversation that `render` or `render_prompt` returns.
 - `AnnotatedConversation::turns` gives the tokens and the messages of each turn, including the delimiters that the

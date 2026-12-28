@@ -12,7 +12,7 @@ use crate::tokenizers::matching::SplitPattern;
 use crate::tokenizers::{
     Bytes, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, TokenizerError, Tokens,
 };
-use crate::{Processed, StreamingProcessor};
+use crate::{AlignedOutput, StreamingProcessor};
 
 // TODO(eaplatanios): Review this module.
 
@@ -233,7 +233,7 @@ impl Tokenizer for TekkenTokenizer {
         &self,
         text: &str,
         special_tokens: SpecialTokenEncoding,
-    ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
+    ) -> Result<AlignedOutput<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
         self.tokenizer.encode_with_alignment(text, special_tokens)
     }
 
@@ -252,7 +252,7 @@ impl Tokenizer for TekkenTokenizer {
         &self,
         tokens: &[TokenId],
         special_tokens: SpecialTokenDecoding,
-    ) -> Result<Processed<Tokens, Bytes, String>, TokenizerError> {
+    ) -> Result<AlignedOutput<Tokens, Bytes, String>, TokenizerError> {
         self.tokenizer.decode_with_alignment(tokens, special_tokens)
     }
 

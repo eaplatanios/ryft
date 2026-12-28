@@ -18,7 +18,7 @@ use serde_json::{Value, from_str, json, to_vec};
 use sha2::{Digest, Sha256};
 
 use ryft_sequences::{
-    Alignment, BatchTokenEncoder, BytePairEncodingTokenizer, Bytes, HuggingFaceTokenizer, Processed,
+    AlignedOutput, Alignment, BatchTokenEncoder, BytePairEncodingTokenizer, Bytes, HuggingFaceTokenizer,
     SpecialTokenEncoding, StreamingProcessor, TekkenTokenizer, TokenBatch, TokenId, Tokenizer, Tokens,
 };
 
@@ -256,7 +256,7 @@ impl<'o> Case<'o> {
     /// Checks the first batch against independent calls and reuses the same encoder for every subsequent trial.
     fn measure_batch(
         &self,
-        expected: Vec<Processed<Bytes, Tokens, Vec<TokenId>>>,
+        expected: Vec<AlignedOutput<Bytes, Tokens, Vec<TokenId>>>,
         encode: impl Fn() -> TokenBatch,
         encode_with_alignment: impl Fn() -> (TokenBatch, Vec<Alignment<Bytes, Tokens>>),
         mut report: Value,

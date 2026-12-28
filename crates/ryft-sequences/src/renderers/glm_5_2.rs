@@ -14,7 +14,7 @@ use crate::renderers::{
     RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall, content_output,
     require_text, special_token, unsupported, validate_messages,
 };
-use crate::{Annotations, Processed, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, Tokens};
+use crate::{AlignedOutput, Annotations, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, Tokens};
 
 use self::Glm5_2ResponseState::{Arguments, Content, Reasoning, ToolName};
 
@@ -552,7 +552,7 @@ impl<T: Tokenizer> Renderer for Glm5_2Renderer<T> {
     fn render_with_alignment(
         &self,
         conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
         let capacity = self.maximum_sequence_length();
         let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
         self.render_turns(&mut rendering, conversation, false)?;
@@ -568,7 +568,7 @@ impl<T: Tokenizer> Renderer for Glm5_2Renderer<T> {
     fn render_prompt_with_alignment(
         &self,
         conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
         let capacity = self.maximum_sequence_length();
         let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
         self.render_turns(&mut rendering, conversation, true)?;
@@ -1258,9 +1258,9 @@ mod tests {
         // Empty reasoning has no region, and the model sampled its end even before the last user message.
         let conversation =
             Conversation::new(vec![assistant.with_reasoning("").with_text("A"), Message::text(Role::User, "B")]);
-        let processed = renderer.render_with_alignment(&conversation).unwrap();
+        let aligned = renderer.render_with_alignment(&conversation).unwrap();
         assert_eq!(
-            Ok(processed.output().rendered().clone()),
+            Ok(aligned.output().rendered().clone()),
             rendered(
                 renderer.tokenizer(),
                 &[(START, false), ("<|assistant|><think>", false), ("</think>A<|user|>", true), ("B", false)],
@@ -1269,8 +1269,8 @@ mod tests {
         );
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().regions(),
+            aligned.output().rendered(),
+            aligned.output().regions(),
             &[
                 ("<|system|>Reasoning Effort: Max", Region::Setting),
                 ("A", Region::Part { message: 0, part: 1 }),
@@ -1579,15 +1579,15 @@ mod tests {
         ])
         .with_tool(Tool::new("f"))
         .with_tool(Tool::new("g"));
-        let processed = renderer.render_with_alignment(&conversation).unwrap();
-        assert_eq!(processed.output().rendered(), &renderer.render(&conversation).unwrap());
+        let aligned = renderer.render_with_alignment(&conversation).unwrap();
+        assert_eq!(aligned.output().rendered(), &renderer.render(&conversation).unwrap());
 
         let f = r#"{"name": "f", "description": "", "parameters": {}}"#;
         let g = r#"{"name": "g", "description": "", "parameters": {}}"#;
         let tools = format!("<|system|>{TOOLS_START}{f}\n{g}\n{TOOLS_END}{TOOL_CALL_EXAMPLE}");
         assert_origins(
             renderer.tokenizer(),
-            &processed,
+            &aligned,
             &[
                 (&format!("{START}{tools}<|system|>"), &[]),
                 ("ab", &[0]),
@@ -1620,8 +1620,8 @@ mod tests {
         // The tool messages share a turn, and the last turn includes the stop token.
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().turns(),
+            aligned.output().rendered(),
+            aligned.output().turns(),
             &[
                 ("<|system|>Reasoning Effort: Max", Turn::new(0, vec![])),
                 (&tools, Turn::new(1, vec![])),
@@ -1643,8 +1643,8 @@ mod tests {
         );
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().regions(),
+            aligned.output().rendered(),
+            aligned.output().regions(),
             &[
                 ("<|system|>Reasoning Effort: Max", Region::Setting),
                 (f, Region::ToolDeclaration { tool: 0 }),
@@ -1792,16 +1792,16 @@ mod tests {
     fn test_glm_5_2_renderer_render_prompt_with_alignment() {
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
-        let processed = renderer.render_prompt_with_alignment(&conversation).unwrap();
+        let aligned = renderer.render_prompt_with_alignment(&conversation).unwrap();
         assert_origins(
             renderer.tokenizer(),
-            &processed,
+            &aligned,
             &[(&format!("{START}<|user|>"), &[]), ("Hi", &[0]), ("<|assistant|><think>", &[])],
         );
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().turns(),
+            aligned.output().rendered(),
+            aligned.output().turns(),
             &[
                 ("<|system|>Reasoning Effort: Max", Turn::new(0, vec![])),
                 ("<|user|>Hi", Turn::new(1, vec![0])),
@@ -1810,8 +1810,8 @@ mod tests {
         );
         assert_labels(
             renderer.tokenizer(),
-            processed.output().rendered(),
-            processed.output().regions(),
+            aligned.output().rendered(),
+            aligned.output().regions(),
             &[
                 ("<|system|>Reasoning Effort: Max", Region::Setting),
                 ("Hi", Region::Part { message: 0, part: 0 }),
