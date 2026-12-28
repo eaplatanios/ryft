@@ -75,6 +75,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   in a sequential grid step). They could read the elements from before the store because `tileiras` does not invalidate
   the first level cache after a store that uses the Tensor Memory Accelerator. Ryft now disables the accelerator for
   every store whose array a later load can read.
+- Fixed cuTile kernels that load a tile of an output through element pointers and store to the same elements again after
+  moving its elements to other positions (e.g., `window.store(window.load().transpose([1, 0]))` for an 8x8 slice that
+  does not start at a multiple of 8) or after combining a tile of fewer than 128 elements with row or column reductions
+  (e.g., `output.store(output.load_or(0.0) + sums.broadcast([16, 2], [1]))`). They could return wrong numbers because
+  `tileiras` omits a barrier for some tile shapes (e.g., 8x8, 16x4 and 32x2). Ryft now loads such a tile through a view
+  that starts at the tile. In-place updates of small tiles with row or column reductions can take up to 2.6 times as
+  long as before.
 - Fixed the DGX Spark launch benchmark to keep overlapping views aligned to 16 bytes and apply the graph crossover patch
   with GNU `patch`.
 - Fixed the error for a counted loop whose index selects a tile inside a nested condition or loop.

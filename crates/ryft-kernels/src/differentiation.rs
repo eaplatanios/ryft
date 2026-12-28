@@ -85,6 +85,10 @@
 //!     differentiated input and it does not access an output. These are tile loads, window masks and those masked loads
 //!     that replace elements outside of the array with a value other than zero. Move them out of the loop or the
 //!     condition otherwise, or unroll the loop with `#[unroll]`.
+//!   - **Lookups in a Differentiated Input:** A transpose does not support a loop around a load whose index comes from
+//!     another array (e.g., `table.dynamic_index(0, row)`), so unroll the loop with `#[unroll]`. It supports such a
+//!     load in a condition, but its kernel then updates an array at a dynamic position, which no GPU compiler accepts.
+//!     Load the row before the condition to avoid this.
 //!   - **Outputs:** Tile accesses and masked swaps are unsupported, as are masked loads in a loop or a condition from
 //!     an output window that may extend past its array. If the result depends on the window mask of an output, then
 //!     that output must have a tangent and, in a transpose, be selected.
@@ -113,13 +117,13 @@
 //! └─────────────┴──────────────────────────────────┴───────────┘
 //! ```
 //!
-//! The first step can initialize the window with any value (e.g., `if k == 0 { y.store(bias.load()) }`). Compare the
-//! coordinate with zero to distinguish it from the later steps, because the derivatives do not recognize conditions
-//! such as `k < 1`. The later steps can use `accumulate`, or `store` the sum of the loaded contents and another value.
-//! The derivatives reject a kernel whose later steps use the contents in another way (e.g., scale or overwrite them,
-//! compute a maximum, store them to a second output, or add to a row whose index comes from an array). They also reject
-//! a sequential axis if verification must enumerate the grid to compare the windows of an output, because its steps may
-//! then share windows in other ways.
+//! The first step can initialize the window with any value (e.g., `if k == 0 { y.store(bias.load()) }`). The condition
+//! can compare the coordinate with constants in any way that gives the same result for all later steps (e.g., `k < 1`).
+//! The later steps can use `accumulate`, or `store` the loaded contents plus or minus another value. A loop that adds
+//! to the window must be unrolled with `#[unroll]`. The derivatives reject a kernel whose later steps use the contents
+//! in another way (e.g., scale or overwrite them, compute a maximum, store them to a second output, or add to a row
+//! whose index comes from an array). They also reject a sequential axis if verification must enumerate the grid to
+//! compare the windows of an output, because its steps may then share windows in other ways.
 //!
 //! A JVP has no such requirement but supports fewer conditions. Use the pushforward if the kernel accumulates tiles or
 //! masked windows after a condition such as `if k == 0`.
@@ -179,7 +183,9 @@
 //! It does the same if [verification](crate::initialization) cannot prove that the grid covers the input or that the
 //! first step along a carry axis initializes each window.
 //!
-//! The kernels of a transpose can be differentiated again if they have no read-write parameters.
+//! The kernels of a transpose can be differentiated again if they have no read-write parameters. The exception is a
+//! kernel that adds to a row with an index from another array along a [carry axis](#carry-axes), which is how the
+//! transpose of a table lookup can accumulate the cotangent of the table.
 //!
 //! # Example
 //!
@@ -223,7 +229,7 @@ use ryft_core::{
     validated_reference_access_descriptors,
 };
 
-use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
+use crate::calls::{KernelCallOperation, KernelDefinition, KernelError};
 use crate::compilation::VerifiedKernel;
 use crate::contracts::KernelEffects;
 use crate::grids::GridExecution;
@@ -552,7 +558,8 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
             Some(output) => Err(KernelTransformError::Unsupported {
                 message: format!(
                     "kernel pushforwards and transposes support a sequential grid axis only if verification \
-                     recognizes a tiling of every output, which is not the case for output {output}",
+                     recognizes a tiling of every output, which is not the case for output {output}, so make the axis \
+                     parallel or select the blocks of the output with `index`",
                 ),
             }),
         }
@@ -781,6 +788,7 @@ mod tests {
     use ryft_macros::kernel;
 
     use crate::authoring::{KernelContextExtension, MappingExpression, ParameterWindow};
+    use crate::calls::KernelParameter;
     use crate::grids::GridExecution::{Parallel, Sequential};
     use crate::grids::{Grid, GridAxis};
     use crate::mappings::BoundaryPolicy;
@@ -1402,10 +1410,10 @@ mod tests {
         assert_eq!(
             definition.verify().unwrap().pushforward(&[0]).unwrap_err(),
             KernelTransformError::Kernel(KernelError::Program(ProgramError::UnsupportedOperation {
-                message:
-                    "kernel pushforwards and transposes require that the steps of grid axis 1 after the first one \
-                          only add to output 1 and do not use its contents in another way"
-                        .to_owned(),
+                message: "kernel pushforwards and transposes require that the steps of grid axis 1 after the first \
+                          one only add to output 1 (e.g., with `accumulate`) and do not use its contents in another \
+                          way, and that any loop that adds to it is unrolled with `#[unroll]`"
+                    .to_owned(),
             })),
         );
     }
@@ -1434,7 +1442,7 @@ mod tests {
             }
             #[specialize]
             if FORM == 2 {
-                if i == 2 {
+                if i == 1 {
                     total.store(zeros::<f32>([2]));
                 }
                 total.accumulate(value);
@@ -1467,6 +1475,30 @@ mod tests {
             if FORM == 8 {
                 total.store(total.slice([1..2]).load() + value);
             }
+            #[specialize]
+            if FORM == 9 {
+                total.store(value - total.load());
+            }
+            #[specialize]
+            if FORM == 10 {
+                for _step in 0..2 {
+                    total.accumulate(value);
+                }
+            }
+            #[specialize]
+            if FORM == 11 {
+                if i == 2 {
+                    total.accumulate(value);
+                } else {
+                    total.store(value);
+                }
+            }
+            #[specialize]
+            if FORM == 12 {
+                let sum = total.load() + value;
+                total.store(value);
+                copy.store(sum);
+            }
         }
 
         let vector = ArrayType::new_static(DataType::F32, [8]);
@@ -1480,6 +1512,10 @@ mod tests {
             reused::definition::<6>(&vector),
             reused::definition::<7>(&vector),
             reused::definition::<8>(&vector),
+            reused::definition::<9>(&vector),
+            reused::definition::<10>(&vector),
+            reused::definition::<11>(&vector),
+            reused::definition::<12>(&vector),
         ] {
             let definition = definition.unwrap();
             let verified = definition.verify().unwrap();
@@ -1488,7 +1524,9 @@ mod tests {
                     error,
                     Some(KernelTransformError::Kernel(KernelError::Program(ProgramError::UnsupportedOperation {
                         message: "kernel pushforwards and transposes require that the steps of grid axis 0 after the \
-                                  first one only add to output 0 and do not use its contents in another way"
+                                  first one only add to output 0 (e.g., with `accumulate`) and do not use its \
+                                  contents in another way, and that any loop that adds to it is unrolled with \
+                                  `#[unroll]`"
                             .to_owned(),
                     }))),
                 );
@@ -1513,7 +1551,8 @@ mod tests {
             definition.verify().unwrap().pushforward(&[0]).unwrap_err(),
             KernelTransformError::Unsupported {
                 message: "kernel pushforwards and transposes support a sequential grid axis only if verification \
-                          recognizes a tiling of every output, which is not the case for output 0"
+                          recognizes a tiling of every output, which is not the case for output 0, so make the axis \
+                          parallel or select the blocks of the output with `index`"
                     .to_owned(),
             },
         );
@@ -2059,6 +2098,19 @@ mod tests {
         let expected =
             vec![matrix_product(&cotangent, &transposed(&right)), matrix_product(&transposed(&left), &cotangent)];
         assert_eq!(pullback.interpret(inputs.clone(), 81), Ok(expected));
+        let body = last.body().to_string();
+        let accesses = body.lines().filter(|line| line.contains("slice(")).map(str::trim).collect::<Vec<_>>();
+        assert_eq!(
+            accesses,
+            [
+                "%23:f32[2, 2] = masked_load [transforms=[slice(axes=[0:2, 4:6])]] %3 %21 %22",
+                "() = reference_write [transforms=[slice(axes=[0:2, 4:6])]] %3 %24",
+                "%29:f32[2, 2] = masked_load [transforms=[slice(axes=[0:2, 2:4])]] %3 %27 %28",
+                "() = reference_write [transforms=[slice(axes=[0:2, 2:4])]] %3 %30",
+                "%35:f32[2, 2] = masked_load [transforms=[slice(axes=[0:2, 0:2])]] %3 %33 %34",
+                "() = reference_write [transforms=[slice(axes=[0:2, 0:2])]] %3 %36",
+            ],
+        );
 
         // The kernels compute `lᵀ · c` and `c · rᵀ`. Their pullbacks map `u` to `c · uᵀ` and `l · u` as well as to
         // `uᵀ · c` and `u · r`.
@@ -2082,7 +2134,8 @@ mod tests {
         assert_eq!(
             pullback.definitions()[0].verify().unwrap().pushforward(&[2]).map(drop).map_err(|error| error.to_string()),
             Err("kernel pushforwards and transposes require that the steps of grid axis 0 after the first one only add \
-                 to output 0 and do not use its contents in another way"
+                 to output 0 (e.g., with `accumulate`) and do not use its contents in another way, and that any loop \
+                 that adds to it is unrolled with `#[unroll]`"
                 .to_owned()),
         );
     }
@@ -2101,17 +2154,38 @@ mod tests {
             let square = (x.load() * x.load()).reshape([1]);
             z.store(x.load() * 3.0);
             #[specialize]
+            if FORM == 0 {
+                if k == 0 {
+                    y.store(bias.load());
+                }
+                y.accumulate(square);
+            }
+            #[specialize]
             if FORM == 1 {
                 if k > 0 {
                     y.store(square + y.load());
                 } else {
                     y.store(bias.load() + square);
                 }
-            } else {
-                if k == 0 {
+            }
+            #[specialize]
+            if FORM == 2 {
+                if k < 1 {
                     y.store(bias.load());
                 }
-                y.accumulate(square);
+                y.store(y.load() - (-square));
+            }
+            #[specialize]
+            if FORM == 3 {
+                if k <= 0 {
+                    y.store(bias.load() + square);
+                } else {
+                    if k == 1 {
+                        y.accumulate(square);
+                    } else {
+                        y.store(y.load() + square);
+                    }
+                }
             }
         }
 
@@ -2125,9 +2199,12 @@ mod tests {
             [(6, [33f32, 48.], vec![17f32, 58., 48., 116., 79., 174.]), (2, [9., 20.], vec![17., 58.])]
         {
             let types = [vec![count / 2, 2], vec![2]].map(|shape| ArrayType::new_static(DataType::F32, shape));
-            for definition in
-                [biased::definition::<0>(&types[0], &types[1]), biased::definition::<1>(&types[0], &types[1])]
-            {
+            for definition in [
+                biased::definition::<0>(&types[0], &types[1]),
+                biased::definition::<1>(&types[0], &types[1]),
+                biased::definition::<2>(&types[0], &types[1]),
+                biased::definition::<3>(&types[0], &types[1]),
+            ] {
                 let definition = definition.unwrap();
                 let verified = definition.verify().unwrap();
                 let primals = vec![matrix(&x[..count]), vector(&[7., 8.])];
@@ -2145,6 +2222,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_verified_kernel_pullback_carry_axes() {
+        // Each output accumulates along the axis that selects the blocks of the other output.
+        #[kernel(crate = "crate", grid(i = sequential(x.shape()[0]), j = sequential(x.shape()[1])))]
+        fn margins(
+            #[input(data_type = F32, rank = 2, block = [1, 1], index = [i, j])] x: &Array,
+            #[output(data_type = F32, shape = [x.shape()[0]], block = [1], index = [i])] rows: &mut Array,
+            #[output(data_type = F32, shape = [x.shape()[1]], block = [1], index = [j])] columns: &mut Array,
+        ) {
+            let square = (x.load() * x.load()).reshape([1]);
+            if j == 0 {
+                rows.store(zeros::<f32>([1]));
+            }
+            if i == 0 {
+                columns.store(zeros::<f32>([1]));
+            }
+            rows.accumulate(square);
+            columns.accumulate(square * 10.0);
+        }
+
+        // The derivatives are `rows[i] = sum_j 2 x[i, j] dx[i, j]` and `columns[j] = sum_i 20 x[i, j] dx[i, j]`.
+        let matrix = |values: [f32; 6]| Array::vector(values.to_vec()).unwrap().reshape([2, 3]).unwrap();
+        let vector = |values: &[f32]| Array::vector(values.to_vec()).unwrap();
+        let x = matrix([1., 2., 3., 4., 5., 6.]);
+        let definition = margins::definition(&x.r#type()).unwrap();
+        let verified = definition.verify().unwrap();
+        assert_eq!(
+            verified.pushforward(&[0]).unwrap().interpret(vec![x.clone(), matrix([1., 0., 2., 0., 1., 1.])], 6),
+            Ok(vec![vector(&[14., 22.]), vector(&[20., 100., 240.])]),
+        );
+        assert_eq!(
+            verified
+                .pullback(&[0], &[0, 1])
+                .unwrap()
+                .interpret(vec![x, vector(&[1., 2.]), vector(&[1., 0., 3.])], 6),
+            Ok(vec![matrix([22., 4., 186., 96., 20., 384.])]),
+        );
     }
 
     #[test]
@@ -2442,8 +2558,8 @@ mod tests {
         assert_eq!(
             verified.pullback(&[0], &[0]).unwrap_err(),
             KernelTransformError::Kernel(KernelError::Program(ProgramError::UnsupportedOperation {
-                message: "kernel pushforwards and transposes do not support the window mask of an output that is not \
-                          selected or has no tangent"
+                message: "kernel pushforwards and transposes do not support the window mask of an output of type \
+                          `f32[3]` that is not selected or has no tangent"
                     .to_owned(),
             })),
         );

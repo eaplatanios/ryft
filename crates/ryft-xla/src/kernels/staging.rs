@@ -1247,8 +1247,9 @@ impl KernelCall for XlaArray {
 ///
 /// If several grid points read the same element of an input, then their cotangents add up. The pullback and the
 /// transpose can therefore stage several kernel calls as well as reductions and additions of their outputs. Refer to
-/// [`KernelTranspose`](ryft_kernels::KernelTranspose) for details. A kernel can also accumulate its own output along
-/// a [carry axis](ryft_kernels::differentiation#carry-axes), such as a tiled matrix product.
+/// [`KernelTranspose`](ryft_kernels::KernelTranspose) for details. The differentiated kernel can also accumulate its
+/// output along a sequential axis, such as a tiled matrix product. Refer to
+/// [carry axes](ryft_kernels::differentiation#carry-axes) for the conditions.
 ///
 /// Forward mode uses the two calls of `linearize` for a kernel in a [`shard_map`](ryft_core::shard_map()),
 /// because that operation computes the tangents of a body with kernels in a map of their own.
@@ -7370,7 +7371,8 @@ pub(super) mod tests {
                 .unwrap_err(),
             DifferentiationError::from(ProgramError::UnsupportedOperation {
                 message: "kernel pushforwards and transposes require that the steps of grid axis 0 after the first \
-                          one only add to output 0 and do not use its contents in another way (use an explicit kernel \
+                          one only add to output 0 (e.g., with `accumulate`) and do not use its contents in another \
+                          way, and that any loop that adds to it is unrolled with `#[unroll]` (use an explicit kernel \
                           derivative or a pure fallback instead)"
                     .to_owned(),
             }),
@@ -7604,9 +7606,9 @@ pub(super) mod tests {
                 &[0],
                 "a kernel cannot be transposed with respect to input 0 of type `f32[6]` because the grid points along \
                  the axes [0] with extents [5] may share elements of it, and a separate cotangent of 24 bytes for each \
-                 of them would exceed the 44 bytes of all arrays of the transpose, unless the body loads the parts of \
-                 an overlapping window as separate tiles (use an explicit kernel derivative or a pure fallback \
-                 instead)",
+                 of them would exceed the 44 bytes of all arrays of the transpose, so load the parts of an \
+                 overlapping window as separate tiles to avoid this (use an explicit kernel derivative or a pure \
+                 fallback instead)",
             ),
             (
                 select::definition(&integer, &scalar).unwrap(),
@@ -7726,17 +7728,23 @@ pub(super) mod tests {
         // gradient of the sum of the squares of that gradient.
         let [left, right, _] = weighted_product_types(3, 5);
         let programs = |is_native: bool| {
-            let first = trace_with_context(
-                |_, inputs: (ArrayTracer, ArrayTracer)| {
-                    let (_, gradient) = differentiate_in_parent_at(inputs).value_and_gradient(|(left, right)| {
+            // The two programs call this with different types of tracers, so it cannot be a single closure.
+            macro_rules! squared_sum {
+                () => {
+                    |(left, right)| {
                         let output = if is_native {
                             tiled_product(&left, &right)?
                         } else {
                             left.dot(&right, &DotDimensionNumbers::matmul())?
                         };
                         (&output * &output).sum(&[0, 1])
-                    })?;
-                    Ok(gradient)
+                    }
+                };
+            }
+
+            let first = trace_with_context(
+                |_, inputs: (ArrayTracer, ArrayTracer)| {
+                    Ok(differentiate_in_parent_at(inputs).value_and_gradient(squared_sum!())?.1)
                 },
                 (left.clone(), right.clone()),
             );
@@ -7744,14 +7752,7 @@ pub(super) mod tests {
                 |_, inputs: (ArrayTracer, ArrayTracer)| {
                     let (_, gradient) = differentiate_in_parent_at(inputs).value_and_gradient(|inputs| {
                         let (_, (left, right)) =
-                            differentiate_in_parent_at(inputs).value_and_gradient(|(left, right)| {
-                                let output = if is_native {
-                                    tiled_product(&left, &right)?
-                                } else {
-                                    left.dot(&right, &DotDimensionNumbers::matmul())?
-                                };
-                                (&output * &output).sum(&[0, 1])
-                            })?;
+                            differentiate_in_parent_at(inputs).value_and_gradient(squared_sum!())?;
                         Ok((&left * &left).sum(&[0, 1])? + (&right * &right).sum(&[0, 1])?)
                     })?;
                     Ok(gradient)

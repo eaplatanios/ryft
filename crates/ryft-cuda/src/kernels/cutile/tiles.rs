@@ -15,29 +15,36 @@
 //!
 //! # Passes
 //!
-//! The builder applies seven passes before emitting the verified module:
+//! The builder applies eight passes before emitting the verified module:
 //!
-//!   1. **Dead code elimination** keeps stores and atomics and whatever they depend on. It removes unused loads, unused
-//!      loops and conditions that perform no memory writes, and unused loop-carried values and condition results.
-//!   2. **TMA store restriction** keeps the assembler from copying a tile to a parameter through the Tensor Memory
+//!   1. **Window view selection** replaces a load through element pointers with its alternative load through a view if
+//!      an operation rearranges the loaded elements or gives a small tile another layout (e.g., by adding the sums of
+//!      its columns). `tileiras` 13.3 can drop the barrier between such a pointer load and a later store to the same
+//!      elements. One thread of the block then loads an element that another thread has already replaced. A load
+//!      through a view keeps the barrier. Other loads keep their pointers, which are faster for reductions and matrix
+//!      products.
+//!   2. **Dead code elimination** keeps stores and atomics and whatever they depend on. It removes unused loads,
+//!      unused loops and conditions that perform no memory writes, and unused loop-carried values and condition
+//!      results.
+//!   3. **TMA store restriction** keeps the assembler from copying a tile to a parameter through the Tensor Memory
 //!      Accelerator (TMA) if a later load may read that parameter, including a load in the next iteration of a loop.
 //!      Such a copy bypasses the first level cache. `tileiras` 13.3 waits for the copy before a load that consumes
 //!      its token but does not invalidate that cache, so the load can return the elements from before the store.
-//!   3. **Token ordering** then orders the remaining memory operations, which Tile IR orders only through tokens.
+//!   4. **Token ordering** then orders the remaining memory operations, which Tile IR orders only through tokens.
 //!      A caller supplies no tokens. One pair of tokens orders accesses within a block, conservatively treating all
 //!      parameters as potentially aliased. A load waits for the last store or acquire and joins the last operation.
 //!      An acquire also orders all subsequent reads of the published data. A store or atomic update waits for the last
 //!      operation and becomes both. A loop or a condition that accesses memory carries the token of the last operation
 //!      after its other values, followed by the token of the last store when it writes memory.
-//!   4. **Multiply-add fusion** contracts an elementwise floating-point product and the sum or difference that alone
+//!   5. **Multiply-add fusion** contracts an elementwise floating-point product and the sum or difference that alone
 //!      uses it. The fused operation rounds once, so even an overflowing intermediate product can yield a finite
 //!      result. A matrix product that feeds only the update of a loop carry can accumulate directly into that carry.
-//!   5. **Loop-invariant code motion** moves pure, side-effect-free operations of a loop body whose operands are
+//!   6. **Loop-invariant code motion** moves pure, side-effect-free operations of a loop body whose operands are
 //!      defined outside of the loop in front of the outermost loop that they do not depend on. Memory loads and
 //!      operations with side effects never hoist out of potentially zero-trip loops.
-//!   6. **Dead code elimination** runs again and removes the tokens that nothing waits for.
-//!   7. **Atomic addition expansion** replaces each strict `F32` addition with a compare-and-swap loop that carries its
-//!      memory token and preserves subnormal operands and results. Large tiles retry in independent groups.
+//!   7. **Dead code elimination** runs again and removes the tokens that nothing waits for.
+//!   8. **Atomic addition expansion** replaces each strict `F32` addition with a compare-and-swap loop that carries
+//!      its memory token and preserves subnormal operands and results. Large tiles retry in independent groups.
 
 use std::collections::{HashMap, HashSet};
 
@@ -55,6 +62,10 @@ use ryft_core::{ComparisonDirection, DataType};
 use ryft_kernels::KERNEL_CALL_OPERATION_NAME;
 
 use crate::kernels::cutile::Error;
+
+/// Number of threads that `tileiras` gives to every block. Several threads share an element of a tile with fewer
+/// elements.
+const BLOCK_THREADS: i64 = 128;
 
 /// Associative reduction or scan operator over a tile axis.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -148,6 +159,9 @@ pub(super) struct Function {
     /// Optional cooperating blocks per tile block.
     cluster_size: Option<u32>,
 
+    /// Load of the same elements through a view for the results of loads through element pointers.
+    window_views: HashMap<Value, Value>,
+
     /// Number of operations recorded so far.
     operations: usize,
 }
@@ -157,7 +171,15 @@ impl Function {
     pub(super) fn new(inputs: Vec<Type>) -> (Self, Vec<Value>) {
         let arguments = (0..inputs.len()).map(Value).collect::<Vec<_>>();
         let entry = Block { arguments: arguments.clone(), ..Block::default() };
-        (Self { types: inputs, blocks: vec![entry], tma_stores: true, cluster_size: None, operations: 0 }, arguments)
+        let function = Self {
+            types: inputs,
+            blocks: vec![entry],
+            tma_stores: true,
+            cluster_size: None,
+            window_views: HashMap::new(),
+            operations: 0,
+        };
+        (function, arguments)
     }
 
     /// Selects the store policy before emitting the body. Publication flags always use a system release.
@@ -1045,6 +1067,22 @@ impl Function {
         Ok(self.append(Opcode::LoadPtrTko, vec![pointers, mask, padding], vec![tile(&shape, element)], attributes)[0])
     }
 
+    /// Returns whether the last appended operation is the load of `value` through element pointers.
+    pub(super) fn is_pointer_load(&self, value: Value) -> bool {
+        let operation = self.blocks.last().unwrap().operations.last();
+        operation.is_some_and(|operation| operation.opcode == Opcode::LoadPtrTko && operation.results[0] == value)
+    }
+
+    /// Records that `view` has the same elements as `loaded` but loads them through a view instead of element
+    /// pointers. The [passes](self#passes) keep only one of the two loads.
+    pub(super) fn add_window_view(&mut self, loaded: Value, view: Value) -> Result<(), Error> {
+        if self.r#type(loaded) != self.r#type(view) {
+            return Err(invalid("a window view requires the type of the pointer load"));
+        }
+        self.window_views.insert(loaded, view);
+        Ok(())
+    }
+
     /// Appends a weakly ordered store of the elements of `value` that the Boolean tile `mask` selects to `pointers`.
     pub(super) fn store_pointers(&mut self, pointers: Value, value: Value, mask: Value) -> Result<(), Error> {
         let (shape, element) = self.pointee(pointers)?;
@@ -1212,6 +1250,7 @@ impl Function {
 
         let mut entry = self.blocks.pop().unwrap();
 
+        self.select_window_views(&mut entry);
         self.eliminate_dead_code(&mut entry);
         self.restrict_tma_stores(&mut entry);
         self.order_memory(&mut entry);
@@ -1495,21 +1534,109 @@ impl Function {
         Ok(self.append(opcode, vec![left, right], vec![r#type], attributes)[0])
     }
 
+    /// Replaces each load through element pointers whose barrier the assembler can drop with its load through a view
+    /// from [`Self::add_window_view`]. The elements of a load remain in place through elementwise operations and
+    /// through the values that loops and conditions carry. A load uses its view in either of two cases:
+    ///
+    ///   - An operation rearranges the loaded elements.
+    ///   - The tile has fewer elements than the block has threads, and an elementwise operation combines the loaded
+    ///     elements with a broadcast or a scan of loaded elements (e.g., with a row sum) or with a matrix product whose
+    ///     factors depend on the loaded elements. The threads then load the elements in the layout of the other
+    ///     operand.
+    fn select_window_views(&self, entry: &mut Block) {
+        if self.window_views.is_empty() {
+            return;
+        }
+
+        let mut graph = Dependencies::new(self.types.len());
+        graph.visit(entry, None, None, None);
+        let mut uses = LayoutUses::default();
+        self.collect_layout_uses(entry, &mut uses);
+
+        // Index and mask tiles that depend on no loaded tile do not constrain the layout of a loaded tile.
+        let loaded = graph.reversed().reach(uses.loads);
+        let factors = uses.products.iter().map(|(_, factors)| graph.reach(factors.clone())).collect::<Vec<_>>();
+        for &(result, dependency) in &uses.in_place {
+            graph.edges[result] = dependency.into_iter().collect();
+        }
+
+        let rearranged = graph.reach(uses.rearranged);
+        let combined =
+            graph.undirected(|node| loaded[node] && self.types.get(node).is_some_and(|r#type| elements(r#type) > 1));
+        let distributed = combined.reach(uses.distributed.into_iter().filter(|&value| loaded[value]).collect());
+        let products = uses.products.iter().map(|&(result, _)| combined.reach(vec![result])).collect::<Vec<_>>();
+
+        let mut views = self.window_views.clone();
+        views.retain(|loaded, _| {
+            let node = loaded.0;
+            let shared = elements(self.r#type(*loaded)) < BLOCK_THREADS
+                && (distributed[node]
+                    || products.iter().zip(&factors).any(|(product, factor)| product[node] && factor[node]));
+            rearranged[node] || shared
+        });
+
+        replace_operands(entry, &views);
+    }
+
+    /// Adds how the operations of `block` and its nested blocks use the layouts of their operands to `uses`.
+    fn collect_layout_uses(&self, block: &Block, uses: &mut LayoutUses) {
+        // A tile keeps its layout if only unit axes change.
+        let extents = |value: Value| match self.r#type(value) {
+            Type::Tile(tile) => tile.shape.iter().copied().filter(|&extent| extent != 1).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+
+        for operation in &block.operations {
+            let operands = || operation.operands.iter().map(|value| value.0);
+            let result = operation.results.first().map(|value| value.0);
+            match operation.opcode {
+                Opcode::Permute | Opcode::Extract | Opcode::Cat | Opcode::Broadcast => {
+                    uses.rearranged.extend(operands());
+                    uses.in_place.push((result.unwrap(), None));
+
+                    // All threads can share a broadcast of one element without another layout.
+                    if operation.opcode == Opcode::Broadcast && elements(self.r#type(operation.operands[0])) > 1 {
+                        uses.distributed.push(result.unwrap());
+                    }
+                }
+                Opcode::Reshape if extents(operation.operands[0]) != extents(operation.results[0]) => {
+                    uses.rearranged.extend(operands());
+                    uses.in_place.push((result.unwrap(), None));
+                }
+                Opcode::Reduce => uses.in_place.push((result.unwrap(), None)),
+                Opcode::Scan => {
+                    uses.in_place.push((result.unwrap(), None));
+                    uses.distributed.push(result.unwrap());
+                }
+                Opcode::LoadViewTko | Opcode::LoadPtrTko => {
+                    // The last operand of a load through element pointers is its padding.
+                    let padding = (operation.opcode == Opcode::LoadPtrTko).then(|| operation.operands[2].0);
+                    uses.in_place.push((result.unwrap(), padding));
+                    if elements(self.r#type(operation.results[0])) > 1 {
+                        uses.loads.push(result.unwrap());
+                    }
+                }
+                Opcode::MmaF => {
+                    // The last operand is the accumulator.
+                    uses.in_place.push((result.unwrap(), Some(operation.operands[2].0)));
+                    uses.products.push((result.unwrap(), operands().take(2).collect()));
+                }
+                _ => {}
+            }
+
+            for nested in &operation.blocks {
+                self.collect_layout_uses(nested, uses);
+            }
+        }
+    }
+
     /// Removes the operations of `entry` that no store or atomic depends on, together with the loop-carried values and
     /// the condition results that nothing uses. A value depends on the operands of its operation and on the loops and
     /// conditions that enclose it, and a loop or a condition depends on what decides whether its blocks run.
     fn eliminate_dead_code(&self, entry: &mut Block) {
-        let mut graph =
-            Dependencies { edges: vec![Vec::new(); self.types.len()], controls: HashMap::new(), used: vec![] };
+        let mut graph = Dependencies::new(self.types.len());
         graph.visit(entry, None, None, None);
-
-        let mut used = vec![false; graph.edges.len()];
-        let mut pending = graph.used;
-        while let Some(node) = pending.pop() {
-            if !std::mem::replace(&mut used[node], true) {
-                pending.extend(graph.edges[node].iter().copied().filter(|&dependency| !used[dependency]));
-            }
-        }
+        let used = graph.reach(graph.used.clone());
         prune(entry, &used, &graph.controls, &[], &[]);
     }
 
@@ -2065,7 +2192,27 @@ struct EnclosingLoop<'o> {
     node: usize,
 }
 
-/// Dependency graph of dead code elimination. Its nodes are the values of a function followed by one node for every
+/// Uses of values that decide how the threads of a block share the elements of a tile. Each value is the node of a
+/// [`Dependencies`] graph.
+#[derive(Default)]
+struct LayoutUses {
+    /// Tiles with more than one element that loads return.
+    loads: Vec<usize>,
+
+    /// Operands whose elements an operation moves to other positions.
+    rearranged: Vec<usize>,
+
+    /// Results whose elements follow a layout of their own, which are broadcasts of more than one element and scans.
+    distributed: Vec<usize>,
+
+    /// Results of matrix products with their two factors.
+    products: Vec<(usize, Vec<usize>)>,
+
+    /// Results that do not keep the elements of all operands in place, with the operand that they do keep, if any.
+    in_place: Vec<(usize, Option<usize>)>,
+}
+
+/// Dependency graph of the values of a function. Its nodes are the values of a function followed by one node for every
 /// loop, condition, reduction, and scan.
 struct Dependencies {
     /// Nodes that each node depends on.
@@ -2079,6 +2226,11 @@ struct Dependencies {
 }
 
 impl Dependencies {
+    /// Starts a graph with one node for each of `values` values.
+    fn new(values: usize) -> Self {
+        Self { edges: vec![Vec::new(); values], controls: HashMap::new(), used: vec![] }
+    }
+
     /// Adds the dependencies of the operations of `block`, which the loop `enclosing` and the operation with the node
     /// `control` enclose, and whose yielded values become `yielded`.
     fn visit(
@@ -2161,6 +2313,40 @@ impl Dependencies {
                 }
             }
         }
+    }
+
+    /// Returns the graph in which every node depends on the nodes that depend on it here.
+    fn reversed(&self) -> Self {
+        let mut reversed = Self::new(self.edges.len());
+        for (node, dependencies) in self.edges.iter().enumerate() {
+            for &dependency in dependencies {
+                reversed.edges[dependency].push(node);
+            }
+        }
+        reversed
+    }
+
+    /// Returns the graph of the nodes that `keep` selects in which every dependency holds in both directions.
+    fn undirected(&self, keep: impl Fn(usize) -> bool) -> Self {
+        let mut undirected = Self::new(self.edges.len());
+        for (node, dependencies) in self.edges.iter().enumerate().filter(|&(node, _)| keep(node)) {
+            for &dependency in dependencies.iter().filter(|&&dependency| keep(dependency)) {
+                undirected.edges[node].push(dependency);
+                undirected.edges[dependency].push(node);
+            }
+        }
+        undirected
+    }
+
+    /// Returns for every node whether one of the nodes in `pending` is or depends on it.
+    fn reach(&self, mut pending: Vec<usize>) -> Vec<bool> {
+        let mut reached = vec![false; self.edges.len()];
+        while let Some(node) = pending.pop() {
+            if !std::mem::replace(&mut reached[node], true) {
+                pending.extend(self.edges[node].iter().copied().filter(|&dependency| !reached[dependency]));
+            }
+        }
+        reached
     }
 }
 
@@ -2269,6 +2455,29 @@ fn is_float(element: ScalarType) -> bool {
 /// Returns the error for a module that violates a Tile IR invariant, which only a defect of the lowering can cause.
 fn invalid(message: &str) -> Error {
     Error::Invalid { message: format!("malformed Tile IR: {message}") }
+}
+
+/// Returns the number of elements of a tile and zero for every other type.
+fn elements(r#type: &Type) -> i64 {
+    match r#type {
+        Type::Tile(tile) => tile.shape.iter().product(),
+        _ => 0,
+    }
+}
+
+/// Replaces every operand in `block` and its nested blocks that is a key of `replacements` with its value.
+fn replace_operands(block: &mut Block, replacements: &HashMap<Value, Value>) {
+    for operation in &mut block.operations {
+        for operand in &mut operation.operands {
+            if let Some(&replacement) = replacements.get(operand) {
+                *operand = replacement;
+            }
+        }
+
+        for nested in &mut operation.blocks {
+            replace_operands(nested, replacements);
+        }
+    }
 }
 
 /// Removes the unused operations of `block` given the used nodes of the dependency graph. `carried` and `yielded` state
@@ -2627,6 +2836,39 @@ mod tests {
         let text = finished(function);
         let stores = text.lines().filter(|line| line.contains("store_view_tko"));
         stores.map(|line| line.contains("allow_tma = false")).collect()
+    }
+
+    /// Loads a 4x4 tile through element pointers and stores the result of `update` to another parameter. Returns
+    /// whether the load keeps its pointers after all passes although the function also has a view of the same window.
+    fn keeps_pointers(update: impl FnOnce(&mut Function, Value) -> Value) -> bool {
+        let (mut function, arguments) = pointers();
+        let offsets = function.iota(16, ScalarType::I64).unwrap();
+        let elements = function.reshape(offsets, &[4, 4]).unwrap();
+        let elements = function.offset(arguments[0], elements).unwrap();
+        let mask = function.full(&[4, 4], ScalarType::I1, 1).unwrap();
+        let padding = function.scalar(ScalarType::F32, 0).unwrap();
+        let loaded = function.load_pointers(elements, mask, padding).unwrap();
+
+        let extent = function.scalar(ScalarType::I32, 4).unwrap();
+        let window = function.tensor_view(arguments[0], &[extent, extent], &[4, 1]).unwrap();
+        let window = function.partition_view(window, &[4, 4], None).unwrap();
+        let index = function.scalar(ScalarType::I32, 0).unwrap();
+        let view = function.load(window, &[index, index]).unwrap();
+        function.add_window_view(loaded, view).unwrap();
+
+        let updated = update(&mut function, loaded);
+        let shape = function.shape(updated).unwrap().to_vec();
+        let offsets = function.iota(shape.iter().product(), ScalarType::I64).unwrap();
+        let elements = function.reshape(offsets, &shape).unwrap();
+        let elements = function.offset(arguments[1], elements).unwrap();
+        let mask = function.full(&shape, ScalarType::I1, 1).unwrap();
+        function.store_pointers(elements, updated, mask).unwrap();
+
+        // The passes keep exactly one of the two loads.
+        let text = finished(function);
+        let keeps = text.contains(" = load_ptr_tko ");
+        assert_ne!(keeps, text.contains(" = load_view_tko "));
+        keeps
     }
 
     /// Returns the diagnostic for malformed Tile IR, failing the test for any other outcome.
@@ -3961,6 +4203,36 @@ mod tests {
     }
 
     #[test]
+    fn test_function_is_pointer_load() {
+        let (mut function, arguments) = pointers();
+        let mask = function.full(&[1], ScalarType::I1, 1).unwrap();
+        let padding = function.scalar(ScalarType::F32, 0).unwrap();
+        let elements = function.reshape(arguments[0], &[1]).unwrap();
+        assert!(!function.is_pointer_load(elements));
+
+        let loaded = function.load_pointers(elements, mask, padding).unwrap();
+        assert!(function.is_pointer_load(loaded));
+        assert!(!function.is_pointer_load(padding));
+
+        // Only the last operation of the innermost block counts.
+        function.begin(&[]);
+        assert!(!function.is_pointer_load(loaded));
+    }
+
+    #[test]
+    fn test_function_add_window_view() {
+        let (mut function, source, _, index, _) = views();
+        let loaded = function.load(source, &[index]).unwrap();
+        let view = function.load(source, &[index]).unwrap();
+        assert!(function.add_window_view(loaded, view).is_ok());
+        assert_eq!(function.window_views, HashMap::from([(loaded, view)]));
+        assert_eq!(
+            failure(function.add_window_view(loaded, index)),
+            "malformed Tile IR: a window view requires the type of the pointer load",
+        );
+    }
+
+    #[test]
     fn test_function_store_pointers() {
         let (mut function, arguments) = pointers();
         let offsets = function.iota(4, ScalarType::I64).unwrap();
@@ -4271,6 +4543,116 @@ mod tests {
             failure(function.unary_float(Opcode::Log, arguments[0], vec![])),
             "malformed Tile IR: unary mathematical operations require a floating-point operand",
         );
+    }
+
+    #[test]
+    fn test_function_select_window_views() {
+        // These operations keep every loaded element in place or compute new elements.
+        assert!(keeps_pointers(|_, loaded| loaded));
+        assert!(keeps_pointers(|function, loaded| function.add(loaded, loaded).unwrap()));
+        assert!(keeps_pointers(|function, loaded| function.reshape(loaded, &[4, 1, 4]).unwrap()));
+        assert!(keeps_pointers(|function, loaded| {
+            let sum = function.reduce(Reduction::Sum, loaded, 1, Signedness::Signed).unwrap();
+            let sum = function.reshape(sum, &[4, 1]).unwrap();
+            function.broadcast(sum, &[4, 4]).unwrap()
+        }));
+        assert!(keeps_pointers(|function, loaded| {
+            let sums = function.scan(Reduction::Sum, loaded, 1, false, Signedness::Signed).unwrap();
+            function.permute(sums, &[1, 0]).unwrap()
+        }));
+        assert!(keeps_pointers(|function, loaded| {
+            let accumulator = function.full(&[4, 4], ScalarType::F32, 0).unwrap();
+            let product = function.multiply_matrices(loaded, loaded, accumulator).unwrap();
+            function.permute(product, &[1, 0]).unwrap()
+        }));
+
+        // These operations move loaded elements, including the elements of the accumulator of a matrix product.
+        assert!(!keeps_pointers(|function, loaded| function.permute(loaded, &[1, 0]).unwrap()));
+        assert!(!keeps_pointers(|function, loaded| function.reshape(loaded, &[2, 8]).unwrap()));
+        assert!(!keeps_pointers(|function, loaded| function.concatenate(loaded, loaded, 0).unwrap()));
+        assert!(!keeps_pointers(|function, loaded| {
+            let column = function.extract(loaded, 1, 0, 1).unwrap();
+            function.broadcast(column, &[4, 4]).unwrap()
+        }));
+        assert!(!keeps_pointers(|function, loaded| {
+            let negated = function.negate(loaded).unwrap();
+            function.permute(negated, &[1, 0]).unwrap()
+        }));
+        assert!(!keeps_pointers(|function, loaded| {
+            let factor = function.full(&[4, 4], ScalarType::F32, 0).unwrap();
+            let product = function.multiply_matrices(factor, factor, loaded).unwrap();
+            function.permute(product, &[1, 0]).unwrap()
+        }));
+    }
+
+    #[test]
+    fn test_function_select_window_views_shared_elements() {
+        // Broadcasts of single elements or constants and products without a loaded factor leave the layout of the
+        // loaded tile alone.
+        assert!(keeps_pointers(|function, loaded| {
+            let sums = function.reduce(Reduction::Sum, loaded, 1, Signedness::Signed).unwrap();
+            let sum = function.reduce(Reduction::Sum, sums, 0, Signedness::Signed).unwrap();
+            let sum = function.reshape(sum, &[1, 1]).unwrap();
+            let sum = function.broadcast(sum, &[4, 4]).unwrap();
+            function.add(loaded, sum).unwrap()
+        }));
+        assert!(keeps_pointers(|function, loaded| {
+            let row = function.full(&[1, 4], ScalarType::F32, 0).unwrap();
+            let rows = function.broadcast(row, &[4, 4]).unwrap();
+            function.add(loaded, rows).unwrap()
+        }));
+        assert!(keeps_pointers(|function, loaded| {
+            let factor = function.full(&[4, 4], ScalarType::F32, 0).unwrap();
+            let product = function.multiply_matrices(factor, factor, loaded).unwrap();
+            function.add(loaded, product).unwrap()
+        }));
+
+        // The sums of the columns, the scan and the product give the loaded tile the layout of the other operand.
+        assert!(!keeps_pointers(|function, loaded| {
+            let sums = function.reduce(Reduction::Sum, loaded, 0, Signedness::Signed).unwrap();
+            let sums = function.reshape(sums, &[1, 4]).unwrap();
+            let sums = function.broadcast(sums, &[4, 4]).unwrap();
+            let negated = function.negate(loaded).unwrap();
+            function.add(negated, sums).unwrap()
+        }));
+        assert!(!keeps_pointers(|function, loaded| {
+            let sums = function.scan(Reduction::Sum, loaded, 1, false, Signedness::Signed).unwrap();
+            function.add(loaded, sums).unwrap()
+        }));
+        assert!(!keeps_pointers(|function, loaded| {
+            let zero = function.full(&[4, 4], ScalarType::F32, 0).unwrap();
+            let product = function.multiply_matrices(zero, loaded, zero).unwrap();
+            let product = function.multiply_matrices(zero, product, zero).unwrap();
+            function.add(loaded, product).unwrap()
+        }));
+    }
+
+    #[test]
+    fn test_function_select_window_views_control_flow() {
+        // The second iteration of the loop permutes the tile that the first iteration carries over.
+        assert!(!keeps_pointers(|function, loaded| {
+            let [start, end, step] = [0, 2, 1].map(|bound| function.scalar(ScalarType::I32, bound).unwrap());
+            let carried = [tile(&[4, 4], ScalarType::F32), tile(&[4, 4], ScalarType::F32)];
+            let zero = function.full(&[4, 4], ScalarType::F32, 0).unwrap();
+            let arguments = function.begin(&[&[tile(&[], ScalarType::I32)], &carried[..]].concat());
+            let permuted = function.permute(arguments[1], &[1, 0]).unwrap();
+            function.continue_with(&[loaded, permuted]);
+            let body = function.end();
+            function.repeat(start, end, step, &[zero, zero], body).unwrap()[1]
+        }));
+
+        // Only one branch of the condition returns the loaded tile. The operation after the condition permutes it.
+        assert!(!keeps_pointers(|function, loaded| {
+            let zero = function.full(&[4, 4], ScalarType::F32, 0).unwrap();
+            let condition = function.scalar(ScalarType::I1, 1).unwrap();
+            let [then, otherwise] = [loaded, zero].map(|value| {
+                function.begin(&[]);
+                function.yield_with(&[value]);
+                function.end()
+            });
+            let selected = function.branch(condition, then, otherwise, &[tile(&[4, 4], ScalarType::F32)]).unwrap()[0];
+            function.permute(selected, &[1, 0]).unwrap()
+        }));
     }
 
     #[test]

@@ -22,6 +22,10 @@
 //!     values:      (x, w, i, tile) ──▶ y = x * tile
 //! ```
 //!
+//! The steps of a [carry axis](crate::initialization#carry-axes) share an output window, so they read what earlier
+//! steps stored. A normalized kernel starts every step from zeros instead, after checking that all steps but the first
+//! one only add to the window.
+//!
 //! Building a kernel from a program over values runs the loads, reads the windows, evaluates the program and stores its
 //! results. A transposed program extends the cotangent of each slice of a window with zeros to the whole window and
 //! adds up these arrays. The kernel stores each of them to its slice instead, so the work does not grow with the number
@@ -41,12 +45,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use ryft_core::{
     AddOperation, AndOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
     ArrayReferenceDischarge, ArrayReferenceTransform, ArrayReferenceTransformIndex, ArrayReferenceTransformPath,
-    ArraySliceAxis, ArrayType, Atom, AtomId, BroadcastOperation, Compare, CompareOperation, ComparisonDirection,
-    ConcatenateOperation, ConditionOperation, ConstantOperation, DimensionValue, EagerContext, EffectClass,
-    FlatProgram, Instruction, Operation, Placeholder, ProgramBuilder, ProgramError, ReferenceAccessMode,
-    ReferenceDischargeTarget, ReferenceEffect, ReferenceReadOperation, ReferenceRoot, ReferenceSource,
-    ReferenceViewOverlap, ReferenceWriteOperation, Region, RegionArena, RegionId, RegionRef, ReshapeOperation,
-    SelectOperation, SliceOperation, Type, Typed, TypedProgram, ValueId, ZeroOperation,
+    ArraySliceAxis, ArrayType, Atom, AtomId, BroadcastOperation, CompareOperation, ComparisonDirection,
+    ConcatenateOperation, ConditionOperation, ConstantOperation, DimensionBounds, DimensionType, DimensionValue,
+    EagerContext, EffectClass, FlatProgram, Instruction, Operation, PartialEvaluationOutput, Placeholder,
+    ProgramBuilder, ProgramError, ReferenceAccessMode, ReferenceDischargeTarget, ReferenceEffect,
+    ReferenceReadOperation, ReferenceRoot, ReferenceSource, ReferenceViewOverlap, ReferenceWriteOperation, Region,
+    RegionArena, RegionId, RegionRef, ReshapeOperation, ResidualInputSource, SelectOperation, SliceOperation, Type,
+    Typed, TypedProgram, ValueId, ZeroOperation,
 };
 
 use crate::authoring::{full_mask_type, scalar_for_type};
@@ -59,24 +64,6 @@ use crate::memory::{MaskedLoadOperation, WindowMaskOperation};
 use crate::operations::{KernelExtension, KernelOperation};
 use crate::transforms::KernelTransformError;
 use crate::validation::KernelParameterAccess;
-
-/// Term of an output of a program over values, which a kernel stores to the part of the window that it fills.
-struct OutputBlock {
-    /// Value of the elements in this part of the window. The shape of the part can lack axes of extent 1.
-    value: AtomId,
-
-    /// Path from the output reference to this part. Its bindings belong to the program over values.
-    path: ArrayReferenceTransformPath,
-
-    /// Number of instructions of the program over values that run before the store.
-    position: usize,
-
-    /// Whether the kernel stores zeros to the whole window before this block.
-    needs_zeros: bool,
-
-    /// Whether the kernel adds the block to the contents of the window instead of replacing them.
-    is_added: bool,
-}
 
 /// Program over the operations `O` with flat inputs and outputs.
 pub(crate) type ValueProgram<O> = FlatProgram<EagerContext<ArrayIrValue<Array>, O>>;
@@ -246,27 +233,49 @@ impl<Extension: KernelExtension> NormalizedKernel<Extension> {
             let carry_axis = qualification.carry_axis(parameters[index].access());
             let (Some(axis), Some(output)) = (carry_axis, output_index(index)) else { continue };
 
-            let window_type = parameters[index].referent_type();
-            let masked_part = |atom: &AtomId| {
-                let is_producer = |instruction: &&Instruction<_>| instruction.outputs().contains(atom);
-                let producer = self.loads.instructions().iter().find(is_producer)?;
-                let KernelOperation::WindowMask(mask) = producer.operation() else { return None };
-                let indices = producer.inputs()[1..].iter().map(|&index| ValueId::new(self.loads.entry(), index));
-                let indices = indices.collect::<Vec<_>>();
-                let path = ArrayReferenceTransformPath::from_transforms(mask.transforms(), &indices).ok()?;
-                let is_output = producer.inputs()[0] == self.loads.input_ids()[index];
-                path.root_slice_axes(window_type).filter(|_| is_output)
+            // Partial evaluation decides the conditions that distinguish the first step from the later ones, whose
+            // coordinates are at least 1.
+            let mut input_types = body.input_types().into_owned();
+            let step_type = &mut input_types[parameters.len() + axis];
+            let upper_bound = <&DimensionType>::try_from(&*step_type)?.bounds().upper();
+            *step_type = DimensionType::new("step", DimensionBounds::new(1, upper_bound)?).into();
+            let later_steps = rewrite_region(body.entry_region_ref(), input_types, &mut |_, _, _, _| Ok(None))?;
+            let later_steps = later_steps.partition(&vec![false; body.input_count()])?;
+            let program = later_steps.residual_program();
+            let input = |index: usize| {
+                let source = ResidualInputSource::UnknownInput(index);
+                let position = later_steps.residual_inputs().iter().position(|&candidate| candidate == source)?;
+                Some(program.input_ids()[position])
             };
-            let (inputs, loaded) = body.input_ids().split_at(self.loads.input_count());
-            let window_masks = self.loads.output_ids().iter().zip(loaded);
-            let window_masks = window_masks.filter_map(|(mask, &input)| Some((input, masked_part(mask)?)));
-            let window_masks = window_masks.collect::<BTreeMap<_, _>>();
-            let step = Some(inputs[parameters.len() + axis]);
-            if accumulated_output(body.entry_region_ref(), inputs[index], step, &window_masks)? != Some(output) {
+
+            // A window mask of this output selects all elements of its part of the window that matter.
+            let window_type = parameters[index].referent_type();
+            let mut window_masks = BTreeMap::new();
+            for (position, mask) in self.loads.output_ids().iter().enumerate() {
+                let is_producer = |instruction: &&Instruction<_>| instruction.outputs().contains(mask);
+                if let Some(producer) = self.loads.instructions().iter().find(is_producer)
+                    && let KernelOperation::WindowMask(operation) = producer.operation()
+                    && producer.inputs()[0] == self.loads.input_ids()[index]
+                    && let Some(mask) = input(self.loads.input_count() + position)
+                {
+                    let indices = producer.inputs()[1..].iter().map(|&index| ValueId::new(self.loads.entry(), index));
+                    let indices = indices.collect::<Vec<_>>();
+                    let path = ArrayReferenceTransformPath::from_transforms(operation.transforms(), &indices)?;
+                    window_masks.extend(path.root_slice_axes(window_type).map(|part| (mask, part)));
+                }
+            }
+
+            let accumulated = match input(index) {
+                Some(contents) => accumulated_output(program.entry_region_ref(), contents, &window_masks)?,
+                None => None,
+            };
+
+            if accumulated.map(PartialEvaluationOutput::Unknown) != Some(later_steps.outputs()[output]) {
                 return Err(ProgramError::UnsupportedOperation {
                     message: format!(
                         "kernel pushforwards and transposes require that the steps of grid axis {axis} after the first \
-                         one only add to output {position} and do not use its contents in another way",
+                         one only add to output {position} (e.g., with `accumulate`) and do not use its contents in \
+                         another way, and that any loop that adds to it is unrolled with `#[unroll]`",
                     ),
                 });
             }
@@ -432,18 +441,20 @@ impl<Extension: KernelExtension> NormalizedKernel<Extension> {
         if let Some((window, _)) =
             missing_windows.into_iter().zip(missing_inputs).find(|(_, input)| used.contains(input))
         {
-            let message = match self.call.parameters()[window].access() {
-                KernelParameterAccess::ReadOnly => {
-                    "kernel pushforwards and transposes support tiles with a padding other than zero only if the body \
-                     loads them from a single window of the input, and a transpose that is not part of a pullback \
-                     also requires that no two grid points share this window"
-                }
-                _ => {
-                    "kernel pushforwards and transposes do not support the window mask of an output that is not \
-                     selected or has no tangent"
-                }
+            let parameter = &self.call.parameters()[window];
+            let r#type = parameter.r#type();
+            let message = match parameter.access() {
+                KernelParameterAccess::ReadOnly => format!(
+                    "kernel pushforwards and transposes support tiles of an input of type `{type}` with a padding \
+                     other than zero only if the body loads them from a single window of the input, and a transpose \
+                     that is not part of a pullback also requires that no two grid points share this window",
+                ),
+                _ => format!(
+                    "kernel pushforwards and transposes do not support the window mask of an output of type `{type}` \
+                     that is not selected or has no tangent",
+                ),
             };
-            return Err(ProgramError::UnsupportedOperation { message: message.to_owned() }.into());
+            return Err(ProgramError::UnsupportedOperation { message }.into());
         }
 
         let body = body.with_boundary(&(0..body_inputs.len()).collect::<Vec<_>>(), &[])?;
@@ -490,6 +501,57 @@ struct TileWindow {
 
     /// Output of each load of such a tile and the transforms that select the tile in the window.
     loads: Vec<(AtomId, Vec<ArrayReferenceTransform>)>,
+}
+
+/// Term of an output of a program over values, which a kernel stores to the part of the window that it fills.
+#[derive(Debug, PartialEq)]
+struct OutputBlock {
+    /// Value of the elements in this part of the window. The shape of the part can lack axes of extent 1.
+    value: AtomId,
+
+    /// Path from the output reference to this part. Its bindings belong to the program over values.
+    path: ArrayReferenceTransformPath,
+
+    /// Number of instructions of the program over values that run before the store.
+    position: usize,
+
+    /// Whether the kernel stores zeros to the whole window before this block.
+    needs_zeros: bool,
+
+    /// Whether the kernel adds the block to the contents of the window instead of replacing them.
+    is_added: bool,
+}
+
+/// Returns the positions of the read-only parameters of `call`, which are its inputs, and those of all other
+/// parameters, which are its outputs.
+pub(crate) fn parameter_positions(call: &KernelCallOperation) -> (Vec<usize>, Vec<usize>) {
+    (0..call.parameters().len())
+        .partition(|&index| call.parameters()[index].access() == KernelParameterAccess::ReadOnly)
+}
+
+/// Returns the parameters of `definition` that `reference`, which may belong to a nested region, can refer to.
+fn referenced_parameters<Extension: KernelExtension>(
+    definition: &KernelDefinition<Extension>,
+    reference: ValueId,
+) -> Vec<usize> {
+    let analysis = definition.references().analysis().analysis();
+    let mut parameters = Vec::new();
+    let mut roots = analysis.root_of(reference).into_iter().collect::<Vec<_>>();
+    while let Some(root) = roots.pop() {
+        match root {
+            ReferenceRoot::RegionInput { region, input_index } if region == definition.body().entry() => {
+                parameters.push(input_index);
+            }
+            ReferenceRoot::RegionInput { .. } => {
+                // A region can be attached several times, with different references each time.
+                let bindings = analysis.region_input_bindings().iter();
+                let bindings = bindings.filter(|binding| analysis.root_of(binding.input()) == Some(root));
+                roots.extend(bindings.map(|binding| binding.root()));
+            }
+            ReferenceRoot::Allocation { .. } | ReferenceRoot::Constant { .. } => {}
+        }
+    }
+    parameters
 }
 
 /// Removes the loads whose results `program` does not use, along with everything that only they needed. Ordinary
@@ -568,175 +630,6 @@ fn is_filled_with<Extension: KernelExtension>(builder: &KernelBuilder<Extension>
             _ => return false,
         }
     }
-}
-
-/// Returns the position of the output of `region` that is the sum of `contents` and a value that does not depend
-/// on them, or [`None`] if there is no such output or if anything else in `region` may depend on `contents`. The
-/// `contents` are those of an output window when any step but the first one of a carry axis starts. Elements outside
-/// of the array do not matter because a kernel never publishes them.
-///
-/// Besides additions and conditions, this accepts operations that come from masked loads and from reads and writes of
-/// views. A sum over a part of the window must replace the elements that it was read from.
-///
-/// # Parameters
-///
-///   - `region`: Region that contains all uses of `contents`.
-///   - `contents`: Input of `region`.
-///   - `step`: Input of `region` that holds the coordinate along the carry axis, if known.
-///   - `window_masks`: Inputs of `region` that hold a mask of the output, along with the part of the window that each
-///     of them belongs to.
-fn accumulated_output(
-    region: RegionRef<'_, ArrayIrValue<Array>, ArrayIrOperation<Array>>,
-    contents: AtomId,
-    step: Option<AtomId>,
-    window_masks: &BTreeMap<AtomId, Vec<ArraySliceAxis>>,
-) -> Result<Option<usize>, ProgramError> {
-    let r#type = |atom: AtomId| region.atoms()[atom.index()].r#type();
-    let extents = |atom: AtomId| match &*r#type(atom) {
-        ArrayIrType::Array(r#type) => r#type.static_shape().map(|shape| shape.dimensions().to_vec()),
-        _ => None,
-    };
-    let Some(window_extents) = extents(contents) else { return Ok(None) };
-    let window = window_extents.iter().map(|&extent| ArraySliceAxis::new(0, extent, 1)).collect::<Vec<_>>();
-
-    // Returns the part of the window that a slice of `atom` selects, where `atom` holds the elements of `part`. Views
-    // can add or remove axes of extent 1.
-    let sliced_part = |part: &[ArraySliceAxis], atom: AtomId, starts: &[usize], slice: AtomId| {
-        let (extents, slice_extents) = (extents(atom)?, extents(slice)?);
-        let mut axes = (0..extents.len()).filter(|&axis| extents[axis] != 1);
-        let part = part.iter().map(|axis| match axis.size() {
-            1 => Some(*axis),
-            size => {
-                let position = axes.next().filter(|&position| extents[position] == size)?;
-                Some(ArraySliceAxis::new(axis.start() + starts[position], slice_extents[position], 1))
-            }
-        });
-        let part = part.collect::<Option<Vec<_>>>()?;
-        axes.next().is_none().then_some(part)
-    };
-
-    // Each of these atoms is the sum of the contents and a value that does not depend on them, for a part of the
-    // window. An instruction can use them only to compute another such sum.
-    let mut sums = BTreeMap::from([(contents, window.clone())]);
-    for instruction in region.instructions() {
-        let inputs = instruction.inputs();
-        let uses = (0..inputs.len()).filter(|&input| sums.contains_key(&inputs[input])).collect::<Vec<_>>();
-        let part = |input: usize| &sums[&inputs[input]];
-
-        let (output, part) = match (instruction.operation(), &uses[..]) {
-            (_, []) => continue,
-            (ArrayIrOperation::Array(ArrayOperation::Add(_) | ArrayOperation::Reshape(_)), &[input]) => {
-                (0, part(input).clone())
-            }
-            (ArrayIrOperation::Array(ArrayOperation::Slice(slice)), [0])
-                if slice.strides().iter().all(|&stride| stride == 1)
-                    && let Some(part) =
-                        sliced_part(part(0), inputs[0], slice.start_indices(), instruction.outputs()[0]) =>
-            {
-                (0, part)
-            }
-            (ArrayIrOperation::Array(ArrayOperation::UpdateSlice(update)), [0, 1])
-                if sliced_part(part(0), inputs[0], update.start_indices(), inputs[1]).as_ref() == Some(part(1)) =>
-            {
-                (0, part(0).clone())
-            }
-            (ArrayIrOperation::Array(ArrayOperation::UpdateSlice(_)), uses)
-                if extents(inputs[0]) == extents(inputs[1]) =>
-            {
-                // An update of a whole array replaces all of its elements.
-                if uses == [0] {
-                    continue;
-                }
-                (0, part(1).clone())
-            }
-            (ArrayIrOperation::Array(ArrayOperation::Select(_)), uses)
-                if window_masks.get(&inputs[0]) == Some(part(uses[0])) =>
-            {
-                // The window mask of a part selects all of its elements that matter.
-                if uses == [2] {
-                    continue;
-                }
-                (0, part(1).clone())
-            }
-            (ArrayIrOperation::Condition(_), &[position]) if position > 0 => {
-                // All steps but the first one compare in the same way with zero. They can take any branch if the
-                // predicate is not such a comparison.
-                let value = |atom: AtomId| match &*r#type(atom) {
-                    _ if Some(atom) == step => Some(1),
-                    ArrayIrType::Dimension(r#type) => r#type.extent().filter(|&extent| extent == 0),
-                    _ => None,
-                };
-                let predicate = region.instructions().iter().find(|producer| producer.outputs().contains(&inputs[0]));
-                let mut branches = instruction.regions();
-                if let Some(predicate) = predicate
-                    && let ArrayIrOperation::Compare(comparison) = predicate.operation()
-                    && let Some(left) = value(predicate.inputs()[0])
-                    && let Some(right) = value(predicate.inputs()[1])
-                {
-                    let [left, right] = [DimensionValue::constant(left)?, DimensionValue::constant(right)?];
-                    let is_true: Array = left.compare(&right, comparison.direction())?;
-                    let taken = usize::from(is_true != Array::scalar(true)?);
-                    branches = &branches[taken..=taken];
-                }
-
-                let mut outputs = BTreeSet::new();
-                for &branch in branches {
-                    let branch = region.with_id(branch)?;
-                    outputs.insert(accumulated_output(
-                        branch,
-                        branch.input_ids()[position - 1],
-                        None,
-                        &BTreeMap::new(),
-                    )?);
-                }
-
-                let (Some(Some(output)), 1) = (outputs.first(), outputs.len()) else { return Ok(None) };
-                (*output, part(position).clone())
-            }
-            _ => return Ok(None),
-        };
-
-        sums.insert(instruction.outputs()[output], part);
-    }
-
-    let outputs = region.output_ids().iter().enumerate();
-    let mut outputs = outputs.filter_map(|(position, output)| Some((position, sums.get(output)?)));
-    match (outputs.next(), outputs.next()) {
-        (Some((position, part)), None) if *part == window => Ok(Some(position)),
-        _ => Ok(None),
-    }
-}
-
-/// Returns the positions of the read-only parameters of `call`, which are its inputs, and those of all other
-/// parameters, which are its outputs.
-pub(crate) fn parameter_positions(call: &KernelCallOperation) -> (Vec<usize>, Vec<usize>) {
-    (0..call.parameters().len())
-        .partition(|&index| call.parameters()[index].access() == KernelParameterAccess::ReadOnly)
-}
-
-/// Returns the parameters of `definition` that `reference`, which may belong to a nested region, can refer to.
-fn referenced_parameters<Extension: KernelExtension>(
-    definition: &KernelDefinition<Extension>,
-    reference: ValueId,
-) -> Vec<usize> {
-    let analysis = definition.references().analysis().analysis();
-    let mut parameters = Vec::new();
-    let mut roots = analysis.root_of(reference).into_iter().collect::<Vec<_>>();
-    while let Some(root) = roots.pop() {
-        match root {
-            ReferenceRoot::RegionInput { region, input_index } if region == definition.body().entry() => {
-                parameters.push(input_index);
-            }
-            // A region can be attached several times, with different references each time.
-            ReferenceRoot::RegionInput { .. } => {
-                let bindings = analysis.region_input_bindings().iter();
-                let bindings = bindings.filter(|binding| analysis.root_of(binding.input()) == Some(root));
-                roots.extend(bindings.map(|binding| binding.root()));
-            }
-            ReferenceRoot::Allocation { .. } | ReferenceRoot::Constant { .. } => {}
-        }
-    }
-    parameters
 }
 
 /// Returns the windows that hold the tiles which the body loads from the read-only parameter at `index`, or no window
@@ -924,235 +817,6 @@ fn load_window<Extension: KernelExtension>(
     Ok(BlockMapping::new(program, block_shape, load.boundary_policy()).map_err(KernelError::from)?)
 }
 
-/// Loads the tile that `mapping` selects at the grid point with the given `coordinates` from a `reference` to the whole
-/// array. Elements outside of the array are zeros.
-fn load_tile<Extension: KernelExtension>(
-    builder: &mut KernelBuilder<Extension>,
-    reference: AtomId,
-    mapping: &BlockMapping,
-    coordinates: &[AtomId],
-) -> Result<AtomId, ProgramError> {
-    let starts = mapping.program().map_operations(|operation| Ok(KernelOperation::Portable(operation.clone())))?;
-    let starts = builder.splice_program(&starts, coordinates)?;
-    let reference_type = builder.atoms()[reference.index()].r#type().into_owned();
-    let ArrayIrType::Reference(reference_type) = reference_type else { unreachable!() };
-    let zero = ArrayOperation::Zero(ZeroOperation::new(reference_type.referent().scalar_like()?));
-    let zero = builder.add_instruction(zero, vec![], vec![], None)?[0];
-    let inputs = [&[reference], &starts[..], &[zero]].concat();
-    let input_types = inputs.iter().map(|input| builder.atoms()[input.index()].r#type().into_owned());
-    let input_types = input_types.collect::<Vec<_>>();
-    let load = TileLoadOperation::new(mapping.block_shape().to_vec(), mapping.boundary_policy())?;
-    let load = load.with_input_types(&input_types)?;
-    Ok(builder.add_instruction(load, vec![], inputs, None)?[0])
-}
-
-/// Returns the terms whose sum is `output`, in the order in which `region` computes them. A sum has the terms of both
-/// sides, and an update of zeros has the terms of the update. The kernel stores each term to the part of the window
-/// that it fills. Terms that all fill the whole window remain a single block.
-///
-/// # Parameters
-///
-///   - `region`: Entry region of a program over values.
-///   - `output`: Output of `region`.
-///   - `parameter`: Parameter to which the kernel stores the output.
-///   - `leading_axes`: Transforms that remove the additional leading axes of `parameter`.
-///   - `has_contents`: Whether the kernel adds the output to the contents of the window.
-fn output_blocks<Extension: KernelExtension>(
-    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-    output: AtomId,
-    parameter: &KernelParameter,
-    leading_axes: &[ArrayReferenceTransform],
-    has_contents: bool,
-) -> Result<Vec<OutputBlock>, ProgramError> {
-    let instructions = region.instructions();
-    let mut producers = BTreeMap::new();
-    let mut use_counts = vec![0; region.atoms().len()];
-    for (position, instruction) in instructions.iter().enumerate() {
-        producers.extend(instruction.outputs().iter().map(|&output| (output, position)));
-        instruction.inputs().iter().for_each(|input| use_counts[input.index()] += 1);
-    }
-
-    region.output_ids().iter().for_each(|output| use_counts[output.index()] += 1);
-
-    let shape = |atom: AtomId| match &*region.atoms()[atom.index()].r#type() {
-        ArrayIrType::Array(r#type) => r#type.static_shape(),
-        _ => None,
-    };
-
-    // Each of these values is the sum of others that fill only a part of it. A value with another use is needed as a
-    // whole anyway.
-    let mut zeros = BTreeSet::new();
-    let mut sums = BTreeMap::new();
-    for instruction in instructions {
-        let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = instruction.operation() else { continue };
-        let (inputs, output) = (instruction.inputs(), instruction.outputs()[0]);
-        if matches!(operation, ArrayOperation::Zero(_)) {
-            zeros.insert(output);
-        }
-        if use_counts[output.index()] != 1 {
-            continue;
-        }
-
-        let mut path = ArrayReferenceTransformPath::root();
-        let terms = match operation {
-            ArrayOperation::Add(_) if inputs.iter().any(|input| sums.contains_key(input)) => inputs,
-            ArrayOperation::UpdateSlice(update)
-                if zeros.contains(&inputs[0])
-                    && let Some(extents) = shape(inputs[1]) =>
-            {
-                let axes = update.start_indices().iter().zip(extents.dimensions());
-                let axes = axes.map(|(&start, &extent)| ArraySliceAxis::new(start, extent, 1)).collect();
-                path.push_transform(ArrayReferenceTransform::Slice { axes });
-                &inputs[1..2]
-            }
-            ArrayOperation::DynamicUpdateSlice(update)
-                if zeros.contains(&inputs[0])
-                    && update.allows_negative_indices()
-                    && let (Some(extents), Some(update_extents)) = (shape(inputs[0]), shape(inputs[1])) =>
-            {
-                // References support dynamic indices but no dynamic slices.
-                let (extents, update_extents) = (extents.dimensions(), update_extents.dimensions());
-                let axes = (0..extents.len()).rev().filter(|&axis| extents[axis] != update_extents[axis]);
-                if axes.clone().any(|axis| update_extents[axis] != 1) {
-                    continue;
-                }
-                for axis in axes {
-                    let index = ArrayReferenceTransformIndex::Dynamic;
-                    let binding = ValueId::new(region.id(), inputs[2 + axis]);
-                    path.push_bound_transform(ArrayReferenceTransform::Index { axis, index }, vec![binding]);
-                }
-                &inputs[1..2]
-            }
-            _ => continue,
-        };
-
-        sums.insert(output, (terms, path));
-    }
-
-    let window_type = parameter.referent_type();
-    let mut blocks = Vec::new();
-    let mut terms = vec![(output, ArrayReferenceTransformPath::from_transforms(leading_axes, &[])?)];
-    while let Some((value, mut path)) = terms.pop() {
-        // A value for a dynamic index still has the axes that the index removes, so it cannot be split.
-        if let Some((values, suffix)) = sums.get(&value)
-            && path.root_slice_axes(window_type).is_some()
-        {
-            path.append(suffix.clone());
-            terms.extend(values.iter().rev().map(|&value| (value, path.clone())));
-            continue;
-        }
-
-        let indices = path.bound_transforms().iter().flat_map(|transform| transform.bindings());
-        let atoms = indices.map(|index| index.atom()).chain([value]);
-        let position = atoms.filter_map(|atom| producers.get(&atom)).max().map_or(0, |position| position + 1);
-        blocks.push(OutputBlock { value, path, position, needs_zeros: false, is_added: has_contents });
-    }
-
-    // Kernels with a single block run faster if all computations are in front of the first store. With several blocks,
-    // it is faster to store each of them as soon as it is known.
-    blocks.sort_by_key(|block| block.position);
-    if let [block] = &mut blocks[..] {
-        block.position = instructions.len();
-    }
-
-    // A block that shares elements with an earlier one is added to it. All of its elements must have a value before
-    // that, and so must the whole window at the end.
-    let mut has_overlaps = false;
-    for index in 1..blocks.len() {
-        let (earlier, later) = blocks.split_at_mut(index);
-        let is_disjoint = |other: &OutputBlock| {
-            other.path.overlap(&later[0].path, &parameter.body_type()) == ReferenceViewOverlap::Disjoint
-        };
-        if !earlier.iter().all(is_disjoint) {
-            later[0].is_added = true;
-            has_overlaps = true;
-        }
-    }
-    let element_count = |path: &ArrayReferenceTransformPath| {
-        let axes = path.root_slice_axes(window_type);
-        axes.map_or(0, |axes| axes.iter().map(|axis| axis.size()).product::<usize>())
-    };
-    let window_size = element_count(&ArrayReferenceTransformPath::root());
-    let total_size = blocks.iter().map(|block| element_count(&block.path)).sum::<usize>();
-    let is_covered = !has_overlaps && total_size == window_size || element_count(&blocks[0].path) == window_size;
-    blocks[0].needs_zeros = !has_contents && !is_covered;
-
-    Ok(blocks)
-}
-
-/// Stores `block` to its part of the window of `reference`, which belongs to `parameter`. The `atoms` map the program
-/// over values to `builder`.
-fn store_block<Extension: KernelExtension>(
-    builder: &mut KernelBuilder<Extension>,
-    parameter: &KernelParameter,
-    reference: AtomId,
-    block: &OutputBlock,
-    atoms: &BTreeMap<AtomId, AtomId>,
-) -> Result<(), ProgramError> {
-    let transforms = block.path.transforms().cloned().collect::<Vec<_>>();
-    let bindings = block.path.bound_transforms().iter().flat_map(|transform| transform.bindings());
-    let bindings = bindings.map(|binding| atoms[&binding.atom()]).collect::<Vec<_>>();
-
-    let mut value = atoms[&block.value];
-    let value_type = builder.atoms()[value.index()].r#type().into_owned();
-    let shape = <&ArrayType>::try_from(&value_type)?.shape().clone();
-    let part_type = block.path.output_type(parameter.referent_type())?;
-    if shape != *part_type.shape() {
-        let reshape = ArrayOperation::Reshape(ReshapeOperation::new(shape, part_type.shape().clone()));
-        value = builder.add_instruction(reshape, vec![], vec![value], None)?[0];
-    }
-
-    if block.is_added {
-        let read = ReferenceReadOperation::new().with_transforms(transforms.clone());
-        let contents = builder.add_instruction(read, vec![], [&[reference], &bindings[..]].concat(), None)?[0];
-        let add = ArrayOperation::Add(AddOperation::new());
-        value = builder.add_instruction(add, vec![], vec![contents, value], None)?[0];
-    }
-
-    let write = ReferenceWriteOperation::new().with_transforms(transforms);
-    builder.add_instruction(write, vec![], [&[reference, value], &bindings[..]].concat(), None)?;
-
-    Ok(())
-}
-
-/// Stores zeros to the window of `reference`, which `transforms` select. If `step` is the coordinate of a carry axis,
-/// then only the first step does this, and the later steps find the results of the steps before them there.
-fn store_zeros<Extension: KernelExtension>(
-    builder: &mut KernelBuilder<Extension>,
-    reference: AtomId,
-    step: Option<AtomId>,
-    transforms: &[ArrayReferenceTransform],
-) -> Result<(), ProgramError> {
-    let reference_type = builder.atoms()[reference.index()].r#type().into_owned();
-    let read = ReferenceReadOperation::<ArrayType, ArrayIrType, _>::new().with_transforms(transforms.to_vec());
-    let window_type = read.infer_output_types(std::slice::from_ref(&reference_type), &[])?.remove(0);
-    let zeros = ZeroOperation::new(<&ArrayType>::try_from(&window_type)?.clone());
-    let store = |builder: &mut KernelBuilder<Extension>, reference: AtomId| {
-        let zeros = builder.add_instruction(ArrayOperation::Zero(zeros), vec![], vec![], None)?[0];
-        let write = ReferenceWriteOperation::new().with_transforms(transforms.to_vec());
-        builder.add_instruction(write, vec![], vec![reference, zeros], None).map(drop)
-    };
-    let Some(step) = step else { return store(builder, reference) };
-
-    let mut first = KernelBuilder::new();
-    let window = first.add_input(reference_type.clone());
-    store(&mut first, window)?;
-    let first: ValueProgram<KernelOperation<Extension>> = first.build(vec![], vec![Placeholder], vec![])?;
-
-    let mut skip = KernelBuilder::new();
-    skip.add_input(reference_type);
-    let skip: ValueProgram<KernelOperation<Extension>> = skip.build(vec![], vec![Placeholder], vec![])?;
-
-    let first_step = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(0)?));
-    let is_first = ArrayIrOperation::Compare(CompareOperation::new(ComparisonDirection::Equal));
-    let is_first = builder.add_instruction(is_first, vec![], vec![step, first_step], None)?[0];
-    let regions = vec![builder.import_program(first), builder.import_program(skip)];
-    let condition = ArrayIrOperation::Condition(ConditionOperation::new());
-    builder.add_instruction(condition, regions, vec![is_first, reference], None)?;
-
-    Ok(())
-}
-
 /// Returns the body of `definition` with every load in `tiles` and every masked load and store expressed as a read, a
 /// write and selections. The result takes the inputs of the body of `call`. A read of a window that is partly outside
 /// of its array stands for a block with zeros there, except that the contents of an output window are unspecified
@@ -1178,11 +842,13 @@ fn unmasked_body<Extension: KernelExtension>(
     let body = definition.body().entry_region_ref();
     let mut additional_inputs = body.input_ids().len()..;
     let mut positions = Vec::with_capacity(call.body_input_types().len());
+
     for (window, source) in sources.iter().enumerate() {
         let is_first = !sources[..window].contains(source);
         positions.push(if is_first { *source } else { additional_inputs.next().unwrap() });
     }
     positions.extend(definition.operation().parameters().len()..body.input_ids().len());
+
     let mut input_types = positions.iter().zip(call.body_input_types()).collect::<Vec<_>>();
     input_types.sort_by_key(|(position, _)| **position);
     let input_types = input_types.into_iter().map(|(_, r#type)| r#type).collect();
@@ -1194,8 +860,10 @@ fn unmasked_body<Extension: KernelExtension>(
             }
             _ => return Ok(None),
         };
+
         let mut parameters =
             parameters.into_iter().map(|index| &definition.operation().parameters()[index]).collect::<Vec<_>>();
+
         let (reference, transforms, mask, other, bindings) = match instruction.operation() {
             KernelOperation::TileLoad(load) if region == body.id() => {
                 let Some((window, transforms)) = tiles.get(&instruction.outputs()[0]) else { return Ok(None) };
@@ -1308,6 +976,7 @@ fn split_loads<Extension: KernelExtension>(
             matches!(operation, KernelOperation::Portable(_))
                 && !operation.effects().declares(EffectClass::OrderedAssertion)
         };
+
         let needs_move = !is_pure(instruction.operation())
             || instruction.regions().iter().any(|&region| {
                 let region = body.region_ref(region).unwrap();
@@ -1359,6 +1028,360 @@ fn split_loads<Extension: KernelExtension>(
     })?;
 
     Ok((loads, values))
+}
+
+/// Returns the position of the output of `region` that is the sum of `contents` and a value that does not depend
+/// on them, or [`None`] if there is no such output or if anything else in `region` may depend on `contents`. The
+/// `contents` are those of an output window when any step but the first one of a carry axis starts. Elements outside
+/// of the array do not matter because a kernel never publishes them.
+///
+/// Besides additions, conditions and subtractions from the contents, this accepts operations that come from masked
+/// loads and from reads and writes of views. A sum over a part of the window must replace the elements that it was
+/// read from.
+///
+/// # Parameters
+///
+///   - `region`: Region that contains all uses of `contents`.
+///   - `contents`: Input of `region`.
+///   - `window_masks`: Inputs of `region` that hold a mask of the output, along with the part of the window that each
+///     of them belongs to.
+fn accumulated_output(
+    region: RegionRef<'_, ArrayIrValue<Array>, ArrayIrOperation<Array>>,
+    contents: AtomId,
+    window_masks: &BTreeMap<AtomId, Vec<ArraySliceAxis>>,
+) -> Result<Option<usize>, ProgramError> {
+    let r#type = |atom: AtomId| region.atoms()[atom.index()].r#type();
+    let extents = |atom: AtomId| match &*r#type(atom) {
+        ArrayIrType::Array(r#type) => r#type.static_shape().map(|shape| shape.dimensions().to_vec()),
+        _ => None,
+    };
+    let Some(window_extents) = extents(contents) else { return Ok(None) };
+    let window = window_extents.iter().map(|&extent| ArraySliceAxis::new(0, extent, 1)).collect::<Vec<_>>();
+
+    // Returns the part of the window that a slice of `atom` selects, where `atom` holds the elements of `part`. Views
+    // can add or remove axes of extent 1.
+    let sliced_part = |part: &[ArraySliceAxis], atom: AtomId, starts: &[usize], slice: AtomId| {
+        let (extents, slice_extents) = (extents(atom)?, extents(slice)?);
+        let mut axes = (0..extents.len()).filter(|&axis| extents[axis] != 1);
+        let part = part.iter().map(|axis| match axis.size() {
+            1 => Some(*axis),
+            size => {
+                let position = axes.next().filter(|&position| extents[position] == size)?;
+                Some(ArraySliceAxis::new(axis.start() + starts[position], slice_extents[position], 1))
+            }
+        });
+        let part = part.collect::<Option<Vec<_>>>()?;
+        axes.next().is_none().then_some(part)
+    };
+
+    // Each of these atoms is the sum of the contents and a value that does not depend on them, for a part of the
+    // window. An instruction can use them only to compute another such sum.
+    let mut sums = BTreeMap::from([(contents, window.clone())]);
+    for instruction in region.instructions() {
+        let inputs = instruction.inputs();
+        let uses = (0..inputs.len()).filter(|&input| sums.contains_key(&inputs[input])).collect::<Vec<_>>();
+        let part = |input: usize| &sums[&inputs[input]];
+
+        let (output, part) = match (instruction.operation(), &uses[..]) {
+            (_, []) => continue,
+            (ArrayIrOperation::Array(ArrayOperation::Add(_) | ArrayOperation::Reshape(_)), &[input]) => {
+                (0, part(input).clone())
+            }
+            (ArrayIrOperation::Array(ArrayOperation::Sub(_)), [0]) => (0, part(0).clone()),
+            (ArrayIrOperation::Array(ArrayOperation::Slice(slice)), [0])
+                if slice.strides().iter().all(|&stride| stride == 1)
+                    && let Some(part) =
+                        sliced_part(part(0), inputs[0], slice.start_indices(), instruction.outputs()[0]) =>
+            {
+                (0, part)
+            }
+            (ArrayIrOperation::Array(ArrayOperation::UpdateSlice(update)), [0, 1])
+                if sliced_part(part(0), inputs[0], update.start_indices(), inputs[1]).as_ref() == Some(part(1)) =>
+            {
+                (0, part(0).clone())
+            }
+            (ArrayIrOperation::Array(ArrayOperation::UpdateSlice(_)), uses)
+                if extents(inputs[0]) == extents(inputs[1]) =>
+            {
+                // An update of a whole array replaces all of its elements.
+                if uses == [0] {
+                    continue;
+                }
+                (0, part(1).clone())
+            }
+            (ArrayIrOperation::Array(ArrayOperation::Select(_)), uses)
+                if window_masks.get(&inputs[0]) == Some(part(uses[0])) =>
+            {
+                // The window mask of a part selects all of its elements that matter.
+                if uses == [2] {
+                    continue;
+                }
+                (0, part(1).clone())
+            }
+            (ArrayIrOperation::Condition(_), &[position]) if position > 0 => {
+                // Later steps can take any branch of a condition that partial evaluation does not decide.
+                let mut outputs = BTreeSet::new();
+                for &branch in instruction.regions() {
+                    let branch = region.with_id(branch)?;
+                    outputs.insert(accumulated_output(branch, branch.input_ids()[position - 1], &BTreeMap::new())?);
+                }
+
+                let (Some(Some(output)), 1) = (outputs.first(), outputs.len()) else { return Ok(None) };
+                (*output, part(position).clone())
+            }
+            _ => return Ok(None),
+        };
+
+        sums.insert(instruction.outputs()[output], part);
+    }
+
+    let outputs = region.output_ids().iter().enumerate();
+    let mut outputs = outputs.filter_map(|(position, output)| Some((position, sums.get(output)?)));
+    match (outputs.next(), outputs.next()) {
+        (Some((position, part)), None) if *part == window => Ok(Some(position)),
+        _ => Ok(None),
+    }
+}
+
+/// Loads the tile that `mapping` selects at the grid point with the given `coordinates` from a `reference` to the whole
+/// array. Elements outside of the array are zeros.
+fn load_tile<Extension: KernelExtension>(
+    builder: &mut KernelBuilder<Extension>,
+    reference: AtomId,
+    mapping: &BlockMapping,
+    coordinates: &[AtomId],
+) -> Result<AtomId, ProgramError> {
+    let starts = mapping.program().map_operations(|operation| Ok(KernelOperation::Portable(operation.clone())))?;
+    let starts = builder.splice_program(&starts, coordinates)?;
+    let reference_type = builder.atoms()[reference.index()].r#type().into_owned();
+    let ArrayIrType::Reference(reference_type) = reference_type else { unreachable!() };
+    let zero = ArrayOperation::Zero(ZeroOperation::new(reference_type.referent().scalar_like()?));
+    let zero = builder.add_instruction(zero, vec![], vec![], None)?[0];
+    let inputs = [&[reference], &starts[..], &[zero]].concat();
+    let input_types = inputs.iter().map(|input| builder.atoms()[input.index()].r#type().into_owned());
+    let input_types = input_types.collect::<Vec<_>>();
+    let load = TileLoadOperation::new(mapping.block_shape().to_vec(), mapping.boundary_policy())?;
+    let load = load.with_input_types(&input_types)?;
+    Ok(builder.add_instruction(load, vec![], inputs, None)?[0])
+}
+
+/// Returns the terms whose sum is `output`, in the order in which `region` computes them. A sum has the terms of both
+/// sides, and an update of zeros has the terms of the update. The kernel stores each term to the part of the window
+/// that it fills. Terms that all fill the whole window remain a single block.
+///
+/// # Parameters
+///
+///   - `region`: Entry region of a program over values.
+///   - `output`: Output of `region`.
+///   - `parameter`: Parameter to which the kernel stores the output.
+///   - `leading_axes`: Transforms that remove the additional leading axes of `parameter`.
+///   - `has_contents`: Whether the kernel adds the output to the contents of the window.
+fn output_blocks<Extension: KernelExtension>(
+    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    output: AtomId,
+    parameter: &KernelParameter,
+    leading_axes: &[ArrayReferenceTransform],
+    has_contents: bool,
+) -> Result<Vec<OutputBlock>, ProgramError> {
+    let instructions = region.instructions();
+    let mut producers = BTreeMap::new();
+    let mut use_counts = vec![0; region.atoms().len()];
+    for (position, instruction) in instructions.iter().enumerate() {
+        producers.extend(instruction.outputs().iter().map(|&output| (output, position)));
+        instruction.inputs().iter().for_each(|input| use_counts[input.index()] += 1);
+    }
+
+    region.output_ids().iter().for_each(|output| use_counts[output.index()] += 1);
+
+    let shape = |atom: AtomId| match &*region.atoms()[atom.index()].r#type() {
+        ArrayIrType::Array(r#type) => r#type.static_shape(),
+        _ => None,
+    };
+
+    // Each of these values is the sum of others that fill only a part of it. A value with another use is needed as a
+    // whole anyway.
+    let mut zeros = BTreeSet::new();
+    let mut sums = BTreeMap::new();
+    for instruction in instructions {
+        let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = instruction.operation() else { continue };
+        let (inputs, output) = (instruction.inputs(), instruction.outputs()[0]);
+        if matches!(operation, ArrayOperation::Zero(_)) {
+            zeros.insert(output);
+        }
+        if use_counts[output.index()] != 1 {
+            continue;
+        }
+
+        let mut path = ArrayReferenceTransformPath::root();
+        let terms = match operation {
+            ArrayOperation::Add(_) | ArrayOperation::Reshape(_)
+                if inputs.iter().any(|input| sums.contains_key(input)) =>
+            {
+                inputs
+            }
+            ArrayOperation::UpdateSlice(update)
+                if zeros.contains(&inputs[0])
+                    && let Some(extents) = shape(inputs[1]) =>
+            {
+                let axes = update.start_indices().iter().zip(extents.dimensions());
+                let axes = axes.map(|(&start, &extent)| ArraySliceAxis::new(start, extent, 1)).collect();
+                path.push_transform(ArrayReferenceTransform::Slice { axes });
+                &inputs[1..2]
+            }
+            ArrayOperation::DynamicUpdateSlice(update)
+                if zeros.contains(&inputs[0])
+                    && update.allows_negative_indices()
+                    && let (Some(extents), Some(update_extents)) = (shape(inputs[0]), shape(inputs[1])) =>
+            {
+                // References support dynamic indices but no dynamic slices.
+                let (extents, update_extents) = (extents.dimensions(), update_extents.dimensions());
+                let axes = (0..extents.len()).rev().filter(|&axis| extents[axis] != update_extents[axis]);
+                if axes.clone().any(|axis| update_extents[axis] != 1) {
+                    continue;
+                }
+                for axis in axes {
+                    let index = ArrayReferenceTransformIndex::Dynamic;
+                    let binding = ValueId::new(region.id(), inputs[2 + axis]);
+                    path.push_bound_transform(ArrayReferenceTransform::Index { axis, index }, vec![binding]);
+                }
+                &inputs[1..2]
+            }
+            _ => continue,
+        };
+
+        sums.insert(output, (terms, path));
+    }
+
+    let window_type = parameter.referent_type();
+    let mut blocks = Vec::new();
+    let mut terms = vec![(output, ArrayReferenceTransformPath::from_transforms(leading_axes, &[])?)];
+    while let Some((value, mut path)) = terms.pop() {
+        if let Some((values, suffix)) = sums.get(&value) {
+            // A reshape can remove axes of extent 1 (e.g., that of a selected row), so remove them from the part too.
+            let extents = shape(value).unwrap().dimensions().to_vec();
+            let mut part = path.output_type(window_type)?.static_shape().unwrap().dimensions().to_vec();
+            while part.len() > extents.len()
+                && let Some(axis) = (0..part.len()).find(|&axis| part[axis] == 1 && extents.get(axis) != Some(&1))
+            {
+                let index = ArrayReferenceTransformIndex::Static(0);
+                path.push_transform(ArrayReferenceTransform::Index { axis, index });
+                part.remove(axis);
+            }
+
+            // A value for a dynamic index still has the axis that the index removes until a reshape removes it.
+            let is_reshape = values.len() == 1 && suffix.transforms().next().is_none();
+            if is_reshape || part == extents {
+                path.append(suffix.clone());
+                terms.extend(values.iter().rev().map(|&value| (value, path.clone())));
+                continue;
+            }
+        }
+
+        let indices = path.bound_transforms().iter().flat_map(|transform| transform.bindings());
+        let atoms = indices.map(|index| index.atom()).chain([value]);
+        let position = atoms.filter_map(|atom| producers.get(&atom)).max().map_or(0, |position| position + 1);
+        blocks.push(OutputBlock { value, path, position, needs_zeros: false, is_added: has_contents });
+    }
+
+    // Kernels with a single block run faster if all computations are in front of the first store. With several blocks,
+    // it is faster to store each of them as soon as it is known.
+    blocks.sort_by_key(|block| block.position);
+    if let [block] = &mut blocks[..] {
+        block.position = instructions.len();
+    }
+
+    // A block that shares elements with an earlier one is added to it. All of its elements must have a value before
+    // that, and so must the whole window at the end.
+    let root_type = parameter.body_type();
+    for index in 1..blocks.len() {
+        let (earlier, later) = blocks.split_at_mut(index);
+        let overlap = |other: &OutputBlock| other.path.overlap(&later[0].path, &root_type);
+        later[0].is_added |= earlier.iter().any(|other| overlap(other) != ReferenceViewOverlap::Disjoint);
+    }
+
+    let size = |path: &ArrayReferenceTransformPath| {
+        let axes = path.root_slice_axes(window_type);
+        axes.map_or(0, |axes| axes.iter().map(|axis| axis.size()).product::<usize>())
+    };
+    let window_size = size(&ArrayReferenceTransformPath::root());
+    let is_partition = blocks.iter().all(|block| !block.is_added)
+        && blocks.iter().map(|block| size(&block.path)).sum::<usize>() == window_size;
+    blocks[0].needs_zeros = !has_contents && !is_partition && size(&blocks[0].path) != window_size;
+
+    Ok(blocks)
+}
+
+/// Stores `block` to its part of the window of `reference`, which belongs to `parameter`. The `atoms` map the program
+/// over values to `builder`.
+fn store_block<Extension: KernelExtension>(
+    builder: &mut KernelBuilder<Extension>,
+    parameter: &KernelParameter,
+    reference: AtomId,
+    block: &OutputBlock,
+    atoms: &BTreeMap<AtomId, AtomId>,
+) -> Result<(), ProgramError> {
+    let transforms = block.path.transforms().cloned().collect::<Vec<_>>();
+    let bindings = block.path.bound_transforms().iter().flat_map(|transform| transform.bindings());
+    let bindings = bindings.map(|binding| atoms[&binding.atom()]).collect::<Vec<_>>();
+
+    let mut value = atoms[&block.value];
+    let value_type = builder.atoms()[value.index()].r#type().into_owned();
+    let shape = <&ArrayType>::try_from(&value_type)?.shape().clone();
+    let part_type = block.path.output_type(parameter.referent_type())?;
+    if shape != *part_type.shape() {
+        let reshape = ArrayOperation::Reshape(ReshapeOperation::new(shape, part_type.shape().clone()));
+        value = builder.add_instruction(reshape, vec![], vec![value], None)?[0];
+    }
+
+    if block.is_added {
+        let read = ReferenceReadOperation::new().with_transforms(transforms.clone());
+        let contents = builder.add_instruction(read, vec![], [&[reference], &bindings[..]].concat(), None)?[0];
+        let add = ArrayOperation::Add(AddOperation::new());
+        value = builder.add_instruction(add, vec![], vec![contents, value], None)?[0];
+    }
+
+    let write = ReferenceWriteOperation::new().with_transforms(transforms);
+    builder.add_instruction(write, vec![], [&[reference, value], &bindings[..]].concat(), None)?;
+
+    Ok(())
+}
+
+/// Stores zeros to the window of `reference`, which `transforms` select. If `step` is the coordinate of a carry axis,
+/// then only the first step does this, and the later steps find the results of the steps before them there.
+fn store_zeros<Extension: KernelExtension>(
+    builder: &mut KernelBuilder<Extension>,
+    reference: AtomId,
+    step: Option<AtomId>,
+    transforms: &[ArrayReferenceTransform],
+) -> Result<(), ProgramError> {
+    let reference_type = builder.atoms()[reference.index()].r#type().into_owned();
+    let read = ReferenceReadOperation::<ArrayType, ArrayIrType, _>::new().with_transforms(transforms.to_vec());
+    let window_type = read.infer_output_types(std::slice::from_ref(&reference_type), &[])?.remove(0);
+    let zeros = ZeroOperation::new(<&ArrayType>::try_from(&window_type)?.clone());
+    let store = |builder: &mut KernelBuilder<Extension>, reference: AtomId| {
+        let zeros = builder.add_instruction(ArrayOperation::Zero(zeros), vec![], vec![], None)?[0];
+        let write = ReferenceWriteOperation::new().with_transforms(transforms.to_vec());
+        builder.add_instruction(write, vec![], vec![reference, zeros], None).map(drop)
+    };
+    let Some(step) = step else { return store(builder, reference) };
+
+    let mut first = KernelBuilder::new();
+    let window = first.add_input(reference_type.clone());
+    store(&mut first, window)?;
+    let first: ValueProgram<KernelOperation<Extension>> = first.build(vec![], vec![Placeholder], vec![])?;
+
+    let mut skip = KernelBuilder::new();
+    skip.add_input(reference_type);
+    let skip: ValueProgram<KernelOperation<Extension>> = skip.build(vec![], vec![Placeholder], vec![])?;
+
+    let first_step = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(0)?));
+    let is_first = ArrayIrOperation::Compare(CompareOperation::new(ComparisonDirection::Equal));
+    let is_first = builder.add_instruction(is_first, vec![], vec![step, first_step], None)?[0];
+    let regions = vec![builder.import_program(first), builder.import_program(skip)];
+    let condition = ArrayIrOperation::Condition(ConditionOperation::new());
+    builder.add_instruction(condition, regions, vec![is_first, reference], None)?;
+
+    Ok(())
 }
 
 /// Replaces the reads of windows that may extend past their arrays with masked loads that give zeros there. This is the
@@ -1492,21 +1515,21 @@ pub(crate) fn stage<Extension: KernelExtension, P: Into<KernelOperation<Extensio
 /// instruction, `replace` takes the region that contains it, the instruction and the atoms that take the place of its
 /// inputs. It either returns [`None`] to keep the instruction or stages other instructions and returns the atoms that
 /// take the place of its outputs.
-pub(crate) fn rewrite_region<Extension: KernelExtension, F>(
-    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+pub(crate) fn rewrite_region<O: Operation<Type = ArrayIrType>, F>(
+    region: RegionRef<'_, ArrayIrValue<Array>, O>,
     input_types: Vec<ArrayIrType>,
     replace: &mut F,
-) -> Result<ValueProgram<KernelOperation<Extension>>, ProgramError>
+) -> Result<ValueProgram<O>, ProgramError>
 where
     F: FnMut(
-        &mut KernelBuilder<Extension>,
+        &mut ProgramBuilder<ArrayIrValue<Array>, O>,
         RegionId,
-        &Instruction<KernelOperation<Extension>>,
+        &Instruction<O>,
         &[AtomId],
     ) -> Result<Option<Vec<AtomId>>, ProgramError>,
 {
     // The two closures never run concurrently, but both add to the builder.
-    let builder = RefCell::new(KernelBuilder::new());
+    let builder = RefCell::new(ProgramBuilder::new());
     let inputs = input_types.into_iter().map(|r#type| builder.borrow_mut().add_input(r#type)).collect::<Vec<_>>();
     let input_count = inputs.len();
     let outputs = region.interpret_with(
@@ -1631,7 +1654,7 @@ mod tests {
             let program: ValueProgram<ArrayIrOperation<Array>> =
                 builder.build(vec![value, output], vec![Placeholder; 3], vec![Placeholder; 2]).unwrap();
             let window_masks = BTreeMap::from([(mask, vec![ArraySliceAxis::new(mask_start, 2, 1)])]);
-            accumulated_output(program.entry_region_ref(), contents, None, &window_masks).unwrap()
+            accumulated_output(program.entry_region_ref(), contents, &window_masks).unwrap()
         };
 
         assert_eq!(accumulated(1, 1, 1, 1), Some(1));
@@ -1693,25 +1716,44 @@ mod tests {
         let outputs = [&whole[..], &[total, shared, shared_total]].concat();
         let program: ValueProgram<KernelOperation> =
             builder.build(outputs, vec![Placeholder; 5], vec![Placeholder; 7]).unwrap();
-        let blocks = |output: AtomId, has_contents: bool| {
-            let blocks = output_blocks(program.entry_region_ref(), output, parameter, &[], has_contents).unwrap();
-            let blocks = blocks.into_iter().map(|block| {
-                let transforms = block.path.transforms().map(ToString::to_string).collect::<Vec<_>>().join(", ");
-                (block.value, transforms, block.position, block.needs_zeros, block.is_added)
-            });
-            blocks.collect::<Vec<_>>()
-        };
-        for output in whole.into_iter().chain([shared, shared_total]) {
-            assert_eq!(blocks(output, false), [(output, String::new(), 14, false, false)]);
+        let entry = program.entry_region_ref();
+        let blocks =
+            |output: AtomId, has_contents: bool| output_blocks(entry, output, parameter, &[], has_contents).unwrap();
+        for value in whole.into_iter().chain([shared, shared_total]) {
+            let path = ArrayReferenceTransformPath::root();
+            assert_eq!(
+                blocks(value, false),
+                [OutputBlock { value, path, position: 14, needs_zeros: false, is_added: false }],
+            );
         }
 
-        let slice = "slice(axes=[1:3, 0:3])".to_owned();
-        let row = "index(axis=0, index=dynamic)".to_owned();
-        assert_eq!(
-            blocks(total, false),
-            [(doubled_rows, slice.clone(), 8, true, false), (partial_row, row.clone(), 9, false, true)],
-        );
-        assert_eq!(blocks(total, true), [(doubled_rows, slice, 8, false, true), (partial_row, row, 9, false, true)],);
+        // Both sides start from zeros if the window has no contents, and both are added to them otherwise.
+        let axes = vec![ArraySliceAxis::new(1, 2, 1), ArraySliceAxis::new(0, 3, 1)];
+        let slice = ArrayReferenceTransformPath::from_transforms(&[ArrayReferenceTransform::Slice { axes }], &[]);
+        let row = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic };
+        let row = ArrayReferenceTransformPath::from_transforms(&[row], &[ValueId::new(entry.id(), doubled_index)]);
+        let [slice, row] = [slice.unwrap(), row.unwrap()];
+        for has_contents in [false, true] {
+            assert_eq!(
+                blocks(total, has_contents),
+                [
+                    OutputBlock {
+                        value: doubled_rows,
+                        path: slice.clone(),
+                        position: 8,
+                        needs_zeros: !has_contents,
+                        is_added: has_contents,
+                    },
+                    OutputBlock {
+                        value: partial_row,
+                        path: row.clone(),
+                        position: 9,
+                        needs_zeros: false,
+                        is_added: true,
+                    },
+                ],
+            );
+        }
     }
 
     #[test]
@@ -1731,29 +1773,57 @@ mod tests {
             y.store(x.slice([0..2]).load_or(0.0) + x.slice([2..4]).load_or(0.0));
         }
 
+        #[kernel(crate = "crate", grid(i = 4))]
+        fn overlapping(
+            #[input(data_type = F32, rank = 1, block = [4], index = [i], boundary = masked)] x: &Array,
+            #[input(data_type = I32, rank = 0)] index: &Array,
+            #[output(data_type = F32, shape = [8], block = [2], index = [i])] y: &mut Array,
+        ) {
+            let element = x.dynamic_index(0, index.load()).load_or(0.0).broadcast([2], []);
+            y.store(element + x.slice([0..2]).load_or(0.0) + x.slice([1..3]).load_or(0.0));
+        }
+
         // The last window has only two elements of the array. If the windows repeat, then the last grid point can have
         // a complete window although an earlier one does not.
-        let loads = |definition: KernelDefinition| {
+        let loads = |definition: &KernelDefinition, reference: &str| {
+            let body = definition.body().to_string();
+            let is_load = |line: &&str| line.contains("masked_load ") || line.contains("reference_read ");
+            let loads = body.lines().filter(is_load).filter(|line| line.contains(reference));
+            loads.map(|line| line.trim().to_owned()).collect::<Vec<_>>()
+        };
+        let normalized = |definition: KernelDefinition| {
             let kernel = NormalizedKernel::new(&definition, &[0]).unwrap();
             let body =
                 kernel.body.map_operations(|operation| Ok(KernelOperation::Portable(operation.clone()))).unwrap();
-            let definition: KernelDefinition = KernelDefinition::new(kernel.call, body).unwrap();
-            let body = with_masked_reads(&definition).unwrap().body().to_string();
-            let loads = body.lines().filter(|line| line.contains("%0")).skip(1);
-            loads.map(|line| line.trim().to_owned()).collect::<Vec<_>>()
+            with_masked_reads(&KernelDefinition::new(kernel.call, body).unwrap()).unwrap()
         };
+        let definition = normalized(ordered::definition(&ArrayType::new_static(DataType::F32, [14])).unwrap());
         assert_eq!(
-            loads(ordered::definition(&ArrayType::new_static(DataType::F32, [14])).unwrap()),
+            loads(&definition, " %0"),
             [
                 "let %3:f32[2] = reference_read [transforms=[slice(axes=[0:2])]] %0",
                 "%7:f32[2] = masked_load [transforms=[slice(axes=[2:4])]] %0 %5 %6",
             ],
         );
+        let definition = normalized(repeated::definition(&ArrayType::new_static(DataType::F32, [10])).unwrap());
         assert_eq!(
-            loads(repeated::definition(&ArrayType::new_static(DataType::F32, [10])).unwrap()),
+            loads(&definition, " %0"),
             [
                 "%6:f32[2] = masked_load [transforms=[slice(axes=[0:2])]] %0 %4 %5",
                 "%10:f32[2] = masked_load [transforms=[slice(axes=[2:4])]] %0 %8 %9",
+            ],
+        );
+
+        // The transpose adds all but the first block to the contents of its output window. The position of a dynamic
+        // index is unknown.
+        let [vector, index] = [ArrayType::new_static(DataType::F32, [14]), ArrayType::scalar(DataType::I32)];
+        let definition = overlapping::definition(&vector, &index).unwrap();
+        let pullback = definition.verify().unwrap().pullback(&[0], &[0]).unwrap();
+        assert_eq!(
+            loads(&pullback.definitions()[0], " %3"),
+            [
+                "%7:f32[2] = reference_read [transforms=[slice(axes=[0:2])]] %3",
+                "%16:f32[] = masked_load [transforms=[index(axis=0, index=dynamic)]] %3 %14 %15 %9",
             ],
         );
     }

@@ -1043,7 +1043,7 @@ For reverse mode, `definition.verify()?.pullback(&[0], &[0])?` maps the samples 
 cotangents of the samples. Every grid point stores the cotangent of the tile that it loaded in the original kernel. If
 several grid points load the same element (e.g., of a weight), then their cotangents add up. This can take several
 kernels and a sum of their outputs. The returned `KernelTranspose` lists the kernels and applies the whole computation
-to host arrays or in an XLA context. A kernel can also accumulate its own output over the steps of a sequential grid
+to host arrays or in an XLA context. The differentiated kernel can also accumulate its output along a sequential grid
 axis, such as a tiled matrix product, if the steps after the first one only add to the output. The
 [differentiation module][differentiation] explains how cotangents add up and lists the supported kernels.
 

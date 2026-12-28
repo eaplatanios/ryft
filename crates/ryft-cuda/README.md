@@ -656,6 +656,19 @@ A store through the Tensor Memory Accelerator bypasses the first level cache, an
 that cache before a later load. The lowering therefore disables the accelerator for each store whose parameter a later
 load can read, including a load in the next iteration of a loop or sequential grid axis. Other stores keep it.
 
+The threads of a block share the elements of a tile. If a kernel loads a tile through element pointers and stores to the
+same elements again, one thread can overwrite an element before another thread has loaded it. The block needs a barrier
+in between, which `tileiras` 13.3 omits for some tile shapes (e.g., 8x8, 16x4 and 32x2) in two cases:
+
+- The kernel moves the loaded elements to other positions (e.g., with a transpose).
+- The tile has fewer elements than the 128 threads of the block, and the kernel combines the loaded elements with row
+  or column reductions, with a scan or with a matrix product that depends on them (e.g., to normalize a tile in place).
+
+For every parameter that it can store to, the lowering therefore loads such a tile through a view that starts at the
+tile. On a DGX Spark, this made transposes no slower and in-place updates with row sums 1.4 to 2.6 times slower for
+tiles of 4x4, 8x8 and 16x4 elements. Tiles of at least 128 elements avoid that cost. Other updates, reductions and
+matrix products keep element pointers.
+
 When the compiler splits a whole-array map across blocks, the direct launcher and graph capture compare the device
 address ranges of the output and each input. Read-only inputs may overlap freely. Disjoint buffers and exact in-place
 updates require no extra device work. XLA already manages functional buffers and their declared aliases.
@@ -930,6 +943,14 @@ results with exact sums.
 ```sh
 timeout 600 cargo test --locked -p ryft-cuda --features cutile --lib \
   kernels::cutile::lowering::tests::test_lowering_stored_tiles_gpu -- --exact --ignored --nocapture
+```
+
+The last test updates tiles of an output in place through element pointers, with transposes and with column sums, and
+compares the results with the host interpreter.
+
+```sh
+timeout 600 cargo test --locked -p ryft-cuda --features cutile --lib \
+  kernels::cutile::lowering::tests::test_lowering_rearranged_windows_gpu -- --exact --ignored --nocapture
 ```
 
 Two [graphs](#direct-cuda-graphs) that snapshot the same overlapping inputs can replay at different speeds because each

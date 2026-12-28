@@ -495,7 +495,7 @@ impl Accumulation {
         Err(format!(
             "the grid points along the axes {shared_axes:?} with extents {points:?} may share elements of it, and a \
              separate cotangent of {size} bytes for each of them would exceed the {maximum_size} bytes of all arrays \
-             of the transpose, unless the body loads the parts of an overlapping window as separate tiles",
+             of the transpose, so load the parts of an overlapping window as separate tiles to avoid this",
         ))
     }
 
@@ -1015,7 +1015,7 @@ mod tests {
                 message: "a kernel cannot be transposed with respect to input 0 of type `f32[17]` because the grid \
                           points along the axes [0, 1] with extents [4, 4] may share elements of it, and a separate \
                           cotangent of 68 bytes for each of them would exceed the 264 bytes of all arrays of the \
-                          transpose, unless the body loads the parts of an overlapping window as separate tiles"
+                          transpose, so load the parts of an overlapping window as separate tiles to avoid this"
                     .to_owned(),
             },
         );
@@ -1045,7 +1045,7 @@ mod tests {
                 message: "a kernel cannot be transposed with respect to input 0 of type `f32[6]` because the grid \
                           points along the axes [0] with extents [5] may share elements of it, and a separate \
                           cotangent of 24 bytes for each of them would exceed the 68 bytes of all arrays of the \
-                          transpose, unless the body loads the parts of an overlapping window as separate tiles"
+                          transpose, so load the parts of an overlapping window as separate tiles to avoid this"
                     .to_owned(),
             },
         );
@@ -1222,48 +1222,6 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_definition_transposed_joined_tiles_carry_axis() {
-        #[kernel(crate = "crate", grid(i = left.shape()[0].div_ceil(2), j = right.shape()[1].div_ceil(2)))]
-        fn matrix_product(
-            #[input(data_type = F32, rank = 2)] left: &Array,
-            #[input(data_type = F32, rank = 2)] right: &Array,
-            #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]], block = [2, 2], index = [i, j])]
-            y: &mut Array,
-        ) {
-            let left_tiles = left.tiles([2, 2]).pad(0.0);
-            let right_tiles = right.tiles([2, 2]).pad(0.0);
-            let mut total = zeros::<f32>([2, 2]);
-            #[unroll]
-            for index in 0..left.shape()[1].div_ceil(2) {
-                total += left_tiles.load([i, index]).dot::<f32>(right_tiles.load([index, j]));
-            }
-            y.store(total);
-        }
-
-        // Every step adds each product to its own slice of the window. Only the last slice extends past the array.
-        let inputs = [integer_matrix([6, 5], 1), integer_matrix([5, 16], 5)];
-        let cotangent = integer_matrix([6, 16], 3);
-        let definition = matrix_product::definition(&inputs[0].r#type(), &inputs[1].r#type()).unwrap();
-        let transpose = definition.verify().unwrap().pullback(&[0], &[0]).unwrap();
-        let [pullback] = transpose.definitions() else { panic!("expected a single kernel") };
-        let body = pullback.body().to_string();
-        let accesses = body.lines().filter(|line| line.contains("slice(")).map(str::trim).collect::<Vec<_>>();
-        assert_eq!(
-            accesses,
-            [
-                "%30:f32[2, 2] = masked_load [transforms=[slice(axes=[0:2, 4:6])]] %3 %28 %29",
-                "() = reference_write [transforms=[slice(axes=[0:2, 4:6])]] %3 %31",
-                "%33:f32[2, 2] = reference_read [transforms=[slice(axes=[0:2, 2:4])]] %3",
-                "() = reference_write [transforms=[slice(axes=[0:2, 2:4])]] %3 %34",
-                "%36:f32[2, 2] = reference_read [transforms=[slice(axes=[0:2, 0:2])]] %3",
-                "() = reference_write [transforms=[slice(axes=[0:2, 0:2])]] %3 %37",
-            ],
-        );
-        let expected = linear_cotangent(&definition, 0, &inputs, &cotangent);
-        assert_eq!(transpose.interpret([&inputs[..], &[cotangent]].concat(), 24), Ok(vec![expected]));
-    }
-
-    #[test]
     fn test_kernel_definition_transposed_slices() {
         #[kernel(crate = "crate")]
         fn repeated(
@@ -1384,16 +1342,19 @@ mod tests {
         );
 
         let padded = padded::definition(&ArrayType::new_static(DataType::F32, [4])).unwrap();
-        for error in
-            [verified.transpose(&[0], &[0]).unwrap_err(), padded.verify().unwrap().pullback(&[0], &[0]).unwrap_err()]
-        {
+        for (error, r#type) in [
+            (verified.transpose(&[0], &[0]).unwrap_err(), "f32[3]"),
+            (padded.verify().unwrap().pullback(&[0], &[0]).unwrap_err(), "f32[4]"),
+        ] {
             assert_eq!(
                 error,
                 KernelTransformError::Kernel(KernelError::Program(ProgramError::UnsupportedOperation {
-                    message: "kernel pushforwards and transposes support tiles with a padding other than zero only if \
-                              the body loads them from a single window of the input, and a transpose that is not part \
-                              of a pullback also requires that no two grid points share this window"
-                        .to_owned(),
+                    message: format!(
+                        "kernel pushforwards and transposes support tiles of an input of type `{type}` with a padding \
+                         other than zero only if the body loads them from a single window of the input, and a \
+                         transpose that is not part of a pullback also requires that no two grid points share this \
+                         window",
+                    ),
                 })),
             );
         }
@@ -1438,6 +1399,74 @@ mod tests {
             transpose.interpret(vec![table, indices, matrix(vec![1., 2., 10., 20., 100., 200.])], 3),
             Ok(vec![matrix(vec![10., 20., 0., 0., 101., 202.])]),
         );
+
+        // The kernel stores the cotangents of single elements and of parts of rows in the same way.
+        #[kernel(crate = "crate", grid(i = 1))]
+        fn parts<const FORM: usize>(
+            #[input(data_type = F32, rank = 2)] table: &Array,
+            #[input(data_type = I32, rank = 1)] indices: &Array,
+            #[output(data_type = F32, shape = [1], block = [1], index = [i])] y: &mut Array,
+        ) {
+            let row = indices.index(0, 0).load();
+            #[specialize]
+            if FORM == 0 {
+                let column = indices.index(0, 1).load();
+                y.store(table.dynamic_index(0, row).dynamic_index(0, column).load().reshape([1]));
+            }
+            #[specialize]
+            if FORM == 1 {
+                y.store(table.dynamic_index(0, row).slice([1..2]).load());
+            }
+            #[specialize]
+            if FORM == 2 {
+                y.store(table.index(0, 2).slice([1..2]).load());
+            }
+        }
+
+        let table = matrix(vec![1., 2., 3., 4., 5., 6.]);
+        let indices = Array::vector(vec![1i32, 0]).unwrap();
+        let types = (table.r#type(), indices.r#type());
+        for (definition, transforms, expected) in [
+            (
+                parts::definition::<0>(&types.0, &types.1),
+                "[index(axis=0, index=dynamic), index(axis=0, index=dynamic)]",
+                vec![0f32, 0., 7., 0., 0., 0.],
+            ),
+            (
+                parts::definition::<1>(&types.0, &types.1),
+                "[index(axis=0, index=dynamic), slice(axes=[1:2])]",
+                vec![0., 0., 0., 7., 0., 0.],
+            ),
+            (
+                parts::definition::<2>(&types.0, &types.1),
+                "[slice(axes=[2:3, 0:2]), index(axis=0, index=0), slice(axes=[1:2])]",
+                vec![0., 0., 0., 0., 0., 7.],
+            ),
+        ] {
+            let transpose = definition.unwrap().verify().unwrap().pullback(&[0], &[0]).unwrap();
+            let body = transpose.definitions()[0].body().to_string();
+            assert!(body.contains(&format!("() = reference_write [transforms={transforms}] %3")));
+            let inputs = vec![table.clone(), indices.clone(), Array::vector(vec![7f32]).unwrap()];
+            assert_eq!(transpose.interpret(inputs, 1), Ok(vec![matrix(expected)]));
+        }
+
+        // The index removes the last axis of the slice `[0:1, 0:3, 1:2]`. Its first axis also has extent 1 but remains.
+        #[kernel(crate = "crate", grid(i = 1))]
+        fn column(
+            #[input(data_type = F32, rank = 3)] x: &Array,
+            #[output(data_type = F32, shape = [1], block = [1], index = [i])] y: &mut Array,
+        ) {
+            y.store(x.index(2, 1).slice([0..1, 1..2]).load().reshape([1]));
+        }
+
+        let x = table.reshape([1, 3, 2]).unwrap();
+        let definition = column::definition(&x.r#type()).unwrap();
+        let transpose = definition.verify().unwrap().pullback(&[0], &[0]).unwrap();
+        let body = transpose.definitions()[0].body().to_string();
+        let transforms = "[slice(axes=[0:1, 0:3, 1:2]), index(axis=2, index=0), slice(axes=[0:1, 1:2])]";
+        assert!(body.contains(transforms));
+        let expected = matrix(vec![0., 0., 0., 7., 0., 0.]).reshape([1, 3, 2]).unwrap();
+        assert_eq!(transpose.interpret(vec![x, Array::vector(vec![7f32]).unwrap()], 1), Ok(vec![expected]));
     }
 
     #[test]
@@ -1533,7 +1562,7 @@ mod tests {
             accumulation(&[0, 1], false, 99),
             Err("the grid points along the axes [0, 1] with extents [2, 5] may share elements of it, and a separate \
                  cotangent of 10 bytes for each of them would exceed the 99 bytes of all arrays of the transpose, \
-                 unless the body loads the parts of an overlapping window as separate tiles"
+                 so load the parts of an overlapping window as separate tiles to avoid this"
                 .to_owned()),
         );
 
