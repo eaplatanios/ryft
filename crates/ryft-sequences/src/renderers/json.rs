@@ -1,5 +1,5 @@
-//! [`JsonValue`] retains key order and number types when a chat template renders tool declarations and calls. Parse the
-//! original text with [`JsonValue::parse`] and choose the template's [`JsonFormat`] when writing it back. Both
+//! [`JsonValue`] retains key order and number types when a chat template renders tool declarations and calls. Parse
+//! the original text with [`JsonValue::parse`] and choose the template's [`JsonFormat`] when writing it back. Both
 //! operations report invalid values with [`JsonError`].
 
 use std::collections::{HashMap, HashSet};
@@ -8,7 +8,11 @@ use std::fmt::{Display, Write};
 use serde_json::{Value, to_string};
 use thiserror::Error;
 
-// TODO(eaplatanios): Review this module.
+/// Maximum nesting depth of arrays and objects that [`JsonValue::parse`] accepts.
+const MAXIMUM_DEPTH: usize = 128;
+
+/// Number of keys to search directly before indexing a larger object.
+const LINEAR_SEARCH_LIMIT: usize = 16;
 
 /// Error returned when JSON text cannot be parsed or when a [`JsonValue`] cannot be serialized. A parsing error
 /// contains the position of the problem but none of the text, which can be private.
@@ -17,12 +21,6 @@ pub enum JsonError {
     #[error("invalid JSON: {message}")]
     Invalid { message: String },
 }
-
-/// Maximum nesting depth of arrays and objects that [`JsonValue::parse`] accepts.
-const MAXIMUM_DEPTH: usize = 128;
-
-/// Number of keys to search directly before indexing a larger object.
-const LINEAR_SEARCH_LIMIT: usize = 16;
 
 /// Separators and key order that [`JsonValue::to_json`] applies to every object and array, including nested ones.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -85,18 +83,18 @@ pub enum JsonValue {
 }
 
 impl JsonValue {
-    /// Parses `json`, which must contain exactly one JSON value surrounded by optional whitespace.
-    ///
-    /// As in Python's `json.loads`, the first occurrence of a key determines its position and the last occurrence
-    /// determines its value.
+    /// Parses `json`, which must contain exactly one JSON value surrounded by optional whitespace. As in Python's
+    /// `json.loads`, the first occurrence of a key determines its position and the last occurrence determines its
+    /// value.
     ///
     /// # Errors
     ///
     /// Returns [`JsonError::Invalid`] for malformed JSON, `NaN`, `Infinity`, floats that overflow to infinity, integers
     /// that do not fit in an [`i64`], unpaired surrogate escapes, unescaped control characters in strings, or nesting
     /// deeper than 128 levels.
+    #[inline]
     pub fn parse(json: &str) -> Result<Self, JsonError> {
-        JsonParser::parse(json, MAXIMUM_DEPTH)
+        JsonParser::parse(json, MAXIMUM_DEPTH, false)
     }
 
     /// Returns the value of `key` if this is an object containing that key, and [`None`] otherwise.
@@ -110,8 +108,8 @@ impl JsonValue {
     }
 
     /// Serializes this value on a single line, spelled like Python's `json.dumps` with `ensure_ascii=False`. Strings
-    /// escape `"`, `\`, and the control characters below `U+0020`, and leave all other characters unescaped. Floats use
-    /// the shortest digits that round trip, with a trailing `.0` for integral values and scientific notation (e.g.,
+    /// escape `"`, `\`, and the control characters below `U+0020`, and leave all other characters unescaped. Floats
+    /// use the shortest digits that round trip, with a trailing `.0` for integral values and scientific notation (e.g.,
     /// `1e-07` and `1e+16`) when their decimal exponent is below -4 or at least 16. The [`JsonFormat`] determines the
     /// separators and key order.
     ///
@@ -126,7 +124,13 @@ impl JsonValue {
 
     /// Allows one additional enclosing object so a tool call can wrap arguments at the nesting limit.
     pub(super) fn parse_envelope(json: &str) -> Result<Self, JsonError> {
-        JsonParser::parse(json, MAXIMUM_DEPTH + 1)
+        JsonParser::parse(json, MAXIMUM_DEPTH + 1, false)
+    }
+
+    /// Parses verbatim arguments like [`Self::parse`], rejecting repeated keys so that every object in the original
+    /// text has exactly the entries of its parsed representation.
+    pub(super) fn parse_unique(json: &str) -> Result<Self, JsonError> {
+        JsonParser::parse(json, MAXIMUM_DEPTH, true)
     }
 
     /// Returns whether a Jinja template treats this value as true when selecting a default parameter schema.
@@ -151,6 +155,34 @@ impl JsonValue {
                 duplicate_object_key(entries).or_else(|| entries.iter().find_map(|(_, value)| value.duplicate_key()))
             }
         }
+    }
+
+    /// Checks that a value built by hand can be written and parsed again without losing object entries. A renderer may
+    /// recover a declaration by parsing the prompt, including its nested return schema.
+    pub(super) fn validate(&self, depth: usize) -> Result<(), JsonError> {
+        match self {
+            Self::Array(_) | Self::Object(_) if depth == MAXIMUM_DEPTH => {
+                return Err(JsonError::Invalid { message: format!("nesting exceeds {MAXIMUM_DEPTH} levels") });
+            }
+            Self::Array(values) => {
+                for value in values {
+                    value.validate(depth + 1)?;
+                }
+            }
+            Self::Object(entries) => {
+                if let Some(key) = duplicate_object_key(entries) {
+                    return Err(JsonError::Invalid { message: format!("duplicate key `{key}`") });
+                }
+                for (_, value) in entries {
+                    value.validate(depth + 1)?;
+                }
+            }
+            Self::Float(value) if !value.is_finite() => {
+                return Err(JsonError::Invalid { message: "non-finite number".to_string() });
+            }
+            Self::Null | Self::Boolean(_) | Self::Integer(_) | Self::Float(_) | Self::String(_) => {}
+        }
+        Ok(())
     }
 
     /// Appends the serialization of [`JsonValue::to_json`] to `json`.
@@ -187,6 +219,7 @@ impl JsonValue {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -202,11 +235,14 @@ impl JsonValue {
             if index > 0 {
                 json.push_str(item_separator);
             }
+
             write_string(key, json);
             json.push_str(key_separator);
             value.write_json(format, json)?;
         }
+
         json.push('}');
+
         Ok(())
     }
 }
@@ -244,19 +280,21 @@ struct JsonParser<'o> {
 
     /// Maximum number of enclosing objects and arrays, including any envelope supplied by the format.
     maximum_depth: usize,
+
+    /// Whether to reject repeated keys in every object.
+    require_unique_keys: bool,
 }
 
 impl<'o> JsonParser<'o> {
     /// Parses one JSON value and checks that the input contains no other values.
-    fn parse(json: &'o str, maximum_depth: usize) -> Result<JsonValue, JsonError> {
-        let mut parser = Self { json, position: 0, maximum_depth };
+    fn parse(json: &'o str, maximum_depth: usize, require_unique_keys: bool) -> Result<JsonValue, JsonError> {
+        let mut parser = Self { json, position: 0, maximum_depth, require_unique_keys };
         parser.skip_whitespace();
         let value = parser.parse_value(0)?;
         parser.skip_whitespace();
         if parser.position < json.len() {
             return Err(parser.unexpected_character());
         }
-
         Ok(value)
     }
 
@@ -281,6 +319,7 @@ impl<'o> JsonParser<'o> {
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
         self.position += 1;
         self.skip_whitespace();
+
         let mut values = Vec::new();
         if self.peek() == Some(b']') {
             self.position += 1;
@@ -310,6 +349,8 @@ impl<'o> JsonParser<'o> {
             if self.peek() != Some(b'"') {
                 return Err(self.unexpected_character());
             }
+
+            let key_start = self.position;
             let key = self.parse_string()?;
             self.skip_whitespace();
             if self.peek() != Some(b':') {
@@ -321,7 +362,7 @@ impl<'o> JsonParser<'o> {
             let value = self.parse_value(depth)?;
 
             // Most tool calls have few arguments. Only larger objects need an index to bound the cost of finding
-            // repeated keys. A repeated key replaces its value in place to preserve insertion order.
+            // repeated keys. Compare the decoded keys so different escapes of the same key also match.
             let index = if entries.len() < LINEAR_SEARCH_LIMIT {
                 entries.iter().position(|(name, _)| name == &key)
             } else {
@@ -330,12 +371,18 @@ impl<'o> JsonParser<'o> {
                 }
                 indices.get(&key).copied()
             };
+
             if let Some(index) = index {
+                if self.require_unique_keys {
+                    return Err(JsonError::Invalid { message: format!("duplicate object key at byte {key_start}") });
+                }
+
                 entries[index].1 = value;
             } else {
                 if !indices.is_empty() {
                     indices.insert(key.clone(), entries.len());
                 }
+
                 entries.push((key, value));
             }
 
@@ -380,6 +427,7 @@ impl<'o> JsonParser<'o> {
         if self.peek() == Some(b'-') {
             self.position += 1;
         }
+
         match self.peek() {
             Some(b'0') => self.position += 1,
             Some(b'1'..=b'9') => self.skip_digits(),
@@ -390,27 +438,33 @@ impl<'o> JsonParser<'o> {
         if self.peek() == Some(b'.') {
             float = true;
             self.position += 1;
+
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
                 return Err(self.error("expected a digit"));
             }
+
             self.skip_digits();
         }
 
         if matches!(self.peek(), Some(b'e' | b'E')) {
             float = true;
             self.position += 1;
+
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.position += 1;
             }
+
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
                 return Err(self.error("expected a digit"));
             }
+
             self.skip_digits();
         }
 
-        let number = &self.json[start..self.position];
         let invalid_number =
             |description: &str| JsonError::Invalid { message: format!("the number at byte {start} {description}") };
+
+        let number = &self.json[start..self.position];
         if float {
             // Rust parses decimal numbers with correct rounding, so the result matches Python's `float`.
             let value = number.parse::<f64>().unwrap();
@@ -430,7 +484,6 @@ impl<'o> JsonParser<'o> {
     fn parse_string(&mut self) -> Result<String, JsonError> {
         self.position += 1;
         let mut value = String::new();
-
         loop {
             let remaining = &self.json[self.position..];
             let Some(offset) = remaining.find(|character: char| matches!(character, '"' | '\\' | '\0'..='\u{1f}'))
@@ -440,7 +493,6 @@ impl<'o> JsonParser<'o> {
             };
             value.push_str(&remaining[..offset]);
             self.position += offset;
-
             match self.json.as_bytes()[self.position] {
                 b'"' => {
                     self.position += 1;
@@ -530,7 +582,7 @@ impl<'o> JsonParser<'o> {
 
     /// Returns a [`JsonError::Invalid`] error with `description` at the current position.
     fn error(&self, description: impl Display) -> JsonError {
-        JsonError::Invalid { message: format!("{description} at byte {}", self.position) }
+        JsonError::Invalid { message: format!("{} at byte {}", description, self.position) }
     }
 }
 
@@ -827,6 +879,26 @@ mod tests {
         assert!(matches!(
             JsonValue::Float(f64::NAN).to_json(JsonFormat::Compact),
             Err(JsonError::Invalid { message }) if message == "cannot serialize the non-finite float `NaN`",
+        ));
+    }
+
+    #[test]
+    fn test_json_value_parse_unique() {
+        let json = r#" {"x":[{"x":1},{"\u0078":2}]} "#;
+        assert_eq!(JsonValue::parse_unique(json), JsonValue::parse(json));
+
+        // Report the byte offset of the second key without disclosing its name or the value.
+        assert!(matches!(
+            JsonValue::parse_unique(r#"{"x":[{"x":1,"\u0078":2}]}"#),
+            Err(JsonError::Invalid { message }) if message == "duplicate object key at byte 13",
+        ));
+
+        // The last key was inserted after the parser started indexing the object.
+        let entries = (0..20).map(|key| format!(r#""{key}":0"#)).collect::<Vec<_>>().join(",");
+        let json = format!(r#"{{{entries},"19":1}}"#);
+        assert!(matches!(
+            JsonValue::parse_unique(&json),
+            Err(JsonError::Invalid { message }) if message == "duplicate object key at byte 131",
         ));
     }
 

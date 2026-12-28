@@ -76,8 +76,10 @@ decoded text. Pass `SpecialTokenDecoding::Skip` to omit them.
 
 ### Tokenizer Example
 
-This example defines a small `tokenizer.json` in memory. Its vocabulary has the characters `a`, `b`, `c`, `<`, `s` and
-`>`, the byte level space `Ġ`, and the merged tokens `ab` and `abc`. The special token `<s>` has identifier 9.
+The example defines a small `tokenizer.json` in memory. Its vocabulary has the special tokens of Mistral 5, one token
+for each character that the example uses, with `Ġ` as the byte level space, and the merged token `hi`. It parses a
+response both at once and as a stream, continues a reply from the first letter and inserts four image features into a
+new prompt.
 
 ```rust
 use ryft::sequences::{HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, Tokenizer};
@@ -221,9 +223,8 @@ tokens.
 
 ## Rendering a Conversation
 
-In the `renderers` module, a `Conversation` holds `Message`s, the `Tool`s that the model may call and an optional
-`ReasoningEffort`. A `Renderer` implements the format of one model family for those types, using a `Tokenizer` for the
-text in the format.
+In the `renderers` module, a `Conversation` holds messages, tool declarations and an optional `ReasoningEffort`. A
+`Renderer` implements the format of one model family for those types, using a `Tokenizer` for the text in the format.
 
 | Renderer                 | Format                                                              |
 | ------------------------ | ------------------------------------------------------------------- |
@@ -236,17 +237,25 @@ text in the format.
 
 A `Message` is a list of `MessagePart`s, which are text or media, commentary, reasoning, tool calls and tool results.
 `Message::text` creates a message with a single text, and functions such as `Message::with_reasoning` and
-`Message::with_tool_call` append one part each. The parts keep the order in which you append them:
+`Message::with_tool_call` append one part each. The parts keep the order in which you append them.
 
 ```rust
 use ryft::sequences::{JsonValue, Message, RendererError, Role, ToolCall, ToolResult};
 
 fn main() -> Result<(), RendererError> {
-    let call = ToolCall::new("weather", JsonValue::parse(r#"{"city": "Paris"}"#)?)?.with_id("call_1");
+    let source = r#"{ "city" : "Paris" }"#;
+    let call = ToolCall::new("weather", JsonValue::parse(source)?)?;
+    let verbatim = ToolCall::from_json("weather", source)?;
+    assert_eq!(call.arguments(), verbatim.arguments());
+    assert_eq!(call.arguments_json(), None);
+    assert_eq!(verbatim.arguments_json(), Some(source));
+
+    let id = "functions.weather:0";
+    let result = ToolResult::new("Rain").with_name("weather").with_call_id(id);
     let messages = [
         Message::text(Role::User, "Do I need an umbrella in Paris?"),
-        Message::new(Role::Assistant).with_reasoning("The weather decides that.").with_tool_call(call),
-        Message::new(Role::Tool).with_tool_result(ToolResult::new("Rain").with_call_id("call_1")),
+        Message::new(Role::Assistant).with_reasoning("The weather decides that.").with_tool_call(verbatim.with_id(id)),
+        Message::new(Role::Tool).with_tool_result(result),
         Message::text(Role::Assistant, "Yes."),
     ];
     assert_eq!(messages[1].parts().len(), 2);
@@ -255,13 +264,54 @@ fn main() -> Result<(), RendererError> {
 }
 ```
 
-A format cannot represent every part in every order. For example, only Muse Glimmer 1.5 has commentary, and only another
-tool call can follow a tool call in GLM 5.2, Kimi K2.6 and Mistral 5. A renderer returns an error for a message that its
-format cannot represent. The [`renderers` documentation][message-parts] has a table of what each format accepts.
+Use `Conversation::validate` to check the roles and parts. Each renderer also checks its format. For example, only Muse
+Glimmer 1.5 has commentary, and only another tool call can follow a tool call in GLM 5.2, Kimi K2.6 and Mistral 5. See
+the [table of supported parts][message-parts] for each format.
 
-Use `JsonValue::parse` for tool arguments and parameter schemas. It preserves the key order and the distinction between
-integers and floats that affect how the template spells JSON. Pass the values to `ToolCall::new` and
-`Tool::with_parameters`, respectively.
+Kimi K2.6 keeps the author name and requires an identifier such as `functions.weather:0` on both the call and its
+result. GLM 5.2 and Mistral 5 omit names and identifiers from results, so supply results in call order. All six formats
+reject results marked as errors. To describe a failure to the model, put the explanation in the output.
+
+For complete histories, use `Conversation::validate_tool_history` to check references or
+`Conversation::validate_tool_result_order` to also check result order. The latter counts every call and result when
+computing positions, but can only match them by identifier. Check the placement of anonymous results yourself. Give
+each result an explicit name for [stable replay](#sampled-tokens).
+
+### Declaring and Calling Tools
+
+Use `ToolCall::new` to let the template format an argument object. `JsonValue::parse` preserves key order and
+distinguishes integers from floats. If a caller supplies the arguments as a JSON string, `ToolCall::from_json` checks
+for one object without repeated keys, even in nested objects. Kimi K2.6 writes the string verbatim, including the spaces
+around the colon in the example. Other formats use the parsed object. To replay sampled tokens exactly, keep the
+[recording](#sampled-tokens) as well.
+
+A `Tool` tells the model what a function accepts and can also describe what it returns. Declare the function on its own
+for Gemma 4 or group it with other functions in a `ToolNamespace` for Muse Glimmer 1.5.
+
+```rust
+use ryft::sequences::{Conversation, JsonError, JsonValue, Tool, ToolDeclaration, ToolNamespace};
+
+fn main() -> Result<(), JsonError> {
+    let weather = Tool::new("weather")
+        .with_description("Look up the weather.")
+        .with_parameters(JsonValue::parse(r#"{"type":"object","properties":{"city":{"type":"string"}}}"#)?)
+        .with_return_schema(JsonValue::parse(r#"{"type":"object","description":"Weather at the requested city."}"#)?);
+    let standalone = Conversation::default().with_tool(weather.clone());
+    let grouped = Conversation::default().with_tool(ToolNamespace::new("travel").with_tool(weather));
+    assert!(matches!(standalone.tools(), [ToolDeclaration::Function(_)]));
+    assert!(matches!(grouped.tools(), [ToolDeclaration::Namespace(namespace)] if namespace.name() == "travel"));
+    Ok(())
+}
+```
+
+Use the qualified name `travel.weather` for the call and its result in Muse. Use `with_defer_loading` on a namespace or
+function to defer its declaration. The other renderers reject namespaces.
+
+If you supply a return schema, Gemma 4 requires an object schema and shows the model its type and description. GLM 5.2
+includes the schema. Kimi K2.6 includes it in the JSON fallback and uses `any` in TypeScript. The remaining formats omit
+the return schema. The caller checks the actual result against the schema.
+
+### Rendering and Parsing
 
 - `Renderer::maximum_sequence_length` gives the context limit. Subtract the prompt length to get the remaining token
   budget for a response.
@@ -271,8 +321,9 @@ integers and floats that affect how the template spells JSON. Pass the values to
 - `Renderer::render_prompt` returns the context for sampling the next response, including the generation prefix of the
   format, if it has one. To choose how the response starts, end the conversation with an assistant message that has the
   first parts of the response and `Message::with_is_complete(false)`. If the last part is text, commentary or reasoning,
-  the model continues it in the middle. To resume a response after a token limit, give such a message the tokens so far
-  with `Message::with_sampled_tokens`. The [`renderers` documentation][sampled-tokens] has an example.
+  the model continues it in the middle. To resume a fully sampled response after a token limit, attach the tokens so
+  far with `Message::with_sampled_tokens`. For a response that continues an authored prefix, keep the prefix and the
+  sampled suffix together with [`RecordedResponse`][sampled-tokens].
 - `Renderer::stop_tokens` returns the tokens that end a response.
 - `Renderer::parse` turns a response into an assistant `Message` with its parts in the order in which the model sampled
   them. `Renderer::parse_with_regions` also labels the sampled tokens of each part.
@@ -291,8 +342,8 @@ prompt.
 
 ```rust
 use ryft::sequences::{
-    Conversation, HuggingFaceTokenizer, Message, Mistral5Renderer, Renderer, ResponseEvent, Role, SpecialTokenDecoding,
-    StreamingProcessor, Tokenizer,
+    ContentPart, Conversation, HuggingFaceTokenizer, Message, Mistral5Renderer, RecordedResponse, Renderer,
+    ResponseEvent, Role, SpecialTokenDecoding, StreamingProcessor, Tokenizer,
 };
 
 const DEFINITION: &str = r#"{
@@ -312,7 +363,10 @@ const DEFINITION: &str = r#"{
         {"id": 31, "content": "[THINK]", "special": true},
         {"id": 32, "content": "[/THINK]", "special": true},
         {"id": 33, "content": "[MODEL_SETTINGS]", "special": true},
-        {"id": 34, "content": "[/MODEL_SETTINGS]", "special": true}
+        {"id": 34, "content": "[/MODEL_SETTINGS]", "special": true},
+        {"id": 35, "content": "[IMG]", "special": true},
+        {"id": 36, "content": "[IMG_BREAK]", "special": true},
+        {"id": 37, "content": "[IMG_END]", "special": true}
     ],
     "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
     "decoder": {"type": "ByteLevel"},
@@ -366,8 +420,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(next_prompt.sampled_spans(), &[sampled_span.clone()]);
 
     // Without the sampled tokens, the renderer encodes `hi there` again, which merges `h` and `i`.
-    let rendered = renderer.render(&conversation.with_message(response))?;
+    let rendered = renderer.render(&conversation.clone().with_message(response))?;
     assert_eq!(&rendered.tokens()[sampled_span.start..], &[18, 5, 17, 11, 8, 15, 8, 20]);
+
+    // This time the caller supplies `h` and the model samples only `i` and `</s>`.
+    let start = Message::text(Role::Assistant, "h").with_is_complete(false);
+    let continued = renderer.render_prompt(&conversation.clone().with_message(start))?;
+    let suffix = vec![12, 20];
+    let (reply, _) = renderer.response_parser(&continued)?.parse(&suffix)?;
+    assert_eq!(reply, Message::text(Role::Assistant, "hi"));
+
+    // Replace the incomplete message with the recorded reply.
+    let recording = RecordedResponse::from_prompts(&prompt, &continued, suffix)?;
+    let replay = renderer.render(&conversation.clone().with_message(reply.with_recorded_response(recording)))?;
+    let offset = prompt.tokens().len();
+    assert_eq!(&replay.tokens()[offset..], &[11, 12, 20]);
+    assert_eq!(replay.sampled_spans(), &[offset + 1..offset + 3]);
+
+    // Each of the four image features replaces one placeholder embedding. Keep the two marker embeddings.
+    let image = ContentPart::ImageGrid { rows: 2, columns: 2 };
+    let user = Message::new(Role::User).with_content_part(image);
+    let illustrated = renderer.render_prompt(&Conversation::new(vec![user]))?;
+    let rows = illustrated.image_groups().next().unwrap();
+    let mut embeddings = vec![0.0; illustrated.tokens().len()];
+    embeddings[rows[0].clone()].copy_from_slice(&[1.0, 2.0]);
+    embeddings[rows[1].clone()].copy_from_slice(&[3.0, 4.0]);
+    assert_eq!(&embeddings[rows[0].start..=rows[1].end], &[1.0, 2.0, 0.0, 3.0, 4.0, 0.0]);
 
     Ok(())
 }
@@ -383,31 +461,43 @@ far.
 positions 34 to 42, where the first prompt ended, and `RenderedConversation::sampled_spans` reports that range. The user
 message `Hi again` follows them.
 
-The last assertion renders the parsed message without its sampled tokens. The renderer encodes the text `hi there`
-again, and the tokenizer merges `h` and `i` into the token `hi` with identifier 18. The result has eight tokens for the
-response, so it is not the context that the model sampled in. Remove `["h", "i"]` from the merges and that assertion
-fails, because the tokenizer then has just one encoding of `hi there`, which is the sampled one.
+Rendering the parsed message without its sampled tokens encodes the text `hi there` again. The tokenizer merges `h`
+and `i` into `hi` with identifier 18. The response now has eight tokens. Remove `["h", "i"]` from the merges and the
+assertion about the eight tokens fails, because the tokenizer then has just one encoding of `hi there`.
+
+When the caller supplies `h`, the prompt grows by one token. `RecordedResponse::from_prompts` saves this extra token and
+its supervision bit alongside the two sampled tokens. The replay contains `h`, `i` and `</s>` at positions 34 through
+36. Only positions 35 and 36 belong to the sampled span. Two replies that read `hi` can have different scores because
+the model assigns probabilities to each token given the preceding ones. Predicting `hi` in one step differs from
+predicting `i` after `h`.
 
 ### Sampled Tokens
 
-A model can spell a response in more than one way. It can pick another encoding of the same text, as in the example,
-or other whitespace in the arguments of a tool call. Rendering the parsed message again uses the one spelling of the
-format, so the tokens can differ from the sampled ones. Two things then go wrong.
+A model can sample different tokens for the same text, as in the example, or use different whitespace in the arguments
+of a tool call. Rendering a parsed message can change those tokens in ways that affect both inference and training.
 
 - The next prompt differs from the context that the model sampled its response in. A server cannot reuse the state that
   it cached for the conversation, and the model reads a history that it did not write.
 - A training example supervises tokens that the model did not sample. In reinforcement learning, the rewards and log
   probabilities of a rollout belong to the sampled tokens.
 
-Append each response as an assistant message with `Message::with_sampled_tokens`. If the model reached a stop token, the
-next rendering starts with the original prompt followed by that exact response. The guarantee holds for valid
-conversations that fit in the context when you keep the renderer, tool declarations and reasoning effort fixed, retain
-every sampled response and give every tool result a non-empty name.
+For a fully sampled response, use `Message::with_sampled_tokens`. For a continuation, render both prompts with the same
+history, tokenizer and settings. Parse the sampled suffix with the continued prompt and replace the incomplete message
+as in the example. If the template has already opened a new block, the parser may return only the last block. To recover
+earlier parts such as tool calls, parse `recording.tokens()` with the parser for the original prompt.
 
-- `RenderedConversation::sampled_spans` gives the range of each response. All the tokens in it are supervised.
-  Use the ranges to line up per-token values from sampling, such as log probabilities, with the rendered tokens.
-- Keep the parsed message when possible. Gemma 4 uses its tool calls to name subsequent results. You can also retain
-  a malformed response for training by attaching the sampled tokens to `Message::new(Role::Assistant)`.
+If sampling pauses, resume with the recorded message marked incomplete. Append the new tokens to the same recording with
+`RecordedResponse::append_sampled_tokens` to preserve the original sampling boundary. Call `Message::without_recording`
+before editing the reply. Otherwise the renderer still replays its recorded tokens.
+
+If the model reached a stop token, the next rendering starts with the original prompt followed by that exact response.
+The guarantee holds for valid conversations that fit in the context when you keep the renderer, tool declarations and
+reasoning effort fixed, retain every sampled response and give every tool result a non-empty name.
+
+- `RenderedConversation::sampled_spans` gives the range of each sampled suffix. All the tokens in it are supervised. Use
+  the ranges to line up per-token values from sampling, such as log probabilities, with the rendered tokens.
+- Keep the parsed message when possible. Gemma 4 uses its tool calls to name subsequent results. You can also retain a
+  malformed response for training by attaching the sampled tokens to `Message::new(Role::Assistant)`.
 - Authored assistant messages can render differently as the conversation grows. For example, Gemma 4 and GLM 5.2 drop
   reasoning before the last user message, and Kimi K2.6 drops it up to the last assistant message without tool calls.
   Inkling 2 and Muse Glimmer 1.5 search the whole conversation for the names of unnamed tool results, so reusing a call
@@ -420,10 +510,22 @@ every sampled response and give every tool result a non-empty name.
 
 The documentation of each renderer describes where its format puts sampled tokens.
 
+### Replacing Media Placeholders
+
+The media processor supplies the layout after encoding the image, audio or video. In the Mistral 5 example, a user sends
+a grid of two rows and two columns. The example uses one number per embedding to show the replacement. The zeros between
+and after the rows stand for the embeddings of `[IMG_BREAK]` and `[IMG_END]`. Keep both when inserting the four
+features.
+
+`image_groups()` gives the placeholder ranges of each image in order. A flat `ContentPart::Image` has one range. A
+Mistral 5 `ContentPart::ImageGrid` has one per row. Use `image_spans()` when you only need the ranges across all images.
+Gemma 4 accepts flat images and video. Its `video_spans()` gives one range per frame, excluding the timestamp and
+delimiters. E2B, E4B and Unified 12B also accept audio, with one range per clip in `audio_spans()`.
+
 ### Tracing Tokens to Messages
 
-`Renderer::render_with_alignment` and `Renderer::render_prompt_with_alignment` return an `AlignedOutput`. Call
-`into_parts` to get the `AnnotatedConversation` and its `Alignment`.
+`Renderer::render_with_alignment` and `Renderer::render_prompt_with_alignment` return an `AlignedOutput`.
+Call `into_parts` to get the `AnnotatedConversation` and its `Alignment`.
 
 - `AnnotatedConversation::rendered` is the conversation that `render` or `render_prompt` returns.
 - `AnnotatedConversation::turns` gives the tokens and the messages of each turn, including the delimiters that the
@@ -531,6 +633,17 @@ for example.
 `RenderedConversation::supervision` marks the tokens that a model learns to predict. The decoders in
 [`ryft-models`][ryft-models] pack rendered conversations into batches and weight the loss with that mask, as its
 [scoring example][scoring-example] shows.
+
+### Migrating Existing Conversations
+
+- Handle `Role::Developer` and `ContentPart::ImageGrid` in exhaustive matches. Gemma 4 accepts developer instructions at
+  the start, Kimi K2.6 keeps the developer author and Muse Glimmer 1.5 gives later instructions their own block. The
+  other renderers reject this role.
+- Replace a uniform video literal with `ContentPart::video(token_count, timestamps)`. For different frame sizes, use
+  `ContentPart::Video { frames }`, where each `VideoFrame::new(timestamp, token_count)` pairs a time in whole seconds
+  with a feature count. Keep timestamps in non-decreasing order.
+- `Conversation::tools()` returns `&[ToolDeclaration]`. Match `Function` or `Namespace` and use `ToolNamespace::tools()`
+  for the member functions. Existing calls to `with_tool` with a single `Tool` still work.
 
 ## Joining Sequences With a Common Start
 

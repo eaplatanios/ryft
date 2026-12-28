@@ -37,7 +37,8 @@ impl Gemma4Media {
     ///
     /// # Errors
     ///
-    /// Returns a [`ProgramError`] if the documents cannot be packed into a row of `length` tokens.
+    /// Returns a [`ProgramError`] if the documents cannot be packed into a row of `length` tokens or an image occupies
+    /// multiple placeholder spans. Gemma expects one contiguous run of features per image.
     pub fn pack(
         documents: &[RenderedConversation],
         length: usize,
@@ -50,7 +51,13 @@ impl Gemma4Media {
         let mut groups = vec![0i32; length];
         let mut group = 0;
         let mut start = 0;
-        for document in documents {
+        for (index, document) in documents.iter().enumerate() {
+            if document.image_groups().len() != document.image_spans().len() {
+                return Err(ProgramError::InvalidArgument {
+                    message: format!("expected one placeholder span per Gemma 4 image in document `{index}`"),
+                });
+            }
+
             let end = start + document.tokens().len();
             let shift = |span: &Range<usize>| start + span.start..start + span.end;
             images.extend(document.image_spans().iter().map(shift));
@@ -197,6 +204,19 @@ mod tests {
     }
 
     #[test]
+    fn test_gemma_4_media_pack_image_grid() {
+        let grid = RenderedConversation::new(vec![1, 99, 99, 2, 99, 99, 3], vec![false; 7])
+            .unwrap()
+            .with_image_groups(vec![vec![1..3, 4..6]])
+            .unwrap();
+        assert!(matches!(
+            Gemma4Media::pack(&[grid], 7),
+            Err(ProgramError::InvalidArgument { message })
+                if message == "expected one placeholder span per Gemma 4 image in document `0`",
+        ));
+    }
+
+    #[test]
     fn test_gemma_4_media_visual_groups() {
         let (_, _, media) = Gemma4Media::pack(&documents(), 9).unwrap();
         assert_eq!(media.visual_groups().elements::<i32>().unwrap(), vec![0, 1, 1, 0, 2, 3, 3, 0, 0]);
@@ -230,33 +250,39 @@ mod tests {
 
     #[test]
     fn test_gemma_4_media_insert_interleaved() {
-        // Two frame timestamps and a trailing text token remain in the embedding stream.
-        let document = RenderedConversation::new(vec![1, 2, 3, 4, 5, 6, 7, 8, 9], vec![false; 9])
+        // The frames have different lengths. Their timestamps and the trailing text stay in the embedding stream.
+        let first = RenderedConversation::new(vec![1, 2, 3, 4, 5, 6], vec![false; 6])
             .unwrap()
             .with_image_spans(once(4..6).collect())
             .unwrap()
-            .with_video_spans(vec![2..3, 7..8])
+            .with_video_spans(once(2..3).collect())
             .unwrap()
             .with_audio_spans(vec![0..1, 3..4])
             .unwrap();
-        let (_, _, media) = Gemma4Media::pack(&[document], 9).unwrap();
-        assert_eq!(media.visual_groups().elements::<i32>().unwrap(), [0, 0, 1, 0, 2, 2, 0, 3, 0]);
+        let second = RenderedConversation::new(vec![7, 8, 9, 10], vec![false; 4])
+            .unwrap()
+            .with_video_spans(once(1..3).collect())
+            .unwrap();
+        let (_, _, media) = Gemma4Media::pack(&[first, second], 10).unwrap();
+        assert_eq!(media.video_frames, vec![2..3, 7..9]);
+        assert_eq!(media.visual_groups().elements::<i32>().unwrap(), [0, 0, 1, 0, 2, 2, 0, 3, 3, 0]);
 
-        let embeddings = Array::vector(vec![0f32, 2., 0., 0., 0., 0., 7., 0., 9.]).unwrap().reshape([1, 9, 1]).unwrap();
+        let embeddings = Array::vector(vec![0f32, 2., 0., 0., 0., 0., 7., 0., 0., 10.]).unwrap();
+        let embeddings = embeddings.reshape([1, 10, 1]).unwrap();
         let images = vec![Array::matrix(2, 1, vec![5f32, 6.]).unwrap()];
-        let frames = vec![Array::matrix(1, 1, vec![3f32]).unwrap(), Array::matrix(1, 1, vec![8f32]).unwrap()];
+        let frames = vec![Array::matrix(1, 1, vec![3f32]).unwrap(), Array::matrix(2, 1, vec![8f32, 9.]).unwrap()];
         let audio = vec![Array::matrix(1, 1, vec![1f32]).unwrap(), Array::matrix(1, 1, vec![4f32]).unwrap()];
         let output = media.insert(&embeddings, &images, &frames, &audio).unwrap();
-        assert_eq!(output.elements::<f32>().unwrap(), [1., 2., 3., 4., 5., 6., 7., 8., 9.]);
+        assert_eq!(output.elements::<f32>().unwrap(), [1., 2., 3., 4., 5., 6., 7., 8., 9., 10.]);
 
         let (text, images, frames, audio) = differentiate_at((embeddings, images, frames, audio))
             .gradient(|(text, images, frames, audio)| {
                 media.insert(&text, &images, &frames, &audio)?.reduce(&[0, 1, 2], ReductionKind::Sum)
             })
             .unwrap();
-        assert_eq!(text.elements::<f32>().unwrap(), [0., 1., 0., 0., 0., 0., 1., 0., 1.]);
+        assert_eq!(text.elements::<f32>().unwrap(), [0., 1., 0., 0., 0., 0., 1., 0., 0., 1.]);
         assert_eq!(images[0].elements::<f32>().unwrap(), [1., 1.]);
-        assert_eq!(frames[1].elements::<f32>().unwrap(), [1.]);
+        assert_eq!(frames[1].elements::<f32>().unwrap(), [1., 1.]);
         assert_eq!(audio[0].elements::<f32>().unwrap(), [1.]);
     }
 }

@@ -10,8 +10,8 @@ use ryft_core::{
 use ryft_models::{DecoderInputs, Inkling2Cache, Inkling2Configuration, Inkling2Decoder, scoring};
 use ryft_optimizers::Optimizable;
 use ryft_sequences::{
-    Conversation, HuggingFaceTokenizer, Inkling2Renderer, Message, Projection, RenderedConversation, Renderer, Role,
-    SpecialTokenEncoding, TokenId, Tokenizer,
+    Conversation, HuggingFaceTokenizer, Inkling2Renderer, Message, Projection, RecordedResponse, RenderedConversation,
+    Renderer, Role, SpecialTokenEncoding, TokenId, Tokenizer,
 };
 
 /// Definition of a `tokenizer.json` with one token for each character of the rollout, the merged token `ll` and the
@@ -216,18 +216,20 @@ fn test_inkling_2_sampled_token_rollout() {
     let mut conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
     let mut respelled = conversation.clone();
 
-    // Scripted actions stand in for sampling. The first response spells `hello` with two `l` tokens, which the
-    // tokenizer merges into `ll` when it encodes the text.
-    for (start, end, observation) in [("hel", "lo", Some("gone")), ("fi", "ne", None)] {
-        let prompt = renderer.render_prompt(&conversation).unwrap();
+    // The policy continues an authored `hel` with `lo`. Encoding `hello` would merge the last token of the prompt
+    // with the first action. The policy samples the entire second response.
+    for (prefix, continuation, observation) in
+        [(Some("hel"), "lo", Some("gone")), (None, "<|message_model|><|content_text|>fine", None)]
+    {
+        let base = renderer.render_prompt(&conversation).unwrap();
+        let continued = prefix.map(|prefix| {
+            let message = Message::text(Role::Assistant, prefix).with_is_complete(false);
+            renderer.render_prompt(&conversation.clone().with_message(message)).unwrap()
+        });
+        let prompt = continued.as_ref().unwrap_or(&base);
+
         context.extend_from_slice(prompt.tokens().strip_prefix(context.as_slice()).unwrap());
-        let sampled = [
-            encode("<|message_model|><|content_text|>"),
-            encode(start),
-            encode(end),
-            encode("<|end_message|><|content_model_end_sampling|>"),
-        ]
-        .concat();
+        let sampled = [encode(continuation), encode("<|end_message|><|content_model_end_sampling|>")].concat();
         for &action in &sampled {
             let tokens = &context[cached..];
             let positions = (cached as i32..context.len() as i32).collect();
@@ -248,9 +250,10 @@ fn test_inkling_2_sampled_token_rollout() {
             context.push(action);
         }
 
-        let response = renderer.parse(&sampled).unwrap();
+        let (response, _) = renderer.response_parser(prompt).unwrap().parse(&sampled).unwrap();
         respelled = respelled.with_message(response.clone());
-        conversation = conversation.with_message(response.with_sampled_tokens(sampled));
+        let recording = RecordedResponse::from_prompts(&base, prompt, sampled).unwrap();
+        conversation = conversation.with_message(response.with_recorded_response(recording));
         if let Some(observation) = observation {
             respelled = respelled.with_message(Message::text(Role::User, observation));
             conversation = conversation.with_message(Message::text(Role::User, observation));
@@ -263,13 +266,14 @@ fn test_inkling_2_sampled_token_rollout() {
     let episode = episode.into_rendered();
     assert_eq!(episode, renderer.render(&conversation).unwrap());
     assert_eq!(episode.tokens(), context);
-    assert_eq!(episode.sampled_spans(), &[34..43, 50..58]);
+    assert_eq!(episode.sampled_spans(), &[39..43, 50..58]);
+    assert_eq!(&episode.supervision()[34..43], &[true; 9]);
     assert_eq!(renderer.render(&respelled).unwrap().tokens().len(), context.len() - 1);
 
-    // The alignment leads from each sampled message to its span.
-    for (message, span) in [1, 3].into_iter().zip(episode.sampled_spans()) {
+    // The alignment covers the entire message, including the authored prefix.
+    for (message, span) in [(1, 34..43), (3, 50..58)] {
         let ranges = alignment.targets(from_ref(&(message..message + 1)), Projection::Contained);
-        assert_eq!(ranges.as_deref(), Ok(from_ref(span)));
+        assert_eq!(ranges.as_deref(), Ok(from_ref(&span)));
     }
 
     // The sampled spans are the actions. The learner scores each one from the state of the token before it and gets
