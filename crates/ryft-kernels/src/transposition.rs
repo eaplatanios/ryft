@@ -209,7 +209,89 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
                 cotangent_indices.push(cotangent);
             }
         }
-        let values = transposed_program(&kernel, &linear_windows, &linear_outputs)?;
+
+        // Compute the cotangent blocks at one grid point. The value program takes the other read-only windows,
+        // the output cotangents, the grid coordinates and the results of the separate loads, in that order.
+        let values: PortableProgram = {
+            let known_windows =
+                (0..windows.len()).filter(|window| !linear_windows.contains(window)).collect::<Vec<_>>();
+
+            // Partial evaluation usually puts loads in the known part of the program. A loop with loads stays whole
+            // even if the linear part of its state is unused. A condition also stays whole if there is nothing to
+            // split off (e.g., because the only point of a grid axis decides a nested condition). Loads have no
+            // transpose, so load any windows that the linear part still reads at the start of the body.
+            let mut values_windows = linear_windows.clone();
+            let partition = loop {
+                let values = kernel
+                    .value_program(&values_windows)
+                    .and_then(|values| values.with_outputs(&linear_outputs))
+                    .and_then(without_unused_loads)
+                    .map_err(KernelError::from)?;
+                let input_known =
+                    (0..values.input_count()).map(|input| !linear_windows.contains(&input)).collect::<Vec<_>>();
+                let partition = values.partition(&input_known).map_err(KernelError::from)?;
+
+                // The linear part receives the references that it still reads from the known part.
+                let known = partition.known_program();
+                let values_count = values_windows.len();
+                for ((&window, atom), r#type) in
+                    known_windows.iter().zip(known.input_ids()).zip(known.input_types().iter())
+                {
+                    if r#type.is_reference() && known.output_ids().contains(atom) {
+                        values_windows.push(window);
+                    }
+                }
+                if values_windows.len() == values_count {
+                    break partition;
+                }
+            };
+
+            let known = partition.known_program();
+            let linear = partition.residual_program();
+            let residual_indices = linear_windows
+                .iter()
+                .map(|&input| {
+                    let source = ResidualInputSource::UnknownInput(input);
+                    partition.residual_inputs().iter().position(|&candidate| candidate == source).unwrap()
+                })
+                .collect::<Vec<_>>();
+            let transpose = linear.transpose_with_respect_to(&residual_indices, &[])?;
+
+            // The known program returns the outputs independent of the linear inputs first. Their cotangents have
+            // no effect. The remaining outputs supply the values that the linear program takes after its linear inputs.
+            let mut builder = ProgramBuilder::new();
+            let known_types = known.input_types();
+            let (window_types, other_types) = known_types.split_at(known_windows.len());
+            let mut known_inputs =
+                window_types.iter().map(|r#type| builder.add_input(r#type.clone())).collect::<Vec<_>>();
+            let mut transpose_inputs = Vec::with_capacity(transpose.input_count());
+            let mut known_output_count = 0;
+            for output in partition.outputs() {
+                let r#type = match *output {
+                    PartialEvaluationOutput::Known(index) => {
+                        known_output_count += 1;
+                        &known.output_types()[index]
+                    }
+                    PartialEvaluationOutput::Unknown(index) => &linear.output_types()[index],
+                };
+
+                let cotangent = builder.add_input(r#type.cotangent()?);
+                if output.is_unknown() {
+                    transpose_inputs.push(cotangent);
+                }
+            }
+
+            known_inputs.extend(other_types.iter().map(|r#type| builder.add_input(r#type.clone())));
+
+            let known_outputs = builder.splice_program(known, &known_inputs).map_err(KernelError::from)?;
+            transpose_inputs.extend_from_slice(&known_outputs[known_output_count..]);
+            let cotangents = builder.splice_program(&transpose, &transpose_inputs).map_err(KernelError::from)?;
+
+            let (input_count, output_count) = (builder.input_ids().len(), cotangents.len());
+            builder
+                .build(cotangents, vec![Placeholder; input_count], vec![Placeholder; output_count])
+                .map_err(KernelError::from)?
+        };
 
         // All kernels of the transpose take the other inputs and the cotangents of the outputs.
         let parameters = kernel.call().parameters();
@@ -228,10 +310,11 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
 
         // The memory for partial cotangents is limited by the size of all arrays that the transpose takes and returns.
         let input_types = derived_inputs.iter().map(|input| input.r#type().into_owned());
-        let maximum_size = input_types
-            .chain(cotangent_types.iter().cloned())
-            .try_fold(0usize, |size, r#type| Ok::<_, ProgramError>(size.saturating_add(storage_size(r#type)?)))
-            .map_err(KernelError::from)?;
+        let mut maximum_size = 0usize;
+        for r#type in input_types.chain(cotangent_types.iter().cloned()) {
+            let addressing = ArrayAddressing::new(r#type).map_err(KernelError::from)?;
+            maximum_size = maximum_size.saturating_add(addressing.storage_byte_len());
+        }
 
         // A pullback transposes a kernel that its caller never sees, so errors describe the input by its type too.
         let unsupported = |block: usize, reason: String| {
@@ -249,8 +332,9 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         let extents = call.grid().static_extents().unwrap();
         let varying_axes = (0..extents.len()).filter(|&axis| extents[axis] > 1).collect::<Vec<_>>();
         let accumulation = |block: usize, shared_axes: &[usize], can_carry: bool| {
-            let size = storage_size(cotangent_types[cotangent_indices[block]].clone()).map_err(KernelError::from)?;
-            Accumulation::new(shared_axes, can_carry, &extents, size, maximum_size)
+            let r#type = cotangent_types[cotangent_indices[block]].clone();
+            let addressing = ArrayAddressing::new(r#type).map_err(KernelError::from)?;
+            Accumulation::new(shared_axes, can_carry, &extents, addressing.storage_byte_len(), maximum_size)
                 .map_err(|reason| unsupported(block, reason))
         };
 
@@ -289,15 +373,12 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
                 accumulation.parameter(cotangent_types[cotangent_indices[block]].clone(), mapping, &extents)
             };
 
-            // TODO(eaplatanios): Inline this closure.
-            let qualification = |output: &KernelParameter| WindowQualification::new(&grid, output, true);
-
             let mut outputs = Vec::with_capacity(blocks.len());
             for &block in &blocks {
                 // The first step of a carry axis can initialize a window only if verification recognizes the axis.
                 // Otherwise, the caller supplies the zeros that the steps add to.
                 let mut output = parameter(block, &accumulations[block])?;
-                if qualification(&output).carry_axis(output.access()) != carry_axis {
+                if WindowQualification::new(&grid, &output, true).carry_axis(output.access()) != carry_axis {
                     output = output.with_access(KernelParameterAccess::ReadWrite);
                 }
                 outputs.push((windows[linear_windows[block]], output));
@@ -308,11 +389,10 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
             let definition = loop {
                 let definition = kernel.with_value_program(grid.clone(), &derived_inputs, &outputs, &values)?;
                 let Err(error) = definition.verify_with_limit(maximum_programs).map(drop) else { break definition };
-                // TODO(eaplatanios): Inline this closure.
-                let position = |parameter: usize| parameter.checked_sub(derived_inputs.len());
+
                 match error {
                     KernelInitializationError::OverlappingWindows { parameter: index }
-                        if let Some(position) = position(index)
+                        if let Some(position) = index.checked_sub(derived_inputs.len())
                             && accumulations[blocks[position]].leading_axes != varying_axes =>
                     {
                         let (block, access) = (blocks[position], outputs[position].1.access());
@@ -322,10 +402,15 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
                     // A kernel with one read-write parameter has no further derivatives. Change all outputs whose
                     // coverage only an enumeration of the grid can prove, which avoids an enumeration for each of them.
                     KernelInitializationError::IncompleteOutput { parameter: index }
-                        if let Some(position) = position(index) =>
+                        if let Some(position) = index.checked_sub(derived_inputs.len()) =>
                     {
                         for (index, (_, output)) in outputs.iter_mut().enumerate() {
-                            if index == position || !matches!(qualification(output), WindowQualification::Tiled(_)) {
+                            if index == position
+                                || !matches!(
+                                    WindowQualification::new(&grid, output, true),
+                                    WindowQualification::Tiled(_)
+                                )
+                            {
                                 *output = output.clone().with_access(KernelParameterAccess::ReadWrite);
                             }
                         }
@@ -340,7 +425,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
                     }
                     KernelInitializationError::QualificationLimit { programs, maximum }
                         if let Some(position) = outputs.iter().position(|(_, output)| {
-                            matches!(qualification(output), WindowQualification::Enumerate)
+                            matches!(WindowQualification::new(&grid, output, true), WindowQualification::Enumerate)
                         }) =>
                     {
                         let reason = format!(
@@ -444,102 +529,6 @@ impl Accumulation {
 
         KernelParameter::new(r#type, KernelParameterAccess::WriteOnly, mapping)
     }
-}
-
-// TODO(eaplatanios): Inline this function.
-/// Returns the number of bytes that an array of type `r#type` occupies.
-fn storage_size(r#type: ArrayType) -> Result<usize, ProgramError> {
-    Ok(ArrayAddressing::new(r#type)?.storage_byte_len())
-}
-
-// TODO(eaplatanios): Inline this function.
-/// Returns the program that computes the cotangent blocks of `linear_windows` at one grid point. It takes the inputs
-/// that [`NormalizedKernel::with_value_program`] requires, which are the other read-only windows, the cotangents of
-/// `linear_outputs`, the grid coordinates and the outputs of the separate loads.
-///
-/// # Parameters
-///
-///   - `kernel`: Kernel to transpose.
-///   - `linear_windows`: Positions of the windows of the selected inputs among the read-only parameters of `kernel`.
-///   - `linear_outputs`: Positions of the selected outputs.
-fn transposed_program<Extension: KernelExtension>(
-    kernel: &NormalizedKernel<Extension>,
-    linear_windows: &[usize],
-    linear_outputs: &[usize],
-) -> Result<PortableProgram, KernelTransformError> {
-    let window_count = parameter_positions(kernel.call()).0.len();
-    let known_windows = (0..window_count).filter(|window| !linear_windows.contains(window)).collect::<Vec<_>>();
-
-    // Partial evaluation splits the program into the work that does not depend on the selected inputs, including the
-    // loads, and a linear part. Loads stay in the linear part in two cases. A loop that contains loads is never split,
-    // even if the linear part of its state is unused. A condition stays whole if there is nothing to split off (e.g.,
-    // because the only point of a grid axis decides a nested condition). Loads have no transpose, so the windows that
-    // they read are loaded at the start of the body instead.
-    let mut values_windows = linear_windows.to_vec();
-    let partition = loop {
-        let values = kernel
-            .value_program(&values_windows)
-            .and_then(|values| values.with_outputs(linear_outputs))
-            .and_then(without_unused_loads)
-            .map_err(KernelError::from)?;
-        let input_known = (0..values.input_count()).map(|input| !linear_windows.contains(&input)).collect::<Vec<_>>();
-        let partition = values.partition(&input_known).map_err(KernelError::from)?;
-
-        // The linear part receives the references that it still reads from the known part.
-        let known = partition.known_program();
-        let values_count = values_windows.len();
-        for ((&window, atom), r#type) in known_windows.iter().zip(known.input_ids()).zip(known.input_types().iter()) {
-            if r#type.is_reference() && known.output_ids().contains(atom) {
-                values_windows.push(window);
-            }
-        }
-        if values_windows.len() == values_count {
-            break partition;
-        }
-    };
-
-    let known = partition.known_program();
-    let linear = partition.residual_program();
-    let linear_inputs = linear_windows
-        .iter()
-        .map(|&input| {
-            let source = ResidualInputSource::UnknownInput(input);
-            partition.residual_inputs().iter().position(|&candidate| candidate == source).unwrap()
-        })
-        .collect::<Vec<_>>();
-    let transpose = linear.transpose_with_respect_to(&linear_inputs, &[])?;
-
-    // The known program returns the outputs that do not depend on the linear inputs, whose cotangents have no effect,
-    // followed by the values that the linear program takes after its linear inputs.
-    let mut builder = ProgramBuilder::new();
-    let known_types = known.input_types();
-    let (window_types, other_types) = known_types.split_at(known_windows.len());
-    let mut known_inputs = window_types.iter().map(|r#type| builder.add_input(r#type.clone())).collect::<Vec<_>>();
-    let mut transpose_inputs = Vec::with_capacity(transpose.input_count());
-    let mut known_output_count = 0;
-    for output in partition.outputs() {
-        let r#type = match *output {
-            PartialEvaluationOutput::Known(index) => {
-                known_output_count += 1;
-                &known.output_types()[index]
-            }
-            PartialEvaluationOutput::Unknown(index) => &linear.output_types()[index],
-        };
-        let cotangent = builder.add_input(r#type.cotangent()?);
-        if output.is_unknown() {
-            transpose_inputs.push(cotangent);
-        }
-    }
-    known_inputs.extend(other_types.iter().map(|r#type| builder.add_input(r#type.clone())));
-
-    let known_outputs = builder.splice_program(known, &known_inputs).map_err(KernelError::from)?;
-    transpose_inputs.extend_from_slice(&known_outputs[known_output_count..]);
-    let cotangents = builder.splice_program(&transpose, &transpose_inputs).map_err(KernelError::from)?;
-
-    let (input_count, output_count) = (builder.input_ids().len(), cotangents.len());
-    let program = builder.build(cotangents, vec![Placeholder; input_count], vec![Placeholder; output_count]);
-
-    Ok(program.map_err(KernelError::from)?)
 }
 
 #[cfg(test)]
