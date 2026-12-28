@@ -1,21 +1,18 @@
 //! Join sequences that start alike into a tree that stores what they share once.
 //!
-//! A [`Tree`] holds values of any type and joins equal ones, so sequences with the same start share its nodes. If the
-//! values are [`Segment`]s of tokens, a [`TokenTree`] prepares them for a model.
+//! Several sequences can start alike, such as the responses that a model samples for one prompt or the conversations
+//! that branch off from one another. A [`Tree`] holds values of any type and joins equal ones, so sequences with the
+//! same start share its nodes. [`Tree::layout`] then places the nodes one after another, so that the whole tree forms
+//! a single sequence.
 //!
 //! # Trees of Tokens
 //!
-//! Several sequences can start alike, such as the responses that a model samples for one prompt or the conversations
-//! that branch off from one another. A [`TokenTree`] lays them out as a single sequence, so a model processes the
-//! shared tokens only once. The tree also provides the position of each token and the blocks that determine which
-//! tokens it can attend to. A model that uses both computes the same outputs as for each sequence on its own.
+//! A model can process such a layout instead of each sequence on its own, and it then processes shared tokens only
+//! once. Let every node hold a run of tokens. The layout provides the position of each token and the blocks that
+//! determine which tokens it can attend to. A model that uses both computes the same outputs as for each sequence on
+//! its own.
 //!
-//! Each sequence consists of _segments_, which are runs of tokens with a label that your application chooses (e.g.,
-//! the message that the tokens belong to). Add the segments to a [`Tree`] and pass it to [`TokenTree::new`].
-//!
-//! # Example
-//!
-//! The following example joins the sequences `10 11 12 13 14`, `10 11 12 13 15 16` and `10 11 17`. All of them start
+//! The following example joins the sequences `10 11 12 13 14`, `10 11 12 13 15 16`, and `10 11 17`. All of them start
 //! with the same prompt, and the first two share a question before their answers differ:
 //!
 //! ```text
@@ -26,7 +23,7 @@
 //! ```
 //!
 //! ```rust
-//! # use ryft_sequences::{Segment, TokenTree, Tree};
+//! # use ryft_sequences::Tree;
 //! let mut tree = Tree::new();
 //! for sequence in [
 //!     vec![("prompt", vec![10, 11]), ("question", vec![12, 13]), ("answer", vec![14])],
@@ -35,31 +32,32 @@
 //! ] {
 //!     // The tree returns the existing node if a sequence starts like an earlier one.
 //!     let mut parent = None;
-//!     for (label, tokens) in sequence {
-//!         parent = Some(tree.insert(parent, Segment::new(label, tokens))?);
+//!     for node in sequence {
+//!         parent = Some(tree.insert(parent, node)?);
 //!     }
 //! }
 //!
-//! // Each segment appears once, followed by everything that continues it. The predecessors are indices.
+//! // Each node appears once, followed by everything that continues it. The predecessors are indices.
 //! //
-//! // Segments:     | Prompt | Question | Answer | Answer | Refusal |
+//! // Nodes:        | Prompt | Question | Answer | Answer | Refusal |
 //! // Indices:      |  0   1 |  2   3   |  4     |  5   6 |  7      |
 //! // Tokens:       | 10  11 | 12  13   | 14     | 15  16 | 17      |
 //! // Positions:    |  0   1 |  2   3   |  4     |  4   5 |  2      |
 //! // Predecessors: |  -   0 |  1   2   |  3     |  3   5 |  1      |
-//! let tree = TokenTree::new(tree, None);
-//! assert_eq!(tree.tokens(), [10, 11, 12, 13, 14, 15, 16, 17]);
-//! assert_eq!(tree.positions(), [0, 1, 2, 3, 4, 4, 5, 2]);
+//! let layout = tree.layout(None, |(_, tokens)| tokens.len());
+//! let tokens = layout.nodes().iter().flat_map(|(_, (_, tokens))| tokens.iter().copied());
+//! assert_eq!(tokens.collect::<Vec<_>>(), [10, 11, 12, 13, 14, 15, 16, 17]);
+//! assert_eq!(layout.positions(), [0, 1, 2, 3, 4, 4, 5, 2]);
 //!
 //! // The model predicts the refusal from its output at index 1, which is the end of the prompt.
-//! assert_eq!(tree.predecessors()[7], Some(1));
+//! assert_eq!(layout.predecessors()[7], Some(1));
 //!
 //! // The question is visible to both answers, which are in its subtree, but not to the refusal at index 7.
-//! assert_eq!(tree.blocks()[1].tokens(), 2..4);
-//! assert_eq!(tree.blocks()[1].subtree(), 2..7);
+//! assert_eq!(layout.blocks()[1].range(), 2..4);
+//! assert_eq!(layout.blocks()[1].subtree(), 2..7);
 //!
-//! // Labels say which tokens belong to an answer, such as the ones that a model should learn to predict.
-//! let answers = tree.segments().entries().iter().filter(|(_, label)| *label == "answer");
+//! // The nodes say which tokens belong to an answer, such as the ones that a model should learn to predict.
+//! let answers = layout.nodes().iter().filter(|(_, (label, _))| *label == "answer");
 //! assert_eq!(answers.map(|(range, _)| range.clone()).collect::<Vec<_>>(), [4..5, 5..7]);
 //! # Ok::<(), ryft_sequences::TreeError>(())
 //! ```
@@ -67,8 +65,6 @@
 use std::ops::Range;
 
 use thiserror::Error;
-
-use crate::{Annotations, TokenId, Tokens};
 
 // TODO(eaplatanios): Can we also similarly add machinery for DAGs, generalizing our trees, similar to Fleet's DAGs?
 
@@ -191,6 +187,73 @@ impl<N> Tree<N> {
 
         Ok(id)
     }
+
+    /// Lays out this tree as a single sequence, in which each node covers `length(node)` consecutive elements. An
+    /// element is whatever the nodes consist of, such as tokens. The sequence has at most `maximum_length` elements if
+    /// there is such a limit.
+    ///
+    /// The layout leaves out each node that does not fit after the nodes before it, along with everything that
+    /// continues it. Later branches that are short enough still become a part of it. No node is ever cut in two,
+    /// so the layout is empty if none of the roots fits. The [module documentation](crate::trees) has an example.
+    pub fn layout<F: Fn(&N) -> usize>(&self, maximum_length: Option<usize>, length: F) -> TreeLayout<'_, N> {
+        let maximum_length = maximum_length.unwrap_or(usize::MAX);
+        let mut nodes = Vec::new();
+        let mut positions = Vec::new();
+        let mut predecessors = Vec::new();
+        let mut successor_counts = Vec::<usize>::new();
+        let mut truncated = false;
+
+        // Each pending node comes with the index of the last element before it. The next one is at the end.
+        let mut pending = self.roots.iter().rev().map(|root| (*root, None)).collect::<Vec<_>>();
+        while let Some((id, mut predecessor)) = pending.pop() {
+            let TreeNode { value, children } = &self.nodes[id.0];
+            let start = positions.len();
+            let length = length(value);
+            if length > maximum_length - start {
+                truncated = true;
+                continue;
+            }
+
+            for index in start..start + length {
+                if let Some(predecessor) = predecessor {
+                    successor_counts[predecessor] += 1;
+                }
+
+                positions.push(predecessor.map_or(0, |predecessor: usize| positions[predecessor] + 1));
+                predecessors.push(predecessor);
+                successor_counts.push(0);
+
+                predecessor = Some(index);
+            }
+
+            nodes.push((start..start + length, value));
+            pending.extend(children.iter().rev().map(|child| (*child, predecessor)));
+        }
+
+        // Only the complete layout shows where the branches are, because nodes can be left out or have no elements.
+        // `path` holds the indices of the blocks that lead to the current element.
+        let mut blocks = Vec::<TreeBlock>::new();
+        let mut path = Vec::<usize>::new();
+        for (index, predecessor) in predecessors.iter().enumerate() {
+            // Only an element that directly follows its predecessor can be the only one that continues it.
+            if predecessor.is_some_and(|predecessor| successor_counts[predecessor] == 1) {
+                blocks.last_mut().unwrap().range.end = index + 1;
+                continue;
+            }
+
+            // The subtree of a block ends at the first element that continues something before the block.
+            while let Some(block) =
+                path.pop_if(|block| predecessor.is_none_or(|predecessor| predecessor < blocks[*block].range.start))
+            {
+                blocks[block].subtree_end = index;
+            }
+
+            path.push(blocks.len());
+            blocks.push(TreeBlock { range: index..index + 1, subtree_end: predecessors.len() });
+        }
+
+        TreeLayout { nodes, positions, predecessors, blocks, truncated }
+    }
 }
 
 impl<N> Default for Tree<N> {
@@ -200,206 +263,96 @@ impl<N> Default for Tree<N> {
     }
 }
 
-/// Run of tokens with a label that your application chooses. Two segments are equal if both their labels and their
-/// tokens are.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Segment<T> {
-    /// Label of the application.
-    label: T,
-
-    /// Tokens of this segment.
-    tokens: Vec<TokenId>,
-}
-
-impl<T> Segment<T> {
-    /// Creates a segment with the given `label` and `tokens`.
-    #[inline]
-    pub fn new(label: T, tokens: Vec<TokenId>) -> Self {
-        Self { label, tokens }
-    }
-
-    /// Returns the label of this segment.
-    #[inline]
-    pub fn label(&self) -> &T {
-        &self.label
-    }
-
-    /// Returns the tokens of this segment.
-    #[inline]
-    pub fn tokens(&self) -> &[TokenId] {
-        &self.tokens
-    }
-}
-
-/// Sequences of tokens that share prefixes, laid out as a single sequence. Create one from a [`Tree`] of segments.
+/// Nodes of a [`Tree`] laid out as a single sequence of elements. Call [`Tree::layout`] to create it.
 ///
-/// The _path_ of a token consists of the tokens of its sequence up to and including that token. The layout is in
-/// depth-first order, so each segment comes right before everything that continues it. The tokens of a segment are
-/// therefore next to each other, but the token before a branch can be further back.
+/// The _path_ of an element consists of the elements of its sequence up to and including that element. The layout is
+/// in depth-first order, so each node comes right before everything that continues it. The elements of a node are
+/// therefore next to each other, but the element before a branch can be further back.
 ///
-/// To process the tree with a model, pass [`Self::positions`] as the positions of the tokens and let each token attend
-/// only to the tokens on its path. Refer to [`Self::blocks`] for how to find them. If a layer limits attention to a
-/// window, compare the positions of the tokens instead of their indices, because other branches can lie between a
-/// token and its path. The [module documentation](crate::trees) has an example.
+/// To process a tree of tokens with a model, pass [`Self::positions`] as the positions of the tokens and let each token
+/// attend only to the tokens on its path. Refer to [`Self::blocks`] for how to find them. If a layer limits attention
+/// to a window, compare the positions of the tokens instead of their indices, because other branches can lie between a
+/// token and its path.
 #[derive(Clone, Debug, PartialEq)]
-pub struct TokenTree<T> {
-    /// Tokens of all segments in depth-first order.
-    tokens: Vec<TokenId>,
+pub struct TreeLayout<'o, N> {
+    /// Values of the nodes with the elements that they cover.
+    nodes: Vec<(Range<usize>, &'o N)>,
 
-    /// Position of each token within its path.
+    /// Position of each element within its path.
     positions: Vec<usize>,
 
-    /// Index in [`Self::tokens`] of the token before each token on its path, if there is one.
+    /// Index of the element before each element on its path, if there is one.
     predecessors: Vec<Option<usize>>,
 
-    /// Labels of the segments with the tokens that they cover.
-    segments: Annotations<Tokens, T>,
+    /// Longest runs of elements without a branch in between.
+    blocks: Vec<TreeBlock>,
 
-    /// Longest runs of tokens without a branch in between.
-    blocks: Vec<TokenTreeBlock>,
-
-    /// Whether the maximum length left out some segments.
+    /// Whether the maximum length left out some nodes.
     truncated: bool,
 }
 
-impl<T> TokenTree<T> {
-    /// Lays out the segments of `tree` as a single sequence, which has at most `maximum_length` tokens if there is one.
-    ///
-    /// The layout leaves out each segment that does not fit after the segments before it, along with everything that
-    /// continues it. Later branches that are short enough still become a part of it. No segment is ever cut in two, so
-    /// the layout is empty if none of the segments that start a sequence fits.
-    pub fn new(tree: Tree<Segment<T>>, maximum_length: Option<usize>) -> Self {
-        let maximum_length = maximum_length.unwrap_or(usize::MAX);
-        let mut nodes = tree.nodes.into_iter().map(Some).collect::<Vec<_>>();
-        let mut tokens = Vec::new();
-        let mut positions = Vec::new();
-        let mut predecessors = Vec::new();
-        let mut successor_counts = Vec::<usize>::new();
-        let mut entries = Vec::new();
-        let mut truncated = false;
-
-        // Each pending node comes with the index of the last token before it. The next one is at the end.
-        let mut pending = tree.roots.into_iter().rev().map(|root| (root, None)).collect::<Vec<_>>();
-        while let Some((id, mut predecessor)) = pending.pop() {
-            // Every node has one parent, so it is only taken once.
-            let TreeNode { value: segment, children } = nodes[id.0].take().unwrap();
-            if segment.tokens.len() > maximum_length - tokens.len() {
-                truncated = true;
-                continue;
-            }
-
-            let start = tokens.len();
-            for token in segment.tokens {
-                if let Some(predecessor) = predecessor {
-                    successor_counts[predecessor] += 1;
-                }
-
-                positions.push(predecessor.map_or(0, |predecessor: usize| positions[predecessor] + 1));
-                predecessors.push(predecessor);
-                successor_counts.push(0);
-                predecessor = Some(tokens.len());
-                tokens.push(token);
-            }
-
-            entries.push((start..tokens.len(), segment.label));
-            pending.extend(children.into_iter().rev().map(|child| (child, predecessor)));
-        }
-
-        // Only the complete layout shows where the branches are, because segments can be left out or have no tokens.
-        // `path` holds the indices of the blocks that lead to the current token.
-        let mut blocks = Vec::<TokenTreeBlock>::new();
-        let mut path = Vec::<usize>::new();
-        for (index, predecessor) in predecessors.iter().enumerate() {
-            // Only a token that directly follows its predecessor can be the only one that continues it.
-            if predecessor.is_some_and(|predecessor| successor_counts[predecessor] == 1) {
-                blocks.last_mut().unwrap().tokens.end = index + 1;
-                continue;
-            }
-
-            // The subtree of a block ends at the first token that continues something before the block.
-            while let Some(block) =
-                path.pop_if(|block| predecessor.is_none_or(|predecessor| predecessor < blocks[*block].tokens.start))
-            {
-                blocks[block].subtree_end = index;
-            }
-
-            path.push(blocks.len());
-            blocks.push(TokenTreeBlock { tokens: index..index + 1, subtree_end: tokens.len() });
-        }
-
-        // The entries stay in their order, because a segment without tokens starts where the next segment does.
-        let segments = Annotations::new(tokens.len(), entries).unwrap();
-        Self { tokens, positions, predecessors, segments, blocks, truncated }
-    }
-
-    /// Returns the tokens of all segments in depth-first order.
+impl<'o, N> TreeLayout<'o, N> {
+    /// Returns the values of the nodes with the indices of the elements that they cover, in the order of the layout.
+    /// The ranges cover all elements without a gap. A node without elements has an empty range.
     #[inline]
-    pub fn tokens(&self) -> &[TokenId] {
-        &self.tokens
+    pub fn nodes(&self) -> &[(Range<usize>, &'o N)] {
+        &self.nodes
     }
 
-    /// Returns the number of tokens that precede each token on its path. This is the position of the token in the
-    /// sequence that it comes from, so tokens in different branches can have the same position.
+    /// Returns the number of elements that precede each element on its path. This is the position of the element in the
+    /// sequence that it comes from, so elements in different branches can have the same position.
     #[inline]
     pub fn positions(&self) -> &[usize] {
         &self.positions
     }
 
-    /// Returns the index in [`Self::tokens`] of the token that precedes each token on its path, or [`None`] for a token
-    /// that starts a sequence. A model predicts a token from its output at the index of this predecessor.
+    /// Returns the index of the element that precedes each element on its path, or [`None`] for an element that starts
+    /// a sequence. A model predicts a token from its output at the index of this predecessor.
     #[inline]
     pub fn predecessors(&self) -> &[Option<usize>] {
         &self.predecessors
     }
 
-    /// Returns the labels of the segments with the tokens that they cover, in the order of the layout. A segment
-    /// without tokens is a point. Its boundary can touch several branches, and the tree does not record which of them
-    /// the segment belongs to.
-    #[inline]
-    pub fn segments(&self) -> &Annotations<Tokens, T> {
-        &self.segments
-    }
-
-    /// Returns the blocks of this tree in the order of the layout. They cover all tokens without a gap.
+    /// Returns the blocks of this layout in order. They cover all elements without a gap.
     ///
-    /// All tokens in a block have the same descendants after the end of the block. The token at index `q` can therefore
-    /// attend to the token at index `p` if `p <= q` and the [subtree](TokenTreeBlock::subtree) of the block that
-    /// contains `p` also contains `q`.
+    /// All elements in a block have the same descendants after the end of the block. The element at index `p` is
+    /// therefore on the path of the one at index `q` if `p <= q` and the [subtree](TreeBlock::subtree) of the block
+    /// that contains `p` also contains `q`. In a tree of tokens, `q` can then attend to `p`.
     #[inline]
-    pub fn blocks(&self) -> &[TokenTreeBlock] {
+    pub fn blocks(&self) -> &[TreeBlock] {
         &self.blocks
     }
 
-    /// Returns whether the [maximum length](Self::new) left out some segments.
+    /// Returns whether the maximum length passed to [`Tree::layout`] left out some nodes.
     #[inline]
     pub fn is_truncated(&self) -> bool {
         self.truncated
     }
 }
 
-/// Longest run of tokens in a [`TokenTree`] in which each token except the last has exactly one continuation, which is
-/// the token after it. A block can join several segments, because a segment that is the only continuation of another
-/// one does not start a branch. A sequence can also end inside a block if another sequence continues it.
+/// Longest run of elements in a [`TreeLayout`] in which each element except the last has exactly one continuation,
+/// which is the element after it. A block can join several nodes, because a node that is the only continuation of
+/// another one does not start a branch. A sequence can also end inside a block if another sequence continues it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TokenTreeBlock {
-    /// Indices of the tokens in this block.
-    tokens: Range<usize>,
+pub struct TreeBlock {
+    /// Indices of the elements in this block.
+    range: Range<usize>,
 
-    /// End of the tokens in this block and in all blocks that continue it.
+    /// End of the elements in this block and in all blocks that continue it.
     subtree_end: usize,
 }
 
-impl TokenTreeBlock {
-    /// Returns the indices of the tokens in this block.
+impl TreeBlock {
+    /// Returns the indices of the elements in this block.
     #[inline]
-    pub fn tokens(&self) -> Range<usize> {
-        self.tokens.clone()
+    pub fn range(&self) -> Range<usize> {
+        self.range.clone()
     }
 
-    /// Returns the indices of the tokens in this block and in all blocks that continue it.
+    /// Returns the indices of the elements in this block and in all blocks that continue it.
     #[inline]
     pub fn subtree(&self) -> Range<usize> {
-        self.tokens.start..self.subtree_end
+        self.range.start..self.subtree_end
     }
 }
 
@@ -411,23 +364,42 @@ mod tests {
 
     use super::*;
 
-    /// Returns a tree with two segments that start a sequence, `a` and `e`.
+    /// Returns a tree with two roots, `a` and `e`. The numbers are the indices of the elements in the layout, and the
+    /// value of a node includes how many it has.
     ///
     /// ```text
-    ///                     ┌──▶ `c` 5
-    /// `a` 1 2 ──▶ `b` 3 4 ┤
-    ///                     └──▶ `d` 6 7 8
+    ///                     ┌──▶ `c` 4
+    /// `a` 0 1 ──▶ `b` 2 3 ┤
+    ///                     └──▶ `d` 5 6 7
     ///
-    /// `e` 9
+    /// `e` 8
     /// ```
-    fn example_tree() -> Tree<Segment<&'static str>> {
+    fn example_tree() -> Tree<(&'static str, usize)> {
         let mut tree = Tree::new();
-        let a = tree.insert(None, Segment::new("a", vec![1, 2])).unwrap();
-        let b = tree.insert(Some(a), Segment::new("b", vec![3, 4])).unwrap();
-        tree.insert(Some(b), Segment::new("c", vec![5])).unwrap();
-        tree.insert(Some(b), Segment::new("d", vec![6, 7, 8])).unwrap();
-        tree.insert(None, Segment::new("e", vec![9])).unwrap();
+        let a = tree.insert(None, ("a", 2)).unwrap();
+        let b = tree.insert(Some(a), ("b", 2)).unwrap();
+        tree.insert(Some(b), ("c", 1)).unwrap();
+        tree.insert(Some(b), ("d", 3)).unwrap();
+        tree.insert(None, ("e", 1)).unwrap();
         tree
+    }
+
+    /// Returns the layout of `tree`, whose values include the number of elements.
+    fn layout<'o>(
+        tree: &'o Tree<(&'static str, usize)>,
+        maximum_length: Option<usize>,
+    ) -> TreeLayout<'o, (&'static str, usize)> {
+        tree.layout(maximum_length, |(_, length)| *length)
+    }
+
+    /// Returns the names of the nodes in `layout` with the elements that they cover.
+    fn names(layout: &TreeLayout<'_, (&'static str, usize)>) -> Vec<(Range<usize>, &'static str)> {
+        layout.nodes().iter().map(|(range, (name, _))| (range.clone(), *name)).collect()
+    }
+
+    /// Returns the ranges and the subtrees of the blocks in `layout`.
+    fn blocks<N>(layout: &TreeLayout<'_, N>) -> Vec<(Range<usize>, Range<usize>)> {
+        layout.blocks().iter().map(|block| (block.range(), block.subtree())).collect()
     }
 
     #[test]
@@ -472,148 +444,129 @@ mod tests {
     }
 
     #[test]
-    fn test_segment_new() {
-        let segment = Segment::new("answer", vec![1, 2]);
-        assert_eq!((*segment.label(), segment.tokens()), ("answer", [1, 2].as_slice()));
-
-        // Segments with equal tokens but different labels stay separate, and the other way around.
-        assert_ne!(segment, Segment::new("refusal", vec![1, 2]));
-        assert_ne!(segment, Segment::new("answer", vec![1]));
-    }
-
-    #[test]
-    fn test_token_tree_new() {
-        // Segments of a branch come before later segments of its parent, no matter when the tree received them.
+    fn test_tree_layout() {
+        // Children of a node come before its later siblings, no matter when the tree received them.
         let mut tree = Tree::new();
-        let prompt = tree.insert(None, Segment::new("prompt", vec![1])).unwrap();
-        let first = tree.insert(Some(prompt), Segment::new("first", vec![2])).unwrap();
-        let second = tree.insert(Some(prompt), Segment::new("second", vec![3])).unwrap();
-        tree.insert(Some(second), Segment::new("second end", vec![4])).unwrap();
-        tree.insert(Some(first), Segment::new("first end", vec![5])).unwrap();
-        let tree = TokenTree::new(tree, None);
-        assert_eq!(tree.tokens(), [1, 2, 5, 3, 4]);
-        assert_eq!(tree.positions(), [0, 1, 2, 1, 2]);
+        let prompt = tree.insert(None, ("prompt", 1)).unwrap();
+        let first = tree.insert(Some(prompt), ("first", 1)).unwrap();
+        let second = tree.insert(Some(prompt), ("second", 1)).unwrap();
+        tree.insert(Some(second), ("second end", 1)).unwrap();
+        tree.insert(Some(first), ("first end", 1)).unwrap();
+        assert_eq!(
+            names(&layout(&tree, None)),
+            [(0..1, "prompt"), (1..2, "first"), (2..3, "first end"), (3..4, "second"), (4..5, "second end")],
+        );
 
-        let tree = TokenTree::<()>::new(Tree::new(), None);
-        assert!(tree.tokens().is_empty());
-        assert!(tree.segments().entries().is_empty());
-        assert!(tree.blocks().is_empty());
-        assert!(!tree.is_truncated());
+        let tree = Tree::new();
+        let layout = layout(&tree, None);
+        assert!(layout.nodes().is_empty());
+        assert!(layout.positions().is_empty());
+        assert!(layout.blocks().is_empty());
+        assert!(!layout.is_truncated());
     }
 
     #[test]
-    fn test_token_tree_new_with_empty_segments() {
-        // A segment without tokens keeps its label, and the segments after it continue the tokens before it.
+    fn test_tree_layout_with_empty_nodes() {
+        // The nodes after one without elements continue the elements before it.
         let mut tree = Tree::new();
-        let start = tree.insert(None, Segment::new("start", Vec::new())).unwrap();
-        let question = tree.insert(Some(start), Segment::new("question", vec![1, 2])).unwrap();
-        let end = tree.insert(Some(question), Segment::new("end", Vec::new())).unwrap();
-        tree.insert(Some(end), Segment::new("answer", vec![3])).unwrap();
-        let tree = TokenTree::new(tree, None);
-        assert_eq!(tree.predecessors(), [None, Some(0), Some(1)]);
-        assert_eq!(tree.segments().entries(), [(0..0, "start"), (0..2, "question"), (2..2, "end"), (2..3, "answer")]);
-        assert_eq!(tree.blocks(), [TokenTreeBlock { tokens: 0..3, subtree_end: 3 }]);
+        let start = tree.insert(None, ("start", 0)).unwrap();
+        let question = tree.insert(Some(start), ("question", 2)).unwrap();
+        let end = tree.insert(Some(question), ("end", 0)).unwrap();
+        tree.insert(Some(end), ("answer", 1)).unwrap();
+        let layout = layout(&tree, None);
+        assert_eq!(layout.predecessors(), [None, Some(0), Some(1)]);
+        assert_eq!(names(&layout), [(0..0, "start"), (0..2, "question"), (2..2, "end"), (2..3, "answer")]);
+        assert_eq!(blocks(&layout), [(0..3, 0..3)]);
     }
 
     #[test]
-    fn test_token_tree_new_with_empty_segment_at_branch() {
-        // `prompt` has two continuations. The one without tokens branches again, so three tokens continue `prompt`.
+    fn test_tree_layout_with_empty_node_at_branch() {
+        // `prompt` has two children. The one without elements branches again, so three elements continue `prompt`.
         let mut tree = Tree::new();
-        let prompt = tree.insert(None, Segment::new("prompt", vec![1])).unwrap();
-        tree.insert(Some(prompt), Segment::new("refusal", vec![2])).unwrap();
-        let start = tree.insert(Some(prompt), Segment::new("start", Vec::new())).unwrap();
-        tree.insert(Some(start), Segment::new("first", vec![3])).unwrap();
-        tree.insert(Some(start), Segment::new("second", vec![4])).unwrap();
-        let tree = TokenTree::new(tree, None);
-        assert_eq!(tree.predecessors(), [None, Some(0), Some(0), Some(0)]);
-        let blocks = tree.blocks().iter().map(|block| (block.tokens(), block.subtree())).collect::<Vec<_>>();
-        assert_eq!(blocks, [(0..1, 0..4), (1..2, 1..2), (2..3, 2..3), (3..4, 3..4)]);
+        let prompt = tree.insert(None, ("prompt", 1)).unwrap();
+        tree.insert(Some(prompt), ("refusal", 1)).unwrap();
+        let start = tree.insert(Some(prompt), ("start", 0)).unwrap();
+        tree.insert(Some(start), ("first", 1)).unwrap();
+        tree.insert(Some(start), ("second", 1)).unwrap();
+        let layout = layout(&tree, None);
+        assert_eq!(layout.predecessors(), [None, Some(0), Some(0), Some(0)]);
+        assert_eq!(blocks(&layout), [(0..1, 0..4), (1..2, 1..2), (2..3, 2..3), (3..4, 3..4)]);
     }
 
     #[test]
-    fn test_token_tree_new_with_maximum_length() {
-        // The segment `d` does not fit after `c`, but `e` still does.
-        let tree = TokenTree::new(example_tree(), Some(7));
-        assert_eq!(tree.tokens(), [1, 2, 3, 4, 5, 9]);
-        assert_eq!(tree.segments().entries(), [(0..2, "a"), (2..4, "b"), (4..5, "c"), (5..6, "e")]);
+    fn test_tree_layout_with_maximum_length() {
+        // The node `d` does not fit after `c`, but `e` still does.
+        let tree = example_tree();
+        assert_eq!(names(&layout(&tree, Some(7))), [(0..2, "a"), (2..4, "b"), (4..5, "c"), (5..6, "e")]);
 
-        // The segments `c` and `d` continue `b`, so the tree leaves them out along with it.
-        let tree = TokenTree::new(example_tree(), Some(3));
-        assert_eq!(tree.tokens(), [1, 2, 9]);
-        assert_eq!(tree.positions(), [0, 1, 0]);
+        // The nodes `c` and `d` continue `b`, so the layout leaves them out along with it.
+        let short = layout(&tree, Some(3));
+        assert_eq!(names(&short), [(0..2, "a"), (2..3, "e")]);
+        assert_eq!(short.positions(), [0, 1, 0]);
 
-        let tree = TokenTree::new(example_tree(), Some(0));
-        assert!(tree.tokens().is_empty());
-        assert!(tree.is_truncated());
+        assert!(layout(&tree, Some(0)).nodes().is_empty());
     }
 
     #[test]
-    fn test_token_tree_tokens() {
-        assert_eq!(TokenTree::new(example_tree(), None).tokens(), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    fn test_tree_layout_nodes() {
+        let expected = [(0..2, "a"), (2..4, "b"), (4..5, "c"), (5..8, "d"), (8..9, "e")];
+        assert_eq!(names(&layout(&example_tree(), None)), expected);
     }
 
     #[test]
-    fn test_token_tree_positions() {
-        assert_eq!(TokenTree::new(example_tree(), None).positions(), [0, 1, 2, 3, 4, 4, 5, 6, 0]);
+    fn test_tree_layout_positions() {
+        assert_eq!(layout(&example_tree(), None).positions(), [0, 1, 2, 3, 4, 4, 5, 6, 0]);
     }
 
     #[test]
-    fn test_token_tree_predecessors() {
+    fn test_tree_layout_predecessors() {
         let expected = [None, Some(0), Some(1), Some(2), Some(3), Some(3), Some(5), Some(6), None];
-        assert_eq!(TokenTree::new(example_tree(), None).predecessors(), expected);
+        assert_eq!(layout(&example_tree(), None).predecessors(), expected);
     }
 
     #[test]
-    fn test_token_tree_segments() {
-        let tree = TokenTree::new(example_tree(), None);
-        assert_eq!(tree.segments().extent(), 9);
-        assert_eq!(tree.segments().entries(), [(0..2, "a"), (2..4, "b"), (4..5, "c"), (5..8, "d"), (8..9, "e")]);
+    fn test_tree_layout_blocks() {
+        // The node `b` is the only child of `a`, so both are in the same block.
+        let expected = [(0..4, 0..8), (4..5, 4..5), (5..8, 5..8), (8..9, 8..9)];
+        assert_eq!(blocks(&layout(&example_tree(), None)), expected);
     }
 
     #[test]
-    fn test_token_tree_blocks() {
-        // The segment `b` is the only continuation of `a`, so both are in the same block.
-        let tree = TokenTree::new(example_tree(), None);
-        let blocks = tree.blocks().iter().map(|block| (block.tokens(), block.subtree())).collect::<Vec<_>>();
-        assert_eq!(blocks, [(0..4, 0..8), (4..5, 4..5), (5..8, 5..8), (8..9, 8..9)]);
-    }
-
-    #[test]
-    fn test_token_tree_blocks_nested_branches() {
-        // The subtrees of the tokens 2 and 4 end at the same index, because the token after them continues the token 1.
+    fn test_tree_layout_blocks_nested_branches() {
+        // Every node is one element. The subtrees of `b` and `d` end at the same index, because `e` continues `a`.
         let mut tree = Tree::new();
-        let root = tree.insert(None, Segment::new((), vec![1])).unwrap();
-        let branch = tree.insert(Some(root), Segment::new((), vec![2])).unwrap();
-        tree.insert(Some(branch), Segment::new((), vec![3])).unwrap();
-        tree.insert(Some(branch), Segment::new((), vec![4])).unwrap();
-        tree.insert(Some(root), Segment::new((), vec![5, 6])).unwrap();
-        let tree = TokenTree::new(tree, None);
-        let blocks = tree.blocks().iter().map(|block| (block.tokens(), block.subtree())).collect::<Vec<_>>();
-        assert_eq!(blocks, [(0..1, 0..6), (1..2, 1..4), (2..3, 2..3), (3..4, 3..4), (4..6, 4..6)]);
+        let a = tree.insert(None, "a").unwrap();
+        let b = tree.insert(Some(a), "b").unwrap();
+        tree.insert(Some(b), "c").unwrap();
+        tree.insert(Some(b), "d").unwrap();
+        let e = tree.insert(Some(a), "e").unwrap();
+        tree.insert(Some(e), "f").unwrap();
+        let layout = tree.layout(None, |_| 1);
+        assert_eq!(blocks(&layout), [(0..1, 0..6), (1..2, 1..4), (2..3, 2..3), (3..4, 3..4), (4..6, 4..6)]);
 
-        // Each token sees exactly the tokens that following the predecessors leads to.
-        for index in 0..tree.tokens().len() {
-            let visible = tree.blocks().iter().filter(|block| block.subtree().contains(&index));
-            let visible = visible.flat_map(|block| block.tokens()).filter(|token| *token <= index);
-            let mut path = successors(Some(index), |token| tree.predecessors()[*token]).collect::<Vec<_>>();
+        // The path of each element is the same as the one that following the predecessors leads to.
+        for index in 0..layout.positions().len() {
+            let ancestors = layout.blocks().iter().filter(|block| block.subtree().contains(&index));
+            let elements = ancestors.flat_map(|block| block.range()).filter(|element| *element <= index);
+            let mut path = successors(Some(index), |element| layout.predecessors()[*element]).collect::<Vec<_>>();
             path.reverse();
-            assert_eq!(visible.collect::<Vec<_>>(), path);
+            assert_eq!(elements.collect::<Vec<_>>(), path);
         }
     }
 
     #[test]
-    fn test_token_tree_is_truncated() {
-        assert!(!TokenTree::new(example_tree(), Some(9)).is_truncated());
-        assert!(TokenTree::new(example_tree(), Some(8)).is_truncated());
+    fn test_tree_layout_is_truncated() {
+        assert!(!layout(&example_tree(), Some(9)).is_truncated());
+        assert!(layout(&example_tree(), Some(8)).is_truncated());
     }
 
     #[test]
-    fn test_token_tree_block_tokens() {
-        assert_eq!(TokenTreeBlock { tokens: 2..4, subtree_end: 7 }.tokens(), 2..4);
+    fn test_tree_block_range() {
+        assert_eq!(TreeBlock { range: 2..4, subtree_end: 7 }.range(), 2..4);
     }
 
     #[test]
-    fn test_token_tree_block_subtree() {
-        assert_eq!(TokenTreeBlock { tokens: 2..4, subtree_end: 7 }.subtree(), 2..7);
+    fn test_tree_block_subtree() {
+        assert_eq!(TreeBlock { range: 2..4, subtree_end: 7 }.subtree(), 2..7);
     }
 }

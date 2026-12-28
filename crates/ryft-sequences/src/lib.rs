@@ -22,9 +22,9 @@
 //!   - [`processors`] composes transformations. A [`Processor`] can return the transformed sequence with its
 //!     [`Alignment`], and [`Processor::then`] joins the alignments of consecutive processors. A [`StreamingProcessor`]
 //!     transforms a sequence as its chunks arrive.
-//!   - [`trees`] joins sequences that start alike. A [`Tree`] stores the values that they share once. If the values are
-//!     [`Segment`]s of tokens, a [`TokenTree`] lays them out as one sequence, so that a model processes shared tokens
-//!     only once, and provides the positions and blocks that keep its branches apart.
+//!   - [`trees`] joins sequences that start alike. A [`Tree`] stores the values that they share once. A
+//!     [`TreeLayout`] places its nodes one after another, so that a model processes shared tokens only once. It
+//!     provides the positions and blocks that keep the branches apart.
 
 pub mod alignments;
 pub mod annotations;
@@ -43,7 +43,7 @@ pub use renderers::{
     Inkling2Renderer, JsonError, JsonFormat, JsonValue, Message, Messages, Mistral5Renderer, MuseGlimmer1_5Renderer,
     ReasoningEffort, Region, RenderedConversation, Renderer, RendererError, Role, Tool, ToolCall, Turn,
 };
-pub use trees::{NodeId, Segment, TokenTree, TokenTreeBlock, Tree, TreeError, TreeNode};
+pub use trees::{NodeId, Tree, TreeBlock, TreeError, TreeLayout, TreeNode};
 
 // The path starts with `self` because the external `tokenizers` crate has the same name as the module.
 pub use self::tokenizers::{
