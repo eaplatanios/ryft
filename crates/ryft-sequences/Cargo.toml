@@ -28,6 +28,7 @@ pre-release-replacements = [
 
 [dependencies]
 aho-corasick.workspace = true
+base64.workspace = true
 bitcannon.workspace = true
 fancy-regex.workspace = true
 lru.workspace = true
@@ -40,7 +41,6 @@ tokenizers.workspace = true
 unicode-normalization.workspace = true
 
 [dev-dependencies]
-base64.workspace = true
 indoc.workspace = true
 pretty_assertions.workspace = true
 sha2.workspace = true

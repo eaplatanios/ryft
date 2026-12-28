@@ -1,6 +1,8 @@
 use std::fs::read_to_string;
 use std::path::Path;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, from_str};
 
 use crate::tokenizers::byte_pair_encoding::{
@@ -12,11 +14,11 @@ use crate::tokenizers::{
 };
 use crate::{AlignedOutput, StreamingProcessor};
 
-// TODO(eaplatanios): Review from here onwards.
+/// Largest supported number of special tokens. Loading names every special token that a file declares without
+/// listing, so this bound keeps a malformed count from exhausting memory.
+const MAXIMUM_SPECIAL_TOKEN_COUNT: usize = 65_536;
 
 /// [`Tokenizer`] for Byte Pair Encoding (BPE) with a [Tekken] vocabulary of ranked byte strings.
-///
-/// [Tekken]: https://mistralai.github.io/mistral-common/code_reference/mistral_common/tokens/tokenizers/tekken/
 ///
 /// The first `config.default_num_special_tokens` identifiers belong to special tokens. An ordinary token of rank `r`
 /// has identifier `r` plus the number of special tokens. The first 256 ranks are the single bytes in increasing order.
@@ -24,9 +26,11 @@ use crate::{AlignedOutput, StreamingProcessor};
 /// unlisted special token `<SPECIAL_n>` after its identifier `n`. Generating these names costs memory even for a small
 /// file, so Ryft limits the number of special tokens to 65,536.
 ///
-/// The [`BytePairEncodingTokenizer`] it wraps encodes each match of `config.pattern` independently and drops
-/// unmatched text. Use [`SpecialTokenEncoding::Literal`] for the behavior of `mistral-common`. Decoding treats each run
-/// of ordinary tokens between special tokens separately, even when skipping special tokens.
+/// The [`BytePairEncodingTokenizer`] it wraps encodes each match of `config.pattern` independently and drops unmatched
+/// text. Use [`SpecialTokenEncoding::Literal`] for the behavior of `mistral-common`. Decoding treats each run of
+/// ordinary tokens between special tokens separately, even when skipping special tokens.
+///
+/// [Tekken]: https://mistralai.github.io/mistral-common/code_reference/mistral_common/tokens/tokenizers/tekken/
 #[derive(Clone, Debug)]
 pub struct TekkenTokenizer {
     /// Tokenizer built from the effective vocabulary after truncation and reserved name expansion.
@@ -35,6 +39,9 @@ pub struct TekkenTokenizer {
 
 impl TekkenTokenizer {
     /// Creates a [`TekkenTokenizer`] from the contents of a `tekken.json` file.
+    ///
+    /// Each ordinary token in the configured vocabulary must have a non-empty `token_bytes` string in the standard
+    /// base64 alphabet with required padding and zero [pad bits](https://www.rfc-editor.org/rfc/rfc4648#section-3.5).
     ///
     /// # Errors
     ///
@@ -129,7 +136,8 @@ impl TekkenTokenizer {
         if special_token_entries.len() > special_token_count {
             return Err(TokenizerError::Serialization {
                 message: format!(
-                    "`special_tokens` must have at most `{special_token_count}` entries but has `{}`",
+                    "`special_tokens` must have at most `{}` entries but has `{}`",
+                    special_token_count,
                     special_token_entries.len(),
                 ),
             });
@@ -142,12 +150,14 @@ impl TekkenTokenizer {
                     message: format!("`special_tokens[{index}]` must be an object"),
                 });
             };
+
             let rank = entry.get("rank").unwrap_or(&Value::Null);
             if rank.as_u64() != Some(index as u64) {
                 return Err(TokenizerError::Serialization {
                     message: format!("`special_tokens[{index}].rank` must be `{index}` but is `{rank}`"),
                 });
             }
+
             match entry.get("token_str") {
                 Some(Value::String(token)) if !token.is_empty() => special_tokens.push(token.clone()),
                 _ => {
@@ -160,6 +170,7 @@ impl TekkenTokenizer {
 
         special_tokens.extend((special_tokens.len()..special_token_count).map(|id| format!("<SPECIAL_{id}>")));
 
+        // TODO(eaplatanios): Inline this closure.
         let serialization_error =
             |error: BytePairEncodingError| TokenizerError::Serialization { message: error.to_string() };
         let mut builder = BytePairEncodingTokenizerBuilder::new(special_tokens).map_err(serialization_error)?;
@@ -171,7 +182,8 @@ impl TekkenTokenizer {
         if token_entries.len() < ordinary_token_count {
             return Err(TokenizerError::Serialization {
                 message: format!(
-                    "`vocab` must have at least `{ordinary_token_count}` entries but has `{}`",
+                    "`vocab` must have at least `{}` entries but has `{}`",
+                    ordinary_token_count,
                     token_entries.len(),
                 ),
             });
@@ -190,7 +202,7 @@ impl TekkenTokenizer {
             }
 
             let bytes = match entry.get("token_bytes") {
-                Some(Value::String(encoded)) => decode_base64(encoded).filter(|bytes| !bytes.is_empty()),
+                Some(Value::String(encoded)) => STANDARD.decode(encoded).ok().filter(|bytes| !bytes.is_empty()),
                 _ => None,
             }
             .ok_or_else(|| TokenizerError::Serialization {
@@ -264,59 +276,10 @@ impl Tokenizer for TekkenTokenizer {
     }
 }
 
-/// Largest supported number of special tokens. Loading names every special token that a file declares without
-/// listing, so this bound keeps a malformed count from exhausting memory.
-const MAXIMUM_SPECIAL_TOKEN_COUNT: usize = 65_536;
-
-/// Decodes `text` in the standard padded base64 alphabet, returning [`None`] if `text` is not valid base64.
-///
-/// The bits below the last byte of a padded chunk must be zero, so every byte string has exactly one accepted encoding,
-/// as in the canonical encoding of [RFC 4648](https://www.rfc-editor.org/rfc/rfc4648#section-3.5).
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
-    let text = text.as_bytes();
-    if !text.len().is_multiple_of(4) {
-        return None;
-    }
-
-    let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
-    for (index, chunk) in text.chunks(4).enumerate() {
-        // Only the last chunk may end with one or two padding characters.
-        let last = (index + 1) * 4 == text.len();
-        let padding = if last { chunk.iter().rev().take_while(|&&character| character == b'=').count() } else { 0 };
-        if padding > 2 {
-            return None;
-        }
-
-        let mut value = 0u32;
-        for &character in &chunk[..4 - padding] {
-            let sextet = match character {
-                b'A'..=b'Z' => character - b'A',
-                b'a'..=b'z' => character - b'a' + 26,
-                b'0'..=b'9' => character - b'0' + 52,
-                b'+' => 62,
-                b'/' => 63,
-                _ => return None,
-            };
-            value = value << 6 | u32::from(sextet);
-        }
-
-        // Each padding character leaves two bits of the last sextet without a byte.
-        if value & ((1 << (2 * padding)) - 1) != 0 {
-            return None;
-        }
-        value <<= 6 * padding;
-        bytes.extend_from_slice(&value.to_be_bytes()[1..4 - padding]);
-    }
-
-    Some(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs::write;
 
-    use base64::Engine;
-    use base64::engine::general_purpose::STANDARD;
     use pretty_assertions::assert_eq;
     use serde_json::json;
     use tempfile::tempdir;
@@ -521,10 +484,23 @@ mod tests {
             }),
             Err(TokenizerError::Serialization { message }) if message == "`vocab[3].rank` must be `3` but is `null`",
         ));
+
+        // The canonical encodings of byte 3 and "ab" are "Aw==" and "YWI=". Reject missing padding and nonzero pad bits
+        // even when a permissive decoder would return the expected bytes.
         assert!(matches!(
-            modified_tokenizer(|definition| definition["vocab"][3]["token_bytes"] = json!("A")),
+            modified_tokenizer(|definition| definition["vocab"][3]["token_bytes"] = json!("Aw")),
             Err(TokenizerError::Serialization { message })
                 if message == "`vocab[3].token_bytes` must be a non-empty base64 string",
+        ));
+        assert!(matches!(
+            modified_tokenizer(|definition| definition["vocab"][3]["token_bytes"] = json!("Ax==")),
+            Err(TokenizerError::Serialization { message })
+                if message == "`vocab[3].token_bytes` must be a non-empty base64 string",
+        ));
+        assert!(matches!(
+            modified_tokenizer(|definition| definition["vocab"][257]["token_bytes"] = json!("YWJ=")),
+            Err(TokenizerError::Serialization { message })
+                if message == "`vocab[257].token_bytes` must be a non-empty base64 string",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["vocab"][257]["token_bytes"] = json!("")),
@@ -620,23 +596,5 @@ mod tests {
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
         assert_eq!(decoder.process(&[1]), Ok("ab".to_owned()));
         assert_eq!(decoder.finish(&[265, 5]), Ok("é<SPECIAL_5>".to_owned()));
-    }
-
-    #[test]
-    fn test_decode_base64() {
-        assert_eq!(decode_base64(""), Some(vec![]));
-        assert_eq!(decode_base64("YQ=="), Some(b"a".to_vec()));
-        assert_eq!(decode_base64("YWI="), Some(b"ab".to_vec()));
-        assert_eq!(decode_base64("YWJj"), Some(b"abc".to_vec()));
-        assert_eq!(decode_base64("+/8="), Some(vec![0xfb, 0xff]));
-
-        assert_eq!(decode_base64("YQ="), None);
-        assert_eq!(decode_base64("Y==="), None);
-        assert_eq!(decode_base64("YQ==YQ=="), None);
-        assert_eq!(decode_base64("YQ!="), None);
-
-        // Non-zero bits below the last byte of a padded chunk would give a byte string a second encoding.
-        assert_eq!(decode_base64("YR=="), None);
-        assert_eq!(decode_base64("YWJ="), None);
     }
 }
