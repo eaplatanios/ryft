@@ -240,10 +240,9 @@ impl<N, T> ProcessedNode<N, T> {
     }
 }
 
-// TODO(eaplatanios): Should this be renamed to `TreeNodeId`? Or moved to `graphs.rs` and kept as `NodeId`?
 /// Identifier of a node in the [`Tree`] that returned it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct NodeId(usize);
+pub struct TreeNodeId(usize);
 
 /// Node of a [`Tree`].
 #[derive(Clone, Debug, PartialEq)]
@@ -252,7 +251,7 @@ pub struct TreeNode<N> {
     value: N,
 
     /// Nodes that continue this one, in the order in which they were added.
-    children: Vec<NodeId>,
+    children: Vec<TreeNodeId>,
 }
 
 impl<N> TreeNode<N> {
@@ -264,7 +263,7 @@ impl<N> TreeNode<N> {
 
     /// Returns the nodes that continue this one, in the order in which they were added.
     #[inline]
-    pub fn children(&self) -> &[NodeId] {
+    pub fn children(&self) -> &[TreeNodeId] {
         &self.children
     }
 }
@@ -291,11 +290,11 @@ impl<N> TreeNode<N> {
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tree<N> {
-    /// Nodes in the order in which they were added. The value of a [`NodeId`] is an index into this vector.
+    /// Nodes in the order in which they were added. The value of a [`TreeNodeId`] is an index into this vector.
     nodes: Vec<TreeNode<N>>,
 
     /// Nodes that start a sequence.
-    roots: Vec<NodeId>,
+    roots: Vec<TreeNodeId>,
 }
 
 impl<N> Tree<N> {
@@ -307,13 +306,13 @@ impl<N> Tree<N> {
 
     /// Returns the nodes that start a sequence, in the order in which they were added.
     #[inline]
-    pub fn roots(&self) -> &[NodeId] {
+    pub fn roots(&self) -> &[TreeNodeId] {
         &self.roots
     }
 
     /// Returns the node `id`, or [`None`] if this tree does not have it.
     #[inline]
-    pub fn node(&self, id: NodeId) -> Option<&TreeNode<N>> {
+    pub fn node(&self, id: TreeNodeId) -> Option<&TreeNode<N>> {
         self.nodes.get(id.0)
     }
 
@@ -328,7 +327,7 @@ impl<N> Tree<N> {
     /// Returns [`TreeError::UnknownParent`] if this tree has no node `parent`. This only happens if the identifier
     /// comes from another tree. This function cannot detect such an identifier if this tree has as many nodes itself,
     /// so only pass identifiers that this tree returned.
-    pub fn insert(&mut self, parent: Option<NodeId>, value: N) -> Result<NodeId, TreeError>
+    pub fn insert(&mut self, parent: Option<TreeNodeId>, value: N) -> Result<TreeNodeId, TreeError>
     where
         N: PartialEq,
     {
@@ -341,8 +340,8 @@ impl<N> Tree<N> {
     }
 
     /// Adds a node even if there is an equal one with the same `parent`, which this tree must have.
-    pub(crate) fn append(&mut self, parent: Option<NodeId>, value: N) -> NodeId {
-        let id = NodeId(self.nodes.len());
+    pub(crate) fn append(&mut self, parent: Option<TreeNodeId>, value: N) -> TreeNodeId {
+        let id = TreeNodeId(self.nodes.len());
         self.nodes.push(TreeNode { value, children: Vec::new() });
         match parent {
             None => self.roots.push(id),
@@ -461,10 +460,10 @@ impl<N> Tree<N> {
     /// # Errors
     ///
     /// Returns [`TreeError::UnknownParent`] if this tree has no node `parent`.
-    fn children_of(&self, parent: Option<NodeId>) -> Result<&[NodeId], TreeError> {
+    fn children_of(&self, parent: Option<TreeNodeId>) -> Result<&[TreeNodeId], TreeError> {
         match parent {
             None => Ok(&self.roots),
-            Some(NodeId(parent)) => match self.nodes.get(parent) {
+            Some(TreeNodeId(parent)) => match self.nodes.get(parent) {
                 Some(parent) => Ok(&parent.children),
                 None => Err(TreeError::UnknownParent { parent, node_count: self.nodes.len() }),
             },
@@ -515,10 +514,10 @@ impl<N: Clone + PartialEq, T: PartialEq> Tree<ProcessedNode<N, T>> {
     /// not change in either case.
     pub fn insert_path<Target>(
         &mut self,
-        mut parent: Option<NodeId>,
+        mut parent: Option<TreeNodeId>,
         path: &[N],
         output: Processed<Nodes, Target, Vec<T>>,
-    ) -> Result<Option<NodeId>, TreeError> {
+    ) -> Result<Option<TreeNodeId>, TreeError> {
         // Find all errors before adding the first node. The output can have another extent than its alignment,
         // because `Processed` relies on the extent that its creator states.
         self.children_of(parent)?;
@@ -1033,7 +1032,7 @@ mod tests {
         let original = tree.clone();
 
         // An empty path also needs a parent that exists.
-        let unknown = Some(NodeId(1));
+        let unknown = Some(TreeNodeId(1));
         let error = TreeError::UnknownParent { parent: 1, node_count: 1 };
         assert_eq!(tree.insert_path(unknown, &["b"], processed(1, &[('b', &[0])])), Err(error.clone()));
         assert_eq!(tree.insert_path(unknown, &[], processed(0, &[])), Err(error));

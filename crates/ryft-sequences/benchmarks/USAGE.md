@@ -33,7 +33,7 @@ The first three arguments are required. Supply all preceding arguments to change
 | ---------- | ------------------------------------------------------------------------------------------------------ |
 | Operation  | `load`, `first`, `fresh`, `repeated`, `mixed`, `stream` or `batch`                                     |
 | Model      | `synthetic`, `single`, `double`, `triple`, `unbounded`, `tekken`, `ranked` or an absolute file path    |
-| Corpus     | `synthetic`, `short`, `multilingual`, `long`, `digits`, `empty` or an absolute path to a local file    |
+| Corpus     | `synthetic`, `code:<bytes>`, `short`, `multilingual`, `long`, `digits`, `empty` or an absolute path    |
 | Documents  | Defaults to 64 for `synthetic`, all documents for a local file and one otherwise                       |
 | Trials     | Positive integer, default 5                                                                            |
 | Mode       | `literal` (default) or `parse`                                                                         |
@@ -47,11 +47,36 @@ models share a byte vocabulary, a pattern and one special token. The first loads
 same inputs directly to `BytePairEncodingTokenizer::from_ranks`. A local model named `tekken.json` uses the Tekken
 loader. Other paths use the Hugging Face loader. The benchmark never downloads a file or modifies its contents.
 
-The synthetic corpus uses a deterministic sequence of indexed identifiers alongside code, multilingual text and special
-tokens. The other built-in corpora repeat a fixed document. A local `.json` corpus holds a JSON array of UTF-8 strings,
-one per document, including empty strings. Other corpus paths supply one UTF-8 document. A count selects the first
-documents in order. To compare source trees, save an array in sorted path order before editing, record the paths and
-revisions, and reuse that array for both binaries.
+The `synthetic` corpus uses a deterministic sequence of indexed identifiers alongside code, multilingual text and
+special tokens. The `code:<bytes>` corpus generates ASCII source code with document and line numbers in the identifiers
+and keeps the requested number of bytes per document. The other built-in corpora repeat a fixed document.
+
+A local `.json` corpus holds a JSON array of UTF-8 strings, one per document, including empty strings. Other corpus
+paths supply one UTF-8 document. A count selects the first documents in order. To compare source trees, save an array in
+sorted path order before editing, record the paths and revisions, and reuse that array for both binaries.
+
+## Check Long Segments and Cache Capacity
+
+Compare two prefixes of the same document around the 500,000-byte limit for delegating a single-digit CL100K split
+without checking whitespace runs. The extra byte should have little effect on throughput for ordinary code. Run the same
+commands with `ranked` to exercise the Tekken pattern.
+
+```sh
+cargo bench --locked -p ryft-sequences --bench sequences -- repeated single code:500000 1 5
+cargo bench --locked -p ryft-sequences --bench sequences -- repeated single code:500001 1 5
+```
+
+To vary the number of cached IDs while keeping document size fixed, set `GEMMA` to the absolute path of a local
+`Gemma-4-31B-it` `tokenizer.json`. These document counts bracket the default budget of 1,048,832 IDs that `tk-encode`
+0.1.0 stores outside its cache entries. Check `tokens` in each JSON record and adjust the counts for other vocabularies.
+If the cache evicts earlier documents during warmup, `repeated` throughput can fall to the `fresh` rate.
+
+```sh
+for count in 220 230; do
+    cargo bench --locked -p ryft-sequences --bench sequences -- fresh "$GEMMA" code:8000 "$count" 5
+    cargo bench --locked -p ryft-sequences --bench sequences -- repeated "$GEMMA" code:8000 "$count" 5
+done
+```
 
 ## Read the Results
 

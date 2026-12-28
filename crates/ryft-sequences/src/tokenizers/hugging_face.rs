@@ -16,7 +16,7 @@ use tokenizers::{EncodeOptions, Token, Tokenizer as Encoder, from_json as load_e
 
 use crate::tokenizers::alignment::{OriginCursor, TokenOrigins, align_text, align_tokens};
 use crate::tokenizers::decoding::PendingBytes;
-use crate::tokenizers::matching::{LiteralTokenMatcher, MAXIMUM_NATIVE_SPLIT_BYTES, SplitPattern};
+use crate::tokenizers::matching::{LiteralTokenMatcher, SplitPattern, can_split_natively};
 use crate::tokenizers::normalization::NormalizedText;
 use crate::tokenizers::{
     Bytes, PendingTextEncoder, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, TokenizerError, Tokens,
@@ -419,20 +419,14 @@ impl HuggingFaceTokenizer {
         let text = normalized.text();
         let mut pieces = Vec::new();
         let encoded_length = match &self.alphabet {
-            Alphabet::ByteLevel { delegation_limit: Some(limit), .. } if finish && text.len() <= *limit => {
-                pieces.push(text);
-                text.len()
-            }
+            Alphabet::ByteLevel { delegation, .. } if finish && delegation.allows(text) => text.len(),
             Alphabet::ByteLevel { split_patterns, .. } => {
                 // An encoder that splits text itself leaves each of these pieces whole. The only lookahead in the
                 // patterns that it recognizes is `\s+(?!\S)`, which also matches at the end of a piece.
                 Self::split_segment(text, split_patterns, finish, &mut pieces)?
             }
-            Alphabet::Unicode(space_marker) => {
-                let end = if finish { text.len() } else { self.merge_boundary(text, *space_marker) };
-                pieces.push(&text[..end]);
-                end
-            }
+            Alphabet::Unicode(_) if finish => text.len(),
+            Alphabet::Unicode(space_marker) => self.merge_boundary(text, *space_marker),
         };
 
         // The next chunk of a stream normalizes the rest of the original text again, so that rest cannot start between
@@ -441,6 +435,9 @@ impl HuggingFaceTokenizer {
             return Ok(0);
         }
 
+        // Only the patterns that Ryft applies itself need a buffer of pieces.
+        let segment = &text[..encoded_length];
+        let pieces = if pieces.is_empty() { from_ref(&segment) } else { &pieces };
         let mut encoded = Vec::new();
         for piece in pieces {
             self.encoder
@@ -449,7 +446,7 @@ impl HuggingFaceTokenizer {
         }
 
         let origin_count = origins.as_deref().map_or(0, Vec::len);
-        self.append_tokens(&text[..encoded_length], offset, &encoded, tokens, origins.as_deref_mut())?;
+        self.append_tokens(segment, offset, &encoded, tokens, origins.as_deref_mut())?;
         if !normalized.is_changed() {
             return Ok(encoded_length);
         }
@@ -507,9 +504,15 @@ impl HuggingFaceTokenizer {
             tokens.truncate(start);
         }
 
-        for token in encoded {
-            tokens.push(self.encoder_vocabulary.id(token.id() as usize)?);
+        // With no placeholders, every dense identifier maps directly to an original identifier.
+        if self.encoder_vocabulary.missing_bytes.is_empty() {
+            tokens.extend(encoded.iter().map(|token| self.encoder_vocabulary.ids[token.id() as usize]));
+        } else {
+            for token in encoded {
+                tokens.push(self.encoder_vocabulary.id(token.id() as usize)?);
+            }
         }
+
         if let Some(origins) = origins {
             self.record_origins(segment, offset, &tokens[start..], origins)?;
         }
@@ -810,6 +813,30 @@ impl StreamingProcessor<[TokenId]> for HuggingFaceTokenDecoder<'_> {
     }
 }
 
+/// When the underlying byte-level encoder can replace Ryft's regular expression matcher.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SplitDelegation {
+    /// Ryft applies the patterns itself.
+    Never,
+
+    /// The encoder already supports this pattern directly.
+    Always,
+
+    /// The single-digit CL100K pattern requires preserving the original matcher's backtracking limits.
+    BoundedWhitespace,
+}
+
+impl SplitDelegation {
+    /// Returns whether the encoder can split the complete segment `text`.
+    fn allows(self, text: &str) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Always => true,
+            Self::BoundedWhitespace => can_split_natively(text),
+        }
+    }
+}
+
 /// Initial symbols and decoding policy of a BPE tokenizer.
 #[derive(Clone, Debug)]
 enum Alphabet {
@@ -821,9 +848,8 @@ enum Alphabet {
         /// Patterns of the `Split` steps, which apply in order.
         split_patterns: Vec<SplitPattern>,
 
-        /// Maximum length in bytes of a complete segment that the encoder splits itself, or [`None`] if Ryft always
-        /// splits the text. Incomplete segments still need the patterns to locate the unsettled suffix.
-        delegation_limit: Option<usize>,
+        /// When the encoder can split a complete segment. Streaming still needs the patterns for unsettled text.
+        delegation: SplitDelegation,
     },
 
     /// Unicode characters with a replacement for spaces and complete byte fallback.
@@ -931,7 +957,7 @@ impl Alphabet {
         }
 
         let mut split_patterns = Vec::with_capacity(splits.len());
-        let mut delegation_limit = None;
+        let mut delegation = SplitDelegation::Never;
         for (index, split) in splits.iter().enumerate() {
             let path = format!("pre_tokenizer.pretokenizers[{index}]");
             let pattern = parse_split(split, &path, "Regex")?;
@@ -940,11 +966,11 @@ impl Alphabet {
             // except the bare `\p{N}`. Keep two-digit and unbounded runs on Ryft's splitter.
             if splits.len() == 1 {
                 if matches!(pattern, GPT2 | CL100K | O200K | TEKKEN | KIMI_K2) {
-                    delegation_limit = Some(usize::MAX);
+                    delegation = SplitDelegation::Always;
                 } else if definition["version"] != "2.0" && pattern == CL100K.replace(r"\p{N}{1,3}", r"\p{N}") {
                     // Only version 1 (including an omitted version) converts the string to the regex object the
                     // encoder requires. Keep accepting version 2 files with this string on Ryft's path.
-                    delegation_limit = Some(MAXIMUM_NATIVE_SPLIT_BYTES);
+                    delegation = SplitDelegation::BoundedWhitespace;
                 }
             }
 
@@ -954,7 +980,7 @@ impl Alphabet {
         }
 
         let nfc = definition["normalizer"]["type"] == "NFC";
-        Ok(Self::ByteLevel { nfc, split_patterns, delegation_limit })
+        Ok(Self::ByteLevel { nfc, split_patterns, delegation })
     }
 
     /// Builds the ordinary encoder and maps its dense identifiers back to the original vocabulary.
@@ -964,10 +990,10 @@ impl Alphabet {
         vocabulary: &mut HashMap<String, TokenId>,
         entries: &mut HashMap<TokenId, VocabularyEntry>,
     ) -> Result<(Encoder, EncoderVocabulary), TokenizerError> {
-        if let Self::ByteLevel { split_patterns, delegation_limit, .. } = self {
+        if let Self::ByteLevel { split_patterns, delegation, .. } = self {
             // Ryft normalizes the text itself because it has to know where each normalized character comes from.
             definition["normalizer"] = Value::Null;
-            if delegation_limit.is_none() && !split_patterns.is_empty() {
+            if *delegation == SplitDelegation::Never && !split_patterns.is_empty() {
                 definition["pre_tokenizer"] = Value::Null;
             }
         }
@@ -2455,12 +2481,36 @@ mod tests {
                 }
             })
             .unwrap();
-            let Alphabet::ByteLevel { delegation_limit, .. } = tokenizer.alphabet else { unreachable!() };
-            assert_eq!(delegation_limit.is_some(), delegated);
+            let Alphabet::ByteLevel { delegation, .. } = tokenizer.alphabet else { unreachable!() };
+            assert_eq!(delegation != SplitDelegation::Never, delegated);
             assert_eq!(tokenizer.encode(text, SpecialTokenEncoding::Literal), Ok(expected));
             assert_streamed_encoding(&tokenizer, "11<c>111", SpecialTokenEncoding::Literal);
             assert_streamed_encoding(&tokenizer, "11<c>111", SpecialTokenEncoding::Parse);
         }
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_encode_long_segment() {
+        let tokenizer = modified_tokenizer(|definition| {
+            definition["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(CL100K.replace("{1,3}", ""));
+        })
+        .unwrap();
+
+        // The last " ab" crosses the whitespace check's window boundary. The final chunk completes the word
+        // and supplies the added token that closes the segment.
+        let text = format!("{}<c>!", " ab".repeat(166_667));
+        let (tokens, alignment) =
+            tokenizer.encode_with_alignment(&text, SpecialTokenEncoding::Parse).unwrap().into_parts();
+        assert_eq!(tokens.len(), 166_668);
+        assert!(tokens[..166_667].iter().all(|&id| id == 9));
+        assert_eq!(tokens[166_667], 16);
+        assert_eq!(alignment.sources(from_ref(&(166_666..166_667))).unwrap(), from_ref(&(499_998..500_001)));
+        assert_eq!(alignment.sources(from_ref(&(166_667..166_668))).unwrap(), from_ref(&(500_001..500_005)));
+
+        let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Parse);
+        let mut streamed = encoder.process(&text[..500_000]).unwrap();
+        streamed.extend(encoder.finish(&text[500_000..]).unwrap());
+        assert_eq!(streamed, tokens);
     }
 
     #[test]
@@ -2469,7 +2519,7 @@ mod tests {
             definition["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(CL100K.replace("{1,3}", ""));
         })
         .unwrap();
-        for length in [MAXIMUM_NATIVE_SPLIT_BYTES, MAXIMUM_NATIVE_SPLIT_BYTES + 1] {
+        for length in [500_000, 500_001] {
             let tokens = tokenizer.encode(&" ".repeat(length), SpecialTokenEncoding::Literal).unwrap();
             assert_eq!(tokens.len(), length);
             assert!(tokens.iter().all(|&id| id == 3));
@@ -3155,13 +3205,13 @@ mod tests {
             let mut modified = original.clone();
             modified["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(other);
             let alphabet = Alphabet::from_byte_level(&modified).unwrap();
-            assert!(matches!(alphabet, Alphabet::ByteLevel { delegation_limit: None, .. }));
+            assert!(matches!(alphabet, Alphabet::ByteLevel { delegation: SplitDelegation::Never, .. }));
         }
 
         let steps = original["pre_tokenizer"]["pretokenizers"].as_array_mut().unwrap();
         steps.insert(0, steps[0].clone());
         let alphabet = Alphabet::from_byte_level(&original).unwrap();
-        assert!(matches!(alphabet, Alphabet::ByteLevel { delegation_limit: None, .. }));
+        assert!(matches!(alphabet, Alphabet::ByteLevel { delegation: SplitDelegation::Never, .. }));
     }
 
     #[allow(clippy::single_range_in_vec_init)]

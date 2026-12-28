@@ -54,7 +54,7 @@ pub use renderers::{
     ResponseParser, ResponsePartKind, ResponsePiece, ResponseTextParser, Role, Tool, ToolCall, ToolOutput, ToolResult,
     Turn,
 };
-pub use trees::{NodeId, Nodes, ProcessedNode, Tree, TreeBlock, TreeError, TreeLayout, TreeNode};
+pub use trees::{Nodes, ProcessedNode, Tree, TreeBlock, TreeError, TreeLayout, TreeNode, TreeNodeId};
 
 // The path starts with `self` because the external `tokenizers` crate has the same name as the module.
 pub use self::tokenizers::{

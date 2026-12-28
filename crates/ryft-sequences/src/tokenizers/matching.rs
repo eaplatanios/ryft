@@ -124,7 +124,7 @@ impl SplitPattern {
     /// `finish` is `true`, no more text follows, and this position is the end of `text`. Otherwise, later text can
     /// affect whether and how the pattern matches from this position, but it cannot change anything earlier.
     pub(super) fn find_matches(&self, text: &str, finish: bool) -> Result<(Vec<Range<usize>>, usize), RegexError> {
-        if self.tekken && finish && text.len() <= MAXIMUM_NATIVE_SPLIT_BYTES {
+        if self.tekken && finish && can_split_natively(text) {
             return Ok((tekken_matches(text), text.len()));
         }
 
@@ -198,11 +198,27 @@ impl SplitPattern {
     }
 }
 
-/// Preserve matching errors when accelerating the Tekken and single-digit CL100K patterns. In `fancy-regex` 0.21
-/// only `\s+(?!\S)` adds a backtracking branch per character. The other alternatives and the lookahead use a fixed
-/// number of branches per match. Below this byte limit, a run can use at most half of the million stack entries or
-/// backtracks. Let the original matcher enforce its limits on longer segments.
-pub(super) const MAXIMUM_NATIVE_SPLIT_BYTES: usize = 500_000;
+/// Returns whether the native Tekken and single-digit CL100K splitters can process a complete segment without
+/// masking a matching error. Their spans use 32-bit byte offsets. In `fancy-regex` 0.21 only `\s+(?!\S)` adds a
+/// backtracking branch per character. Bound each whitespace run to half the million stack entries or backtracks,
+/// leaving room for the fixed number of branches in the other alternatives and the lookahead.
+pub(super) fn can_split_natively(mut text: &str) -> bool {
+    const LIMIT: usize = 500_000;
+    if text.len() > u32::MAX as usize {
+        return false;
+    }
+
+    // A whitespace run cannot cross a non-whitespace character. Usually the last character of the window suffices.
+    // These windows only bound the runs. The splitter still sees the entire segment, including words across a cut.
+    while text.len() > LIMIT {
+        let end = text[..text.floor_char_boundary(LIMIT)].trim_end().len();
+        if end == 0 {
+            return false;
+        }
+        text = &text[end..];
+    }
+    true
+}
 
 /// Returns the ranges that the exact Tekken pattern matches in a complete segment.
 fn tekken_matches(text: &str) -> Vec<Range<usize>> {
@@ -318,6 +334,10 @@ mod tests {
             assert_eq!(pattern.find_matches(&text, true).unwrap(), expected);
         }
 
+        // A long word can span the window used to check whitespace runs, even inside a multibyte character.
+        let text = format!("{}Qz", "中".repeat(166_667));
+        assert_eq!(pattern.find_matches(&text, true).unwrap(), reference.find_matches(&text, true).unwrap());
+
         // The incomplete word may still grow. The native splitter would finalize it immediately.
         assert_eq!(pattern.find_matches("abc", false).unwrap(), (vec![], 0));
         assert_eq!(pattern.find_matches("abc", true).unwrap(), (vec![0..3], 3));
@@ -331,5 +351,16 @@ mod tests {
 
         // Preserve the regular expression engine's stack limit on long whitespace runs.
         assert!(pattern.find_matches(&" ".repeat(1_000_100), true).is_err());
+    }
+
+    #[test]
+    fn test_can_split_natively() {
+        assert!(can_split_natively(&" ".repeat(500_000)));
+        assert!(can_split_natively(&"中".repeat(400_000)));
+
+        // A run can straddle a window boundary. Vertical tabs and Unicode spaces both match `\s`.
+        let prefix = "a".repeat(499_999);
+        assert!(can_split_natively(&format!("{prefix}{}b", " ".repeat(499_999))));
+        assert!(!can_split_natively(&format!("{prefix}{}b", "\x0b\u{2003}".repeat(250_001))));
     }
 }

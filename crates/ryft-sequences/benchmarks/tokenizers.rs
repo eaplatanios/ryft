@@ -362,6 +362,25 @@ fn startup<T>(report: &mut Value, name: &str, create: impl FnOnce() -> T) -> T {
 
 /// Generates independent documents or reads a saved array preserving all whitespace and empty entries.
 fn corpus(name: &str, count: Option<usize>) -> Vec<String> {
+    if let Some(bytes) = name.strip_prefix("code:") {
+        let bytes = bytes.parse().expect("invalid byte count per document");
+        return (0..count.unwrap_or(1))
+            .map(|index| {
+                let mut text = String::with_capacity(bytes);
+                for line in 0.. {
+                    if text.len() >= bytes {
+                        break;
+                    }
+                    text.push_str(&format!("let value_{index}_{line} = values[{line}] + 1;\n"));
+                }
+
+                // ASCII keeps every byte length a valid prefix of the same document.
+                text.truncate(bytes);
+                text
+            })
+            .collect();
+    }
+
     match name {
         "digits" => vec!["1 11 111 1111 11111 111111 1111111 11111111".repeat(256); count.unwrap_or(1)],
         "short" => vec!["Hello there".to_owned(); count.unwrap_or(1)],
