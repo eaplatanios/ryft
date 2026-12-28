@@ -143,7 +143,9 @@
 //! Dense products showed no measurable difference. The kernel must meet these requirements:
 //!
 //!   - The kernel issues its products itself, in loops that copy their tiles ahead with [`Options::with_tma`].
-//!     All loops must copy tiles of the same shapes from the same parameters and have the same number of stages.
+//!     All loops must copy tiles of the same shapes from the same parameters and have the same number of stages. Six
+//!     stages of 64 contraction elements were 1% to 6% faster on a B200 than three stages of 128, whose inputs take the
+//!     same shared memory.
 //!   - All products add to one `F32` accumulator, which the compiler allocates twice. The kernel allocates it outside
 //!     of its loops and cannot make another tensor memory allocation or access a range of columns. Each loop starts
 //!     a new sum. A product before it can do this, or [`Accumulation::Runtime`] in its first iteration.
@@ -153,8 +155,8 @@
 //!     one step.
 //!
 //! The copies of a tile alternate between its groups of 64 columns after every eight rows if the window of the
-//! parameter has a multiple of eight rows. The compiler replays the communication of the stream, but the replay does
-//! not cover its memory fences and the scopes of its waits. Streams have only run on compute capability 10.0.
+//! parameter has a multiple of eight rows. The compiler checks the communication of the stream, but not the scopes of
+//! its waits and only some of its memory fences. Streams have only run on compute capability 10.0.
 //!
 //! # Asynchronous Copies
 //!
@@ -169,8 +171,9 @@
 //!
 //! The same option lets an explicit [matrix product](TmemOperation::Mma) read two complete `F16` or `BF16` tiles
 //! directly in the shared layout that the tensor cores expect. Both loads must read aligned tiles of read-only
-//! parameters and have no other users. In a cluster each block transfers its own rows of the left matrix and its
-//! own columns of the right matrix. Other products keep the ordinary loads and packing step.
+//! parameters and have no other users, and no [trace event](trace_event) can separate them from the product. In a
+//! cluster each block transfers its own rows of the left matrix and its own columns of the right matrix. Other products
+//! keep the ordinary loads and packing step.
 //!
 //! On Hopper, the option also covers WGMMA products of two `F16` or `BF16` matrices if one block runs each program. TMA
 //! copies both inputs straight into the shared layout that the instruction reads, so the threads neither load nor pack

@@ -52,10 +52,23 @@
 //!
 //! The store warps request the next grid index at the start of a visit. The response arrives while they wait for the
 //! first product, and each role reads it when it gets there. The copy issuer would seem to be the natural choice, since
-//! it needs the index first. But a request must follow a fence between ordinary and asynchronous accesses to shared
-//! memory, and that fence stalls its thread until the pending copies complete. The copies of the next program would
-//! then no longer run ahead. For the same reason, a role that has read a response only signals this, and the fence of
-//! the store warps covers all reads that happened before.
+//! it needs the index first. But a request follows the acquiring half of a fence (see below), and the cost of that half
+//! in a thread with copies in flight has not been measured.
+//!
+//! # Memory Ordering
+//!
+//! `Input`, `Released`, `Finished` and `Claimed` complete together with the copies, products and requests whose
+//! accesses they announce. `Stored` and `Consumed` instead follow accesses of threads, which need a fence.
+//!
+//!   - Before `Stored`, each thread of the store warps emits a tensor memory fence after its loads.
+//!   - Before `Consumed`, each thread that has read a response releases its read. The thread that requests the next
+//!     response acquires all these reads after its wait. The [example of `try_cancel`][try-cancel] shows both halves.
+//!     The store warps release their reads before they join, so the arrival also has to order the reads of the threads
+//!     that do not arrive themselves. The fence of [`ClusterOrder::Shared`] is therefore necessary there too.
+//!
+//! No signal has to order accesses to global memory, because [`ProductStream`] only admits kernels whose programs
+//! exchange no data through it. Within a program, each block stores its own rows. Arrivals that join both blocks
+//! therefore have the order [`ClusterOrder::Shared`].
 //!
 //! # Checks
 //!
@@ -65,10 +78,12 @@
 //! number of bytes and that every role finishes. The emitted code and the replay use the same functions for the slots
 //! and the arrivals.
 //!
-//! The replay does not check the fences between ordinary and asynchronous accesses, the scope of a wait, the shared
-//! memory in which a store stages its array or the columns of an accumulator in tensor memory. No test protects two of
-//! these steps, the fence before a request for a grid index and the cluster scope of the waits. All runs on a B200 gave
-//! correct results without them, so they rest only on a reading of the PTX memory model.
+//! The checks also require the fence between the reads of a response and the request that replaces it. They cover no
+//! other fence, no scope of a wait, not the shared memory in which a store stages its array and not the columns of an
+//! accumulator in tensor memory. A correct result on a device does not show that a fence or a scope is right, because
+//! runs on a B200 also succeeded with weaker ones. Both follow from the memory model in the PTX ISA.
+//!
+//! [try-cancel]: https://docs.nvidia.com/cuda/parallel-thread-execution/#parallel-synchronization-and-communication-instructions-clusterlaunchcontrol-try-cancel
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -86,6 +101,7 @@ use ryft_mlir::{Block, DetachedBlock, Operation, Type, Value};
 
 use crate::kernels::gpu::lowering::allocations::{tmem_instruction, tmem_operation};
 use crate::kernels::gpu::lowering::arrays::is_pointwise;
+use crate::kernels::gpu::lowering::pairs::ClusterOrder;
 use crate::kernels::gpu::lowering::products::{ProductRing, is_dimension_arithmetic, ring_bytes, ring_destination};
 use crate::kernels::gpu::lowering::tmem::Tmem;
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, Participants, Plan, StoreWindow, append};
@@ -213,6 +229,16 @@ impl Signal {
     }
 }
 
+/// Half of the fence between the ordinary reads of a response and the asynchronous write of a later one.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum ResponseFence {
+    /// Runs in every thread that has read a response, before the thread joins others or arrives.
+    Release,
+
+    /// Runs in the thread that requests the next response, after its wait for all reads.
+    Acquire,
+}
+
 /// One step of a role that communicates with another one. A step refers to the slot and the phase that the current
 /// value of its counter selects.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -231,6 +257,9 @@ enum StreamAction {
 
     /// Read a response.
     Read,
+
+    /// Run one half of the fence between the reads of a response and the request that replaces it.
+    Fence(ResponseFence),
 
     /// Expect the inputs of an iteration and copy the part of the calling block.
     Copy {
@@ -283,6 +312,9 @@ enum StreamSection {
 ///     copy tiles of the same shapes from the same parameters. The first iteration always replaces the contents of the
 ///     accumulator, which still holds the product before the preceding one, and the others always add to them. A
 ///     product before the loop or a comparison of the loop counter with zero can start the sum.
+///   - Programs exchange no data through global memory, because the [signals](self#memory-ordering) do not protect it.
+///     All reads of global memory use read-only parameters, the kernel has no atomic updates, and no sequential axis of
+///     the grid has more than one step. Kernel verification then rejects programs that write the same element.
 ///   - Exactly one load to global memory follows each ring in the same region.
 ///   - Each other loop has a proven counter range and forwards everything except its counter.
 ///   - The grid indices, the starts of the tiles and the limits of the loops depend only on scalars in registers.
@@ -502,7 +534,7 @@ impl ProductStream {
                 }
                 KernelOperation::TileLoad(_) => {
                     if !plan.scalar_loads.contains(&ValueId::new(region.id(), instruction.outputs()[0])) {
-                        return fail("a tile load selects more than one element");
+                        return fail("a tile load does not select a single element of a read-only parameter");
                     }
                     true
                 }
@@ -806,15 +838,11 @@ impl<'c, 't> Lowering<'c, 't> {
         if role == StreamRole::StoreWarps {
             // Both responses must be unused in both blocks before the first block requests new ones.
             self.reclaim_signal(&mut program, StreamSection::VisitBegin, Signal::Consumed, visit)?;
-            self.record_stream(StreamSection::VisitBegin, StreamAction::Claim);
             self.with_participants(&mut program, Participants::FirstThread, |this, block| {
-                // All roles of both blocks have read the previous response before this fence. Do not remove the
-                // fence because the tests pass without it. Neither the replay nor any run on a device could tell the
-                // difference, but the memory model of PTX requires it. A role could otherwise read the next response
-                // in place of its own and then skip or repeat a program without an error.
-                this.fence_async_shared_space(block, nvvm::SharedSpace::Cluster)?;
+                this.fence_responses(block, StreamSection::VisitBegin, ResponseFence::Acquire)?;
                 let (claimed, _) = this.stream_signal(block, Signal::Claimed, visit)?;
                 let response = this.shared_pointer_at(block, response)?;
+                this.record_stream(StreamSection::VisitBegin, StreamAction::Claim);
                 this.claim_grid(block, response, claimed)
             })?;
         }
@@ -824,6 +852,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.await_signal(&mut program, StreamSection::VisitEnd, Signal::Claimed, visit)?;
         self.record_stream(StreamSection::VisitEnd, StreamAction::Read);
         let (success, next) = self.query_grid(&mut program, launch, response)?;
+        self.fence_responses(&mut program, StreamSection::VisitEnd, ResponseFence::Release)?;
         if role == StreamRole::StoreWarps {
             self.join_threads(&mut program)?;
             self.with_participants(&mut program, Participants::FirstThread, |this, block| {
@@ -1192,12 +1221,10 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Emits the wait of [`Self::await_signal`] and [`Self::reclaim_signal`], which record it. A signal that the other
-    /// block or its request completes needs a wait with cluster scope.
-    ///
-    /// Do not weaken this scope because the tests pass without it. Neither the replay nor any run on a device could
-    /// tell the difference, but the memory model of PTX requires it. The caller could otherwise pass the wait before it
-    /// sees what the other block wrote.
+    /// Emits the wait of [`Self::await_signal`] and [`Self::reclaim_signal`], which record it. The other block or an
+    /// asynchronous operation that it issued can complete each signal, so the wait has cluster scope. With block scope,
+    /// the caller could pass the wait before it sees what the other block wrote. The replay and runs on a device do not
+    /// show this error.
     fn wait_signal(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1205,16 +1232,15 @@ impl<'c, 't> Lowering<'c, 't> {
         index: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
         let (barrier, phase) = self.stream_signal(block, signal, index)?;
-        if signal.joins_blocks() || signal == Signal::Claimed {
-            self.wait_cluster_barrier(block, barrier, phase)
-        } else {
-            self.await_transfer(block, barrier, phase)
-        }
+        self.wait_cluster_barrier(block, barrier, phase)
     }
 
     /// Arrives once at the use `index` of `signal`. The tensor issuer commits its products to the barriers of both
     /// blocks, and any other signal joins the blocks at the barrier of the first one. A single thread must run the
     /// emitted code.
+    ///
+    /// No arrival has to order accesses to global memory. The caller must have emitted the fences for tensor memory and
+    /// responses that the [module documentation](self#memory-ordering) describes.
     fn arrive_signal(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1224,12 +1250,41 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         self.record_stream(section, StreamAction::Arrive(signal));
         let (barrier, _) = self.stream_signal(block, signal, index)?;
-        if signal.joins_blocks() {
-            let barrier = self.leader_barrier(block, barrier)?;
-            self.arrive_cluster_barrier(block, barrier)
-        } else {
-            self.commit_split_product(block, barrier, 0b11)
+        if !signal.joins_blocks() {
+            return self.commit_split_product(block, barrier, 0b11);
         }
+
+        let barrier = self.leader_barrier(block, barrier)?;
+        self.arrive_cluster_barrier(block, barrier, ClusterOrder::Shared)
+    }
+
+    /// Emits one half of the fence between the reads of a response and the asynchronous write of the next one to the
+    /// same storage. Without it, a role could read the next response in place of its own and then skip or repeat a
+    /// program without an error.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Block that receives the operation.
+    ///   - `section`: Part of the program that contains the fence.
+    ///   - `half`: Half to emit.
+    fn fence_responses(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        section: StreamSection,
+        half: ResponseFence,
+    ) -> Result<(), Error> {
+        self.record_stream(section, StreamAction::Fence(half));
+
+        // The pinned runtime cannot restore the `order` of `nvvm.fence.proxy.sync_restrict` from bytecode.
+        let intrinsic = match half {
+            ResponseFence::Release => {
+                "llvm.nvvm.fence.proxy.async_generic.release.sync_restrict.space.cta.scope.cluster"
+            }
+            ResponseFence::Acquire => {
+                "llvm.nvvm.fence.proxy.async_generic.acquire.sync_restrict.space.cluster.scope.cluster"
+            }
+        };
+        self.void_intrinsic(block, intrinsic, &[])
     }
 }
 
@@ -1306,6 +1361,7 @@ impl StreamSynchronization {
             | StreamAction::Reclaim(_)
             | StreamAction::Claim
             | StreamAction::Read
+            | StreamAction::Fence(_)
             | StreamAction::Copy { .. }
             | StreamAction::Multiply
             | StreamAction::Load
@@ -1348,6 +1404,19 @@ impl StreamSynchronization {
                 check_transaction(instruction, expected, transferred)?;
             }
             sections.entry((site.role, site.section, site.ring)).or_default().push(site.action);
+        }
+
+        // A signal alone does not order an ordinary read before an asynchronous write. Each thread has to release its
+        // read right after it, and the request has to directly follow the acquire.
+        for steps in sections.values() {
+            for (index, &step) in steps.iter().enumerate() {
+                let released = steps.get(index + 1) == Some(&StreamAction::Fence(ResponseFence::Release));
+                let acquired = steps[..index].last() == Some(&StreamAction::Fence(ResponseFence::Acquire));
+                if step == StreamAction::Read && !released || step == StreamAction::Claim && !acquired {
+                    let reason = "requires a fence between the reads and the next write of a response";
+                    return Err(SynchronizationError::Barrier { instruction, reason });
+                }
+            }
         }
 
         // Shorten long loops to a length that ends in the same slot with the same phase. Loops that then have the same
@@ -1550,6 +1619,7 @@ impl StreamReplay {
             StreamAction::Arrive(_)
             | StreamAction::Claim
             | StreamAction::Read
+            | StreamAction::Fence(_)
             | StreamAction::Copy { .. }
             | StreamAction::Multiply
             | StreamAction::Load
@@ -1623,7 +1693,7 @@ impl StreamReplay {
                 StreamAction::Load => {
                     self.access(StreamStorage::Accumulator(block, accumulator), event, false);
                 }
-                StreamAction::Await(_) | StreamAction::Reclaim(_) | StreamAction::Join => {}
+                StreamAction::Await(_) | StreamAction::Reclaim(_) | StreamAction::Fence(_) | StreamAction::Join => {}
             }
         }
     }
@@ -1721,20 +1791,22 @@ impl StreamReplay {
 
 #[cfg(test)]
 mod tests {
+    use std::iter::successors;
     use std::num::NonZeroUsize;
 
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
         Add, Broadcast, Compare, Context as CoreContext, ConvertElementType, DimensionToScalar, NamedAxes, Neg,
-        ProgramError, Reduce, ReductionKind, ReferenceWrite, Reshape, StagingContext, Tracer, bf16,
+        ProgramError, Reduce, ReductionKind, ReferenceRead, ReferenceWrite, Reshape, StagingContext, Tracer, bf16,
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelDefinition,
         KernelParameterAccess, KernelReferenceTarget, KernelSchedule, KernelTracer, MappingExpression, ParameterWindow,
     };
-    use ryft_mlir::Context;
+    use ryft_mlir::dialects::nvvm::{Tcgen05FenceKind, Tcgen05FenceKindAttributeRef};
+    use ryft_mlir::{Attribute, Context};
 
     use crate::kernels::gpu::lowering::module::TmaWindow;
     use crate::kernels::gpu::lowering::pipeline::MatrixCopy;
@@ -1763,14 +1835,15 @@ mod tests {
 
     /// Records the steps of a stream with one ring for each element of `iterations`.
     fn synchronization(stages: usize, iterations: &[usize], dynamic: bool) -> StreamSynchronization {
-        use StreamAction::{Arrive, Await, Claim, Copy, Load, Multiply, Read, Reclaim};
+        use StreamAction::{Arrive, Await, Claim, Copy, Fence, Load, Multiply, Read, Reclaim};
 
         let mut synchronization = StreamSynchronization::new(stages);
         for role in StreamRole::ALL {
             synchronization.begin_role(role);
             if dynamic && role == StreamRole::StoreWarps {
-                synchronization.record(StreamSection::VisitBegin, Reclaim(Signal::Consumed));
-                synchronization.record(StreamSection::VisitBegin, Claim);
+                for action in [Reclaim(Signal::Consumed), Fence(ResponseFence::Acquire), Claim] {
+                    synchronization.record(StreamSection::VisitBegin, action);
+                }
             }
 
             for (index, &count) in iterations.iter().enumerate() {
@@ -1800,6 +1873,7 @@ mod tests {
             if dynamic {
                 synchronization.record(StreamSection::VisitEnd, Await(Signal::Claimed));
                 synchronization.record(StreamSection::VisitEnd, Read);
+                synchronization.record(StreamSection::VisitEnd, Fence(ResponseFence::Release));
                 synchronization.record_join();
                 synchronization.record(StreamSection::VisitEnd, Arrive(Signal::Consumed));
             }
@@ -2055,7 +2129,7 @@ mod tests {
                 3,
                 "the product needs 128 rows per block and inputs from tile loads that matrix copies can replace",
             ),
-            (&continued, 3, "a tile load selects more than one element"),
+            (&continued, 3, "a tile load does not select a single element of a read-only parameter"),
         ] {
             let Err(Error::Unsupported { reason, .. }) = plan(definition, &stream_target(0), stages) else {
                 panic!("{expected}")
@@ -2340,6 +2414,39 @@ mod tests {
                 }),
                 "only the store warps could run the operation",
             ),
+            // The signals of a stream order no global memory, so nothing can read or update what a program writes.
+            (
+                definition(parallel.clone(), 512, KernelParameterAccess::ReadWrite, |state| {
+                    let context = state[0].context();
+                    let zero = context.scalar::<i64>(0)?;
+                    let value = context.tile_load(&state[3], [1, 1], &[zero.clone(), zero], None::<bf16>)?;
+                    keep(&value.reshape([])?.convert_element_type(DataType::U32)?)?;
+                    sum(state, 64, 6)
+                }),
+                "a tile load does not select a single element of a read-only parameter",
+            ),
+            (
+                definition(parallel.clone(), 512, KernelParameterAccess::ReadWrite, |state| {
+                    let previous = state[3].slice_ranges(&half(0))?.read()?;
+                    state[0].context().scratch::<bf16>([256, 256], 16)?.write(&previous)?;
+                    sum(state, 64, 6)
+                }),
+                "only the store warps could run the operation",
+            ),
+            (
+                stream_definition(
+                    parallel.clone(),
+                    vec![output(DataType::F32, 256, KernelParameterAccess::ReadWrite)],
+                    |state| {
+                        let context = state[0].context();
+                        let zero = context.scalar::<i64>(0)?;
+                        let ones = context.full([256, 256], 1.0f32)?;
+                        context.tile_atomic_accumulate(&state[3], [256, 256], &[zero.clone(), zero], &ones)?;
+                        sum(state, 64, 6)
+                    },
+                ),
+                "only the store warps could run the operation",
+            ),
             (
                 definition(parallel.clone(), 512, KernelParameterAccess::ReadWrite, negated),
                 "the product is not written directly to global memory",
@@ -2472,9 +2579,90 @@ mod tests {
             let context = Context::new();
             let module = Compiler.module(&context, &kernel, &stream_target(0), &options, &schedule).unwrap();
             let operations = operations(&module);
-            let counts =
-                names.map(|name| operations.iter().filter(|operation| operation.name().as_str() == Ok(name)).count());
+            let texts = operations.iter().map(|operation| {
+                let attribute = match operation.name().as_str().unwrap() {
+                    "llvm.call_intrinsic" => "intrin",
+                    "llvm.inline_asm" => "asm_string",
+                    name => return name.to_owned(),
+                };
+                operation.string_attribute(attribute).unwrap().string().as_str().unwrap().to_owned()
+            });
+            let texts = texts.collect::<Vec<_>>();
+            let counts = names.map(|name| texts.iter().filter(|text| *text == name).count());
             assert_eq!(counts, [6, 4, 2, usize::from(responses.is_some()), 14, 2, 1, 2, 4]);
+
+            // List the steps that order memory, role by role. `before` and `after` are the fences for tensor memory,
+            // `release` and `acquire` the halves of the fence around a request, and `fence` is the one of
+            // `ClusterOrder::Shared`. The outermost branch selects the role. Each `>` stands for a further one, which
+            // only some of its threads, blocks or iterations take. An unexpected intrinsic appears with its full name.
+            let steps = operations.iter().zip(&texts).filter_map(|(operation, text)| {
+                let step = match text.as_str() {
+                    "nvvm.clusterlaunchcontrol.try.cancel" => "request",
+                    "nvvm.tcgen05.ld" => "load",
+                    "nvvm.tcgen05.commit" => "commit",
+                    "llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta" => "wait",
+                    "nvvm.tcgen05.fence" => {
+                        let kind = operation.attribute("kind").unwrap().unwrap();
+                        match kind.cast::<Tcgen05FenceKindAttributeRef>().unwrap().value().unwrap() {
+                            Tcgen05FenceKind::Before => "before",
+                            Tcgen05FenceKind::After => "after",
+                        }
+                    }
+                    "llvm.nvvm.barrier.cta.sync.count" => "join",
+                    "llvm.nvvm.fence.release.sync_restrict.space.cta.scope.cluster" => "fence",
+                    "llvm.nvvm.mbarrier.arrive.relaxed.scope.cluster.space.cluster" => "arrive",
+                    "llvm.nvvm.fence.proxy.async_generic.release.sync_restrict.space.cta.scope.cluster" => "release",
+                    "llvm.nvvm.fence.proxy.async_generic.acquire.sync_restrict.space.cluster.scope.cluster" => {
+                        "acquire"
+                    }
+                    text if text.contains("ld.shared.b128") => "read",
+                    text if ["llvm.nvvm.fence.", "llvm.nvvm.mbarrier.", "nvvm.mbarrier.try_wait"]
+                        .iter()
+                        .any(|prefix| text.starts_with(prefix)) =>
+                    {
+                        text
+                    }
+                    _ => return None,
+                };
+                let parents =
+                    successors(operation.parent_operation().unwrap(), |parent| parent.parent_operation().unwrap());
+                let branches = parents.filter(|parent| parent.name().as_str() == Ok("scf.if")).count();
+                Some(format!("{}{step}", "> ".repeat(branches.saturating_sub(1))))
+            });
+
+            // With a dynamic grid, every thread of a role releases the response that it has read. Only one thread per
+            // block then arrives.
+            let (request, issuer, store, reuse) = if responses.is_some() {
+                (
+                    &["> wait", "> acquire", "> > request"][..],
+                    &["wait", "read", "release", "fence", "arrive"][..],
+                    &["wait", "read", "release", "join", "> fence", "> arrive"][..],
+                    &["> wait", "> wait"][..],
+                )
+            } else {
+                Default::default()
+            };
+
+            // The tensor issuer waits for stores only before it reuses an accumulator and at the end. A wait after its
+            // commits would keep the next product from overlapping the stores of this one. From the third slab on, the
+            // store warps also join before they overwrite a slot.
+            let expected = [
+                &["> wait"][..],
+                issuer,
+                &["> wait"; 3],
+                &["> wait", "after", "wait", "after", "commit", "commit"],
+                issuer,
+                &["> wait"; 2],
+                request,
+                &["wait", "after"],
+                &["load", "join", "load", "join"],
+                &["load", "join", "join", "load", "join", "join"],
+                &["before", "join", "> fence", "> arrive"],
+                store,
+                reuse,
+            ]
+            .concat();
+            assert_eq!(steps.collect::<Vec<_>>(), expected);
 
             // The roles of the two blocks only meet at signals while they run programs.
             for operation in
@@ -2492,7 +2680,7 @@ mod tests {
 
     #[test]
     fn test_stream_synchronization_simulate() {
-        for stages in 1..6 {
+        for stages in 1..=6 {
             for iterations in [&[1][..], &[4], &[16], &[7, 3], &[16, 16, 1]] {
                 for dynamic in [false, true] {
                     let synchronization = synchronization(stages, iterations, dynamic);
@@ -2525,12 +2713,14 @@ mod tests {
         let waits = "each phase of a product stream to outlast its waits";
         let signals = "a wait for every signal of a product stream";
         let accesses = "an order between conflicting accesses of a product stream";
+        let fences = "a fence between the reads and the next write of a response";
         assert_eq!(
             reasons,
             [
                 format!("CopyIssuer Reclaim(Released): {waits}"),
                 format!("CopyIssuer Copy {{ expected: 64, transferred: 64 }}: {arrivals}"),
                 format!("CopyIssuer Await(Claimed): {accesses}"),
+                format!("CopyIssuer Fence(Release): {fences}"),
                 format!("CopyIssuer Arrive(Consumed): {arrivals}"),
                 format!("CopyIssuer Reclaim(Released): {signals}"),
                 format!("CopyIssuer Reclaim(Released): {signals}"),
@@ -2540,15 +2730,18 @@ mod tests {
                 format!("TensorIssuer Arrive(Released): {arrivals}"),
                 format!("TensorIssuer Arrive(Finished): {arrivals}"),
                 format!("TensorIssuer Await(Claimed): {accesses}"),
+                format!("TensorIssuer Fence(Release): {fences}"),
                 format!("TensorIssuer Arrive(Consumed): {arrivals}"),
                 format!("TensorIssuer Reclaim(Stored): {signals}"),
                 format!("TensorIssuer Reclaim(Stored): {signals}"),
                 format!("StoreWarps Reclaim(Consumed): {signals}"),
+                format!("StoreWarps Fence(Acquire): {fences}"),
                 format!("StoreWarps Claim: {arrivals}"),
                 format!("StoreWarps Await(Finished): {signals}"),
                 format!("StoreWarps Join: {waits}"),
                 format!("StoreWarps Arrive(Stored): {arrivals}"),
                 format!("StoreWarps Await(Claimed): {accesses}"),
+                format!("StoreWarps Fence(Release): {fences}"),
                 format!("StoreWarps Join: {accesses}"),
                 format!("StoreWarps Arrive(Consumed): {arrivals}"),
                 format!("StoreWarps Reclaim(Consumed): {signals}"),
@@ -2570,7 +2763,7 @@ mod tests {
                 swaps += 1;
             }
         }
-        assert_eq!(swaps, 13);
+        assert_eq!(swaps, 17);
     }
 
     #[test]

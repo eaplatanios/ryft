@@ -45,6 +45,9 @@ pub use matrices::MatrixRef;
 /// To measure completion of asynchronous work, wait for it before recording the event. Host interpretation records
 /// the same identifiers with zero timestamps. Omit the calls and their buffer when timing an uninstrumented kernel.
 ///
+/// The compiler neither moves the read of a matrix past an event nor overlaps the product loops of a kernel that
+/// records one, so such a kernel can need more shared memory and run slower than without events.
+///
 /// # Errors
 ///
 /// Returns a [`ProgramError`] if `buffer` is not a reference to a static `U64` vector of odd length or staging fails.

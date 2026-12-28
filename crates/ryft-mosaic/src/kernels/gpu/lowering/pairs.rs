@@ -30,6 +30,26 @@ use ryft_mlir::{Block, DetachedBlock, OperationRef, Type, TypeRef, UnknownLocati
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, Participants, append};
 
+/// Memory whose accesses an arrival at cluster scope orders before those that follow the matching wait. The accesses
+/// include those of other threads that the arriving thread has joined, but not asynchronous ones that are still
+/// running.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum ClusterOrder {
+    /// Shared memory of the arriving block. The arrival is relaxed and directly follows a release fence for this
+    /// memory, which together form a [release pattern]. Both need PTX 8.6 and compute capability 9.0.
+    ///
+    /// This does not order accesses to global memory or to the shared memory of another block. Accesses to tensor
+    /// memory need their own [fence](Lowering::tmem_fence) before the arrival.
+    ///
+    /// [release pattern]: https://docs.nvidia.com/cuda/parallel-thread-execution/#release-acquire-patterns
+    Shared,
+
+    /// Shared and global memory. The arrival has release semantics, which is the default of `mbarrier.arrive`. The
+    /// arriving thread waits until its earlier stores to global memory have completed, which can take more than a
+    /// microsecond.
+    Global,
+}
+
 impl<'c, 't> Lowering<'c, 't> {
     /// Converts a mask relative to the current pair into physical cluster ranks. Both transfer and
     /// completion multicasts must select just this pair, even when other pairs share the same cluster.
@@ -97,7 +117,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let (_, rank) = lowering.pair_peer(first)?;
             let pointer = lowering.mlir_context.llvm_pointer_type(7)?;
             let remote = append(first, nvvm::mapa(&[local, rank], &[pointer.as_ref()], &[], false, location)?)?;
-            lowering.arrive_cluster_barrier(first, remote)?;
+            lowering.arrive_cluster_barrier(first, remote, ClusterOrder::Global)?;
 
             let next = lowering.add_offset(first, step, 1)?;
             first.append_operation(llvm::store(next, counter, Some(4), false, location)?)?;
@@ -161,22 +181,34 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Sends one cluster-scoped release arrival to a barrier mapped into the destination block's shared memory.
+    /// Sends one arrival to a barrier mapped into the destination block's shared memory.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Block that receives the operations.
+    ///   - `barrier`: Pointer to the barrier in the address space of the cluster.
+    ///   - `order`: Memory whose earlier accesses the arrival orders before the matching wait.
     pub(super) fn arrive_cluster_barrier(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         barrier: KernelValue<'c, 't>,
+        order: ClusterOrder,
     ) -> Result<(), Error> {
         let one = self.integer(block, 32, 1)?;
 
         // The mapped pointer selects the destination. Disable multicast and leave the CTA mask empty.
         let mask = self.integer(block, 32, 0)?;
         let multicast = self.integer(block, 1, 0)?;
-        self.void_intrinsic(
-            block,
-            "llvm.nvvm.mbarrier.arrive.scope.cluster.space.cluster",
-            &[barrier, one, mask, multicast],
-        )
+        let intrinsic = match order {
+            ClusterOrder::Shared => {
+                // The pinned runtime cannot restore the `order` of `nvvm.fence.sync_restrict` from bytecode.
+                self.void_intrinsic(block, "llvm.nvvm.fence.release.sync_restrict.space.cta.scope.cluster", &[])?;
+                "llvm.nvvm.mbarrier.arrive.relaxed.scope.cluster.space.cluster"
+            }
+            ClusterOrder::Global => "llvm.nvvm.mbarrier.arrive.scope.cluster.space.cluster",
+        };
+
+        self.void_intrinsic(block, intrinsic, &[barrier, one, mask, multicast])
     }
 
     /// Acquires the local barrier's `phase` at cluster scope. A try-wait can resume before the phase completes,
@@ -245,6 +277,12 @@ mod tests {
         assert_eq!(remote.name().as_str(), Ok("nvvm.mapa"));
         assert_eq!(remote.operand_value(0).unwrap(), wait.operand_value(0).unwrap());
         assert_eq!(load.operand_value(0).unwrap(), store.operand_value(1).unwrap());
+
+        // The blocks can exchange data through global memory, so the arrival must order it.
+        assert_eq!(
+            arrival.string_attribute("intrin").unwrap().string().as_str(),
+            Ok("llvm.nvvm.mbarrier.arrive.scope.cluster.space.cluster"),
+        );
 
         // Evaluate the emitted arithmetic for every physical rank and both parities of both slots.
         for rank in 0..8 {

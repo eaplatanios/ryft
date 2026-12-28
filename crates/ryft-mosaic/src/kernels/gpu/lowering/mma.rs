@@ -119,8 +119,7 @@ use std::ops::Range;
 
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId,
-    DataType, DotOperation, Instruction, InstructionId, Operation as CoreOperation, RegionRef, ScaledDotOperation,
-    ValueId,
+    DataType, DotOperation, InstructionId, Operation as CoreOperation, RegionRef, ScaledDotOperation, ValueId,
 };
 use ryft_kernels::{KernelOperation, VerifiedKernel};
 use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf};
@@ -130,11 +129,11 @@ use crate::kernels::gpu::lowering::memory::TmaLoad;
 use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::pipeline::{MatrixCopy, capture_starts};
 use crate::kernels::gpu::lowering::tiles::TileLayout;
-use crate::kernels::gpu::lowering::validation::{array_type, atom_use_counts};
+use crate::kernels::gpu::lowering::validation::{array_type, atom_use_counts, records_trace_event};
 use crate::kernels::gpu::lowering::{
     Buffer, KernelValue, Lowered, Lowering, Participants, Plan, ScalarView, Storage, append, shape,
 };
-use crate::kernels::gpu::operations::{GpuExtension, GpuOperation, supports_warp_mma};
+use crate::kernels::gpu::operations::{GpuExtension, supports_warp_mma};
 use crate::kernels::gpu::scheduling::wgmma::WgmmaStep;
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Launch, Options, wgmma_issue_width};
@@ -503,26 +502,6 @@ fn wgmma_register_count(output: &ArrayType) -> usize {
 /// The last two inputs are the matrices, optionally preceded by an initial accumulator.
 fn shared_wgmma_inputs(first: &[AtomId], second: &[AtomId]) -> [bool; 2] {
     [0, 1].map(|i| first[first.len() - 2 + i] == second[second.len() - 2 + i])
-}
-
-/// Returns whether an instruction of `region` at a position in `range` records a trace event, either itself or in a
-/// nested region. Memory work must not move past such an instruction, because its time would then belong to another
-/// interval of the trace.
-fn records_trace_event<Extension: GpuExtension>(
-    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-    range: Range<usize>,
-) -> bool {
-    let is_trace = |instruction: &Instruction<KernelOperation<Extension>>| {
-        matches!(instruction.operation(), KernelOperation::Extension(operation)
-            if matches!(operation.operation(), GpuOperation::Trace { .. }))
-    };
-    region.instructions()[range].iter().any(|instruction| {
-        is_trace(instruction)
-            || instruction.regions().iter().any(|&nested| {
-                let nested = region.with_id(nested).unwrap();
-                nested.instructions_in_closure().any(|(_, instruction)| is_trace(instruction))
-            })
-    })
 }
 
 impl Plan {

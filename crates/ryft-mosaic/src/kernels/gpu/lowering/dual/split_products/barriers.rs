@@ -37,6 +37,7 @@ use ryft_mlir::dialects::{llvm, nvvm};
 use ryft_mlir::{Block, DetachedBlock, Type};
 
 use crate::kernels::gpu::Error;
+use crate::kernels::gpu::lowering::pairs::ClusterOrder;
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, append};
 use crate::kernels::gpu::scheduling::placement::{Completion, SIGNALS, SplitProductPlacement, WarpJoin};
 use crate::kernels::gpu::scheduling::split_products::{REDUCTION_THREADS, ROW_THREADS};
@@ -174,7 +175,7 @@ impl<'c, 't> Lowering<'c, 't> {
         completion: Completion,
     ) -> Result<(), Error> {
         let leader = self.leader_barrier(block, barriers.completion(completion))?;
-        self.arrive_cluster_barrier(block, leader)
+        self.arrive_cluster_barrier(block, leader, ClusterOrder::Global)
     }
 
     /// Waits until the phase of `barrier` with parity `phase` completes. Only a thread of the leader can run this wait,

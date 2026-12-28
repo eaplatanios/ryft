@@ -131,7 +131,7 @@ use ryft_mlir::{Attribute, Block, DetachedBlock, Type, Value};
 use crate::kernels::gpu::lowering::allocations::tmem_operation;
 use crate::kernels::gpu::lowering::memory::TmaLoad;
 use crate::kernels::gpu::lowering::module::TmaWindow;
-use crate::kernels::gpu::lowering::validation::atom_use_counts;
+use crate::kernels::gpu::lowering::validation::{atom_use_counts, records_trace_event};
 use crate::kernels::gpu::lowering::{
     KernelValue, LoopLoad, Lowered, Lowering, Participants, Plan, Reference, append, arrays, shape,
 };
@@ -879,27 +879,35 @@ impl Plan {
 /// Returns the loads of both inputs of the explicit product `id` and the copies that can replace them.
 ///
 /// Returns `None` unless each block owns 128 output rows and each input comes from a tile load without another use that
-/// [`MatrixCopy::tile`] accepts and that spans whole 128-byte swizzle groups. The `starts` come from [`capture_starts`]
+/// [`MatrixCopy::tile`] accepts and that spans whole 128-byte swizzle groups. The copies run at the product instead of
+/// the loads, so no [trace event](records_trace_event) can separate the two. The `starts` come from [`capture_starts`]
 /// and `counts` from [`atom_use_counts`], both for the region of the product. If two `blocks` share the program, each
 /// copy describes the part of one block.
-pub(super) fn matrix_transfers<Extension: KernelExtension>(
+pub(super) fn matrix_transfers<Extension: GpuExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
     starts: &[Option<Start>],
     counts: &[usize],
     blocks: usize,
 ) -> Option<([InstructionId; 2], [MatrixCopy; 2])> {
-    let instructions = kernel.definition().body().region(id.region()).ok()?.instructions();
+    let region = kernel.definition().body().region_ref(id.region()).ok()?;
+    let instructions = region.instructions();
     let transfer = |axis: usize| {
         let input = instructions[id.index()].inputs()[axis];
         let index = instructions[..id.index()].iter().position(|instruction| instruction.outputs() == [input])?;
+        if records_trace_event(region, index..id.index()) {
+            return None;
+        }
+
         let load = InstructionId::new(id.region(), index);
         let copy = MatrixCopy::tile(kernel, load, starts, axis, blocks)?;
         (counts[input.index()] == 1).then_some((load, copy))
     };
+
     let ((left, rows), (right, columns)) = (transfer(0)?, transfer(1)?);
     let copies = [rows, columns];
     let grouped = copies.iter().all(|copy| copy.shape()[1].is_multiple_of(MATRIX_COLUMNS));
+
     (rows.shape()[0] == 128 && grouped).then_some(([left, right], copies))
 }
 
@@ -2455,7 +2463,8 @@ mod tests {
 
     use ryft_core::{
         Add, And, Compare, Context as CoreContext, ConvertElementType, DimensionBounds, DimensionFromScalarOperation,
-        DimensionValue, DimensionVariable, Minimum, Mul, ReferenceRead, Reshape, bf16,
+        DimensionValue, DimensionVariable, Minimum, Mul, ProgramError, ReferenceRead, ReferenceWrite, Reshape,
+        ValueProjection, bf16,
     };
     use ryft_kernels::{
         Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelInstructionLocation,
@@ -2464,8 +2473,10 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::{Context, Operation, Type, Value};
 
+    use crate::kernels::gpu::authoring::{tmem_matmul, trace_event};
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, loop_id, producer};
     use crate::kernels::gpu::lowering::{Plan, module};
+    use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::tests::{named_operations, operations};
     use crate::kernels::gpu::{Compiler, Mma, Options, Target};
 
@@ -2706,6 +2717,46 @@ mod tests {
         assert_eq!(load.matrix().unwrap().shape(), [8, 128]);
         assert_eq!(pipeline.load_offset(direct), Some(2048));
         assert_eq!(pipeline.total_bytes(), 2560);
+    }
+
+    #[test]
+    fn test_matrix_transfers_trace_event() {
+        // A marker after a load must include its copy, so only a marker before both loads allows the transfers.
+        for (marker, transfers) in [(0, true), (1, false), (2, false)] {
+            let parameters = [
+                (ArrayType::new_static(DataType::BF16, [128, 64]), KernelParameterAccess::ReadOnly),
+                (ArrayType::new_static(DataType::BF16, [64, 128]), KernelParameterAccess::ReadOnly),
+                (ArrayType::new_static(DataType::F32, [128, 128]), KernelParameterAccess::WriteOnly),
+                (ArrayType::new_static(DataType::U64, [3]), KernelParameterAccess::ReadWrite),
+            ]
+            .map(|(array, access)| KernelParameter::whole_array(array, access).unwrap());
+            let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+            let definition = KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
+                let zero = references[0].context().scalar::<i64>(0)?;
+                let load = |index: usize, shape| {
+                    if marker == index {
+                        trace_event(&references[3], 1)?;
+                    }
+
+                    let tile = [zero.clone(), zero.clone()];
+                    let array = zero.context().tile_load(&references[index], shape, &tile, None::<bf16>)?;
+                    Ok::<_, ProgramError>(ValueProjection::<ArrayType>::into_projected(array)?)
+                };
+                let (left, right) = (load(0, [128, 64])?, load(1, [64, 128])?);
+                if marker == 2 {
+                    trace_event(&references[3], 1)?;
+                }
+
+                references[2].write(tmem_matmul(&left, &right)?.value())
+            })
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let entry = definition.body().entry_region_ref();
+            let is_product = |instruction| matches!(tmem_operation(instruction), Some(TmemOperation::Mma { .. }));
+            let product = InstructionId::new(entry.id(), entry.instructions().iter().position(is_product).unwrap());
+            let copies = matrix_transfers(&kernel, product, &capture_starts(entry, None), &atom_use_counts(entry), 1);
+            assert_eq!(copies.is_some(), transfers);
+        }
     }
 
     #[test]

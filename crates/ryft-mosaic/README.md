@@ -1040,12 +1040,13 @@ give the reason. This choice rests on measurements of products over ragged group
 difference.
 
 In a stream, all products must run in loops that overlap their copies as described above. Every loop must copy tiles of
-the same shapes from the same parameters and have the same number of stages. The products must add to a single `F32`
-accumulator that the kernel allocates outside of its loops. The kernel cannot access ranges of its columns or make
-another tensor memory allocation. After each loop, one `TmemOperation::Load` must write the result directly to a
+the same shapes from the same parameters and have the same number of stages. Six stages of 64 contraction elements were
+1% to 6% faster on a B200 than three stages of 128, whose inputs take the same shared memory. The products must add to a
+single `F32` accumulator that the kernel allocates outside of its loops. The kernel cannot access ranges of its columns
+or make another tensor memory allocation. After each loop, one `TmemOperation::Load` must write the result directly to a
 complete output tile. The grid cannot have a sequential axis with more than one step. The `product_stream` setting of
-the report gives the number of stages. The compiler replays the communication between the groups, but the replay does
-not cover the memory fences and the scopes of the waits. Streams have only run on compute capability 10.0.
+the report gives the number of stages. The compiler checks the communication between the groups, but not the scopes of
+the waits and only some of the memory fences. Streams have only run on compute capability 10.0.
 
 To replace only some rows of an output tile, pass the converted `TmemOperation::Load` result to `masked_store` right
 after the conversion. If the mask is a `[rows, 1]` array broadcast to the tile, each thread writes its own row from

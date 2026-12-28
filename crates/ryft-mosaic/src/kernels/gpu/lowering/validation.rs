@@ -243,6 +243,7 @@ impl Plan {
                 .map_err(|error| error.at_instruction(id, instruction.provenance()))?;
         }
 
+        let entry = body.entry_region_ref();
         let producers = OnceCell::new();
         let attempt = |launch, product, failure| {
             let mut candidate =
@@ -257,7 +258,8 @@ impl Plan {
             let infer_rings = product.is_none()
                 && (matches!(request, LoopSchedule::Auto) || dynamic)
                 && Self::can_use_matrix_maps(options)
-                && schedule.pipeline_stages().is_none();
+                && schedule.pipeline_stages().is_none()
+                && !records_trace_event(entry, 0..entry.instructions().len());
             let ring_limit = if infer_rings { 6 } else { 1 };
             let narrow = target.supports_bulk_copies();
             let result = Self::build(kernel, target, &mut candidate, options, schedule, narrow, ring_limit).and_then(
@@ -3365,6 +3367,26 @@ pub(super) fn read_only<Extension: KernelExtension>(operation: &KernelOperation<
     )
 }
 
+/// Returns whether an instruction of `region` at a position in `range` records a trace event, either itself or in a
+/// nested region. Memory work must not move past such an instruction, because its time would then belong to another
+/// interval of the trace.
+pub(super) fn records_trace_event<Extension: GpuExtension>(
+    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    range: Range<usize>,
+) -> bool {
+    let is_trace = |instruction: &Instruction<KernelOperation<Extension>>| {
+        matches!(instruction.operation(), KernelOperation::Extension(operation)
+            if matches!(operation.operation(), GpuOperation::Trace { .. }))
+    };
+    region.instructions()[range].iter().any(|instruction| {
+        is_trace(instruction)
+            || instruction.regions().iter().any(|&nested| {
+                let nested = region.with_id(nested).unwrap();
+                nested.instructions_in_closure().any(|(_, instruction)| is_trace(instruction))
+            })
+    })
+}
+
 /// Returns the number of local uses of each atom, including values forwarded directly to the caller. An instruction
 /// that takes the same atom twice counts as two uses.
 pub(super) fn atom_use_counts<Extension: KernelExtension>(
@@ -3582,7 +3604,7 @@ pub(super) fn requires_barrier<Extension: KernelExtension>(
 /// or write and gives the parameter's window to the native instruction.
 ///
 ///   - An immutable input read by one matrix operation, or carried unchanged through loops that use it only in
-///     products. Input packing reads the parameter itself.
+///     products. Input packing reads the parameter itself, so no trace event can separate the read from these uses.
 ///   - A tensor memory load or product result whose sole consumer is a complete write, possibly through the operations
 ///     below. A private release of the same allocation may follow the load.
 ///   - Additions and multiplications of that result by itself or a read-only column. [`MatrixPlan::store_operations`]
@@ -3677,10 +3699,11 @@ fn plan_matrix_parameters<Extension: GpuExtension>(
         index.is_some_and(|index| is_complete_window(kernel, index, access))
     };
 
-    for instruction in entry.instructions() {
+    for (index, instruction) in entry.instructions().iter().enumerate() {
         let KernelOperation::Portable(ArrayIrOperation::ReferenceRead(read)) = instruction.operation() else {
             continue;
         };
+
         let output = instruction.outputs()[0];
         let id = ValueId::new(entry.id(), output);
 
@@ -3698,8 +3721,12 @@ fn plan_matrix_parameters<Extension: GpuExtension>(
             continue;
         }
 
+        // Packing reads the window at the consumers. A loop that carries the matrix can record an event before its
+        // product, so the range includes the last consumer.
         let carried = uses[output.index()] > 0 && loop_inputs[output.index()] == uses[output.index()];
+        let last = entry.instructions().iter().rposition(|consumer| consumer.inputs().contains(&output));
         if (carried || uses[output.index()] == 1 && matrix_inputs.contains(&output))
+            && last.is_some_and(|last| !records_trace_event(entry, index..last + 1))
             && !plan.prefetches.contains(&id)
             && read.transforms().is_empty()
             && complete(instruction.inputs()[0], KernelParameterAccess::ReadOnly)
@@ -6054,6 +6081,60 @@ mod tests {
             let context = MlirContext::new();
             let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
             assert_serializes(&module);
+        }
+    }
+
+    #[test]
+    fn test_plan_matrix_parameters_trace_event() {
+        // Packing reads a matrix at its product, or at the products of a loop that carries it. A marker in between must
+        // include the time of the read, even if the loop itself records it.
+        for (looped, marker, direct) in [(false, 0, 2), (false, 1, 0), (true, 0, 2), (true, 1, 0), (true, 2, 0)] {
+            let parameters = [
+                (ArrayType::new_static(DataType::BF16, [128, 32]), KernelParameterAccess::ReadOnly),
+                (ArrayType::new_static(DataType::BF16, [32, 32]), KernelParameterAccess::ReadOnly),
+                (ArrayType::new_static(DataType::F32, [128, 32]), KernelParameterAccess::WriteOnly),
+                (ArrayType::new_static(DataType::U64, [3]), KernelParameterAccess::ReadWrite),
+            ]
+            .map(|(array, access)| KernelParameter::whole_array(array, access).unwrap());
+            let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+            let definition = KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
+                let [left, right, output, log] = references.as_slice() else { unreachable!() };
+                let context = left.context();
+                let dot = ArrayOperation::Dot(DotOperation::matmul().with_accumulation_type(DataType::F32));
+                let dot = KernelOperation::Portable(ArrayIrOperation::Array(dot));
+                if marker == 0 {
+                    trace_event(log, 1)?;
+                }
+
+                let inputs = [left.read()?, right.read()?];
+                if marker == 1 {
+                    trace_event(log, 1)?;
+                }
+
+                let result = if looped {
+                    let [left, right] = inputs;
+                    let state = vec![left, right, log.clone(), context.full([128, 32], 0f32)?];
+                    let state = context.for_loop(0..2, None, state, |index, mut state| {
+                        if marker == 2 {
+                            trace_event(&state[2], 1)?;
+                        }
+
+                        state[3] = state[3].add(&index.context().bind(dot.clone(), vec![], &state[..2])?[0])?;
+                        Ok(state)
+                    })?;
+                    state[3].clone()
+                } else {
+                    context.bind(dot.clone(), vec![], &inputs)?.remove(0)
+                };
+                output.write(&result)
+            })
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let target = Target::new(10, 0).unwrap();
+            let options = Options::default().with_mma(Mma::Tmem);
+            let plan = Plan::new(&kernel, &target, &options, &KernelSchedule::new()).unwrap();
+            let inputs = &definition.body().entry_region_ref().input_ids()[..2];
+            assert_eq!(plan.matrix.direct.values().filter(|parameter| inputs.contains(parameter)).count(), direct);
         }
     }
 

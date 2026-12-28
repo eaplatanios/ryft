@@ -2825,7 +2825,7 @@ pub(super) mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use ryft_core::DataType::{BF16, F32, U32};
+    use ryft_core::DataType::{BF16, F32, U32, U64};
     use ryft_core::{
         Add, ArrayIrType, ArrayType, Compare, Context as CoreContext, ConvertElementType, DataType, DimensionBounds,
         DimensionFromScalar, DimensionToScalar, DimensionVariable, Div, Mul, NamedAxes, NestedTracingContext,
@@ -2835,13 +2835,14 @@ pub(super) mod tests {
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompilationError, KernelCompiler,
         KernelCompilerConfiguration, KernelContextExtension, KernelDefinition, KernelInstructionLocation,
-        KernelParameterAccess, KernelSchedule, KernelSetting, KernelTracer, MappingExpression, ParameterWindow,
-        TileLoadOperation,
+        KernelParameter, KernelParameterAccess, KernelSchedule, KernelSetting, KernelTracer, MappingExpression,
+        ParameterWindow, TileLoadOperation,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::nvvm::{SharedSpace, Tcgen05FenceKind};
     use ryft_mlir::{Block, BlockArgumentRef, Context, Module, OperationResultRef, Region};
 
+    use crate::kernels::gpu::authoring::trace_event;
     use crate::kernels::gpu::lowering::tests::{
         Site, assert_serializes, constant_offset, double_projection_definition, integer_constant, loop_id, producer,
         scaled_projection_definition, thread_sites,
@@ -4106,6 +4107,55 @@ pub(super) mod tests {
             Compiler.report(&kernel, &target, &options, &schedule).settings()[&name],
             KernelSetting::Ignored(format!("overlapping product copies require one program per cluster at {location}")),
         );
+    }
+
+    #[test]
+    fn test_plan_plan_product_ring_trace_event() {
+        // A ring admits no marker, neither before the loop nor in its body. The compiler must keep the loop serial
+        // instead of choosing a ring that makes the kernel fail to compile.
+        for looped in [false, true] {
+            let parameters = [
+                (ArrayType::new_static(BF16, [128, 256]), KernelParameterAccess::ReadOnly),
+                (ArrayType::new_static(BF16, [256, 128]), KernelParameterAccess::ReadOnly),
+                (ArrayType::new_static(U64, [3]), KernelParameterAccess::ReadWrite),
+            ]
+            .map(|(array, access)| KernelParameter::whole_array(array, access).unwrap());
+            let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+            let definition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                let allocation = TmemOperation::Allocate { rows: 128, columns: 128, data_type: F32 };
+                let mut state = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?;
+                state.extend(references.iter().cloned());
+                let tile = [128, 128, 64];
+                let completion = [TmemOperation::Commit, TmemOperation::Wait];
+                if !looped {
+                    trace_event(&state[3], 1)?;
+                }
+
+                issue_product(&context.scalar::<i64>(0)?, &state, tile, false, &completion)?;
+                context.for_loop(1..4, None, state.clone(), |index, state| {
+                    issue_product(&index, &state, tile, true, &completion)?;
+                    if looped {
+                        trace_event(&state[3], 1)?;
+                    }
+
+                    Ok(state)
+                })?;
+                context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], &state[..1])?;
+                Ok(())
+            })
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let options = Options::default().with_launch(ring_launch(1)).with_tma(true);
+            let inferred = Plan::new(&kernel, &ring_target(), &options, &KernelSchedule::new()).unwrap();
+            assert!(inferred.product_rings.is_empty());
+
+            let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+            assert!(matches!(
+                Plan::new(&kernel, &ring_target(), &options, &schedule).map_err(Error::into_cause),
+                Err(Error::Unsupported { operation: "mosaic_gpu.trace", .. }),
+            ));
+        }
     }
 
     #[test]

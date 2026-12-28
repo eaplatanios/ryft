@@ -214,6 +214,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Local tensor memory accelerator (TMA) copies on Hopper and GB10 no longer request a block group that requires tensor
   memory matrix instructions. LLVM can now select the ordinary copy instruction on both targets.
+- A `trace_event` between the read of a matrix and its tensor memory product now separates the two. The compiler used to
+  read the matrix at the product, so the time of the read counted toward the wrong interval. Such a product now needs
+  more shared memory, because it keeps a copy of the matrix besides the packed one.
+- `Options::with_tma(true)` no longer makes a kernel with a `trace_event` fail to compile by overlapping its product
+  loop.
 
 ## [0.0.1] - 2026-12-21
 
