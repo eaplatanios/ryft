@@ -62,8 +62,8 @@ use crate::kernels::caching::KernelArtifact;
 use crate::kernels::tuning::SharedKernelCompiler;
 use crate::kernels::{
     CustomCallOperationKernelExtension, KernelCallError, KernelCallKey, KernelCustomCallAdapter,
-    PEER_COUNTERS_ATTRIBUTE, VerifiedKernelCompilationExtension, loop_configuration, placed_custom_call,
-    unbound_kernel_axis_message, validate_kernel_input_sharding,
+    PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE, PEER_COUNTERS_ATTRIBUTE, VerifiedKernelCompilationExtension, loop_configuration,
+    placed_custom_call, unbound_kernel_axis_message, validate_kernel_input_sharding,
 };
 use crate::lowering::programs::{CallTraversal, RegionLoweringExtension};
 use crate::lowering::rules::LoweringRules;
@@ -692,7 +692,10 @@ where
                 .map_err(|error| match error {
                     KernelTransformError::Kernel(KernelError::Type(error)) => BatchingError::from(error),
                     KernelTransformError::Batching(error) => error,
-                    error => ProgramError::custom(error).into(),
+                    error @ (KernelTransformError::Kernel(_)
+                    | KernelTransformError::Initialization(_)
+                    | KernelTransformError::Differentiation(_)
+                    | KernelTransformError::Unsupported { .. }) => ProgramError::custom(error).into(),
                 })?;
 
             let values = parent
@@ -866,8 +869,10 @@ where
                 message: "kernel batching requires a mapped input with a static shape".to_owned(),
             })?;
 
-        // Slice mapped prefetch values on each device so the scan never indexes a remote shard. Other batches use one
-        // grid per device with a fresh parallel axis for the local items.
+        // Slice mapped prefetch values on each device so the scan never indexes a remote shard. No compiler accepts
+        // the unspecialized calls in this scan, but batching a composite also batches its primal kernel, even when a
+        // derivative rule then replaces that call. Other batches use one grid per device with a fresh parallel axis
+        // for the local items.
         let local_input_types = local_input_types.into_iter().map(Type::Array).collect::<Vec<_>>();
         let body = if requires_scan {
             let (operation, body) = Operation::stage_kernel_call(unbatched.as_ref())?;
@@ -948,7 +953,21 @@ impl<C: Context<Type = Type, Constant = Constant, Operation = Operation>> Differ
 
         call.validate_region_count(driver.region_count())?;
         let definition = definition_from_body(call, driver.region(0)?).map_err(ProgramError::custom)?;
-        let verified = definition.verify().map_err(ProgramError::custom)?;
+
+        // Staging can defer verification to the consumer of the call, whose ordered assertion then keeps a failure
+        // observable. The derivative accepts only effects on the kernel's own arrays, so the proof must exist here.
+        let verified = definition.verify().map_err(|error| {
+            if error.is_deferrable() {
+                ProgramError::UnsupportedOperation {
+                    message: format!(
+                        "forward mode cannot defer kernel verification and requires an explicit kernel derivative: \
+                         {error}",
+                    ),
+                }
+            } else {
+                ProgramError::custom(error)
+            }
+        })?;
 
         // A structural zero needs no buffer. The body differentiates reads of an unselected input as constants.
         let mut arguments = inputs.iter().map(|input| input.primal().clone()).collect::<Vec<_>>();
@@ -963,7 +982,9 @@ impl<C: Context<Type = Type, Constant = Constant, Operation = Operation>> Differ
         let jvp = verified.jvp(&indices).map_err(|error| match error {
             KernelTransformError::Differentiation(error) => error,
             KernelTransformError::Unsupported { message } => ProgramError::UnsupportedOperation { message }.into(),
-            error => ProgramError::custom(error).into(),
+            error @ (KernelTransformError::Kernel(_)
+            | KernelTransformError::Initialization(_)
+            | KernelTransformError::Batching(_)) => ProgramError::custom(error).into(),
         })?;
 
         let mut outputs = context.primal().call_kernel(&jvp, &arguments)?;
@@ -1646,14 +1667,24 @@ impl<Extension: PortableKernelExtension + Into<KernelExtension>> PeerKernelBindi
     /// initially zeroed buffer holds `counters` unsigned 32-bit words. All peer accesses must finish before any device
     /// returns from the call.
     ///
+    /// # Parameters
+    ///
+    ///   - `protocol`: Verified protocol that the native compiler implements.
+    ///   - `binding`: Compiler for the local kernel body.
+    ///   - `counters`: Number of private counter words on each device.
+    ///   - `collective_outputs`: Increasing indices of the call outputs that XLA must allocate in collective memory,
+    ///     which supports symmetric addresses. Pass an empty slice if the handler needs none.
+    ///
     /// # Errors
     ///
-    /// Rejects unchecked protocols, unsupported bindings, empty counter allocations and meshes other than a single
-    /// manual axis in contiguous device order on process zero.
+    /// Rejects unchecked protocols, unsupported bindings, empty counter allocations, collective outputs that are
+    /// repeated, unordered or out of range, and meshes other than a single manual axis in contiguous device order
+    /// on process zero.
     pub unsafe fn new<const N: usize>(
         protocol: &PeerProtocol<'_, N, Extension>,
         mut binding: KernelCompilerBinding,
         counters: u32,
+        collective_outputs: &[usize],
     ) -> Result<Self, KernelCallError> {
         let kernel = protocol.kernel();
         let mesh = protocol.mesh();
@@ -1685,11 +1716,22 @@ impl<Extension: PortableKernelExtension + Into<KernelExtension>> PeerKernelBindi
             });
         }
 
+        // Peer kernels cannot update inputs, so none of these outputs has to share the storage of an input.
+        let output_count = kernel.definition().operation().parameter_output_types().count();
+        if !collective_outputs.is_sorted_by(|first, second| first < second)
+            || collective_outputs.last().is_some_and(|&index| index >= output_count)
+        {
+            return Err(KernelCallError::Invalid {
+                message: "native peer calls require increasing indices of collective outputs within range".into(),
+            });
+        }
+
         binding.peers = Some(Arc::new(PeerKernelCall {
             mesh: mesh.clone(),
             definition: kernel.definition().semantic_key()?,
             configuration: binding.configuration.clone(),
             counters,
+            collective_outputs: collective_outputs.iter().map(|&index| index as u64).collect(),
         }));
 
         Ok(Self { kernel: kernel.clone(), binding })
@@ -1763,6 +1805,9 @@ struct PeerKernelCall {
 
     /// Number of private `U32` words on each device.
     counters: u32,
+
+    /// Increasing indices of the outputs to allocate in collective memory.
+    collective_outputs: Vec<u64>,
 }
 
 impl PeerKernelCall {
@@ -2796,11 +2841,13 @@ pub(crate) fn select_kernels(
                 let operation = instruction.operation();
                 match operation {
                     Operation::Array(ArrayOperation::CustomCall(call)) | Operation::CustomCall(call)
-                        if call.attributes().iter().any(|(name, _)| name == PEER_COUNTERS_ATTRIBUTE) =>
+                        if call.attributes().iter().any(|(name, _)| {
+                            name == PEER_COUNTERS_ATTRIBUTE || name == PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE
+                        }) =>
                     {
                         // Only selection can attach a peer allocation after checking all enclosing regions.
                         return Err(KernelCallError::Invalid {
-                            message: "native peer counters require a checked kernel binding".to_owned(),
+                            message: "native peer allocations require a checked kernel binding".to_owned(),
                         });
                     }
                     Operation::Array(ArrayOperation::CustomCall(call)) | Operation::CustomCall(call)
@@ -2983,6 +3030,10 @@ pub(crate) fn select_kernels(
                         let mut compiled = placed_custom_call(&compiled, &actual_input_types, &output_types)?;
                         if let Some(peers) = peers {
                             compiled = compiled.with_attribute(PEER_COUNTERS_ATTRIBUTE, peers.counters);
+                            if !peers.collective_outputs.is_empty() {
+                                let outputs = peers.collective_outputs.clone();
+                                compiled = compiled.with_attribute(PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE, outputs);
+                            }
                         }
 
                         // Keep the call site and the kernel body in MLIR locations. Adding them to the handler's
@@ -3575,8 +3626,8 @@ pub(super) mod tests {
     type TestTracer = Tracer<TestContext>;
 
     /// Pure kernel extension family whose one operation returns its input unchanged and carries an opaque `key`.
-    /// `FAMILY` distinguishes otherwise identical families, so that tests can stage the operations of one family and
-    /// select a compiler for another.
+    /// `FAMILY` distinguishes otherwise identical families, so that tests can stage the operations of one family
+    /// and select a compiler for another. The largest key instead declares a read condition and a slice.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub(crate) struct FixtureExtension<const FAMILY: usize> {
         key: u32,
@@ -3630,10 +3681,6 @@ pub(super) mod tests {
     }
 
     impl<const FAMILY: usize> PortableKernelExtension for FixtureExtension<FAMILY> {
-        fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
-            Ok(KernelExtensionMemorySemantics::Synchronous)
-        }
-
         fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
             let _ = identity;
             if self.key == 0 {
@@ -3643,6 +3690,18 @@ pub(super) mod tests {
             key.extend_from_slice(&(FAMILY as u64).to_le_bytes());
             key.extend_from_slice(&self.key.to_le_bytes());
             Ok(key)
+        }
+
+        fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+            Ok(KernelExtensionMemorySemantics::Synchronous)
+        }
+
+        fn read_condition_input(&self) -> Option<usize> {
+            (self.key == u32::MAX).then_some(2)
+        }
+
+        fn reference_slice(&self, input_index: usize) -> Option<KernelReferenceSlice> {
+            (self.key == u32::MAX && input_index == 1).then(|| KernelReferenceSlice::new(0, 4, 8))
         }
 
         fn replay_cost(&self) -> Option<usize> {
@@ -4647,7 +4706,14 @@ pub(super) mod tests {
         assert_eq!(extension.semantic_key(&mut |_| 0), inner.semantic_key(&mut |_| 0));
         assert_eq!(extension.memory_semantics(), Ok(KernelExtensionMemorySemantics::Synchronous));
         assert_eq!(extension.read_condition_input(), None);
+        assert_eq!(extension.reference_slice(1), None);
         assert_eq!(extension.replay_cost(), Some(1));
+
+        // The trait defaults return `None`, so only an extension that declares both shows that they are forwarded.
+        let extension = KernelExtension::new(FixtureExtension::<0> { key: u32::MAX });
+        assert_eq!(extension.read_condition_input(), Some(2));
+        assert_eq!(extension.reference_slice(0), None);
+        assert_eq!(extension.reference_slice(1), Some(KernelReferenceSlice::new(0, 4, 8)));
     }
 
     #[test]
@@ -6728,11 +6794,124 @@ pub(super) mod tests {
             jvp.output_types().as_ref(),
             &[Type::Array(integer), Type::Array(scalar.clone()), Type::Array(scalar)]
         );
+
+        // At `x = 2` and `factor = 3`, a tangent of 5 for the factor gives `2 × 5`. For `x` it would give `3 × 5`.
+        let portable = KernelDefinition::new(
+            definition.operation().clone(),
+            definition
+                .body()
+                .map_operations(|operation| operation.clone().map_extension(NoKernelExtension::try_from))
+                .unwrap(),
+        )
+        .unwrap();
+        let inputs = [2f32, 3., 5.].map(|value| CoreArray::scalar(value).unwrap());
+        let outputs = portable.interpret([CoreArray::scalar(1i32).unwrap()].into_iter().chain(inputs).collect(), 1);
+        assert_eq!(
+            outputs,
+            Ok(vec![
+                CoreArray::scalar(1i32).unwrap(),
+                CoreArray::scalar(6f32).unwrap(),
+                CoreArray::scalar(10f32).unwrap(),
+            ]),
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_jvp_rejects_body_instruction() {
+        let context = DifferentiationContext::fused(TestContext::new());
+        assert_eq!(
+            kernel_add().jvp(&context, &EmptyRegionDriver, &[]).map(|_| ()),
+            Err(DifferentiationError::from(ProgramError::UnsupportedOperation {
+                message: format!(
+                    "kernel operation `{ADD_OPERATION_NAME}` must be differentiated through its complete call",
+                ),
+            })),
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_jvp_requires_verification() {
+        // A reversed copy has no affine proof, so verification enumerates its grid. Staging accepts a grid beyond the
+        // default budget and a dynamic grid, since their calls declare an assertion. Neither can be differentiated.
+        let maximum = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
+        let count = DimensionVariable::new("count", DimensionBounds::non_negative(Some(5)).unwrap());
+        for (axis, size, error) in [
+            (GridAxis::parallel(maximum), maximum, None),
+            (
+                GridAxis::parallel(maximum + 1),
+                maximum + 1,
+                Some(KernelInitializationError::QualificationLimit { programs: maximum + 1, maximum }),
+            ),
+            (
+                GridAxis::parallel(count),
+                4,
+                Some(KernelInitializationError::UnsupportedLaunch { boundary: "grid extents" }),
+            ),
+        ] {
+            let window = ParameterWindow::ElementStarts {
+                block_shape: vec![1],
+                boundary: BoundaryPolicy::InBounds,
+                starts: vec![MappingExpression::Constant(size - 1) - MappingExpression::GridCoordinate(0)],
+            };
+            let vector = ArrayType::new_static(DataType::F32, [size]);
+            let call = KernelCallOperation::from_windows(
+                Grid::new(vec![axis]).unwrap(),
+                vec![
+                    (vector.clone(), KernelParameterAccess::ReadOnly, window.clone()),
+                    (vector, KernelParameterAccess::WriteOnly, window),
+                ],
+                vec![],
+            )
+            .unwrap();
+            let definition: KernelDefinition =
+                KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
+            definition.validate_for_staging().unwrap();
+            assert_eq!(
+                kernel_primal(&definition).unwrap().jvp().map(|_| ()),
+                match error {
+                    Some(error) => Err(DifferentiationError::from(ProgramError::UnsupportedOperation {
+                        message: format!(
+                            "forward mode cannot defer kernel verification and requires an explicit kernel derivative: \
+                             {error}",
+                        ),
+                    })),
+                    None => Ok(()),
+                },
+            );
+        }
     }
 
     #[test]
     fn test_kernel_operation_jvp_rejects_linearization() {
         let program = kernel_primal(&add_one_definition()).unwrap();
+        assert_eq!(
+            program.linearize().unwrap_err(),
+            DifferentiationError::from(ProgramError::UnsupportedOperation {
+                message: "peer calls, linearization and reverse mode require an explicit kernel derivative".to_owned(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_jvp_rematerialize() {
+        let body = kernel_primal(&add_one_definition()).unwrap();
+        let types = body.input_types().into_owned();
+        let mut builder = TestBuilder::new();
+        let inputs = types.into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
+        let region = builder.import_program(body);
+        let operation = RematerializeOperation::new(ResidualPolicyReference::new(NothingSavable));
+        let output =
+            builder.add_instruction(Operation::Rematerialize(operation), vec![region], inputs, None).unwrap()[0];
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+
+        // Plain forward mode keeps one call in the body. Linearization has to split the body, which the kernel rejects.
+        let jvp = program.jvp().unwrap();
+        let [instruction] = jvp.instructions() else { panic!("expected one rematerialized body") };
+        let body = jvp.region_ref(instruction.regions()[0]).unwrap();
+        let names = body.instructions().iter().map(|instruction| instruction.operation().name());
+        assert_eq!(names.collect::<Vec<_>>(), vec![KERNEL_CALL_OPERATION_NAME]);
         assert_eq!(
             program.linearize().unwrap_err(),
             DifferentiationError::from(ProgramError::UnsupportedOperation {
@@ -7874,6 +8053,7 @@ pub(super) mod tests {
     /// [`peer_copy_session`]. Every device receives its own input again.
     fn native_round_trip(
         options: &CompilationOptions,
+        collective_outputs: &[usize],
     ) -> Result<(PeerKernel, PeerKernelBinding<NoKernelExtension>), Error> {
         #[kernel(crate = "ryft_kernels")]
         fn round_trip(
@@ -7892,7 +8072,7 @@ pub(super) mod tests {
         let compiler = options.kernel_compiler_binding().unwrap().clone();
 
         // SAFETY: This CPU handler implements the round trip with one local copy and three private counters.
-        let native = unsafe { PeerKernelBinding::new(&protocol, compiler, 3) }.unwrap();
+        let native = unsafe { PeerKernelBinding::new(&protocol, compiler, 3, collective_outputs) }.unwrap();
         Ok((kernel, native))
     }
 
@@ -7904,7 +8084,7 @@ pub(super) mod tests {
         let steps = [PeerStep::Run, publish, PeerStep::Wait { semaphore: 0, count: 2 }];
         let check = |protocol: &PeerProtocol<'_, 2>, compiler: &KernelCompilerBinding, counters, expected: &str| {
             // SAFETY: Construction must fail, so no compiler or handler can receive this protocol.
-            let result = unsafe { PeerKernelBinding::new(protocol, compiler.clone(), counters) };
+            let result = unsafe { PeerKernelBinding::new(protocol, compiler.clone(), counters, &[]) };
             let Err(KernelCallError::Invalid { message }) = result else {
                 panic!("expected an invalid native peer binding");
             };
@@ -7917,7 +8097,7 @@ pub(super) mod tests {
         check(&protocol, compiler, 0, message);
 
         // A binding that already belongs to one protocol cannot serve another.
-        let (_, native) = native_round_trip(&options)?;
+        let (_, native) = native_round_trip(&options, &[])?;
         check(&protocol, native.binding(), 3, message);
 
         // SAFETY: The same steps pass verification above and are never submitted for execution.
@@ -7942,13 +8122,26 @@ pub(super) mod tests {
         let kernel = publish_shard::definition(&ArrayType::new_static(DataType::I32, [2])).unwrap();
         let protocol = kernel.verify_protocol(options.mesh(), [&steps, &steps])?;
         check(&protocol, compiler, 3, "native peer calls support only direct input and output bindings");
+
+        // The kernel has one output, so index 1 is out of range.
+        let kernel = PeerKernel::new(add_one_definition(), vec![PeerBinding::Output { parameter: 1 }]).unwrap();
+        let protocol = kernel.verify_protocol(options.mesh(), [&steps, &steps])?;
+        for outputs in [&[1][..], &[0, 0]] {
+            // SAFETY: Construction must fail, so no compiler or handler can receive this protocol.
+            let result = unsafe { PeerKernelBinding::new(&protocol, compiler.clone(), 3, outputs) };
+            assert!(matches!(
+                result.map(|_| ()),
+                Err(KernelCallError::Invalid { message })
+                    if message == "native peer calls require increasing indices of collective outputs within range",
+            ));
+        }
         Ok(())
     }
 
     #[test]
     fn test_peer_kernel_binding_stage() -> Result<(), Error> {
         let (session, options) = peer_copy_session(2)?;
-        let (kernel, native) = native_round_trip(&options)?;
+        let (kernel, native) = native_round_trip(&options, &[])?;
         let program = trace_peer_call(&kernel, |context, inputs| native.stage(context, inputs))?;
         assert!(program.to_string().contains("= peer[mesh=['device'=2:manual], counters=3] kernel_call ["));
         let mesh = options.mesh().clone();
@@ -7969,9 +8162,23 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn test_peer_kernel_binding_stage_collective_outputs() -> Result<(), Error> {
+        let (session, options) = peer_copy_session(2)?;
+        for (outputs, collective) in [(&[][..], false), (&[0], true)] {
+            let (kernel, native) = native_round_trip(&options, outputs)?;
+            let program = trace_peer_call(&kernel, |context, inputs| native.stage(context, inputs))?;
+            let options = options.clone().with_kernel_compiler_binding(native.binding().clone());
+            let lowered = session.lower_program(&program, 0, &options)?;
+            assert_eq!(lowered.stable_hlo().contains(r#"results_memory_spaces = "{0:7}""#), collective);
+            assert!(!lowered.stable_hlo().contains("ryft.kernel.peer"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_peer_kernel_binding_stage_invalid_mesh() -> Result<(), Error> {
         let (_, options) = peer_copy_session(2)?;
-        let (_, native) = native_round_trip(&options)?;
+        let (_, native) = native_round_trip(&options, &[])?;
         let message = "native peer call requires checked manual mesh `['device'=2:manual]`";
         let expected = ProgramError::Type(TypeError::invalid(message));
         assert_eq!(native.stage(&TestContext::new(), &[]).unwrap_err(), expected);
@@ -7990,7 +8197,7 @@ pub(super) mod tests {
     #[test]
     fn test_peer_kernel_binding_stage_invalid_calls() -> Result<(), Error> {
         let (session, options) = peer_copy_session(2)?;
-        let (kernel, native) = native_round_trip(&options)?;
+        let (kernel, native) = native_round_trip(&options, &[])?;
         let program = trace_peer_call(&kernel, |context, inputs| native.stage(context, inputs))?;
         let paired = options.clone().with_kernel_compiler_binding(native.binding().clone());
         let check = |program: &FlatProgram<Session>, options: &CompilationOptions, expected: &str| {
@@ -8051,15 +8258,32 @@ pub(super) mod tests {
             },
         );
 
-        // Only selection can request the private counters, after checking the regions around the call.
+        // Differentiating the call would drop its protocol.
+        let map = &program.instructions()[0];
+        let body = program.region_ref(map.regions()[0]).unwrap();
+        let [call] = body.instructions() else { panic!("expected one native peer call") };
+        let Operation::Kernel(operation) = call.operation() else { panic!("expected a kernel") };
+        let context = DifferentiationContext::fused(TestContext::new());
+        assert_eq!(
+            operation.jvp(&context, &EmptyRegionDriver, &[]).map(|_| ()),
+            Err(DifferentiationError::from(ProgramError::UnsupportedOperation {
+                message: "peer calls, linearization and reverse mode require an explicit kernel derivative".to_owned(),
+            })),
+        );
+
+        // Only selection can request private counters or collective memory, after checking the regions around the call.
         let output = ArrayType::new_static(DataType::I32, [2]);
-        let forged = CustomCallOperation::new("ryft.test.forged", vec![output.clone()])
-            .with_attribute(PEER_COUNTERS_ATTRIBUTE, 3u32);
-        let (_, forged) = TestContext::trace(
-            |inputs: Vec<TestTracer>| inputs[0].context().bind(Operation::CustomCall(forged), vec![], &inputs),
-            vec![Type::Array(output)],
-        )?;
-        check(&forged, &paired, "native peer counters require a checked kernel binding");
+        let operation = CustomCallOperation::new("ryft.test.forged", vec![output.clone()]);
+        for forged in [
+            operation.clone().with_attribute(PEER_COUNTERS_ATTRIBUTE, 3u32),
+            operation.with_attribute(PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE, vec![0u64]),
+        ] {
+            let (_, forged) = TestContext::trace(
+                |inputs: Vec<TestTracer>| inputs[0].context().bind(Operation::CustomCall(forged), vec![], &inputs),
+                vec![Type::Array(output.clone())],
+            )?;
+            check(&forged, &paired, "native peer allocations require a checked kernel binding");
+        }
         Ok(())
     }
 
@@ -8134,6 +8358,65 @@ pub(super) mod tests {
         for program in [program, typed.into_flat_program()] {
             assert_eq!(execute_derivative(&program.jvp().unwrap(), &[3.0, 4.0]), vec![3.0, 8.0]);
         }
+    }
+
+    #[test]
+    fn test_kernel_staging_context_stage_kernel_with_jvp_sharded_prefetch() {
+        let vector = ArrayType::new_static(DataType::F32, [3]);
+        let index = ArrayType::scalar(DataType::I32);
+        let window = ParameterWindow::ElementStarts {
+            block_shape: vec![1],
+            boundary: BoundaryPolicy::InBounds,
+            starts: vec![MappingExpression::Prefetch(0)],
+        };
+        let call = KernelCallOperation::from_windows(
+            Grid::empty(),
+            vec![(vector.clone(), KernelParameterAccess::ReadWrite, window)],
+            vec![index.clone()],
+        )
+        .unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace_with_prefetch(call, |(references, _, _)| {
+            references[0].write(&references[0].read()?)
+        })
+        .unwrap();
+
+        // The rule replaces the unspecialized call, but batching the composite over devices still batches its primal.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let place = |r#type: ArrayType| {
+            let sharding = Sharding::replicated(mesh.clone(), r#type.rank());
+            Type::Array(r#type.with_sharding(sharding).unwrap())
+        };
+        let types = vec![place(vector), place(index)];
+        let mut builder = TestBuilder::new();
+        let inputs = types
+            .iter()
+            .cloned()
+            .chain(types.iter().map(|r#type| r#type.tangent().unwrap()))
+            .map(|r#type| builder.add_input(r#type))
+            .collect::<Vec<_>>();
+        let rule = builder
+            .build::<Vec<Constant>, Vec<Constant>>(
+                vec![inputs[0], inputs[2]],
+                vec![Placeholder; 4],
+                vec![Placeholder; 2],
+            )
+            .unwrap();
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| inputs[0].context().stage_kernel_with_jvp(&definition, &rule, &inputs),
+            types,
+        )
+        .unwrap();
+        let (batched, _) = program
+            .batched_with_threaded_extent(
+                DimensionValue::constant(4).unwrap().r#type().into_owned(),
+                ShardingDimension::sharded(["x"]),
+                &[BatchAxis::new(0); 2],
+                ProgramBatchingOutputAxesPolicy::Natural,
+            )
+            .unwrap()
+            .into_parts();
+        assert!(batched.to_string().contains(KERNEL_CALL_OPERATION_NAME));
+        assert!(!batched.jvp().unwrap().to_string().contains(KERNEL_CALL_OPERATION_NAME));
     }
 
     #[test]
@@ -9850,7 +10133,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn test_select_kernels_mapped_launches() {
+    fn test_select_kernels_specialized_launches() {
         let count = DimensionVariable::new("count", DimensionBounds::non_negative(Some(3)).unwrap());
         let vector = ArrayType::new_static(DataType::I32, [4]);
         let window = ParameterWindow::ElementStarts {
@@ -9871,7 +10154,7 @@ pub(super) mod tests {
         .unwrap();
 
         // Grid bounds and scalar prefetch values known on the host specialize each item's launch before selection.
-        // Neither is an operand of the resulting native call. Changing either must select a distinct kernel.
+        // Neither is an input of the resulting native call. Changing either must select a distinct kernel.
         let launches = [(1, 0i32, [7i32, 2, 3, 4]), (2, 0, [7, 7, 3, 4]), (2, 1, [1, 7, 7, 4])];
         let (_, program) = TestContext::trace(
             |inputs: Vec<TestTracer>| {
@@ -9900,14 +10183,14 @@ pub(super) mod tests {
                 .unwrap()
                 .unwrap()
                 .into_program();
-        let mut previous = None;
+        let mut attributes = Vec::new();
         assert_eq!(selected.instructions().len(), launches.len());
         for instruction in selected.instructions() {
             let Operation::CustomCall(call) = instruction.operation() else { panic!("expected a custom call") };
             assert_eq!(instruction.inputs().len(), 1);
             assert_eq!(call.output_types(), std::slice::from_ref(&vector));
-            assert_ne!(previous, Some(call.attributes()));
-            previous = Some(call.attributes());
+            assert!(!attributes.contains(&call.attributes()));
+            attributes.push(call.attributes());
         }
     }
 

@@ -12,9 +12,8 @@ use ryft_mlir::{
     Operation as MlirOperation, Region as MlirRegion, Size as MlirSize, StringRef, Type as MlirType,
     Value as MlirValue, ValueRef,
 };
-use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_FFI_TARGET;
 
-use crate::kernels::PEER_COUNTERS_ATTRIBUTE;
+use crate::kernels::{PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE, PEER_COUNTERS_ATTRIBUTE};
 use crate::lowering::effects::EffectTokens;
 use crate::lowering::types::lower_storage_padding;
 use crate::operations::assertions::lower_output_extent_validation;
@@ -406,7 +405,8 @@ fn custom_call_token_class(operation: &CustomCallOperation) -> Result<Option<Eff
 /// `has_side_effect = true`, which keeps it alive without ordering it and gives its handler the same ABI without tokens
 /// as a pure call, matching JAX's `has_side_effect=True`. A native peer call with [`PEER_COUNTERS_ATTRIBUTE`] is marked
 /// the same way, and its handler receives a zeroed counter buffer as an additional trailing input that a private output
-/// aliases. The XLA runtime resolves handlers through the target name at execution time (e.g., handlers registered with
+/// aliases. [`PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE`] requests collective memory for the listed outputs of such a call.
+/// The XLA runtime resolves handlers through the target name at execution time (e.g., handlers registered with
 /// [`Client::register_ffi_handler`](ryft_pjrt::Client::register_ffi_handler)).
 #[allow(clippy::too_many_arguments)]
 fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
@@ -437,10 +437,11 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
 
     // The annotations that lowering consumes are not part of the configuration that the kernel receives.
     let attributes = lower_custom_call_attributes(
-        operation
-            .attributes()
-            .iter()
-            .filter(|(name, _)| name != RUNTIME_REQUIREMENTS_ATTRIBUTE && name != PEER_COUNTERS_ATTRIBUTE),
+        operation.attributes().iter().filter(|(name, _)| {
+            name != RUNTIME_REQUIREMENTS_ATTRIBUTE
+                && name != PEER_COUNTERS_ATTRIBUTE
+                && name != PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE
+        }),
         mlir_context,
         location,
     )?;
@@ -513,16 +514,14 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
         location,
     )?;
 
-    // Only a checked peer binding receives the private counters. Leave the attributes of all other handlers untouched,
-    // even if their configuration happens to use the same name.
-    if peer_counters.is_some()
-        && operation.target_name() == MOSAIC_GPU_FFI_TARGET
-        && let Some((_, flags)) = operation.attributes().iter().find(|(name, _)| name == "symmetric_memory_parameters")
-    {
-        let spaces = peer_result_memory_spaces(operation, input_types.len(), flags)?;
+    // The peer binding checked these indices, which match the XLA result indices because the array outputs come first.
+    // Allocate each one in the GPU collective memory space (`MemorySpaceColor::kCollective`, 7).
+    let collective_outputs = operation.attributes().iter().find(|(name, _)| name == PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE);
+    if let Some((_, CustomCallAttribute::Array(CustomCallArrayAttribute::U64(outputs)))) = collective_outputs {
+        let spaces = outputs.iter().map(|output| format!("{output}:7")).collect::<Vec<_>>().join(",");
         let attribute = mlir_context.named_attribute(
             mlir_context.identifier("results_memory_spaces"),
-            mlir_context.string_attribute(spaces.as_str()),
+            mlir_context.string_attribute(format!("{{{spaces}}}").as_str()),
         );
         call.set_discardable_attribute("mhlo.frontend_attributes", mlir_context.dictionary_attribute(&[attribute]));
     }
@@ -534,56 +533,6 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
     }
 
     (0..output_types.len()).map(|index| Ok(lowered.result(index)?.as_ref())).collect()
-}
-
-/// Translates the pinned Mosaic handler's flat buffer flags to XLA result indices. The backend configuration controls
-/// address exchange and the frontend attribute requests the corresponding allocations in the GPU collective memory
-/// space (`MemorySpaceColor::kCollective`, 7).
-///
-/// ```text
-/// Handler buffers    Input   Counters   Output 0   Output 1   Output 2   Counters
-/// Flags                0        0          1          0          1          0
-/// XLA Results                          {0:7,2:7}
-/// ```
-///
-/// # Errors
-///
-/// Rejects a malformed list or a request for anything other than unaliased array results. In particular, neither slot
-/// of the private counter allocation can require symmetric addresses.
-fn peer_result_memory_spaces(
-    operation: &CustomCallOperation,
-    inputs: usize,
-    flags: &CustomCallAttribute,
-) -> Result<String, Error> {
-    let invalid = || {
-        Error::Lowering(LoweringError::UnsupportedOperation {
-            operation: CUSTOM_CALL_OPERATION_NAME.to_owned(),
-            reason: "expected one flag per Mosaic GPU buffer selecting only unaliased outputs".to_owned(),
-        })
-    };
-
-    let CustomCallAttribute::String(flags) = flags else { return Err(invalid()) };
-    let mut flags = flags.split(',');
-    if (0..=inputs).any(|_| flags.next() != Some("0")) {
-        return Err(invalid());
-    }
-
-    let mut spaces = Vec::new();
-    for index in 0..operation.output_types().len() {
-        match flags.next() {
-            Some("0") => {}
-            Some("1") if !operation.input_output_aliases().iter().any(|alias| alias.output_index() == index) => {
-                spaces.push(format!("{index}:7"));
-            }
-            _ => return Err(invalid()),
-        }
-    }
-
-    if spaces.is_empty() || flags.next() != Some("0") || flags.next().is_some() {
-        return Err(invalid());
-    }
-
-    Ok(format!("{{{}}}", spaces.join(",")))
 }
 
 /// Lowers named custom call attributes to MLIR named attributes, in declaration order.
@@ -2466,7 +2415,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_custom_call_symmetric_peer_outputs() -> Result<(), Error> {
+    fn test_lower_custom_call_peer_collective_outputs() -> Result<(), Error> {
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
         let module = context.module(location)?;
@@ -2474,13 +2423,14 @@ mod tests {
         let matrix = test_matrix_type(2, 3);
         let input = matrix.lower_i64_splat(0, &mut block, location)?;
 
-        // The handler counts both counter slots. XLA numbers just the results and marks the first and third.
-        let operation = CustomCallOperation::new(MOSAIC_GPU_FFI_TARGET, vec![matrix.clone(); 3])
-            .with_attribute("symmetric_memory_parameters", "0,0,1,0,1,0");
-        for checked in [false, true] {
+        // The indices select the first and third results and stay out of the attributes that the handler receives.
+        let operation = CustomCallOperation::new("ryft.test.peers", vec![matrix.clone(); 3])
+            .with_attribute("scale", 2i64)
+            .with_attribute(PEER_COUNTERS_ATTRIBUTE, 3u32);
+        for collective in [false, true] {
             let mut call = operation.clone();
-            if checked {
-                call = call.with_attribute(PEER_COUNTERS_ATTRIBUTE, 3u32);
+            if collective {
+                call = call.with_attribute(PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE, vec![0u64, 2]);
             }
             let outputs = lower_custom_call(
                 &call,
@@ -2494,23 +2444,11 @@ mod tests {
             )?;
             assert_eq!(outputs.len(), 3);
             let lowered = block.operations()?.last().unwrap()?.to_string();
-            assert!(lowered.contains(r#"backend_config = {symmetric_memory_parameters = "0,0,1,0,1,0"}"#));
+            assert!(lowered.contains("backend_config = {scale = 2 : i64}"));
             assert_eq!(
                 lowered.contains(r#"mhlo.frontend_attributes = {results_memory_spaces = "{0:7,2:7}"}"#),
-                checked,
+                collective,
             );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_peer_result_memory_spaces() -> Result<(), Error> {
-        let operation = CustomCallOperation::new(MOSAIC_GPU_FFI_TARGET, vec![test_matrix_type(2, 3); 2])
-            .with_input_output_alias(0, 1)?;
-        let spaces = |flags: &str| peer_result_memory_spaces(&operation, 1, &flags.into());
-        assert_eq!(spaces("0,0,1,0,0")?, "{0:7}");
-        for flags in ["1,0,1,0,0", "0,1,1,0,0", "0,0,1,1,0", "0,0,1,0,1", "0,0,2,0,0", "0,0,1,0", "0,0,1,0,0,0"] {
-            assert!(matches!(spaces(flags), Err(Error::Lowering(LoweringError::UnsupportedOperation { .. }))));
         }
         Ok(())
     }

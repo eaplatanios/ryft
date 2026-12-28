@@ -21,8 +21,11 @@
 //!
 //! Forward mode can compute the primal outputs and their tangents in one kernel call when the body satisfies
 //! [`VerifiedKernel::jvp`]. Use an explicit rule for aliases, peer communication, linearization and reverse mode.
-//! Wrap an ordinary kernel in a [`composite`](ryft_core::composite) to give its call a derivative or batching rule
-//! on [`ArrayTracer`](crate::ArrayTracer) values. The primal retains the native kernel. For rules traced immediately,
+//! Staging can defer [verification](KernelDefinition::verify) of a dynamic grid or of a grid that exceeds the default
+//! budget, but forward mode cannot. Specialize the grid first, or verify the definition with a larger budget and attach
+//! its derivative with [`KernelStagingContext::stage_kernel_with_jvp`]. Wrap an ordinary kernel in a
+//! [`composite`](ryft_core::composite) to give its call a derivative or batching rule on
+//! [`ArrayTracer`](crate::ArrayTracer) values. The primal retains the native kernel. For rules traced immediately,
 //! attach the programs with [`KernelStagingContext::stage_kernel_with_jvp`],
 //! [`KernelStagingContext::stage_kernel_with_vjp`], or [`KernelStagingContext::stage_kernel_with_fallback`].
 //! Use [`KernelStagingContext::stage_kernel_with_rules`] for a registered rule source.
@@ -287,6 +290,9 @@ const KERNEL_ATTRIBUTE_PREFIX: &str = "ryft.kernel.";
 
 /// Number of private U32 counters appended to each side of a native peer custom call during lowering.
 pub(crate) const PEER_COUNTERS_ATTRIBUTE: &str = "ryft.kernel.peer_counters";
+
+/// Increasing U64 indices of the native peer custom call outputs that XLA allocates in collective memory.
+pub(crate) const PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE: &str = "ryft.kernel.peer_collective_outputs";
 
 /// Custom call attribute recording the schema version of a Ryft kernel call.
 const KERNEL_SCHEMA_ATTRIBUTE: &str = "ryft.kernel.schema";

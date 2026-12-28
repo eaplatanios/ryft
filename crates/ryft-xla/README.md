@@ -227,12 +227,12 @@ files, or cover tuning and profiling records. A peer cannot provide an executabl
 
 ## Kernel Rules
 
-Calling a [portable kernel][kernel-example] with XLA tracers stages its native computation. Ryft can add a batch axis
-to the call. For a pure kernel with separate inputs and outputs, forward mode can compute the primal and tangent arrays
-in one call. See [`VerifiedKernel::jvp`](../ryft-kernels/src/transforms.rs) for the supported operations. Aliased
-inputs, peer communication, linearization and reverse mode require an explicit rule. Wrap the call in a
-[projected composite][composites] to supply one. The native computation still needs a
-[kernel compiler binding](#native-kernels) for the target XLA device.
+Calling a [portable kernel][kernel-example] with XLA tracers stages its native computation. Ryft can add a batch axis to
+the call. For a pure kernel with separate inputs and outputs, forward mode can compute the primal and tangent arrays in
+one call. See [`VerifiedKernel::jvp`][transforms] for the supported operations. Aliased inputs, peer communication,
+linearization and reverse mode require an explicit rule. So does a call whose verification staging defers because its
+grid is dynamic or exceeds the default budget. Wrap the call in a [projected composite][composites] to supply one. The
+native computation still needs a [kernel compiler binding](#native-kernels) for the target XLA device.
 
 Run `cargo run -p ryft --example kernels_rules` from a Ryft checkout with the default `xla` feature and
 [native libraries][xla-sys-example]. It runs on the host without a GPU and prints the transformed programs.
@@ -523,6 +523,7 @@ check when the contract describes unplaced host inputs.
 [sessions]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/mod.rs
 [selection]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/selection.rs
 [selection-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/selection.rs
+[transforms]: https://docs.rs/crate/ryft-kernels/latest/source/src/transforms.rs
 [tuning]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/tuning.rs
 [xla-sys-dependencies]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#dependencies
 [xla-sys-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#example
