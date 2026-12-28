@@ -7,8 +7,8 @@ use std::mem::take;
 use std::ops::Range;
 
 use crate::renderers::conversations::{
-    ContentPart, Conversation, Message, MessagePart, ReasoningEffort, RecordedResponse, Role, Tool, ToolCall,
-    ToolOutput, ToolResult,
+    ContentPart, Conversation, Message, MessagePart, ReasoningEffort, ResponseTokens, Role, Tool, ToolCall, ToolOutput,
+    ToolResult,
 };
 use crate::renderers::json::{JsonFormat, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
@@ -337,8 +337,8 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                         rendering.push_text("model\n", None);
                     }
 
-                    (index, state) = if let Some(response) = message.recorded_response() {
-                        self.render_recorded_message(rendering, messages, index, response, channel_open)?
+                    (index, state) = if let Some(response_tokens) = message.response_tokens() {
+                        self.render_response_tokens(rendering, messages, index, response_tokens, channel_open)?
                     } else {
                         validate_parts(message, thinking)?;
                         let after_last_user = last_user.is_none_or(|last| index > last);
@@ -466,21 +466,21 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
         Ok((next, state))
     }
 
-    /// Replays the recorded `response` of the assistant message at `index` and renders its tool results. Returns the
+    /// Replays `response_tokens` for the assistant message at `index` and renders its tool results. Returns the
     /// index of the next message and the state of the turn. `channel_open` is whether the generation prefix opened
     /// the thought channel.
-    fn render_recorded_message(
+    fn render_response_tokens(
         &self,
         rendering: &mut RenderedConversationBuilder<'_, T>,
         messages: &[Message],
         index: usize,
-        response: &RecordedResponse,
+        response_tokens: &ResponseTokens,
         channel_open: bool,
     ) -> Result<(usize, TurnState), RendererError> {
         let special_tokens = &self.special_tokens;
         let is_complete = messages[index].is_complete();
         rendering.add_message(index);
-        let stop = rendering.push_recorded_response(response, &self.stop_tokens, index, is_complete)?;
+        let stop = rendering.push_response_tokens(response_tokens, &self.stop_tokens, index, is_complete)?;
         let next = index + 1;
         if stop == Some(special_tokens.sequence_end) {
             return Ok((next, TurnState::Ended));
@@ -506,7 +506,7 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
         // Before a later message, close any unfinished thought and the turn with unsupervised context.
         if next < messages.len() {
             let channel = [special_tokens.channel_start, special_tokens.channel_end];
-            let channel_open = match response.tokens().iter().rev().find(|token| channel.contains(token)) {
+            let channel_open = match response_tokens.tokens().iter().rev().find(|token| channel.contains(token)) {
                 Some(token) => *token == special_tokens.channel_start,
                 None => channel_open,
             };
@@ -700,7 +700,7 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
 
         // Parsed calls have no identifiers. Positions are reliable only when all results are anonymous and ordered.
         let calls = messages[index].tool_calls().collect::<Vec<_>>();
-        let sampled = messages[index].recorded_response().is_some();
+        let sampled = messages[index].response_tokens().is_some();
         let positional = sampled
             && results.len() == calls.len()
             && results
@@ -2349,7 +2349,7 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_recorded_response_unfinished() {
+    fn test_gemma_4_renderer_render_response_tokens_unfinished() {
         let renderer = renderer(Gemma4Template::E2B);
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")])
             .with_reasoning_effort(ReasoningEffort::Named("enabled".to_string()));
@@ -2359,9 +2359,9 @@ mod tests {
 
         // Only the authored prefix opens the thought. The next user turn must close it.
         let sampled = tokens(renderer.tokenizer(), "B");
-        let recording = RecordedResponse::from_prompts(&base, &prompt, sampled.clone()).unwrap();
+        let response_tokens = ResponseTokens::from_prompts(&base, &prompt, sampled.clone()).unwrap();
         let conversation = conversation
-            .with_message(Message::new(Role::Assistant).with_recorded_response(recording))
+            .with_message(Message::new(Role::Assistant).with_response_tokens(response_tokens))
             .with_message(Message::text(Role::User, "Go on"));
         let rendered = renderer.render(&conversation).unwrap();
         assert_sampled_response(&rendered, &prompt, &sampled, 0);

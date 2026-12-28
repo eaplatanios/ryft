@@ -240,11 +240,11 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
                         special_tokens.instruction_end,
                     )?;
                 }
-                Role::Assistant => match message.recorded_response() {
-                    Some(response) => {
+                Role::Assistant => match message.response_tokens() {
+                    Some(response_tokens) => {
                         // A response that sampling left unfinished gets its end as context before a later message.
-                        let stop_token = rendering.push_recorded_response(
-                            response,
+                        let stop_token = rendering.push_response_tokens(
+                            response_tokens,
                             self.stop_tokens(),
                             index,
                             message.is_complete(),

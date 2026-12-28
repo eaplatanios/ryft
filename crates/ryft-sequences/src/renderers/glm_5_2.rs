@@ -344,18 +344,18 @@ impl<T: Tokenizer> Glm5_2Renderer<T> {
                     TurnState::Closed
                 }
                 Role::Developer => unreachable!("developer messages have no role token"),
-                Role::Assistant => match message.recorded_response() {
-                    Some(response) => {
+                Role::Assistant => match message.response_tokens() {
+                    Some(response_tokens) => {
                         self.render_think_prefix(rendering, thinking)?;
-                        let stop_token = rendering.push_recorded_response(
-                            response,
+                        let stop_token = rendering.push_response_tokens(
+                            response_tokens,
                             &self.stop_tokens,
                             index,
                             message.is_complete(),
                         )?;
 
                         // Before a later message, close an unfinished thought with unsupervised context.
-                        let in_thought = thinking && !response.tokens().contains(&special_tokens.think_end);
+                        let in_thought = thinking && !response_tokens.tokens().contains(&special_tokens.think_end);
                         if in_thought && stop_token.is_none() && index + 1 < messages.len() {
                             rendering.push_tokens(&[special_tokens.think_end])?;
                         }
@@ -950,7 +950,7 @@ mod tests {
     use serde_json::json;
 
     use crate::renderers::Turn;
-    use crate::renderers::conversations::{RecordedResponse, ToolNamespace, ToolResult};
+    use crate::renderers::conversations::{ResponseTokens, ToolNamespace, ToolResult};
     use crate::renderers::responses::{ResponseEvent, ResponseTextParser};
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
@@ -1367,7 +1367,7 @@ mod tests {
     }
 
     #[test]
-    fn test_glm_5_2_renderer_render_recorded_response_unfinished() {
+    fn test_glm_5_2_renderer_render_response_tokens_unfinished() {
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
         let base = renderer.render_prompt(&conversation).unwrap();
@@ -1376,9 +1376,9 @@ mod tests {
 
         // Only the authored prefix closes the thought. The next user turn must not close it again.
         let sampled = tokens(renderer.tokenizer(), "B");
-        let recording = RecordedResponse::from_prompts(&base, &prompt, sampled.clone()).unwrap();
+        let response_tokens = ResponseTokens::from_prompts(&base, &prompt, sampled.clone()).unwrap();
         let conversation = conversation
-            .with_message(Message::new(Role::Assistant).with_recorded_response(recording))
+            .with_message(Message::new(Role::Assistant).with_response_tokens(response_tokens))
             .with_message(Message::text(Role::User, "Go on"));
         let rendered = renderer.render(&conversation).unwrap();
         assert_sampled_response(&rendered, &prompt, &sampled, 0);

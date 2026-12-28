@@ -196,13 +196,17 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
 
             rendering.begin_turn();
             rendering.add_message(index);
-            match message.recorded_response() {
-                Some(response) => {
+            match message.response_tokens() {
+                Some(response_tokens) => {
                     // A response that sampling left unfinished gets its end as context before a later message.
-                    let stop =
-                        rendering.push_recorded_response(response, self.stop_tokens(), index, message.is_complete())?;
+                    let stop = rendering.push_response_tokens(
+                        response_tokens,
+                        self.stop_tokens(),
+                        index,
+                        message.is_complete(),
+                    )?;
                     if stop.is_none() && index + 1 < messages.len() {
-                        if response.sampled_tokens().last() != Some(&special_tokens.end_message) {
+                        if response_tokens.sampled_tokens().last() != Some(&special_tokens.end_message) {
                             rendering.push_tokens(&[special_tokens.end_message])?;
                         }
                         rendering.push_tokens(&[stop_token])?;

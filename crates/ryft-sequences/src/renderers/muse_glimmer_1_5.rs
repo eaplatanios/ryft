@@ -165,7 +165,7 @@ const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
 ///
 /// # Sampled Tokens
 ///
-/// A [recording](Message::with_recorded_response) replaces all the assistant blocks of a message, including their last
+/// [Response tokens](Message::with_response_tokens) replace all the assistant blocks of a message, including their last
 /// `<|eot|>`. The renderer supplies the generation prompt `<|start|>assistant` as context. If the preceding assistant
 /// message contains authored tool calls, the last call ends with `<|eot|>` as it would at the end of the prompt.
 ///
@@ -365,17 +365,17 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
                     }
                     false
                 }
-                Role::Assistant => match message.recorded_response() {
-                    Some(response) => {
+                Role::Assistant => match message.response_tokens() {
+                    Some(response_tokens) => {
                         self.render_generation_prompt(rendering)?;
-                        let stop_token = rendering.push_recorded_response(
-                            response,
+                        let stop_token = rendering.push_response_tokens(
+                            response_tokens,
                             &self.stop_tokens,
                             index,
                             message.is_complete(),
                         )?;
                         let ends_with_message =
-                            response.sampled_tokens().last() == Some(&special_tokens.end_of_message);
+                            response_tokens.sampled_tokens().last() == Some(&special_tokens.end_of_message);
                         ended = stop_token == Some(special_tokens.end_of_text);
                         unfinished = stop_token.is_none() && !ends_with_message;
 
@@ -398,7 +398,7 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
 
         // The model continues sampled tokens or an open part right where they end.
         let is_open = messages.last().is_some_and(|last| {
-            !last.is_complete() && (last.recorded_response().is_some() || last.open_part().is_some())
+            !last.is_complete() && (last.response_tokens().is_some() || last.open_part().is_some())
         });
         if prompt && !is_open {
             if ended {
@@ -1280,7 +1280,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use crate::renderers::Turn;
-    use crate::renderers::conversations::RecordedResponse;
+    use crate::renderers::conversations::ResponseTokens;
     use crate::renderers::json::JsonError;
     use crate::renderers::responses::{ResponseEvent, ResponseTextParser};
     use crate::renderers::tests::{
@@ -1889,7 +1889,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_recorded_response_after_tool_call() {
+    fn test_muse_glimmer_1_5_renderer_render_response_tokens_after_tool_call() {
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
         let base = renderer.render_prompt(&conversation).unwrap();
@@ -1899,15 +1899,15 @@ mod tests {
         let prompt = renderer.render_prompt(&conversation.clone().with_message(incomplete)).unwrap();
 
         // The unsupervised opener after the authored call starts a new block. The parser for this prompt sees
-        // just the new answer. Parsing the recording from the original prompt recovers both parts exactly once.
+        // just the new answer. Parsing the full response from the original prompt recovers both parts exactly once.
         let sampled = tokens(renderer.tokenizer(), " to=user<|message|>A<|eot|>");
         let (answer, _) = renderer.response_parser(&prompt).unwrap().parse(&sampled).unwrap();
         assert_eq!(answer, Message::text(Role::Assistant, "A"));
 
         // Pause just before the stop marker. Resuming keeps the same boundary after the opener.
         let (first, last) = sampled.split_at(sampled.len() - 1);
-        let mut recording = RecordedResponse::from_prompts(&base, &prompt, first.to_vec()).unwrap();
-        let partial = assistant.clone().with_recorded_response(recording.clone()).with_is_complete(false);
+        let mut response_tokens = ResponseTokens::from_prompts(&base, &prompt, first.to_vec()).unwrap();
+        let partial = assistant.clone().with_response_tokens(response_tokens.clone()).with_is_complete(false);
         let history = conversation.clone().with_message(partial);
         let resumed = renderer.render_prompt(&history).unwrap();
         let aligned = renderer.render_prompt_with_alignment(&history).unwrap();
@@ -1916,11 +1916,11 @@ mod tests {
         assert_sampled_response(&resumed, &prompt, first, 0);
         assert_eq!(renderer.response_parser(&resumed).unwrap().parse(last).unwrap().0, answer);
 
-        recording.append_sampled_tokens(last);
-        let (response, _) = renderer.response_parser(&base).unwrap().parse(recording.tokens()).unwrap();
+        response_tokens.append_sampled_tokens(last);
+        let (response, _) = renderer.response_parser(&base).unwrap().parse(response_tokens.tokens()).unwrap();
         assert_eq!(response, assistant.with_text("A"));
 
-        let history = conversation.with_message(response.with_recorded_response(recording));
+        let history = conversation.with_message(response.with_response_tokens(response_tokens));
         let rendered = renderer.render(&history).unwrap();
         let aligned = renderer.render_with_alignment(&history).unwrap();
         assert_eq!(aligned.output().rendered(), &rendered);

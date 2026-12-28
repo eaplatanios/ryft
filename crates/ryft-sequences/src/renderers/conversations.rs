@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter, Result as FormatResult};
+use std::iter::repeat_n;
 use std::slice::from_ref;
 
 use crate::TokenId;
@@ -145,8 +146,7 @@ impl ToolCall {
     }
 
     /// Creates a call to `name` with one JSON object and preserves the spelling of `source`, including whitespace.
-    /// Kimi K2.6 writes this string verbatim. Formats that need individual fields use [`Self::arguments`] instead.
-    /// Use [`Self::new`] to let the template choose the spelling.
+    /// Use [`Self::arguments_json`] to recover the string. The built-in renderers use the parsed [`Self::arguments`].
     ///
     /// # Errors
     ///
@@ -560,40 +560,40 @@ pub enum MessagePart {
     ToolResult(ToolResult),
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Exact tokens of an assistant response, including any part of the response that the caller supplied before sampling.
-/// Attach the recording to a [`Message`] with [`Message::with_recorded_response`] to replay the model's context.
+/// Attach these tokens to a [`Message`] with [`Message::with_response_tokens`] to replay the model's context.
 ///
 /// The authored prefix can include both supervised tokens and delimiters supplied as context. Only the tokens that
 /// follow it belong to the [sampled span](RenderedConversation::sampled_spans), even when the whole response is
 /// supervised. For example, the caller may write `h` and the model may sample `i`. Re-encoding the text `hi` could
 /// merge the two tokens and lose the boundary between them.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct RecordedResponse {
+pub struct ResponseTokens {
     /// Tokens following the prompt for the preceding messages, in order.
     tokens: Vec<TokenId>,
 
-    /// One entry per token already present when sampling began. The remaining tokens are all supervised.
+    /// Supervision copied from the prompt for the tokens before the sample. All sampled tokens are supervised.
     prefix_supervision: Box<[bool]>,
 }
 
-impl RecordedResponse {
-    /// Records a response sampled entirely by the model. Include the stop token if the model sampled one. Rendering
-    /// checks the vocabulary, stop tokens and that the response has at least one sampled token.
+impl ResponseTokens {
+    /// Creates [`ResponseTokens`] for a fully sampled response. Include the stop token if the model sampled one.
+    /// Rendering checks the vocabulary, stop tokens and that the response has at least one sampled token.
+    #[inline]
     pub fn new(sampled_tokens: Vec<TokenId>) -> Self {
         Self { tokens: sampled_tokens, prefix_supervision: Box::default() }
     }
 
-    /// Records a response that continues an authored assistant message. Render both prompts with the same renderer,
-    /// settings, tokenizer and history. Only the additional tokens in `prompt` and their supervision are copied.
+    /// Creates [`ResponseTokens`] for a continuation of an authored message. Render both prompts with the same
+    /// renderer, settings, tokenizer and history. Only the additional tokens in `prompt` and their supervision
+    /// are copied.
     ///
     /// # Parameters
     ///
     ///   - `base`: Prompt for the messages preceding the assistant message.
     ///   - `prompt`: Prompt after appending the [incomplete](Message::with_is_complete) assistant message.
-    ///   - `sampled_tokens`: Tokens the model sampled from `prompt`, including any sampled stop token. To resume a
-    ///     recording, use [`Self::append_sampled_tokens`] instead.
+    ///   - `sampled_tokens`: Tokens the model sampled from `prompt`, including any sampled stop token. If sampling
+    ///     resumes after an interruption, use [`Self::append_sampled_tokens`] for the additional tokens.
     ///
     /// # Errors
     ///
@@ -609,6 +609,7 @@ impl RecordedResponse {
                 message: "the continued prompt must start with the original tokens and supervision".to_string(),
             });
         }
+
         if !base.image_groups().eq(prompt.image_groups())
             || base.audio_spans() != prompt.audio_spans()
             || base.video_spans() != prompt.video_spans()
@@ -618,9 +619,10 @@ impl RecordedResponse {
                 message: "the continued prompt must preserve exactly the original media and sampled spans".to_string(),
             });
         }
+
         if sampled_tokens.is_empty() {
             return Err(RendererError::InvalidRenderedConversation {
-                message: "a recorded response must have at least one sampled token".to_string(),
+                message: "the response tokens must include at least one sampled token".to_string(),
             });
         }
 
@@ -634,28 +636,44 @@ impl RecordedResponse {
         Ok(Self { tokens, prefix_supervision: prompt.supervision()[start..].into() })
     }
 
-    /// Returns the entire response, beginning with any authored prefix.
+    /// Returns the [prefix](Self::prefix_tokens) followed by the [sample](Self::sampled_tokens).
+    #[inline]
     pub fn tokens(&self) -> &[TokenId] {
         &self.tokens
     }
 
-    /// Returns the supervision mask for the prefix that the prompt supplied. Its length is the position in
-    /// [`Self::tokens`] at which sampling began.
-    pub fn prefix_supervision(&self) -> &[bool] {
-        &self.prefix_supervision
+    /// Returns the tokens that the incomplete assistant message added to the prompt before sampling began.
+    /// These include any delimiters the renderer supplied for that message. A fully sampled response has no prefix.
+    #[inline]
+    pub fn prefix_tokens(&self) -> &[TokenId] {
+        &self.tokens[..self.prefix_supervision.len()]
     }
 
     /// Returns just the tokens the model sampled, including any sampled stop token.
+    #[inline]
     pub fn sampled_tokens(&self) -> &[TokenId] {
         &self.tokens[self.prefix_supervision.len()..]
     }
 
+    /// Iterates over the supervision mask in the order of [`Self::tokens`]. The [prefix](Self::prefix_tokens) retains
+    /// the supervision it had in the prompt. Every [sampled token](Self::sampled_tokens) is supervised.
+    ///
+    /// For example, Muse Glimmer 1.5 supervises an authored tool call and then opens the next assistant block as
+    /// unsupervised context. Both the call and the opener belong to the prefix.
+    #[inline]
+    pub fn supervision(&self) -> impl Iterator<Item = bool> {
+        self.prefix_supervision.iter().copied().chain(repeat_n(true, self.sampled_tokens().len()))
+    }
+
     /// Appends the tokens sampled after resuming this response, keeping the original sampling boundary. Rendering
     /// checks that the combined sample ends at its first stop token if it has one.
+    #[inline]
     pub fn append_sampled_tokens(&mut self, tokens: &[TokenId]) {
         self.tokens.extend_from_slice(tokens);
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// A message in a [`Conversation`].
 ///
@@ -684,8 +702,8 @@ impl RecordedResponse {
 /// ```
 ///
 /// Equality distinguishes [scalar strings](Self::string_content) from lists of content parts because the two can render
-/// differently. Appending parts preserves any [recording](Self::recorded_response). The renderer replays its tokens
-/// even if the parts change. Use [`Self::without_recording`] before editing a response to render the revised parts.
+/// differently. Appending parts preserves any [response tokens](Self::response_tokens). The renderer replays those
+/// tokens even if the parts change. Use [`Self::without_response_tokens`] to render the revised parts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     /// Author of this message.
@@ -703,14 +721,14 @@ pub struct Message {
     /// Whether this message is finished, as opposed to one that the model continues.
     is_complete: bool,
 
-    /// Response that the [renderer](crate::renderers::Renderer) replays in place of the assistant message's parts.
-    recorded_response: Option<RecordedResponse>,
+    /// Tokens that the [renderer](crate::Renderer) replays in place of the assistant message's parts.
+    response_tokens: Option<ResponseTokens>,
 }
 
 impl Message {
     /// Creates an empty [`Message`] with `role`.
     pub fn new(role: Role) -> Self {
-        Self { role, name: None, parts: Vec::new(), string_content: false, is_complete: true, recorded_response: None }
+        Self { role, name: None, parts: Vec::new(), string_content: false, is_complete: true, response_tokens: None }
     }
 
     /// Creates a [`Message`] whose only part is `text`, like [`Self::with_text`].
@@ -741,8 +759,8 @@ impl Message {
 
     /// Appends `text` to this [`Message`]. If the message has no other content, its content is a single
     /// [string](Self::string_content), which some templates omit if it is empty and accompanies other parts. Use
-    /// [`Self::with_content_part`] to request an explicit empty text part instead. To render an edit to a recorded
-    /// response, first remove its recording with [`Self::without_recording`].
+    /// [`Self::with_content_part`] to request an explicit empty text part instead. If this message has response
+    /// tokens, call [`Self::without_response_tokens`] to render the new text.
     pub fn with_text(mut self, text: impl Into<String>) -> Self {
         let is_only_content = self.content().next().is_none();
         self.string_content = is_only_content;
@@ -770,7 +788,7 @@ impl Message {
     }
 
     /// Appends `tool_call` to this [`Message`]. The call can supply the name of a later tool result even when the
-    /// renderer replays a [recording](Self::recorded_response) in place of the parts.
+    /// renderer replays [response tokens](Self::response_tokens) in place of the parts.
     pub fn with_tool_call(mut self, tool_call: ToolCall) -> Self {
         self.parts.push(MessagePart::ToolCall(tool_call));
         self
@@ -793,27 +811,27 @@ impl Message {
 
     /// Returns this [`Message`] with the tokens that the model sampled from the
     /// [prompt](crate::renderers::Renderer::render_prompt) for the preceding messages. Include the stop token if
-    /// sampling reached one. This replaces any previous recording. If the model continued an authored prefix, use
-    /// [`Self::with_recorded_response`] with [`RecordedResponse::from_prompts`] to keep that prefix.
+    /// sampling reached one. This replaces any previous response tokens. If the model continued an authored prefix, use
+    /// [`Self::with_response_tokens`] with [`ResponseTokens::from_prompts`] to keep that prefix.
     ///
     /// Only assistant messages can have sampled tokens. Rendering checks that the tokens are non-empty, belong to the
     /// renderer's vocabulary and end at the first stop token if present. Parsing may fail without affecting the
     /// [replay guarantee](crate::renderers#sampled-tokens).
     pub fn with_sampled_tokens(self, sampled_tokens: Vec<TokenId>) -> Self {
-        self.with_recorded_response(RecordedResponse::new(sampled_tokens))
+        self.with_response_tokens(ResponseTokens::new(sampled_tokens))
     }
 
-    /// Returns this assistant message with `response` in place of any previous recording. The renderer replays the
-    /// recording verbatim. The parts can still describe the response and supply names for later tool results. Attaching
-    /// a recording leaves both the parts and the [completion state](Self::is_complete) unchanged.
-    pub fn with_recorded_response(mut self, response: RecordedResponse) -> Self {
-        self.recorded_response = Some(response);
+    /// Sets the exact tokens that the renderer replays for this assistant message, replacing any previous response
+    /// tokens. The parts and [completion state](Self::is_complete) stay unchanged. Tool calls in the parts can still
+    /// supply names for later tool results.
+    pub fn with_response_tokens(mut self, response_tokens: ResponseTokens) -> Self {
+        self.response_tokens = Some(response_tokens);
         self
     }
 
-    /// Removes the recording so the renderer uses the parts again. Use this before revising a recorded response.
-    pub fn without_recording(mut self) -> Self {
-        self.recorded_response = None;
+    /// Removes the response tokens so the renderer uses the message's parts again.
+    pub fn without_response_tokens(mut self) -> Self {
+        self.response_tokens = None;
         self
     }
 
@@ -895,18 +913,18 @@ impl Message {
     /// Returns the tokens that a model sampled for this message, excluding any authored prefix.
     #[inline]
     pub fn sampled_tokens(&self) -> Option<&[TokenId]> {
-        self.recorded_response.as_ref().map(RecordedResponse::sampled_tokens)
+        self.response_tokens.as_ref().map(ResponseTokens::sampled_tokens)
     }
 
-    /// Returns the entire recorded response, including any authored prefix, if the message has a recording.
-    pub fn recorded_response(&self) -> Option<&RecordedResponse> {
-        self.recorded_response.as_ref()
+    /// Returns the exact response tokens, including any authored prefix, if supplied.
+    pub fn response_tokens(&self) -> Option<&ResponseTokens> {
+        self.response_tokens.as_ref()
     }
 
     /// Returns whether the model wrote this message, or its start, in response to a prompt. The tokens of such a
     /// message follow the exact prompt for the messages before it.
     pub(super) fn is_response(&self) -> bool {
-        self.recorded_response.is_some() || !self.is_complete
+        self.response_tokens.is_some() || !self.is_complete
     }
 
     /// Returns the index of the part that the model continues, which is the last part of an incomplete message, or
@@ -1177,10 +1195,10 @@ mod tests {
     use super::*;
 
     /// The caller starts a response with one supervised token and the template supplies the next block's opener.
-    fn recorded_response() -> RecordedResponse {
+    fn response_tokens() -> ResponseTokens {
         let base = RenderedConversation::new(vec![1], vec![false]).unwrap();
         let prompt = RenderedConversation::new(vec![1, 2, 3], vec![false, true, false]).unwrap();
-        RecordedResponse::from_prompts(&base, &prompt, vec![4]).unwrap()
+        ResponseTokens::from_prompts(&base, &prompt, vec![4]).unwrap()
     }
 
     #[test]
@@ -1493,36 +1511,37 @@ mod tests {
     }
 
     #[test]
-    fn test_recorded_response_new() {
-        let response = RecordedResponse::new(vec![1, 2]);
-        assert_eq!(response.sampled_tokens(), response.tokens());
-        assert!(response.prefix_supervision().is_empty());
+    fn test_response_tokens_new() {
+        let response_tokens = ResponseTokens::new(vec![1, 2]);
+        assert!(response_tokens.prefix_tokens().is_empty());
+        assert_eq!(response_tokens.sampled_tokens(), response_tokens.tokens());
+        assert!(response_tokens.supervision().eq([true, true]));
     }
 
     #[test]
-    fn test_recorded_response_from_prompts() {
+    fn test_response_tokens_from_prompts() {
         let base = RenderedConversation::new(vec![1, 2], vec![false, true])
             .unwrap()
             .with_image_spans(once(0..1).collect())
             .unwrap()
             .with_sampled_spans(once(1..2).collect())
             .unwrap();
-        assert_eq!(RecordedResponse::from_prompts(&base, &base, vec![4]), Ok(RecordedResponse::new(vec![4])));
+        assert_eq!(ResponseTokens::from_prompts(&base, &base, vec![4]), Ok(ResponseTokens::new(vec![4])));
 
-        // Only the authored part of the response and the new sample belong to the recording.
+        // The response starts after the original prompt and includes the authored prefix and the new sample.
         let prompt = RenderedConversation::new(vec![1, 2, 3], vec![false, true, true])
             .unwrap()
             .with_image_spans(once(0..1).collect())
             .unwrap()
             .with_sampled_spans(once(1..2).collect())
             .unwrap();
-        let response = RecordedResponse::from_prompts(&base, &prompt, vec![4]).unwrap();
-        assert_eq!(response.tokens(), &[3, 4]);
-        assert_eq!(response.sampled_tokens(), &[4]);
+        let response_tokens = ResponseTokens::from_prompts(&base, &prompt, vec![4]).unwrap();
+        assert_eq!(response_tokens.tokens(), &[3, 4]);
+        assert_eq!(response_tokens.sampled_tokens(), &[4]);
     }
 
     #[test]
-    fn test_recorded_response_from_prompts_errors() {
+    fn test_response_tokens_from_prompts_errors() {
         let base = RenderedConversation::new(vec![1], vec![false]).unwrap();
         for prompt in [
             RenderedConversation::default(),
@@ -1530,7 +1549,7 @@ mod tests {
             RenderedConversation::new(vec![1], vec![true]).unwrap(),
         ] {
             assert!(matches!(
-                RecordedResponse::from_prompts(&base, &prompt, vec![3]),
+                ResponseTokens::from_prompts(&base, &prompt, vec![3]),
                 Err(RendererError::InvalidRenderedConversation { message })
                     if message == "the continued prompt must start with the original tokens and supervision",
             ));
@@ -1544,7 +1563,7 @@ mod tests {
             prompt.clone().with_sampled_spans(once(2..3).collect()).unwrap(),
         ] {
             assert!(matches!(
-                RecordedResponse::from_prompts(&base, &changed, vec![4]),
+                ResponseTokens::from_prompts(&base, &changed, vec![4]),
                 Err(RendererError::InvalidRenderedConversation { message })
                     if message == "the continued prompt must preserve exactly the original media and sampled spans",
             ));
@@ -1555,40 +1574,47 @@ mod tests {
         let separate = images.clone().with_image_spans(vec![0..1, 2..3]).unwrap();
         let grouped = images.with_image_groups(vec![vec![0..1, 2..3]]).unwrap();
         assert!(matches!(
-            RecordedResponse::from_prompts(&separate, &grouped, vec![4]),
+            ResponseTokens::from_prompts(&separate, &grouped, vec![4]),
             Err(RendererError::InvalidRenderedConversation { message })
                 if message == "the continued prompt must preserve exactly the original media and sampled spans",
         ));
 
         assert!(matches!(
-            RecordedResponse::from_prompts(&base, &prompt, Vec::new()),
+            ResponseTokens::from_prompts(&base, &prompt, Vec::new()),
             Err(RendererError::InvalidRenderedConversation { message })
-                if message == "a recorded response must have at least one sampled token",
+                if message == "the response tokens must include at least one sampled token",
         ));
     }
 
     #[test]
-    fn test_recorded_response_tokens() {
-        assert_eq!(recorded_response().tokens(), &[2, 3, 4]);
+    fn test_response_tokens_tokens() {
+        assert_eq!(response_tokens().tokens(), &[2, 3, 4]);
     }
 
     #[test]
-    fn test_recorded_response_prefix_supervision() {
-        assert_eq!(recorded_response().prefix_supervision(), &[true, false]);
+    fn test_response_tokens_prefix_tokens() {
+        assert_eq!(response_tokens().prefix_tokens(), &[2, 3]);
     }
 
     #[test]
-    fn test_recorded_response_sampled_tokens() {
-        assert_eq!(recorded_response().sampled_tokens(), &[4]);
+    fn test_response_tokens_sampled_tokens() {
+        assert_eq!(response_tokens().sampled_tokens(), &[4]);
     }
 
     #[test]
-    fn test_recorded_response_append_sampled_tokens() {
-        let mut response = recorded_response();
-        response.append_sampled_tokens(&[5, 6]);
-        response.append_sampled_tokens(&[7]);
-        assert_eq!(response.tokens(), &[2, 3, 4, 5, 6, 7]);
-        assert_eq!(response.sampled_tokens(), &[4, 5, 6, 7]);
+    fn test_response_tokens_supervision() {
+        assert!(response_tokens().supervision().eq([true, false, true]));
+    }
+
+    #[test]
+    fn test_response_tokens_append_sampled_tokens() {
+        let mut response_tokens = response_tokens();
+        response_tokens.append_sampled_tokens(&[5, 6]);
+        response_tokens.append_sampled_tokens(&[7]);
+        assert_eq!(response_tokens.tokens(), &[2, 3, 4, 5, 6, 7]);
+        assert_eq!(response_tokens.prefix_tokens(), &[2, 3]);
+        assert_eq!(response_tokens.sampled_tokens(), &[4, 5, 6, 7]);
+        assert!(response_tokens.supervision().eq([true, false, true, true, true, true]));
     }
 
     #[test]
@@ -1693,18 +1719,18 @@ mod tests {
     }
 
     #[test]
-    fn test_message_with_recorded_response() {
-        let message = Message::new(Role::Assistant).with_is_complete(false).with_recorded_response(recorded_response());
+    fn test_message_with_response_tokens() {
+        let message = Message::new(Role::Assistant).with_is_complete(false).with_response_tokens(response_tokens());
         assert!(!message.is_complete());
         assert_eq!(message.sampled_tokens(), Some([4].as_slice()));
-        assert_eq!(message.with_sampled_tokens(vec![5]).recorded_response(), Some(&RecordedResponse::new(vec![5])));
+        assert_eq!(message.with_sampled_tokens(vec![5]).response_tokens(), Some(&ResponseTokens::new(vec![5])));
     }
 
     #[test]
-    fn test_message_without_recording() {
-        let message = Message::text(Role::Assistant, "Hi").with_recorded_response(recorded_response()).with_text("!");
-        assert!(message.recorded_response().is_some());
-        assert_eq!(message.without_recording(), Message::text(Role::Assistant, "Hi").with_text("!"));
+    fn test_message_without_response_tokens() {
+        let message = Message::text(Role::Assistant, "Hi").with_response_tokens(response_tokens()).with_text("!");
+        assert!(message.response_tokens().is_some());
+        assert_eq!(message.without_response_tokens(), Message::text(Role::Assistant, "Hi").with_text("!"));
     }
 
     #[test]
@@ -1796,11 +1822,11 @@ mod tests {
     }
 
     #[test]
-    fn test_message_recorded_response() {
+    fn test_message_response_tokens() {
         let message = Message::new(Role::Assistant);
-        assert_eq!(message.recorded_response(), None);
-        let response = recorded_response();
-        assert_eq!(message.with_recorded_response(response.clone()).recorded_response(), Some(&response));
+        assert_eq!(message.response_tokens(), None);
+        let response_tokens = response_tokens();
+        assert_eq!(message.with_response_tokens(response_tokens.clone()).response_tokens(), Some(&response_tokens));
     }
 
     #[test]

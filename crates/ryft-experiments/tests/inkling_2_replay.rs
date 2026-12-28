@@ -10,8 +10,8 @@ use ryft_core::{
 use ryft_models::{DecoderInputs, Inkling2Cache, Inkling2Configuration, Inkling2Decoder, scoring};
 use ryft_optimizers::Optimizable;
 use ryft_sequences::{
-    Conversation, HuggingFaceTokenizer, Inkling2Renderer, Message, Projection, RecordedResponse, RenderedConversation,
-    Renderer, Role, SpecialTokenEncoding, TokenId, Tokenizer,
+    Conversation, HuggingFaceTokenizer, Inkling2Renderer, Message, Projection, RenderedConversation, Renderer,
+    ResponseTokens, Role, SpecialTokenEncoding, TokenId, Tokenizer,
 };
 
 /// Definition of a `tokenizer.json` with one token for each character of the rollout, the merged token `ll` and the
@@ -252,8 +252,8 @@ fn test_inkling_2_sampled_token_rollout() {
 
         let (response, _) = renderer.response_parser(prompt).unwrap().parse(&sampled).unwrap();
         respelled = respelled.with_message(response.clone());
-        let recording = RecordedResponse::from_prompts(&base, prompt, sampled).unwrap();
-        conversation = conversation.with_message(response.with_recorded_response(recording));
+        let response_tokens = ResponseTokens::from_prompts(&base, prompt, sampled).unwrap();
+        conversation = conversation.with_message(response.with_response_tokens(response_tokens));
         if let Some(observation) = observation {
             respelled = respelled.with_message(Message::text(Role::User, observation));
             conversation = conversation.with_message(Message::text(Role::User, observation));

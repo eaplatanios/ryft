@@ -109,9 +109,8 @@ pub enum ResponseEvent {
 
     /// The open part continues with more text, which is never empty.
     ///
-    /// The text of a tool call is its payload in the spelling of the model. In Gemma 4, GLM 5.2, Kimi K2.6 and Mistral
-    /// 5 the payload consists of the arguments. In Inkling 2 and Muse Glimmer 1.5 it also contains the name of the
-    /// function.
+    /// The text of a tool call is its payload in the spelling of the model. In Gemma 4, GLM 5.2 and Mistral 5 the
+    /// payload consists of the arguments. In Inkling 2 and Muse Glimmer 1.5 it also contains the name of the function.
     Delta {
         /// Kind of the open part.
         kind: ResponsePartKind,
@@ -122,8 +121,8 @@ pub enum ResponseEvent {
 
     /// The name of the function that the open tool call calls is known. Every finished tool call has one such event.
     ///
-    /// In Gemma 4, GLM 5.2, Kimi K2.6 and Mistral 5 it precedes the arguments. In Inkling 2 and Muse Glimmer 1.5 the
-    /// name is in the payload, so this event comes after the entire payload and right before [`Self::PartEnd`].
+    /// In Gemma 4, GLM 5.2 and Mistral 5 it precedes the arguments. In Inkling 2 and Muse Glimmer 1.5 the name
+    /// is in the payload, so this event comes after the entire payload and right before [`Self::PartEnd`].
     ToolName {
         /// Name of the function.
         name: String,

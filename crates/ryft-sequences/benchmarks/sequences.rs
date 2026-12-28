@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use ryft_sequences::{
     AlignmentBuilder, Annotations, Bytes, ContentPart, Conversation, HuggingFaceTokenizer, Inkling2Renderer, JsonValue,
-    Message, Projection, RecordedResponse, RenderedConversation, Renderer, Role, SpecialTokenDecoding,
+    Message, Projection, RenderedConversation, Renderer, ResponseTokens, Role, SpecialTokenDecoding,
     SpecialTokenEncoding, StreamingProcessor, Tokenizer, Tokens, Tool, ToolCall, ToolResult,
 };
 
@@ -163,7 +163,7 @@ fn conversations() -> Vec<(&'static str, Conversation)> {
     let sampled = format!("<|message_model|><|content_text|>{response}<|end_message|><|content_model_end_sampling|>");
     let sampled = tokenizer().encode(&sampled, SpecialTokenEncoding::Parse).unwrap();
 
-    // Use the same response for both recordings, with the first half of the text supplied by the caller in one.
+    // Use the same tokens for both responses. For the continuation, the caller supplies the first half of the text.
     let renderer = renderer();
     let history = Conversation::new(vec![user.clone()]);
     let prefix = Message::text(Role::Assistant, MULTILINGUAL_TEXT.repeat(4)).with_is_complete(false);
@@ -172,8 +172,8 @@ fn conversations() -> Vec<(&'static str, Conversation)> {
     let start = prompt.tokens().len() - base.tokens().len();
     assert_eq!(&prompt.tokens()[base.tokens().len()..], &sampled[..start]);
 
-    let recording = RecordedResponse::from_prompts(&base, &prompt, sampled[start..].to_vec()).unwrap();
-    let continued = Message::new(Role::Assistant).with_recorded_response(recording);
+    let response_tokens = ResponseTokens::from_prompts(&base, &prompt, sampled[start..].to_vec()).unwrap();
+    let continued = Message::new(Role::Assistant).with_response_tokens(response_tokens);
     let sampled = Message::new(Role::Assistant).with_sampled_tokens(sampled);
 
     let arguments = r#"{"city":"Paris","days":[1,2,3],"options":{"units":["temperature","forecast"],"hourly":true}}"#;

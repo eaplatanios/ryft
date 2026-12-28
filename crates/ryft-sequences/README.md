@@ -231,7 +231,6 @@ In the `renderers` module, a `Conversation` holds messages, tool declarations an
 | `Gemma4Renderer`         | Instruction-tuned Gemma 4, with a `Gemma4Template` for each release |
 | `Glm5_2Renderer`         | GLM 5.2                                                             |
 | `Inkling2Renderer`       | Inkling 2                                                           |
-| `KimiK2_6Renderer`       | Kimi K2.6                                                           |
 | `Mistral5Renderer`       | Mistral 5                                                           |
 | `MuseGlimmer1_5Renderer` | Muse Glimmer 1.5                                                    |
 
@@ -250,7 +249,7 @@ fn main() -> Result<(), RendererError> {
     assert_eq!(call.arguments_json(), None);
     assert_eq!(verbatim.arguments_json(), Some(source));
 
-    let id = "functions.weather:0";
+    let id = "call_1";
     let result = ToolResult::new("Rain").with_name("weather").with_call_id(id);
     let messages = [
         Message::text(Role::User, "Do I need an umbrella in Paris?"),
@@ -265,11 +264,10 @@ fn main() -> Result<(), RendererError> {
 ```
 
 Use `Conversation::validate` to check the roles and parts. Each renderer also checks its format. For example, only Muse
-Glimmer 1.5 has commentary, and only another tool call can follow a tool call in GLM 5.2, Kimi K2.6 and Mistral 5. See
+Glimmer 1.5 has commentary, and only another tool call can follow a tool call in GLM 5.2 and Mistral 5. See
 the [table of supported parts][message-parts] for each format.
 
-Kimi K2.6 keeps the author name and requires an identifier such as `functions.weather:0` on both the call and its
-result. GLM 5.2 and Mistral 5 omit names and identifiers from results, so supply results in call order. All six formats
+GLM 5.2 and Mistral 5 omit names and identifiers from results, so supply results in call order. All built-in renderers
 reject results marked as errors. To describe a failure to the model, put the explanation in the output.
 
 For complete histories, use `Conversation::validate_tool_history` to check references or
@@ -281,9 +279,9 @@ each result an explicit name for [stable replay](#sampled-tokens).
 
 Use `ToolCall::new` to let the template format an argument object. `JsonValue::parse` preserves key order and
 distinguishes integers from floats. If a caller supplies the arguments as a JSON string, `ToolCall::from_json` checks
-for one object without repeated keys, even in nested objects. Kimi K2.6 writes the string verbatim, including the spaces
-around the colon in the example. Other formats use the parsed object. To replay sampled tokens exactly, keep the
-[recording](#sampled-tokens) as well.
+for one object without repeated keys, even in nested objects. The built-in renderers use the parsed object. You can
+retrieve the original string with `arguments_json()`, including the spaces around the colon in the example. To replay
+sampled tokens exactly, keep the [response tokens](#sampled-tokens) as well.
 
 A `Tool` tells the model what a function accepts and can also describe what it returns. Declare the function on its own
 for Gemma 4 or group it with other functions in a `ToolNamespace` for Muse Glimmer 1.5.
@@ -308,8 +306,8 @@ Use the qualified name `travel.weather` for the call and its result in Muse. Use
 function to defer its declaration. The other renderers reject namespaces.
 
 If you supply a return schema, Gemma 4 requires an object schema and shows the model its type and description. GLM 5.2
-includes the schema. Kimi K2.6 includes it in the JSON fallback and uses `any` in TypeScript. The remaining formats omit
-the return schema. The caller checks the actual result against the schema.
+includes the full schema. The remaining formats omit the return schema. The caller checks the actual result against
+the schema.
 
 ### Rendering and Parsing
 
@@ -323,14 +321,14 @@ the return schema. The caller checks the actual result against the schema.
   first parts of the response and `Message::with_is_complete(false)`. If the last part is text, commentary or reasoning,
   the model continues it in the middle. To resume a fully sampled response after a token limit, attach the tokens so
   far with `Message::with_sampled_tokens`. For a response that continues an authored prefix, keep the prefix and the
-  sampled suffix together with [`RecordedResponse`][sampled-tokens].
+  sampled suffix together with [`ResponseTokens`][sampled-tokens].
 - `Renderer::stop_tokens` returns the tokens that end a response.
 - `Renderer::parse` turns a response into an assistant `Message` with its parts in the order in which the model sampled
   them. `Renderer::parse_with_regions` also labels the sampled tokens of each part.
 - `Renderer::response_parser` returns a `ResponseParser` for the response to a given prompt. It takes tokens as the
   model samples them and returns `ResponseEvent`s, such as the next piece of text or a finished tool call. The last
-  event has the message. If the prompt continues a message or opens a thought, which GLM 5.2 and Kimi K2.6 do by default
-  and Gemma 4 does after tool results, also use it for a complete response, with `ResponseParser::parse`. The
+  event has the message. If the prompt continues a message or opens a thought, use `ResponseParser::parse` even when
+  you have the complete response. GLM 5.2 opens a thought by default and Gemma 4 does so after tool results. The
   [`responses` documentation][responses] describes the events.
 
 ### Renderer Example
@@ -342,8 +340,8 @@ prompt.
 
 ```rust
 use ryft::sequences::{
-    ContentPart, Conversation, HuggingFaceTokenizer, Message, Mistral5Renderer, RecordedResponse, Renderer,
-    ResponseEvent, Role, SpecialTokenDecoding, StreamingProcessor, Tokenizer,
+    ContentPart, Conversation, HuggingFaceTokenizer, Message, Mistral5Renderer, Renderer, ResponseEvent,
+    ResponseTokens, Role, SpecialTokenDecoding, StreamingProcessor, Tokenizer,
 };
 
 const DEFINITION: &str = r#"{
@@ -430,9 +428,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (reply, _) = renderer.response_parser(&continued)?.parse(&suffix)?;
     assert_eq!(reply, Message::text(Role::Assistant, "hi"));
 
-    // Replace the incomplete message with the recorded reply.
-    let recording = RecordedResponse::from_prompts(&prompt, &continued, suffix)?;
-    let replay = renderer.render(&conversation.clone().with_message(reply.with_recorded_response(recording)))?;
+    // Replace the incomplete message with the reply, preserving both the prefix and the sample.
+    let response_tokens = ResponseTokens::from_prompts(&prompt, &continued, suffix)?;
+    let reply = reply.with_response_tokens(response_tokens);
+    let replay = renderer.render(&conversation.clone().with_message(reply))?;
     let offset = prompt.tokens().len();
     assert_eq!(&replay.tokens()[offset..], &[11, 12, 20]);
     assert_eq!(replay.sampled_spans(), &[offset + 1..offset + 3]);
@@ -465,7 +464,7 @@ Rendering the parsed message without its sampled tokens encodes the text `hi the
 and `i` into `hi` with identifier 18. The response now has eight tokens. Remove `["h", "i"]` from the merges and the
 assertion about the eight tokens fails, because the tokenizer then has just one encoding of `hi there`.
 
-When the caller supplies `h`, the prompt grows by one token. `RecordedResponse::from_prompts` saves this extra token and
+When the caller supplies `h`, the prompt grows by one token. `ResponseTokens::from_prompts` saves this extra token and
 its supervision bit alongside the two sampled tokens. The replay contains `h`, `i` and `</s>` at positions 34 through
 36. Only positions 35 and 36 belong to the sampled span. Two replies that read `hi` can have different scores because
 the model assigns probabilities to each token given the preceding ones. Predicting `hi` in one step differs from
@@ -484,11 +483,11 @@ of a tool call. Rendering a parsed message can change those tokens in ways that 
 For a fully sampled response, use `Message::with_sampled_tokens`. For a continuation, render both prompts with the same
 history, tokenizer and settings. Parse the sampled suffix with the continued prompt and replace the incomplete message
 as in the example. If the template has already opened a new block, the parser may return only the last block. To recover
-earlier parts such as tool calls, parse `recording.tokens()` with the parser for the original prompt.
+earlier parts such as tool calls, parse `response_tokens.tokens()` with the parser for the original prompt.
 
-If sampling pauses, resume with the recorded message marked incomplete. Append the new tokens to the same recording with
-`RecordedResponse::append_sampled_tokens` to preserve the original sampling boundary. Call `Message::without_recording`
-before editing the reply. Otherwise the renderer still replays its recorded tokens.
+If sampling pauses, mark the assistant message incomplete and keep its response tokens. When sampling resumes, use
+`ResponseTokens::append_sampled_tokens` to preserve the original sampling boundary. Call
+`Message::without_response_tokens` before editing the reply. Otherwise the renderer still replays the original tokens.
 
 If the model reached a stop token, the next rendering starts with the original prompt followed by that exact response.
 The guarantee holds for valid conversations that fit in the context when you keep the renderer, tool declarations and
@@ -499,9 +498,8 @@ reasoning effort fixed, retain every sampled response and give every tool result
 - Keep the parsed message when possible. Gemma 4 uses its tool calls to name subsequent results. You can also retain a
   malformed response for training by attaching the sampled tokens to `Message::new(Role::Assistant)`.
 - Authored assistant messages can render differently as the conversation grows. For example, Gemma 4 and GLM 5.2 drop
-  reasoning before the last user message, and Kimi K2.6 drops it up to the last assistant message without tool calls.
-  Inkling 2 and Muse Glimmer 1.5 search the whole conversation for the names of unnamed tool results, so reusing a call
-  identifier can change a previous result.
+  reasoning before the last user message. Inkling 2 and Muse Glimmer 1.5 search the whole conversation for the names
+  of unnamed tool results, so reusing a call identifier can change a previous result.
 - If sampling stops early, the renderer still preserves the sampled tokens. When another message follows, the renderer
   supplies the missing terminators as context. Neither a prompt nor another sampled response can follow unfinished
   tokens directly. Muse Glimmer 1.5 permits both after `<|eom|>` because the model continues its turn after that marker.
@@ -637,8 +635,8 @@ for example.
 ### Migrating Existing Conversations
 
 - Handle `Role::Developer` and `ContentPart::ImageGrid` in exhaustive matches. Gemma 4 accepts developer instructions at
-  the start, Kimi K2.6 keeps the developer author and Muse Glimmer 1.5 gives later instructions their own block. The
-  other renderers reject this role.
+  the start. Muse Glimmer 1.5 also accepts later developer instructions and gives them their own block. The other
+  renderers reject this role.
 - Replace a uniform video literal with `ContentPart::video(token_count, timestamps)`. For different frame sizes, use
   `ContentPart::Video { frames }`, where each `VideoFrame::new(timestamp, token_count)` pairs a time in whole seconds
   with a feature count. Keep timestamps in non-decreasing order.

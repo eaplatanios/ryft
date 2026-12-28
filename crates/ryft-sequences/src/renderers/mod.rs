@@ -6,7 +6,7 @@
 //! in which its author wrote them. Tool arguments and parameter schemas are [`JsonValue`]s, which retain the key order
 //! and number types that determine how the template spells JSON.
 //!
-//! Choose a [`Gemma4Renderer`], [`Glm5_2Renderer`], [`Inkling2Renderer`], [`KimiK2_6Renderer`], [`Mistral5Renderer`] or
+//! Choose a [`Gemma4Renderer`], [`Glm5_2Renderer`], [`Inkling2Renderer`], [`Mistral5Renderer`] or
 //! [`MuseGlimmer1_5Renderer`] for the model and supply its [`Tokenizer`]. [`Renderer::render`] produces a
 //! [`RenderedConversation`] with the tokens, a supervision mask marking which tokens the model learns to predict, and
 //! ranges of placeholders to replace with media features.
@@ -33,7 +33,6 @@
 //! | Gemma 4          | only as the first part | no           | written after the calls | written before the text |
 //! | GLM 5.2          | only as the first part | no           | before the tool calls   | after all other parts   |
 //! | Inkling 2        | any order              | no           | any order               | any order               |
-//! | Kimi K2.6        | only as the first part | no           | before the tool calls   | after all other parts   |
 //! | Mistral 5        | before the tool calls  | no           | before the tool calls   | after all other parts   |
 //! | Muse Glimmer 1.5 | any order              | any order    | any order               | any order               |
 //!
@@ -45,10 +44,8 @@
 //! Muse Glimmer 1.5 sends text before another part to `commentary`, so parsing returns that text as
 //! [`MessagePart::Commentary`].
 //!
-//! Tool messages hold [`ToolResult`]s, whose output is text in every format. Inkling 2, Kimi K2.6 and Muse Glimmer 1.5
-//! also accept images in it, and Gemma 4 also accepts JSON. None of the formats marks failed results. Kimi K2.6
-//! requires [identifiers](ToolCall::with_id) for calls and results, which the other formats do not. The identifier of a
-//! call has the form `functions.{name}:{index}`.
+//! Tool messages hold [`ToolResult`]s. Every format accepts text results. Inkling 2 and Muse Glimmer 1.5 also accept
+//! images, and Gemma 4 also accepts JSON. None of the formats marks failed results.
 //!
 //! # Declaring Tools
 //!
@@ -79,8 +76,8 @@
 //! # Tool Arguments
 //!
 //! Use [`ToolCall::new`] to let the template format an object. If the client supplied JSON text and its spelling
-//! matters, [`ToolCall::from_json`] keeps both the original string and the parsed object. Kimi K2.6 writes the
-//! string verbatim. The other renderers use the parsed object.
+//! matters, [`ToolCall::from_json`] keeps both the original string and the parsed object. The built-in renderers
+//! format the parsed object. Use [`ToolCall::arguments_json`] to retrieve the original spelling.
 //!
 //! ```rust
 //! use ryft_sequences::{RendererError, ToolCall};
@@ -108,7 +105,6 @@
 //! | Gemma 4          | leading system block      | omitted            | names or matching calls              |
 //! | GLM 5.2          | rejected                  | omitted            | names and identifiers omitted        |
 //! | Inkling 2        | rejected                  | assistant only     | name or all matches by identifier    |
-//! | Kimi K2.6        | system token with author  | retained           | identifier required                  |
 //! | Mistral 5        | rejected                  | omitted            | names and identifiers omitted        |
 //! | Muse Glimmer 1.5 | system if first, else own | omitted            | name or last match by identifier     |
 //!
@@ -162,21 +158,20 @@
 //!
 //! This guarantee applies to valid conversations that fit in the context. Keep the renderer, tools and reasoning effort
 //! fixed, retain all sampled responses and give each tool result a non-empty [name](ToolResult::with_name). Gemma 4 and
-//! GLM 5.2 can drop authored reasoning when a later user message arrives, and Kimi K2.6 when a later authored assistant
-//! message without tool calls does. Inkling 2 and Muse Glimmer 1.5 look up unnamed results by
-//! [identifier](ToolResult::with_call_id) throughout the conversation, so reusing an identifier can change the name of
-//! an earlier result.
+//! GLM 5.2 can drop authored reasoning when a later user message arrives. Inkling 2 and Muse Glimmer 1.5 look up
+//! unnamed results by [identifier](ToolResult::with_call_id) throughout the conversation, so reusing an identifier can
+//! change the name of an earlier result.
 //!
 //! A token limit can stop sampling before a stop token. To resume the response, append the tokens so far as an
 //! [incomplete](Message::with_is_complete) message and render the prompt again. It consists of the original prompt and
 //! exactly these tokens, so the model continues where it stopped. Collect the tokens of all rounds in one list. Once
 //! the model samples a stop token, store the whole list in one complete message.
 //!
-//! For an authored start, use [`RecordedResponse::from_prompts`] to preserve both its tokens and its supervision.
-//! Replace the incomplete message with the recorded reply. To recover earlier parts when the format has already
-//! opened a new block, parse the entire recording with the parser for the prompt *before* the incomplete message.
-//! The parser for the continued prompt only sees the block being continued. For further rounds, append each new
-//! sample to the same recording with [`RecordedResponse::append_sampled_tokens`].
+//! For an authored start, use [`ResponseTokens::from_prompts`] to preserve both its tokens and its supervision.
+//! Attach the tokens to the reply with [`Message::with_response_tokens`] and replace the incomplete message. If the
+//! format has already opened a new block, the parser for the continued prompt only sees that block. To recover the
+//! earlier parts, parse [`ResponseTokens::tokens`] with the parser for the prompt *before* the incomplete message.
+//! For further rounds, append each new sample with [`ResponseTokens::append_sampled_tokens`].
 //!
 //! You can also leave the response unfinished in a complete message. When another message follows, the renderer
 //! supplies the missing terminators as context. Neither a prompt nor another sampled response can follow the unfinished
@@ -189,7 +184,7 @@
 //!
 //! ```rust
 //! use ryft_sequences::{
-//!     Conversation, HuggingFaceTokenizer, Message, Mistral5Renderer, RecordedResponse, Renderer, Role,
+//!     Conversation, HuggingFaceTokenizer, Message, Mistral5Renderer, Renderer, ResponseTokens, Role,
 //!     SpecialTokenDecoding, Tokenizer,
 //! };
 //!
@@ -264,15 +259,19 @@
 //! assert_eq!(regions.extent(), 2);
 //!
 //! // Replace the incomplete message. Re-encoding "hi" would merge across the sampling boundary.
-//! let recording = RecordedResponse::from_prompts(&prompt, &continued, suffix)?;
-//! let reply = reply.with_recorded_response(recording);
+//! let response_tokens = ResponseTokens::from_prompts(&prompt, &continued, suffix)?;
+//! assert_eq!(response_tokens.prefix_tokens(), &[11]);
+//! assert_eq!(response_tokens.sampled_tokens(), &[12, 20]);
+//! assert!(response_tokens.supervision().eq([true, true, true]));
+//!
+//! let reply = reply.with_response_tokens(response_tokens);
 //! let replay = renderer.render(&conversation.clone().with_message(reply.clone()))?;
 //! let offset = prompt.tokens().len();
 //! assert_eq!(&replay.tokens()[offset..], &[11, 12, 20]);
 //! assert_eq!(replay.sampled_spans(), &[offset + 1..offset + 3]);
 //!
 //! // To edit the answer, let the template render its parts again.
-//! let edited = reply.without_recording().with_text(" there");
+//! let edited = reply.without_response_tokens().with_text(" there");
 //! assert_eq!(edited.sampled_tokens(), None);
 //!
 //! // Without the sampled tokens, the renderer encodes `hi there` again, which merges `h` and `i`.
@@ -285,32 +284,28 @@
 //! # Release Parity Tests
 //!
 //! The default tests use small synthetic tokenizers. For the release tests, set `RYFT_GEMMA_4_RELEASE_DIRECTORY`,
-//! `RYFT_GLM_5_2_RELEASE_DIRECTORY`, `RYFT_INKLING_2_RELEASE_DIRECTORY`, `RYFT_KIMI_K2_6_RELEASE_DIRECTORY` and
-//! `RYFT_MUSE_GLIMMER_1_5_RELEASE_DIRECTORY` to the directories containing `tokenizer.json` for Gemma 4 31B-IT, GLM
-//! 5.2, Inkling 2 Mini, Kimi K2.6 and Muse Glimmer 1.5 30B, respectively. The documentation of [`KimiK2_6Renderer`]
-//! shows how to create that file. Set `RYFT_MISTRAL_5_RELEASE_DIRECTORY` to the directory containing `tekken.json`
-//! for Mistral 5 Nano. Run the release tests with `cargo test -p ryft-sequences --lib -- --ignored renderers::`.
+//! `RYFT_GLM_5_2_RELEASE_DIRECTORY`, `RYFT_INKLING_2_RELEASE_DIRECTORY` and `RYFT_MUSE_GLIMMER_1_5_RELEASE_DIRECTORY`
+//! to the directories containing `tokenizer.json` for Gemma 4 31B-IT, GLM 5.2, Inkling 2 Mini and Muse Glimmer 1.5 30B,
+//! respectively. Set `RYFT_MISTRAL_5_RELEASE_DIRECTORY` to the directory containing `tekken.json` for Mistral 5 Nano.
+//! Run the release tests with `cargo test -p ryft-sequences --lib -- --ignored renderers::`.
 
 pub mod conversations;
 pub mod gemma_4;
 pub mod glm_5_2;
 pub mod inkling_2;
 pub mod json;
-pub mod kimi_k2_6;
 pub mod mistral_5;
 pub mod muse_glimmer_1_5;
 pub mod responses;
-mod typescript;
 
 pub use conversations::{
-    ContentPart, Conversation, Message, MessagePart, ReasoningEffort, RecordedResponse, Role, Tool, ToolCall,
+    ContentPart, Conversation, Message, MessagePart, ReasoningEffort, ResponseTokens, Role, Tool, ToolCall,
     ToolDeclaration, ToolNamespace, ToolOutput, ToolResult, VideoFrame,
 };
 pub use gemma_4::{Gemma4Renderer, Gemma4ResponseFormat, Gemma4Template};
 pub use glm_5_2::{Glm5_2Renderer, Glm5_2ResponseFormat};
 pub use inkling_2::{Inkling2Renderer, Inkling2ResponseFormat};
 pub use json::{JsonError, JsonFormat, JsonValue};
-pub use kimi_k2_6::{KimiK2_6Renderer, KimiK2_6ResponseFormat};
 pub use mistral_5::{Mistral5Renderer, Mistral5ResponseFormat};
 pub use muse_glimmer_1_5::{MuseGlimmer1_5Renderer, MuseGlimmer1_5ResponseFormat};
 pub use responses::{
@@ -373,7 +368,7 @@ pub struct Messages;
 /// [`Self::render_prompt`], which skip the work of recording this information.
 ///
 /// In the [`Alignment`] that these functions return, a token comes from every message whose text it encodes, so
-/// adjacent messages can share a token. Supervised tokens in a [`RecordedResponse`] and media placeholders come from
+/// adjacent messages can share a token. Supervised [response tokens](ResponseTokens) and media placeholders come from
 /// the message that contains them. The formatted arguments of a tool call come from its message, including their
 /// punctuation and markup but not special tokens. If a format repeats the name of a function in a tool result, the name
 /// comes from the message that supplied it. Everything else is generated, including special tokens, tool declarations
@@ -463,9 +458,11 @@ pub trait Renderer {
     /// Returns the number of tokens that fit in the context, including media placeholders and the generation prefix.
     fn maximum_sequence_length(&self) -> usize;
 
-    /// Renders `conversation` with supervision and media placeholder spans. For an assistant message with a
-    /// [recording](Message::recorded_response), the renderer preserves the prefix and its supervision and marks
-    /// only the tokens the model sampled in [`RenderedConversation::sampled_spans`].
+    /// Renders `conversation` with supervision and media placeholder spans.
+    ///
+    /// If an assistant message has [response tokens](Message::response_tokens), replay [`ResponseTokens::tokens`]
+    /// with [`ResponseTokens::supervision`]. The [sampled span](RenderedConversation::sampled_spans) starts after
+    /// [`ResponseTokens::prefix_tokens`].
     ///
     /// If the last message is [incomplete](Message::with_is_complete), the tokens end after its last part or sampled
     /// token, without the tokens that end the message. Training on them teaches the model the start of the response but
@@ -501,7 +498,7 @@ pub trait Renderer {
     ///
     /// If the last message is [incomplete](Message::with_is_complete), the model continues that message instead. The
     /// prompt consists of the prompt for the messages before it, followed by its
-    /// [recorded response](Message::recorded_response) or, if it has none, by its parts. The last part stays open if
+    /// [response tokens](Message::response_tokens) or, if it has none, by its parts. The last part stays open if
     /// it is text, commentary or reasoning, so the model continues it in the middle. A tool call is always complete, so
     /// the model continues after it with another part or ends the message. If the format has a prefix for the next part
     /// (e.g., `<|start|>assistant` in Muse Glimmer 1.5), the prompt then ends with that prefix. Mistral 5 prompts end
@@ -607,7 +604,7 @@ pub trait Renderer {
     /// prompt can continue an [incomplete](Message::with_is_complete) message. The parser includes the
     /// [continued tokens](RenderedConversation::continued_tokens) in the final message without emitting events for
     /// them. Earlier blocks before the last Muse assistant opener are outside this range. To recover those blocks,
-    /// parse the [full recording](RecordedResponse::tokens) from the prompt preceding the incomplete message.
+    /// parse the [full response](ResponseTokens::tokens) from the prompt preceding the incomplete message.
     ///
     /// # Errors
     ///
@@ -1036,8 +1033,8 @@ impl AnnotatedConversation {
 
 /// Turn of a [`RenderedConversation`].
 ///
-/// The format decides which messages form a turn. In Inkling 2, Kimi K2.6 and Mistral 5, every message has its own
-/// turn. Gemma 4 joins consecutive assistant messages and their tool results. GLM 5.2 joins consecutive tool messages.
+/// The format decides which messages form a turn. In Inkling 2 and Mistral 5, every message has its own turn.
+/// Gemma 4 joins consecutive assistant messages and their tool results. GLM 5.2 joins consecutive tool messages.
 /// Muse Glimmer 1.5 joins an assistant message with the next one if the first ends with `<|eom|>`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Turn {
@@ -1375,28 +1372,28 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
         start..end
     }
 
-    /// Replays the recorded response of the assistant message at `index`, including the supervision of the authored
+    /// Replays the response tokens of the assistant message at `index`, including the supervision of the authored
     /// prefix. Only the sampled suffix contributes to the sampled span. A sample can be malformed, so check its
     /// vocabulary and stop position without parsing. Returns the stop token if the model reached one.
-    fn push_recorded_response(
+    fn push_response_tokens(
         &mut self,
-        response: &RecordedResponse,
+        response_tokens: &ResponseTokens,
         stop_tokens: &[TokenId],
         index: usize,
         is_complete: bool,
     ) -> Result<Option<TokenId>, RendererError> {
         self.end_fragment()?;
-        let tokens = response.sampled_tokens();
+        let tokens = response_tokens.sampled_tokens();
         let Some(last) = tokens.last() else {
             return Err(RendererError::InvalidConversation {
                 message: format!("the sampled tokens of the `assistant` message at index {index} must not be empty"),
             });
         };
-        self.validate_capacity(response.tokens().len())?;
+        self.validate_capacity(response_tokens.tokens().len())?;
 
         // A prefix can contain a delimiter followed by another block. Only sampled stops end the response.
-        let prefix = response.prefix_supervision();
-        for (position, &token) in response.tokens()[..prefix.len()].iter().enumerate() {
+        let prefix = response_tokens.prefix_tokens();
+        for (position, &token) in prefix.iter().enumerate() {
             if self.tokenizer.token_bytes(token).is_none() {
                 return Err(RendererError::InvalidConversation {
                     message: format!("unknown token `{token}` at prefix position {position} of message {index}"),
@@ -1434,17 +1431,18 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
         }
 
         let start = self.output.tokens.len();
-        self.output.tokens.extend_from_slice(response.tokens());
+        let sample_start = start + prefix.len();
+        self.output.tokens.extend_from_slice(response_tokens.tokens());
+        self.output.supervision.extend(response_tokens.supervision());
         let end = self.output.tokens.len();
-        self.output.supervision.extend_from_slice(prefix);
-        self.output.supervision.resize(end, true);
-        self.output.sampled_spans.push(start + prefix.len()..end);
+        self.output.sampled_spans.push(sample_start..end);
 
         if let Some(recording) = &mut self.recording {
             // A template can reopen the assistant block between an authored call and the sample. Retain these
             // generated tokens as context without attributing them to the model.
             let mut position = start;
-            for run in prefix.chunk_by(|left, right| left == right) {
+            let supervision = &self.output.supervision[start..sample_start];
+            for run in supervision.chunk_by(|left, right| left == right) {
                 let range = position..position + run.len();
                 if run[0] {
                     recording.origins.add_shared(index..index + 1, range);
@@ -2083,9 +2081,10 @@ mod tests {
         // An interrupted sample after an authored prefix still belongs to this message. Only the new tokens
         // contribute to the rollout, even when all of the authored tokens are supervised.
         let suffix = tokens(tokenizer, "Hi");
-        let mut response = RecordedResponse::from_prompts(&prompt, &rendered, suffix[..1].to_vec()).unwrap();
+        let mut response_tokens = ResponseTokens::from_prompts(&prompt, &rendered, suffix[..1].to_vec()).unwrap();
         for end in 1..=suffix.len() {
-            let reply = Message::new(Role::Assistant).with_recorded_response(response.clone()).with_is_complete(false);
+            let reply =
+                Message::new(Role::Assistant).with_response_tokens(response_tokens.clone()).with_is_complete(false);
             let resumed = conversation.clone().with_message(reply);
             let aligned = renderer.render_prompt_with_alignment(&resumed).unwrap();
             let replay = aligned.output().rendered();
@@ -2099,7 +2098,7 @@ mod tests {
             assert_eq!(aligned.alignment().sources(from_ref(&range)).unwrap(), vec![index..index + 1]);
 
             if end < suffix.len() {
-                response.append_sampled_tokens(&suffix[end..end + 1]);
+                response_tokens.append_sampled_tokens(&suffix[end..end + 1]);
             }
         }
     }
@@ -2579,7 +2578,7 @@ mod tests {
         rendering.resume_turn();
         rendering.add_message(2);
         assert_eq!(
-            rendering.push_recorded_response(&RecordedResponse::new(vec![105, 257]), &[257], 2, true),
+            rendering.push_response_tokens(&ResponseTokens::new(vec![105, 257]), &[257], 2, true),
             Ok(Some(257))
         );
         rendering.begin_region(Region::Setting);
@@ -2783,33 +2782,30 @@ mod tests {
     }
 
     #[test]
-    fn test_rendered_conversation_builder_push_recorded_response() {
+    fn test_rendered_conversation_builder_push_response_tokens() {
         let tokenizer = TestTokenizer::new(&["</s>", "<eos>"]);
         let mut rendering = RenderedConversationBuilder::new(&tokenizer, 8);
         rendering.push_tokens(&[1]).unwrap();
 
         // The stop token that ends the sampled tokens is returned, and nothing if sampling ended before one.
         assert_eq!(
-            rendering.push_recorded_response(&RecordedResponse::new(vec![2, 257]), &[256, 257], 1, true),
+            rendering.push_response_tokens(&ResponseTokens::new(vec![2, 257]), &[256, 257], 1, true),
             Ok(Some(257))
         );
         assert_eq!(
-            rendering.push_recorded_response(&RecordedResponse::new(vec![256]), &[256, 257], 3, true),
+            rendering.push_response_tokens(&ResponseTokens::new(vec![256]), &[256, 257], 3, true),
             Ok(Some(256))
         );
-        assert_eq!(
-            rendering.push_recorded_response(&RecordedResponse::new(vec![3, 4]), &[256, 257], 5, true),
-            Ok(None)
-        );
+        assert_eq!(rendering.push_response_tokens(&ResponseTokens::new(vec![3, 4]), &[256, 257], 5, true), Ok(None));
 
         // Empty tokens and a stop token before the last sampled token are rejected without changing the rendering.
         assert!(matches!(
-            rendering.push_recorded_response(&RecordedResponse::new(vec![]), &[256, 257], 7, true),
+            rendering.push_response_tokens(&ResponseTokens::new(vec![]), &[256, 257], 7, true),
             Err(RendererError::InvalidConversation { message })
                 if message == "the sampled tokens of the `assistant` message at index 7 must not be empty",
         ));
         assert!(matches!(
-            rendering.push_recorded_response(&RecordedResponse::new(vec![256, 6]), &[256, 257], 7, true),
+            rendering.push_response_tokens(&ResponseTokens::new(vec![256, 6]), &[256, 257], 7, true),
             Err(RendererError::InvalidConversation { message })
                 if message == "the sampled tokens of the `assistant` message at index 7 continue after the stop token \
                     `</s>` at position 0",
@@ -2817,19 +2813,19 @@ mod tests {
 
         // The model cannot continue after a stop token.
         assert!(matches!(
-            rendering.push_recorded_response(&RecordedResponse::new(vec![6, 256]), &[256, 257], 7, false),
+            rendering.push_response_tokens(&ResponseTokens::new(vec![6, 256]), &[256, 257], 7, false),
             Err(RendererError::InvalidConversation { message })
                 if message == "the incomplete message at index 7 cannot end with the stop token `</s>`",
         ));
 
         // An unknown identifier is invalid even if a recognized stop token follows it.
         assert!(matches!(
-            rendering.push_recorded_response(&RecordedResponse::new(vec![999, 256]), &[256, 257], 7, true),
+            rendering.push_response_tokens(&ResponseTokens::new(vec![999, 256]), &[256, 257], 7, true),
             Err(RendererError::InvalidConversation { message })
                 if message == "unknown sampled token `999` at position 0 of the `assistant` message at index 7",
         ));
         assert!(matches!(
-            rendering.push_recorded_response(&RecordedResponse::new(vec![5, 6, 256]), &[256, 257], 7, true),
+            rendering.push_response_tokens(&ResponseTokens::new(vec![5, 6, 256]), &[256, 257], 7, true),
             Err(RendererError::InvalidConversation { message })
                 if message == "cannot append `3` tokens at position 6 for capacity `8`",
         ));
