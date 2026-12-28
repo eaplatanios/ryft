@@ -673,17 +673,20 @@ impl ResponseTokens {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// A message in a [`Conversation`].
 ///
 /// A message is a list of [`MessagePart`]s. Each `with_*` function for a part appends it, so the message has its parts
 /// in the order in which you append them. System, developer and user messages contain only content, tool messages
 /// contain only tool results, and assistant messages can contain every part except tool results.
 ///
+/// Equality distinguishes [scalar strings](Self::string_content) from lists of content parts because the two can render
+/// differently. Appending parts preserves any [response tokens](Self::response_tokens). The renderer replays those
+/// tokens even if the parts change. Use [`Self::without_response_tokens`] to render the revised parts.
+///
+/// # Example
+///
 /// ```rust
 /// # use ryft_sequences::{JsonValue, Message, MessagePart, RendererError, Role, ToolCall, ToolResult};
-/// #
 /// # fn main() -> Result<(), RendererError> {
 /// let call = ToolCall::new("weather", JsonValue::parse(r#"{"city": "Paris"}"#)?)?.with_id("call_1");
 /// let messages = [
@@ -700,10 +703,6 @@ impl ResponseTokens {
 /// # Ok(())
 /// # }
 /// ```
-///
-/// Equality distinguishes [scalar strings](Self::string_content) from lists of content parts because the two can render
-/// differently. Appending parts preserves any [response tokens](Self::response_tokens). The renderer replays those
-/// tokens even if the parts change. Use [`Self::without_response_tokens`] to render the revised parts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     /// Author of this message.
@@ -727,17 +726,19 @@ pub struct Message {
 
 impl Message {
     /// Creates an empty [`Message`] with `role`.
+    #[inline]
     pub fn new(role: Role) -> Self {
         Self { role, name: None, parts: Vec::new(), string_content: false, is_complete: true, response_tokens: None }
     }
 
     /// Creates a [`Message`] whose only part is `text`, like [`Self::with_text`].
+    #[inline]
     pub fn text(role: Role, text: impl Into<String>) -> Self {
         Self::new(role).with_text(text)
     }
 
-    /// Builds an assistant message from parsed parts. The tokens do not record the choice of a string or a list. Keep
-    /// an empty text alongside other parts as a list because a template could otherwise omit it.
+    /// Builds an assistant message from parsed parts. The tokens do not record the choice of a string or a list.
+    /// Keep an empty text alongside other parts as a list because a template could otherwise omit it.
     pub(super) fn from_parsed_parts(parts: Vec<MessagePart>, is_complete: bool) -> Self {
         let mut message = Self { parts, is_complete, ..Self::new(Role::Assistant) };
         message.string_content = {
@@ -750,8 +751,9 @@ impl Message {
         message
     }
 
-    /// Returns this [`Message`] with the author name `name`. Tool messages have no name because each [`ToolResult`] has
-    /// [its own](ToolResult::with_name).
+    /// Returns this [`Message`] with the author name `name`. Tool messages have no name because each [`ToolResult`]
+    /// has [its own](ToolResult::with_name).
+    #[inline]
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self
@@ -761,6 +763,7 @@ impl Message {
     /// [string](Self::string_content), which some templates omit if it is empty and accompanies other parts. Use
     /// [`Self::with_content_part`] to request an explicit empty text part instead. If this message has response
     /// tokens, call [`Self::without_response_tokens`] to render the new text.
+    #[inline]
     pub fn with_text(mut self, text: impl Into<String>) -> Self {
         let is_only_content = self.content().next().is_none();
         self.string_content = is_only_content;
@@ -769,6 +772,7 @@ impl Message {
     }
 
     /// Appends the content `part` to this [`Message`]. The resulting content is a list, even if it has one part.
+    #[inline]
     pub fn with_content_part(mut self, part: ContentPart) -> Self {
         self.string_content = false;
         self.parts.push(MessagePart::Content(part));
@@ -776,12 +780,14 @@ impl Message {
     }
 
     /// Appends `commentary` to this [`Message`].
+    #[inline]
     pub fn with_commentary(mut self, commentary: impl Into<String>) -> Self {
         self.parts.push(MessagePart::Commentary(commentary.into()));
         self
     }
 
     /// Appends `reasoning` to this [`Message`].
+    #[inline]
     pub fn with_reasoning(mut self, reasoning: impl Into<String>) -> Self {
         self.parts.push(MessagePart::Reasoning(reasoning.into()));
         self
@@ -789,12 +795,14 @@ impl Message {
 
     /// Appends `tool_call` to this [`Message`]. The call can supply the name of a later tool result even when the
     /// renderer replays [response tokens](Self::response_tokens) in place of the parts.
+    #[inline]
     pub fn with_tool_call(mut self, tool_call: ToolCall) -> Self {
         self.parts.push(MessagePart::ToolCall(tool_call));
         self
     }
 
     /// Appends `tool_result` to this [`Message`]. A message can hold the results of several calls.
+    #[inline]
     pub fn with_tool_result(mut self, tool_result: ToolResult) -> Self {
         self.parts.push(MessagePart::ToolResult(tool_result));
         self
@@ -804,19 +812,21 @@ impl Message {
     /// response that the model should continue. An incomplete message must be the last one of its conversation, come
     /// from the assistant, and have at least one part or [sampled tokens](Self::with_sampled_tokens) without a stop
     /// token. See [`Renderer::render_prompt`](crate::renderers::Renderer::render_prompt) for examples.
+    #[inline]
     pub fn with_is_complete(mut self, is_complete: bool) -> Self {
         self.is_complete = is_complete;
         self
     }
 
     /// Returns this [`Message`] with the tokens that the model sampled from the
-    /// [prompt](crate::renderers::Renderer::render_prompt) for the preceding messages. Include the stop token if
-    /// sampling reached one. This replaces any previous response tokens. If the model continued an authored prefix, use
+    /// [prompt](crate::Renderer::render_prompt) for the preceding messages. Include the stop token if sampling
+    /// reached one. This replaces any previous response tokens. If the model continued an authored prefix, use
     /// [`Self::with_response_tokens`] with [`ResponseTokens::from_prompts`] to keep that prefix.
     ///
     /// Only assistant messages can have sampled tokens. Rendering checks that the tokens are non-empty, belong to the
     /// renderer's vocabulary and end at the first stop token if present. Parsing may fail without affecting the
     /// [replay guarantee](crate::renderers#sampled-tokens).
+    #[inline]
     pub fn with_sampled_tokens(self, sampled_tokens: Vec<TokenId>) -> Self {
         self.with_response_tokens(ResponseTokens::new(sampled_tokens))
     }
@@ -824,12 +834,14 @@ impl Message {
     /// Sets the exact tokens that the renderer replays for this assistant message, replacing any previous response
     /// tokens. The parts and [completion state](Self::is_complete) stay unchanged. Tool calls in the parts can still
     /// supply names for later tool results.
+    #[inline]
     pub fn with_response_tokens(mut self, response_tokens: ResponseTokens) -> Self {
         self.response_tokens = Some(response_tokens);
         self
     }
 
     /// Removes the response tokens so the renderer uses the message's parts again.
+    #[inline]
     pub fn without_response_tokens(mut self) -> Self {
         self.response_tokens = None;
         self
@@ -917,18 +929,19 @@ impl Message {
     }
 
     /// Returns the exact response tokens, including any authored prefix, if supplied.
+    #[inline]
     pub fn response_tokens(&self) -> Option<&ResponseTokens> {
         self.response_tokens.as_ref()
     }
 
-    /// Returns whether the model wrote this message, or its start, in response to a prompt. The tokens of such a
-    /// message follow the exact prompt for the messages before it.
+    /// Returns whether the model wrote this message, or its start, in response to a prompt. The tokens of such
+    /// a message follow the exact prompt for the messages before it.
     pub(super) fn is_response(&self) -> bool {
         self.response_tokens.is_some() || !self.is_complete
     }
 
-    /// Returns the index of the part that the model continues, which is the last part of an incomplete message, or
-    /// [`None`] if the message is complete or that part is a tool call, which has no open form.
+    /// Returns the index of the part that the model continues, which is the last part of an incomplete message,
+    /// or [`None`] if the message is complete or that part is a tool call, which has no open form.
     pub(super) fn open_part(&self) -> Option<usize> {
         match self.parts.last() {
             None | Some(MessagePart::ToolCall(_)) => None,
@@ -940,14 +953,14 @@ impl Message {
 /// Amount of reasoning that a model should do before it answers.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReasoningEffort {
-    /// Named level (e.g., `low` or `high`), whose meaning depends on the [`Renderer`](crate::renderers::Renderer).
+    /// Named level (e.g., `low` or `high`), whose meaning depends on the [`Renderer`](crate::Renderer).
     Named(String),
 
-    /// Numeric level, whose valid range depends on the [`Renderer`](crate::renderers::Renderer).
+    /// Numeric level, whose valid range depends on the [`Renderer`](crate::Renderer).
     Value(f64),
 }
 
-/// Messages, tool declarations and reasoning effort supplied to a [`Renderer`](crate::renderers::Renderer).
+/// Messages, tool declarations and reasoning effort supplied to a [`Renderer`](crate::Renderer).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Conversation {
     /// Messages of this conversation, in order.
@@ -962,23 +975,27 @@ pub struct Conversation {
 
 impl Conversation {
     /// Creates a [`Conversation`] with `messages`, no tools, and the default reasoning effort.
+    #[inline]
     pub fn new(messages: Vec<Message>) -> Self {
         Self { messages, ..Self::default() }
     }
 
     /// Returns this [`Conversation`] with `message` appended to its messages.
+    #[inline]
     pub fn with_message(mut self, message: Message) -> Self {
         self.messages.push(message);
         self
     }
 
     /// Appends a standalone [`Tool`] or a [`ToolNamespace`] to this conversation's declarations.
+    #[inline]
     pub fn with_tool(mut self, tool: impl Into<ToolDeclaration>) -> Self {
         self.tools.push(tool.into());
         self
     }
 
     /// Returns this [`Conversation`] with the reasoning effort `reasoning_effort`.
+    #[inline]
     pub fn with_reasoning_effort(mut self, reasoning_effort: ReasoningEffort) -> Self {
         self.reasoning_effort = Some(reasoning_effort);
         self
@@ -1084,6 +1101,7 @@ impl Conversation {
                 });
             }
         }
+
         Ok(())
     }
 
@@ -1097,6 +1115,7 @@ impl Conversation {
     ///
     /// Returns [`RendererError::InvalidConversation`] if two calls share an identifier, a result refers to no earlier
     /// call or repeats a previous result, or its non-empty function name disagrees with the call.
+    #[inline]
     pub fn validate_tool_history(&self) -> Result<(), RendererError> {
         self.check_tool_history(false)
     }
@@ -1109,6 +1128,7 @@ impl Conversation {
     ///
     /// Returns the errors of [`Self::validate_tool_history`] or [`RendererError::InvalidConversation`] if an identified
     /// result does not occupy the position of its call. Pending calls may follow all calls with results.
+    #[inline]
     pub fn validate_tool_result_order(&self) -> Result<(), RendererError> {
         self.check_tool_history(true)
     }
@@ -1144,6 +1164,7 @@ impl Conversation {
                                 ),
                             });
                         };
+
                         if let Some((first, first_part)) = resolved.replace((index, part)) {
                             return Err(RendererError::InvalidConversation {
                                 message: format!(
@@ -1152,14 +1173,15 @@ impl Conversation {
                                 ),
                             });
                         }
+
                         if let Some(supplied) = result.name().filter(|name| !name.is_empty())
                             && supplied != *name
                         {
                             return Err(RendererError::InvalidConversation {
                                 message: format!(
-                                    "the tool result at message {index} part {part} names `{supplied}`, but call \
-                                    `{id}` at message {} part {} names `{name}`",
-                                    position.0, position.1,
+                                    "the tool result at message {} part {} names `{}`, but call `{}` \
+                                     at message {} part {} names `{}`",
+                                    index, part, supplied, id, position.0, position.1, name,
                                 ),
                             });
                         }
@@ -1167,9 +1189,9 @@ impl Conversation {
                         if ordered && *ordinal != result_count {
                             return Err(RendererError::InvalidConversation {
                                 message: format!(
-                                    "the tool result at message {index} part {part} is result {result_count}, but \
-                                    call `{id}` at message {} part {} is call {ordinal}",
-                                    position.0, position.1,
+                                    "the tool result at message {} part {} is result {}, but call `{}` \
+                                     at message {} part {} is call {}",
+                                    index, part, result_count, id, position.0, position.1, ordinal,
                                 ),
                             });
                         }
