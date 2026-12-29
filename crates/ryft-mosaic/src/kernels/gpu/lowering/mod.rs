@@ -80,10 +80,10 @@
 //! Thread 128, the first of the matrix warp, issues the tensor memory products. The copy warp issues the `cp.async`
 //! copies, and thread 160, its first thread, issues the bulk copies of a pipeline. In a product ring, each of the two
 //! warps elects its issuing thread. In a pair, the thread that issues tensor memory products belongs to the first
-//! block. With 256 threads, the first 128 run the product ring and the other 128 store the preceding tile. A pair
-//! whose blocks have 192 threads runs a separate copy of the program for each of the three roles, as `streams`
-//! describes. The split-product schedule of `dual` uses 448 threads per block and divides them among pointwise work,
-//! a reduction and the issuing warps.
+//! block. With 256 threads, the first 128 run the product ring and the other 128 store the preceding tile. With 192
+//! threads per block, one block or a pair can run a separate copy of the program for each of the three roles, as
+//! `streams` describes. The split-product schedule of `dual` uses 448 threads per block and divides them among
+//! pointwise work, a reduction and the issuing warps.
 //!
 //! # Where Values Live
 //!
@@ -154,11 +154,11 @@
 //!   | Schedule         | Selected When                                                     | Module     |
 //!   | ---------------- | ----------------------------------------------------------------- | ---------- |
 //!   | Ordinary         | No other schedule applies                                         | This one   |
-//!   | Copy pipeline    | Two or more pipeline stages and tile loads that can run ahead     | `pipeline` |
-//!   | Product ring     | Two or more pipeline stages and one explicit product of tiles     | `products` |
-//!   | Product pipeline | 192 threads and projections that feed a product in tensor memory  | `products` |
-//!   | Product stream   | Two blocks of 192 threads and explicit products in product rings  | `streams`  |
-//!   | Dual products    | 128 or 448 threads, two projections, two sums and a reduction     | `dual`     |
+//!   | Copy Pipeline    | Two or more pipeline stages and tile loads that can run ahead     | `pipeline` |
+//!   | Product Ring     | Two or more pipeline stages and one explicit product of tiles     | `products` |
+//!   | Product Pipeline | 192 threads and projections that feed a product in tensor memory  | `products` |
+//!   | Product Stream   | 192 threads per block and explicit products in product rings      | `streams`  |
+//!   | Dual Products    | 128 or 448 threads, two projections, two sums and a reduction     | `dual`     |
 //!
 //! An ordinary loop runs its body as written and omits the predicate when planning proves the counter range. A copy
 //! pipeline keeps one shared slot per stage for each tile and issues the copy for a later iteration while the current
@@ -381,8 +381,8 @@ pub(super) struct Plan {
     /// Shared storage for row exchanges and, in clusters with multiple pairs, the pair barriers and their counter.
     pair_barriers: Option<usize>,
 
-    /// Decision to run separate programs for the copies, the products and the stores of a cluster, or [`None`] if all
-    /// threads run the same program.
+    /// Decision to run separate programs for the copies, the products and the stores of a block or cluster, or [`None`]
+    /// if all threads run the same program.
     stream: Option<ProductStream>,
 
     /// Shared buffer for the responses and barriers of [`Self::stream`].
@@ -934,8 +934,7 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 lowering.redistribute_registers(block, limits)?;
             }
 
-            // The issuers of a stream are single threads, which need no broadcast.
-            if plan.stream_storage.is_none() && plan.product_rings.values().any(Result::is_ok) {
+            if plan.product_rings.values().any(Result::is_ok) {
                 let width = lowering.index(block, 32)?;
                 let warp = append(block, arith::divui(lowering.thread, width, location)?)?;
                 let word = mlir_context.signless_integer_type(32);
@@ -1005,15 +1004,17 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 }
 
                 // A worker owns all programs with its index modulo the worker count. Both blocks of a pair advance
-                // together and finish reading the previous program's storage before reusing it.
+                // together and finish reading the previous program's storage before reusing it. The signals of a stream
+                // protect its storage instead.
                 let stride = lowering.index(block, workers)?;
                 let run = |lowering: &mut Lowering<'c, 't>, body: &mut DetachedBlock<'c, 't>, program| {
                     lowering.program(body, kernel, &plan, globals, program)?;
 
                     // A paired program already finishes each grid point with a barrier.
-                    if lowering.pair_rank.is_none() {
+                    if lowering.pair_rank.is_none() && lowering.stream.is_none() {
                         lowering.block_barrier(body)?;
                     }
+
                     Ok(())
                 };
                 if lowering.deferred_store.is_some() {
@@ -1539,9 +1540,10 @@ struct DeferredStore<'c, 't> {
 /// specialized block. Dual products choose their own threads and blocks with explicit predicates.
 ///
 /// [`Self::ProductWarp`] and [`Self::CopyWarp`] select the warps that issue the products and the copies of a
-/// [product ring](ProductRing). Prefer them to a single thread for code that waits for completion barriers in a loop.
-/// All threads of the warp run the loop and its waits, and [`Lowering::elected`] picks one of them for each step that
-/// must happen once. A single thread was slower, as the [module documentation of rings](products) explains.
+/// [product ring](ProductRing) or a [product stream](Plan::stream). Prefer them to a single thread for code that waits
+/// for completion barriers in a loop. All threads of the warp run the loop and its waits, and [`Lowering::elected`]
+/// picks one of them for each step that must happen once. A single thread was slower, as the
+/// [module documentation of rings](products) explains.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Participants {
     /// The threads computing array elements and transferring tensor memory rows.
@@ -1630,9 +1632,9 @@ struct Lowering<'c, 't> {
     /// for barriers that join both blocks.
     pair_rank: Option<KernelValue<'c, 't>>,
 
-    /// Index of the current warp in its block, as an MLIR `index` value that thread zero of the warp broadcasts once at
-    /// the start of the kernel. Only kernels with a [product ring](ProductRing) and no [product stream](Plan::stream)
-    /// have it. [`Self::with_participants`] otherwise computes the same index from the thread.
+    /// Index of the current warp in its block, as an MLIR `index` value that thread zero of the warp broadcasts once
+    /// at the start of the kernel. Only kernels with a [product ring](ProductRing) have it, including those with a
+    /// [product stream](Plan::stream). [`Self::with_participants`] otherwise computes the same index from the thread.
     /// The [module documentation of rings](products) explains why they use the broadcast one.
     warp: Option<KernelValue<'c, 't>>,
 

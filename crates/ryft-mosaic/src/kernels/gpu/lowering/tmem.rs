@@ -31,8 +31,8 @@
 //! waits on its own copy. [Ordering and Fences](#ordering-and-fences) describes when all threads of a block wait.
 //!
 //! Two blocks with 192 threads each assign the threads of the second column in each block, as `streams` describes. In
-//! the rings of `products`, the whole warp of the issuing thread runs the loop, and an election picks the thread for
-//! each product and commit.
+//! the rings of `products` and in `streams`, the whole warp of the issuing thread runs the loop, and an election picks
+//! the thread for each product and commit.
 //!
 //! # Row Ownership
 //!
@@ -753,10 +753,10 @@ pub(super) fn admit_product(target: &Target, data_type: DataType) -> Result<(), 
 
 /// Checks the target and the participants in an ordinary tensor memory operation.
 ///
-/// The four computation warps need 128 threads. A single block or a cluster of two can add a matrix warp and a copy
-/// warp for a total of 192 threads per block. In the cluster, the kernel must then qualify as a [product
-/// stream](super::streams). The two-block product schedules assign their own roles and check the target with
-/// [`admit_target`].
+/// The four computation warps need 128 threads. A single block or a cluster of two can add a matrix warp
+/// and a copy warp for a total of 192 threads per block. In the cluster, the kernel must then qualify as a
+/// [product stream](super::streams). A single block can also run without one. The two-block product schedules assign
+/// their own roles and check the target with [`admit_target`].
 ///
 /// # Errors
 ///
@@ -2267,15 +2267,11 @@ impl<'c, 't> Lowering<'c, 't> {
         issuer: Participants,
     ) -> Result<(), Error> {
         self.with_participants(block, issuer, |lowering, body| {
-            let commit = |lowering: &mut Self, body: &mut DetachedBlock<'c, 't>| {
-                if lowering.pair_rank.is_some() {
-                    lowering.commit_split_product(body, token.barrier, 0b11)
-                } else {
-                    lowering.commit_product(body, token.barrier)
-                }
-            };
-
-            if issuer == Participants::ProductWarp { lowering.elected(body, commit) } else { commit(lowering, body) }
+            if issuer == Participants::ProductWarp {
+                lowering.elected(body, |lowering, body| lowering.commit_products(body, token.barrier))
+            } else {
+                lowering.commit_products(body, token.barrier)
+            }
         })?;
 
         if self.pair_rank.is_some() {

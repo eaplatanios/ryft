@@ -133,26 +133,28 @@
 //! tile reduction can use 448 threads per block to split each product across the cluster and give the reduction its
 //! own four warps.
 //!
-//! In a cluster of two blocks with 192 threads each, the three groups of warps run through the programs on their own,
-//! so the products and copies of one program overlap the stores of the preceding one. A [pinned
-//! launch](Options::with_launch) requires this _product stream_, and compilation fails with a reason if the kernel does
-//! not qualify. Without a launch or worker constraint, [`LoopSchedule::Auto`] or a schedule that only selects a dynamic
-//! grid replaces a deferred store with a stream for at least 256 programs on compute capability 10.0. The stream must
-//! keep the number of stages and the asynchronous store. With [`LoopSchedule::Auto`], pinning the launch of that stream
-//! selects the same plan, including its dynamic grid. This choice rests on measurements of products over ragged groups.
-//! Dense products showed no measurable difference. The kernel must meet these requirements:
+//! In a block or a cluster of two blocks with 192 threads each, the three groups of warps can run through
+//! the programs on their own, so the products and copies of one program overlap the stores of the preceding one.
+//! A [pinned launch](Options::with_launch) selects this _product stream_. If the kernel does not qualify, compilation
+//! fails with a reason for two blocks, while a single block runs its programs one after the other and reports
+//! the reason under `schedule_fallback`. Without a launch or worker constraint, [`LoopSchedule::Auto`] or a schedule
+//! that only selects a dynamic grid replaces a deferred store with a stream for at least 256 programs on compute
+//! capability 10.0. The stream must keep the number of stages and the asynchronous store. With [`LoopSchedule::Auto`],
+//! pinning the launch of that stream selects the same plan, including its dynamic grid. The kernel must meet these
+//! requirements:
 //!
-//!   - The kernel issues its products itself, in loops that copy their tiles ahead with [`Options::with_tma`].
-//!     All loops must copy tiles of the same shapes from the same parameters and have the same number of stages. Six
-//!     stages of 64 contraction elements were 1% to 6% faster on a B200 than three stages of 128, whose inputs take the
-//!     same shared memory.
-//!   - All products add to one `F32` accumulator, which the compiler allocates twice. The kernel allocates it outside
-//!     of its loops and cannot make another tensor memory allocation or access a range of columns. Each loop starts
-//!     a new sum. A product before it can do this, or [`Accumulation::Runtime`] in its first iteration.
+//!   - The kernel issues its products itself, in loops that copy their tiles ahead with [`Options::with_tma`]. All
+//!     loops must copy tiles of the same shapes from the same parameters and have the same number of stages. Six stages
+//!     of 64 contraction elements were up to 8% faster on a B200 than three stages of 128, whose inputs take the same
+//!     shared memory, and at most 1% slower.
+//!   - All products add to one `F32` accumulator with up to 256 columns, which the compiler allocates twice. The kernel
+//!     allocates it outside of its loops and cannot make another tensor memory allocation or access a range of columns.
+//!     Each loop starts a new sum. A product before it can do this, or [`Accumulation::Runtime`] in its first
+//!     iteration.
 //!   - One [`TmemOperation::Load`] after each loop writes the result directly to a complete output window, possibly
 //!     with a masked store of whole rows.
 //!   - All other loops only update a counter with a proven range, and the grid has no sequential axis with more than
-//!     one step.
+//!     one step. With one block, these loops cannot copy tiles ahead.
 //!
 //! The copies of a tile alternate between its groups of 64 columns after every eight rows if the window of the
 //! parameter has a multiple of eight rows. The compiler checks the communication of the stream, but not the scopes of

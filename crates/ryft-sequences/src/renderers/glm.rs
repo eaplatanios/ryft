@@ -15,11 +15,8 @@ use crate::renderers::responses::{
 use crate::renderers::{Renderer, RendererError, impl_render_methods, require_special_token};
 use crate::{Annotations, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, Tokens};
 
-/// Context length in tokens, given by `max_position_embeddings` in the text configuration of each release.
-pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
-
-/// Chat template of a GLM checkpoint. The variants share the response syntax and a context of
-/// [`MAXIMUM_SEQUENCE_LENGTH`] tokens.
+/// Chat template of a GLM checkpoint. The variants share the response syntax and the same
+/// [maximum context length](Self::maximum_sequence_length).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GlmTemplate {
     /// [GLM 5.2](https://huggingface.co/zai-org/GLM-5.2/blob/main/chat_template.jinja) allows disabling thinking
@@ -35,6 +32,15 @@ pub enum GlmTemplate {
 }
 
 impl GlmTemplate {
+    /// Returns the maximum context length of the template in tokens, given by `max_position_embeddings` in the
+    /// text configuration of the release.
+    #[inline]
+    pub fn maximum_sequence_length(self) -> usize {
+        match self {
+            Self::V5_2 | Self::V5_3 | Self::V5_4 => 1_048_576,
+        }
+    }
+
     /// Returns the markers that the release tokenizer does not flag as special. Pass them to
     /// [`HuggingFaceTokenizer::with_special_tokens`](crate::HuggingFaceTokenizer::with_special_tokens).
     pub fn special_tokens(self) -> &'static [&'static str] {
@@ -819,7 +825,7 @@ impl<T: Tokenizer> GlmRenderer<T> {
 impl<T: Tokenizer> Renderer for GlmRenderer<T> {
     #[inline]
     fn maximum_sequence_length(&self) -> usize {
-        MAXIMUM_SEQUENCE_LENGTH
+        self.template.maximum_sequence_length()
     }
 
     impl_render_methods!();
@@ -1512,6 +1518,13 @@ mod tests {
     }
 
     #[test]
+    fn test_glm_template_maximum_sequence_length() {
+        for template in [GlmTemplate::V5_2, GlmTemplate::V5_3, GlmTemplate::V5_4] {
+            assert_eq!(template.maximum_sequence_length(), 1_048_576);
+        }
+    }
+
+    #[test]
     fn test_glm_template_special_tokens() {
         assert_eq!(GlmTemplate::V5_2.special_tokens(), &FORMAT_TOKENS[7..]);
         assert_eq!(GlmTemplate::V5_3.special_tokens(), GlmTemplate::V5_2.special_tokens());
@@ -1667,7 +1680,9 @@ mod tests {
 
     #[test]
     fn test_glm_renderer_maximum_sequence_length() {
-        assert_eq!(renderer().maximum_sequence_length(), 1_048_576);
+        for template in [GlmTemplate::V5_2, GlmTemplate::V5_3, GlmTemplate::V5_4] {
+            assert_eq!(renderer_for(template).maximum_sequence_length(), template.maximum_sequence_length());
+        }
     }
 
     #[test]

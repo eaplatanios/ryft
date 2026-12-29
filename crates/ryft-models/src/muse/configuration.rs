@@ -5,7 +5,7 @@
 //! layer schedule, projection sizes, normalization, rotary embeddings and output scaling before any weights are read.
 
 use ryft_core::DataType;
-use ryft_sequences::renderers::muse_glimmer_1_5::MAXIMUM_SEQUENCE_LENGTH;
+use ryft_sequences::MuseTemplate;
 use serde::Deserialize;
 
 use crate::ConfigurationError;
@@ -241,7 +241,7 @@ impl MuseGlimmer1_5Configuration {
     /// Returns the maximum context length in tokens.
     #[inline]
     pub fn maximum_sequence_length(&self) -> usize {
-        MAXIMUM_SEQUENCE_LENGTH
+        MuseTemplate::Glimmer1_5.maximum_sequence_length()
     }
 
     /// Returns the width of the feed-forward layers.
@@ -299,7 +299,7 @@ impl KeyValueCacheLayout for MuseGlimmer1_5Configuration {
     }
 
     fn maximum_sequence_length(&self) -> usize {
-        MAXIMUM_SEQUENCE_LENGTH
+        self.maximum_sequence_length()
     }
 
     fn history_count(&self) -> usize {

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use ryft_core::DataType;
-use ryft_sequences::renderers::inkling_2::MAXIMUM_SEQUENCE_LENGTH;
+use ryft_sequences::InklingTemplate;
 use serde::Deserialize;
 
 use crate::attention::DEFAULT_ATTENTION_SCORE_BUDGET;
@@ -166,7 +166,7 @@ impl Inkling2Configuration {
     /// revision `ed40e7da625f594fc9c4990f5f66be24873c22d7` of `thinkingmachines/Inkling-2-Mini`), computing at `BF16`.
     pub fn mini() -> Self {
         Self {
-            maximum_sequence_length: MAXIMUM_SEQUENCE_LENGTH,
+            maximum_sequence_length: InklingTemplate::V2.maximum_sequence_length(),
             hidden_size: 2304,
             layer_count: 24,
             vocabulary_size: 201_024,
@@ -304,7 +304,7 @@ impl Inkling2Configuration {
         };
 
         let mut configuration = Self {
-            maximum_sequence_length: text.model_max_length.unwrap_or(MAXIMUM_SEQUENCE_LENGTH),
+            maximum_sequence_length: text.model_max_length.unwrap_or(InklingTemplate::V2.maximum_sequence_length()),
             hidden_size: text.hidden_size,
             layer_count: text.num_hidden_layers,
             vocabulary_size: text.vocab_size,

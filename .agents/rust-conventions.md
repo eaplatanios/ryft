@@ -207,6 +207,9 @@ two facades have the same shortest path length, use the owning module (e.g., `Ta
   test modules import shared helpers from there (e.g., `crate::lowering::tests::producer`).
 - **Sealing Traits:** Keep `sealed::Sealed` or `private::Sealed` inline in bounds and implementations outside the
   sealing module. Do not import the sealing trait.
+- **Enum Variants:** Qualify variants of locally defined enums with the enum name or `Self`. In state machines,
+  qualify both the state and the input in patterns (e.g., `(GlmResponseState::Content, ResponsePiece::Text(text))`).
+  This keeps the two roles clear when several enums have similarly named variants.
 
 Group leaf imports from the same exact module, including aliases, in one brace group. Never nest brace groups
 or combine imports across visibility or attribute boundaries (including `#[cfg]`). Keep variant imports such as

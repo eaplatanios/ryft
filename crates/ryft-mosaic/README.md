@@ -1028,26 +1028,28 @@ at least 256 programs, `Auto` can select a dynamic grid to enable this overlap. 
 persistent worker count keeps the assignment of tiles to workers static. So does a launch pin, unless it has 256 threads
 per block or selects the stream described below.
 
-To also overlap the copies and products of one tile with the store of the preceding one in a cluster of two blocks, pin
-`Launch::new(192)?.with_blocks_per_cluster(2)?`. One thread per block issues the copies, one thread in the first block
-issues the products and the first four warps of each block store the results. Each group runs through the tiles on its
-own, and completion barriers connect them. The pin rejects a kernel that does not qualify and names the first obstacle.
+To also overlap the copies and products of one tile with the store of the preceding one, pin `Launch::new(192)?` for one
+block or `Launch::new(192)?.with_blocks_per_cluster(2)?` for a cluster of two. One warp per block issues the copies, one
+warp in the first block issues the products and the first four warps of each block store the results. Each group runs
+through the tiles on its own, and completion barriers connect them. With two blocks, the pin rejects a kernel that does
+not qualify or a stream that does not fit in shared memory and names the first obstacle. A single block then runs its
+programs one after the other, and `schedule_fallback` names the obstacle.
 
 Without a launch or worker constraint, `Auto` or a schedule that only selects a dynamic grid replaces a deferred store
 with such a stream for at least 256 programs on compute capability 10.0. The stream must keep the number of stages and
 the asynchronous store. With `Auto`, pinning the launch of the stream makes the same choice. Pinning 256 threads per
 block keeps the deferred store. If the compiler tries a stream and keeps the deferred store, `schedule_fallback` can
-give the reason. This choice rests on measurements of products over ragged groups. Dense products showed no measurable
-difference.
+give the reason. Smaller grids need the pin, because the compiler has no measurements between 64 and 256 programs.
 
 In a stream, all products must run in loops that overlap their copies as described above. Every loop must copy tiles of
 the same shapes from the same parameters and have the same number of stages. Six stages of 64 contraction elements were
-1% to 6% faster on a B200 than three stages of 128, whose inputs take the same shared memory. The products must add to a
-single `F32` accumulator that the kernel allocates outside of its loops. The kernel cannot access ranges of its columns
-or make another tensor memory allocation. After each loop, one `TmemOperation::Load` must write the result directly to a
-complete output tile. The grid cannot have a sequential axis with more than one step. The `product_stream` setting of
-the report gives the number of stages. The compiler checks the communication between the groups, but not the scopes of
-the waits and only some of the memory fences. Streams have only run on compute capability 10.0.
+up to 8% faster on a B200 than three stages of 128, whose inputs take the same shared memory, and at most 1% slower.
+With one block, loops around the products cannot copy other tiles ahead. The products must add to a single `F32`
+accumulator with up to 256 columns that the kernel allocates outside of its loops. The kernel cannot access ranges of
+its columns or make another tensor memory allocation. After each loop, one `TmemOperation::Load` must write the result
+directly to a complete output tile. The grid cannot have a sequential axis with more than one step. The `product_stream`
+setting of the report gives the number of stages. The compiler checks the communication between the groups, but not the
+scopes of the waits and only some of the memory fences. Streams have only run on compute capability 10.0.
 
 To replace only some rows of an output tile, pass the converted `TmemOperation::Load` result to `masked_store` right
 after the conversion. If the mask is a `[rows, 1]` array broadcast to the tile, each thread writes its own row from

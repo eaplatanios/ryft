@@ -5,7 +5,7 @@
 //! schedule, projection sizes, normalization, rotary embeddings and weight sharing before any weights are read.
 
 use ryft_core::DataType;
-use ryft_sequences::Gemma4Template;
+use ryft_sequences::GemmaTemplate;
 use serde::Deserialize;
 
 use crate::ConfigurationError;
@@ -40,18 +40,18 @@ impl Gemma4Variant {
     /// Returns the maximum context length in tokens.
     #[inline]
     pub fn maximum_sequence_length(self) -> usize {
-        Gemma4Template::from(self).maximum_sequence_length()
+        GemmaTemplate::from(self).maximum_sequence_length()
     }
 }
 
-impl From<Gemma4Variant> for Gemma4Template {
+impl From<Gemma4Variant> for GemmaTemplate {
     fn from(variant: Gemma4Variant) -> Self {
         match variant {
-            Gemma4Variant::E2B => Self::E2B,
-            Gemma4Variant::E4B => Self::E4B,
-            Gemma4Variant::Unified12B => Self::Unified12B,
-            Gemma4Variant::Moe26BA4B => Self::Moe26BA4B,
-            Gemma4Variant::Dense31B => Self::Dense31B,
+            Gemma4Variant::E2B => Self::V4E2B,
+            Gemma4Variant::E4B => Self::V4E4B,
+            Gemma4Variant::Unified12B => Self::V4_12BUnified,
+            Gemma4Variant::Moe26BA4B => Self::V4_26BA4B,
+            Gemma4Variant::Dense31B => Self::V4_31B,
         }
     }
 }
@@ -605,12 +605,12 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_template_from_gemma_4_variant() {
-        assert_eq!(Gemma4Template::from(Gemma4Variant::E2B), Gemma4Template::E2B);
-        assert_eq!(Gemma4Template::from(Gemma4Variant::E4B), Gemma4Template::E4B);
-        assert_eq!(Gemma4Template::from(Gemma4Variant::Unified12B), Gemma4Template::Unified12B);
-        assert_eq!(Gemma4Template::from(Gemma4Variant::Moe26BA4B), Gemma4Template::Moe26BA4B);
-        assert_eq!(Gemma4Template::from(Gemma4Variant::Dense31B), Gemma4Template::Dense31B);
+    fn test_gemma_template_from_gemma_4_variant() {
+        assert_eq!(GemmaTemplate::from(Gemma4Variant::E2B), GemmaTemplate::V4E2B);
+        assert_eq!(GemmaTemplate::from(Gemma4Variant::E4B), GemmaTemplate::V4E4B);
+        assert_eq!(GemmaTemplate::from(Gemma4Variant::Unified12B), GemmaTemplate::V4_12BUnified);
+        assert_eq!(GemmaTemplate::from(Gemma4Variant::Moe26BA4B), GemmaTemplate::V4_26BA4B);
+        assert_eq!(GemmaTemplate::from(Gemma4Variant::Dense31B), GemmaTemplate::V4_31B);
     }
 
     #[test]

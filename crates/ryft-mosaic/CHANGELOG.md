@@ -135,9 +135,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Overlapped output transfers with the next tensor memory product on persistent and dynamic grids. Eligible kernels can
   use a second warpgroup to store the preceding result while the first computes the next.
 - Added product streams, which overlap the copies and products of one program with the stores of the preceding one in a
-  cluster of two blocks. `Auto` can select them on compute capability 10.0 for at least 256 programs. Pin 192 threads
-  per block and two blocks per cluster to require one. The compiler rejects kernels that do not qualify and gives the
-  reason. The compiler report describes the stream under `product_stream`.
+  block or a cluster of two blocks. `Auto` can select them on compute capability 10.0 for at least 256 programs. Pin 192
+  threads per block to select one for fewer programs. For kernels that do not qualify, the compiler gives the reason. It
+  rejects them with two blocks per cluster and otherwise runs their programs one after the other. The compiler report
+  describes the stream under `product_stream`.
 - Added support for clusters of four, six or eight blocks. Each pair runs a separate program, including when persistent
   workers revisit the grid or cluster launch control assigns more work.
 - Added `Launch::with_blocks_per_program` to run one program in each block of a two-block cluster. The blocks share the

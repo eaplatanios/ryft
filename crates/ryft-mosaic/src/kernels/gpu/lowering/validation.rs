@@ -106,6 +106,10 @@ struct Candidate<'a> {
     /// Required decomposition for this attempt, absent for ordinary lowering.
     product: Option<ProductSchedule>,
 
+    /// Whether a single block with [`SPECIALIZED_THREADS`] threads can run a [`ProductStream`] in this attempt.
+    /// It also runs without one, while a cluster with as many threads per block always needs one.
+    stream: bool,
+
     /// Producers in the original loop body, indexed only if the two-block recognizer reaches that loop.
     producers: &'a OnceCell<KernelProducers>,
 
@@ -144,7 +148,9 @@ impl Plan {
     /// An ordinary plan can then change in two ways. A store that a second warpgroup can perform raises the launch from
     /// 128 to [`DEFERRED_STORE_THREADS`] threads per block, and [`Self::automatic_stream`] can replace the result with
     /// a product stream. A pin with [`DEFERRED_STORE_THREADS`] threads is therefore planned with 128 threads first,
-    /// and a pin with the dimensions of a stream first repeats the selection without the pin.
+    /// and a pin with the dimensions of a stream first repeats the selection without the pin. If a single block with
+    /// [`SPECIALIZED_THREADS`] threads cannot run a stream, it is planned again without one, and the plan keeps the
+    /// reason for the report.
     ///
     /// An error that no other launch can avoid is returned immediately. If every candidate fails, the result is the
     /// error of the ordinary launch. If that error does not concern shared memory but the first product schedule
@@ -208,12 +214,14 @@ impl Plan {
         // `Auto` reaches a product stream only from a deferred store with a different launch. Repeat that selection for
         // a pin of the stream's launch. If it finds no stream, the pinned launch is planned and diagnosed as usual.
         if matches!(options.loop_schedule(), LoopSchedule::Auto)
-            && pin.is_some_and(ProductStream::applies)
+            && let Some(pin) = pin
+            && ProductStream::applies(pin)
             && target.compute_capability() == (10, 0)
         {
             let unpinned = Options { launch: None, ..options.clone() };
             if let Ok(plan) = Self::new(kernel, target, &unpinned, schedule)
                 && plan.stream.is_some()
+                && plan.launch == pin
             {
                 return Ok(plan);
             }
@@ -245,9 +253,11 @@ impl Plan {
 
         let entry = body.entry_region_ref();
         let producers = OnceCell::new();
-        let attempt = |launch, product, failure| {
+        let attempt = |launch, product: Option<ProductSchedule>, failure| {
+            // A product schedule has its own pipeline, so only an ordinary attempt can run a stream.
+            let stream = product.is_none() && ProductStream::applies(launch) && launch.blocks_per_cluster() == 1;
             let mut candidate =
-                Candidate { launch, product, producers: &producers, paired_atomics: &paired_atomics, failure };
+                Candidate { launch, product, stream, producers: &producers, paired_atomics: &paired_atomics, failure };
 
             // Selecting only a dynamic grid leaves the pipeline automatic. A kernel hint, including a
             // single stage, takes precedence.
@@ -262,34 +272,46 @@ impl Plan {
                 && !records_trace_event(entry, 0..entry.instructions().len());
             let ring_limit = if infer_rings { 6 } else { 1 };
             let narrow = target.supports_bulk_copies();
-            let result = Self::build(kernel, target, &mut candidate, options, schedule, narrow, ring_limit).and_then(
-                |mut plan| {
-                    plan.launch_blocks(schedule)?;
-                    if product.is_none() && (defer || pin.is_none()) {
-                        if let Some(store) = plan.deferred_store.or_else(|| plan.deferred_store(kernel)) {
-                            plan.launch.threads_per_block = DEFERRED_STORE_THREADS;
-                            plan.deferred_store = Some(store);
-                            for columns in plan.matrix.live_columns.values_mut() {
-                                *columns *= 2;
-                            }
-                        } else if defer {
-                            return Err(Error::Unsupported {
-                                operation: "mosaic_gpu.tmem",
-                                reason:
-                                    "a second warpgroup requires a product ring and a streamed store on a repeated grid"
-                                        .to_owned(),
-                            });
+            let mut result = Self::build(kernel, target, &mut candidate, options, schedule, narrow, ring_limit);
+            if candidate.stream
+                && let Err(error) = &result
+                && error.can_try_another_launch()
+            {
+                // The kernel may not meet the requirements of a stream, or its two stages may not fit in shared memory.
+                // A single block can still run the programs one after the other. If that fails too, its error counts,
+                // because the launch does not need a stream.
+                let reason = format!("product stream: {error}");
+                candidate.stream = false;
+                result = Self::build(kernel, target, &mut candidate, options, schedule, narrow, ring_limit)
+                    .map(|plan| Self { rejected_schedule: Some(reason), ..plan });
+            }
+
+            let result = result.and_then(|mut plan| {
+                plan.launch_blocks(schedule)?;
+                if product.is_none() && (defer || pin.is_none()) {
+                    if let Some(store) = plan.deferred_store.or_else(|| plan.deferred_store(kernel)) {
+                        plan.launch.threads_per_block = DEFERRED_STORE_THREADS;
+                        plan.deferred_store = Some(store);
+                        for columns in plan.matrix.live_columns.values_mut() {
+                            *columns *= 2;
                         }
+                    } else if defer {
+                        return Err(Error::Unsupported {
+                            operation: "mosaic_gpu.tmem",
+                            reason:
+                                "a second warpgroup requires a product ring and a streamed store on a repeated grid"
+                                    .to_owned(),
+                        });
                     }
+                }
 
-                    #[cfg(feature = "xla")]
-                    if let Some(peers) = &options.peers {
-                        peers.validate(kernel, options, schedule, &plan)?;
-                    }
+                #[cfg(feature = "xla")]
+                if let Some(peers) = &options.peers {
+                    peers.validate(kernel, options, schedule, &plan)?;
+                }
 
-                    Ok(plan)
-                },
-            );
+                Ok(plan)
+            });
 
             (result, candidate.failure)
         };
@@ -390,14 +412,16 @@ impl Plan {
             result => result?,
         };
 
-        if fallback.is_none() {
-            plan.rejected_schedule = rejected.map(|(choice, error)| format!("{choice:?}: {error}"));
+        if fallback.is_none()
+            && let Some((choice, error)) = rejected
+        {
+            plan.rejected_schedule = Some(format!("{choice:?}: {error}"));
         }
 
         match plan.automatic_stream(kernel, target, options, schedule)? {
             Some(Ok(stream)) => return Ok(stream),
             Some(Err(reason)) => {
-                plan.rejected_schedule.get_or_insert(format!("product stream: {reason}"));
+                plan.rejected_schedule.get_or_insert(reason);
             }
             None => {}
         }
@@ -409,9 +433,9 @@ impl Plan {
     /// if this plan has no deferred store or if the request, a pinned launch or the target rules out a stream from the
     /// start. Returns the reason if the compiler tried a stream and must keep this plan instead.
     ///
-    /// The gain of a stream over a deferred store has only been measured with products of ragged groups on compute
-    /// capability 10.0. Dense products showed no measurable difference. A stream must therefore keep the number of
-    /// stages and the asynchronous stores of this plan.
+    /// The gain of a stream over a deferred store has only been measured on compute capability 10.0, with at least 256
+    /// programs, and only if the stream has as many stages and also stores its results asynchronously. The stream must
+    /// therefore keep both.
     fn automatic_stream<Extension: GpuExtension>(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -425,23 +449,28 @@ impl Plan {
         if !dynamic
             || options.launch().is_some()
             || target.compute_capability() != (10, 0)
-            || self.launch.blocks_per_cluster() != 2
             || self.deferred_store.is_none()
             || !self.benefits_from_claims(target, options, schedule)
         {
             return Ok(None);
         }
 
-        let launch = Launch::new(SPECIALIZED_THREADS)?.with_blocks_per_cluster(2)?;
+        let launch = Launch { threads_per_block: SPECIALIZED_THREADS, ..self.launch };
         let dynamic = Schedule::ordinary(&LoopWork::new(kernel)?).with_dynamic_grid()?;
         let options = options.clone().with_launch(launch).with_loop_schedule(dynamic);
         match Self::new(kernel, target, &options, schedule) {
-            Ok(plan) if plan.matrix.stores.is_empty() => Ok(Some(Err("no asynchronous stores".to_owned()))),
+            Ok(plan) if plan.stream.is_none() => {
+                // A single block runs its programs one after the other if it cannot run a stream, and gives the reason.
+                Ok(plan.rejected_schedule.map(Err))
+            }
+            Ok(plan) if plan.matrix.stores.is_empty() => {
+                Ok(Some(Err("product stream: no asynchronous stores".to_owned())))
+            }
             Ok(plan) if plan.pipeline_stages() < self.pipeline_stages() => {
-                Ok(Some(Err(format!("only {} stages fit in shared memory", plan.pipeline_stages()))))
+                Ok(Some(Err(format!("product stream: only {} stages fit in shared memory", plan.pipeline_stages()))))
             }
             Ok(plan) => Ok(Some(Ok(plan))),
-            Err(error) if error.can_try_another_launch() => Ok(Some(Err(error.to_string()))),
+            Err(error) if error.can_try_another_launch() => Ok(Some(Err(format!("product stream: {error}")))),
             Err(error) => Err(error),
         }
     }
@@ -672,7 +701,12 @@ impl Plan {
             .retain(|(id, _)| !plan.matrix.direct.contains_key(id) && !plan.matrix.slots.contains_key(id));
         plan.share_transports();
         plan.instruction_scratch.retain(|(id, _)| !plan.matrix.transports.contains_key(id));
-        if plan.uses_tmem && ProductStream::applies(launch) {
+        if plan.uses_tmem
+            && ProductStream::applies(launch)
+            && (launch.blocks_per_cluster() == 2 || candidate.stream && !plan.product_rings.is_empty())
+        {
+            // A single block only tries a stream if a loop could be a product ring. If the stream fails, `Self::new`
+            // plans the block again without it.
             plan.plan_launch_allocations(kernel);
             plan.stream = Some(ProductStream::new(kernel, &plan)?);
 
@@ -1595,9 +1629,22 @@ impl Plan {
             0
         };
 
+        // A product ring also copies the tiles of a product right before its loop. Plan the loops without nested
+        // regions first, so that no pipeline of an enclosing loop copies these tiles again.
+        let nested = loops
+            .iter()
+            .map(|(_, instruction, ..)| {
+                let region = body.region(instruction.regions()[1]).unwrap();
+                region.instructions().iter().any(|instruction| !instruction.regions().is_empty())
+            })
+            .collect::<Vec<_>>();
+        let mut order = (0..loops.len()).collect::<Vec<_>>();
+        order.sort_by_key(|&index| nested[index]);
+
         // Each hinted product ring may need a distinct pair of descriptors. An inferred ring cannot take the
-        // last pair from a later loop whose loads must run ahead.
-        let mut reserved = loops.iter().filter(|(_, _, hint, _)| hint.is_some_and(|depth| depth.get() > 1)).count();
+        // last pair from a later loop whose loads must run ahead. Loops with nested regions never become rings.
+        let hints = loops.iter().zip(&nested).filter(|(_, nested)| !**nested);
+        let mut reserved = hints.filter(|((_, _, hint, _), _)| hint.is_some_and(|depth| depth.get() > 1)).count();
 
         // A loop chooses its depth independently of its parent. Where callers share a region, even one explicit
         // request makes lookahead mandatory. A later caller using the kernel default cannot relax that requirement.
@@ -1607,13 +1654,14 @@ impl Plan {
         let mut captures = Vec::new();
         let mut reusable = HashSet::new();
         let mut inferred = 0;
-        for &(id, instruction, hint, ref bounds) in &loops {
+        for index in order {
+            let (id, instruction, hint, ref bounds) = loops[index];
             let stages =
                 hint.or(options.loop_schedule().copy_stages(id)).map_or(self.default_stages, |stages| stages.get());
             if stages > 1 {
-                reserved -= usize::from(hint.is_some());
-                for nested in instruction.regions() {
-                    *requests[nested.index()].get_or_insert(false) |= hint.is_some();
+                reserved -= usize::from(hint.is_some() && !nested[index]);
+                for region in instruction.regions() {
+                    *requests[region.index()].get_or_insert(false) |= hint.is_some();
                 }
             }
 
@@ -5413,7 +5461,8 @@ mod tests {
         let options = Options::default().with_tma(true);
         let schedule = KernelSchedule::new();
         for (blocks, columns, minor, launch, stream) in [
-            (1, 128, 0, Launch::new(256).unwrap(), false),
+            (1, 128, 3, Launch::new(256).unwrap(), false),
+            (1, 128, 0, Launch::new(192).unwrap(), true),
             (2, 256, 3, Launch::new(256).unwrap().with_blocks_per_cluster(2).unwrap(), false),
             (2, 256, 0, Launch::new(192).unwrap().with_blocks_per_cluster(2).unwrap(), true),
         ] {

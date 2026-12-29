@@ -1184,6 +1184,13 @@ fn plan_copies<Extension: KernelExtension>(
     let mut ordinary = 0usize;
     let mut stores = Vec::<PipelineStore>::new();
     for (index, current) in body.instructions().iter().enumerate() {
+        // A product ring already copies the tiles of a product right before its loop.
+        if let CopySchedule::Ordinary { decisions, .. } = &schedule
+            && decisions.get(&InstructionId::new(body.id(), index)) == Some(&LoopLoad::Matrix)
+        {
+            continue;
+        }
+
         let inputs = current.inputs();
 
         // A product pipeline replaces the entire body. Only a checked scalar conversion whose full input

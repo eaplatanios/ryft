@@ -1405,7 +1405,14 @@ impl Plan {
                     transfers.insert(ring.product, pair);
                 }
 
-                self.pipeline_loads.extend(loads.map(|load| (load, LoopLoad::Matrix)));
+                // The first two instructions of a leading product load the tiles of one more iteration.
+                // The pipeline of an outer loop still has to copy those that the schedule names.
+                let leading = ring.leading.into_iter().flat_map(|leading| leading.into_iter().take(2));
+                let leading = leading.filter(|id| self.choices.loads().all(|(load, ..)| load != *id));
+                let leading = leading.collect::<Vec<_>>();
+
+                self.pipeline_loads.extend(loads.into_iter().chain(leading).map(|load| (load, LoopLoad::Matrix)));
+
                 Ok(ring)
             },
         );
@@ -1815,6 +1822,20 @@ impl<'c, 't> Lowering<'c, 't> {
         let elected =
             append(block, arith::cmpi(self.thread, issuer, IntegerComparisonPredicate::Equal, self.location)?)?;
         self.when(block, elected, emit)
+    }
+
+    /// Commits all outstanding products of the calling thread to `barrier`, which receives one arrival when they
+    /// complete. In a cluster, the same barrier of the other block receives one as well.
+    pub(super) fn commit_products(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        barrier: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        if self.pair_rank.is_some() {
+            self.commit_split_product(block, barrier, 0b11)
+        } else {
+            self.commit_product(block, barrier)
+        }
     }
 
     /// Commits all outstanding matrix products or scale copies of the calling thread to `barrier`, which receives one
@@ -2595,11 +2616,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     let step = this.add_offset(block, iteration, ProductAction::Accumulate.distance(stages))?;
                     let (_, release) =
                         this.product_site(block, barriers, &mut synchronization, ProductAction::Accumulate, step)?;
-                    if this.pair_rank.is_some() {
-                        this.commit_split_product(block, release, 0b11)
-                    } else {
-                        this.commit_product(block, release)
-                    }
+                    this.commit_products(block, release)
                 })?;
 
                 Ok(Vec::new())
@@ -2648,7 +2665,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Evaluates the index arithmetic of the loop body for one iteration of a [`ProductRing`] and returns the windows
-    /// that the product reads. The copy warp of a ring or the copy issuer of a stream runs the emitted code.
+    /// that the product reads. Only the copy warp of a ring or a stream runs the emitted code.
     ///
     /// # Parameters
     ///
@@ -3777,6 +3794,38 @@ pub(super) mod tests {
                 ],
             );
         }
+
+        // An outer loop still copies the tiles of the product before the ring ahead if the schedule names them.
+        let tile = [128, 128, 64];
+        let completion = [TmemOperation::Commit, TmemOperation::Wait];
+        let definition = product_tiles(tile, 4, [2, 2], false, |state| {
+            state[0].context().for_loop(0..4, None, state.to_vec(), |index, state| {
+                let context = index.context();
+                issue_product(&context.scalar::<i64>(0)?, &state, tile, false, &completion)?;
+                context.for_loop(1..4, None, state.clone(), |index, state| {
+                    issue_product(&index, &state, tile, true, &completion)?;
+                    Ok(state)
+                })?;
+
+                Ok(state)
+            })?;
+
+            Ok(())
+        });
+
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let body = work.entry().only_loop().unwrap().body();
+        let copies = Schedule::ordinary(&work)
+            .with_copies(|copies| body.loads().try_for_each(|load| copies.stage(&load, 2, None)))
+            .unwrap();
+
+        let options = Options::default().with_launch(ring_launch(1)).with_tma(true);
+        let options = options.with_loop_schedule(LoopSchedule::Explicit(copies));
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        assert_eq!(plan.shared_memory.bytes, 196_904);
+        assert_eq!(plan.product_rings.values().filter(|ring| ring.is_ok()).count(), 1);
+        assert_eq!(plan.pipelines.values().map(|pipeline| pipeline.loads().len()).collect::<Vec<_>>(), [2]);
     }
 
     #[test]
@@ -3873,7 +3922,7 @@ pub(super) mod tests {
     fn test_plan_deferred_store_auto_grid() {
         let options = Options::default().with_tma(true);
         let schedule = KernelSchedule::new();
-        for (blocks, minor) in [(1, 0), (2, 0), (2, 3)] {
+        for (blocks, minor) in [(1, 0), (1, 3), (2, 0), (2, 3)] {
             let target = Target::new(10, minor).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
             let tile = [128 * blocks, 128, 64];
             let small = runtime_product(tile, 4, [8, 8], false);
@@ -3885,9 +3934,9 @@ pub(super) mod tests {
             let plan = |options, schedule| Plan::new(&kernel, &target, options, &schedule).unwrap();
             let automatic = plan(&options, schedule);
 
-            // On compute capability 10.0, two blocks run a product stream, which has its own claims and stores. The
-            // other cases defer the store.
-            let streams = blocks == 2 && minor == 0;
+            // A product stream has its own claims and stores. The compiler only selects it on compute capability 10.0
+            // and otherwise defers the store.
+            let streams = minor == 0;
             assert_eq!(automatic.stream.is_some(), streams);
             assert_eq!(automatic.grid_claim.is_some(), !streams);
             assert_eq!(automatic.deferred_store.is_some(), !streams);
@@ -4027,7 +4076,7 @@ pub(super) mod tests {
         let parameter =
             (ArrayType::new_static(BF16, [256, 256]), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray);
         let call = KernelCallOperation::from_windows(Grid::empty(), vec![parameter; 91], vec![]).unwrap();
-        let definition = KernelDefinition::trace(call, |(references, _)| {
+        let definition = KernelDefinition::trace(call.clone(), |(references, _)| {
             let context = references[0].context();
             let allocation = TmemOperation::Allocate { rows: 128, columns: 128, data_type: F32 };
             let sum = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?;
@@ -4073,6 +4122,41 @@ pub(super) mod tests {
             assert_eq!(operation.pipeline_stages(), NonZeroUsize::new(2));
             assert_eq!(ring.unwrap().stages(), 2);
         }
+
+        // A hinted loop around the products never needs a pair, so the loop inside it can use the last one.
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let allocation = TmemOperation::Allocate { rows: 128, columns: 128, data_type: F32 };
+            let sum = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?;
+            let tile = [128, 128, 64];
+            let completion = [TmemOperation::Commit, TmemOperation::Wait];
+            let mut inputs = sum.clone();
+            inputs.extend_from_slice(&references[..2]);
+            inputs.push(context.scalar::<i64>(0)?);
+            context.while_loop(
+                2,
+                Some(2),
+                inputs,
+                |predicate, state| state[3].less_than(&predicate.scalar::<i64>(2)?),
+                |body, mut state| {
+                    issue_product(&body.scalar::<i64>(0)?, &state, tile, false, &completion)?;
+                    body.for_loop(1..4, None, state[..3].to_vec(), |index, state| {
+                        issue_product(&index, &state, tile, true, &completion)?;
+                        Ok(state)
+                    })?;
+
+                    state[3] = state[3].add(&body.scalar::<i64>(1)?)?;
+                    Ok(state)
+                },
+            )?;
+
+            context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], &sum)?;
+            Ok(())
+        })
+        .unwrap();
+        let plan = Plan::new(&definition.verify().unwrap(), &ring_target(), &options, &schedule).unwrap();
+        let rings = plan.product_rings.values().map(|ring| ring.map(ProductRing::stages));
+        assert_eq!(rings.collect::<Vec<_>>(), [Ok(3)]);
     }
 
     #[test]

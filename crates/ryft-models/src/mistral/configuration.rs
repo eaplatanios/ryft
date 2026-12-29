@@ -5,7 +5,7 @@
 //! rejects the features that this implementation does not support before any weights are read.
 
 use ryft_core::DataType;
-use ryft_sequences::renderers::mistral_5::MAXIMUM_SEQUENCE_LENGTH;
+use ryft_sequences::MistralTemplate;
 use serde::Deserialize;
 
 use crate::ConfigurationError;
@@ -135,7 +135,7 @@ impl Mistral5Configuration {
             compute_type: DataType::BF16,
             hidden_size: 3072,
             vocabulary_size: 262_144,
-            maximum_sequence_length: MAXIMUM_SEQUENCE_LENGTH,
+            maximum_sequence_length: MistralTemplate::V5.maximum_sequence_length(),
             blocks: parse_pattern(NANO_PATTERN).unwrap(),
             normalization_epsilon: 1e-5,
             residual_count: 3,

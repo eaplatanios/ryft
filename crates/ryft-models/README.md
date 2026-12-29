@@ -208,8 +208,8 @@ a Released Model](#using-a-released-model) describes.
    `TekkenTokenizer::from_file`. For a plain prompt, import `SpecialTokenEncoding` and `Tokenizer` from that module and
    call `tokenizer.encode(text, SpecialTokenEncoding::Literal)`. If the model expects a start token, insert it first
    (e.g., the one that `HuggingFaceTokenizer::start_token` returns). For chat, use a renderer from
-   [`ryft::sequences::renderers`][renderers], such as `Gemma4Renderer` for instruction-tuned Gemma weights, which takes
-   the `Gemma4Template` that a `Gemma4Variant` converts into. Keep the tokens of each sampled response with
+   [`ryft::sequences::renderers`][renderers], such as `GemmaRenderer` for instruction-tuned Gemma weights, which takes
+   the `GemmaTemplate` that a `Gemma4Variant` converts into. Keep the tokens of each sampled response with
    `Message::with_sampled_tokens`, as parsing a tool call can discard details of its original spelling. The renderer
    then puts those tokens into later prompts and training examples unchanged.
 

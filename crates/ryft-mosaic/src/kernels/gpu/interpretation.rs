@@ -3166,7 +3166,6 @@ pub(super) mod tests {
     fn test_compile_kernel_tmem_streams_gpu() {
         let session = gpu_session();
         let target = product_target(&session);
-        let launch = Launch::new(192).unwrap().with_blocks_per_cluster(2).unwrap();
 
         // Report the bytes of the first wrong element, since a comparison of the arrays would print both.
         let compare = |actual: &[u8], expected: &Array, label: &str| {
@@ -3183,28 +3182,34 @@ pub(super) mod tests {
         // them, or the clusters request them. The tiles have one or two column groups along each axis. The unused rows
         // of the second case prevent copies that interleave the groups of the right matrix. The last two cases have
         // more programs than clusters fit on the GPU, so each cluster then receives several of them.
-        for ([grid_columns, grid_rows], [columns, depth], steps, stages, output, sizes, unused, leading) in [
+        let cases = [
             ([2, 3], [256, 64], 2, 3, DataType::BF16, &[100u32, 0, 412, 256][..], 0, true),
             ([2, 3], [256, 64], 7, 3, DataType::F32, &[768], 4, true),
-            ([2, 3], [128, 128], 5, 4, DataType::F16, &[40, 30, 200, 498], 0, true),
+            ([2, 3], [128, 64], 5, 4, DataType::F16, &[40, 30, 200, 498], 0, true),
             ([2, 3], [128, 128], 5, 3, DataType::BF16, &[300, 468], 0, false),
             ([2, 3], [128, 64], 4, 2, DataType::F32, &[768], 0, false),
             ([16, 10], [128, 64], 2, 2, DataType::F16, &[1000, 1560], 0, true),
             ([16, 10], [128, 64], 3, 2, DataType::F16, &[1000, 1560], 0, false),
-        ] {
+        ];
+
+        for (blocks, case) in [1, 2].into_iter().flat_map(|blocks| cases.map(|case| (blocks, case))) {
+            // One block stores half of the rows of two, so its grid has twice as many.
+            let ([grid_columns, grid_rows], [columns, depth], steps, stages, output, sizes, unused, leading) = case;
+            let rows = 128 * blocks;
+            let grid_rows = grid_rows * 2 / blocks;
             let data_type = if output == DataType::F32 { DataType::F16 } else { output };
             let inputs = vec![
-                matrix(data_type, [grid_rows * 256, steps * depth], 40),
+                matrix(data_type, [grid_rows * rows, steps * depth], 40),
                 matrix(data_type, [sizes.len() * steps * depth + unused, grid_columns * columns], 41),
                 Array::vector(sizes.to_vec()).unwrap(),
             ];
             let programs = grid_columns * grid_rows;
-            let definition = grouped_products(&inputs, [256, columns], steps, output, leading);
+            let definition = grouped_products(&inputs, [rows, columns], steps, output, leading);
 
             // All sums are small integers, so their order does not matter.
             let [left, right] = [0, 1]
                 .map(|index| inputs[index].convert_element_type(DataType::F32).unwrap().elements::<f32>().unwrap());
-            let [height, width, length] = [grid_rows * 256, grid_columns * columns, steps * depth];
+            let [height, width, length] = [grid_rows * rows, grid_columns * columns, steps * depth];
             let groups = sizes.iter().enumerate().flat_map(|(group, &size)| std::iter::repeat_n(group, size as usize));
             let mut sums = vec![0f32; height * width];
             for ((sums, left), group) in sums.chunks_mut(width).zip(left.chunks(length)).zip(groups) {
@@ -3223,10 +3228,11 @@ pub(super) mod tests {
                 compare(&interpreted.logical_bytes(), &expected, "interpreter");
             }
 
-            let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
-            let dynamic = Schedule::ordinary(&work).with_dynamic_grid().unwrap();
+            let kernel = definition.verify().unwrap();
+            let dynamic = Schedule::ordinary(&LoopWork::new(&kernel).unwrap()).with_dynamic_grid().unwrap();
             let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
             let single = schedule.with_persistent_workers(NonZeroUsize::MIN);
+            let launch = Launch::new(192).unwrap().with_blocks_per_cluster(blocks as u32).unwrap();
             let options = Options::default().with_launch(launch).with_tma(true);
             for (name, options, schedule) in [
                 ("one worker", options.clone(), single),
@@ -3234,9 +3240,13 @@ pub(super) mod tests {
                 ("dynamic", options.with_loop_schedule(dynamic), schedule),
             ] {
                 let label = format!(
-                    "{name} stream of {columns} columns with {steps} steps, {stages} stages, {output} and leading = \
-                     {leading}",
+                    "{name} stream of {blocks} blocks and {columns} columns with {steps} steps, {stages} stages, \
+                     {output} and leading = {leading}",
                 );
+
+                let report = Compiler.report(&kernel, &target, &options, &schedule);
+                assert!(report.settings().contains_key("product_stream"), "{label}");
+
                 let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
                     Compiler,
                     target.clone(),
