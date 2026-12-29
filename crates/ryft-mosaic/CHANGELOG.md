@@ -184,9 +184,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   type. Multiple warps can now reduce a shared `NVFP4` maximum before encoding a tile.
 - `TmemOperation::Store` now limits the elements that a thread loads ahead of its stores. Storing 512 columns of 32-bit
   elements no longer spills registers in a block with 128 threads.
-- Tensor memory products now load faster and wait less. Threads group the loads of `F16` and `BF16` inputs, unmodified
-  `F32` results with a multiple of 32 columns leave tensor memory in pairs of columns, and a single block skips barriers
-  that it does not need.
+- Tensor memory products now load faster and wait less. Threads group the loads of `F16` and `BF16` inputs, `F32`
+  outputs with a multiple of 32 columns leave tensor memory in pairs of columns, and a single block skips barriers that
+  it does not need.
 - Several blocks that use tensor memory can now run on one processor at the same time, which shortens launches with more
   blocks than processors. Each block lets the next one allocate right after its own last allocation. A block that
   allocates in a loop still holds the others back until its end.
@@ -205,7 +205,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   hold the limit and the other unchanged scalars in registers instead of shared memory.
 - A tile load of a single element from a read-only parameter now stays in a register of each thread if the load has no
   dynamic index and the kernel only reshapes it to a scalar. Neither the load nor arithmetic on such scalars needs a
-  barrier.
+  barrier. The same applies to a read of a scalar parameter that only feeds array operations, such as the index of a
+  tensor memory slice.
 - A masked load with a literal mask and fill, such as `load_or(0.0)`, now needs no more shared memory and barriers than
   a tile load. Derivatives of tiled kernels load their windows this way.
 - The two blocks of a cluster no longer wait for each other after a tensor memory product completes. They also skip the
@@ -218,10 +219,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   iteration. The loop also computes its slots with 32-bit integers if its range permits it.
 - Loads, stores and elementwise expressions of tiles now process up to 16 elements per thread and iteration. Neighboring
   elements of one thread fill eight bytes, so that the device compiler can combine their accesses.
+- Loops over tiles now evaluate the pointwise operations that lead to the new value of a loop variable in registers.
+  They no longer store intermediate arrays such as the product in `total += left * right`.
+- Loops now issue bulk copies from a thread that its warp elects once at the start of the kernel, and the whole warp
+  takes the branch of each issue. This shortens loops with few computations between their copies. The first thread
+  still issues the copies if two blocks share tiles or if the last warp of a block is incomplete.
+- Explicit TMA copies now share one join of the block or cluster at the start of the program. Another join is only
+  needed before a copy that reuses a destination. Every thread waits for a copy itself, so a wait needs no join. Native
+  transfers of images and gathered rows follow the same protocol.
+- A pair of blocks no longer meets after a loop over tiles that only computes values from its own copies. Adjacent
+  stores to different outputs that the kernel does not read share the join of the last one.
 - A pair of blocks splitting a pointwise output now defaults to two outstanding copy groups. Its first wait publishes
   both groups. Set `KernelSchedule::with_buffering_depth` to one to serialize the transfers.
-- Automatic launches for pointwise kernels now use the output window size. Matching reads, elementwise expressions and a
-  final update can stay in registers, including comparisons against a scalar bound.
+- Automatic launches for pointwise kernels now use the output window size, also if the kernel stages an input in shared
+  memory first. Matching reads, elementwise expressions and a final update can stay in registers, including comparisons
+  against a scalar bound.
 - `Target` describes device capabilities and resource limits. Use `Options::with_launch` to require a particular number
   of threads per block and blocks per cluster. `CompiledKernel::launch` reports the selected dimensions.
   `ExplicitKernel::trace` takes a `Launch` and records it in the schedule.
@@ -245,6 +257,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   more shared memory, because it keeps a copy of the matrix besides the packed one.
 - `Options::with_tma(true)` no longer makes a kernel with a `trace_event` fail to compile by overlapping its product
   loop.
+- `I32` kernels no longer return wrong values for expressions such as `x.abs().maximum(y)`. The device compiler can
+  drop the negation of a value that takes part in a maximum or minimum of three values, so `Neg` and `Abs` now use
+  instructions that it keeps. A negation written as `0 - x` or `x * -1` can still be affected.
 
 ## [0.0.1] - 2026-12-21
 

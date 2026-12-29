@@ -126,9 +126,9 @@ impl ExplicitKernel {
     /// outside the role.
     ///
     /// Copies may start in one role and finish in another. For a TMA transfer, the first thread in the copying role
-    /// issues the transfer and the first thread in the waiting role waits for completion. For an ordinary copy the
-    /// selected warps divide the transfers, but each thread must commit and wait for its own copy groups. In both cases
-    /// the entire block joins at the wait before any thread reads the destination.
+    /// issues the transfer and every thread of the block waits for its completion. For an ordinary copy the selected
+    /// warps divide the transfers, but each thread must commit and wait for its own copy groups. The entire block then
+    /// joins before any thread reads the destination.
     ///
     /// A role can contain conditions and bounded loops. The entire block follows the same path using the shared
     /// predicate, including when the exit depends on the data. Loop predicates and scalar bookkeeping within a branch

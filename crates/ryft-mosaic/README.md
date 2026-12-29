@@ -679,10 +679,11 @@ The compiler never changes the tile sizes of a kernel. For large tensor memory p
 along the contracted dimension. On B200, steps of 64 were 7% to 9% faster for most products with 4,096 elements along
 it, but 2% slower for an output of 1,024 × 1,024 elements.
 
-For a pointwise kernel, `Auto` uses the largest output window of one program to choose one, two or four warps. For
-example, doubling the number of rows in a grid does not change the launch width if each row still has 128 elements. Each
-thread can evaluate its own element from immutable inputs to a separate output. Reused expressions and the source of a
-bulk store can still need shared memory.
+For a pointwise kernel, `Auto` uses the largest window that one program writes to choose one, two or four warps. The
+window can belong to an output or to a scratch allocation that stages an input. For example, doubling the number of rows
+in a grid does not change the launch width if each row still has 128 elements. Each thread can evaluate its own element
+from immutable inputs to a separate output. Reused expressions and the source of a bulk store can still need shared
+memory.
 
 With compute capability 10.7 and declared PTX 9.4, an explicit product loop with two stages can start the next left
 transfer as soon as the tensor cores finish reading that input. The right transfer still waits for the product to
@@ -825,9 +826,10 @@ The selected warps divide reference accesses, atomic tile additions and elementw
 Their first thread issues scalar atomic additions. The entire block joins after each access. Keep deferred reductions
 outside the role and memory operations outside loop predicates.
 
-One warp can issue an asynchronous copy and another can wait and read the scratch tile. For a TMA transfer, the first
-thread of each role issues the copy or waits on the transaction barrier. For ordinary copies, the copying warps share
-the work and every thread waits for its own groups. Both paths publish the result to the entire block.
+One warp can issue an asynchronous copy and another can read the scratch tile. For a TMA transfer, the first thread of
+the role issues the copy and every thread of the block waits on the transaction barrier. For ordinary copies, the
+copying warps share the work and every thread waits for its own groups. Both paths publish the result to the entire
+block.
 
 Use `MatrixRef` to select a tile or panel, transpose it, or describe its cells and swizzle. Use `MatrixRef::tmem` to
 read or publish a result in an explicit tensor memory allocation. On Hopper, `left.wgmma(&right, None)` multiplies two
@@ -1009,11 +1011,15 @@ and keeps the induction variable and uniform index arithmetic in registers. The 
 the loop carries unchanged, in which case the threads also hold its other unchanged scalars in registers. Other loops
 retain the predicate and bound checks in `scf.while`. An elementwise sum can update an accumulator in place when its
 old value feeds only that sum and the result returns only to the same position. A swap snapshots both old values first.
+In a loop that loads tiles and has no matrix product or write in its body, the elementwise operations that lead to a new
+value run in registers. For example, `total += left * right` stores only the new total. An intermediate result with
+several uses or with a consumer of another shape still goes through shared memory.
 
-To read a few runtime values such as sizes or offsets, load each one from a read-only parameter as a tile of a single
-element and reshape it to a scalar. Every thread then loads the value into a register, and arithmetic on such scalars
-stays there. A load through `dynamic_index` or of several elements goes through shared memory instead, which costs a
-barrier for each operation.
+To read a few runtime values such as sizes or offsets, pass each one as a read-only scalar parameter, or load it from a
+read-only parameter as a tile of a single element and reshape it to a scalar. Every thread then loads the value into a
+register, and arithmetic on such scalars stays there. A load through `dynamic_index` or of several elements goes through
+shared memory instead, which costs a barrier for each operation. The same holds for a scalar parameter that the kernel
+also stores unchanged or passes to a loop.
 
 An invalid scalar-to-dimension conversion triggers a device trap. XLA preserves these ordered assertions with a token
 chain. The compiler rejects dimension arithmetic requiring other runtime checks before generating native code.

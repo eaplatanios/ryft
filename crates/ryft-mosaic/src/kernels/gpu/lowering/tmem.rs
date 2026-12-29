@@ -66,10 +66,10 @@
 //!  32w+16 to 32w+31      16w to 16w+15  N/2 to N-1       second instruction, destination offset 16 << 16
 //! ```
 //!
-//! An unmodified `F32` result with 128 rows per block and a multiple of 32 columns leaves tensor memory with
-//! `tcgen05.ld.16x256b` instead ([PTX ISA 9.5] §9.7.18.2.3.1.4). One such load covers 16 rows, and a second one at
-//! a row offset of 16 covers the rest of the warp. The threads of a warp receive these elements of column group `g`,
-//! where words `4g` and `4g+1` of a thread hold its first row and words `4g+2` and `4g+3` hold its second row:
+//! An `F32` output of a result with 128 rows per block and a multiple of 32 columns uses `tcgen05.ld.16x256b` instead
+//! ([PTX ISA 9.5] §9.7.18.2.3.1.4). One such load covers 16 rows, and a second one at a row offset of 16 covers the
+//! rest of the warp. The threads of a warp receive these elements of column group `g`, where words `4g` and `4g+1`
+//! of a thread hold its first row and words `4g+2` and `4g+3` hold its second row:
 //!
 //! ```text
 //!  columns         8g and 8g+1   8g+2 and 8g+3   8g+4 and 8g+5   8g+6 and 8g+7
@@ -267,7 +267,7 @@ use crate::kernels::gpu::synchronization::{StoreAction, SynchronizationEvent};
 use crate::kernels::gpu::tmem::{TmemAccess, TmemSlice, is_scale};
 use crate::kernels::gpu::{Error, Launch, SPECIALIZED_THREADS, Target, TmemOperation, tensor_issuer};
 
-/// Arithmetic a thread can apply to its own row before storing a tensor memory result.
+/// Arithmetic a thread can apply to the elements of a row before storing a tensor memory result.
 #[derive(Copy, Clone)]
 pub(super) enum RowArithmetic {
     /// Adds the two values.
@@ -278,8 +278,8 @@ pub(super) enum RowArithmetic {
 }
 
 /// One step of the store, whose first input is the running result. The second input is the element of a read-only
-/// column that corresponds to the thread's row. `T` identifies that column. It is a parameter during planning and a
-/// window during lowering. For the row of one thread, it is the scalar together with its broadcast vector.
+/// column that corresponds to the row. `T` identifies that column. It is a parameter during planning and a window
+/// during lowering. For a single row, it is the scalar together with its broadcast vector.
 pub(super) struct RowOperation<T> {
     /// Operation to apply before any narrowing conversion.
     kind: RowArithmetic,
@@ -1915,7 +1915,6 @@ impl<'c, 't> Lowering<'c, 't> {
         source: &Reference<'c, 't>,
         transport: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
-        self.record_copy_read(source)?;
         let bytes = source.shape[1] * 128 * 16;
         self.distributed(block, bytes, |lowering, body, index| {
             let location = lowering.location;
@@ -1981,7 +1980,6 @@ impl<'c, 't> Lowering<'c, 't> {
         transport: KernelValue<'c, 't>,
         layout: ScaleCopy,
     ) -> Result<TmemToken<'c, 't>, Error> {
-        self.record_copy_read(source)?;
         let rows = source.shape[0];
         let blocks = source.shape[1];
         let block_tiles = blocks.div_ceil(4);
@@ -2105,7 +2103,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
             let mut present = lowering.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
             let source_index = lowering.tmem_source_index(&mut present, source, row, column)?;
-            lowering.record_global_access(&source.buffer, ReferenceAccessMode::Read);
+            lowering.record_access(&source.buffer, ReferenceAccessMode::Read);
             let value = if wide {
                 let vector = lowering.mlir_context.vector_type(
                     lowering.mlir_context.signless_integer_type(8),
@@ -2401,8 +2399,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Loads an accumulator or a left-hand side input into an array, one row per computation thread, or half of a row
-    /// if the block owns 64 rows. An unmodified `F32` result can leave in [column pairs](Self::tmem_load_column_pairs)
-    /// instead.
+    /// if the block owns 64 rows. An `F32` output can use [column pairs](Self::tmem_load_column_pairs) instead.
     ///
     /// The caller must have waited for the last product or store that wrote `source`. A final barrier publishes
     /// the output and lets later operations reuse the columns. For a shared output split between two blocks, the
@@ -2432,11 +2429,11 @@ impl<'c, 't> Lowering<'c, 't> {
         self.record_tmem_load(source)?;
         self.record_stream_load();
 
-        // Load pairs of columns if no step needs a whole row in one thread. On a B200 this was faster for nine of ten
-        // shapes and 0.4% slower for the other one. Only the measured kind of result uses it.
+        // Load pairs of columns if no step needs a whole row in one thread. On a B200, `F32` outputs with row
+        // arithmetic took 4% to 17% less time that way. Unmodified ones were faster for nine of ten shapes and 0.4%
+        // slower for the other one. Narrowed outputs took up to 21% longer, so they keep rows.
         let output = outputs.0;
-        let column_pairs = operations.is_empty()
-            && reduction.is_none()
+        let column_pairs = reduction.is_none()
             && source.input_type.is_none()
             && !source.half_rows
             && source.columns.is_multiple_of(32)
@@ -2446,7 +2443,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         self.with_participants(block, Participants::Compute, |lowering, body| {
             if column_pairs {
-                lowering.tmem_load_column_pairs(body, source, output)
+                lowering.tmem_load_column_pairs(body, source, output, operations)
             } else {
                 lowering.tmem_load_rows(body, source, outputs, operations, mask, reduction)
             }
@@ -2504,16 +2501,18 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Emits the body of [`Self::tmem_load`] with `tcgen05.ld.16x256b`, which gives each thread two adjacent columns of
-    /// every eight in four rows. The number of columns must be a multiple of 32.
+    /// Emits the body of [`Self::tmem_load`] with `tcgen05.ld.16x256b`, which gives each thread two adjacent columns
+    /// of every eight in four rows. The number of columns must be a multiple of 32.
     ///
     /// One load covers 16 rows, so each warp needs two of them for its 32 rows. The module documentation shows which
-    /// elements a thread receives. At most 64 words are live at a time.
+    /// elements a thread receives. At most 64 words are live at a time. `operations` apply to every pair with the
+    /// values of its row.
     fn tmem_load_column_pairs(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         source: &Tmem<'c, 't>,
         output: &Reference<'c, 't>,
+        operations: &[RowOperation<&Reference<'c, 't>>],
     ) -> Result<(), Error> {
         // Thread `t` of a warp starts at row `t / 4` and column `2 * (t % 4)`.
         let warp_size = self.index(block, 32)?;
@@ -2534,7 +2533,17 @@ impl<'c, 't> Lowering<'c, 't> {
         let start = self.row_major_index(block, row, stride, column)?;
         let start = append(block, arith::addi(output.offset, start, self.location)?)?;
         let base = self.tmem_row_base(block, source)?;
-        self.record_global_access(&output.buffer, ReferenceAccessMode::Write);
+        self.record_access(&output.buffer, ReferenceAccessMode::Write);
+
+        // Each thread stores elements of four rows with a distance of eight and reads the operands of each row once.
+        let mut row_operations: [Vec<_>; 4] = Default::default();
+        if !operations.is_empty() {
+            for (index, prepared) in row_operations.iter_mut().enumerate() {
+                let offset = self.index(block, 8 * index)?;
+                let row = append(block, arith::addi(row, offset, self.location)?)?;
+                *prepared = self.row_operations(block, row, operations, 2)?;
+            }
+        }
 
         let vector = self.mlir_context.vector_type(
             element_type(self.mlir_context, DataType::F32)?,
@@ -2570,7 +2579,9 @@ impl<'c, 't> Lowering<'c, 't> {
                         let values = append(block, vector::shuffle(arguments, self.location)?)?;
 
                         // Consecutive pairs of words alternate between two rows with a distance of eight.
-                        let offset = (half_row + 8 * (pair % 2)) * output.strides[0] + group.start + 8 * (pair / 2);
+                        let local_row = half_row + 8 * (pair % 2);
+                        let values = self.transform_row(block, values, &row_operations[local_row / 8])?;
+                        let offset = local_row * output.strides[0] + group.start + 8 * (pair / 2);
                         let offset = self.index(block, offset)?;
                         let index = append(block, arith::addi(start, offset, self.location)?)?;
                         block.append_operation(vector::store(
@@ -2688,7 +2699,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 continue;
             }
 
-            self.record_global_access(&output.buffer, ReferenceAccessMode::Write);
+            self.record_access(&output.buffer, ReferenceAccessMode::Write);
             block.append_operation(vector::store(
                 vector::StoreArguments {
                     value_to_store: values,
@@ -3112,7 +3123,6 @@ impl<'c, 't> Lowering<'c, 't> {
         source: &Reference<'c, 't>,
         destination: &Tmem<'c, 't>,
     ) -> Result<(), Error> {
-        self.record_copy_read(source)?;
         self.record_uniform_synchronization(SynchronizationEvent::StoreTensorMemory { value: destination.owner })?;
 
         self.with_participants(block, Participants::Compute, |lowering, body| {
@@ -3152,7 +3162,7 @@ impl<'c, 't> Lowering<'c, 't> {
         row_start: KernelValue<'c, 't>,
         base: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
-        self.record_global_access(&source.buffer, ReferenceAccessMode::Read);
+        self.record_access(&source.buffer, ReferenceAccessMode::Read);
         let data_type = source.buffer.r#type.data_type();
         let elements_per_column =
             if data_type == destination.accumulation_type { 1 } else { 32 / data_type.bit_width() };
@@ -3289,6 +3299,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let row = lowering.broadcast_vector(body, row, LOAD_WIDTH)?;
             for offset in (0..source.columns).step_by(LOAD_WIDTH) {
                 let index = lowering.index(body, start + offset)?;
+                lowering.record_access(column, ReferenceAccessMode::Read);
                 let factors = append(
                     body,
                     vector::load(
@@ -3419,7 +3430,7 @@ impl<'c, 't> Lowering<'c, 't> {
         index: KernelValue<'c, 't>,
         columns: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        self.record_global_access(&source.buffer, ReferenceAccessMode::Read);
+        self.record_access(&source.buffer, ReferenceAccessMode::Read);
         let bytes = ArrayAddressing::element_byte_width_for_data_type(source.buffer.r#type.data_type());
         let pointer = self.element_pointer(block, source.buffer.memref(), index, bytes, 1)?;
         append(block, llvm::load(pointer, self.tmem_words(columns)?, Some(16), false, self.location)?)
@@ -3434,7 +3445,7 @@ impl<'c, 't> Lowering<'c, 't> {
         index: KernelValue<'c, 't>,
         values: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
-        self.record_global_access(&destination.buffer, ReferenceAccessMode::Write);
+        self.record_access(&destination.buffer, ReferenceAccessMode::Write);
         let bytes = ArrayAddressing::element_byte_width_for_data_type(destination.buffer.r#type.data_type());
         let pointer = self.element_pointer(block, destination.buffer.memref(), index, bytes, 1)?;
 
@@ -3594,9 +3605,6 @@ impl<'c, 't> Lowering<'c, 't> {
         swizzle: usize,
         signs: Option<&ScaleSigns<'c, 't>>,
     ) -> Result<(), Error> {
-        // Check a prefetched snapshot at its first packing load. The issue barrier comes too late to publish it.
-        self.record_copy_read(window)?;
-
         let element_bytes = window.buffer.r#type.data_type().bit_width() / 8;
         let source = &window.buffer;
 
@@ -3668,7 +3676,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     let (source_row, source_column) =
                         if major_axis == 0 { (source_major, reduction) } else { (reduction, source_major) };
                     let source_index = lowering.tmem_source_index(body, window, source_row, source_column)?;
-                    lowering.record_global_access(source, ReferenceAccessMode::Read);
+                    lowering.record_access(source, ReferenceAccessMode::Read);
 
                     let mut value = if vector_width == 1 {
                         lowering.load(body, source, source_index)?
@@ -7235,7 +7243,18 @@ mod tests {
     #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
     fn test_lowering_tmem_load_column_pairs_gpu() {
         // The product at each position is 256 times its row plus its column. Only the device can check which elements
-        // a thread receives from each load.
+        // a thread receives from each load. The second kernel also adds half of the row, so each element needs the
+        // summand of its own row.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn shifted(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = F32, rank = 2)] rows: &Array,
+            #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+        ) {
+            output.store(tmem_matmul(left.load(), right.load()) + rows.load());
+        }
+
         let session = gpu_session();
         for (rows, columns) in [(128, 32), (128, 64), (128, 96), (128, 128), (128, 256), (256, 64)] {
             let left = (0..16 * rows).map(|index| match index % 16 {
@@ -7254,24 +7273,30 @@ mod tests {
             let inputs = [
                 Array::matrix(rows, 16, left.map(bf16::from_f32).collect::<Vec<_>>()).unwrap(),
                 Array::matrix(16, columns, right.map(bf16::from_f32).collect::<Vec<_>>()).unwrap(),
+                Array::matrix(rows, 1, (0..rows).map(|row| row as f32 / 2.0).collect::<Vec<_>>()).unwrap(),
             ];
 
-            let definition = product::definition::<bf16>(&types[0], &types[1]).unwrap();
-            let launch = Launch::new(128).unwrap().with_blocks_per_cluster(rows as u32 / 128).unwrap();
-            let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
-                Compiler,
-                Target::new(10, 0).unwrap(),
-                Options::default().with_launch(launch),
-                KernelSchedule::new(),
-                MosaicGpuCustomCallAdapter,
-                2,
-            )
-            .unwrap();
-            let output = run_gpu_kernel(&session, &definition, binding, &inputs);
-            let expected = (0..rows * columns).map(|index| (256 * (index / columns) + index % columns) as f32);
-            let expected = Array::matrix(rows, columns, expected.collect::<Vec<_>>()).unwrap();
-            assert_eq!(output.len(), expected.storage_bytes().len());
-            assert_eq!(output.iter().zip(expected.storage_bytes()).position(|(x, y)| x != y), None);
+            let product = product::definition::<bf16>(&types[0], &types[1]).unwrap();
+            let summand = ArrayType::new_static(DataType::F32, [rows, 1]);
+            let shifted = shifted::definition(&types[0], &types[1], &summand).unwrap();
+            for (definition, inputs, factor) in [(product, &inputs[..2], 256.0), (shifted, &inputs[..], 256.5)] {
+                let launch = Launch::new(128).unwrap().with_blocks_per_cluster(rows as u32 / 128).unwrap();
+                let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                    Compiler,
+                    Target::new(10, 0).unwrap(),
+                    Options::default().with_launch(launch),
+                    KernelSchedule::new(),
+                    MosaicGpuCustomCallAdapter,
+                    2,
+                )
+                .unwrap();
+                let output = run_gpu_kernel(&session, &definition, binding, inputs);
+                let expected =
+                    (0..rows * columns).map(|index| factor * (index / columns) as f32 + (index % columns) as f32);
+                let expected = Array::matrix(rows, columns, expected.collect::<Vec<_>>()).unwrap();
+                assert_eq!(output.len(), expected.storage_bytes().len());
+                assert_eq!(output.iter().zip(expected.storage_bytes()).position(|(x, y)| x != y), None);
+            }
         }
 
         // A slice can start at any group of eight columns, also between two groups of 32 columns.
@@ -7337,25 +7362,85 @@ mod tests {
         let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
         assert_eq!(module.verify(), Ok(true));
 
-        // Multiply the loaded vector twice in the original order before writing it directly to the output.
-        let [_, _, store] = named_operations(&module, "vector.store");
-        assert!(!is_shared(store.operand_value(1).unwrap()));
-        let [first, second] = named_operations(&module, "arith.mulf");
-        assert_eq!(producer(store.operand_value(0).unwrap()), second);
-        assert_eq!(producer(second.operand_value(0).unwrap()), first);
-        assert_eq!(producer(first.operand_value(0).unwrap()).name().as_str(), Ok("arith.bitcast"));
+        // The first two stores pack the inputs. The other 16 write one pair of columns each, multiplied twice in the
+        // original order, directly to the output.
+        let [_, _, stores @ ..] = named_operations::<18>(&module, "vector.store");
+        let [launch] = named_operations(&module, "gpu.launch");
+        let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let [block, thread] = [0, 3].map(|index| body.argument(index).unwrap().as_ref());
+        for store in stores {
+            assert!(!is_shared(store.operand_value(1).unwrap()));
+            let second = producer(store.operand_value(0).unwrap());
+            let first = producer(second.operand_value(0).unwrap());
+            assert_eq!(producer(first.operand_value(0).unwrap()).name().as_str(), Ok("vector.shuffle"));
+            let factors = [first, second].map(|multiply| {
+                assert_eq!(multiply.name().as_str(), Ok("arith.mulf"));
+                let broadcast = producer(multiply.operand_value(1).unwrap());
+                assert_eq!(broadcast.name().as_str(), Ok("vector.broadcast"));
+                let load = producer(broadcast.operand_value(0).unwrap());
+                assert!(!is_shared(load.operand_value(0).unwrap()));
+                load.operand_value(1).unwrap()
+            });
 
-        // The first factor advances by the physical row stride even though the window is one column wide.
-        let [rows, _] = [first, second].map(|multiply| {
-            let broadcast = producer(multiply.operand_value(1).unwrap());
-            assert_eq!(broadcast.name().as_str(), Ok("vector.broadcast"));
-            let load = producer(broadcast.operand_value(0).unwrap());
-            assert!(!is_shared(load.operand_value(0).unwrap()));
-            producer(load.operand_value(1).unwrap())
-        });
-        let offset = producer(rows.operand_value(0).unwrap());
-        assert_eq!(offset.name().as_str(), Ok("arith.muli"));
-        assert_eq!(integer_constant(offset.operand_value(1).unwrap()), 2);
+            // A thread stores elements of four rows, and each one needs the factor of its own row. The windows of the
+            // second tile start at column 32 of the output and at column one of the factors.
+            for index in 0..128 {
+                let evaluate = |value| evaluate(value, vec![(block, 1), (thread, index)]);
+                let position = evaluate(store.operand_value(2).unwrap());
+                let (row, column) = (position / 64, position % 64);
+                assert!(column >= 32);
+                assert_eq!(factors.map(evaluate), [2 * row + 1, 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_lowering_tmem_load_row_summand_cluster() {
+        // The second block stores rows 128 to 255, so it must also read the summands of these rows.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn shifted(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = F32, rank = 2)] rows: &Array,
+            #[output(data_type = F32, shape = [256, 32])] output: &mut Array,
+        ) {
+            output.store(tmem_matmul(left.load(), right.load()) + rows.load());
+        }
+
+        let left = ArrayType::new_static(DataType::BF16, [256, 16]);
+        let right = ArrayType::new_static(DataType::BF16, [16, 32]);
+        let rows = ArrayType::new_static(DataType::F32, [256, 1]);
+        let definition = shifted::definition(&left, &right, &rows).unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap());
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+        let [launch] = named_operations(&module, "gpu.launch");
+        let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let [block, thread] = [0, 3].map(|index| body.argument(index).unwrap().as_ref());
+
+        let mut stored = vec![0; 256 * 32 / 2];
+        for store in operations(&module) {
+            if store.name().as_str() != Ok("vector.store") || is_shared(store.operand_value(1).unwrap()) {
+                continue;
+            }
+
+            let sum = producer(store.operand_value(0).unwrap());
+            assert_eq!(sum.name().as_str(), Ok("arith.addf"));
+            let summand = producer(producer(sum.operand_value(1).unwrap()).operand_value(0).unwrap());
+            assert_eq!(summand.name().as_str(), Ok("memref.load"));
+            for rank in 0..2 {
+                for index in 0..128 {
+                    let [position, row] = [store.operand_value(2).unwrap(), summand.operand_value(1).unwrap()]
+                        .map(|value| evaluate(value, vec![(block, rank), (thread, index)]));
+                    assert_eq!(row, position / 32);
+                    stored[position / 2] += 1;
+                }
+            }
+        }
+        assert_eq!(stored, vec![1; 256 * 32 / 2]);
+        assert_serializes(&module);
     }
 
     #[test]

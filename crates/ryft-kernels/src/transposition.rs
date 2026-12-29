@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 use ryft_core::macros::check_count;
 use ryft_core::{
     AddOperation, Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType,
-    Context, DifferentiableType, DifferentiationError, Dimension, EagerContext, EffectClass, InterpretableOperation,
-    PartialEvaluationOutput, Placeholder, ProgramBuilder, ProgramError, ReduceOperation, ReductionKind,
-    ResidualInputSource, ShardingDimension, Type, Typed, TypedProgram, Value, ValueProjection, WHILE_OPERATION_NAME,
-    ZeroOperation,
+    AtomId, Context, ConvertElementTypeOperation, DataType, DifferentiableType, Dimension, EagerContext, EffectClass,
+    Instruction, InterpretableOperation, Operation, PartialEvaluationOutput, Placeholder, ProgramBuilder, ProgramError,
+    ReduceOperation, ReductionKind, RegionRef, ResidualInputSource, ShardingDimension, Type, Typed, TypedProgram,
+    Value, ValueProjection, ZeroOperation,
 };
 
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
@@ -17,7 +17,9 @@ use crate::differentiation::{differentiable_positions, validate_selection};
 use crate::grids::{Grid, GridExecution};
 use crate::initialization::{KernelInitializationError, WindowQualification};
 use crate::mappings::BlockMapping;
-use crate::normalization::{NormalizedKernel, PortableProgram, parameter_positions, without_unused_loads};
+use crate::normalization::{
+    NormalizedKernel, PortableProgram, parameter_positions, rewrite_region, without_unused_loads,
+};
 use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::transforms::KernelTransformError;
 use crate::validation::KernelParameterAccess;
@@ -56,7 +58,9 @@ impl<Extension: KernelExtension> KernelTranspose<Extension> {
 
     /// Applies this transpose to `inputs` in `context` and returns the cotangents of the selected inputs of the
     /// original kernel. It binds the array operations that combine the outputs of the kernels in `context`. The
-    /// cotangents vary over every manual mesh axis that any of the `inputs` varies over.
+    /// cotangents vary over every manual mesh axis that any of the `inputs` varies over. When a loop accumulates a
+    /// half-precision cotangent in `F32`, the other blocks and the reductions use `F32` too. Only the final sum is
+    /// converted to the cotangent type.
     ///
     /// # Parameters
     ///
@@ -135,7 +139,21 @@ impl<Extension: KernelExtension> KernelTranspose<Extension> {
         }
 
         // The body of a transpose has a window for every selected input, even for one that it does not read.
-        Ok(cotangents.into_iter().map(Option::unwrap).collect())
+        cotangents
+            .into_iter()
+            .zip(&self.cotangent_types)
+            .map(|(cotangent, target)| {
+                let cotangent = cotangent.unwrap();
+                if matches!(target.data_type(), DataType::BF16 | DataType::F16)
+                    && <&ArrayType>::try_from(cotangent.r#type().as_ref())?.data_type() == DataType::F32
+                {
+                    let convert = ConvertElementTypeOperation::new(target.data_type(), false);
+                    bind(ArrayOperation::ConvertElementType(convert), &[cotangent])
+                } else {
+                    Ok(cotangent)
+                }
+            })
+            .collect()
     }
 
     /// Applies this transpose to host arrays with [`KernelDefinition::interpret`].
@@ -211,6 +229,13 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
             }
         }
 
+        let cotangent_types = linear_inputs
+            .iter()
+            .map(|&input| call.parameters()[inputs[input]].r#type().cotangent())
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut accumulation_types = cotangent_types.clone();
+        let is_atomic = |block: usize| kernel.tile_access(windows[linear_windows[block]]).is_some();
+
         // Compute the cotangent blocks at one grid point. The value program takes the other read-only windows,
         // the output cotangents, the grid coordinates and the results of the separate loads, in that order.
         let values: PortableProgram = {
@@ -258,20 +283,16 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
                 })
                 .collect::<Vec<_>>();
 
-            // Only core knows which loops need a transpose. For example, a real `sign` stops the cotangent of its
-            // input. Core recommends an iteration bound for a loop that it cannot transpose, which has no effect here.
-            let transpose = match linear.transpose_with_respect_to(&residual_indices, &[]) {
-                Err(DifferentiationError::Program(ProgramError::UnsupportedOperation { message }))
-                    if message.starts_with(&format!("`{WHILE_OPERATION_NAME}` does not support transposition")) =>
-                {
-                    return Err(KernelTransformError::Unsupported {
-                        message: "a kernel cannot propagate a cotangent through a loop, so use a `for` loop with a \
-                                  fixed number of iterations and `#[unroll]`"
-                            .to_owned(),
-                    });
-                }
-                result => result?,
-            };
+            let transpose = linear.transpose_with_respect_to(&residual_indices, &[])?;
+
+            // Every window of an input contributes to the same cotangent. Include ordinary windows in the wider sum
+            // when another window of the input requires atomic additions.
+            let mut atomic_inputs = vec![false; linear_inputs.len()];
+            for (block, &index) in cotangent_indices.iter().enumerate() {
+                atomic_inputs[index] |= is_atomic(block);
+            }
+            let transpose =
+                widen_sums(transpose, |block| atomic_inputs[cotangent_indices[block]]).map_err(KernelError::from)?;
 
             // The known program returns the outputs independent of the linear inputs first. Their cotangents have
             // no effect. The remaining outputs supply the values that the linear program takes after its linear inputs.
@@ -301,7 +322,31 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
 
             let known_outputs = builder.splice_program(known, &known_inputs).map_err(KernelError::from)?;
             transpose_inputs.extend_from_slice(&known_outputs[known_output_count..]);
-            let cotangents = builder.splice_program(&transpose, &transpose_inputs).map_err(KernelError::from)?;
+            let mut cotangents = builder.splice_program(&transpose, &transpose_inputs).map_err(KernelError::from)?;
+
+            // A single input can supply tiles to a loop and other windows outside it. Widen the other blocks before
+            // any carry steps add to them. The kernel recovers atomic updates directly from slices, so it widens each
+            // tile there without ever converting a whole array.
+            let block_types = transpose.output_types();
+            for (block, &index) in cotangent_indices.iter().enumerate() {
+                let ArrayIrType::Array(r#type) = &block_types[block] else { unreachable!() };
+                if matches!(cotangent_types[index].data_type(), DataType::BF16 | DataType::F16)
+                    && (is_atomic(block) || r#type.data_type() == DataType::F32)
+                {
+                    accumulation_types[index] = cotangent_types[index].clone().with_data_type(DataType::F32);
+                }
+            }
+
+            for (block, &index) in cotangent_indices.iter().enumerate() {
+                let ArrayIrType::Array(r#type) = &block_types[block] else { unreachable!() };
+                if !is_atomic(block) && r#type.data_type() != accumulation_types[index].data_type() {
+                    let convert =
+                        ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::F32, false));
+                    cotangents[block] = builder
+                        .add_instruction(convert, vec![], vec![cotangents[block]], None)
+                        .map_err(KernelError::from)?[0];
+                }
+            }
 
             let (input_count, output_count) = (builder.input_ids().len(), cotangents.len());
             builder
@@ -319,10 +364,6 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
             let r#type = parameters[output_windows[output]].r#type().cotangent()?;
             derived_inputs.push(kernel.input(outputs[output], r#type)?);
         }
-        let cotangent_types = linear_inputs
-            .iter()
-            .map(|&input| call.parameters()[inputs[input]].r#type().cotangent())
-            .collect::<Result<Vec<_>, _>>()?;
 
         // The memory for partial cotangents is limited by the size of all arrays that the transpose takes and returns.
         let input_types = derived_inputs.iter().map(|input| input.r#type().into_owned());
@@ -348,9 +389,13 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         let extents = call.grid().static_extents().unwrap();
         let varying_axes = (0..extents.len()).filter(|&axis| extents[axis] > 1).collect::<Vec<_>>();
         let accumulation = |block: usize, shared_axes: &[usize], can_carry: bool| {
-            let r#type = cotangent_types[cotangent_indices[block]].clone();
+            let r#type = accumulation_types[cotangent_indices[block]].clone();
             let addressing = ArrayAddressing::new(r#type).map_err(KernelError::from)?;
-            Accumulation::new(shared_axes, can_carry, &extents, addressing.storage_byte_len(), maximum_size)
+
+            // Allow one widened sum even if it exceeds the budget for extra copies. Keep the budget of every other
+            // input unchanged so its reduction order stays the same.
+            let size = addressing.storage_byte_len();
+            Accumulation::new(shared_axes, can_carry, &extents, size, maximum_size.max(size))
                 .map_err(|reason| unsupported(block, reason))
         };
 
@@ -358,6 +403,21 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         // other windows are disjoint and let verification decide.
         let mut accumulations = Vec::with_capacity(linear_windows.len());
         for (block, &window) in linear_windows.iter().enumerate() {
+            if is_atomic(block) {
+                // A disconnected input leaves its initial zeros untouched and needs no atomic instruction.
+                let output = values.output_ids()[block];
+                if accumulation_types[cotangent_indices[block]].data_type() != DataType::F32
+                    && !values
+                        .instructions()
+                        .iter()
+                        .any(|step| step.outputs() == [output] && step.operation().is_zero(0))
+                {
+                    return Err(unsupported(block, "atomic tile additions require an `F32` accumulator".to_owned()));
+                }
+                accumulations.push(Accumulation { leading_axes: Vec::new(), carry_axis: None });
+                continue;
+            }
+
             let mapping = parameters[windows[window]].mapping().program();
             let mapping = mapping.clone().into_simplified().map_err(KernelError::from)?;
             let instruction_inputs = mapping.instructions().iter().flat_map(|instruction| instruction.inputs());
@@ -366,10 +426,19 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
             accumulations.push(accumulation(block, &shared_axes.collect::<Vec<_>>(), true)?);
         }
 
-        // Outputs share a kernel if they accumulate along the same axis.
+        // Atomic updates work with any grid order. Let them share an existing kernel even if every other output needs
+        // a carry axis.
+        let atomic_axis = accumulations
+            .iter()
+            .enumerate()
+            .filter(|&(block, _)| !is_atomic(block))
+            .map(|(_, accumulation)| accumulation.carry_axis)
+            .min()
+            .flatten();
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for (block, accumulation) in accumulations.iter().enumerate() {
-            groups.entry(accumulation.carry_axis).or_default().push(block);
+            let axis = if is_atomic(block) { atomic_axis } else { accumulation.carry_axis };
+            groups.entry(axis).or_default().push(block);
         }
 
         // Without input cotangents, the windows come from the verified kernel. Only checks that survive verification
@@ -381,6 +450,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
             }
         }
 
+        let split_tiles = groups.len() > 1 && (0..linear_windows.len()).any(is_atomic);
         let mut definitions = Vec::with_capacity(groups.len());
         let mut positions = Vec::with_capacity(groups.len());
         for (carry_axis, blocks) in groups {
@@ -391,11 +461,14 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
                 grid_axis.clone().with_execution(execution)
             });
             let grid = Grid::new(axes.collect()).map_err(KernelError::from)?;
-            let values = values.clone().with_outputs(&blocks).map_err(KernelError::from)?;
+            let mut values = values.clone().with_outputs(&blocks).map_err(KernelError::from)?;
+            if split_tiles && carry_axis != atomic_axis {
+                values = without_tile_sums(&values).map_err(KernelError::from)?;
+            }
 
             let parameter = |block: usize, accumulation: &Accumulation| {
                 let mapping = parameters[windows[linear_windows[block]]].mapping();
-                accumulation.parameter(cotangent_types[cotangent_indices[block]].clone(), mapping, &extents)
+                accumulation.parameter(accumulation_types[cotangent_indices[block]].clone(), mapping, &extents)
             };
 
             let mut outputs = Vec::with_capacity(blocks.len());
@@ -403,7 +476,9 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
                 // The first step of a carry axis can initialize a window only if verification recognizes the axis.
                 // Otherwise, the caller supplies the zeros that the steps add to.
                 let mut output = parameter(block, &accumulations[block])?;
-                if WindowQualification::new(&grid, &output, true).carry_axis(output.access()) != carry_axis {
+                if is_atomic(block)
+                    || WindowQualification::new(&grid, &output, true).carry_axis(output.access()) != carry_axis
+                {
                     output = output.with_access(KernelParameterAccess::ReadWrite);
                 }
                 outputs.push((windows[linear_windows[block]], output));
@@ -418,6 +493,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
                 match error {
                     KernelInitializationError::OverlappingWindows { parameter: index }
                         if let Some(position) = index.checked_sub(derived_inputs.len())
+                            && !is_atomic(blocks[position])
                             && accumulations[blocks[position]].leading_axes != varying_axes =>
                     {
                         let (block, access) = (blocks[position], outputs[position].1.access());
@@ -469,6 +545,280 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
 
         Ok(KernelTranspose { definitions, cotangent_indices: positions, cotangent_types })
     }
+}
+
+/// Marks sums of tile updates in a transposed loop body.
+fn tile_sums(body: RegionRef<'_, ArrayIrValue<Array>, ArrayIrOperation<Array>>) -> Vec<bool> {
+    let mut scatter = vec![false; body.atoms().len()];
+    for update in body.instructions() {
+        if matches!(update.operation(), ArrayIrOperation::Array(ArrayOperation::DynamicUpdateSlice(_)))
+            || (continues_sum(update.operation()) && update.inputs().iter().any(|input| scatter[input.index()]))
+        {
+            scatter[update.outputs()[0].index()] = true;
+        }
+    }
+    scatter
+}
+
+/// Selecting the outputs of a kernel keeps every carry of a live loop. Remove the whole-array cotangents that another
+/// kernel writes with atomic additions. Each such carry is used only by its own addition.
+fn without_tile_sums(program: &PortableProgram) -> Result<PortableProgram, ProgramError> {
+    let entry = program.entry_region_ref();
+    let mut used = vec![false; entry.atoms().len()];
+    for input in entry.instructions().iter().flat_map(|step| step.inputs()).chain(entry.output_ids()) {
+        used[input.index()] = true;
+    }
+
+    rewrite_region(entry, entry.input_types(), &mut |builder, id, step, inputs| {
+        if id != entry.id() || !matches!(step.operation(), ArrayIrOperation::While(_)) {
+            return Ok(None);
+        }
+
+        let body = entry.with_id(step.regions()[1])?;
+        let scatter = tile_sums(body);
+        if !scatter.contains(&true) {
+            return Ok(None);
+        }
+
+        let conflict = || ProgramError::UnsupportedOperation {
+            message: "a kernel with different carry axes cannot separate a tile update from the other loop state"
+                .to_owned(),
+        };
+
+        let producers = body.region().instruction_by_output();
+        let mut keep = Vec::new();
+        for (slot, &next) in body.output_ids().iter().enumerate() {
+            if !scatter[next.index()] {
+                keep.push(slot);
+                continue;
+            }
+
+            let update = &body.instructions()[producers[next.index()].unwrap()];
+            if used[step.outputs()[slot].index()]
+                || !matches!(update.operation(), ArrayIrOperation::Array(ArrayOperation::Add(_)))
+                || update.inputs()[0] != body.input_ids()[slot]
+            {
+                return Err(conflict());
+            }
+        }
+
+        // Both projections reject any remaining use of a dropped input, including by the predicate.
+        let condition =
+            entry.with_id(step.regions()[0])?.to_program().with_boundary(&keep, &[0]).map_err(|_| conflict())?;
+        let body = body.to_program().with_boundary(&keep, &keep).map_err(|_| conflict())?;
+        if tile_sums(body.entry_region_ref()).contains(&true) {
+            return Err(conflict());
+        }
+
+        let regions = vec![builder.import_program(condition), builder.import_program(body)];
+        let state = keep.iter().map(|&slot| inputs[slot]).collect();
+        let results =
+            builder.add_instruction(step.operation().clone(), regions, state, Some(step.provenance().clone()))?;
+
+        // Replay expects all original outputs, including those with no users.
+        let mut outputs = inputs.to_vec();
+        for (&slot, &result) in keep.iter().zip(results) {
+            outputs[slot] = result;
+        }
+
+        Ok(Some(outputs))
+    })?
+    .into_simplified()
+}
+
+/// The transpose of a loop initializes each cotangent of an invariant to zero and adds the contribution of each
+/// iteration to it. Accumulate half-precision contributions in `F32`, including any terms added outside the loop.
+/// Also accumulate the contributions of repeated uses of a loaded tile in the precision of the atomic addition.
+fn widen_sums(
+    program: PortableProgram,
+    accumulates_tiles: impl Fn(usize) -> bool,
+) -> Result<PortableProgram, ProgramError> {
+    let entry = program.entry_region_ref();
+    let producers = program.instruction_by_output();
+    let mut wide = vec![false; entry.atoms().len()];
+    for (block, &output) in entry.output_ids().iter().enumerate() {
+        if accumulates_tiles(block)
+            && producers[output.index()]
+                .is_some_and(|index| !matches!(entry.instructions()[index].operation(), ArrayIrOperation::While(_)))
+            && let ArrayIrType::Array(array) = entry.atoms()[output.index()].r#type().as_ref()
+            && matches!(array.data_type(), DataType::BF16 | DataType::F16)
+        {
+            wide[output.index()] = true;
+        }
+    }
+
+    for step in entry.instructions() {
+        if !matches!(step.operation(), ArrayIrOperation::While(_)) {
+            continue;
+        }
+
+        // A replayed primal state can also start at zero and add a term on every iteration. Only a cotangent is read
+        // solely by its own addition, never by the predicate or to compute another state.
+        let condition = entry.with_id(step.regions()[0])?;
+        let mut tested = vec![false; condition.atoms().len()];
+        for input in condition.instructions().iter().flat_map(|step| step.inputs()).chain(condition.output_ids()) {
+            tested[input.index()] = true;
+        }
+
+        let body = entry.with_id(step.regions()[1])?;
+        let updates = body.region().instruction_by_output();
+        let mut uses = vec![0; body.atoms().len()];
+        for input in body.instructions().iter().flat_map(|step| step.inputs()).chain(body.output_ids()) {
+            uses[input.index()] += 1;
+        }
+
+        for (slot, &input) in step.inputs().iter().enumerate() {
+            let Some(initial) = producers[input.index()] else { continue };
+            let initial_type = entry.atoms()[input.index()].r#type();
+            let ArrayIrType::Array(array) = initial_type.as_ref() else { continue };
+            let next = body.output_ids()[slot];
+            let Some(index) = updates[next.index()] else { continue };
+            let update = &body.instructions()[index];
+            if matches!(array.data_type(), DataType::BF16 | DataType::F16)
+                && entry.instructions()[initial].operation().is_zero(0)
+                && !tested[condition.input_ids()[slot].index()]
+                && uses[body.input_ids()[slot].index()] == 1
+                && uses[next.index()] == 1
+                && matches!(update.operation(), ArrayIrOperation::Array(ArrayOperation::Add(_)))
+                && update.inputs()[0] == body.input_ids()[slot]
+            {
+                wide[step.outputs()[slot].index()] = true;
+            }
+        }
+    }
+
+    if !wide.contains(&true) {
+        return Ok(program);
+    }
+
+    widen_additions(entry, entry.input_types(), wide)?.into_simplified()
+}
+
+/// Operations that combine contributions or only change their signs or positions.
+fn continues_sum(operation: &ArrayIrOperation<Array>) -> bool {
+    matches!(
+        operation,
+        ArrayIrOperation::Array(
+            ArrayOperation::Add(_)
+                | ArrayOperation::Sub(_)
+                | ArrayOperation::Neg(_)
+                | ArrayOperation::Reshape(_)
+                | ArrayOperation::Transpose(_)
+                | ArrayOperation::Reverse(_)
+                | ArrayOperation::Slice(_)
+                | ArrayOperation::Pad(_)
+                | ArrayOperation::Select(_)
+        )
+    )
+}
+
+/// Keep the original precision of products and other consumers of a sum. In particular, leave conversions in the
+/// derivative of a dot product in place and convert its result only where it enters the sum.
+fn widen_additions(
+    region: RegionRef<'_, ArrayIrValue<Array>, ArrayIrOperation<Array>>,
+    input_types: Vec<ArrayIrType>,
+    mut wide: Vec<bool>,
+) -> Result<PortableProgram, ProgramError> {
+    // A tile loaded before a loop can receive a sum from that loop. Preserve its precision all the way to
+    // the store, including through the update of zeros that represents the store in the program over values.
+    let producers = region.region().instruction_by_output();
+    let is_zero =
+        |atom: AtomId| producers[atom.index()].is_some_and(|index| region.instructions()[index].operation().is_zero(0));
+    let propagates = |step: &Instruction<_>| {
+        continues_sum(step.operation())
+            || (matches!(step.operation(), ArrayIrOperation::Array(ArrayOperation::DynamicUpdateSlice(_)))
+                && is_zero(step.inputs()[0]))
+    };
+    for step in region.instructions() {
+        if propagates(step) && step.inputs().iter().any(|input| wide[input.index()]) {
+            wide[step.outputs()[0].index()] = true;
+        }
+    }
+
+    // Include sums computed before the first contribution from the loop, keeping the original precision on
+    // paths that also contribute to a replayed primal state.
+    let mut preserve = vec![false; region.atoms().len()];
+    let mut terms = vec![false; region.atoms().len()];
+    for output in region.output_ids() {
+        preserve[output.index()] = !wide[output.index()];
+    }
+
+    for step in region.instructions().iter().rev() {
+        if step.outputs().iter().any(|output| preserve[output.index()]) {
+            for input in step.inputs() {
+                preserve[input.index()] = true;
+            }
+        }
+
+        if propagates(step) {
+            let index = step.outputs()[0].index();
+            wide[index] |= terms[index] && !preserve[index];
+            if wide[index] {
+                for input in step.inputs() {
+                    terms[input.index()] = true;
+                }
+            }
+        }
+    }
+
+    rewrite_region(region, input_types, &mut |builder, id, step, inputs| {
+        if id != region.id() {
+            return Ok(None);
+        }
+
+        let sum = propagates(step) && wide[step.outputs()[0].index()];
+        let provenance = || Some(step.provenance().clone());
+        let mut arguments = inputs.to_vec();
+        for (&original, argument) in step.inputs().iter().zip(&mut arguments) {
+            let original_type = region.atoms()[original.index()].r#type();
+            let ArrayIrType::Array(array) = original_type.as_ref() else { continue };
+            let target = match array.data_type() {
+                DataType::F16 | DataType::BF16 if sum => DataType::F32,
+                data_type => data_type,
+            };
+
+            let actual = builder.atoms()[argument.index()].r#type();
+            if matches!(actual.as_ref(), ArrayIrType::Array(array) if array.data_type() != target) {
+                *argument = if is_zero(original) {
+                    let zero = ArrayOperation::Zero(ZeroOperation::new(array.clone().with_data_type(target)));
+                    builder.add_instruction(zero, vec![], vec![], provenance())?[0]
+                } else {
+                    let convert = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(target, false));
+                    builder.add_instruction(convert, vec![], vec![*argument], provenance())?[0]
+                };
+            }
+        }
+
+        let attached = if matches!(step.operation(), ArrayIrOperation::While(_))
+            && step.outputs().iter().any(|output| wide[output.index()])
+        {
+            let condition = region.with_id(step.regions()[0])?;
+            let body = region.with_id(step.regions()[1])?;
+            let mut types = body.input_types();
+            let mut sums = vec![false; body.atoms().len()];
+            for (slot, output) in step.outputs().iter().enumerate() {
+                if wide[output.index()] {
+                    let ArrayIrType::Array(array) = &types[slot] else { unreachable!() };
+                    let array = array.clone().with_data_type(DataType::F32);
+                    let zero = ArrayOperation::Zero(ZeroOperation::new(array.clone()));
+                    arguments[slot] = builder.add_instruction(zero, vec![], vec![], provenance())?[0];
+                    types[slot] = ArrayIrType::Array(array);
+                    sums[body.output_ids()[slot].index()] = true;
+                }
+            }
+
+            let condition = rewrite_region(condition, types.clone(), &mut |_, _, _, _| Ok(None))?;
+            let body = widen_additions(body, types, sums)?;
+            vec![builder.import_program(condition), builder.import_program(body)]
+        } else if arguments != inputs {
+            let regions = step.regions().iter().map(|&id| region.with_id(id)).collect::<Result<Vec<_>, _>>()?;
+            builder.import_regions(&regions)?
+        } else {
+            return Ok(None);
+        };
+
+        Ok(Some(builder.add_instruction(step.operation().clone(), attached, arguments, provenance())?.to_vec()))
+    })
 }
 
 /// How the grid points that share a window of an input add up the cotangent blocks that they compute for it. Each grid
@@ -561,7 +911,7 @@ mod tests {
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{DataType, Reshape, Tracer, TracingContext};
+    use ryft_core::{Reshape, Tracer, TracingContext};
     use ryft_macros::kernel;
 
     use crate::authoring::KernelCallContext;
@@ -990,6 +1340,49 @@ mod tests {
                     %10:f32[1, 1] = add %9 %8
                     () = reference_write %2 %10
                 in ()"},
+        );
+    }
+
+    #[test]
+    fn test_kernel_definition_transposed_tile_updates_with_distinct_carry_axes() {
+        #[kernel(crate = "crate", grid(i = 4, j = 4))]
+        fn sums(
+            #[input(data_type = F32, rank = 2, block = [1, 4], index = [i, 0])] x: &Array,
+            #[input(data_type = F32, rank = 2, block = [1, 4], index = [j, 0])] y: &Array,
+            #[input(data_type = F32, rank = 1)] z: &Array,
+            #[output(data_type = F32, shape = [4, 4], block = [1, 1], index = [i, j])] output: &mut Array,
+        ) {
+            let rows = (x.load() + y.load()).sum([0, 1]);
+            let tiles = z.tiles([1]).pad(0.0);
+            let mut sum = 0.0f32;
+            let mut step = 0u32;
+            #[bound(2)]
+            while step < 2u32 {
+                sum += rows + tiles.load([step]).reshape([]);
+                step += 1u32;
+            }
+            output.store(sum.reshape([1, 1]));
+        }
+
+        // Separate copies along either axis would take 64 elements, more than the 50 elements of the call. Both
+        // kernels need the loop, but only one writes the cotangent of z and neither needs an array of slice updates.
+        let matrix = ArrayType::new_static(DataType::F32, [4, 4]);
+        let definition = sums::definition(&matrix, &matrix, &ArrayType::new_static(DataType::F32, [2])).unwrap();
+        let transpose = definition.verify().unwrap().transpose(&[0, 1, 2], &[0]).unwrap();
+        assert_eq!(transpose.definitions().len(), 2);
+        for kernel in transpose.definitions() {
+            assert!(!kernel.body().entry_region_ref().instructions_in_closure().any(|(_, step)| {
+                matches!(
+                    step.operation(),
+                    KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::DynamicUpdateSlice(_)))
+                )
+            }));
+        }
+        let seed = Array::from_elements(matrix.clone(), &[1f32; 16]).unwrap();
+        let rows = Array::from_elements(matrix, &[8f32; 16]).unwrap();
+        assert_eq!(
+            transpose.interpret(vec![seed], 16),
+            Ok(vec![rows.clone(), rows, Array::vector(vec![16f32; 2]).unwrap()]),
         );
     }
 

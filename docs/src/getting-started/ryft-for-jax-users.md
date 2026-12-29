@@ -113,8 +113,10 @@ Each entry names the JAX tool, the Ryft function or type that does its job, what
 - `jax.lax.cond` and `jnp.where` are [`condition`](../api/ryft/trait.Condition.html) and
   [`select`](../api/ryft/trait.Select.html). See [Control Flow](../operations/control-flow.md).
 - `jax.lax.while_loop` is [`r#while`](../api/ryft/fn.while.html) with
-  [`WhileOptions`](../api/ryft/struct.WhileOptions.html). Eager differentiation follows the iterations that ran, and
-  reverse mode through a traced loop needs an iteration bound.
+  [`WhileOptions`](../api/ryft/struct.WhileOptions.html). Eager differentiation follows the iterations that ran.
+  Ryft also supports reverse mode through a traced loop with an iteration bound or, as an extension to
+  `jax.lax.while_loop`, through an [additive loop](../operations/control-flow.md#reverse-mode-in-a-traced-loop)
+  without a bound.
 - `jax.lax.scan` is [`scan`](../api/ryft/fn.scan.html), whose body also receives the iteration index.
 
 ### Compilation and Devices

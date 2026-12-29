@@ -196,13 +196,20 @@ derivative of the final estimate at $a = 2$. It is close to $1 / (2 \sqrt{2}) \a
 
 The reference program calls [`trace`](../api/ryft/fn.trace.html) on a gradient with `WhileOptions::new()`, which removes
 the bound. The XLA dispatcher tries to trace the same gradient on its first call. Both attempts fail during tracing. The
-fourth line of the output gives the first clause of the error.
+fourth line of the output identifies the state element that prevents transposition.
 
-Reverse mode needs values from the forward iterations to run the loop backward. With no bound, Ryft cannot determine how
-much storage to reserve in the traced program.
-[`with_iteration_bound`](../api/ryft/struct.WhileOptions.html#method.with_iteration_bound) lets Ryft stage the backward
-pass as a scan. With the bound restored, the reference program interprets the traced gradient and XLA compiles and
-executes it. Both give `0.35357` to five decimal places.
+Each Newton step uses the previous estimate to compute the next one. Its derivative depends on that estimate, so
+reverse mode needs the earlier estimates in reverse order. With no bound, Ryft cannot determine how much storage to
+reserve for them. [`with_iteration_bound`](../api/ryft/struct.WhileOptions.html#method.with_iteration_bound) lets Ryft
+stage the backward pass as a scan. With the bound restored, the reference program interprets the traced gradient and XLA
+compiles and executes it. Both give `0.35357` to five decimal places.
+
+A sum works differently. Suppose a loop adds `weight[i] * x` to a running total and stops when `i` reaches an input
+count. Every term receives the same cotangent of the total. To compute the cotangent of `x`, Ryft can visit the
+weights in forward order and add `weight[i] * cotangent` at each step. This works even when the count is unknown at
+trace time. The loop must be pure, its condition must be a single Boolean independent of the tangents, and each
+changing tangent needed by the result must pass its cotangent through unchanged. For a masked sum, write
+`total + select(mask, term, zero)` so the addition is explicit.
 
 ### A Loop over Slices with `scan`
 
@@ -221,20 +228,21 @@ $$
 \end{aligned}
 $$
 
-The number of iterations of a scan is known when it is traced, so reverse mode also works in a traced scan. The
-reference program checks that the traced gradient equals the eager one.
+The number of iterations of a scan is known when it is traced, so reverse mode also works in a traced scan.
+The reference program checks that the traced gradient equals the eager one.
 
 ## Choosing a Construct
 
-| Operation | Decides with | What runs |
+| Operation | Decides With | What Runs |
 |---|---|---|
 | `condition` | one Boolean | one branch for a shared predicate, both for a mapped predicate |
 | `select` | one Boolean per element | nothing, because both inputs exist already |
 | `r#while` | one Boolean per iteration | the body until the condition is false or the bound is reached |
 | `scan` | the extent of the first axis | the body, once per slice |
 
-Reverse mode works through all four in an eager call. In a traced program, `r#while` also needs an iteration bound.
-`select` needs guarded inputs wherever an unused branch is undefined, eager or traced.
+Reverse mode works through all four in an eager call. In a traced program, give `r#while` an iteration bound unless its
+tangents accumulate [sums](#reverse-mode-in-a-traced-loop). `select` needs guarded inputs wherever an unused branch is
+undefined, eager or traced.
 
 ## Further Examples
 

@@ -202,6 +202,10 @@
 //! [`DotPrecision`](ryft_core::DotPrecision) independently of the output type, as in
 //! [`Dot::dot_with_configuration`](ryft_core::Dot::dot_with_configuration).
 //!
+//! For `bf16` inputs and default precision, `left.dot::<f32>(right, cotangent = bf16)`
+//! [rounds the output cotangent](ryft_core::DotOperation::with_cotangent_type) before each adjoint product.
+//! Both products accumulate in `f32`. This approximation affects only reverse mode.
+//!
 //! For a portable block-scaled product, use `left.scaled_dot(right, left_scales, right_scales)`. The macro pairs
 //! each element tile with its scales in a [`BlockQuantizedValue`](ryft_core::BlockQuantizedValue) and calls
 //! [`ScaledDot::scaled_dot`](ryft_core::ScaledDot::scaled_dot). For `[M, K] × [K, N]`, scale tiles of shape

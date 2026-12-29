@@ -66,11 +66,8 @@ fn main() -> Result<(), Error> {
         options.clone(),
     );
     match unbounded.execute((), two.clone()) {
-        Err(error) => {
-            let message = error.to_string();
-            println!("{}", message.split(" (").next().unwrap_or_default());
-        }
-        Ok(_) => panic!("a staged unbounded loop should not transpose"),
+        Err(error) => println!("{error}"),
+        Ok(_) => panic!("Newton's method needs a bound here"),
     }
 
     // Restore the bound so the traced program can reserve enough space

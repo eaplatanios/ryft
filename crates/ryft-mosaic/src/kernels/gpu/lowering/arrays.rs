@@ -96,7 +96,8 @@ use std::rc::Rc;
 
 use ryft_core::{
     Accuracy, Array, ArrayAddressing, ArrayIrOperation, ArrayMemberType, ArrayOperation, ArrayType,
-    ComparisonDirection, DataType, Operation, ReduceOperation, ReductionKind, RoundingMethod, ShiftKind, Typed,
+    ComparisonDirection, DataType, Operation, ReduceOperation, ReductionKind, ReferenceAccessMode, RoundingMethod,
+    ShiftKind, Typed,
 };
 use ryft_kernels::{KernelExtension, KernelOperation, VerifiedKernel};
 use ryft_mlir::dialects::arith::{FloatingPointComparisonPredicate, IntegerComparisonPredicate};
@@ -981,6 +982,7 @@ impl<'c, 't> Lowering<'c, 't> {
             self.accumulate(block, count / 4, data_type, initial, |body, index, mut accumulator| {
                 let column = append(body, arith::muli(index, width, location)?)?;
                 let offset = append(body, arith::addi(start, column, location)?)?;
+                self.record_access(input, ReferenceAccessMode::Read);
                 let values = append(
                     body,
                     vector::load(
@@ -1355,16 +1357,22 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
             }
             ArrayOperation::Neg(_) if is_float(data_type) => append(block, arith::negf(values[0], location)?)?,
+            ArrayOperation::Neg(_) if data_type == DataType::I32 => {
+                // If a value and its negation reach the same maximum or minimum of three values, `ptxas` combines them
+                // and drops the negation of `neg.s32` (seen with versions 12.8 through 13.2 for `sm_100a`). LLVM turns
+                // equivalent operations back into `neg.s32`, so this needs explicit instructions.
+                let assembly = "not.b32 $0, $1;\nadd.s32 $0, $0, 1;";
+                self.inline_assembly(block, assembly, "=&r,r", &values[..1], values[0].r#type()?)?
+            }
             ArrayOperation::Neg(_) => {
                 let zero = self.literal(block, data_type, 0)?;
                 append(block, arith::subi(zero, values[0], location)?)?
             }
             ArrayOperation::Abs(_) if is_float(data_type) => append(block, math::absf(values[0], location)?)?,
             ArrayOperation::Abs(_) => {
-                // The native instruction is undefined for the minimum, which must wrap to itself.
-                let zero = self.literal(block, data_type, 0)?;
-                let negated = append(block, arith::subi(zero, values[0], location)?)?;
-                self.maximum(block, data_type, values[0], negated)?
+                // The signed minimum wraps to itself. A maximum with the negated input would do the same, but `ptxas`
+                // can drop that negation, as described above.
+                append(block, math::absi(values[0], location)?)?
             }
             ArrayOperation::Add(_) => self.add(block, data_type, values[0], values[1])?,
             ArrayOperation::Sub(_) if is_float(data_type) => {
@@ -1713,11 +1721,21 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::{Context as MlirContext, Region, ValueRef};
 
+    #[cfg(feature = "xla")]
+    use ryft_xla::KernelCompilerBinding;
+
     use crate::kernels::gpu::lowering::tests::{
         assert_serializes, integer_constant, lower_module, producer, rejection,
     };
     use crate::kernels::gpu::tests::{named_operations, operations};
     use crate::kernels::gpu::{Compiler, Launch, Mma, Options, Target};
+
+    #[cfg(feature = "xla")]
+    use crate::kernels::gpu::GpuOperation;
+    #[cfg(feature = "xla")]
+    use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel_outputs};
+    #[cfg(feature = "xla")]
+    use crate::xla::MosaicGpuCustomCallAdapter;
 
     use super::*;
 
@@ -2413,10 +2431,17 @@ mod tests {
         let mlir_context = MlirContext::new();
         let negate = ArrayOperation::Neg(NegOperation::new());
         let module =
-            verified_module(&mlir_context, &definition(negate.clone(), vec![ArrayType::scalar(DataType::I32)], 1));
+            verified_module(&mlir_context, &definition(negate.clone(), vec![ArrayType::scalar(DataType::I64)], 1));
         let [difference] = named_operations(&module, "arith.subi");
         assert_eq!(integer_constant(difference.operand_value(0).unwrap()), 0);
         assert_eq!(producer(difference.operand_value(1).unwrap()).name().as_str(), Ok("memref.load"));
+
+        // The device compiler can drop the negation of `neg.s32` in `max(max(x, -x), y)`.
+        let module =
+            verified_module(&mlir_context, &definition(negate.clone(), vec![ArrayType::scalar(DataType::I32)], 1));
+        assert!(named_operations::<0>(&module, "arith.subi").is_empty());
+        let [negative] = named_operations(&module, "llvm.inline_asm");
+        assert_eq!(producer(negative.operand_value(0).unwrap()).name().as_str(), Ok("memref.load"));
 
         let module = verified_module(&mlir_context, &definition(negate, vec![ArrayType::scalar(DataType::F32)], 1));
         let [negative] = named_operations(&module, "arith.negf");
@@ -2425,18 +2450,52 @@ mod tests {
 
     #[test]
     fn test_lowering_array_abs() {
-        // The negated minimum wraps to itself, so the maximum keeps it.
+        // The device compiler can drop the negation in `max(max(x, -x), y)`, so the absolute value must be native.
         let mlir_context = MlirContext::new();
         let absolute = ArrayOperation::Abs(AbsOperation::new());
         let module = verified_module(&mlir_context, &definition(absolute, vec![ArrayType::scalar(DataType::I64)], 1));
-        let [maximum] = named_operations(&module, "arith.maxsi");
-        let [difference] = named_operations(&module, "arith.subi");
-        let input = maximum.operand_value(0).unwrap();
-        assert_eq!(producer(input).name().as_str(), Ok("memref.load"));
-        assert_eq!(maximum.operand_value(1).unwrap(), difference.result(0).unwrap().as_ref());
-        assert_eq!(integer_constant(difference.operand_value(0).unwrap()), 0);
-        assert_eq!(difference.operand_value(1).unwrap(), input);
+        let [absolute] = named_operations(&module, "math.absi");
+        assert_eq!(producer(absolute.operand_value(0).unwrap()).name().as_str(), Ok("memref.load"));
         assert_serializes(&module);
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_array_abs_gpu() {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn extrema(
+            #[input(data_type = I32, rank = 1)] x: &Array,
+            #[input(data_type = I32, rank = 1)] y: &Array,
+            #[output(data_type = I32, shape = [64])] first: &mut Array,
+            #[output(data_type = I32, shape = [64])] second: &mut Array,
+            #[output(data_type = I32, shape = [64])] third: &mut Array,
+            #[output(data_type = I32, shape = [64])] fourth: &mut Array,
+        ) {
+            let left = x.load();
+            let right = y.load();
+            first.store(left.abs().maximum(right));
+            second.store(left.maximum(-right).maximum(right));
+            third.store(left.minimum(-left).minimum(right));
+            fourth.store(left.maximum(-left.abs()).maximum(right));
+        }
+
+        // Each output takes an extremum of three values, of which one is the negation of another.
+        let x = Array::vector((0..64).map(|index| 37 * index - 999).collect::<Vec<i32>>()).unwrap();
+        let y = Array::vector((0..64).map(|index| 29 * index - 923).collect::<Vec<i32>>()).unwrap();
+        let definition = extrema::definition(&x.r#type(), &y.r#type()).unwrap();
+        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+            Compiler,
+            Target::new(10, 0).unwrap(),
+            Options::default(),
+            KernelSchedule::new(),
+            MosaicGpuCustomCallAdapter,
+            1,
+        )
+        .unwrap();
+        let expected = definition.interpret(vec![x.clone(), y.clone()], 1).unwrap();
+        let expected = expected.iter().map(|output| output.logical_bytes()).collect::<Vec<_>>();
+        assert_eq!(run_gpu_kernel_outputs(&gpu_session(), &definition, binding, &[x, y]), expected);
     }
 
     #[test]

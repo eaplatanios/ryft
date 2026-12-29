@@ -3871,13 +3871,20 @@ pub(super) enum StoreAction {
 
 /// Accesses to global memory that the lowering of a launch with cluster barriers emitted.
 ///
-/// Its check protects one decision for the entire launch. If a cluster barrier does not order global memory, then no
-/// program may exchange data through global memory. The check does not follow the paths between accesses, so it cannot
-/// find a single missing barrier in a launch whose barriers order global memory.
+/// Its check protects two decisions. If a cluster barrier does not order global memory, then no program may exchange
+/// data through global memory. If lowering omits the join after a store, then no other instruction may access the same
+/// parameter before the next join. The check does not follow the paths between accesses, so it cannot find any other
+/// missing barrier in a launch whose barriers order global memory.
 #[derive(Default)]
 pub(super) struct GlobalAccesses {
     /// Parameter, source instruction and mode of each native access that lowering emitted.
     accesses: BTreeSet<(ValueId, InstructionId, ReferenceAccessMode)>,
+
+    /// Parameter and instruction of each store since the last join that has no join of its own.
+    unordered: BTreeSet<(ValueId, InstructionId)>,
+
+    /// First parameter that another instruction accessed before the join that orders such a store.
+    conflict: Option<ValueId>,
 
     /// Whether a sequential grid axis repeats each program.
     repeated: bool,
@@ -3890,7 +3897,22 @@ impl GlobalAccesses {
     /// Records a native access of `instruction` to `parameter`, which is an input of the entry region. Several native
     /// accesses of one instruction count once.
     pub(super) fn record(&mut self, parameter: ValueId, instruction: InstructionId, mode: ReferenceAccessMode) {
+        if self.unordered.iter().any(|&(written, store)| written == parameter && store != instruction) {
+            self.conflict.get_or_insert(parameter);
+        }
+
         self.accesses.insert((parameter, instruction, mode));
+    }
+
+    /// Records that lowering omits the join after the writes of `store`.
+    pub(super) fn omit_join(&mut self, store: InstructionId) {
+        let writes = self.accesses.iter().filter(|(_, instruction, _)| *instruction == store);
+        self.unordered.extend(writes.map(|&(parameter, instruction, _)| (parameter, instruction)));
+    }
+
+    /// Records a join of all participating threads, which are those of both blocks in a pair.
+    pub(super) fn join(&mut self) {
+        self.unordered.clear();
     }
 
     /// Records a sequential grid axis with more than one step.
@@ -3903,14 +3925,19 @@ impl GlobalAccesses {
         self.weakened = true;
     }
 
-    /// Checks that no two accesses can conflict if a cluster barrier does not order them. A single instruction only
-    /// writes disjoint elements unless it can run more than once in a program or a sequential axis repeats the program.
+    /// Checks that no two accesses can conflict if an omitted join or a weaker cluster barrier does not order them. A
+    /// single instruction only writes disjoint elements unless it can run more than once in a program or a sequential
+    /// axis repeats the program.
     ///
     /// # Parameters
     ///
     ///   - `written`: Parameters that the kernel declares as written and whether it can also read their entering
     ///     values. Lowering must have recorded a write of each one.
     pub(super) fn check(&self, written: impl IntoIterator<Item = (ValueId, bool)>) -> Result<(), SynchronizationError> {
+        if let Some(parameter) = self.conflict {
+            return Err(SynchronizationError::GlobalOrder { parameter });
+        }
+
         if !self.weakened {
             return Ok(());
         }
@@ -8431,6 +8458,24 @@ mod tests {
         ] {
             assert_eq!(check(accesses, read, repeated, true), conflict, "{accesses:?} {read} {repeated}");
             assert_eq!(check(accesses, read, repeated, false), Ok(()));
+        }
+
+        // Without its join, a store may only be followed by accesses to other parameters until the next join.
+        for (parameter, mode, joined, expected) in [
+            (1, ReferenceAccessMode::Write, false, Ok(())),
+            (0, ReferenceAccessMode::Write, true, Ok(())),
+            (0, ReferenceAccessMode::Write, false, conflict.clone()),
+            (0, ReferenceAccessMode::Read, false, conflict),
+        ] {
+            let mut record = GlobalAccesses::default();
+            record.record(value(0), instruction(0), ReferenceAccessMode::Write);
+            record.omit_join(instruction(0));
+            if joined {
+                record.join();
+            }
+
+            record.record(value(parameter), instruction(1), mode);
+            assert_eq!(record.check([]), expected);
         }
     }
 

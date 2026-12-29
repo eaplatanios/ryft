@@ -614,7 +614,10 @@ mod tests {
             for operation in operations(&module) {
                 match operation.name().as_str().unwrap() {
                     "nvvm.cp.async.bulk.shared.cluster.global" => copies += 1,
-                    "llvm.call_intrinsic" => {
+                    "llvm.call_intrinsic"
+                        if operation.string_attribute("intrin").unwrap().string().as_str()
+                            == Ok("llvm.nvvm.tcgen05.mma.shared") =>
+                    {
                         let descriptor = integer_constant(operation.operand_value(3).unwrap());
                         assert_eq!((descriptor >> 16) & 1, i64::from(contraction == 32));
                         let address = producer(operation.operand_value(2).unwrap());

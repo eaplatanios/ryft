@@ -642,6 +642,11 @@ impl<'c, 't> Lowering<'c, 't> {
         types: &[ArrayType],
         output: &ArrayType,
     ) -> Result<Native<'c, 't>, Error> {
+        // Differentiation has already handled the barrier. Forward the tile even for an intermediate `F64` sum.
+        if matches!(operation, ArrayOperation::StopGradient(_)) {
+            return Ok(inputs[0]);
+        }
+
         let output_shape = shape(output)?;
 
         // Keep `F64` local to explicit widening, sum and narrowing. In particular, a new floating type must never reach
@@ -1231,8 +1236,8 @@ mod tests {
         IotaOperation, Layout, Ln1pOperation, LogAddExpOperation, LogOperation, LogisticOperation, MaxOperation,
         MinOperation, NegOperation, NotOperation, OrOperation, PowOperation, Reduce, ReferenceRead, ReferenceWrite,
         RemOperation, RoundOperation, SaturatingSubOperation, SelectOperation, ShiftOperation, SignOperation,
-        SinOperation, SliceOperation, SqrtOperation, StridedLayout, SubOperation, TanOperation, TanhOperation,
-        Tolerance, TransposeOperation, Typed, XorOperation, f16,
+        SinOperation, SliceOperation, SqrtOperation, StopGradientOperation, StridedLayout, SubOperation, TanOperation,
+        TanhOperation, Tolerance, TransposeOperation, Typed, XorOperation, f16,
     };
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSchedule,
@@ -1400,6 +1405,14 @@ mod tests {
         let module = lowered_module(&definition);
         assert!(module.contains("tensor<4x2xi32>"));
         assert!(module.contains("tensor<2xi32>"));
+    }
+
+    #[test]
+    fn test_lowering_array_stop_gradient() {
+        let stop = ArrayOperation::StopGradient(StopGradientOperation::new());
+        let tile = ArrayType::new_static(DataType::F32, [2, 3]);
+        assert_eq!(lowered_array(CUDA, stop.clone(), vec![tile]).unwrap(), (vec![], vec![]));
+        assert_eq!(lowered_array(None, stop, vec![ArrayType::scalar(DataType::F64)]).unwrap(), (vec![], vec![]));
     }
 
     #[test]

@@ -2486,7 +2486,7 @@ impl<'c, 't> Lowering<'c, 't> {
         // The two warps have fenced their own barriers. The ring reads fresh transfers from global memory,
         // so neither block needs to publish ordinary shared writes to its partner.
         let completion = self.shared_pointer(block, completion)?;
-        self.set_transaction_barrier(block, completion)?;
+        self.set_transaction_barriers(block, &[completion])?;
         self.record_pair_event(SynchronizationEvent::InitializeSignals)?;
         self.rendezvous(block)?;
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;

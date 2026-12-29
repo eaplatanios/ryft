@@ -32,7 +32,8 @@
 //!     residuals in `[bound, ...]` stacks, reuses unchanged inputs, and stores state-independent residuals once in
 //!     loop carries. It stages one masked tangent `scan`, whose transposition gives reverse mode, after rewriting a
 //!     batched predicate into a scalar-predicate masked form. An unbounded staged loop uses one fused doubled-state
-//!     loop, which supports forward mode only, because staged linear `while` loops do not support transposition.
+//!     loop. Reverse mode can transpose this loop when its changing tangent state consists of sums. Refer to
+//!     [`WhileOperation`] for the conditions under which these sums need no saved history.
 //!
 //! The XLA backend lowers a while loop to [StableHLO `while`](https://openxla.org/stablehlo/spec#while).
 
@@ -59,11 +60,11 @@ use crate::contexts::{Context, Domain, ProjectedContext, StagingContext};
 use crate::differentiation::{
     CotangentAccumulator, DifferentiableOperation, DifferentiableType, DifferentiationContext, DifferentiationDriver,
     DifferentiationDual, DifferentiationError, DifferentiationPolicy, DifferentiationTracer, ResidualZeroProvider,
-    TangentActivity, TransposableOperation, TranspositionContext, TranspositionDriver,
+    TangentActivity, TransposableOperation, TransposedProgramCotangent, TranspositionContext, TranspositionDriver,
 };
 use crate::interpretation::{InterpretableOperation, InterpretationDriver};
 use crate::macros::{check_count, check_types};
-use crate::operations::arithmetic::Add;
+use crate::operations::arithmetic::{Add, AddOperation};
 use crate::operations::assertions::GuardOperation;
 use crate::operations::collectives::parallel_vary::{
     ManualVariationAlignment, PARALLEL_VARY_OPERATION_NAME, ParallelVary,
@@ -72,7 +73,7 @@ use crate::operations::constants::one::One;
 use crate::operations::constants::zero::Zero;
 use crate::operations::control_flow::condition::ConditionOperation;
 use crate::operations::control_flow::scan::ScanOperation;
-use crate::operations::control_flow::select::Select;
+use crate::operations::control_flow::select::{Select, SelectOperation};
 use crate::operations::control_flow::{
     ControlFlowType, ResidualStorageOperation, canonicalize_loop_carry_batch_axes, common_control_flow_signature,
     loop_carry_passthrough_mask, refine_control_flow_output_types, stabilize_loop_carry_batch_axes,
@@ -80,6 +81,7 @@ use crate::operations::control_flow::{
     validate_loop_reference_carry_roots,
 };
 use crate::operations::manipulation::broadcasting::Broadcast;
+use crate::operations::manipulation::conversions::{CastOperation, CastType};
 use crate::operations::manipulation::slicing::DynamicUpdateSlice;
 use crate::operations::reductions::Reduce;
 use crate::operations::sharding::{LockstepDomain, LockstepOperation, LockstepValue};
@@ -91,12 +93,13 @@ use crate::partial::{
 use crate::programs::serialization::SerializationEncoder;
 use crate::programs::{
     AtomId, AttachedRegions, Concretizable, InputRegionProvenance, MaybeZero, Operation, OperationFormatter,
-    OperationProjection, OperationProvider, OutputRegionProvenance, Program, ProgramBuilder, ProgramError,
-    ProjectedValue, ReferenceAccessMode, ReferenceDischargeContext, ReferenceDischargeDriver, ReferenceDischargePolicy,
-    ReferenceDischargeRegionBoundary, ReferenceDischargeRegionBoundaryInsertion, ReferenceDischargeValue,
-    ReferenceDischargeableOperation, ReferenceType, RegionDataFlow, RegionDataFlowBoundary, RegionDataFlowRule,
-    RegionDataFlowSource, RegionDataFlowSources, RegionInterface, RegionLiveness, RegionRef, RegionSlot, Type,
-    TypeError, Typed, TypedProgram, Value, ValueProjection,
+    OperationPayloadProjection, OperationProjection, OperationProvider, OutputRegionProvenance, Program,
+    ProgramBuilder, ProgramError, ProjectedValue, ReferenceAccessMode, ReferenceDischargeContext,
+    ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeRegionBoundary,
+    ReferenceDischargeRegionBoundaryInsertion, ReferenceDischargeValue, ReferenceDischargeableOperation, ReferenceType,
+    RegionDataFlow, RegionDataFlowBoundary, RegionDataFlowRule, RegionDataFlowSource, RegionDataFlowSources, RegionId,
+    RegionInterface, RegionLiveness, RegionRef, RegionSlot, Type, TypeError, Typed, TypedProgram, Value,
+    ValueProjection,
 };
 use crate::tracing::{NestedTracingContext, Tracer, TracingContext};
 
@@ -509,8 +512,21 @@ pub const WHILE_OPERATION_NAME: &str = "while";
 ///   - **Unbounded Staged:** Shared forward mode stages one fused loop over the primal and tangent state. Separate
 ///     linearization can split a pure loop when its predicate depends only on known primal state, in which case the
 ///     tangent loop recomputes the primal values that it needs because no statically shaped residual stack is
-///     available. Loops that cannot satisfy this partition are rejected, and unbounded tangent loops do not support
-///     transposition.
+///     available. Loops that cannot satisfy this partition are rejected.
+///
+/// Reverse mode through an unbounded staged loop requires a scalar predicate and a pure loop over values. Each changing
+/// tangent that contributes to the result must accumulate a sum. For example, if `k` is primal state and `dx` is an
+/// invariant tangent, the transpose of the following update can visit the iterations in forward order:
+///
+/// ```text
+///     Tangent Update                Transpose with Seed ds
+///     s += f(k, dx)                 cx += transpose(f(k, ·))(ds)
+///     k  = next(k)                  k   = next(k)
+/// ```
+///
+/// Each step passes `ds` through unchanged, so the transpose needs neither a stack of earlier values of `k` nor a bound
+/// on the number of iterations. A step such as `s = scale(k) * s + f(k, dx)` changes `ds`. Give such a loop an
+/// [iteration bound](Self::with_iteration_bound) to use the masked scan instead.
 ///
 /// The `T` parameter fixes the type universe of the loop in the payload itself. Consequently, one concrete
 /// [`WhileOperation<T>`](WhileOperation) has exactly one [`Operation<Type = T>`](Operation) contract even
@@ -547,9 +563,9 @@ impl<T: Type> WhileOperation<T> {
     /// applications. Every rule honors this truncation. For example, interpretation exits the loop once the bound is
     /// reached even while the condition still produces `true`, and the XLA backend lowering, for example, threads an
     /// iteration counter through the `stablehlo.while` state and conjoins `counter < bound` into the loop condition.
-    /// The bound also makes staged reverse mode differentiation possible, because it gives the linearization of the
-    /// loop a static residual stack length (refer to the bounded staged regime described on the documentation of
-    /// [`WhileOperation`]).
+    /// The bound also enables staged reverse mode differentiation through non-additive updates by giving the
+    /// linearization of the loop a static residual stack length. Refer to the bounded staged regime described
+    /// on [`WhileOperation`].
     ///
     /// # Errors
     ///
@@ -1846,85 +1862,157 @@ where
     }
 }
 
-impl<T: WhileType, V: Value<Type = T>, O: Operation<Type = T>> TransposableOperation<V, O> for WhileOperation<T>
+impl<
+    T: 'static + WhileType + DifferentiableType + CastType,
+    V: Value<Type = T>,
+    O: Operation<Type = T>
+        + OperationPayloadProjection
+        + From<WhileOperation<T>>
+        + From<CastOperation<T>>
+        + OperationProvider<T, GuardOperation<T>, Operation = O>
+        + ResidualZeroProvider<T, Operation = O>
+        + OperationProvider<T, AddOperation<T>, Operation = O>,
+> TransposableOperation<V, O> for WhileOperation<T>
 where
     TracingContext<V, O>: StagingContext<Type = T, Constant = V, Operation = O>,
 {
     fn transpose<D: TranspositionDriver<V, O>>(
         &self,
-        _context: &mut TranspositionContext<V, O>,
+        context: &mut TranspositionContext<V, O>,
         driver: &D,
         inputs: &[PartialValue<Tracer<TracingContext<V, O>>>],
-        _outputs: &[MaybeZero<Tracer<TracingContext<V, O>>>],
-        _accumulators: &[CotangentAccumulator],
+        outputs: &[MaybeZero<Tracer<TracingContext<V, O>>>],
+        accumulators: &[CotangentAccumulator],
     ) -> Result<(), DifferentiationError> {
-        // TODO(eaplatanios): Support transposition of unbounded while loops. In general, the reverse pass needs the
-        //  per-iteration primal information that the linear step reads, such as residuals or parts of the primal state.
-        //  The approaches below share a linear-loop transpose rule and differ in how they recover that information.
-        //  Initially require both regions to have no effects or deferred work, and reject reference state before
-        //  counting or replaying iterations.
-        //    1. Transposition rule for linear `while` loops. Recover the known and linear state from the input
-        //       knowledge. Validate that the predicate and known-state updates depend only on known values, as
-        //       `WhileOperation::split_by_closed_knownness` requires, and that the unknown state is linear. Split the
-        //       body into its known and linear steps, then transpose the linear step through
-        //       `TranspositionDriver::transpose_program`. Count the iterations `N` over the known state and emit a
-        //       reverse loop of `N` transposed steps, first rewriting a batched predicate into its masked form. This
-        //       covers direct `Program::transpose`, custom JVP rules, and pullbacks converted from pushforwards. An
-        //       invariant linear update such as `ẋ ← A ẋ` with fixed `A` needs no history or checkpoint budget and
-        //       takes O(N) time and O(1) storage with respect to `N`. Other loops need a state source through a small
-        //       internal interface. Handle cotangent accumulators, structural zeros, and predicates that vary over
-        //       manual mesh axes.
-        //    2. Checkpointing as a state source. After one known-state sweep to count `N`, stage a binomial schedule
-        //       such as Revolve for a budget of `c` checkpoint slots. This uses O(c) state-sized storage. The smallest
-        //       repetition level `r` satisfies `N <= binomial(c + r, c)`, so fixed `c` gives repetition growth as a
-        //       power of `N`. Logarithmic recomputation overhead requires the checkpoint budget to grow with `N`.
-        //       Counting first avoids an online scheduler at the cost of an extra sweep. An explicit budget could be a
-        //       `WhileOptions` and `WhileOperation` setting. Loops that require this source would keep the rejection
-        //       without a budget unless another state source is selected. The invariant case in (1) needs no budget.
-        //       Stage the scheduler with fixed-size checkpoint buffers, dynamic slot indices, and forward re-sweeps
-        //       interleaved with reverse steps. The transpose rule is a natural home for this interleaving, whose
-        //       batching, higher derivatives, and partial evaluation need their own validation. Equinox uses online
-        //       schedules based on Stumm/Walther and Wang/Moin, but its checkpointed loop does not support forward mode
-        //       differentiation.
-        //    3. Checkpointing for bounded loops. Reuse the state source for replay-safe bounded loops to trade O(bound)
-        //       residual storage for O(c) state-sized checkpoints and recomputation. Retain the existing residual-stack
-        //       path for loops with effects or deferred work and for unsupported checkpoint representations. Sharing
-        //       the checkpoint machinery does not replace every bounded reverse path.
-        //    4. Dynamically sized stacks for supporting backends. A tape with amortized constant-time append and access
-        //       can store the required per-iteration information during the original execution in O(N) time and storage
-        //       without replay. The capability must provide tape allocation, growth, access, and lifetime behavior.
-        //       Unbounded dynamic extents alone are insufficient. Current loop boundaries preserve nominal dimension
-        //       identities, so an array carry cannot simply grow along its leading axis. A tape handle needs a valid
-        //       invariant boundary type. Another option for pure loops is to count `N`, allocate an exact runtime-sized
-        //       tape, and replay once to fill it. That avoids growth but still requires backend support for the
-        //       allocation and accesses.
-        //  Opt-in naive replay could provide an initial implementation and a correctness reference for checkpoint
-        //  schedules. For a terminating loop in the replay-safe subset, reconstructing each required state from the
-        //  initial state takes O(N²) time and O(1) storage with respect to `N`.
-        //  Checkpointing references https://doi.org/10.1137/080742439 (Theorem 2.1) and
-        //  https://github.com/patrick-kidger/equinox/blob/main/equinox/internal/_loop/checkpointed.py
-
-        // This rule currently rejects every staged linear `while` that reaches it, including one with an iteration
-        // bound. The unbounded forward mode rule stages a fused loop that recomputes primal state forward but does
-        // not save the per-iteration information a general transpose needs. A linear program passed directly to
-        // `Program::transpose` can also contain a `while`. Recovering the missing information requires one of the
-        // mechanisms above. Unrestricted history does not fit a statically bounded allocation. Two existing paths avoid
-        // this rule. Eager domains execute concrete duals and record a straight-line pushforward during linearization.
-        // The bounded forward mode rule stages a masked tangent scan, whose transpose handles that form. JAX likewise
-        // rejects direct transposition of its `while` primitive.
-
-        // The loop is validated as every rule validates it before the unsupported transposition is reported.
+        // TODO(eaplatanios): Support non-additive linear state. Count the iterations and visit them in reverse.
+        //  Invariant coefficients need no history. Other coefficients need saved residuals, replay from checkpoints
+        //  (e.g., https://doi.org/10.1137/080742439), or a backend with dynamically sized storage. A batched predicate
+        //  also needs the active mask of each iteration.
+        let condition = driver.region(0)?;
+        let body = driver.region(1)?;
         let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
-        self.validate_application(&input_types, driver.region(0)?, driver.region(1)?)?;
-        Err(ProgramError::UnsupportedOperation {
-            message: format!(
-                "`{WHILE_OPERATION_NAME}` does not support transposition (reverse mode differentiation through staged \
-                 linear `{WHILE_OPERATION_NAME}` loops is not supported; eager differentiation executes concrete \
-                 duals, and the forward mode rule of loops built with `with_iteration_bound` stages a transposable \
-                 masked scan)",
-            ),
+        self.validate_application(&input_types, condition, body)?;
+        check_count!("output", outputs, inputs.len(), ProgramError);
+        check_count!("accumulator", accumulators, inputs.len(), DifferentiationError);
+        if condition.output_types()[0].is_batched_while_predicate() {
+            return Err(ProgramError::UnsupportedOperation {
+                message: "`while` transposition requires a scalar predicate".into(),
+            }
+            .into());
         }
-        .into())
+        if input_types.iter().any(Type::is_reference) {
+            return Err(ProgramError::UnsupportedOperation {
+                message: "`while` transposition does not support reference state".into(),
+            }
+            .into());
+        }
+        if !condition.effects().classes().is_empty() || !body.effects().classes().is_empty() {
+            return Err(ProgramError::UnsupportedOperation {
+                message: "`while` transposition would repeat loop effects, including ordered checks".into(),
+            }
+            .into());
+        }
+        if condition.effects().has_deferred_work() || body.effects().has_deferred_work() {
+            return Err(ProgramError::UnsupportedOperation {
+                message: "`while` transposition does not support deferred work".into(),
+            }
+            .into());
+        }
+
+        let sources = context
+            .dimension_sources()
+            .chain(inputs.iter().filter_map(PartialValue::as_known))
+            .chain(outputs.iter().filter_map(MaybeZero::as_value))
+            .cloned()
+            .collect::<Vec<_>>();
+
+        // A raw transpose has no preceding primal execution. Check even relationships involving a sum that the
+        // transpose will drop. An unknown input has no primal data here, but a value of exactly its type supplies
+        // the same extents. Materializing a zero fails if the required extent is absent from the transpose.
+        if let Some((guard, members)) =
+            GuardOperation::for_entry(WHILE_OPERATION_NAME, &body.input_types(), &input_types)?
+        {
+            let mut values = Vec::with_capacity(members.len());
+            for &index in &members {
+                let r#type = &input_types[index];
+                let witness =
+                    inputs[index].as_known().or_else(|| sources.iter().find(|value| value.r#type().as_ref() == r#type));
+                values.push(match witness {
+                    Some(value) => value.clone(),
+                    None => O::materialize_zero_from_residual_sources(
+                        &**context,
+                        MaybeZero::Zero(r#type.clone()),
+                        sources.iter(),
+                    )?,
+                });
+            }
+            let member_types = members.iter().map(|&index| &input_types[index]).collect::<Vec<_>>();
+            context.bind(O::provide(guard, &member_types)?, Vec::new(), &values)?;
+        }
+
+        let mut contributions = Vec::new();
+        if let Some(transpose) = WhileTranspose::new(driver, condition, body, inputs, outputs, accumulators)? {
+            // A forwarded seed stays constant for the entire loop. Zeros that initialize sums are constants
+            // independent of all tangents, so they can be created with the input cotangent's manual variation.
+            let mut initial = Vec::new();
+            for &index in &transpose.seeds {
+                initial.push(O::materialize_zero_from_residual_sources(
+                    &**context,
+                    outputs[index].clone(),
+                    sources.iter(),
+                )?);
+            }
+
+            initial.extend(transpose.known.iter().map(|&index| inputs[index].as_known().unwrap().clone()));
+
+            let offset = initial.len();
+            for &index in &transpose.destinations {
+                initial.push(O::materialize_zero_from_residual_sources(
+                    &**context,
+                    MaybeZero::Zero(input_types[index].cotangent()?),
+                    sources.iter(),
+                )?);
+            }
+
+            let regions = transpose.regions(&body.input_types())?;
+            let result = context.stage_operation(O::from(*self), AttachedRegions::Callees(&regions), &initial)?;
+            check_count!("output", result, initial.len(), ProgramError);
+            contributions.extend(transpose.destinations.into_iter().zip(result.into_iter().skip(offset)));
+        }
+
+        // Include the final seed of an invariant input once, even if no iteration ran. Forward the original atom
+        // for each changing sum so that an enclosing additive loop can prove the same identity.
+        contributions.extend(outputs.iter().enumerate().filter_map(|(index, seed)| {
+            seed.as_value().filter(|_| accumulators[index].is_needed()).map(|value| (index, value.clone()))
+        }));
+
+        for (index, mut value) in contributions {
+            let expected = input_types[index].cotangent()?;
+            let actual = value.r#type().into_owned();
+            if !expected.is_interchangeable_with(&actual) {
+                // Loop outputs can drop placement or specialize an input extent. Restore the input representation
+                // with a witness for each identity that the narrower result no longer carries.
+                let mut witnesses = vec![value];
+                for (_, identity) in expected.identities() {
+                    if !witnesses.iter().any(|witness| witness.r#type().identities().any(|(_, id)| id == identity))
+                        && let Some(source) = sources.iter().find(|source| {
+                            !source.r#type().is_reference()
+                                && source.r#type().identities().any(|(_, id)| id == identity)
+                        })
+                    {
+                        witnesses.push(source.clone());
+                    }
+                }
+
+                let types = witnesses.iter().map(|value| value.r#type().into_owned()).collect();
+                value =
+                    context.bind(O::from(CastOperation::checked(expected, types)?), Vec::new(), &witnesses)?.remove(0);
+            }
+
+            accumulators[index].accumulate(context, MaybeZero::Value(value))?;
+        }
+
+        Ok(())
     }
 }
 
@@ -2504,10 +2592,8 @@ where
     ///     tangents, because no residual stack, mask, or doubled tangent state would ever be read.
     ///   - A loop without a semantic [`iteration_bound`](WhileOperation::with_iteration_bound) has no statically shaped
     ///     residual stack, so it stages one fused loop over `[primal_state..., tangent_state...]` whose continuation
-    ///     decision reads the primal half (refer to [`Self::bind_fused`]). This loop supports forward mode
-    ///     differentiation without an iteration bound, but it cannot be transposed for reverse mode differentiation.
-    ///     Reverse mode through a staged unbounded loop reports the transposition error, as JAX's `jax.lax.while_loop`
-    ///     does.
+    ///     decision reads the primal half (refer to [`Self::bind_fused`]). The transpose can recompute the primal state
+    ///     in forward order for the additive updates described on [`WhileOperation`].
     ///   - A bounded loop with a batched (per-item) predicate is first rewritten into its scalar-predicate masked form
     ///     over the same state, whose forward mode is this same rule.
     ///   - A bounded loop with a scalar predicate stages the reverse-capable hybrid of an augmented primal `while`
@@ -3365,6 +3451,243 @@ where
     }
 }
 
+/// The three pure computations needed by an additive transpose. The loop state is the constant `seeds`, the `known`
+/// primal values read by the condition or a contribution, and the sums for `destinations`. Each list holds indices in
+/// the original loop state.
+struct WhileTranspose<V: Value, O: Operation<Type = V::Type>> {
+    /// Indices of the additive state elements whose output cotangents seed every iteration of the transpose.
+    seeds: Vec<usize>,
+
+    /// Indices of the primal state elements needed to evaluate the predicate, compute contributions or update
+    /// the retained primal state.
+    known: Vec<usize>,
+
+    /// Indices of the invariant linear inputs whose cotangents accumulate contributions from each iteration.
+    destinations: Vec<usize>,
+
+    /// Original loop condition restricted to the primal state in `known`.
+    condition: Program<V, O, Vec<V>, Vec<V>>,
+
+    /// Original loop body restricted to advancing the primal state in `known` by one iteration.
+    body: Program<V, O, Vec<V>, Vec<V>>,
+
+    /// Transposed body that computes one contribution per input in `destinations`, in order, from the seeds
+    /// and the primal values selected by `step_inputs` at the start of the iteration.
+    step: Program<V, O, Vec<V>, Vec<V>>,
+
+    /// Positions in `known` of the primal inputs of `step`, after its seeds.
+    step_inputs: Vec<usize>,
+}
+
+impl<
+    T: 'static + WhileType + DifferentiableType,
+    V: Value<Type = T>,
+    O: Operation<Type = T> + OperationPayloadProjection + OperationProvider<T, AddOperation<T>, Operation = O>,
+> WhileTranspose<V, O>
+{
+    /// Returns `None` when every live seed just passes through to the initial state.
+    fn new<D: TranspositionDriver<V, O>, W: Value<Type = T>>(
+        driver: &D,
+        condition: RegionRef<'_, V, O>,
+        body: RegionRef<'_, V, O>,
+        inputs: &[PartialValue<W>],
+        outputs: &[MaybeZero<W>],
+        accumulators: &[CotangentAccumulator],
+    ) -> Result<Option<Self>, DifferentiationError> {
+        // A sum can start at a known zero and become linear after one step. Close dependence over the feedback
+        // edges before checking the predicate, including for direct transposition without partial evaluation.
+        let condition = condition.to_program();
+        let primal = body.to_program();
+        let count = inputs.len();
+        let mut linear = inputs.iter().map(PartialValue::is_unknown).collect::<Vec<_>>();
+        let selected = loop {
+            let selected = (0..count).filter(|&index| linear[index]).collect::<Vec<_>>();
+            let dependent = primal.output_dependence(&selected)?;
+            let mut changed = false;
+            for (state, dependent) in linear.iter_mut().zip(dependent) {
+                if dependent && !*state {
+                    *state = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break selected;
+            }
+        };
+
+        if condition.output_dependence(&selected)?[0] {
+            return Err(ProgramError::UnsupportedOperation {
+                message: "`while` transposition requires a predicate independent of linear state".into(),
+            }
+            .into());
+        }
+
+        // Close cotangent activity separately, backwards. For (a + x, b + a), a seed of b alone activates a on the
+        // preceding iteration. Leave invariant inputs unseeded so their step returns only the increment.
+        let invariant = loop_carry_passthrough_mask(body, 0..count);
+        let mut unseeded = (0..count)
+            .map(|index| !linear[index] || invariant[index] || outputs[index].is_zero())
+            .collect::<Vec<_>>();
+        let transposed = loop {
+            let step = driver.transpose_program_with_zero_seeds(body, &selected, &[], &unseeded, &[])?;
+            let mut changed = false;
+            for (&index, &slot) in selected.iter().zip(step.cotangents()) {
+                if !invariant[index] && unseeded[index] && slot == TransposedProgramCotangent::Output {
+                    unseeded[index] = false;
+                    changed = true;
+                }
+            }
+
+            if !changed {
+                break step;
+            }
+        };
+
+        let seeds = (0..count).filter(|&index| !unseeded[index]).collect::<Vec<_>>();
+        let known = (0..count).filter(|&index| !linear[index]).collect::<Vec<_>>();
+        let step = transposed.program();
+        check_count!("input", step.input_ids(), seeds.len() + known.len(), ProgramError);
+
+        let mut contributions = Vec::new();
+        let mut destinations = Vec::new();
+        let mut forwarded = HashMap::new();
+        let mut position = 0;
+        for (&index, &slot) in selected.iter().zip(transposed.cotangents()) {
+            let returned = slot == TransposedProgramCotangent::Output;
+            if invariant[index] {
+                if returned && accumulators[index].is_needed() {
+                    contributions.push(step.output_ids()[position]);
+                    destinations.push(index);
+                }
+            } else if let Ok(seed) = seeds.binary_search(&index)
+                && (!returned
+                    || while_forwarded_input(step.entry_region_ref(), position, &mut forwarded)? != Some(seed))
+            {
+                let mut message = format!(
+                    "`while` transposition requires additive linear state, but state {index} changes its cotangent",
+                );
+
+                if Self::is_masked_sum(&primal, index)? {
+                    message.push_str(". Move the mask inside the sum, as in `t + select(mask, f, 0)`");
+                }
+
+                return Err(ProgramError::UnsupportedOperation { message }.into());
+            }
+
+            position += usize::from(returned);
+        }
+
+        if destinations.is_empty() {
+            return Ok(None);
+        }
+
+        // Filter by actual uses, including the inputs that establish identities in constant types. A primal sum needed
+        // only to compute a final seed must not cause its entire update to run again in the transpose.
+        let step_inputs = step.input_ids().to_vec();
+        let (step, used) =
+            Arc::unwrap_or_clone(transposed.into_program()).into_filtered(&step_inputs, &contributions, &[])?;
+        let seed_count = used.partition_point(|&index| index < seeds.len());
+        let mut required = vec![false; count];
+        let step_known = used[seed_count..].iter().map(|&index| known[index - seeds.len()]).collect::<Vec<_>>();
+        for &index in &step_known {
+            required[index] = true;
+        }
+
+        let seeds = used[..seed_count].iter().map(|&index| seeds[index]).collect::<Vec<_>>();
+        let (_, condition_inputs) =
+            condition.clone().into_filtered(condition.input_ids(), condition.output_ids(), &[])?;
+        for index in condition_inputs {
+            required[index] = true;
+        }
+
+        // A retained counter can in turn read other state in its update. Each pass either adds an input or produces
+        // the projected body with exactly the required state.
+        let (body, retained) = loop {
+            let retained = (0..count).filter(|&index| required[index]).collect::<Vec<_>>();
+            if retained.iter().any(|&index| linear[index]) {
+                return Err(ProgramError::UnsupportedOperation {
+                    message: "`while` transposition cannot replay known state that reads a linear input".into(),
+                }
+                .into());
+            }
+
+            let next = retained.iter().map(|&index| primal.output_ids()[index]).collect::<Vec<_>>();
+            let keep = retained.iter().map(|&index| primal.input_ids()[index]).collect::<Vec<_>>();
+            let (body, used) = primal.clone().into_filtered(primal.input_ids(), &next, &keep)?;
+            if used == retained {
+                break (body, retained);
+            }
+
+            for index in used {
+                required[index] = true;
+            }
+        };
+
+        let condition = condition.with_boundary(&retained, &[0])?;
+        let step_inputs = step_known.iter().map(|index| retained.binary_search(index).unwrap()).collect();
+        Ok(Some(Self { seeds, known: retained, destinations, condition, body, step, step_inputs }))
+    }
+
+    /// Recognizes `select(mask, t + f, t)` for the diagnostic. An overwrite, a scaled recurrence or a sum on the other
+    /// branch would require a different expression.
+    fn is_masked_sum(body: &Program<V, O, Vec<V>, Vec<V>>, index: usize) -> Result<bool, ProgramError> {
+        let producers = body.instruction_by_output();
+        let producer = |atom: AtomId| producers[atom.index()].map(|position| &body.instructions()[position]);
+        let state = body.input_ids()[index];
+        let Some(select) = producer(body.output_ids()[index]) else { return Ok(false) };
+        let [_, on_true, on_false] = select.inputs() else { return Ok(false) };
+        if *on_false != state || select.operation().projected_payload::<SelectOperation<ArrayType>>().is_none() {
+            return Ok(false);
+        }
+
+        let Some(sum) = producer(*on_true) else { return Ok(false) };
+        let [left, right] = sum.inputs() else { return Ok(false) };
+        if (*left != state && *right != state)
+            || sum.operation().projected_payload::<AddOperation<ArrayType>>().is_none()
+        {
+            return Ok(false);
+        }
+
+        let term = if *left == state { *right } else { *left };
+        Ok(!body.live_sets_for_atoms(&[term])?.atoms()[state.index()])
+    }
+
+    /// Compose one iteration of the transpose from the two projections of the original regions and the step returned
+    /// by the driver. Keep their original declarations so a static caller can still refine a symbolic state, and splice
+    /// each projection separately to keep its locally defined identities fresh.
+    fn regions(&self, types: &[T]) -> Result<[Arc<Program<V, O, Vec<V>, Vec<V>>>; 2], DifferentiationError> {
+        let mut condition = ProgramBuilder::<V, O>::new();
+        let mut body = ProgramBuilder::<V, O>::new();
+        let mut state_types =
+            self.seeds.iter().map(|&index| types[index].cotangent()).collect::<Result<Vec<_>, _>>()?;
+        let start = state_types.len();
+        state_types.extend(self.known.iter().map(|&index| types[index].clone()));
+        let end = state_types.len();
+        for &index in &self.destinations {
+            state_types.push(types[index].cotangent()?);
+        }
+
+        let condition_inputs = state_types.iter().map(|r#type| condition.add_input(r#type.clone())).collect::<Vec<_>>();
+        let predicate = condition.splice_program(&self.condition, &condition_inputs[start..end])?;
+        let condition = condition.build(predicate, vec![Placeholder; state_types.len()], vec![Placeholder])?;
+
+        let state = state_types.iter().map(|r#type| body.add_input(r#type.clone())).collect::<Vec<_>>();
+        let mut next = state[..start].to_vec();
+        next.extend(body.splice_program(&self.body, &state[start..end])?);
+        let mut step_inputs = state[..start].to_vec();
+        step_inputs.extend(self.step_inputs.iter().map(|&index| state[start + index]));
+        let updates = body.splice_program(&self.step, &step_inputs)?;
+        for (index, update) in (end..state.len()).zip(updates) {
+            let r#type = &state_types[index];
+            let add = O::provide(AddOperation::<T>::new(), &[r#type, r#type])?;
+            next.push(body.add_instruction(add, Vec::new(), vec![state[index], update], None)?[0]);
+        }
+
+        let body = body.build(next, vec![Placeholder; state.len()], vec![Placeholder; state.len()])?;
+        Ok([Arc::new(condition), Arc::new(body)])
+    }
+}
+
 impl<C: Context> PartialEvaluationContext<C> {
     /// Rebuilds one partially evaluated region of a `while` loop (i.e., the condition or the body) over the full state
     /// signature of the loop, for the loop-invariant fold of the [`PartiallyEvaluatableOperation`] implementation for
@@ -3508,6 +3831,53 @@ fn bounded_while_scalar_type(data_type: DataType, predicate_type: &ArrayType) ->
     scalar_type.with_sharding(scalar_sharding).map_err(|error| TypeError::invalid(error.to_string()))
 }
 
+/// Traces an output of the transposed body back to an unchanged input. A condition gives a forwarded seed a new atom,
+/// but both branches must return the same input. Cache shared branch queries by region and output position. Other
+/// instructions, including a select around an addition, end the proof.
+fn while_forwarded_input<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadProjection>(
+    region: RegionRef<'_, V, O>,
+    output: usize,
+    cache: &mut HashMap<(RegionId, usize), Option<usize>>,
+) -> Result<Option<usize>, ProgramError> {
+    let key = (region.id(), output);
+    if let Some(&input) = cache.get(&key) {
+        return Ok(input);
+    }
+
+    let mut atom = region.output_ids()[output];
+    for instruction in region.instructions().iter().rev() {
+        let Some(position) = instruction.outputs().iter().position(|&result| result == atom) else {
+            continue;
+        };
+
+        let operation = instruction.operation();
+        if operation.projected_payload::<ConditionOperation<V::Type>>().is_none()
+            && operation.projected_payload::<ConditionOperation<ArrayType>>().is_none()
+        {
+            break;
+        }
+
+        let [on_true, on_false] = instruction.regions() else {
+            return Err(ProgramError::MalformedProgram("`condition` requires two branches".into()));
+        };
+
+        let Some(input) = while_forwarded_input(region.with_id(*on_true)?, position, cache)? else {
+            break;
+        };
+
+        if while_forwarded_input(region.with_id(*on_false)?, position, cache)? != Some(input) {
+            break;
+        }
+
+        // The predicate precedes the branch inputs.
+        atom = instruction.inputs()[input + 1];
+    }
+
+    let input = region.input_ids().iter().position(|&input| input == atom);
+    cache.insert(key, input);
+    Ok(input)
+}
+
 /// Deserializes an optional loop iteration bound while enforcing [`WhileOperation::with_iteration_bound`] invariants.
 fn deserialize_iteration_bound<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<usize>, D::Error> {
     let iteration_bound = Option::<usize>::deserialize(deserializer)?;
@@ -3541,6 +3911,7 @@ mod tests {
     };
     use crate::macros::{check_gradient, check_operation_batching};
     use crate::operations::arithmetic::{AddOperation, DivOperation, MulOperation, NegOperation, SubOperation};
+    use crate::operations::assertions::Assert;
     use crate::operations::collectives::parallel_reduce::ParallelReduceOperation;
     use crate::operations::collectives::parallel_vary::ParallelVaryOperation;
     use crate::operations::comparisons::{COMPARE_OPERATION_NAME, Compare, CompareOperation, ComparisonDirection};
@@ -3552,12 +3923,14 @@ mod tests {
     use crate::operations::constants::one_like::OneLikeOperation;
     use crate::operations::constants::zero::{Zero, ZeroOperation};
     use crate::operations::constants::zero_like::ZeroLikeOperation;
+    use crate::operations::control_flow::condition::Condition;
     use crate::operations::control_flow::tests::{
         CountingBatchingDriver, DischargeCapture, DischargeCaptureOperation, TestIrOperation, TestIrValue,
         TestRegionLiveness, array, dimension,
     };
     use crate::operations::debugging::{PRINT_OPERATION_NAME, PrintOperation};
     use crate::operations::dimensions::dimension_from_scalar::DimensionFromScalarOperation;
+    use crate::operations::extrema::Maximum;
     use crate::operations::logical::{AndOperation, OrOperation};
     use crate::operations::manipulation::broadcasting::{Broadcast, BroadcastOperation, DynamicBroadcastOperation};
     use crate::operations::manipulation::reshaping::DynamicReshapeOperation;
@@ -4314,14 +4687,11 @@ mod tests {
         )))
     }
 
-    /// Returns the error of the `while` transposition rule, which every staged linear `while` loop reports.
-    fn while_transposition_error() -> ProgramError {
+    /// Error when the body changes the cotangent of the linear state at `index`.
+    fn non_additive_state_error(index: usize) -> ProgramError {
         ProgramError::UnsupportedOperation {
             message: format!(
-                "`{WHILE_OPERATION_NAME}` does not support transposition (reverse mode differentiation through staged \
-                 linear `{WHILE_OPERATION_NAME}` loops is not supported; eager differentiation executes concrete \
-                 duals, and the forward mode rule of loops built with `with_iteration_bound` stages a transposable \
-                 masked scan)",
+                "`while` transposition requires additive linear state, but state {index} changes its cotangent",
             ),
         }
     }
@@ -11118,6 +11488,16 @@ mod tests {
         assert!(condition.effects().has_deferred_work());
         let (operation, mut regions) = stepping_counter_while_operation(false);
         regions[0] = condition;
+
+        // A direct transpose would also replay the deferred work in the condition.
+        let program = while_program(operation, &regions, vec![ArrayType::scalar(DataType::F64); 3]);
+        assert_eq!(
+            program.transpose_with_respect_to(&[2], &[]).map(|_| ()),
+            Err(DifferentiationError::from(ProgramError::UnsupportedOperation {
+                message: "`while` transposition does not support deferred work".to_owned(),
+            })),
+        );
+
         assert_eq!(
             batch(
                 |(counter, step, scale, scale_tangent)| {
@@ -15168,8 +15548,13 @@ mod tests {
             Ok(vec![Array::vector(vec![32.0, 4.0, 1.0]).unwrap()]),
         );
 
-        // The tangent program keeps the unbounded fused loop, which has no transposition.
-        assert_eq!(linearization.pullback().map(|_| ()), Err(DifferentiationError::from(while_transposition_error())));
+        // Each item stops separately. A single forward accumulation would continue past individual stopping times.
+        assert_eq!(
+            linearization.pullback().map(|_| ()),
+            Err(DifferentiationError::from(ProgramError::UnsupportedOperation {
+                message: "`while` transposition requires a scalar predicate".to_owned(),
+            })),
+        );
     }
 
     #[test]
@@ -16212,10 +16597,147 @@ mod tests {
 
     #[test]
     fn test_while_transposition() {
-        // A staged unbounded loop has no transposable form. Its tangent program keeps the fused loop, which recomputes
-        // primal state forward through the iterations, so transposing that program, or any other linear `while`,
-        // reports the error of the `while` transposition rule.
-        let error = DifferentiationError::from(while_transposition_error());
+        // The two sums start at known zeros. The transpose needs only the counter, the two seeds and the
+        // accumulating cotangent of `x`. The output `x` contributes its seed once, even for an empty loop.
+        let scalar = ArrayType::scalar(DataType::F64);
+        let (_, program) = TestTracingContext::trace(
+            |(count, x): (TestStagedTracer, TestStagedTracer)| {
+                let zero = x.context().lift(Array::scalar(0.0)?)?;
+                let (_, x, weighted, sum) = r#while(
+                    |(count, _, _, _)| count.greater_than(&count.context().lift(Array::scalar(0.0)?)?),
+                    |(count, x, weighted, sum)| {
+                        let one = count.context().lift(Array::scalar(1.0)?)?;
+                        let weighted = weighted + count.clone() * x.clone();
+                        Ok((count - one, x.clone(), weighted, sum + x))
+                    },
+                    (count, x, zero.clone(), zero),
+                    WhileOptions::new().with_iteration_bound(2)?,
+                )?;
+                Ok((x, weighted, sum))
+            },
+            (scalar.clone(), scalar),
+        )
+        .unwrap();
+        let transposed = program.to_flat_program().transpose_with_respect_to(&[1], &[]).unwrap();
+        assert_eq!(
+            transposed.to_string(),
+            indoc! {"
+                lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[] .
+                let %4:f64[] = const 0.0
+                    %5:f64[] = zero [type=f64[]]
+                    %6:f64[], %7:f64[], %8:f64[], %9:f64[] = while [iteration_bound=2] %1 %2 %3 %5 [
+                        condition={
+                            lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[] .
+                            let %4:f64[] = const 0.0
+                                %5:bool[] = compare [direction=GreaterThan] %2 %4
+                            in (%5)
+                        },
+                        body={
+                            lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[] .
+                            let %4:f64[] = const 1.0
+                                %5:f64[] = sub %2 %4
+                                %6:f64[] = mul %2 %0
+                                %7:f64[] = add %1 %6
+                                %8:f64[] = add %3 %7
+                            in (%0, %1, %5, %8)
+                        },
+                    ]
+                    %10:f64[] = add %9 %0
+                in (%10)"},
+        );
+
+        for count in [0, 1, 4] {
+            let inputs = [2.0, 3.0, 5.0, count as f64].map(|value| Array::scalar(value).unwrap());
+            let expected = (0..count.min(2)).fold(2.0, |sum, index| sum + 3.0 * (count - index) as f64 + 5.0);
+            assert_eq!(transposed.interpret(inputs.into()), Ok(vec![Array::scalar(expected).unwrap()]));
+        }
+    }
+
+    #[test]
+    fn test_while_transposition_of_nested_conditional_sums() {
+        // In iteration `i` the inner loop adds `x` for `j = i, ..., 2`. The outer maximum depends on `x` but has
+        // no final cotangent. It must neither prevent transposition nor contribute to the gradient.
+        let scalar = ArrayType::scalar(DataType::F64);
+        let (_, program) = TestTracingContext::trace(
+            |(count, x): (TestStagedTracer, TestStagedTracer)| {
+                let zero = x.context().lift(Array::scalar(0.0)?)?;
+                let (_, _, sum, _) = r#while(
+                    |(i, _, _, _)| i.greater_than(&i.context().lift(Array::scalar(0.0)?)?),
+                    |(i, x, sum, maximum)| {
+                        let one = i.context().lift(Array::scalar(1.0)?)?;
+                        let (_, _, sum) = r#while(
+                            |(j, _, _)| j.greater_than(&j.context().lift(Array::scalar(0.0)?)?),
+                            |(j, x, sum)| {
+                                let one = j.context().lift(Array::scalar(1.0)?)?;
+                                let include = j.greater_than(&one)?;
+                                let sum =
+                                    include.condition(|(sum, x)| Ok(sum + x), |(sum, _)| Ok(sum), (sum, x.clone()))?;
+                                Ok((j - one, x, sum))
+                            },
+                            (i.clone(), x.clone(), sum),
+                            WhileOptions::new(),
+                        )?;
+                        Ok((i - one, x.clone(), sum, maximum.maximum(&x)?))
+                    },
+                    (count, x, zero.clone(), zero),
+                    WhileOptions::new(),
+                )?;
+                Ok(sum)
+            },
+            (scalar.clone(), scalar.clone()),
+        )
+        .unwrap();
+
+        let linearization = program.to_flat_program().linearize_with_respect_to(&[1]).unwrap();
+        let pullback = linearization.pullback().unwrap();
+        let (_, derivatives) = TestTracingContext::trace(
+            |(count, x): (TestStagedTracer, TestStagedTracer)| {
+                let first = x.context().lift(Array::scalar(2.0)?)?;
+                let second = x.context().lift(Array::scalar(-3.0)?)?;
+                let function = |x: LinearizationTracer<TestTracingContext>, count| {
+                    program.interpret_in_context(&x.domain(), (count, x))
+                };
+                let (value, pullback) = differentiate_at(x.clone()).with_captures(count.clone()).vjp(function)?;
+                let gradient = differentiate_at(x).with_captures(count).gradient(function)?;
+                Ok((value, gradient, pullback.apply_materialized(first)?, pullback.apply_materialized(second)?))
+            },
+            (scalar.clone(), scalar),
+        )
+        .unwrap();
+
+        let x = Array::scalar(7.0).unwrap();
+        for count in [0, 1, 4] {
+            let additions = (1..=count).flat_map(|i| 2..=i).count() as f64;
+            let count = Array::scalar(count as f64).unwrap();
+            // Replace the primal output with its cotangent and keep the residuals.
+            let mut inputs = linearization.primal().interpret(vec![count.clone(), x.clone()]).unwrap();
+            inputs[0] = Array::scalar(1.0).unwrap();
+            let expected = Array::scalar(additions).unwrap();
+            assert_eq!(pullback.program().interpret(inputs), Ok(vec![expected.clone()]));
+            assert_eq!(
+                derivatives.interpret((count, x.clone())),
+                Ok((
+                    Array::scalar(7.0 * additions).unwrap(),
+                    expected,
+                    Array::scalar(2.0 * additions).unwrap(),
+                    Array::scalar(-3.0 * additions).unwrap(),
+                )),
+            );
+        }
+
+        check_gradient!(
+            |x, count| program.interpret_in_context(&x.domain(), (count, x)),
+            at = x,
+            with = Array::scalar(4.0).unwrap(),
+            step = 1e-4,
+            tolerance = 1e-6,
+        );
+    }
+
+    #[test]
+    fn test_while_transposition_rejects_non_additive_state() {
+        // Squaring in the primal scales the tangent of state 0, which is state 1 in the fused loop.
+        let error = DifferentiationError::from(non_additive_state_error(1));
         let (operation, regions) = squaring_while_operation(16.0, None);
         let linearization =
             while_program(operation, &regions, vec![ArrayType::scalar(DataType::F64)]).linearize().unwrap();
@@ -16228,11 +16750,123 @@ mod tests {
     }
 
     #[test]
+    fn test_while_transposition_of_masked_sums() {
+        // Selecting the increment leaves the cotangent of the sum unchanged. Selecting the entire update
+        // obscures this identity. Only a masked addition admits the suggested rewrite.
+        let scalar = ArrayType::scalar(DataType::F64);
+        let (_, program) = TestTracingContext::trace(
+            |(count, x): (TestStagedTracer, TestStagedTracer)| {
+                let zero = x.context().lift(Array::scalar(0.0)?)?;
+                let (_, _, sum, masked, overwritten) = r#while(
+                    |(i, _, _, _, _)| i.greater_than(&i.context().lift(Array::scalar(0.0)?)?),
+                    |(i, x, sum, masked, overwritten)| {
+                        let zero = i.context().lift(Array::scalar(0.0)?)?;
+                        let one = i.context().lift(Array::scalar(1.0)?)?;
+                        let mask = i.greater_than(&one)?;
+                        let sum = sum + Select::select(&mask, &x, &zero)?;
+                        let masked = Select::select(&mask, &(masked.clone() + x.clone()), &masked)?;
+                        let overwritten = Select::select(&mask, &x, &overwritten)?;
+                        Ok((i - one, x, sum, masked, overwritten))
+                    },
+                    (count, x, zero.clone(), zero.clone(), zero),
+                    WhileOptions::new(),
+                )?;
+                Ok((sum, masked, overwritten))
+            },
+            (scalar.clone(), scalar),
+        )
+        .unwrap();
+
+        let program = program.to_flat_program();
+        let sum = program.clone().with_outputs(&[0]).unwrap().transpose_with_respect_to(&[1], &[]).unwrap();
+        assert_eq!(
+            sum.interpret(vec![Array::scalar(2.0).unwrap(), Array::scalar(4.0).unwrap()]),
+            Ok(vec![Array::scalar(6.0).unwrap()]),
+        );
+        assert_eq!(
+            program.clone().with_outputs(&[1]).unwrap().transpose_with_respect_to(&[1], &[]).map(|_| ()),
+            Err(DifferentiationError::from(ProgramError::UnsupportedOperation {
+                message: "`while` transposition requires additive linear state, but state 3 changes its cotangent. \
+                          Move the mask inside the sum, as in `t + select(mask, f, 0)`"
+                    .to_owned(),
+            })),
+        );
+        assert_eq!(
+            program.with_outputs(&[2]).unwrap().transpose_with_respect_to(&[1], &[]).map(|_| ()),
+            Err(DifferentiationError::from(non_additive_state_error(4))),
+        );
+    }
+
+    #[test]
+    fn test_while_transposition_rejects_effects() {
+        // Recomputing the counter would repeat the ordered check even though the loop only adds to the sum.
+        let scalar = ArrayType::scalar(DataType::F64);
+        let (_, program) = TestTracingContext::trace(
+            |state: (TestStagedTracer, TestStagedTracer, TestStagedTracer)| {
+                r#while(
+                    |(i, _, _)| i.greater_than(&i.context().lift(Array::scalar(0.0)?)?),
+                    |(i, x, sum)| {
+                        let one = i.context().lift(Array::scalar(1.0)?)?;
+                        i.greater_than_or_equal(&one)?.assert("counter must reach zero", &[])?;
+                        Ok((i - one, x.clone(), sum + x))
+                    },
+                    state,
+                    WhileOptions::new(),
+                )
+            },
+            (scalar.clone(), scalar.clone(), scalar),
+        )
+        .unwrap();
+        assert_eq!(
+            program.to_flat_program().transpose_with_respect_to(&[1, 2], &[]).map(|_| ()),
+            Err(DifferentiationError::from(ProgramError::UnsupportedOperation {
+                message: "`while` transposition would repeat loop effects, including ordered checks".to_owned(),
+            })),
+        );
+    }
+
+    #[test]
+    fn test_while_transposition_checks_indirect_dependence() {
+        // The predicate depends on the step size only after an iteration changes the counter.
+        let scalar = ArrayType::scalar(DataType::F64);
+        let (operation, regions) = stepping_counter_while_operation(false);
+        let linear = while_program(operation, &regions, vec![scalar.clone(); 3]);
+        assert_eq!(
+            linear.transpose_with_respect_to(&[1], &[]).map(|_| ()),
+            Err(DifferentiationError::from(ProgramError::UnsupportedOperation {
+                message: "`while` transposition requires a predicate independent of linear state".to_owned(),
+            })),
+        );
+
+        // Only `b` has a final seed, but that seed activates `a` one step back. Checking just `b` would accept
+        // the recurrence and lose the `n * (n - 1) / 2` contributions to the cotangent of `x`.
+        let (_, program) = TestTracingContext::trace(
+            |(count, x): (TestStagedTracer, TestStagedTracer)| {
+                let zero = x.context().lift(Array::scalar(0.0)?)?;
+                let (_, _, _, b) = r#while(
+                    |(count, _, _, _)| count.greater_than(&count.context().lift(Array::scalar(0.0)?)?),
+                    |(count, x, a, b)| {
+                        let one = count.context().lift(Array::scalar(1.0)?)?;
+                        Ok((count - one, x.clone(), a.clone() + x, b + a))
+                    },
+                    (count, x, zero.clone(), zero),
+                    WhileOptions::new(),
+                )?;
+                Ok(b)
+            },
+            (scalar.clone(), scalar),
+        )
+        .unwrap();
+        let linear = program.to_flat_program();
+        assert_eq!(
+            linear.transpose_with_respect_to(&[1], &[]).map(|_| ()),
+            Err(DifferentiationError::from(non_additive_state_error(2))),
+        );
+    }
+
+    #[test]
     fn test_while_transposition_reports_the_error_through_staged_reverse_mode() {
-        // Reverse mode through a staged unbounded loop linearizes (through the fused rule and the closed-knownness
-        // split) but has no transposable tangent loop, because the fused loop stores no per-iteration residuals.
-        // Transposition is late-bound, so the error surfaces on the pullback's first application rather than from
-        // `vjp` itself.
+        // Transposition is late-bound, so the error surfaces when the pullback first runs.
         let (while_operation, while_regions) = squaring_while_operation(16.0, None);
         let scalar = ArrayType::scalar(DataType::F64);
         let traced = TestTracingContext::trace(
@@ -16244,7 +16878,73 @@ mod tests {
             },
             (scalar.clone(), scalar),
         );
-        assert_eq!(traced.map(|_| ()), Err(while_transposition_error()));
+        assert_eq!(traced.map(|_| ()), Err(non_additive_state_error(1)));
+    }
+
+    #[test]
+    fn test_while_transposition_preserves_dynamic_extents_and_manual_variation() {
+        // Each device adds its own vector a different number of times. Only the seed of the sum supplies the runtime
+        // extent for the zero that starts the cotangent of the vector.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let counter_type = ArrayType::scalar(DataType::I64)
+            .with_sharding(Sharding::replicated(mesh.clone(), 0).with_varying_manual_axes(["m"]).unwrap())
+            .unwrap();
+        let sharding = Sharding::replicated(mesh.clone(), 1).with_varying_manual_axes(["m"]).unwrap();
+        let n = DimensionVariable::new("n", DimensionBounds::positive(Some(8)).unwrap());
+        let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(n)]))
+            .with_sharding(sharding.clone())
+            .unwrap();
+        let (_, program) = TestIrTracingContext::trace_with_named_axes(
+            |inputs: Vec<TestIrStagedTracer>| {
+                let (_, _, sum) = r#while(
+                    |(counter, _, _)| {
+                        let zero = Array::from_elements(counter_type.clone(), &[0i64]).unwrap();
+                        counter.greater_than(&StagingContext::constant(counter.context(), array(zero)))
+                    },
+                    |(counter, x, sum)| {
+                        let one = Array::from_elements(counter_type.clone(), &[1i64]).unwrap();
+                        let one = StagingContext::constant(counter.context(), array(one));
+                        Ok((counter - one, x.clone(), sum + x))
+                    },
+                    (inputs[0].clone(), inputs[1].clone(), inputs[2].clone()),
+                    WhileOptions::new(),
+                )?;
+                Ok(vec![sum])
+            },
+            vec![ArrayIrType::Array(counter_type.clone()), vector_type.clone().into(), vector_type.clone().into()],
+            vec![("m".to_string(), NamedAxis::Mesh { axis: 0, size: 2, mesh, checks_manual_variation: true })],
+        )
+        .unwrap();
+        let transpose = program.transpose_with_respect_to(&[1, 2], &[]).unwrap();
+        assert_eq!(transpose.output_types(), vec![ArrayIrType::Array(vector_type); 2]);
+
+        let vector = ArrayType::new_static(DataType::F32, [2]).with_sharding(sharding).unwrap();
+        let seed = array(Array::from_elements(vector.clone(), &[2f32, -1.0]).unwrap());
+        let counter = array(Array::from_elements(counter_type, &[3i64]).unwrap());
+        assert_eq!(
+            transpose.interpret(vec![seed.clone(), counter]),
+            Ok(vec![array(Array::from_elements(vector, &[6f32, -3.0]).unwrap()), seed]),
+        );
+    }
+
+    #[test]
+    fn test_while_transposition_preserves_entry_relationships() {
+        // The transpose no longer needs the initial sum, but it must still have the same length as the vector added
+        // to it. Even zero iterations cannot skip the check.
+        let (program, _) = vector_accumulator_while_program();
+        let transpose = program.with_outputs(&[2]).unwrap().transpose_with_respect_to(&[1], &[]).unwrap();
+        let seed = Array::vector(vec![1f64, 2.0, -1.0]).unwrap();
+        let counter = Array::scalar(0f64).unwrap();
+        let zeros = Array::vector(vec![0f64; 3]).unwrap();
+        assert_eq!(transpose.interpret(vec![seed.clone(), counter.clone(), zeros.clone()]), Ok(vec![zeros]));
+        assert_eq!(
+            transpose.interpret(vec![seed, counter, Array::vector(vec![0f64; 4]).unwrap()]),
+            Err(ProgramError::Type(TypeError::custom(DimensionError::InputDimensionMismatch {
+                dimension: "n".to_string(),
+                expected: 3,
+                actual: 4,
+            }))),
+        );
     }
 
     #[test]
@@ -16295,7 +16995,7 @@ mod tests {
             .unwrap();
 
         // A linear program over a reference input that it passes as both reference carries reaches transposition,
-        // which validates the loop before it reports that it cannot transpose it.
+        // which validates the reference identities before rejecting reference state.
         let mut builder = ProgramBuilder::<TestIrValue, TestIrOperation>::new();
         let regions = vec![builder.import_program(condition.clone()), builder.import_program(body)];
         let reference = builder.add_input(reference_type.into());
@@ -16388,8 +17088,7 @@ mod tests {
         // second one, and returns both in place, so every read observes the writes of the earlier iterations. After its
         // bound of two iterations, the outputs are `[2 · initial + increment, initial + increment]`. Every rule that
         // supports the loop accepts it and agrees on its values. Reference discharge threads the state of the shared
-        // allocation through both carries, which therefore stay equal. Transposition validates the loop before it
-        // reports that it cannot transpose a `while`.
+        // allocation through both carries, which therefore stay equal. Transposition rejects reference state.
         let scalar_type = ArrayType::scalar(DataType::F32);
         let reference_type = ReferenceType::new(scalar_type.clone());
         let state_types: Vec<ArrayIrType> =
@@ -16611,7 +17310,12 @@ mod tests {
             Ok(vec![scalar(12.0), scalar(11.0), scalar(2.0), scalar(1.0)]),
         );
 
-        assert_eq!(program.transpose().map(|_| ()), Err(DifferentiationError::from(while_transposition_error())));
+        assert_eq!(
+            program.transpose().map(|_| ()),
+            Err(DifferentiationError::from(ProgramError::UnsupportedOperation {
+                message: "`while` transposition does not support reference state".to_owned(),
+            })),
+        );
     }
 
     #[test]

@@ -32,11 +32,13 @@
 //!
 //! [`StoreSynchronization`] records these steps during emission and replays them at the end of the launch.
 
+use std::collections::HashSet;
+
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayType, DataType, Instruction, InstructionId, RegionRef,
     Typed, ValueId,
 };
-use ryft_kernels::{GridExecution, KernelOperation, KernelParameterAccess, VerifiedKernel};
+use ryft_kernels::{GridExecution, KernelExtension, KernelOperation, KernelParameterAccess, VerifiedKernel};
 use ryft_mlir::DetachedBlock;
 use ryft_mlir::dialects::arith::{self, IntegerComparisonPredicate};
 
@@ -397,6 +399,50 @@ impl Plan {
         }
     }
 
+    /// Finds stores in the entry region that need no join because the next instruction is an independent store.
+    ///
+    /// The join after a store orders its writes before later accesses to the same parameter and its reads before later
+    /// changes of shared memory. The next store only reads shared memory, and its own join comes after both. So the
+    /// first join is redundant if the two stores write different parameters that the kernel never reads. In a longer
+    /// sequence, only the last store and a store before a second write to the same parameter need their joins. This
+    /// also holds for a store that starts a dependent launch, because its signal precedes its own writes in any case.
+    ///
+    /// ```text
+    /// Before: Store A ─ Join ─ Store B ─ Join
+    /// After:  Store A ──────── Store B ─ Join
+    /// ```
+    pub(super) fn plan_unjoined_stores<Extension: KernelExtension>(&mut self, kernel: &VerifiedKernel<'_, Extension>) {
+        let definition = kernel.definition();
+        let entry = definition.body().entry_region_ref();
+        let destination = |instruction: &Instruction<KernelOperation<Extension>>| {
+            if !matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_))) {
+                return None;
+            }
+
+            let position = entry.input_ids().iter().position(|&input| input == instruction.inputs()[0])?;
+            let parameter = definition.operation().parameters().get(position)?;
+            (parameter.access() == KernelParameterAccess::WriteOnly).then_some(position)
+        };
+
+        // All stores since the last join must have different destinations, not only adjacent ones. The last store of a
+        // sequence always ends with a join. A store that a tensor memory load performs itself has none, but it
+        // directly follows the load or an operation on its result and so never another store.
+        let mut written = HashSet::new();
+        for (index, stores) in entry.instructions().windows(2).enumerate() {
+            let (Some(first), Some(second)) = (destination(&stores[0]), destination(&stores[1])) else {
+                written.clear();
+                continue;
+            };
+
+            written.insert(first);
+            if written.contains(&second) {
+                written.clear();
+            } else {
+                self.unjoined_stores.insert(InstructionId::new(entry.id(), index));
+            }
+        }
+    }
+
     /// Finds masked stores that can write the rows of an accumulator without a shared copy, e.g., in a loop that
     /// replaces the end of a tile.
     ///
@@ -627,7 +673,7 @@ mod tests {
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
-        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition,
+        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter,
         KernelParameterAccess, KernelSchedule, KernelTracer, MappingExpression, ParameterWindow,
     };
     use ryft_mlir::{Context, Operation};
@@ -641,6 +687,48 @@ mod tests {
     use crate::kernels::gpu::tests::{named_operations, operations};
     use crate::kernels::gpu::tmem::TmemOperation;
     use crate::kernels::gpu::{Compiler, Launch, Options, Target};
+
+    #[test]
+    fn test_plan_plan_unjoined_stores() {
+        // Writes the input to the parameters at `stores` in order and returns which of these stores need no join.
+        let unjoined = |accesses: &[KernelParameterAccess], stores: &[usize]| {
+            let tile = ArrayType::new_static(DataType::F32, [8]);
+            let accesses = [&[KernelParameterAccess::ReadOnly], accesses].concat();
+            let parameters = accesses
+                .into_iter()
+                .map(|access| KernelParameter::whole_array(tile.clone(), access).unwrap())
+                .collect();
+            let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+                let input = references[0].read()?;
+                for &store in stores {
+                    references[store + 1].write(&input)?;
+                }
+
+                Ok(())
+            })
+            .unwrap();
+
+            let target = Target::new(10, 0).unwrap();
+            let kernel = definition.verify().unwrap();
+            let plan = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+            let mut unjoined = plan.unjoined_stores.iter().map(|store| store.index() - 1).collect::<Vec<_>>();
+            unjoined.sort_unstable();
+            unjoined
+        };
+
+        // The last store always keeps its join. So do stores before another access to the same parameter and stores
+        // next to a parameter that the kernel could also read.
+        let write = KernelParameterAccess::WriteOnly;
+        let update = KernelParameterAccess::ReadWrite;
+        assert_eq!(unjoined(&[write], &[0]), Vec::<usize>::new());
+        assert_eq!(unjoined(&[write; 3], &[0, 1, 2]), [0, 1]);
+        assert_eq!(unjoined(&[write; 2], &[0, 0, 1]), [1]);
+        assert_eq!(unjoined(&[write; 2], &[0, 1, 0]), [0]);
+        assert_eq!(unjoined(&[write; 3], &[0, 1, 2, 0, 1]), [0, 1, 3]);
+        assert_eq!(unjoined(&[write, update], &[0, 1]), Vec::<usize>::new());
+        assert_eq!(unjoined(&[update, write], &[0, 1]), Vec::<usize>::new());
+    }
 
     #[test]
     fn test_plan_plan_product_stores() {

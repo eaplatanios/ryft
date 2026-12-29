@@ -3732,7 +3732,12 @@ mod tests {
         let mut transfers = Vec::new();
         for operation in operations(&module) {
             match operation.name().as_str().unwrap() {
-                "llvm.call_intrinsic" => accumulation.push(integer_constant(operation.operand_value(4).unwrap()) != 0),
+                "llvm.call_intrinsic"
+                    if operation.string_attribute("intrin").unwrap().string().as_str()
+                        == Ok("llvm.nvvm.tcgen05.mma.tensor") =>
+                {
+                    accumulation.push(integer_constant(operation.operand_value(4).unwrap()) != 0);
+                }
                 name @ ("nvvm.tcgen05.st" | "nvvm.tcgen05.ld") => {
                     assert_eq!(operation.parent_operation().unwrap().unwrap().name().as_str(), Ok("gpu.launch"));
                     transfers.push(name == "nvvm.tcgen05.st");

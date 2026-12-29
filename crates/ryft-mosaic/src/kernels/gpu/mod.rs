@@ -2742,10 +2742,13 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// Attaches a single predicate and body to two entry loops with distinct bindings.
+    /// Stages the two loops of [`product_loops`] with a single predicate and body.
     pub(super) fn shared_product_loops() -> KernelDefinition {
-        let definition = product_loops::<64>();
+        share_loops(&product_loops::<64>())
+    }
 
+    /// Attaches the predicate and body of the first of two entry loops to both of them. Their bindings stay distinct.
+    pub(super) fn share_loops(definition: &KernelDefinition) -> KernelDefinition {
         // Tracing creates distinct regions. Reuse the first pair at both call sites.
         let body = definition.body();
         let mut instructions = body.instructions().to_vec();

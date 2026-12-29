@@ -671,6 +671,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   | `==`, `!=`, `<`, `<=`, `>`, and `>=`                | comparison, including grid coordinates with literals  |
 ///   | `value as T`                                        | element type conversion to the Rust scalar type `T`   |
 ///   | `select(mask, on_true, on_false)`                   | elementwise selection                                 |
+///   | `value.stop_gradient()`                             | keep the value and set its tangent to zero            |
 ///   | `value.exp()` and other math functions              | elementwise math                                      |
 ///   | `real.complex(imaginary)`, `value.conjugate()`      | construct or conjugate complex values                 |
 ///   | `value.reduce_max([0])` and other reductions        | reduction over static axes                            |
@@ -874,14 +875,18 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   - `precision` is a Rust path convertible to `DotPrecision` (e.g., an input precision or an algorithm preset).
 ///     It controls how the contraction is computed. The optional type argument independently specifies the
 ///     accumulation and result element type. Each backend determines which configurations it can compile.
+///   - `left.dot::<f32>(right, cotangent = bf16)` rounds the output cotangent to `bf16` before multiplying it
+///     by the other input in reverse mode. Use this option only with two `bf16` inputs, `f32` accumulation and
+///     default precision. The gradient products still accumulate in `f32`. This can speed up the backward pass
+///     at the cost of accuracy. The forward pass is unchanged.
 ///
 /// For a block-scaled product, use `left.scaled_dot(right, left_scales, right_scales)`. The macro pairs each
 /// element tile with its scale tile in a `BlockQuantizedValue` and calls `ScaledDot::scaled_dot`. By default,
 /// `scaled_dot` contracts `[..., M, K]` with `[..., K, N]`, batches all leading axes, and accumulates in `f32`. The
 /// [portable operation][scaled-dot] converts both the elements and the expanded scales to `bf16` before multiplying
 /// them, even with `f32` accumulation. Use `scaled_dot::<T>` to select the accumulation and result type. Specifying
-/// `contracting` or `batch` uses the same axis rules and defaults as `dot`. The `precision` option applies only to
-/// `dot`.
+/// `contracting` or `batch` uses the same axis rules and defaults as `dot`. The `precision` and `cotangent` options
+/// apply only to `dot`.
 ///
 /// # Reference Views
 ///

@@ -81,11 +81,11 @@ operation, here by replacing every $x \le 1$ with 1 before the square root, and 
 Derivatives](../differentiation/custom-derivatives.md) shows the same NaN in `softplus` at 100 and a custom rule that
 avoids it.
 
-### Reverse Mode Does Not Pass Through an Unbounded Traced `while`
+### Reverse Mode Through a Traced `while` Can Require a Bound
 
-Differentiating the unbounded `r#while` in the square root example fails inside `trace` or `jit` with
-`` `while` does not support transposition ``, although the same function differentiates eagerly. The tracer does not
-know how many iterations to run backward over. Give the loop `WhileOptions::new().with_iteration_bound(20)` to stage it
+The square root example differentiates eagerly. Inside `trace` or `jit`, each step changes the cotangent of the
+estimate, so the backward pass needs the earlier estimates. A loop that only adds to its changing tangent state can
+avoid saving this history. For Newton's method, give the loop `WhileOptions::new().with_iteration_bound(20)` to stage it
 as a `scan` that reverse mode can pass through. The loop stops at the bound even if its condition still holds. Check for
 convergence before using it. [Control Flow](../operations/control-flow.md#reverse-mode-in-a-traced-loop) shows both
 versions.

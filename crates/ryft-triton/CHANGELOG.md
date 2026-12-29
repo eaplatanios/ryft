@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   ROCm also supports `ExpM1`, `Log`, `Ln1p`, and `LogAddExp`.
 - Added support for matrix products that contract either axis of each input and for conversions of Boolean tiles to
   `F32`. Derivatives of matrix products and maximum reductions need them.
+- Added support for `stop_gradient` in kernels on CUDA and ROCm.
 
 ### Changed
 

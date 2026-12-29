@@ -255,6 +255,8 @@ Integers are `I32`, `I64` and `U32`. `Abs` is defined only for signed element ty
 | Integers | `SaturatingSub`, `Shift`, `CountLeadingZeros` |
 | Integers and Boolean | `Not`, `And`, `Or`, `Xor` |
 
+- `value.stop_gradient()` treats the tile as a constant during differentiation. Triton reuses the tile without emitting
+  an instruction.
 - Division, `Exp`, `Rsqrt` and the functions derived from exponentials and logarithms use the target's default `F32`
   accuracy, so their last bits can differ from the host interpreter. Division does not guarantee correctly rounded
   results. `Sqrt` is correctly rounded and also accepts the highest accuracy. The compiler rejects every error

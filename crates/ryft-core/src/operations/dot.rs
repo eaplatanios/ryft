@@ -899,11 +899,11 @@ pub const DOT_OPERATION_NAME: &str = "dot";
 /// using the corresponding adjoint dimension numbers. For a matrix multiplication `y = a · b`, for example, it computes
 /// `ā = ȳ · bᵀ` when `a` is linear and `b̄ = aᵀ · ȳ` when `b` is linear. Dots with an accumulation type perform those
 /// contractions at the cotangent type of the output before converting the result back to the linear input's cotangent
-/// representation.
+/// representation. [`Self::with_cotangent_type`] lets callers explicitly round `ȳ` before these contractions.
 ///
 /// Each forward mode tangent term is staged as an ordinary dot that preserves the primal dimension numbers,
-/// accumulation type, and requested output sharding without introducing captures. For matrix products with default
-/// precision, transposition exchanges the adjoint inputs when doing so produces the linear input's axes in order.
+/// accumulation type, cotangent type, and requested output sharding without introducing captures. For matrix products
+/// with default precision, transposition swaps the adjoint inputs when this yields the linear input's axes in order.
 /// It requests the cotangent dual of the linear input's sharding in the adjoint's axis order and restores the original
 /// axis order and placement with the inverse permutation if needed. A structural zero output cotangent remains
 /// structural zero. Tangent terms and adjoint contractions keep the primal [`DotPrecision`] whenever it supports
@@ -932,13 +932,17 @@ pub struct DotOperation {
 
     /// Optional requested output [`Sharding`]. Refer to the documentation of [`Self::with_output_sharding`].
     output_sharding: Option<Sharding>,
+
+    /// Element type of the incoming cotangent in the two adjoint contractions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cotangent_type: Option<DataType>,
 }
 
 impl DotOperation {
     /// Creates a new [`DotOperation`] with the provided dimension numbers.
     #[inline]
     pub fn new(dimensions: DotDimensionNumbers) -> Self {
-        Self { dimensions, precision: DotPrecision::default(), accumulation_type: None, output_sharding: None }
+        Self { dimensions, ..Self::default() }
     }
 
     /// Returns a [`DotOperation`] configured for rank-two matrix multiplication.
@@ -987,6 +991,19 @@ impl DotOperation {
         self
     }
 
+    /// Returns this [`DotOperation`] with the element type to which its pullback rounds the output cotangent
+    /// before contracting it with either input. This leaves the primal and its forward derivative unchanged.
+    ///
+    /// For a product of two `BF16` inputs with `F32` accumulation and default precision, passing [`DataType::BF16`]
+    /// allows both adjoint products to use the same matrix instructions as the primal. They still accumulate in `F32`.
+    /// Rounding can lose small differences between terms, so this is an approximate pullback. Passing [`None`] restores
+    /// the default of contracting at the output cotangent's own type. Type inference rejects other combinations.
+    #[inline]
+    pub fn with_cotangent_type<D: Into<Option<DataType>>>(mut self, cotangent_type: D) -> Self {
+        self.cotangent_type = cotangent_type.into();
+        self
+    }
+
     /// Returns the contracting and batching dimension specification of this [`DotOperation`].
     #[inline]
     pub fn dimensions(&self) -> &DotDimensionNumbers {
@@ -1013,15 +1030,21 @@ impl DotOperation {
         self.output_sharding.as_ref()
     }
 
-    /// Applies this operation to `lhs` and `rhs` through the [`Dot`] capability, forwarding the precision, the
-    /// accumulation type, and the requested output sharding, so that interpretation and differentiation over staging
-    /// values preserve them.
-    fn apply<V: Dot>(&self, lhs: &V, rhs: &V) -> Result<V, ProgramError> {
+    /// Returns the optional element type for rounding the output cotangent (refer to [`Self::with_cotangent_type`]).
+    #[inline]
+    pub fn cotangent_type(&self) -> Option<DataType> {
+        self.cotangent_type
+    }
+
+    /// Applies this operation with the precision selected for the primal or a tangent term. Both must preserve
+    /// the cotangent type so that transposing the linearized program honors the requested rounding.
+    fn apply<V: Dot>(&self, lhs: &V, rhs: &V, precision: DotPrecision) -> Result<V, ProgramError> {
         lhs.dot_with_configuration(
             rhs,
             &self.dimensions,
-            self.precision,
+            precision,
             self.accumulation_type,
+            self.cotangent_type,
             self.output_sharding.as_ref(),
         )
     }
@@ -1061,6 +1084,7 @@ impl Operation for DotOperation {
         _region_interfaces: &[RegionInterface<ArrayType>],
     ) -> Result<Vec<ArrayType>, TypeError> {
         check_count!("input", input_types, 2, TypeError);
+
         let output_type = infer_dot_output_type(
             DOT_OPERATION_NAME,
             &input_types[0],
@@ -1071,8 +1095,22 @@ impl Operation for DotOperation {
             self.output_sharding.as_ref(),
             true,
         )?;
+
         self.precision
             .validate(DOT_OPERATION_NAME, input_types[0].data_type(), input_types[1].data_type())?;
+
+        if let Some(cotangent_type) = self.cotangent_type
+            && (cotangent_type != DataType::BF16
+                || input_types.iter().any(|input| input.data_type() != DataType::BF16)
+                || self.accumulation_type != Some(DataType::F32)
+                || !self.precision.is_default())
+        {
+            return Err(TypeError::invalid(format!(
+                "`{DOT_OPERATION_NAME}` only supports rounding the output cotangent to `bf16` for `bf16` inputs \
+                 with `f32` accumulation and default precision"
+            )));
+        }
+
         Ok(vec![output_type])
     }
 
@@ -1087,6 +1125,9 @@ impl Operation for DotOperation {
             }
             if let Some(output_sharding) = &self.output_sharding {
                 operation.field("output_sharding", output_sharding)?;
+            }
+            if let Some(cotangent_type) = self.cotangent_type {
+                operation.field("cotangent_type", cotangent_type)?;
             }
             Ok(())
         })
@@ -1103,11 +1144,8 @@ where
         _driver: &D,
         inputs: &[C::Value],
     ) -> Result<Vec<C::Value>, ProgramError> {
-        // Concrete values record the requested sharding and compute at the element types that the precision and the
-        // accumulation type select, while staging values (e.g., during program batching) stage an operation that
-        // preserves all three.
         check_count!("input", inputs, 2, ProgramError);
-        Ok(vec![self.apply(&inputs[0], &inputs[1])?])
+        Ok(vec![self.apply(&inputs[0], &inputs[1], self.precision)?])
     }
 }
 
@@ -1154,10 +1192,7 @@ where
             (Some(output_sharding), None) => Some(output_sharding.clone()),
             (None, _) => None,
         };
-        let lifted_operation = DotOperation::new(lifted_dimensions)
-            .with_precision(self.precision)
-            .with_accumulation_type(self.accumulation_type)
-            .with_output_sharding(output_sharding);
+        let lifted_operation = DotOperation { dimensions: lifted_dimensions, output_sharding, ..self.clone() };
         let output_batch_axes = [BatchAxis::from_optional_position(output_axis)];
         lifted_operation.interpret_with_batch_axes(context, inputs, &output_batch_axes)
     }
@@ -1174,22 +1209,16 @@ impl_differentiable_operation! {
         |operation, context, _driver, inputs| {
             // Forward mode differentiation applies the product rule. Each term holds the corresponding primal input
             // fixed on its original contracting side and stages an ordinary dot with the primal operation's dimensions,
-            // accumulation type, and requested output sharding. A term whose factors were converted to the tangent
-            // type keeps the primal precision only when it supports that type.
+            // accumulation type, cotangent type, and requested output sharding. A term whose factors were converted
+            // to the tangent type keeps the primal precision only when it supports that type.
             check_count!("input", inputs, 2, ProgramError);
             let left = &inputs[0];
             let right = &inputs[1];
-            let primal = operation.apply(left.primal(), right.primal())?;
+            let primal = operation.apply(left.primal(), right.primal(), operation.precision())?;
             let apply = |left: &C::Value, right: &C::Value| {
                 let precision =
                     operation.derivative_precision(left.r#type().data_type(), right.r#type().data_type());
-                Ok(left.dot_with_configuration(
-                    right,
-                    operation.dimensions(),
-                    precision,
-                    operation.accumulation_type(),
-                    operation.output_sharding(),
-                )?)
+                Ok(operation.apply(left, right, precision)?)
             };
             Ok(vec![bilinear_array_jvp(context, primal, left, right, apply)?])
         }
@@ -1236,8 +1265,12 @@ impl_differentiable_operation! {
                 return Ok(());
             };
 
-            // The dispatch guarantees that a known input carries its pullback value, and a primal with an accumulation
-            // type contracts its adjoint at the widened cotangent type.
+            // Round only the cotangent entering this contraction. Other uses of the same cotangent keep its
+            // original precision, including contributions to a sum outside the product.
+            let output_cotangent = match operation.cotangent_type() {
+                Some(data_type) => output_cotangent.convert_element_type(data_type)?,
+                None => output_cotangent.clone(),
+            };
             let known_value = inputs[known_index].as_known().unwrap();
             let known_value = if known_value.r#type().data_type() == output_cotangent.r#type().data_type() {
                 known_value.clone()
@@ -1275,7 +1308,7 @@ impl_differentiable_operation! {
                     .chain(lhs_result_dimensions)
                     .chain(contracting_pairs.into_iter().map(|(lhs_axis, _)| lhs_axis))
                     .collect::<Vec<_>>();
-                (dimensions, output_axes, [output_cotangent.clone(), known_value])
+                (dimensions, output_axes, [output_cotangent, known_value])
             } else {
                 // Contract the known left-hand side with the output cotangent. The adjoint emits batching axes,
                 // contracting axes sorted by their paired left-hand side axes, and right-hand side result axes.
@@ -1301,7 +1334,7 @@ impl_differentiable_operation! {
                     .chain(contracting_pairs.into_iter().map(|(rhs_axis, _)| rhs_axis))
                     .chain(primal_dimensions.rhs_result_dimensions(right_rank))
                     .collect::<Vec<_>>();
-                (dimensions, output_axes, [known_value, output_cotangent.clone()])
+                (dimensions, output_axes, [known_value, output_cotangent])
             };
 
             // Exchanging the inputs of a matrix product swaps its two result axes. Do so when it eliminates the
@@ -1326,15 +1359,17 @@ impl_differentiable_operation! {
                 .map(|sharding| sharding.transpose(output_axes.clone()))
                 .transpose()?;
 
-            // Both adjoint inputs have the cotangent element type of the output, which an algorithm for the primal
-            // input types need not support.
+            // Keep the primal precision if it supports the element types of the adjoint inputs.
             let adjoint_precision = operation.derivative_precision(
                 adjoint_inputs[0].r#type().data_type(),
                 adjoint_inputs[1].r#type().data_type(),
             );
-            let adjoint = DotOperation::new(dimensions)
+            let mut adjoint = DotOperation::new(dimensions)
                 .with_precision(adjoint_precision)
                 .with_output_sharding(adjoint_output_sharding);
+            if operation.cotangent_type().is_some() {
+                adjoint = adjoint.with_accumulation_type(operation.accumulation_type());
+            }
             let mut adjoint_outputs = context.stage_operation(adjoint, Vec::new(), &adjoint_inputs)?;
             check_count!("output", adjoint_outputs, 1, ProgramError);
             let adjoint_value = adjoint_outputs.remove(0).transpose(Permutation::from(output_axes).inverse()?)?;
@@ -1363,7 +1398,7 @@ pub trait Dot<T = <Self as Capability>::Universe>: Capability + Sized {
     /// the inputs are incompatible with `dimensions` or the contraction cannot be recorded in the value's context.
     #[inline]
     fn dot(&self, rhs: &Self, dimensions: &DotDimensionNumbers) -> Result<Self, ProgramError> {
-        self.dot_with_configuration(rhs, dimensions, DotPrecision::default(), None, None)
+        self.dot_with_configuration(rhs, dimensions, DotPrecision::default(), None, None, None)
     }
 
     /// Computes the generalized dot product of `self` and `rhs` using `dimensions` and the provided [`DotPrecision`],
@@ -1377,7 +1412,7 @@ pub trait Dot<T = <Self as Capability>::Universe>: Capability + Sized {
         dimensions: &DotDimensionNumbers,
         precision: DotPrecision,
     ) -> Result<Self, ProgramError> {
-        self.dot_with_configuration(rhs, dimensions, precision, None, None)
+        self.dot_with_configuration(rhs, dimensions, precision, None, None, None)
     }
 
     /// Computes the generalized dot product of `self` and `rhs` using `dimensions`, accumulating the contraction at
@@ -1390,7 +1425,7 @@ pub trait Dot<T = <Self as Capability>::Universe>: Capability + Sized {
         dimensions: &DotDimensionNumbers,
         accumulation_type: DataType,
     ) -> Result<Self, ProgramError> {
-        self.dot_with_configuration(rhs, dimensions, DotPrecision::default(), Some(accumulation_type), None)
+        self.dot_with_configuration(rhs, dimensions, DotPrecision::default(), Some(accumulation_type), None, None)
     }
 
     /// Computes the generalized dot product of `self` and `rhs` using `dimensions`, requesting `output_sharding` for
@@ -1405,22 +1440,24 @@ pub trait Dot<T = <Self as Capability>::Universe>: Capability + Sized {
         dimensions: &DotDimensionNumbers,
         output_sharding: &Sharding,
     ) -> Result<Self, ProgramError> {
-        self.dot_with_configuration(rhs, dimensions, DotPrecision::default(), None, Some(output_sharding))
+        self.dot_with_configuration(rhs, dimensions, DotPrecision::default(), None, None, Some(output_sharding))
     }
 
-    /// Computes the generalized dot product of `self` and `rhs` using `dimensions`, with the provided
-    /// [`DotPrecision`] (refer to [`Self::dot_with_precision`]), accumulating the contraction at `accumulation_type`
-    /// when one is provided (refer to [`Self::dot_with_accumulation_type`]), and requesting `output_sharding` for the
-    /// result when one is provided (refer to [`Self::dot_with_output_sharding`]). The three options are independent,
-    /// because the precision selects how the contraction is computed, the accumulation type determines the element
-    /// type of the result, and the requested sharding determines its placement. This is the most general function of
-    /// this capability, and the other functions are implemented using it.
+    /// Computes the generalized dot product of `self` and `rhs` using `dimensions` and the provided [`DotPrecision`].
+    /// The optional `accumulation_type` determines the element type of the result (refer to
+    /// [`Self::dot_with_accumulation_type`]) and `output_sharding` requests its placement (refer to
+    /// [`Self::dot_with_output_sharding`]).
+    ///
+    /// In reverse mode, `cotangent_type` requests [rounding of the output cotangent](DotOperation::with_cotangent_type)
+    /// before both adjoint products. Pass [`None`] to keep the original cotangent type. Returns a [`ProgramError`] if
+    /// the configuration is invalid or the contraction cannot be recorded in the value's context.
     fn dot_with_configuration(
         &self,
         rhs: &Self,
         dimensions: &DotDimensionNumbers,
         precision: DotPrecision,
         accumulation_type: Option<DataType>,
+        cotangent_type: Option<DataType>,
         output_sharding: Option<&Sharding>,
     ) -> Result<Self, ProgramError>;
 }
@@ -1432,6 +1469,7 @@ impl Dot for Array {
         dimensions: &DotDimensionNumbers,
         precision: DotPrecision,
         accumulation_type: Option<DataType>,
+        cotangent_type: Option<DataType>,
         output_sharding: Option<&Sharding>,
     ) -> Result<Self, ProgramError> {
         // The `DotOperation` type inference rule validates the complete configuration against the original input
@@ -1441,6 +1479,7 @@ impl Dot for Array {
         let output_type = DotOperation::new(dimensions.clone())
             .with_precision(precision)
             .with_accumulation_type(accumulation_type)
+            .with_cotangent_type(cotangent_type)
             .with_output_sharding(output_sharding.cloned())
             .infer_output_types(&[self.r#type().into_owned(), rhs.r#type().into_owned()], &[])?
             .remove(0)
@@ -1506,6 +1545,7 @@ where
         dimensions: &DotDimensionNumbers,
         precision: DotPrecision,
         accumulation_type: Option<DataType>,
+        cotangent_type: Option<DataType>,
         output_sharding: Option<&Sharding>,
     ) -> Result<Self, ProgramError> {
         // Values that carry a context stage a dot through that context. The `ValueDomainDispatch` marker keeps this
@@ -1515,6 +1555,7 @@ where
         let operation = DotOperation::new(dimensions.clone())
             .with_precision(precision)
             .with_accumulation_type(accumulation_type)
+            .with_cotangent_type(cotangent_type)
             .with_output_sharding(output_sharding.cloned());
         let mut outputs = self.domain().bind(operation, Vec::new(), &inputs)?;
         check_count!("output", outputs, 1, ProgramError);
@@ -4054,6 +4095,7 @@ mod tests {
         assert_eq!(DotOperation::matmul().precision(), DotPrecision::default());
         assert_eq!(DotOperation::matmul().accumulation_type(), None);
         assert_eq!(DotOperation::matmul().output_sharding(), None);
+        assert_eq!(DotOperation::matmul().cotangent_type(), None);
         assert_eq!(
             operation.to_string(),
             formatdoc! {"
@@ -4082,7 +4124,8 @@ mod tests {
             format!("{:?}", DotOperation::matmul()),
             "DotOperation { dimensions: DotDimensionNumbers { lhs_contracting_dimensions: [1], \
              rhs_contracting_dimensions: [0], lhs_batching_dimensions: [], rhs_batching_dimensions: [] }, \
-             precision: Inputs { lhs: Default, rhs: Default }, accumulation_type: None, output_sharding: None }",
+             precision: Inputs { lhs: Default, rhs: Default }, accumulation_type: None, output_sharding: None, \
+             cotangent_type: None }",
         );
 
         // Program rendering uses the canonical operation name and includes the dimension numbers.
@@ -4103,7 +4146,7 @@ mod tests {
             .trim_end(),
         );
 
-        // Staged dots carry both the accumulation type and the requested output sharding.
+        // Staged dots preserve the accumulation and cotangent types along with the requested output sharding.
         let (_, program) = TracingContext::<Array, ArrayOperation<Array>>::trace(
             |(left, right): (Tracer<_>, Tracer<_>)| {
                 left.dot_with_configuration(
@@ -4111,6 +4154,7 @@ mod tests {
                     &DotDimensionNumbers::matmul(),
                     DotPrecision::default(),
                     Some(DataType::F32),
+                    Some(DataType::BF16),
                     Some(&sharding),
                 )
             },
@@ -4125,6 +4169,7 @@ mod tests {
                     dimensions=(lhs_contracting=[1], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
                     accumulation_type=f32,
                     output_sharding={sharding},
+                    cotangent_type=bf16,
                 ] %0 %1
                 in (%2)
             "}
@@ -4189,6 +4234,11 @@ mod tests {
             }))
             .is_err()
         );
+
+        let rounded = matmul.with_accumulation_type(DataType::F32).with_cotangent_type(DataType::BF16);
+        let encoded = serde_json::to_value(&rounded).unwrap();
+        assert_eq!(encoded["cotangent_type"], "BF16");
+        assert_eq!(serde_json::from_value::<DotOperation>(encoded).unwrap(), rounded);
 
         // Configured `DotOperation` roundtrips `precision`, `accumulation_type`, and `output_sharding`, and charges
         // both dimension lists and sharding records against the serialization budget.
@@ -4549,6 +4599,34 @@ mod tests {
                 output_types = [ArrayType::new_static(DataType::F32, [2, 2]).with_sharding(sharding).unwrap()],
             }],
         );
+    }
+
+    #[test]
+    fn test_dot_type_inference_cotangent_type() {
+        let operation =
+            DotOperation::matmul().with_accumulation_type(DataType::F32).with_cotangent_type(DataType::BF16);
+        let input = ArrayType::new_static(DataType::BF16, [2, 2]);
+        let output = ArrayType::new_static(DataType::F32, [2, 2]);
+        assert_eq!(operation.cotangent_type(), Some(DataType::BF16));
+        check_operation_type_inference!(
+            operation = operation.clone(),
+            cases = [{ input_types = [input.clone(), input.clone()], output_types = [output.clone()] }],
+        );
+
+        for (operation, input) in [
+            (operation.clone().with_cotangent_type(DataType::F16), &input),
+            (operation.clone().with_accumulation_type(None), &input),
+            (operation.clone().with_precision(DotInputPrecision::Highest), &input),
+            (operation, &output),
+        ] {
+            assert_eq!(
+                operation.infer_output_types(&[input.clone(), input.clone()], &[]),
+                Err(TypeError::invalid(format!(
+                    "`{DOT_OPERATION_NAME}` only supports rounding the output cotangent to `bf16` for `bf16` inputs with `f32` \
+                     accumulation and default precision",
+                ))),
+            );
+        }
     }
 
     #[test]
@@ -5439,6 +5517,7 @@ mod tests {
                 DotAlgorithmPreset::F32_F32_F32.into(),
                 accumulation_type,
                 None,
+                None,
             )
         };
         assert_eq!(contract(&lhs, &rhs, Some(DataType::F16)), Ok(Array::scalar(f16::from_f32(1.0)).unwrap()));
@@ -5487,6 +5566,7 @@ mod tests {
                 &DotDimensionNumbers::inner_product(),
                 DotAlgorithmPreset::Any_F8_Any_F8_F32.into(),
                 Some(DataType::F32),
+                None,
                 None,
             ),
             Ok(Array::scalar(5.0f32).unwrap()),
@@ -5626,6 +5706,7 @@ mod tests {
                 &DotDimensionNumbers::matmul(),
                 DotPrecision::default(),
                 Some(DataType::F32),
+                None,
                 Some(&unreduced),
             ),
             Ok(Array::from_elements(
@@ -6899,6 +6980,52 @@ mod tests {
     }
 
     #[test]
+    fn test_dot_transposition_cotangent_type() {
+        // The result alone cannot distinguish a contraction that returned `bf16` from an `f32` contraction followed
+        // by a conversion. Check the adjoint after batching, which also has to preserve the rounding request.
+        let input = ArrayType::new_static(DataType::BF16, [2, 2]);
+        let (_, program) = TracingContext::<Array, ArrayOperation<Array>>::trace(
+            |(left, right): (Tracer<_>, Tracer<_>)| {
+                left.dot_with_configuration(
+                    &right,
+                    &DotDimensionNumbers::matmul(),
+                    DotPrecision::default(),
+                    Some(DataType::F32),
+                    Some(DataType::BF16),
+                    None,
+                )
+            },
+            (input.clone(), input),
+        )
+        .unwrap();
+        let (batched, _) = program
+            .into_flat_program()
+            .batched(
+                3,
+                ShardingDimension::Replicated,
+                &[BatchAxis::new(0), BatchAxis::new(0)],
+                ProgramBatchingOutputAxesPolicy::Natural,
+            )
+            .unwrap()
+            .into_parts();
+        let adjoint = batched.transpose_with_respect_to(&[1], &[]).unwrap();
+        assert_eq!(
+            adjoint.to_string(),
+            indoc! {"
+                lambda %0:f32[3, 2, 2], %1:bf16[3, 2, 2] .
+                let %2:bf16[3, 2, 2] = convert_element_type [data_type=bf16] %0
+                    %3:f32[3, 2, 2] = dot [
+                        dimensions=(lhs_contracting=[1], rhs_contracting=[1], lhs_batching=[0], rhs_batching=[0]),
+                        accumulation_type=f32,
+                    ] %1 %2
+                    %4:bf16[3, 2, 2] = convert_element_type [data_type=bf16] %3
+                in (%4)
+            "}
+            .trim_end(),
+        );
+    }
+
+    #[test]
     fn test_dot_transposition_precision() {
         // Keep the known input on the left to preserve its precision even when exchanging the inputs would avoid
         // transposing the result.
@@ -7376,6 +7503,7 @@ mod tests {
                     &DotDimensionNumbers::inner_product(),
                     DotAlgorithmPreset::BF16_BF16_F32.into(),
                     Some(DataType::F32),
+                    None,
                     None,
                 )
             },

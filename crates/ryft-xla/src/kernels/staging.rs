@@ -1009,8 +1009,8 @@ impl<
         let definition = definition_from_body(call, driver.region(0)?).map_err(ProgramError::custom)?;
         let verified = definition.verify().map_err(unsupported_derivative)?;
 
-        // Some bodies only support separate launches (e.g., a condition next to masked tiles, or an assertion).
-        // Any other error does not depend on the number of launches.
+        // Some bodies only support separate launches (e.g., a tile load with a runtime bounds check). Any other error
+        // does not depend on the number of launches.
         let jvp = match is_fused.then(|| verified.jvp(&indices)) {
             Some(Ok(jvp)) => Some(jvp),
             None
@@ -1281,10 +1281,10 @@ impl KernelCall for XlaArray {
 /// output along a sequential axis, such as a tiled matrix product. Refer to
 /// [carry axes](ryft_kernels::differentiation#carry-axes) for the conditions.
 ///
-/// Forward mode uses the two calls of `linearize` for a kernel whose body
-/// [`VerifiedKernel::jvp`](ryft_kernels::VerifiedKernel::jvp) does not support (e.g., masked blocks with a condition or
-/// a loop, or an assertion). It also uses them for a kernel in a [`shard_map`](ryft_core::shard_map()), because that
-/// operation computes the tangents of a body with kernels in a map of their own.
+/// Forward mode can compute outputs and tangents in one launch even when loops or conditions access masked tiles. If
+/// [`VerifiedKernel::jvp`](ryft_kernels::VerifiedKernel::jvp) does not support the body (e.g., a tile load requires a
+/// runtime bounds check), forward mode tries the two calls of `linearize`. A [`shard_map`](ryft_core::shard_map())
+/// also uses two calls because it computes the tangents of a body with kernels in a separate map.
 ///
 /// Reverse mode also supports calls inside [`rematerialize`](ryft_core::rematerialize), except in a
 /// [`scan`](ryft_core::scan()) there. A [`scan`](ryft_core::scan()) whose body is rematerialized is supported.
@@ -7248,13 +7248,13 @@ pub(super) mod tests {
         let binding = interpreting_binding(&Arc::new(AtomicUsize::new(0)));
         let session = kernel_session(LogicalMesh::new(vec![]).unwrap(), binding);
 
-        // One launch cannot compute the tangents of a condition next to masked tiles.
+        // One launch initializes and accumulates both the product and its tangent, including on partial tiles.
         let [left, right, _] = weighted_product_types(3, 5);
         let definition = tiled_product::definition(&left, &right).unwrap();
         let program = kernel_primal(&definition).unwrap();
         let jvp = program.jvp().unwrap();
-        let pushforward = definition.verify().unwrap().pushforward(&[0, 1]).unwrap();
-        assert_eq!(kernel_keys(&jvp), [&definition, &pushforward].map(|kernel| kernel.semantic_key().unwrap()));
+        let fused = definition.verify().unwrap().jvp(&[0, 1]).unwrap();
+        assert_eq!(kernel_keys(&jvp), [fused.semantic_key().unwrap()]);
 
         let array = trace_with_context(
             |_, (left, right): (ArrayTracer, ArrayTracer)| left.dot(&right, &DotDimensionNumbers::matmul()),
@@ -7267,7 +7267,7 @@ pub(super) mod tests {
         assert_eq!(interpret_elements(&session, &jvp, &inputs), expected);
         assert_eq!(execute_elements(&session, &jvp, &inputs), expected);
 
-        // An assertion also needs separate launches. The compiler binding of this session cannot run an assertion.
+        // An assertion needs separate launches. The compiler binding of this session cannot run an assertion.
         let vector = ArrayType::new_static(DataType::F32, [3]);
         let definition = scaled::definition(&vector, &vector, &vector).unwrap();
         assert!(definition.effects().classes().contains(EffectClass::OrderedAssertion));
@@ -7492,7 +7492,7 @@ pub(super) mod tests {
             }
         }
 
-        // The masked blocks and the condition also prevent a single launch for the outputs and their tangents.
+        // With masked blocks, the last step compares the previous maximum with a partially padded block.
         #[kernel(crate = "ryft_kernels", grid(i = sequential(x.shape()[0].div_ceil(2))))]
         fn largest_masked(
             #[input(data_type = F32, rank = 1, block = [2], index = [i], boundary = masked)] x: &Array,
@@ -7512,11 +7512,14 @@ pub(super) mod tests {
                       a pure fallback instead)"
                 .to_owned(),
         });
+
+        // Both kernels can carry the tangent of the maximum in a single launch. Linearization requires additive steps.
         let vector = ArrayType::new_static(DataType::F32, [3]);
         let program = kernel_primal(&largest::definition(&vector).unwrap()).unwrap();
         assert_eq!(kernel_keys(&program.jvp().unwrap()).len(), 1);
         let program = kernel_primal(&largest_masked::definition(&vector).unwrap()).unwrap();
-        assert_eq!(program.jvp().map(|_| ()).unwrap_err(), error);
+        assert_eq!(kernel_keys(&program.jvp().unwrap()).len(), 1);
+        assert_eq!(program.linearize().unwrap_err(), error);
 
         // An eager session reports the error before it runs the primal kernel.
         let executions = Arc::new(AtomicUsize::new(0));
@@ -7719,6 +7722,61 @@ pub(super) mod tests {
         let key = verified.transpose(&[1, 2], &[0]).unwrap().definitions()[0].semantic_key().unwrap();
         assert_eq!(kernel_keys(&transposed), vec![key]);
         assert_eq!(interpret_elements(&session, &transposed, &[&[1., 10.], &[2., 3.]]), vec![vec![3., 40.]]);
+    }
+
+    #[test]
+    fn test_kernel_operation_transpose_loop() {
+        #[kernel(crate = "ryft_kernels")]
+        fn scaled_sum(
+            #[input(data_type = F32, rank = 0)] factor: &Array,
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[output(data_type = F32, shape = [])] sum: &mut Array,
+            #[output(data_type = F32, shape = [])] scaled: &mut Array,
+        ) {
+            let tiles = x.tiles([1]).pad(0.0);
+            let mut step = 0u32;
+            let mut total = 0.0f32;
+            #[bound(2)]
+            while step < 2u32 {
+                total += tiles.load([step]).reshape([]);
+                step += 1u32;
+            }
+            sum.store(total);
+            scaled.store(factor.load() * total);
+        }
+
+        let scalar = ArrayType::scalar(DataType::F32);
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let definition = scaled_sum::definition(&scalar, &vector).unwrap();
+        let verified = definition.verify().unwrap();
+
+        // Dropping the sum supplies a structural zero for its cotangent. The pushforward takes `dx` before `dfactor`,
+        // so the transposed call returns the vector cotangent before the scalar one.
+        let pushforward = verified.pushforward(&[1, 0]).unwrap();
+        let program = kernel_primal(&pushforward).unwrap().with_outputs(&[1]).unwrap();
+        let transpose = program.transpose_with_respect_to(&[2, 3], &[]).unwrap();
+        let pullback = verified.pullback(&[1, 0], &[1]).unwrap();
+        let [kernel] = pullback.definitions() else { panic!("expected one pullback kernel") };
+        assert_eq!(kernel_keys(&transpose), [kernel.semantic_key().unwrap()]);
+
+        // Batch before and after differentiation. Each item runs the same scalar loop and adds to its own cotangent of
+        // `x`. Remove the leading batch extent that both programs forward unchanged.
+        let axis = BatchAxis::new(0);
+        let primal = kernel_primal(&definition).unwrap().with_outputs(&[1]).unwrap();
+        let (batched, axes) = batch(&primal, &[axis; 2]).unwrap();
+        assert_eq!(axes, [axis]);
+        let batched = batched.with_boundary(&[1, 2], &[1]).unwrap();
+        let before = batched.linearize_with_respect_to(&[1, 0]).unwrap().pullback().unwrap().into_program();
+        let (after, axes) = batch(&transpose, &[axis; 3]).unwrap();
+        assert_eq!(axes, [axis; 2]);
+        let after = after.with_boundary(&[1, 2, 3], &[1, 2]).unwrap();
+
+        let binding = interpreting_binding(&Arc::new(AtomicUsize::new(0)));
+        let session = kernel_session(LogicalMesh::new(vec![]).unwrap(), binding);
+        let inputs: [&[f32]; 3] = [&[7., -2.], &[2., 4.], &[3., 5., -1., 6.]];
+        let expected = vec![vec![14., 14., -8., -8.], vec![56., -10.]];
+        assert_eq!(interpret_elements(&session, &before, &inputs), expected);
+        assert_eq!(execute_elements(&session, &after, &inputs), expected);
     }
 
     #[test]

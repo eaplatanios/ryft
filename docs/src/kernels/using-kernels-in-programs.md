@@ -319,36 +319,66 @@ or an output, and whether each transform supports it. `linearize` is the reusabl
 | Kernel | `jvp` | `linearize` | Reverse mode | What to do instead |
 |---|---|---|---|---|
 | Tile loads, masked loads and stores, conditions, lookups such as `table.dynamic_index(0, row).load()`, and sums along a sequential axis such as a tiled matrix product | Yes | Yes | Yes | |
-| Other updates along a sequential axis, such as a maximum, `log_add_exp` or a partial sum that is also stored | Without masks and tiles | No | No | Attach a rule |
-| Loops that compute with the input or select its rows | Yes | Yes | No | Use a `for` loop with `#[unroll]` |
-| Loops that load tiles of the input or use `#[pipeline(N)]` | No | No | No | Use a `for` loop with `#[unroll]` |
-| Tile loads of the input in a condition | No | No | No | Load the tile before the condition |
-| Lookups through tiles, such as `tiles.load([row, 0])` | No | No | No | Use `table.dynamic_index(0, row).load()` |
+| Other updates along a sequential axis, such as a maximum, `log_add_exp` or a partial sum that is also stored | Yes | No | No | Attach a rule |
+| Loops that compute with the input | Yes | Yes | [Additive loops](../operations/control-flow.md#reverse-mode-in-a-traced-loop) | Use a `for` loop with `#[unroll]` |
+| Loops that select rows with `dynamic_index` | Yes | Yes | No | Use a `for` loop with `#[unroll]` |
+| Loops that load tiles of the input directly, including `#[pipeline(stages = N)]` | Yes | Yes | Additive loops | Move the load out of nested loops and conditions |
+| Tile loads of the input in a condition | Yes | No | No | Load the tile before the condition |
+| Lookups through padded tiles, such as `tiles.load([row, 0])` with an unsigned index | Yes | Yes | Yes | |
 | Dynamic grids and prefetched scalars | No | No | No | [Specialize them](#batching-a-kernel-call) for each call |
-| `inout` arrays, scratch memory, asynchronous copies, atomic updates, peer calls and operations of one compiler | No | No | No | Attach a rule |
+| `inout` arrays, scratch memory, tile `for` loops with `#[pipeline(N)]`, asynchronous copies, atomic updates, peer calls and operations of one compiler | No | No | No | Attach a rule |
 
 [Derivative Rules and Pure Fallbacks](#derivative-rules-and-pure-fallbacks) shows how to attach a rule. Use `#[unroll]`
 without a number, because `#[unroll(2)]` keeps a loop. In an unrolled loop, select row `k` with `x.index(0, k).load()`
 instead of `dynamic_index`.
 
-A derivative can be differentiated again under the same rules, with two exceptions after reverse mode. The backward
-computation of a lookup only supports `jvp`. If the grid reads an input only in part or as several tiles, then its
-backward computation has no further derivative. Apply `jvp` first and reverse mode to its result.
+A derivative can be differentiated again under the same rules, with some limits after reverse mode. The backward
+computation of a `dynamic_index` lookup only supports `jvp`. A backward kernel with a read-write parameter has no
+further derivative. This includes the atomic updates for a padded tile selected from a table. For a higher-order
+derivative, apply `jvp` first and reverse mode to its result.
 
 "Yes" means that Ryft derives a kernel and that the host interpreter runs it. A kernel compiler can still reject a
 derived kernel, even if it accepts the original one, and its error names the operation. For example, cuTile, Triton and
 Mosaic GPU reject the backward computation of a lookup inside a condition, so load the row before the condition. The
 derived kernels have only run on one GPU, an NVIDIA GB10, through these three compilers. Other GPUs are untested.
 
-A few details matter as well:
+A fused `jvp` loads each tangent at the same position as its primal, even when a loop reads the position from a
+table. For example, `x.tiles([2]).pad(1.5)` loads `1.5` beyond the last element of `x` and zero for the corresponding
+tangent. The loop keeps its iteration bound and pipeline hint. Its condition can read references but cannot write to
+them.
 
-- **Outputs in Conditions:** All transforms reject a masked load of an output in a condition. Compute the value first
-  and store it once.
+A separate pushforward can also use a table. Load tiles directly in the kernel body or in a single loop, use one
+tile shape and boundary policy per input and keep the padding constant across iterations. The padding must have a zero
+tangent. For example, an unsigned table can select different padded tiles on each iteration when its indices need no
+runtime checks. A signed table that requires a check would risk running it twice, so Ryft rejects that loop.
+
+When a loop adds to a running sum, the backward kernel can visit the tiles in the same order. Inside or outside a
+loop, each table lookup adds its contribution to the corresponding input tile with an atomic `F32` addition.
+Overlapping tiles can receive their contributions in different orders, so the last bits can vary. For `BF16` and `F16`
+inputs Ryft accumulates in `F32` before converting the result back. A second derivative through the atomic writes is
+unsupported.
+
+For a normalized weighted sum, a separate loop can compute a maximum to subtract from every score before taking
+the exponential. If the normalization cancels this shift, use `maximum.stop_gradient()` to keep the maximum out of
+the derivative. The sum then has an additive update even though the maximum does not. If you round the weights to
+`BF16` before multiplying by the values, changing the shift can change which way the weights round. Check both
+outputs and gradients against a reference that rounds at the same steps.
+
+For `BF16` inputs with default precision, `left.dot::<f32>(right, cotangent = bf16)` lets the pullback use `BF16`
+matrix instructions. For `Y = A · B`, it rounds the incoming `dY` to `BF16` before computing `dY · Bᵀ` and `Aᵀ · dY`.
+Both products still accumulate in `F32`. The forward computation and its forward derivative are unchanged.
+Choose this separately for each product. For example, in attention you can round the cotangent of the weighted
+sum while keeping the score cotangent in `F32`. Leave out `cotangent` when small differences between terms matter.
+
+- **Outputs in Conditions.** For `linearize` and reverse mode, compute the value before storing it once. A masked
+  load of an output in a condition prevents these transforms.
 - **Padding:** If the derivative at the padding value is infinite, as for a square root at 0, then it can turn the
   derivatives of valid elements in the same tile into NaN. Choose a padding value with a finite derivative. A value
-  other than zero only works for `linearize` and reverse mode if each grid point loads a single tile of the input.
+  other than zero works for a loop as described above. For tiles selected by the grid alone, `linearize` and
+  reverse mode require a single window per input when the padding is nonzero.
 - **Checked Indices:** Ryft checks a tile index while the kernel runs if it cannot prove it valid, such as an index from
-  an array. Derived kernels keep these checks. cuTile rejects them, also in the original kernel. Its option
+  a signed array. A fused `jvp` requires the checks to be proved unnecessary. Otherwise Ryft tries a separate
+  pushforward, which preserves the checks when supported. cuTile rejects them even in the original kernel. Its option
   [`with_clamped_indices`](../api/ryft_cuda/kernels/cutile/struct.Options.html#method.with_clamped_indices) limits such
   an index to the valid range instead.
 - **Cumulative Operations:** Of the native compilers, only cuTile accepts the cumulative operations that a Rust helper

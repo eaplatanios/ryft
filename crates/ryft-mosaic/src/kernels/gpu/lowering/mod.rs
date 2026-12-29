@@ -86,12 +86,12 @@
 //!   | 192               | Computation warps | Matrix warp        | Copy warp          |
 //!
 //! Thread 128, the first of the matrix warp, issues the tensor memory products. The copy warp issues the `cp.async`
-//! copies, and thread 160, its first thread, issues the bulk copies of a pipeline. In a product ring, each of the two
-//! warps elects its issuing thread. In a pair, the thread that issues tensor memory products belongs to the first
-//! block. With 256 threads, the first 128 run the product ring and the other 128 store the preceding tile. With 192
-//! threads per block, one block or a pair can run a separate copy of the program for each of the three roles, as
-//! `streams` describes. The split-product schedule of `dual` uses 448 threads per block and divides them among
-//! pointwise work, a reduction and the issuing warps.
+//! copies, and one elected thread of it issues the bulk copies of a pipeline. In a product ring, each of the two warps
+//! elects its issuing thread. In a pair, the thread that issues tensor memory products belongs to the first block.
+//! With 256 threads, the first 128 run the product ring and the other 128 store the preceding tile. With 192 threads
+//! per block, one block or a pair can run a separate copy of the program for each of the three roles, as `streams`
+//! describes. The split-product schedule of `dual` uses 448 threads per block and divides them among pointwise work, a
+//! reduction and the issuing warps.
 //!
 //! # Where Values Live
 //!
@@ -467,6 +467,9 @@ pub(super) struct Plan {
     /// Final store whose two blocks can each compute and write half the window from their own copies.
     partitioned_store: Option<InstructionId>,
 
+    /// Stores without a join of their own, because the next instruction is an independent store that ends with one.
+    unjoined_stores: HashSet<InstructionId>,
+
     /// Stores of complete global windows that can transfer directly from shared memory instead of writing one element
     /// at a time. [`Lowering::region`] can pair adjacent stores. Each source needs a shared allocation.
     bulk_stores: HashMap<InstructionId, BulkStore>,
@@ -477,8 +480,9 @@ pub(super) struct Plan {
     /// Shared buffers that hold the packed inputs of each native matrix instruction or scale transfer, aligned to 256
     /// bytes, or to [`MATRIX_ALIGNMENT`](pipeline::MATRIX_ALIGNMENT) if TMA writes them. A WGMMA product with such
     /// transfers also lists its transaction barrier. A WGMMA pair lists common inputs and the barrier only on its first
-    /// product. Tensor memory instructions that borrow all the buffers of another instruction appear in
-    /// [`MatrixPlan::transports`] instead.
+    /// product. An instruction with a native transfer in [`Self::transfers`] lists only the transaction barrier. Tensor
+    /// memory instructions that borrow all the buffers of another instruction appear in [`MatrixPlan::transports`]
+    /// instead.
     ///
     /// `Plan::plan_body` fills this. Emission reads it through [`Lowering::instruction_scratch`].
     instruction_scratch: Vec<(InstructionId, Vec<ArrayType>)>,
@@ -933,6 +937,9 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                     ClusterOrder::Shared
                 },
                 global_accesses: RefCell::default(),
+                unjoined_stores: plan.unjoined_stores.clone(),
+                copy_reads: RefCell::default(),
+                completed_copies: Vec::new(),
                 local_pipeline: false,
                 last_barrier: None,
                 last_allocation: None,
@@ -955,7 +962,14 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 lowering.redistribute_registers(block, limits)?;
             }
 
-            if plan.product_rings.values().any(Result::is_ok) {
+            // The warp of the elected thread fences each bulk refill together. If two blocks share tiles, all threads
+            // have already done so before the blocks meet, and one fixed thread issues the copies. An election also
+            // waits for all threads that its mask names, so every warp must be complete.
+            let elects = !launch.shares_tiles()
+                && launch.threads_per_block().is_multiple_of(32)
+                && plan.pipelines.values().any(|pipeline| lowering.bulk_transfer(pipeline).is_some());
+
+            if elects || plan.product_rings.values().any(Result::is_ok) {
                 let width = lowering.index(block, 32)?;
                 let warp = append(block, arith::divui(lowering.thread, width, location)?)?;
                 let word = mlir_context.signless_integer_type(32);
@@ -965,7 +979,10 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 let limit = lowering.integer(block, 32, 31)?;
                 let inputs = [mask, warp, source, limit];
                 let warp = lowering.integer_intrinsic(block, "llvm.nvvm.shfl.sync.idx.i32", &inputs, 32)?;
-                lowering.warp = Some(append(block, arith::index_cast(warp, mlir_context.index_type(), location)?)?);
+                let index = append(block, arith::index_cast(warp, mlir_context.index_type(), location)?)?;
+                let elected =
+                    elects.then(|| append(block, nvvm::elect_sync(&[mask], &[], &[], true, location)?)).transpose()?;
+                lowering.warp = Some(Warp { index, elected });
             }
 
             // Each thread waits before the first global access. The block barrier keeps even independent parameter
@@ -1121,6 +1138,9 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 lowering.block_barrier(block)?;
                 lowering.whole_cluster_barrier(block, lowering.cluster_order)?;
             }
+
+            // No event has to follow the last reads.
+            lowering.record_copy_reads()?;
 
             // Clusters have disjoint storage, and so do independent pairs. All of them follow the same protocol,
             // so simulate two blocks that cooperate or share tiles.
@@ -1555,6 +1575,20 @@ enum AtomicUpdate {
     Elementwise(AtomicOperation),
 }
 
+/// Values that each warp computes once at the start of the kernel.
+#[derive(Copy, Clone)]
+struct Warp<'c, 't> {
+    /// Index of the current warp in its block, as an MLIR `index` value that thread zero of the warp broadcasts. The
+    /// [module documentation of rings](products) explains why the roles of whole warps use it instead of the thread.
+    index: KernelValue<'c, 't>,
+
+    /// Predicate that holds in the same thread of the warp throughout the kernel, unlike [`Lowering::elected`], which
+    /// elects at every step. The elected thread in the warp of the [copy issuer](Lowering::copy_issuer) issues the
+    /// [bulk copies](Lowering::bulk_transfer) of all loops. The predicate is `None` if no loop has such copies, if two
+    /// blocks share tiles or if a warp is incomplete.
+    elected: Option<KernelValue<'c, 't>>,
+}
+
 /// State of the one streamed output that the grid can carry between programs.
 struct DeferredStore<'c, 't> {
     /// Owner of the allocation spanning both halves.
@@ -1616,7 +1650,8 @@ enum Participants {
     /// The thread that issues and commits tensor memory products. In a cluster, one issue covers both blocks of a pair.
     TensorIssuer,
 
-    /// The thread that issues bulk copies and waits for them, which is the first one in the copy warp if there is one.
+    /// The [thread](Lowering::copy_issuer) that owns the transaction barriers of a copy pipeline and issues the copies
+    /// of a product pipeline, which is the first one in the copy warp if there is one.
     CopyIssuer,
 
     /// The whole warp that issues the products of a ring, or that of a product pipeline, which also packs block-scaled
@@ -1696,11 +1731,10 @@ struct Lowering<'c, 't> {
     /// for barriers that join both blocks.
     pair_rank: Option<KernelValue<'c, 't>>,
 
-    /// Index of the current warp in its block, as an MLIR `index` value that thread zero of the warp broadcasts once
-    /// at the start of the kernel. Only kernels with a [product ring](ProductRing) have it, including those with a
-    /// [product stream](Plan::stream). [`Self::with_participants`] otherwise computes the same index from the thread.
-    /// The [module documentation of rings](products) explains why they use the broadcast one.
-    warp: Option<KernelValue<'c, 't>>,
+    /// Current warp. Only kernels with a [product ring](ProductRing), a [product stream](Plan::stream) or an
+    /// [elected thread](Warp::elected) have it. [`Self::with_participants`] otherwise computes the index of the warp
+    /// from the thread.
+    warp: Option<Warp<'c, 't>>,
 
     /// Rank of the current block in a cluster whose blocks
     /// [run one program each](Launch::with_blocks_per_program), or `None` for any other launch. Such blocks only meet
@@ -1748,8 +1782,8 @@ struct Lowering<'c, 't> {
     /// length of [`Self::copy_groups`].
     pipeline_groups: usize,
 
-    /// Owners of the scratch buffers that have been the destination of a copy. Later reads of these buffers are
-    /// recorded as events, so that the simulator can prove that the copy was complete and published.
+    /// Owners of the shared buffers that have been the destination of a copy. Later reads of these buffers are recorded
+    /// as events, so that the simulator can prove that the copy was complete and published.
     copy_destinations: HashSet<ValueId>,
 
     /// Shared buffers for packed inputs, keyed by the instruction that owns them in [`Plan::instruction_scratch`].
@@ -1793,6 +1827,17 @@ struct Lowering<'c, 't> {
     /// Emitted accesses to global memory, which justify [`Self::cluster_order`]. The functions that emit single
     /// accesses do not modify the lowering otherwise, hence the cell.
     global_accesses: RefCell<GlobalAccesses>,
+
+    /// Copy of [`Plan::unjoined_stores`] for [`Self::store_barrier`].
+    unjoined_stores: HashSet<InstructionId>,
+
+    /// Reads of [`Self::copy_destinations`] that were emitted after the last recorded event, each with its instruction
+    /// and the type of the destination. [`Self::record_copy_reads`] turns them into events.
+    copy_reads: RefCell<Vec<(InstructionId, ValueId, ArrayType)>>,
+
+    /// Transaction barriers of the copies that every thread has waited for, each with its owner.
+    /// [`Self::retire_copies`] invalidates them.
+    completed_copies: Vec<(KernelValue<'c, 't>, ValueId)>,
 
     /// Whether the current pipeline only accesses the [local ring and carries](Plan::block_local_pipeline).
     local_pipeline: bool,
@@ -2018,7 +2063,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
             };
         }
-        self.record_global_access(buffer, ReferenceAccessMode::Read);
+        self.record_access(buffer, ReferenceAccessMode::Read);
         append(
             block,
             memref::load(
@@ -2041,7 +2086,7 @@ impl<'c, 't> Lowering<'c, 't> {
         index: KernelValue<'c, 't>,
         value: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
-        self.record_global_access(buffer, ReferenceAccessMode::Write);
+        self.record_access(buffer, ReferenceAccessMode::Write);
         block.append_operation(memref::store(value, buffer.memref(), &[index], false, None, self.location)?)?;
         Ok(())
     }
@@ -2075,7 +2120,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     if self.deferred_store.is_some() { 128 } else { self.synchronization[0].participants().get() };
                 let first = if participants == Participants::CopyWarp { threads - 32 } else { tensor_issuer(threads) };
                 thread = match self.warp {
-                    Some(warp) => warp,
+                    Some(warp) => warp.index,
                     None => {
                         let width = self.index(block, 32)?;
                         append(block, arith::divui(thread, width, self.location)?)?
@@ -2346,6 +2391,18 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
+    /// Ends a store with a [barrier](Self::barrier), unless the [next store](Plan::unjoined_stores) ends with one that
+    /// covers both. The record of global accesses then rejects other accesses to the destination before that barrier.
+    fn store_barrier(&mut self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
+        let store = self.event_instruction();
+        if self.unjoined_stores.contains(&store) {
+            self.global_accesses.get_mut().omit_join(store);
+            return Ok(());
+        }
+
+        self.barrier(block)
+    }
+
     /// Joins the same threads as [`Self::barrier`] but always with [`ClusterOrder::Global`]. Use this after a block has
     /// accessed the shared memory of the other one, which [`ClusterOrder::Shared`] does not cover.
     fn global_barrier(&mut self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
@@ -2406,6 +2463,8 @@ impl<'c, 't> Lowering<'c, 't> {
             self.wait_groups(block, 0)?;
         }
 
+        self.record_copy_reads()?;
+
         // The simulator only needs a block barrier that orders new communication, so skip the event of any other one.
         // A cluster always records the event because a cluster barrier that follows needs both blocks to arrive.
         if self.pair_rank.is_some() || self.synchronization[0].needs_barrier() {
@@ -2418,6 +2477,10 @@ impl<'c, 't> Lowering<'c, 't> {
             };
             self.record_uniform_synchronization(event)?;
             self.next_barrier += 1;
+        }
+
+        if self.pair_rank.is_none() {
+            self.global_accesses.get_mut().join();
         }
 
         self.record_store(StoreAction::Join);
@@ -2459,6 +2522,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Checks that both blocks reach the same site after their local barriers.
     fn record_cluster_barrier(&mut self, order: ClusterOrder) -> Result<(), Error> {
         self.record_uniform_synchronization(SynchronizationEvent::ClusterBarrier { site: self.next_barrier, order })?;
+        self.global_accesses.get_mut().join();
         self.record_store(StoreAction::JoinPair);
         self.next_barrier += 1;
         Ok(())
@@ -2504,6 +2568,8 @@ impl<'c, 't> Lowering<'c, 't> {
             return Ok(());
         }
 
+        self.record_copy_reads()?;
+
         let instruction = self.current_instruction.unwrap();
         for (index, plan) in self.synchronization.iter_mut().enumerate() {
             if cta_index.is_none_or(|cta| cta == index) {
@@ -2523,6 +2589,8 @@ impl<'c, 't> Lowering<'c, 't> {
             return Ok(());
         }
 
+        self.record_copy_reads()?;
+
         let instruction = self.event_instruction();
         for plan in &mut self.synchronization {
             plan.record_uniform(instruction, event.clone())?;
@@ -2536,6 +2604,8 @@ impl<'c, 't> Lowering<'c, 't> {
         if self.stream.is_some() {
             return Ok(());
         }
+
+        self.record_copy_reads()?;
 
         let instruction = self.event_instruction();
         for plan in &mut self.synchronization {
@@ -2559,11 +2629,49 @@ impl<'c, 't> Lowering<'c, 't> {
         self.current_instruction.unwrap_or_else(|| InstructionId::new(RegionId::new(usize::MAX), 0))
     }
 
-    /// Records a native access to `buffer` if it lives in global memory.
-    fn record_global_access(&self, buffer: &Buffer<'c, 't>, mode: ReferenceAccessMode) {
+    /// Records a native access to `buffer` if it lives in global memory or reads the destination of a copy.
+    ///
+    /// Every function that emits a native load or store of a [`Buffer`] must call this one at the same place, because
+    /// the checks cannot notice an access that nobody recorded. [`Self::load`] and [`Self::store`] already do. An
+    /// operation that evaluates its inputs through [`Self::load`] therefore needs nothing else, and an expression that
+    /// its consumer evaluates later is recorded where the consumer loads it. A matrix instruction that reads a tile
+    /// itself records a [`SynchronizationEvent::Access`] in its issuing thread instead.
+    ///
+    /// The functions that emit loads only borrow the lowering. This function therefore only notes the reads of copy
+    /// destinations, and [`Self::record_copy_reads`] turns them into events.
+    fn record_access(&self, buffer: &Buffer<'c, 't>, mode: ReferenceAccessMode) {
         if matches!(buffer.storage, Storage::Global(_)) {
             self.global_accesses.borrow_mut().record(buffer.owner, self.event_instruction(), mode);
+        } else if mode == ReferenceAccessMode::Read && self.copy_destinations.contains(&buffer.owner) {
+            let read = (self.event_instruction(), buffer.owner, buffer.r#type.clone());
+            let mut reads = self.copy_reads.borrow_mut();
+            if !reads.contains(&read) {
+                reads.push(read);
+            }
         }
+    }
+
+    /// Records the reads that [`Self::record_access`] has noted as events of every thread.
+    ///
+    /// The functions that record events call this one first, so that each read keeps its place between the preceding
+    /// and the following event. Code that adds events to [`Self::synchronization`] directly must do the same. Each
+    /// event covers the complete destination, even if the read selects a part of it, because the destination remains
+    /// reserved as a whole until the wait.
+    fn record_copy_reads(&mut self) -> Result<(), Error> {
+        for (instruction, value, r#type) in self.copy_reads.take() {
+            let axes = shape(&r#type)?.into_iter().map(|size| ArraySliceAxis::new(0, size, 1)).collect();
+            let event = SynchronizationEvent::Access {
+                value,
+                transform: ArrayReferenceTransform::Slice { axes },
+                mode: ReferenceAccessMode::Read,
+            };
+
+            for plan in &mut self.synchronization {
+                plan.record_uniform(instruction, event.clone())?;
+            }
+        }
+
+        Ok(())
     }
 
     /// Emits the sequential part of the grid inside one parallel program and lowers the entry region in its innermost
@@ -2676,6 +2784,18 @@ impl<'c, 't> Lowering<'c, 't> {
 
         inputs.extend(coordinates.iter().copied().map(Lowered::Dimension));
 
+        // One join publishes the transaction barriers of all explicit copies and native transfers, wherever the program
+        // issues them.
+        let tokens = plan.tma_copies.iter().map(TmaCopyPlan::token);
+        let mut barriers = tokens.map(|token| (token, self.storage[&token].memref())).collect::<Vec<_>>();
+        for (&owner, transfer) in plan.transfers.loads() {
+            barriers.push((owner, self.instruction_scratch[&transfer.instruction()][0]));
+        }
+
+        if !barriers.is_empty() {
+            self.initialize_copies(block, &barriers)?;
+        }
+
         self.region(block, plan, kernel.definition().body().entry_region_ref(), &inputs)?;
 
         // An ordinary write, a bulk product store or a partitioned window store can end with the required join.
@@ -2691,6 +2811,15 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.barrier(block)?;
             }
         }
+
+        // The transaction barriers of copies retire after the last join of the program. A pair usually ends with this
+        // join, which also keeps the issuing block alive until the other one has received its copies. A single block
+        // gets a block barrier here.
+        if !self.completed_copies.is_empty() && !self.ends_with_barrier(block)? {
+            self.barrier(block)?;
+        }
+
+        self.retire_copies(block)?;
 
         Ok(())
     }
@@ -2904,7 +3033,6 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let elements = count / threads;
         if (2..=8).contains(&elements) {
-            self.record_copy_read(reference)?;
             let mut values = Vec::with_capacity(elements);
             for offset in (0..count).step_by(threads) {
                 let offset = self.index(block, offset)?;
@@ -2926,8 +3054,6 @@ impl<'c, 't> Lowering<'c, 't> {
         {
             return self.read(block, reference, output, padding, None);
         }
-
-        self.record_copy_read(reference)?;
 
         // The valid elements of a view form a prefix on each axis, so the view is complete if its last element is
         // valid. This check also accounts for axes removed by indexing. The global allocation and the shared
@@ -2986,7 +3112,6 @@ impl<'c, 't> Lowering<'c, 't> {
         other: Option<&Buffer<'c, 't>>,
         mask: Option<&Buffer<'c, 't>>,
     ) -> Result<(), Error> {
-        self.record_copy_read(reference)?;
         self.read_elements(block, reference, output, other, mask)?;
         self.barrier(block)
     }
@@ -3044,7 +3169,8 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::Equal, self.location)?).map(Some)
     }
 
-    /// Writes the elements of `input` that are valid in the view and selected by `mask`, followed by a block barrier.
+    /// Writes the elements of `input` that are valid in the view and selected by `mask`, followed by a
+    /// [barrier](Self::store_barrier).
     ///
     /// Each element belongs to a single thread in the program. An atomic `update` allows other programs to contribute
     /// to the same destination.
@@ -3085,7 +3211,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 None => emit(self, block)?,
             }
 
-            return self.barrier(block);
+            return self.store_barrier(block);
         }
 
         let emit = |lowering: &mut Self, body: &mut DetachedBlock<'c, 't>, index| {
@@ -3097,7 +3223,7 @@ impl<'c, 't> Lowering<'c, 't> {
             self.distributed(block, count, emit)?;
         }
 
-        self.barrier(block)
+        self.store_barrier(block)
     }
 
     /// Writes one half of a complete window per block. Both blocks have the same immutable inputs. Assigning
@@ -3127,7 +3253,7 @@ impl<'c, 't> Lowering<'c, 't> {
             },
         )?;
 
-        self.barrier(block)
+        self.store_barrier(block)
     }
 
     /// Loads both expressions before either write, so their common inputs can stay in registers.
@@ -3522,9 +3648,10 @@ impl<'c, 't> Lowering<'c, 't> {
                 // The only user gathers these rows directly into its output.
                 return Ok(());
             }
-            if plan.transfers.loads().contains_key(&owner) {
+            if let Some(transfer) = plan.transfers.loads().get(&owner) {
                 let output = self.storage[&owner].clone();
-                self.transfer(block, &plan.transfers, values, &output)?;
+                let source = values[region.input_ids()[transfer.parameter()].index()].as_ref().unwrap();
+                self.transfer(block, transfer, &source.reference().buffer, values, &output)?;
                 values[atom.index()] = Some(Lowered::Array(output));
                 return Ok(());
             }
@@ -3820,7 +3947,6 @@ impl<'c, 't> Lowering<'c, 't> {
             KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_)) if let Some(role) = role => {
                 let reference = inputs[0].reference();
                 let output = output.unwrap();
-                self.record_copy_read(reference)?;
                 let count = output.r#type.element_count()?.unwrap();
                 self.row_role(block, role, count, |lowering, body, index| {
                     let value = lowering.read_element(body, reference, index, None, None)?;
@@ -3831,7 +3957,6 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_)) if output.is_none() => {
                 let window = inputs[0].reference().clone();
-                self.record_copy_read(&window)?;
                 if plan.scalar_loads.contains(&output_ids[0]) {
                     let zero = self.index(block, 0)?;
                     let index = self.read_element(block, &window, zero, None, None)?;
@@ -3846,7 +3971,10 @@ impl<'c, 't> Lowering<'c, 't> {
                     let source = self.copy_source(block, inputs[0].reference(), &[], &[])?;
                     let destination = self.reference(block, output.clone())?;
                     let token = self.issue_copy(block, &source, &destination, owner, Some(CopyRole::Scales))?;
-                    self.wait(block, token, 0)?;
+                    self.wait(block, token)?;
+                    self.block_barrier(block)?;
+                    self.retire_copies(block)?;
+                    self.barrier(block)?;
                 } else if plan.matrix.prefetches.contains(&output_ids[0]) {
                     let source = self.copy_source(block, inputs[0].reference(), &[], &[])?;
                     let destination = self.reference(block, output.clone())?;
@@ -4005,6 +4133,17 @@ impl<'c, 't> Lowering<'c, 't> {
                 vec![]
             }
             KernelOperation::AsyncCopy(operation) => {
+                // The transaction barriers are ready since the start of the program. However, all threads must first
+                // finish with the previous contents of a destination that an earlier operation uses. The destination is
+                // the allocation itself, so an operation that reaches it through a view has to follow one that names it.
+                let destination = instruction.inputs()[1];
+                if self.tma_descriptors.contains_key(&(output_ids[0], TmaWindow::Whole))
+                    && region.instructions()[..instruction_index].iter().any(|row| row.inputs().contains(&destination))
+                {
+                    self.fence_async_shared(block)?;
+                    self.barrier(block)?;
+                }
+
                 let source =
                     self.copy_source(block, inputs[0].reference(), operation.source_transforms(), &inputs[2..])?;
                 let role = plan.transfer_threads(id).map(CopyRole::Threads);
@@ -4013,8 +4152,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             KernelOperation::Wait(_) => {
                 let Lowered::Token(token) = &inputs[0] else { unreachable!() };
-                let thread = plan.transfer_threads(id).map_or(0, |threads| threads.start);
-                self.wait(block, *token, thread)?;
+                self.wait(block, *token)?;
                 vec![]
             }
             KernelOperation::MaskedLoad(_) => {
@@ -4579,14 +4717,14 @@ impl<'c, 't> Lowering<'c, 't> {
 
             let counter = body.argument(0)?.as_ref();
 
-            let mut issue = 0..0;
+            let mut issues = Vec::new();
             if let Some(pipeline) = pipeline {
                 let index_type = self.mlir_context.index_type();
                 let start = append(block, arith::index_cast(lower, index_type, self.location)?)?;
                 let end = append(block, arith::index_cast(upper, index_type, self.location)?)?;
                 let ahead = pipeline.stages() - 1;
-                // A private ring needs only local publication during initialization and steady state.
-                // Both blocks still meet at the drain before the storage can be reused.
+                // A private ring needs only block barriers from its initialization until its storage is free again. A
+                // later operation in which one block accesses the storage of the other one has its own join.
                 self.local_pipeline =
                     self.pair_rank.is_some() && self.pair_base.is_none() && plan.block_local_pipeline(source_body);
                 self.begin_pipeline(block, pipeline)?;
@@ -4597,11 +4735,13 @@ impl<'c, 't> Lowering<'c, 't> {
                 // Issue the farthest tile before waiting on the oldest. The wait for a bulk copy follows its ring slot,
                 // while ordinary groups use a constant queue depth even at the tail.
                 let current = append(&mut body, arith::index_cast(counter, index_type, self.location)?)?;
-                let first = self.synchronization[0].record_count();
+                let first = self.synchronization.iter().map(CtaSynchronization::record_count).collect::<Vec<_>>();
                 self.issue_pipeline(&mut body, pipeline, &carries, current, end, ahead)?;
-                issue = first..self.synchronization[0].record_count();
+                issues.extend(
+                    first.into_iter().zip(&self.synchronization).map(|(first, plan)| first..plan.record_count()),
+                );
                 self.wait_pipeline(&mut body, pipeline, start, current)?;
-                self.pipeline_inputs(&mut body, pipeline, &plan.matrix, current)?;
+                self.pipeline_inputs(&mut body, pipeline, current)?;
             }
 
             // The induction value is the same in all threads of the block, so it needs no storage. The exclusive end is
@@ -4643,7 +4783,6 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
             }
 
-            self.local_pipeline = false;
             if let Some(pending) = pending {
                 self.end_updates(block, lower, upper, pending)?;
             }
@@ -4651,8 +4790,10 @@ impl<'c, 't> Lowering<'c, 't> {
             block.append_operation(scf::r#for(lower, upper, step, &[], false, body.try_into()?, self.location)?)?;
 
             if let Some(pipeline) = pipeline {
-                self.end_pipeline(block, pipeline, issue)?;
+                self.end_pipeline(block, pipeline, &issues)?;
             }
+
+            self.local_pipeline = false;
 
             // The scalars in registers only serve the body. Later consumers read the original carries.
             carries = enclosing_carries;
@@ -5177,6 +5318,7 @@ mod tests {
             packed_product: None,
             copy_depth: 1,
             copy_groups: Vec::new(),
+            completed_copies: Vec::new(),
             pipeline_barriers: None,
             pipeline_groups: 0,
             copy_destinations: HashSet::new(),
@@ -5195,6 +5337,8 @@ mod tests {
             next_barrier: 0,
             cluster_order: ClusterOrder::Global,
             global_accesses: RefCell::default(),
+            unjoined_stores: HashSet::new(),
+            copy_reads: RefCell::default(),
             local_pipeline: false,
             last_barrier: None,
             last_allocation: None,
@@ -6772,7 +6916,9 @@ mod tests {
         let inputs = vec![input, Array::scalar(1u32).unwrap()];
         assert_eq!(definition.interpret(inputs, 1), Ok(vec![Array::vector(vec![3f32; 256]).unwrap()]));
         for copy in named_operations::<8>(&explicit, "nvvm.cp.async.bulk.shared.cluster.global") {
-            let guard = copy.parent_operation().unwrap().unwrap();
+            let elected = copy.parent_operation().unwrap().unwrap();
+            assert_eq!(producer(elected.operand_value(0).unwrap()).name().as_str(), Ok("nvvm.elect.sync"));
+            let guard = elected.parent_operation().unwrap().unwrap();
             let active = producer(guard.operand_value(0).unwrap());
             let check = producer(active.operand_value(0).unwrap());
             let upper = producer(check.operand_value(1).unwrap());

@@ -1097,16 +1097,7 @@ impl<'o> Initialization<'o> {
             let caller_input = ValueId::new(region.id(), caller_input);
             let origin = self.value_bindings.get(&caller_input).copied().unwrap_or(caller_input);
             let body_input = body_region.input_ids()[input_index];
-            let body_output = body_region.output_ids()[input_index];
-            let input_type = body_region.atoms()[body_input.index()].r#type();
-
-            // A reference keeps its identity and a static dimension keeps its extent. Every other carry must return its
-            // own input unchanged, including through any nested control flow.
-            let is_invariant = body_output == body_input
-                || input_type.is_reference()
-                || matches!(input_type.as_ref(), ArrayIrType::Dimension(dimension) if dimension.extent().is_some())
-                || body_region.forwarded_input_index(body_output, &mut forwarded_inputs)? == Some(input_index);
-            if is_invariant {
+            if body_region.preserves_loop_input(input_index, &mut forwarded_inputs)? {
                 let condition_input = condition_region.input_ids()[input_index];
                 condition_values.insert(ValueId::new(condition_region.id(), condition_input), origin);
                 body_values.insert(ValueId::new(body_region.id(), body_input), origin);
@@ -2168,15 +2159,6 @@ trait RegionRefKernelStructureExtension {
         extensions: &BTreeMap<InstructionId, ExtensionDeclaration>,
         programs: usize,
     ) -> Result<(), KernelInitializationError>;
-
-    /// Returns the index of the input of this region that `atom` forwards unchanged on every path, or [`None`] if no
-    /// such input can be proved. Cache the result relative to the region so that shared branches can reuse it even when
-    /// their callers pass different values.
-    fn forwarded_input_index(
-        self,
-        atom: AtomId,
-        forwarded_inputs: &mut BTreeMap<ValueId, Option<usize>>,
-    ) -> Result<Option<usize>, ProgramError>;
 }
 
 impl<Extension: KernelExtension> RegionRefKernelStructureExtension
@@ -2552,6 +2534,45 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
         }
 
         Ok(())
+    }
+}
+
+/// Values that preserve their identity through kernel control flow.
+pub(crate) trait RegionRefKernelForwardingExtension {
+    /// Returns whether the carry at `index` retains its initial value throughout this loop body.
+    fn preserves_loop_input(
+        self,
+        index: usize,
+        forwarded_inputs: &mut BTreeMap<ValueId, Option<usize>>,
+    ) -> Result<bool, ProgramError>;
+
+    /// Returns the index of the input of this region that `atom` forwards unchanged on every path, or [`None`] if no
+    /// such input can be proved. Cache the result relative to the region so that shared branches can reuse it even when
+    /// their callers pass different values.
+    fn forwarded_input_index(
+        self,
+        atom: AtomId,
+        forwarded_inputs: &mut BTreeMap<ValueId, Option<usize>>,
+    ) -> Result<Option<usize>, ProgramError>;
+}
+
+impl<Extension: KernelExtension> RegionRefKernelForwardingExtension
+    for RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>
+{
+    fn preserves_loop_input(
+        self,
+        index: usize,
+        forwarded_inputs: &mut BTreeMap<ValueId, Option<usize>>,
+    ) -> Result<bool, ProgramError> {
+        // A reference keeps its identity and a static dimension keeps its extent. Every other carry must return its own
+        // input unchanged, including through any nested control flow.
+        let input = self.input_ids()[index];
+        let output = self.output_ids()[index];
+        let input_type = self.atoms()[input.index()].r#type();
+        Ok(output == input
+            || input_type.is_reference()
+            || matches!(input_type.as_ref(), ArrayIrType::Dimension(dimension) if dimension.extent().is_some())
+            || self.forwarded_input_index(output, forwarded_inputs)? == Some(index))
     }
 
     fn forwarded_input_index(

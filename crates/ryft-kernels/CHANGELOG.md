@@ -45,7 +45,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   `VerifiedKernel`.
 - Tile helpers can use dimensions for indices with `TileRead<V, I>` and `TileWrite<V, I>`. The index type `I` defaults
   to the array type `V`.
-- Added `VerifiedKernel::jvp` to compute a portable kernel's outputs and their forward derivatives in one launch.
+- Added `VerifiedKernel::jvp` to compute a portable kernel's outputs and their forward derivatives in one launch,
+  including loops and branches that load tiles at positions read from a table.
 - Added `VerifiedKernel::pushforward`, `VerifiedKernel::transpose`, and `VerifiedKernel::pullback` to compute only the
   tangents of a kernel or the cotangents of its inputs. They support bodies that consist of array IR, tile loads and
   masked loads and stores. The steps of a sequential grid axis can share an output window if they accumulate into it
@@ -59,6 +60,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   A loop can initialize a reference when a counter comparison proves the body executes at least once.
 - Added `KernelExtension::reference_slice` to describe a contiguous range of a reference along one axis. Verification
   and interpretation use that range to check initialization and conflicts with pending accesses.
+- Added pullbacks of additive loops and tile loads at positions read from a table. Overlapping contributions use atomic
+  `F32` additions. The order of additions can vary between runs.
 
 ### Changed
 

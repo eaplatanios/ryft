@@ -33,6 +33,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - Added `<<`, `>>`, `<<=`, `>>=`, `shift_left`, `shift_right`, `shift_right_logical`, `shift_right_arithmetic` and
   `count_leading_zeros` for integer arrays in `#[kernel]`. `>>` is arithmetic for signed and logical for unsigned
   elements.
+- Added `left.dot::<f32>(right, cotangent = bf16)` in `#[kernel]` to round the output cotangent of a product of two
+  `BF16` inputs before computing their gradients.
+- Added `value.stop_gradient()` in `#[kernel]` to treat an array as a constant during differentiation.
 
 ### Changed
 

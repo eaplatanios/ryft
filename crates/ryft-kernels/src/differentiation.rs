@@ -69,27 +69,30 @@
 //! # Supported Bodies
 //!
 //! A JVP supports array IR as well as tile and masked loads and stores that are not atomic. It supports loops and
-//! conditions only if the whole body is in array IR.
+//! conditions with the same accesses. Loop conditions may read references but must leave their contents unchanged.
 //!
 //! The pushforward and the transpose support array IR, tile loads, masked loads, masked stores and window masks with
 //! the following limits. The errors name the input or the operation that causes them.
 //!
 //!   - **Tiles of a Differentiated Input:** If the body loads tiles from such an input, then it cannot access the input
-//!     in another way. The start of each tile must be computed from the grid coordinates alone, and loops and
-//!     conditions cannot load it. Unroll a loop with `#[unroll]` if its iterations load different tiles. A padding
-//!     value other than zero is unsupported if the tiles need [several windows](#shared-elements). A transpose that is
-//!     not part of a pullback does not support it for [leading axes](#shared-elements) either.
+//!     in another way. For tiles at positions computed from the grid coordinates, a padding value other than
+//!     zero is unsupported if the tiles need [several windows](#shared-elements). A transpose that is not part of
+//!     a pullback does not support it for [leading axes](#shared-elements) either.
+//!   - **Tiles at Dynamic Positions:** The body can load tiles directly or in a loop, including at positions read
+//!     from a table. Use a single tile shape and boundary policy per input. The source must be the whole array,
+//!     the padding must be invariant with zero tangent, and a loop must have no runtime checks. Move tile loads
+//!     out of nested loops and conditions.
 //!   - **Tiles of Other Inputs:** The body can load any tiles, including those that start at a loop counter or at an
 //!     index from another array, as long as their position does not depend on a differentiated input.
 //!   - **Loops and Conditions:** Some loads work in a loop or a condition only if none of its computations depend on a
-//!     differentiated input and it does not access an output. These are tile loads, window masks and those masked loads
+//!     differentiated input and it does not access an output. These include window masks and masked loads
 //!     that replace elements outside of the array with a value other than zero. Move them out of the loop or the
-//!     condition otherwise, or unroll the loop with `#[unroll]`. If a cotangent must pass through the loop state,
-//!     use a `for` loop with a fixed number of iterations and `#[unroll]`.
-//!   - **Lookups in a Differentiated Input:** A transpose does not support a loop around a load whose index comes from
-//!     another array (e.g., `table.dynamic_index(0, row)`), so unroll the loop with `#[unroll]`. It supports such a
-//!     load in a condition, but its kernel then updates an array at a dynamic position, which no GPU compiler accepts.
-//!     Load the row before the condition to avoid this.
+//!     condition otherwise, or unroll the loop with `#[unroll]`. A transpose can pass a cotangent through an
+//!     [additive loop](ryft_core::WhileOperation) with a scalar predicate. For other updates, use a `for` loop with
+//!     a fixed number of iterations and `#[unroll]`.
+//!   - **Row Lookups:** For a lookup inside a loop, use a tile load instead of `table.dynamic_index(0, row)`.
+//!     A transpose supports `dynamic_index` in a condition, but its kernel then updates an array at a dynamic
+//!     position, which no GPU compiler accepts. Load the row before the condition to avoid this.
 //!   - **Outputs:** Tile accesses and masked swaps are unsupported, as are masked loads in a loop or a condition from
 //!     an output window that may extend past its array. If the result depends on the window mask of an output, then
 //!     that output must have a tangent and, in a transpose, be selected.
@@ -121,13 +124,13 @@
 //! The first step can initialize the window with any value (e.g., `if k == 0 { y.store(bias.load()) }`). The condition
 //! can compare the coordinate with constants in any way that gives the same result for all later steps (e.g., `k < 1`).
 //! The later steps can use `accumulate`, or `store` the loaded contents plus or minus another value. A loop that adds
-//! to the window must be unrolled with `#[unroll]`. The derivatives reject a kernel whose later steps use the contents
-//! in another way (e.g., scale or overwrite them, compute a maximum, store them to a second output, or add to a row
-//! whose index comes from an array). They also reject a sequential axis if verification must enumerate the grid to
-//! compare the windows of an output, because its steps may then share windows in other ways.
+//! to the window must be unrolled with `#[unroll]`. The pushforward and transpose reject a kernel whose later steps
+//! use the contents in another way (e.g., scale or overwrite them, compute a maximum, store them to a second output,
+//! or add to a row whose index comes from an array). They also reject a sequential axis if verification must enumerate
+//! the grid to compare the windows of an output, because its steps may then share windows in other ways.
 //!
-//! A JVP has no such requirement but supports fewer conditions. Use the pushforward if the kernel accumulates tiles or
-//! masked windows after a condition such as `if k == 0`.
+//! A fused JVP follows the original writes. For example, a branch that initializes the output when `k == 0` also
+//! initializes its tangent, and subsequent steps can accumulate into both windows.
 //!
 //! # Shared Elements
 //!
@@ -179,6 +182,16 @@
 //! these windows, and the outputs add up after the call. Write a stencil over a large array with such tiles, because
 //! a single window that overlaps those of other grid points needs a leading axis for every grid axis.
 //!
+//! A tile selected using a table or loop counter can overlap another tile in the same iteration, a later iteration
+//! or another grid point. The transpose adds each contribution to a zero-initialized read-write parameter
+//! using [`TileStoreOperation::with_reduce_sum`](crate::TileStoreOperation::with_reduce_sum). The order can vary,
+//! so the last bits of the sum can differ between runs. The kernel keeps the cotangent of an invariant value
+//! (e.g., a query shared across iterations) in the loop and writes it once.
+//!
+//! These tile additions require `F32` accumulation. For `BF16` and `F16`, the transpose preserves the conversions
+//! in the derivative of each operation, widens each contribution for the sum and converts the result back after
+//! combining the windows. The read-write parameter prevents a second derivative through this kernel.
+//!
 //! If the grid does not read an input completely, then no grid point stores the cotangents of the elements that it
 //! skips. The kernel then adds to an array of zeros that the caller supplies, for which it has a read-write parameter.
 //! It does the same if [verification](crate::initialization) cannot prove that the grid covers the input or that the
@@ -218,26 +231,25 @@
 //! );
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
 use ryft_core::macros::check_count;
 use ryft_core::{
-    Array, ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayReferenceTransform, ArrayType, Context,
-    DifferentiableOperation, DifferentiableType, DifferentiationContext, DifferentiationDriver, DifferentiationDual,
-    DifferentiationError, DifferentiationPolicy, Dimension, MaybeZero, MemberDifferentiableOperation, Operation,
-    ProgramError, ReferenceReadOperation, ReferenceWriteOperation, ResidualZeroProvider, Typed, TypedProgram, Zero,
-    validated_reference_access_descriptors,
+    Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform, ArrayType,
+    ConditionOperation, Context, DifferentiableOperation, DifferentiableType, DifferentiationContext,
+    DifferentiationDriver, DifferentiationDual, DifferentiationError, DifferentiationPolicy, Dimension, MaybeZero,
+    MemberDifferentiableOperation, Operation, OperationPayloadProjection, ProgramError, ReferenceAccessMode,
+    ReferenceEffect, ReferenceReadOperation, ReferenceWriteOperation, RegionRef, ResidualZeroProvider, Type, Typed,
+    TypedProgram, ValueId, WhileOperation, Zero, validated_reference_access_descriptors,
 };
 
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError};
 use crate::compilation::VerifiedKernel;
 use crate::contracts::KernelEffects;
 use crate::grids::GridExecution;
-use crate::initialization::WindowQualification;
-use crate::normalization::{
-    NormalizedKernel, PortableProgram, ValueProgram, parameter_positions, rewrite_region, stage,
-};
+use crate::initialization::{RegionRefKernelForwardingExtension, WindowQualification};
+use crate::normalization::{NormalizedKernel, ValueProgram, parameter_positions, rewrite_region, stage};
 use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::transforms::KernelTransformError;
 use crate::transposition::KernelTranspose;
@@ -255,8 +267,8 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
     ///
     /// A tiled body can combine array operations, dimension arithmetic and comparisons with reference reads, writes,
     /// window masks and non-atomic tile or masked loads and stores. Its padding can carry a tangent only if the
-    /// reference has a tangent too. Structured control flow requires a body entirely in array IR. A loop computes
-    /// its tangents in the same iterations as its primal state.
+    /// reference has a tangent too. Loops and conditions can use these same operations. Each loop computes its
+    /// tangents alongside its primal state, so its condition may read references but cannot write to them.
     ///
     /// Like any new definition, the result needs [verification](KernelDefinition::verify) before compilation.
     ///
@@ -308,7 +320,7 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
                     _ => unreachable!("the body contains only array IR operations"),
                 })
                 .map_err(KernelError::from)?;
-            portable_jvp(&body, &tangents)?
+            fused_jvp(&body, |body| body.jvp_with_respect_to(&tangents))?
                 .map_operations(|operation| Ok(KernelOperation::Portable(operation.clone())))
                 .map_err(KernelError::from)?
         } else {
@@ -321,7 +333,8 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
                     })
                 })
                 .map_err(KernelError::from)?;
-            tangent_window_masks(&body.jvp_with_respect_to(&tangents)?, &tangents)
+            let jvp = fused_jvp(&body, |body| body.jvp_with_respect_to(&tangents))?;
+            tangent_window_masks(&jvp, &tangents)
                 .map_err(KernelError::from)?
                 .map_operations(|operation| Ok(operation.clone().with_extension()))
                 .map_err(KernelError::from)?
@@ -363,8 +376,8 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
     ///
     /// Returns [`KernelTransformError::Unsupported`] for an invalid selection, read-write parameters, effects other
     /// than runtime checks and local reference state, if verification does not recognize the output windows along a
-    /// sequential grid axis, or if the position of a tile of a selected input depends on more than the grid point.
-    /// Returns [`KernelTransformError::Differentiation`] if an operation has no forward rule. Returns
+    /// sequential grid axis, or if a selected input has unsupported tile accesses. Returns
+    /// [`KernelTransformError::Differentiation`] if an operation has no forward rule. Returns
     /// [`KernelTransformError::Kernel`] if the body applies an unsupported operation, which the error names,
     /// or if a step of a [carry axis](self#carry-axes) does not only add to its output window.
     pub fn pushforward(&self, input_indices: &[usize]) -> Result<KernelDefinition<Extension>, KernelTransformError> {
@@ -401,7 +414,7 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
             .map(|window| windows.binary_search(&window).unwrap())
             .collect::<Vec<_>>();
         let values = kernel.value_program(&[]).map_err(KernelError::from)?;
-        let jvp = portable_jvp(&values, &selected_windows)?;
+        let jvp = fused_jvp(&values, |values| values.jvp_with_respect_to(&selected_windows))?;
 
         // The core JVP takes the tangents last, while a kernel takes all arrays before its grid coordinates.
         let mut boundary = (0..jvp.input_count()).collect::<Vec<_>>();
@@ -450,9 +463,9 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
     ///
     /// Returns [`KernelTransformError::Unsupported`] for invalid selections, read-write parameters, effects other
     /// than runtime checks and local reference state, if verification does not recognize the output windows along a
-    /// sequential grid axis, if the position of a tile of a selected input depends on more than the grid point, if a
-    /// cotangent must pass through a loop, if the partial cotangents of a selected input would need too much
-    /// memory, or if checking their windows exceeds the verification limit of this kernel. Returns
+    /// sequential grid axis, if a selected input has unsupported tile accesses,
+    /// if the partial cotangents of a selected input would need too much memory, or if checking their windows
+    /// exceeds the verification limit of this kernel. Returns
     /// [`KernelTransformError::Differentiation`] if an operation cannot be transposed (e.g., because it is not linear
     /// in the selected inputs) and [`KernelTransformError::Kernel`] if the body applies an unsupported operation.
     /// Both errors name the operation. Also returns [`KernelTransformError::Kernel`] if a step of a
@@ -567,6 +580,8 @@ impl<C> DifferentiableOperation<C> for KernelOperation
 where
     C: Context<Type = ArrayIrType, Operation = Self> + Zero<C::Value>,
     ArrayOperation<Array>: MemberDifferentiableOperation<C>,
+    ConditionOperation<ArrayIrType>: DifferentiableOperation<C>,
+    WhileOperation<ArrayIrType>: DifferentiableOperation<C>,
     ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>: DifferentiableOperation<C>,
     ReferenceWriteOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>: DifferentiableOperation<C>,
 {
@@ -580,6 +595,12 @@ where
         let value = match self {
             Self::Portable(ArrayIrOperation::Array(operation)) => {
                 return operation.jvp_in_parent(context, driver, inputs);
+            }
+            Self::Portable(ArrayIrOperation::Condition(operation)) => {
+                return operation.jvp(context, driver, inputs);
+            }
+            Self::Portable(ArrayIrOperation::While(operation)) => {
+                return operation.jvp(context, driver, inputs);
             }
             Self::Portable(ArrayIrOperation::ReferenceRead(operation)) => {
                 return operation.jvp(context, driver, inputs);
@@ -618,8 +639,6 @@ where
                 | ArrayIrOperation::Concatenate(_)
                 | ArrayIrOperation::DynamicSlice(_)
                 | ArrayIrOperation::ShardMap(_)
-                | ArrayIrOperation::Condition(_)
-                | ArrayIrOperation::While(_)
                 | ArrayIrOperation::Scan(_)
                 | ArrayIrOperation::Rematerialize(_)
                 | ArrayIrOperation::LinearCall(_)
@@ -716,22 +735,58 @@ pub(crate) fn differentiable_positions(
     Ok(differentiable)
 }
 
-/// Returns the JVP of `program` with respect to the given inputs. The JVP of a loop is a single loop with the same
-/// number of iterations.
-fn portable_jvp(program: &PortableProgram, inputs: &[usize]) -> Result<PortableProgram, DifferentiationError> {
+/// Differentiates `program` with one loop over both primal and tangent state for each original loop.
+fn fused_jvp<O>(
+    program: &ValueProgram<O>,
+    differentiate: impl FnOnce(&ValueProgram<O>) -> Result<ValueProgram<O>, DifferentiationError>,
+) -> Result<ValueProgram<O>, DifferentiationError>
+where
+    O: Operation<Type = ArrayIrType> + OperationPayloadProjection + From<WhileOperation<ArrayIrType>>,
+{
+    // The fused rule runs the original condition on primal state alone. A write there would leave the tangent
+    // reference unchanged, even on the last evaluation of the condition.
+    let mut has_loops = false;
+    for (_, instruction) in program.entry_region_ref().instructions_in_closure() {
+        if instruction.operation().projected_payload::<WhileOperation<ArrayIrType>>().is_some() {
+            has_loops = true;
+            let condition = program.region_ref(instruction.regions()[0])?;
+            let writes =
+                condition.instructions_in_closure().any(|(_, instruction)| {
+                    instruction.operation().effects().reference_effects().iter().any(|effect| {
+                        !matches!(effect, ReferenceEffect::Access { mode: ReferenceAccessMode::Read, .. })
+                    })
+                });
+            if writes {
+                return Err(ProgramError::UnsupportedOperation {
+                    message: "kernel differentiation does not support writes in a loop condition".to_owned(),
+                }
+                .into());
+            }
+        }
+    }
+
+    if !has_loops {
+        return differentiate(program);
+    }
+
     // The forward rule of a bounded loop computes the tangents in a separate scan that supports reverse mode but has
     // no kernel lowering. The rule of an unbounded loop adds them to the state of one loop with the same number of
     // iterations. Apply that rule and restore the original operation afterwards. The rule copies the pipelining hint
     // to its loop, so the hint can hold the position of the original in the meantime.
     let mut loops = Vec::new();
     let program = program.map_operations(|operation| {
-        let ArrayIrOperation::While(operation) = operation else { return Ok(operation.clone()) };
+        let Some(operation) = operation.projected_payload::<WhileOperation<ArrayIrType>>() else {
+            return Ok(operation.clone());
+        };
         loops.push(*operation);
         let position = NonZeroUsize::new(loops.len()).unwrap();
         Ok(operation.with_iteration_bound(None)?.with_pipeline_stages(position).into())
     })?;
-    Ok(program.jvp_with_respect_to(inputs)?.map_operations(|operation| {
-        let ArrayIrOperation::While(operation) = operation else { return Ok(operation.clone()) };
+
+    Ok(differentiate(&program)?.map_operations(|operation| {
+        let Some(operation) = operation.projected_payload::<WhileOperation<ArrayIrType>>() else {
+            return Ok(operation.clone());
+        };
         let position = operation.pipeline_stages().unwrap().get();
         Ok(loops[position - 1].into())
     })?)
@@ -745,26 +800,89 @@ fn tangent_window_masks(
     tangents: &[usize],
 ) -> Result<ValueProgram<KernelOperation>, ProgramError> {
     let entry = body.entry_region_ref();
-    let primal_count = entry.input_ids().len() - tangents.len();
+    if !entry
+        .instructions_in_closure()
+        .any(|(_, instruction)| matches!(instruction.operation(), KernelOperation::MaskedStore(_)))
+    {
+        return Ok(body.clone());
+    }
 
-    rewrite_region(entry, entry.input_types(), &mut |builder, region, instruction, inputs| {
-        let KernelOperation::MaskedStore(store) = instruction.operation() else { return Ok(None) };
-        if region != entry.id() {
-            return Ok(None);
+    let primal_count = entry.input_ids().len() - tangents.len();
+    let references = entry.input_ids().iter().map(|&atom| ValueId::new(entry.id(), atom)).collect::<Vec<_>>();
+    let primals = references[primal_count..].iter().copied().zip(tangents.iter().map(|&i| references[i])).collect();
+    rewrite_tangent_window_masks(entry, &primals, BTreeMap::new(), &mut BTreeMap::new())
+}
+
+/// Resolves references, masks and transform inputs separately at each attachment of a shared region.
+fn rewrite_tangent_window_masks(
+    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
+    primals: &BTreeMap<ValueId, ValueId>,
+    mut bindings: BTreeMap<ValueId, ValueId>,
+    forwarded_inputs: &mut BTreeMap<ValueId, Option<usize>>,
+) -> Result<ValueProgram<KernelOperation>, ProgramError> {
+    // A store can use a reference returned by an earlier loop or condition.
+    for &output in region.instructions().iter().flat_map(|instruction| instruction.outputs()) {
+        if region.atoms()[output.index()].r#type().is_reference()
+            && let Some(index) = region.forwarded_input_index(output, forwarded_inputs)?
+        {
+            let input = ValueId::new(region.id(), region.input_ids()[index]);
+            bindings.insert(ValueId::new(region.id(), output), bindings.get(&input).copied().unwrap_or(input));
+        }
+    }
+
+    let origin = |id, atom| {
+        let value = ValueId::new(id, atom);
+        bindings.get(&value).copied().unwrap_or(value)
+    };
+
+    rewrite_region(region, region.input_types(), &mut |builder, id, instruction, inputs| {
+        if !instruction.regions().is_empty() {
+            let (state, body) = match instruction.operation() {
+                KernelOperation::Portable(ArrayIrOperation::Condition(_)) => (&instruction.inputs()[1..], None),
+                KernelOperation::Portable(ArrayIrOperation::While(_)) => {
+                    (instruction.inputs(), Some(region.with_id(instruction.regions()[1])?))
+                }
+                _ => return Ok(None),
+            };
+
+            let mut attached = Vec::new();
+            for &child in instruction.regions() {
+                let nested = region.with_id(child)?;
+                let mut values = bindings.clone();
+                for (index, &atom) in state.iter().enumerate() {
+                    // A changing carry need not match its initial mask or view after the first iteration.
+                    if let Some(body) = body
+                        && !body.preserves_loop_input(index, forwarded_inputs)?
+                    {
+                        continue;
+                    }
+                    values.insert(ValueId::new(child, nested.input_ids()[index]), origin(id, atom));
+                }
+
+                let rewritten = rewrite_tangent_window_masks(nested, primals, values, forwarded_inputs)?;
+                attached.push(builder.import_program(rewritten));
+            }
+
+            let operation = instruction.operation().clone();
+            let provenance = Some(instruction.provenance().clone());
+            return Ok(Some(builder.add_instruction(operation, attached, inputs.to_vec(), provenance)?.to_vec()));
         }
 
-        let references = builder.input_ids();
-        let tangent = references[primal_count..].iter().position(|&reference| reference == inputs[0]);
-        let producer = builder.instructions().iter().find(|producer| producer.outputs().contains(&inputs[2])).cloned();
-        if let Some(tangent) = tangent
-            && let Some(producer) = producer
-            && let KernelOperation::WindowMask(mask) = producer.operation()
-            && producer.inputs()[0] == references[tangents[tangent]]
-            && mask.transforms() == store.transforms()
-            && producer.inputs()[1..] == inputs[3..]
+        let KernelOperation::MaskedStore(store) = instruction.operation() else { return Ok(None) };
+        let Some(&primal) = primals.get(&origin(id, instruction.inputs()[0])) else { return Ok(None) };
+        let mask = origin(id, instruction.inputs()[2]);
+        let producers = region.with_id(mask.region())?.instructions();
+        if let Some(producer) = producers.iter().find(|producer| producer.outputs().contains(&mask.atom()))
+            && let KernelOperation::WindowMask(window) = producer.operation()
+            && origin(mask.region(), producer.inputs()[0]) == primal
+            && window.transforms() == store.transforms()
+            && producer.inputs()[1..]
+                .iter()
+                .map(|&atom| origin(mask.region(), atom))
+                .eq(instruction.inputs()[3..].iter().map(|&atom| origin(id, atom)))
         {
             let mut inputs = inputs.to_vec();
-            inputs[2] = stage(builder, &producer, mask.clone(), [&inputs[..1], &inputs[3..]].concat())?;
+            inputs[2] = stage(builder, producer, window.clone(), [&inputs[..1], &inputs[3..]].concat())?;
             builder.add_instruction(store.clone(), vec![], inputs, Some(instruction.provenance().clone()))?;
             return Ok(Some(vec![]));
         }
@@ -779,9 +897,10 @@ pub(crate) mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Assert, AssertionError, Compare, ComparisonDirection, Cumulative, DataType, Dot, DotDimensionNumbers, FillLike,
-        FlatProgram, Layout, Memory, MulOperation, Placeholder, Reduce, ReductionKind, ReferenceRead, ReferenceWrite,
-        Reshape, TiledLayout, Transpose, ValueProjection, WhileOperation,
+        ArrayElement, Assert, AssertionError, Broadcast, Compare, ComparisonDirection, ConvertElementType, Cumulative,
+        DataType, DimensionValue, Dot, DotDimensionNumbers, Exp, FillLike, FlatProgram, Layout, Memory, Mul,
+        MulOperation, Pad, Placeholder, Reduce, ReductionKind, ReferenceRead, ReferenceWrite, Reshape, Slice,
+        TiledLayout, Transpose, ValueProjection, bf16, differentiate_at, f16,
     };
     use ryft_macros::kernel;
 
@@ -789,6 +908,7 @@ pub(crate) mod tests {
     use crate::calls::KernelParameter;
     use crate::grids::GridExecution::{Parallel, Sequential};
     use crate::grids::{Grid, GridAxis};
+    use crate::indexing::TileLoadOperation;
     use crate::mappings::BoundaryPolicy;
     use crate::memory::MaskedLoadOperation;
     use crate::operations::tests::TestExtension;
@@ -845,6 +965,113 @@ pub(crate) mod tests {
     /// Returns the product of two matrices.
     fn matrix_product(left: &Array, right: &Array) -> Array {
         left.dot(right, &DotDimensionNumbers::matmul()).unwrap()
+    }
+
+    /// The conditional form skips tile three. The other form first finds the maximum score, including the zero score
+    /// of an extra key with value zero that keeps the denominator positive for an empty table.
+    fn attention_definition<const CONDITIONAL: usize>() -> KernelDefinition {
+        #[kernel(crate = "crate")]
+        fn attention<const SKIP: usize>(
+            #[input(data_type = F32, rank = 0)] query: &Array,
+            #[input(data_type = F32, rank = 1)] keys: &Array,
+            #[input(data_type = F32, rank = 1)] values: &Array,
+            #[input(data_type = U32, rank = 1)] visits: &Array,
+            #[input(data_type = U32, rank = 0)] count: &Array,
+            #[output(data_type = F32, shape = [])] output: &mut Array,
+        ) {
+            let q = query.load();
+            let key_tiles = keys.tiles([2]).pad(1.5);
+            let value_tiles = values.tiles([2]).pad(-0.5);
+            let indices = visits.tiles([1]).pad(0);
+            let limit = count.load();
+            let mut shift = 0.0f32;
+            let mut denominator = 1.0f32;
+            #[specialize]
+            if SKIP == 0 {
+                let mut position = 0u32;
+                let mut maximum = 0.0f32;
+                #[bound(4)]
+                while position < limit {
+                    let tile = indices.load([position]).reshape([]);
+                    maximum = maximum.maximum((q * key_tiles.load([tile])).max([0]));
+                    position += 1u32;
+                }
+                shift = maximum.stop_gradient();
+                denominator = (0.0f32 - shift).exp();
+            }
+
+            let mut step = 0u32;
+            let mut numerator = 0.0f32;
+            #[bound(4)]
+            #[pipeline(stages = 2)]
+            while step < limit {
+                let tile = indices.load([step]).reshape([]);
+                #[specialize]
+                if SKIP == 1 {
+                    if tile != 3u32 {
+                        let weights = (q * key_tiles.load([tile])).exp();
+                        numerator = numerator + (weights * value_tiles.load([tile])).sum([0]);
+                        denominator = denominator + weights.sum([0]);
+                    }
+                } else {
+                    let weights = (q * key_tiles.load([tile]) - shift).exp();
+                    numerator = numerator + (weights * value_tiles.load([tile])).sum([0]);
+                    denominator = denominator + weights.sum([0]);
+                }
+                step += 1u32;
+            }
+            output.store(numerator / denominator);
+        }
+
+        let types = attention_inputs(0, 0.).into_iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+        attention::definition::<CONDITIONAL>(&types[0], &types[1], &types[2], &types[3], &types[4]).unwrap()
+    }
+
+    /// Moves the query and keys along the direction used for central differences.
+    fn attention_inputs(count: u32, step: f32) -> Vec<Array> {
+        vec![
+            Array::scalar(0.5 + step).unwrap(),
+            Array::vector(vec![0.25 - step, 0.5, 1.0 + step]).unwrap(),
+            Array::vector(vec![1f32, 3., 2.]).unwrap(),
+            Array::vector(vec![1u32, 3, 2, 0]).unwrap(),
+            Array::scalar(count).unwrap(),
+        ]
+    }
+
+    /// Adds weighted contributions from a scalar and tiles loaded before and inside the loop.
+    fn weighted_loop_definition<T: ArrayElement>() -> KernelDefinition {
+        #[kernel(crate = "crate")]
+        fn weighted<Element: ArrayElement>(
+            #[input(data_type = Element, rank = 0)] x: &Array,
+            #[input(data_type = Element, rank = 1)] samples: &Array,
+            #[input(data_type = U32, rank = 0)] index: &Array,
+            #[input(data_type = F32, rank = 0)] outside: &Array,
+            #[output(data_type = F32, shape = [])] output: &mut Array,
+        ) {
+            let negated = -x.load();
+            let tiles = samples.tiles([1]).pad(0);
+            let first = tiles.load([0]).reshape([]) as f32;
+            let second = tiles.load([1]).reshape([]) as f32;
+            let position = index.load();
+            let next = tiles.load([position + 1u32]).reshape([]);
+            let mut total = 0.0f32;
+            let mut weight = 1.0f32;
+            for step in 0..514 {
+                let sample = tiles.load([position]).reshape([]) as f32;
+                total += (sample + (next as f32) - (negated as f32)) * weight;
+                weight = 0.00048828125f32;
+            }
+            let correction = (first + second + (x.load() as f32)) * outside.load();
+            output.store(total + correction - (tiles.load([0]).reshape([]) as f32) * 2.0);
+        }
+
+        weighted::definition::<T>(
+            &ArrayType::scalar(T::data_type()),
+            &ArrayType::new_static(T::data_type(), [2]),
+            &ArrayType::scalar(DataType::U32),
+            &ArrayType::scalar(DataType::F32),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -944,7 +1171,12 @@ pub(crate) mod tests {
             let padded = context.masked_load_or(&references[0], -1f32)?;
             references[1].write(&padded)?;
             let valid = context.window_mask(&references[2])?;
-            context.masked_store(&references[2], &padded, &valid)
+            let state = vec![references[2].clone(), padded, valid];
+            context.for_loop(0..2, None, state, |index, state| {
+                index.context().masked_store(&state[0], &state[1], &state[2])?;
+                Ok(state)
+            })?;
+            Ok(())
         })
         .unwrap();
 
@@ -1109,6 +1341,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_verified_kernel_jvp_loop_with_tile_loads() {
+        let definition = attention_definition::<1>();
+        let jvp = definition.verify().unwrap().jvp(&[1, 0]).unwrap();
+        jvp.verify().unwrap();
+        let mut loops = jvp
+            .body()
+            .instructions()
+            .iter()
+            .filter_map(|instruction| instruction.operation().projected_payload::<WhileOperation<ArrayIrType>>());
+        let operation = loops.next().unwrap();
+        assert_eq!(operation.iteration_bound(), Some(4));
+        assert_eq!(operation.pipeline_stages(), NonZeroUsize::new(2));
+        assert_eq!(loops.next(), None);
+
+        let scalar = |value: &Array| value.elements::<f32>().unwrap()[0];
+        for count in [0, 1, 3, 7] {
+            let mut arguments = attention_inputs(count, 0.);
+            arguments.extend([Array::vector(vec![-1f32, 0., 1.]).unwrap(), Array::scalar(1f32).unwrap()]);
+            let outputs = jvp.interpret(arguments, 1).unwrap();
+            let evaluate = |step| scalar(&definition.interpret(attention_inputs(count, step), 1).unwrap()[0]);
+            assert_eq!(scalar(&outputs[0]), evaluate(0.));
+            let expected = (evaluate(0.001) - evaluate(-0.001)) / 0.002;
+            let actual = scalar(&outputs[1]);
+            assert!((actual - expected).abs() < 0.0002, "count {count}, expected {expected}, got {actual}");
+        }
+    }
+
+    #[test]
     fn test_verified_kernel_jvp_invalid() {
         let copy = scalar_copy_definition();
         for (selection, index) in [(&[0, 0][..], 0), (&[1], 1)] {
@@ -1148,6 +1408,30 @@ pub(crate) mod tests {
             })),
         );
 
+        // Even a loop that takes no steps runs its condition once. Its write would skip the tangent reference.
+        let written: KernelDefinition =
+            KernelDefinition::trace(copy_call(ArrayType::scalar(DataType::F32)), |(references, _)| {
+                let context = references[0].context().clone();
+                context.while_loop(
+                    1,
+                    None,
+                    references,
+                    |condition, state| {
+                        state[1].write(&state[0].read()?)?;
+                        condition.full([], false)
+                    },
+                    |_, state| Ok(state),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            written.verify().unwrap().jvp(&[0]).unwrap_err(),
+            KernelTransformError::Differentiation(DifferentiationError::Program(ProgramError::UnsupportedOperation {
+                message: "kernel differentiation does not support writes in a loop condition".to_owned(),
+            })),
+        );
+
         // The padding comes from the second input, which has a tangent, while the masked reference has none.
         let vector = ArrayType::new_static(DataType::F32, [2]);
         let input = KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap();
@@ -1169,27 +1453,6 @@ pub(crate) mod tests {
             })),
         );
         verified.jvp(&[0, 1]).unwrap();
-
-        // A masked load keeps the body out of array IR, whose rules the loop needs.
-        let looped: KernelDefinition =
-            KernelDefinition::trace(copy_call(ArrayType::scalar(DataType::F32)), |(references, _)| {
-                let context = references[0].context();
-                let mask = context.window_mask(&references[0])?;
-                let inputs = [references[0].clone(), mask, references[0].read()?];
-                let loaded = context.bind(MaskedLoadOperation::new(), vec![], &inputs)?.remove(0);
-                context.for_loop(0..2, None, vec![references[1].clone(), loaded], |_, state| {
-                    state[0].write(&state[1])?;
-                    Ok(state)
-                })?;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            looped.verify().unwrap().jvp(&[0]).unwrap_err(),
-            KernelTransformError::Differentiation(DifferentiationError::Program(ProgramError::UnsupportedOperation {
-                message: "kernel differentiation does not support `while`".to_owned(),
-            })),
-        );
     }
 
     #[test]
@@ -1297,6 +1560,171 @@ pub(crate) mod tests {
             let inputs = [x, 2., 5., 7.].map(|value| Array::scalar(value).unwrap());
             assert_eq!(pushforward.interpret(inputs.to_vec(), 1), Ok(vec![Array::scalar(expected).unwrap()]));
         }
+    }
+
+    #[test]
+    fn test_verified_kernel_pushforward_loop_with_tile_loads() {
+        let definition = attention_definition::<0>();
+        let verified = definition.verify().unwrap();
+        let tangents = [
+            Array::scalar(1f32).unwrap(),
+            Array::vector(vec![-1f32, 0., 1.]).unwrap(),
+            Array::vector(vec![2f32, 3., -4.]).unwrap(),
+        ];
+        for selected in [&[0][..], &[1], &[2], &[2, 0, 1]] {
+            let jvp = verified.jvp(selected).unwrap();
+            let pushforward = verified.pushforward(selected).unwrap();
+            pushforward.verify().unwrap();
+            for count in [0, 1, 3, 7] {
+                let mut inputs = attention_inputs(count, 0.);
+                inputs.extend(selected.iter().map(|&input| tangents[input].clone()));
+                let outputs = jvp.interpret(inputs.clone(), 1).unwrap();
+                assert_eq!(pushforward.interpret(inputs, 1), Ok(outputs[1..].to_vec()));
+            }
+        }
+
+        let conditional = attention_definition::<1>();
+        let verified = conditional.verify().unwrap();
+        assert_eq!(
+            verified.pushforward(&[1]).unwrap_err(),
+            KernelTransformError::Unsupported {
+                message: "a kernel cannot be differentiated with respect to input 1 because a condition or a nested \
+                          loop loads one of its tiles, so move the load into the outer loop body"
+                    .to_owned(),
+            },
+        );
+        assert_eq!(
+            verified.pushforward(&[0]).unwrap_err(),
+            KernelTransformError::Kernel(KernelError::Program(ProgramError::UnsupportedOperation {
+                message: "a condition or a nested loop loads a tile of input 1, so move the load into the outer \
+                          loop body"
+                    .to_owned(),
+            })),
+        );
+
+        // The second tile is outside the view even though it would fit in the underlying array.
+        #[kernel(crate = "crate")]
+        fn sliced(
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[output(data_type = F32, shape = [2])] y: &mut Array,
+        ) {
+            let half = x.slice([0..2]);
+            let tiles = half.tiles([2]).pad(0.0);
+            let mut value = zeros::<f32>([2]);
+            for step in 0..2 {
+                value += tiles.load([1]);
+            }
+            y.store(value);
+        }
+
+        let input = Array::vector(vec![1f32, 2., 3., 4.]).unwrap();
+        let definition = sliced::definition(&input.r#type()).unwrap();
+        assert_eq!(definition.interpret(vec![input], 1), Ok(vec![Array::vector(vec![0f32, 0.]).unwrap()]));
+        assert_eq!(
+            definition.verify().unwrap().pushforward(&[0]).unwrap_err(),
+            KernelTransformError::Kernel(KernelError::Program(ProgramError::UnsupportedOperation {
+                message: "cannot represent loop tiles of input 0 as slices because the body loads tiles from a part \
+                          of a window, so load from the whole array"
+                    .to_owned(),
+            })),
+        );
+    }
+
+    #[test]
+    fn test_verified_kernel_pushforward_loop_with_large_start() {
+        // The tile helper clamps an out-of-range index before scaling it. Bind the element start directly so that
+        // narrowing it to U32 would wrap to zero. Multiplying by the first tile makes both the padding and its
+        // zero tangent observable.
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let scalar = ArrayType::scalar(DataType::F32);
+        let source = KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap();
+        let padding = KernelParameter::whole_array(scalar, KernelParameterAccess::ReadOnly).unwrap();
+        let output = KernelParameter::whole_array(vector, KernelParameterAccess::WriteOnly).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![source, padding, output]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let initial = vec![references[0].clone(), references[1].read()?, context.full([2], 0f32)?];
+            let result = context.for_loop(0..2, None, initial, |index, state| {
+                let context = index.context();
+                let tile = |start| -> Result<_, ProgramError> {
+                    let start = context.lift(TestValue::Dimension(DimensionValue::constant(start)?))?;
+                    let inputs = [state[0].clone(), start, state[1].clone()];
+                    let types = inputs.each_ref().map(|input| input.r#type().into_owned());
+                    let load = TileLoadOperation::new(vec![2], BoundaryPolicy::Masked)?.with_input_types(&types)?;
+                    Ok(context.bind(KernelOperation::TileLoad(load), vec![], &inputs)?.remove(0))
+                };
+                let start = usize::try_from(1u64 << 32).unwrap_or(1 << 16);
+                Ok(vec![state[0].clone(), state[1].clone(), tile(0)?.mul(&tile(start)?)?])
+            })?;
+            references[2].write(&result[2])
+        })
+        .unwrap();
+
+        let verified = definition.verify().unwrap();
+        let inputs = vec![
+            Array::vector(vec![1f32, 2.]).unwrap(),
+            Array::scalar(1.5f32).unwrap(),
+            Array::vector(vec![3f32, 4.]).unwrap(),
+        ];
+        let tangent = Array::vector(vec![4.5f32, 6.]).unwrap();
+        assert_eq!(
+            verified.jvp(&[0]).unwrap().interpret(inputs.clone(), 1),
+            Ok(vec![Array::vector(vec![1.5f32, 3.]).unwrap(), tangent.clone()]),
+        );
+        let pushforward = verified.pushforward(&[0]).unwrap();
+        pushforward.verify().unwrap();
+        assert_eq!(pushforward.interpret(inputs, 1), Ok(vec![tangent]));
+        assert_eq!(
+            verified.pushforward(&[0, 1]).unwrap_err(),
+            KernelTransformError::Kernel(KernelError::Program(ProgramError::UnsupportedOperation {
+                message: "cannot represent loop tiles of input 0 as slices because the padding may change or have \
+                          a tangent, so use constant padding"
+                    .to_owned(),
+            })),
+        );
+    }
+
+    #[test]
+    fn test_verified_kernel_pushforward_loop_with_batched_tiles() {
+        // Only the keys and their tangents have a batch axis. Both items follow the same table and loop count.
+        let definition = attention_definition::<0>();
+        let axes = [None, Some(0), None, None, None, Some(0), Some(0)];
+        let batched = definition.batched(2, &axes[..6], 2).unwrap();
+        let pushforward = batched.verify().unwrap().pushforward(&[1]).unwrap();
+        let separate = definition.verify().unwrap().pushforward(&[1]).unwrap();
+        let batched_pushforward = separate.batched(2, &axes, 2).unwrap();
+
+        let mut inputs = attention_inputs(4, 0.);
+        inputs[1] = integer_matrix([2, 3], 1);
+        inputs.push(integer_matrix([2, 3], 5));
+        let expected = batched_pushforward.interpret(inputs.clone(), 2).unwrap();
+        assert_eq!(pushforward.interpret(inputs, 2), Ok(expected));
+    }
+
+    #[test]
+    fn test_verified_kernel_pushforward_loop_with_grid_and_batched_tiles() {
+        #[kernel(crate = "crate", grid(i = 2))]
+        fn looped(
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[output(data_type = F32, shape = [4], block = [2], index = [i])] y: &mut Array,
+        ) {
+            let tiles = x.tiles([2]);
+            let mut value = tiles.load([i]);
+            for step in 0..2 {
+                value = value + tiles.load([1]);
+            }
+            y.store(value);
+        }
+
+        // Each batch item reads its own tile at the grid point and twice adds its own second tile.
+        let definition = looped::definition(&ArrayType::new_static(DataType::F32, [4])).unwrap();
+        let batched = definition.batched(2, &[Some(0), Some(0)], 4).unwrap();
+        let pushforward = batched.verify().unwrap().pushforward(&[0]).unwrap();
+        pushforward.verify().unwrap();
+        let matrix = ArrayType::new_static(DataType::F32, [2, 4]);
+        let tangent = Array::from_elements(matrix.clone(), &[1f32, 2., 3., 4., 5., 6., 7., 8.]).unwrap();
+        let expected = Array::from_elements(matrix, &[7f32, 10., 9., 12., 19., 22., 21., 24.]).unwrap();
+        assert_eq!(pushforward.interpret(vec![integer_matrix([2, 4], 2), tangent], 4), Ok(vec![expected]));
     }
 
     #[test]
@@ -1561,19 +1989,6 @@ pub(crate) mod tests {
         );
 
         #[kernel(crate = "crate", grid(i = 2))]
-        fn looped(
-            #[input(data_type = F32, rank = 1)] x: &Array,
-            #[output(data_type = F32, shape = [4], block = [2], index = [i])] y: &mut Array,
-        ) {
-            let tiles = x.tiles([2]);
-            let mut value = tiles.load([i]);
-            for step in 0..2 {
-                value = value + tiles.load([step]);
-            }
-            y.store(value);
-        }
-
-        #[kernel(crate = "crate", grid(i = 2))]
         fn reused(
             #[input(data_type = F32, rank = 1)] x: &Array,
             #[output(data_type = F32, shape = [4], block = [2], index = [i])] y: &mut Array,
@@ -1603,7 +2018,6 @@ pub(crate) mod tests {
 
         let vector = ArrayType::new_static(DataType::F32, [4]);
         for (definition, reason) in [
-            (looped::definition(&vector), "a loop or a condition loads one of its tiles"),
             (reused::definition(&vector), "the body loads tiles from it and also accesses it in another way"),
             (sliced::definition(&vector), "the body loads tiles from a part of a window"),
             (halves::definition(&vector), "the body loads tiles from a window that is not the whole array"),
@@ -1657,7 +2071,7 @@ pub(crate) mod tests {
             }
         }
 
-        // Loads outside of array IR cannot leave a loop or a condition that uses a differentiated input.
+        // The signed loop index needs an ordered check before it can become a dimension.
         #[kernel(crate = "crate", grid(i = 2))]
         fn weighted(
             #[input(data_type = F32, rank = 1)] x: &Array,
@@ -1672,6 +2086,19 @@ pub(crate) mod tests {
                 total += value * weight_tiles.load([step]);
             }
             y.store(total);
+        }
+
+        let definition = weighted::definition(&vector, &vector).unwrap();
+        let verified = definition.verify().unwrap();
+        for error in [verified.pushforward(&[0]).err(), verified.transpose(&[0], &[0]).err()] {
+            assert_eq!(
+                error,
+                Some(KernelTransformError::Kernel(KernelError::Program(ProgramError::UnsupportedOperation {
+                    message: "kernel pushforwards and transposes cannot split a loop with an ordered assertion in \
+                              `dimension_from_scalar`, so use indices with proven bounds"
+                        .to_owned(),
+                }))),
+            );
         }
 
         #[kernel(crate = "crate", grid(i = 3))]
@@ -1700,7 +2127,6 @@ pub(crate) mod tests {
             (swapped::definition(&vector), "`masked_swap`"),
             (accumulated::definition(&vector), "`masked_atomic_add_update`"),
             (copied, "`scratch`"),
-            (weighted::definition(&vector, &vector), &format!("`tile_load` {nested}")),
             (filled::definition(&ArrayType::new_static(DataType::F32, [5])), &format!("`masked_load` {nested}")),
             (reloaded::definition(&ArrayType::new_static(DataType::F32, [5])), &format!("`masked_load` {nested}")),
         ] {
@@ -2342,10 +2768,11 @@ pub(crate) mod tests {
             let base = x.load();
             let factor = y.load();
             let mut scale = factor;
+            let mut total = base;
             for step in 0..2 {
                 scale = scale * factor;
+                total = total + base;
             }
-            let mut total = base;
             if base > 0.0 {
                 total = total * x.load() * y.load();
             }
@@ -2353,25 +2780,78 @@ pub(crate) mod tests {
             output.store(output.load() * scale);
         }
 
-        // The kernel computes `x² y⁴` for a positive `x` and `x y³` otherwise. Both branches read the inputs again. The
-        // loop is allowed because it does not depend on `x`.
+        // The kernel computes `3x² y⁴` for a positive `x` and `3x y³` otherwise. The tangent of `total` accumulates
+        // a sum. The updates of `scale` depend only on `y` and need no tangent with respect to `x`.
         let scalar = ArrayType::scalar(DataType::F32);
         let definition = rectified::definition(&scalar, &scalar).unwrap();
         let verified = definition.verify().unwrap();
         let pullback = verified.pullback(&[0], &[0]).unwrap();
-        for (x, y, expected) in [(3f32, 2f32, 480f32), (-3., 2., 40.)] {
+        for (x, y, expected) in [(3f32, 2f32, 1440f32), (-3., 2., 120.)] {
             let inputs = [x, y, 5.].map(|value| Array::scalar(value).unwrap());
             assert_eq!(pullback.interpret(inputs.to_vec(), 1), Ok(vec![Array::scalar(expected).unwrap()]));
         }
 
+        // In contrast, each step multiplies the tangent of `scale` by `y`.
         assert_eq!(
             verified.pullback(&[1], &[0]).unwrap_err(),
-            KernelTransformError::Unsupported {
-                message: "a kernel cannot propagate a cotangent through a loop, so use a `for` loop with a fixed \
-                          number of iterations and `#[unroll]`"
+            KernelTransformError::Differentiation(DifferentiationError::Program(ProgramError::UnsupportedOperation {
+                message: "`while` transposition requires additive linear state, but state 6 changes its cotangent"
                     .to_owned(),
+            })),
+        );
+    }
+
+    #[test]
+    fn test_verified_kernel_pullback_loop_with_tile_loads() {
+        let definition = attention_definition::<0>();
+        let pullback = definition.verify().unwrap().pullback(&[2, 0, 1], &[0]).unwrap();
+        let [kernel] = pullback.definitions() else { panic!("expected a single kernel") };
+
+        // Each visited tile contributes to the keys and values. The scalar query needs only a single final write.
+        let reductions = kernel.body().entry_region_ref().instructions_in_closure().filter(|(_, instruction)| {
+            matches!(instruction.operation(), KernelOperation::TileStore(store) if store.is_reduction())
+        });
+        assert_eq!(reductions.count(), 2);
+        assert_eq!(
+            kernel.verify().unwrap().jvp(&[0]).unwrap_err(),
+            KernelTransformError::Unsupported {
+                message: "kernel differentiation does not support read-write parameters".to_owned(),
             },
         );
+
+        // Count visits per element in the array reference. The last element stands for all padding, including the
+        // second half of tile one. Tile zero is unvisited in the first case and visited once in the second.
+        for (count, table, counts) in [
+            (4, vec![1u32, 3, 1, 2], vec![0f32, 0., 2., 6.]),
+            (7, vec![0, 1, 1, 3], vec![1., 1., 2., 4.]),
+            (0, vec![0, 1, 1, 3], vec![0., 0., 0., 0.]),
+        ] {
+            let mut inputs = attention_inputs(count, 0.);
+            inputs[3] = Array::vector(table).unwrap();
+            let (expected, (query, keys, values)) =
+                differentiate_at((inputs[0].clone(), inputs[1].clone(), inputs[2].clone()))
+                    .value_and_gradient(|(query, keys, values)| {
+                        let counts = query.context().lift(Array::vector(counts)?)?;
+                        let keys = keys.pad(&query.fill_like(1.5f32)?, &[0], &[1], &[0])?;
+                        let values = values.pad(&query.fill_like(-0.5f32)?, &[0], &[1], &[0])?;
+                        let weights = (query.broadcast_to([4])? * keys).exp()? * counts;
+                        let denominator = weights.sum(&[0])? + query.fill_like(1f32)?;
+                        Ok((weights * values).sum(&[0])? / denominator)
+                    })
+                    .unwrap();
+
+            let mut actual = definition.interpret(inputs.clone(), 1).unwrap();
+            inputs.push(Array::scalar(1f32).unwrap());
+            actual.extend(pullback.interpret(inputs, 1).unwrap());
+            assert_eq!(actual.len(), 4);
+            for (actual, expected) in actual.iter().zip([expected, values, query, keys]) {
+                assert_eq!(actual.r#type(), expected.r#type());
+                let elements = actual.elements::<f32>().unwrap();
+                for (actual, expected) in elements.into_iter().zip(expected.elements::<f32>().unwrap()) {
+                    assert!((actual - expected).abs() < 1e-6, "expected {expected}, got {actual}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2570,6 +3050,68 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_verified_kernel_pullback_loop_accumulation() {
+        // All three elements receive 1 followed by 513 contributions of 2⁻¹¹. Rounding even once before adding
+        // the extra weight outside the loop loses the last contribution and rounds the final sum down.
+        // The first sample also receives `-2` from a grid load. Its sum with the extra weight must stay
+        // in `F32` until it is added to the loop contribution.
+        for (definition, outside, expected, first) in [
+            (weighted_loop_definition::<bf16>(), 1f32 / 256., 1.2578125f64, -0.74609375f64),
+            (weighted_loop_definition::<f16>(), 1f32 / 2048., 1.2509765625f64, -0.7490234375f64),
+        ] {
+            let data_type = definition.operation().parameters()[0].r#type().data_type();
+            let pullback = definition.verify().unwrap().pullback(&[0, 1], &[0]).unwrap();
+            let inputs = vec![
+                Array::scalar(2f32).unwrap().converted_to(data_type).unwrap(),
+                Array::vector(vec![3f32, 4.]).unwrap().converted_to(data_type).unwrap(),
+                Array::scalar(0u32).unwrap(),
+                Array::scalar(outside).unwrap(),
+                Array::scalar(1f32).unwrap(),
+            ];
+            let scalar = Array::scalar(expected).unwrap().converted_to(data_type).unwrap();
+            let samples = Array::vector(vec![first, expected]).unwrap().converted_to(data_type).unwrap();
+            assert_eq!(pullback.interpret(inputs, 1), Ok(vec![scalar, samples]));
+        }
+
+        let definition = weighted_loop_definition::<f64>();
+        let verified = definition.verify().unwrap();
+        verified.pullback(&[0], &[0]).unwrap();
+        assert_eq!(
+            verified.pullback(&[1], &[0]).unwrap_err(),
+            KernelTransformError::Unsupported {
+                message: "a kernel cannot be transposed with respect to input 1 of type `f64[2]` because atomic \
+                          tile additions require an `F32` accumulator"
+                    .to_owned(),
+            },
+        );
+    }
+
+    #[test]
+    fn test_verified_kernel_pullback_loop_with_batched_tiles() {
+        #[kernel(crate = "crate", grid(i = 2))]
+        fn repeated(
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[output(data_type = F32, shape = [4], block = [2], index = [i])] y: &mut Array,
+        ) {
+            let tiles = x.tiles([2]).pad(0.0);
+            let mut total = zeros::<f32>([2]);
+            for step in 0..2 {
+                total += tiles.load([i]) + tiles.load([0]);
+            }
+            y.store(total);
+        }
+
+        // Each row [a, b, c, d] of output cotangents contributes one column [4a + 2c, 4b + 2d, 2c].
+        // Both grid points add to the first tile and the second tile discards the update to its padded element.
+        let definition = repeated::definition(&ArrayType::new_static(DataType::F32, [3])).unwrap();
+        let batched = definition.batched(2, &[Some(1), Some(0)], 4).unwrap();
+        let pullback = batched.verify().unwrap().pullback(&[0], &[0]).unwrap();
+        let seeds = Array::matrix(2, 4, vec![1f32, 2., 3., 4., -2., 5., 1., -3.]).unwrap();
+        let expected = Array::matrix(3, 2, vec![10f32, -6., 16., 14., 6., 2.]).unwrap();
+        assert_eq!(pullback.interpret(vec![integer_matrix([3, 2], 0), seeds], 4), Ok(vec![expected]));
+    }
+
+    #[test]
     fn test_verified_kernel_pullback_masked_stores() {
         #[kernel(crate = "crate", grid(i = 3))]
         fn replaced(
@@ -2738,16 +3280,77 @@ pub(crate) mod tests {
         let error = definition.interpret(invalid_inputs[..3].to_vec(), 2).unwrap_err();
         assert_eq!(pullback.interpret(invalid_inputs, 2), Err(error));
 
+        // Differentiating the weights would also have to split the signed index check inside the loop.
         assert_eq!(
             verified.pullback(&[1], &[0]).unwrap_err(),
-            KernelTransformError::Unsupported {
-                message: "a kernel cannot be differentiated with respect to input 1 because the start of one of its \
-                          tiles is not computed from the grid coordinates alone, so use \
-                          `table.dynamic_index(0, row).load()` for whole rows in bounds and handle bounds and padding \
-                          explicitly for other lookups"
+            KernelTransformError::Kernel(KernelError::Program(ProgramError::UnsupportedOperation {
+                message: "kernel pushforwards and transposes cannot split a loop with an ordered assertion in \
+                          `dimension_from_scalar`, so use indices with proven bounds"
                     .to_owned(),
-            },
+            })),
         );
+    }
+
+    #[test]
+    fn test_verified_kernel_pullback_tile_lookups() {
+        #[kernel(crate = "crate")]
+        fn paired<T: ArrayElement, Index: ArrayElement>(
+            #[input(data_type = T, rank = 1)] x: &Array,
+            #[input(data_type = Index, rank = 1)] positions: &Array,
+            #[output(data_type = F32, shape = [])] y: &mut Array,
+        ) {
+            let tiles = x.tiles([2]).pad(-0.5);
+            let left = tiles.load([positions.index(0, 0).load()]);
+            let right = tiles.load([positions.index(0, 1).load()]);
+            let product = (left as f32) * ((right as f32) + 1.0);
+            let correction = ((left as f32) + (right as f32)) * 0.00390625;
+            y.store((product + correction).sum([0]));
+        }
+
+        let [signed, unsigned] = [DataType::I32, DataType::U32].map(|data_type| ArrayType::new_static(data_type, [2]));
+        let x = Array::vector(vec![0f32, -2., 3.]).unwrap();
+        let half = x.converted_to(DataType::BF16).unwrap();
+        for (input, definition) in [
+            (&x, paired::definition::<f32, i32>(&x.r#type(), &signed).unwrap()),
+            (&half, paired::definition::<bf16, u32>(&half.r#type(), &unsigned).unwrap()),
+        ] {
+            let index_type = definition.operation().parameters()[1].r#type().data_type();
+            let pullback = definition.verify().unwrap().pullback(&[0], &[0]).unwrap();
+
+            // The first pair shares one tile. At `x[0] = 0`, two half-ULP corrections give the `BF16` gradient
+            // `1 + 2⁻⁷` only if the sum rounds once. The remaining pairs cover partial and fully padded loads.
+            for indices in [[0u32, 0], [0, 1], [1, 2]] {
+                let [i, j] = indices.map(|index| 2 * index as usize);
+                let (value, gradient) = differentiate_at(input.clone())
+                    .value_and_gradient(|x| {
+                        let x = x.convert_element_type(DataType::F32)?;
+                        let fill = x.context().lift(Array::scalar(-0.5f32)?)?;
+                        let padded = x.pad(&fill, &[0], &[3], &[0])?;
+                        let left = padded.slice(&[i], &[i + 2], &[1])?;
+                        let right = padded.slice(&[j], &[j + 2], &[1])?;
+                        let one = right.fill_like(1f32)?;
+                        let product = left.clone() * (right.clone() + one);
+                        let scale = left.fill_like(0.00390625f32)?;
+                        (product + (left + right) * scale).sum(&[0])
+                    })
+                    .unwrap();
+                let positions = Array::vector(indices.to_vec()).unwrap().converted_to(index_type).unwrap();
+                let mut inputs = vec![input.clone(), positions];
+                assert_eq!(definition.interpret(inputs.clone(), 1), Ok(vec![value]));
+                inputs.push(Array::scalar(1f32).unwrap());
+                assert_eq!(pullback.interpret(inputs, 1), Ok(vec![gradient]));
+            }
+
+            // Both signed indices must still be checked in order, even for masked loads.
+            if index_type == DataType::I32 {
+                for positions in [vec![-1i32, -2], vec![0, -2]] {
+                    let mut inputs = vec![input.clone(), Array::vector(positions).unwrap()];
+                    let error = definition.interpret(inputs.clone(), 1).unwrap_err();
+                    inputs.push(Array::scalar(1f32).unwrap());
+                    assert_eq!(pullback.interpret(inputs, 1), Err(error));
+                }
+            }
+        }
     }
 
     #[test]

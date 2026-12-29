@@ -2,24 +2,34 @@
 //!
 //! A tile already carries the coordinates and padding of the read. An image transfer consumes them directly.
 //! A gather combines four rows at a time and writes them in concatenation order, even when indices repeat.
-//! Both forms share one transaction barrier. A block finishes the transfer before publishing the array, so
-//! its consumers need no knowledge of the transfer or the layout of the source.
+//!
+//! Both forms follow the protocol of explicit [TMA copies](super::memory). Each transfer has its own transaction
+//! barrier, and one join at the start of the program publishes all of them. Every thread waits for a transfer itself,
+//! so the consumers of the array need neither another join nor any knowledge of the transfer or the layout of the
+//! source. The barriers retire after the last join of the program.
+//!
+//! ```text
+//! Thread 0        initialize   fence   join   issue   wait   read   issue   wait   read   join   invalidate
+//! Other Threads                fence   join           wait   read           wait   read   join
+//! ```
 
 use std::collections::{BTreeMap, HashSet};
 
 use ryft_core::{
-    ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayType, AtomId, DataType, InstructionId, Typed, ValueId,
+    ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId,
+    DataType, InstructionId, ReferenceAccessMode, Typed, ValueId,
 };
 use ryft_kernels::{KernelExtension, KernelOperation, KernelParameterAccess, VerifiedKernel};
-use ryft_mlir::dialects::{arith, nvvm};
-use ryft_mlir::{Block, DetachedBlock};
+use ryft_mlir::DetachedBlock;
+use ryft_mlir::dialects::arith;
 
-use crate::kernels::gpu::lowering::memory::{TmaLoad, descriptor_capacity, validate_tma_type};
+use crate::kernels::gpu::lowering::memory::{CopyToken, TmaLoad, descriptor_capacity, validate_tma_type};
 use crate::kernels::gpu::lowering::module::TmaWindow;
 use crate::kernels::gpu::lowering::validation::atom_use_counts;
 use crate::kernels::gpu::lowering::{
-    Buffer, EntrySchedule, Lowered, Lowering, Participants, Plan, SharedMemory, append, pipeline,
+    Buffer, EntrySchedule, Lowered, Lowering, Participants, Plan, SharedMemory, append, element_count, pipeline, shape,
 };
+use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Target};
 
 /// Loads and the single-use rows they subsume, keyed by the result of each instruction.
@@ -30,10 +40,6 @@ pub(super) struct Transfers {
 
     /// Row loads that a gather subsumes, so they need neither storage nor a copy of their own.
     rows: HashSet<ValueId>,
-
-    /// Instruction whose scratch storage holds the transaction barrier that all transfers share, or `None` if there are
-    /// no transfers.
-    barrier: Option<InstructionId>,
 }
 
 impl Transfers {
@@ -51,6 +57,9 @@ impl Transfers {
 /// A tensor map window and the coordinates of its origin in logical axis order. For a gather the last
 /// coordinate is the common column and the preceding coordinates select one row each.
 pub(super) struct Transfer {
+    /// Instruction that produces the result. Its scratch storage holds the transaction barrier of the transfer.
+    instruction: InstructionId,
+
     /// Position of the read-only kernel parameter that the transfer reads.
     parameter: usize,
 
@@ -65,6 +74,11 @@ pub(super) struct Transfer {
 }
 
 impl Transfer {
+    /// Returns the instruction whose scratch storage holds the transaction barrier.
+    pub(super) fn instruction(&self) -> InstructionId {
+        self.instruction
+    }
+
     /// Returns the position of the read-only kernel parameter that the transfer reads.
     pub(super) fn parameter(&self) -> usize {
         self.parameter
@@ -148,7 +162,8 @@ impl Plan {
         };
 
         // Delaying reads until concatenation is safe only for immutable parameters. With a whole parameter
-        // the logical coordinates are exactly the coordinates expected by the host descriptor.
+        // the logical coordinates are exactly the coordinates expected by the host descriptor. The synchronization
+        // record names the selection that a transfer reads, so no window can be wider than the parameter.
         let tile = |atom: AtomId| {
             let instruction = &instructions[producers.get(atom)?];
             let KernelOperation::TileLoad(load) = instruction.operation() else { return None };
@@ -168,6 +183,7 @@ impl Plan {
                 || input.mapping().block_shape() != shape
                 || !input.mapping().has_complete_tiles(call.grid(), &shape)
                 || shape.iter().any(|&extent| extent == 0 || extent > i32::MAX as usize)
+                || width > *shape.last()?
                 || shape.iter().skip(1).try_fold(bytes, |size, &extent| size.checked_mul(extent))? >= 1 << 40
                 || !(shape.last()? * bytes).is_multiple_of(16)
                 || validate_tma_type(&self.storage[stored(atom)?].1).is_err()
@@ -269,9 +285,9 @@ impl Plan {
                 _ => continue,
             };
 
-            transfers.barrier.get_or_insert(InstructionId::new(entry.id(), index));
             let owner = ValueId::new(entry.id(), *output);
-            let transfer = Transfer { parameter, window, indices, shape };
+            let instruction = InstructionId::new(entry.id(), index);
+            let transfer = Transfer { instruction, parameter, window, indices, shape };
             if matches!(window, TmaWindow::Image(_)) {
                 if images.len() < capacity {
                     images.push((owner, transfer));
@@ -283,9 +299,12 @@ impl Plan {
 
         // A gather replaces the storage of its rows. Give it priority over an image when descriptors
         // are scarce, and retry without the image alignments if the two kinds do not fit together.
-        let Some(barrier) = transfers.barrier else { return Ok(false) };
         let gathers = transfers.loads.len();
         transfers.loads.extend(images.into_iter().take(capacity - gathers));
+        if transfers.loads.is_empty() {
+            return Ok(false);
+        }
+
         let counter = ArrayType::scalar(DataType::U64);
         let allocate = |transfers: &Transfers| {
             let mut buffers = self
@@ -297,7 +316,7 @@ impl Plan {
                     (array.clone(), if transfers.loads.contains_key(owner) { 128 } else { *alignment })
                 })
                 .collect::<Vec<_>>();
-            buffers.push((counter.clone(), 16));
+            buffers.extend(std::iter::repeat_n((counter.clone(), 16), transfers.loads.len()));
             SharedMemory::new(buffers, maximum)
         };
 
@@ -311,7 +330,8 @@ impl Plan {
 
         self.shared_memory = layout;
         self.storage.retain(|(owner, _)| !transfers.rows.contains(owner));
-        self.instruction_scratch.push((barrier, vec![counter]));
+        let barriers = transfers.loads.values().map(|transfer| (transfer.instruction, vec![counter.clone()]));
+        self.instruction_scratch.extend(barriers);
         self.transfers = transfers;
 
         Ok(true)
@@ -319,26 +339,48 @@ impl Plan {
 }
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Issues the transfer that produces `output`, with all rows against one byte count. Only the issuer waits and
-    /// invalidates the barrier. The block join publishes the result and retires the counter before another transfer can
-    /// initialize it.
+    /// Issues the transfer that produces `output`, with all rows against one byte count, and waits for it in every
+    /// thread. The caller must have [initialized](Self::initialize_copies) its transaction barrier at the start of the
+    /// program and [retires](Self::retire_copies) it after the last join. `source` is the parameter that the transfer
+    /// reads, and `values` are the lowered values of the entry region.
     pub(super) fn transfer(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
-        transfers: &Transfers,
+        transfer: &Transfer,
+        source: &Buffer<'c, 't>,
         values: &[Option<Lowered<'c, 't>>],
         output: &Buffer<'c, 't>,
     ) -> Result<(), Error> {
-        let transfer = &transfers.loads[&output.owner];
-        let descriptor = self.tma_descriptors[&(output.owner, transfer.window)];
-        let barrier = self.shared_pointer(block, self.instruction_scratch[&transfers.barrier.unwrap()][0])?;
-        self.initialize_barrier(block, barrier)?;
+        let owner = output.owner;
+        let barrier = self.shared_pointer(block, self.instruction_scratch[&transfer.instruction][0])?;
+        let descriptor = self.tma_descriptors[&(owner, transfer.window)];
+        self.record_access(source, ReferenceAccessMode::Read);
+        self.copy_destinations.insert(owner);
+
+        let shape = shape(&output.r#type)?;
+        let bytes = output.r#type.data_type().bit_width() / 8;
+        let total = element_count(&shape) * bytes;
+        let arrival = SynchronizationEvent::ArriveExpectTransaction { barrier: owner, bytes: total };
+        self.record_synchronization(None, 0, arrival)?;
+
+        // A gather can select a row several times, so the record contains one copy for each row. An image window has a
+        // single batch. The parameter is read-only, so any selection of the same shape represents the source.
+        let selection = |row| {
+            let mut axes = shape.iter().map(|&extent| ArraySliceAxis::new(0, extent, 1)).collect::<Vec<_>>();
+            axes[0] = ArraySliceAxis::new(row, 1, 1);
+            ArrayReferenceTransform::Slice { axes }
+        };
+
+        for row in 0..shape[0] {
+            let (source, destination) = ((source.owner, selection(0)), (owner, selection(row)));
+            let event = SynchronizationEvent::TmaCopy { barrier: owner, source, destination };
+            self.record_synchronization(None, 0, event)?;
+        }
+
         self.with_participants(block, Participants::FirstThread, |lowering, body| {
             let location = lowering.location;
             let word = lowering.mlir_context.signless_integer_type(32);
-            let bytes = output.r#type.data_type().bit_width() / 8;
-            let count = output.r#type.static_shape().unwrap().dimensions().iter().product::<usize>();
-            let expected = lowering.integer(body, 32, (count * bytes) as u64)?;
+            let expected = lowering.integer(body, 32, total as u64)?;
             lowering.expect_transfer(body, barrier, expected)?;
 
             // A dimension can be wider than a signed tensor coordinate. Clamp completely masked positions
@@ -394,37 +436,41 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
             }
 
-            let phase = lowering.integer(body, 32, 0)?;
-            lowering.await_transfer(body, barrier, phase)?;
-            body.append_operation(nvvm::mbarrier_inval(&[barrier], &[], &[], false, location)?)?;
-
             Ok(())
         })?;
 
-        self.barrier(block)
+        self.wait(block, CopyToken::Tma { barrier, owner })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::num::NonZeroU32;
+
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Add, Concatenate, ReferenceRead, ReferenceWrite, Reshape, Tracer};
+    use ryft_core::{
+        Add, Concatenate, ConvertElementType, DimensionToScalar, ReferenceRead, ReferenceWrite, RegionId, Reshape,
+        Tracer,
+    };
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelCompiler, KernelCompilerConfiguration, KernelContextExtension,
-        KernelDefinition, KernelParameter, KernelSchedule,
+        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelCompilerConfiguration,
+        KernelContextExtension, KernelDefinition, KernelParameter, KernelSchedule, MappingExpression, ParameterWindow,
     };
     use ryft_macros::kernel;
-    use ryft_mlir::{Context as MlirContext, Module, Operation, Type, Value, ValueRef};
+    use ryft_mlir::{Block, Context as MlirContext, Module, Operation, Type, Value, ValueRef};
 
     #[cfg(feature = "xla")]
     use ryft_core::Array;
     #[cfg(feature = "xla")]
     use ryft_xla::KernelCompilerBinding;
 
-    use crate::kernels::gpu::lowering::tests::{assert_serializes, evaluate, integer_constant};
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, evaluate, integer_constant, lowering};
+    use crate::kernels::gpu::lowering::{Storage, module};
+    use crate::kernels::gpu::synchronization::CtaSynchronization;
     use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Compiler, GpuOperation, Options, trace_event};
+    use crate::kernels::gpu::{Compiler, DEFAULT_SHARED_MEMORY_BYTES, GpuOperation, Launch, Options, trace_event};
 
     #[cfg(feature = "xla")]
     use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel};
@@ -460,6 +506,40 @@ mod tests {
                 Tracer::concatenate(&rows, 0)?
             };
             output.write(&tile.add(&context.full([count, width], 1f32)?)?)
+        })
+        .unwrap()
+    }
+
+    /// Adds a run of four pixels to four rows of a table in each step of a sequential grid.
+    fn steps() -> KernelDefinition<GpuOperation> {
+        let output = ParameterWindow::BlockIndices {
+            block_shape: vec![4, 32],
+            boundary: BoundaryPolicy::InBounds,
+            indices: vec![MappingExpression::GridCoordinate(0), MappingExpression::Constant(0)],
+        };
+
+        let tile = |shape: &[usize]| ArrayType::new_static(DataType::F32, shape.to_vec());
+        let parameters = vec![
+            (tile(&[2, 4, 8, 32]), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
+            (tile(&[16, 32]), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
+            (tile(&[8, 32]), KernelParameterAccess::WriteOnly, output),
+        ];
+        let grid = Grid::new(vec![GridAxis::sequential(2)]).unwrap();
+        let call = KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap();
+        KernelDefinition::trace(call, |(references, coordinates)| {
+            let [image, table, output] = references.as_slice() else { unreachable!() };
+            let context = image.context();
+            let zero = context.scalar::<u32>(0)?;
+            let step = coordinates[0].to_scalar()?.convert_element_type(DataType::U32)?;
+            let indices = [zero.clone(), step.clone(), zero.clone(), zero.clone()];
+            let pixels = context.tile_load(image, [1, 1, 4, 32], &indices, Some(0.0f32))?;
+            let mut rows = Vec::new();
+            for offset in [2, 7, 0, 15] {
+                let row = step.add(&context.scalar::<u32>(offset)?)?;
+                rows.push(context.tile_load(table, [1, 32], &[row, zero.clone()], Some(0.0f32))?);
+            }
+
+            output.write(&pixels.reshape([4, 32])?.add(&Tracer::concatenate(&rows, 0)?)?)
         })
         .unwrap()
     }
@@ -589,29 +669,31 @@ mod tests {
 
     #[test]
     fn test_plan_transfers_image_windows() {
-        let parameters = [
-            (ArrayType::new_static(DataType::F32, [2, 4, 8, 32]), KernelParameterAccess::ReadOnly),
-            (ArrayType::scalar(DataType::U32), KernelParameterAccess::ReadOnly),
-            (ArrayType::new_static(DataType::F32, [32]), KernelParameterAccess::WriteOnly),
-        ]
-        .map(|(array, access)| KernelParameter::whole_array(array, access).unwrap());
-        let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
-        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
-            let [input, index, output] = references.as_slice() else { unreachable!() };
-            let context = input.context();
-            let image = context.image_windows(input, [2, 2], [(1, 0), (0, 1)])?;
-            let zero = context.scalar::<u32>(0)?;
-            output.write(&image.load(&index.read()?, [&zero, &zero], &zero, 32)?)
-        })
-        .unwrap();
+        // A window with more channels than the image keeps the ordinary load.
+        for (width, expected) in [(32, vec![TmaWindow::Image([1, 32])]), (48, vec![])] {
+            let parameters = [
+                (ArrayType::new_static(DataType::F32, [2, 4, 8, 32]), KernelParameterAccess::ReadOnly),
+                (ArrayType::scalar(DataType::U32), KernelParameterAccess::ReadOnly),
+                (ArrayType::new_static(DataType::F32, [width]), KernelParameterAccess::WriteOnly),
+            ]
+            .map(|(array, access)| KernelParameter::whole_array(array, access).unwrap());
+            let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+                let [input, index, output] = references.as_slice() else { unreachable!() };
+                let context = input.context();
+                let image = context.image_windows(input, [2, 2], [(1, 0), (0, 1)])?;
+                let zero = context.scalar::<u32>(0)?;
+                output.write(&image.load(&index.read()?, [&zero, &zero], &zero, width)?)
+            })
+            .unwrap();
 
-        let kernel = definition.verify().unwrap();
-        let target = Target::new(9, 0).unwrap();
-        let options = Options::default().with_tma(true);
-        let plan = Plan::new(&kernel, &target, &options, &KernelSchedule::new()).unwrap();
-        let mut windows = plan.transfers.loads.values().map(|transfer| transfer.window);
-        assert!(matches!(windows.next(), Some(TmaWindow::Image([1, 32]))));
-        assert!(windows.next().is_none());
+            let kernel = definition.verify().unwrap();
+            let target = Target::new(9, 0).unwrap();
+            let options = Options::default().with_tma(true);
+            let plan = Plan::new(&kernel, &target, &options, &KernelSchedule::new()).unwrap();
+            let windows = plan.transfers.loads.values().map(|transfer| transfer.window).collect::<Vec<_>>();
+            assert_eq!(windows, expected);
+        }
     }
 
     #[test]
@@ -680,6 +762,144 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_transfer_events() {
+        // Gathers four rows of a table and reads the result in every thread.
+        let table = ArrayType::new_static(DataType::F32, [16, 4]);
+        let rows = ArrayType::new_static(DataType::F32, [4, 4]);
+        let shared = vec![(rows.clone(), 128), (ArrayType::scalar(DataType::U64), 16)];
+        let shared = SharedMemory::new(shared, DEFAULT_SHARED_MEMORY_BYTES).unwrap();
+        let window = TmaWindow::Gather(4);
+        let mlir_context = MlirContext::new();
+        let module = module::build(
+            &mlir_context,
+            &Target::new(10, 0).unwrap(),
+            Launch::new(32).unwrap(),
+            "gather",
+            &[(0, table.clone())],
+            &shared,
+            &[(0, window)],
+            [1, 1, 1],
+            |block, globals, shared, descriptors| {
+                let [source, output] = [0, 1].map(|index| ValueId::new(RegionId::new(0), AtomId::new(index)));
+                let instruction = InstructionId::new(RegionId::new(0), 0);
+                let storage = HashMap::from([(source, table.clone()), (output, rows.clone())]);
+                let mut lowering = lowering(&mlir_context, block.argument(3)?.as_ref(), block.argument(9)?.as_ref());
+                lowering.synchronization = vec![CtaSynchronization::new(NonZeroU32::new(32).unwrap(), storage)?];
+                lowering.instruction_scratch.insert(instruction, vec![shared[1]]);
+                lowering.tma_descriptors.insert((output, window), descriptors[0]);
+
+                // All rows and the column start at the first element.
+                let index = lowering.index(block, 0)?;
+                let input = Buffer { owner: source, storage: Storage::Global(globals[0]), r#type: table.clone() };
+                let values = [Some(Lowered::Dimension(index))];
+                let indices = vec![AtomId::new(0); 5];
+                let transfer = Transfer { instruction, parameter: 0, window, indices, shape: vec![16, 4] };
+                let result = Buffer { owner: output, storage: Storage::Shared(shared[0]), r#type: rows.clone() };
+                lowering.initialize_copies(block, &[(output, shared[1])])?;
+                lowering.transfer(block, &transfer, &input, &values, &result)?;
+                lowering.load(block, &result, index)?;
+                lowering.block_barrier(block)?;
+                lowering.retire_copies(block)?;
+
+                // The replay sees the rows, the wait of every thread and the reads that rely on it.
+                let row = |start| {
+                    let axes = vec![ArraySliceAxis::new(start, 1, 1), ArraySliceAxis::new(0, 4, 1)];
+                    ArrayReferenceTransform::Slice { axes }
+                };
+                let copy = |index| {
+                    let (source, destination) = ((source, row(0)), (output, row(index)));
+                    SynchronizationEvent::TmaCopy { barrier: output, source, destination }
+                };
+                let axes = vec![ArraySliceAxis::new(0, 4, 1); 2];
+                let transform = ArrayReferenceTransform::Slice { axes };
+                assert_eq!(
+                    lowering.synchronization[0].events().cloned().collect::<Vec<_>>(),
+                    [
+                        SynchronizationEvent::InitializeBarrier { barrier: output, arrival_count: 1 },
+                        SynchronizationEvent::Barrier { site: 0 },
+                        SynchronizationEvent::ArriveExpectTransaction { barrier: output, bytes: 64 },
+                        copy(0),
+                        copy(1),
+                        copy(2),
+                        copy(3),
+                        SynchronizationEvent::WaitBarrier { barrier: output, generation: 0 },
+                        SynchronizationEvent::Access { value: output, transform, mode: ReferenceAccessMode::Read },
+                        SynchronizationEvent::Barrier { site: 1 },
+                        SynchronizationEvent::InvalidateBarrier { barrier: output },
+                    ],
+                );
+                assert!(lowering.synchronization[0].simulate().is_ok());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_lowering_transfer_sequence() {
+        // One join at the start of a step publishes the barriers of both transfers. Every thread waits for them, and
+        // the first one retires their barriers after the last join, before the next step initializes them again.
+        let definition = steps();
+        let kernel = definition.verify().unwrap();
+        let context = MlirContext::new();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_tma(true);
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+        let mut events = Vec::new();
+        let mut barriers = Vec::new();
+        for operation in operations(&module) {
+            let event = match operation.name().as_str().unwrap() {
+                "nvvm.mbarrier.init" => "initialize",
+                "nvvm.mbarrier.arrive.expect_tx" => "charge",
+                "nvvm.cp.async.bulk.tensor.shared.cluster.global" => "issue",
+                "nvvm.mbarrier.try_wait.parity" => {
+                    // Only the loop over the steps contains the wait, so no branch restricts the threads.
+                    let parent = operation.parent_operation().unwrap().unwrap();
+                    assert_eq!(parent.name().as_str(), Ok("scf.for"));
+                    "wait"
+                }
+                "nvvm.mbarrier.inval" => "invalidate",
+                "gpu.barrier" => "join",
+                "memref.store" if events.last() != Some(&"store") => "store",
+                _ => continue,
+            };
+
+            events.push(event);
+            if matches!(event, "initialize" | "charge" | "wait" | "invalidate") {
+                barriers.push(evaluate(operation.operand_value(0).unwrap(), vec![]));
+            }
+        }
+
+        // The write of the output ends with a join of its own.
+        assert_eq!(
+            events,
+            [
+                "initialize",
+                "initialize",
+                "join",
+                "charge",
+                "issue",
+                "wait",
+                "charge",
+                "issue",
+                "wait",
+                "store",
+                "join",
+                "join",
+                "invalidate",
+                "invalidate",
+            ],
+        );
+
+        // Both barriers have their own address.
+        let [first, second] = [barriers[0], barriers[1]];
+        assert_ne!(first, second);
+        assert_eq!(barriers, [first, second, first, first, second, second, first, second]);
+        assert_serializes(&module);
+    }
+
+    #[test]
     fn test_lowering_transfer_gather_groups() {
         let context = MlirContext::new();
         let target = Target::new(10, 0).unwrap();
@@ -719,11 +939,17 @@ mod tests {
     #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
     fn test_lowering_transfer_gpu() {
         let session = gpu_session();
+        let array = |shape: &[usize]| {
+            let elements = (0..shape.iter().product::<usize>()).map(|i| i as f32).collect();
+            Array::vector(elements).unwrap().reshape(shape.to_vec()).unwrap()
+        };
+        let mut cases = vec![(steps(), [array(&[2, 4, 8, 32]), array(&[16, 32])])];
         for (image, count, row) in [(false, 4, 5u32), (false, 8, 5), (true, 4, 1), (true, 4, 4)] {
-            let definition = definition(image, 0.0, [count, 32]);
-            let shape = if image { vec![2, 4, 8, 32] } else { vec![16, 32] };
-            let input = Array::vector((0..shape.iter().product::<usize>()).map(|i| i as f32).collect()).unwrap();
-            let inputs = [input.reshape(shape).unwrap(), Array::scalar(row).unwrap()];
+            let input = if image { array(&[2, 4, 8, 32]) } else { array(&[16, 32]) };
+            cases.push((definition(image, 0.0, [count, 32]), [input, Array::scalar(row).unwrap()]));
+        }
+
+        for (definition, inputs) in cases {
             let expected = definition.interpret(inputs.to_vec(), 1).unwrap();
             let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
                 Compiler,

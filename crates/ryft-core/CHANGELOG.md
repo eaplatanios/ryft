@@ -65,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   For example, an update of shape `[n, 2]` can replace two columns across all `n` rows.
 - `DynamicSlice` and `DynamicUpdateSlice` now accept windows that span whole dynamic axes. Starts along those
   axes always clamp to zero. The single-axis helpers also preserve dynamic dimensions on the other axes.
+- Added `DotOperation::with_cotangent_type` to opt into rounding the output cotangent to `BF16` before both adjoint
+  products of a `BF16` contraction with `F32` accumulation and default precision.
+- Added reverse mode differentiation through traced `r#while` loops without an iteration bound when their changing
+  tangents accumulate sums and their predicate is scalar.
 
 ### Changed
 
@@ -90,6 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   each size as a `SerializedDimension` in `SerializedDynamicSliceOperation`. Mixed array IR programs supply sizes as
   operands, so `SerializedArrayIrDynamicSliceOperation` stores only strides, bounds and the runtime assertion flag.
   Regenerate programs serialized with either previous dynamic slice format.
+- Added `cotangent_type` between `accumulation_type` and `output_sharding` in `Dot::dot_with_configuration`.
+  Pass `None` to keep the original output cotangent type or `Some(DataType::BF16)` to round it in reverse mode.
 
 ### Fixed
 

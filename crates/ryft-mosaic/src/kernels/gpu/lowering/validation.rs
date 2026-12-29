@@ -630,6 +630,7 @@ impl Plan {
             channel_groups: None,
             tma_copies: Vec::new(),
             pointwise_stores: None,
+            unjoined_stores: HashSet::new(),
             partitioned_store: None,
             bulk_stores: if options.has_peers() { HashMap::new() } else { plan_bulk_stores(kernel, target, launch) },
             instruction_scratch: Vec::new(),
@@ -1084,6 +1085,7 @@ impl Plan {
         }
 
         plan.matrix.placement.plan_residency(kernel, plan.channel_groups)?;
+        plan.plan_unjoined_stores(kernel);
 
         if let Some((id, _, reduction)) = reduction {
             plan.bulk_stores.insert(id, BulkStore::Add(reduction));
@@ -1861,7 +1863,7 @@ impl Plan {
             let induction = exclusive.filter(|_| loop_body);
             let predicate = exclusive.is_some() && !loop_body;
             let updates = loop_body && uses[region_index] == 1;
-            let mut depths = deferred_depths(region, options);
+            let mut depths = deferred_depths(region, options, loop_body);
 
             // A bulk store needs its source in shared memory. The expressions that feed the source stay in registers.
             for id in self.bulk_stores.keys().filter(|id| id.region() == region.id()) {
@@ -2091,7 +2093,7 @@ impl Plan {
 
         // Only the final write of a region can consume a deferred expression.
         let entry = kernel.definition().body().entry_region_ref();
-        let depths = deferred_depths(entry, options);
+        let depths = deferred_depths(entry, options, false);
         let source = |id: &InstructionId| entry.instructions()[id.index()].inputs()[1];
         let Some(id) = self.bulk_stores.keys().copied().find(|id| depths[source(id).index()] > 0) else {
             return false;
@@ -2286,13 +2288,19 @@ impl Plan {
     }
 
     /// Finds single elements of read-only parameters that every thread can read into a register.
-    /// An index can be a scalar, a one-element window reshaped to a scalar or the initial counter of a copy pipeline.
     ///
-    /// A tile load must select a single element of a read-only parameter and all its consumers must reshape the result
-    /// to a scalar. Its view cannot have dynamic indices and its padding must be a literal, because those scalars can
-    /// be in shared slots (e.g., of loop carries) that must not change before all threads have read them, and no
-    /// barrier follows a load into a register. Tiles that a copy pipeline prefetches stay in their shared slots. The
-    /// index that a pipeline reads in its own iteration always qualifies.
+    /// No barrier follows a load into a register. All consumers must therefore accept a register instead of a snapshot
+    /// in shared memory, and the load itself cannot depend on a shared slot.
+    ///
+    ///   - **Parameter Reads:** The entry region reads a whole parameter with one element. Consumers of a scalar can be
+    ///     array operations, dimensions without a runtime assertion and the initial counter of a copy pipeline. The
+    ///     read of a one-element window must be reshaped to a scalar first. All other consumers (e.g., a store, another
+    ///     carry of a loop or the index of a view) may need a snapshot.
+    ///   - **Tile Loads:** The load selects a single element, and all consumers reshape it to a scalar. Its view cannot
+    ///     have dynamic indices and its padding must be a literal, because those scalars can be in shared slots (e.g.,
+    ///     of loop carries) that must not change before all threads have read them. Tiles that a copy pipeline
+    ///     prefetches stay in their shared slots.
+    ///   - **Pipeline Indices:** The index that a pipeline reads in its own iteration always qualifies.
     fn plan_scalar_loads<Extension: KernelExtension>(
         &mut self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -2336,7 +2344,10 @@ impl Plan {
                             KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(dimension)) => {
                                 !dimension.requires_runtime_assertion()
                             }
-                            _ => scalar(row),
+                            KernelOperation::Portable(ArrayIrOperation::Array(_)) => {
+                                array_type(region, output).rank() == 0 || scalar(row)
+                            }
+                            _ => false,
                         }
                     })
                 {
@@ -3711,7 +3722,7 @@ pub(super) fn requires_barrier<Extension: KernelExtension>(
 ///   - A tensor memory load or product result whose sole consumer is a complete write, possibly through the operations
 ///     below. A private release of the same allocation may follow the load.
 ///   - Additions and multiplications of that result by itself or a read-only column. [`MatrixPlan::store_operations`]
-///     records the operations in evaluation order so each thread needs only its own row.
+///     records the operations in evaluation order so each thread needs only the operands of the rows that it stores.
 ///   - A final conversion to `F16` or `BF16`. The thread that owns each row rounds its values after the arithmetic.
 ///     An adjacent second write can also widen the rounded values to `F32`.
 ///
@@ -3986,8 +3997,9 @@ fn plan_matrix_parameters<Extension: GpuExtension>(
                 {
                     plan.store_windows.insert(result, StoreWindow::Slice(slice.clone()));
                 } else {
-                    // Each store ends with a barrier. No other instruction can read the result, even through a
-                    // deferred conversion, so a later load of the same type can reuse its shared slot.
+                    // Each store ends with a barrier or directly precedes another store that does. No other
+                    // instruction can read the result, even through a deferred conversion, so a later load of the same
+                    // type can reuse its shared slot.
                     let owner = *temporaries.entry(array_type(entry, value)).or_insert(result);
                     if owner != result {
                         plan.slots.insert(result, owner);
@@ -4450,13 +4462,13 @@ fn defer_reductions<Extension: KernelExtension>(
 /// A deferred value is an expression that its consumer evaluates one element at a time. The following operations can be
 /// deferred.
 ///
-///   | Operation                                | Condition                                               |
-///   | ---------------------------------------- | ------------------------------------------------------- |
-///   | Literal Mask or Fill of a Masked Load    | Any region                                              |
-///   | Tile Load                                | Region with read-only accesses and no `tcgen05` product |
-///   | Rearrangement or Selection               | Region with read-only accesses                          |
-///   | Pointwise Operation                      | A `tcgen05` product or a final tile store                |
-///   | Scalar or Warp Matrix Product            | Next instruction adds it to an array of the same type   |
+///   | Operation                                | Condition                                                |
+///   | ---------------------------------------- | -------------------------------------------------------- |
+///   | Literal Mask or Fill of a Masked Load    | Any region                                               |
+///   | Tile Load                                | Region with read-only accesses and no `tcgen05` product  |
+///   | Rearrangement or Selection               | Region with read-only accesses                           |
+///   | Pointwise Operation                      | A `tcgen05` product, a final tile store or a loop update |
+///   | Scalar or Warp Matrix Product            | Next instruction adds it to an array of the same type    |
 ///
 /// [`literal_fills`] finds the masks and fills that repeat one scalar. A masked load with a literal mask and fill is a
 /// read-only access that is always stored. With any other mask or fill, it counts as a write here, so nothing moves
@@ -4467,6 +4479,12 @@ fn defer_reductions<Extension: KernelExtension>(
 /// Read-only accesses ensure that the inputs do not change before the consumer evaluates the expression. A scalar or
 /// warp matrix product can also feed its adjacent addition in a region with writes. It uses immutable arrays and
 /// crosses no other operation.
+///
+/// If `update` is set, then `region` is the body of a loop. Without a matrix product in the body, the pointwise
+/// operations that lead to a result of the body stay in registers. Otherwise, each thread would store an intermediate
+/// result, wait for the block and load the element again. A consumer of another shape (e.g., a broadcast or a
+/// reduction) needs a stored array. An addition that overwrites its loop value in place holds the only use of that
+/// value, so no deferred expression can read it later.
 ///
 /// Single use prevents expressions from growing through repeated uses. A native product, a region output or a consumer
 /// that broadcasts in a region with a `tcgen05` product always needs a stored array. A broadcast of an already
@@ -4479,6 +4497,7 @@ fn defer_reductions<Extension: KernelExtension>(
 fn deferred_depths<Extension: GpuExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     options: &Options,
+    update: bool,
 ) -> Vec<u8> {
     let mut depth = literal_fills(region);
     let has_dot = region.instructions().iter().any(|instruction| match instruction.operation() {
@@ -4510,8 +4529,11 @@ fn deferred_depths<Extension: GpuExtension>(
                 if write.transforms().is_empty())
         });
 
+    let update = update && !has_dot;
+
     // Count the uses that read each element at most once. The maximum value marks a use that needs a stored array.
     let mut uses = vec![0u8; depth.len()];
+    let mut pointwise = vec![false; depth.len()];
     for (index, instruction) in region.instructions().iter().enumerate() {
         let output = match instruction.operation() {
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_))) if tmem => {
@@ -4532,7 +4554,14 @@ fn deferred_depths<Extension: GpuExtension>(
                     None
                 }
             }
-            KernelOperation::Portable(ArrayIrOperation::Array(_)) => instruction.outputs().first(),
+            KernelOperation::Portable(ArrayIrOperation::Array(operation)) => {
+                let output = instruction.outputs().first();
+                if let Some(output) = output {
+                    pointwise[output.index()] = arrays::is_pointwise(operation);
+                }
+
+                output
+            }
             KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_))
                 if store && index + 1 == region.instructions().len() =>
             {
@@ -4558,7 +4587,8 @@ fn deferred_depths<Extension: GpuExtension>(
         for input in instruction.inputs() {
             // A broadcast could repeat an expensive pointwise expression for every row or column of its consumer.
             let once = output.is_some_and(|&output| {
-                !(tmem || store) || array_type(region, *input).shape() == array_type(region, output).shape()
+                !(tmem || store || update && pointwise[input.index()])
+                    || array_type(region, *input).shape() == array_type(region, output).shape()
             });
             uses[input.index()] = if once { uses[input.index()].saturating_add(1) } else { u8::MAX };
         }
@@ -4597,7 +4627,7 @@ fn deferred_depths<Extension: GpuExtension>(
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Concatenate(_)))
                 if defer_views && !store => {}
             KernelOperation::Portable(ArrayIrOperation::Array(operation))
-                if defer_views && (tmem || store) && arrays::is_pointwise(operation) => {}
+                if defer_views && (tmem || store || update) && arrays::is_pointwise(operation) => {}
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_))) if !tmem => {
                 // The addition must consume each result element exactly once. Broadcasting to a larger shape
                 // could repeat the contraction many times.
@@ -4798,8 +4828,8 @@ impl OrdinaryLaunch {
                 });
             }
 
-            // Assign one thread per output element up to a warpgroup. Use the per-program window, since a larger grid
-            // creates more independent blocks.
+            // Assign one thread per element of the largest write up to a warpgroup, including writes to scratch
+            // allocations. Use the per-program window, since a larger grid creates more independent blocks.
             let mut elements = 0;
             let mut compute = false;
             for instruction in entry.instructions() {
@@ -4823,7 +4853,8 @@ impl OrdinaryLaunch {
                     ) if loads_rows_or_pixels && options.tma() => {}
                     KernelOperation::Extension(operation)
                         if matches!(operation.operation(), GpuOperation::Trace { .. }) => {}
-                    KernelOperation::Portable(
+                    KernelOperation::Scratch(_)
+                    | KernelOperation::Portable(
                         ArrayIrOperation::ReferenceRead(_)
                         | ArrayIrOperation::Dimension(DimensionOperation::Constant(_))
                         | ArrayIrOperation::DimensionFromScalar(_)
@@ -4874,7 +4905,7 @@ mod tests {
         Dimension, DimensionBounds, DimensionFromScalarOperation, DimensionToScalarOperation, DimensionType,
         DimensionValue, DimensionVariable, DotOperation, EffectClasses, Exp, ExpOperation, FillLikeOperation,
         GuardOperation, Layout, LogicalMesh, MAX_DIMENSION_EXTENT, MeshAxis, MeshAxisType, Mul, NestedTracingContext,
-        Nvfp4GlobalScaling, Nvfp4ScaleSelection, Placeholder, ProgramBuilder, ProgramError, ReduceOperation,
+        Nvfp4GlobalScaling, Nvfp4ScaleSelection, Placeholder, ProgramBuilder, ProgramError, Reduce, ReduceOperation,
         ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceType, ReferenceView, ReferenceWrite,
         ReferenceWriteOperation, Reshape, ReshapeOperation, SelectOperation, Shape, Sharding, TiledLayout,
         ZeroOperation, f16,
@@ -4900,7 +4931,8 @@ mod tests {
     use crate::kernels::gpu::quantization::nvfp4_quantize;
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
     use crate::kernels::gpu::tests::{
-        copy_definition, operations, product_loops, trace_events, warp_mma_definition, wgmma_accumulate_definition,
+        copy_definition, operations, product_loops, share_loops, trace_events, warp_mma_definition,
+        wgmma_accumulate_definition,
     };
     use crate::kernels::gpu::tmem::TmemSlice;
     use crate::kernels::gpu::{Compiler, DEFAULT_SHARED_MEMORY_BYTES};
@@ -5390,7 +5422,7 @@ mod tests {
                     let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
                     let waits =
                         operations(&module).into_iter().filter(|op| op.name().as_str() == Ok("nvvm.cluster.wait"));
-                    assert_eq!(waits.count(), if tma { 5 } else { 2 });
+                    assert_eq!(waits.count(), 2);
 
                     // A depth of one drains the first group before issuing the second.
                     if !tma {
@@ -5674,8 +5706,11 @@ mod tests {
             assert_eq!(Plan::new(&kernel, &target, &options, &schedule).unwrap().launch, expected);
         }
 
-        // Pointwise work scales with the size of the window, independently of the number of programs.
-        for (width, threads) in [(1, 32), (33, 64), (128, 128), (512, 128)] {
+        // Pointwise work scales with the size of the window, independently of the number of programs. An input that the
+        // kernel stages in shared memory first does not change this.
+        for (width, threads, staged) in
+            [(1, 32, false), (33, 64, false), (33, 64, true), (128, 128, false), (512, 128, false)]
+        {
             let window = ParameterWindow::BlockIndices {
                 block_shape: vec![width],
                 boundary: BoundaryPolicy::InBounds,
@@ -5692,8 +5727,15 @@ mod tests {
             )
             .unwrap();
             let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
-                let offset = references[0].context().full([width], 1.0f32)?;
-                references[1].write(&references[0].read()?.add(&offset)?)
+                let context = references[0].context();
+                let mut value = references[0].read()?;
+                if staged {
+                    let scratch = context.scratch::<f32>([width], 16)?;
+                    scratch.write(&value)?;
+                    value = scratch.read()?;
+                }
+
+                references[1].write(&value.add(&context.full([width], 1.0f32)?)?)
             })
             .unwrap();
             let kernel = definition.verify().unwrap();
@@ -6591,8 +6633,11 @@ mod tests {
         };
 
         // The runtime row and padding are in shared slots, so all threads must read them before the slots can change.
-        // Only a load into shared memory ends with the necessary barrier.
+        // Only a load into shared memory ends with the necessary barrier. The scalar that serves as both therefore
+        // keeps its slot, although it is also an ordinary tile index.
         assert_eq!(loads(&definition, &plan), [true, true, false, false]);
+        let entry = definition.body().entry_region_ref();
+        assert!(!plan.scalar_loads.contains(&ValueId::new(entry.id(), entry.instructions()[0].outputs()[0])));
 
         /// Accumulates one element of the input in each iteration.
         #[kernel(crate = "ryft_kernels")]
@@ -6616,6 +6661,83 @@ mod tests {
             let plan = Plan::new(&kernel, &target, &Options::default(), &schedule).unwrap();
             assert_eq!(plan.pipelines.len(), stages - 1);
             assert_eq!(loads(&definition, &plan), [stages == 1]);
+        }
+    }
+
+    #[test]
+    fn test_plan_plan_scalar_loads_consumers() {
+        // Each kernel reads one scalar for a different consumer. A register can hold it unless a consumer may need a
+        // snapshot in shared memory.
+        for (consumer, access, expected) in [
+            ("arithmetic", KernelParameterAccess::ReadOnly, true),
+            ("arithmetic", KernelParameterAccess::ReadWrite, false),
+            ("slice index", KernelParameterAccess::ReadOnly, true),
+            ("window arithmetic", KernelParameterAccess::ReadOnly, false),
+            ("stored value", KernelParameterAccess::ReadOnly, false),
+            ("loop carry", KernelParameterAccess::ReadOnly, false),
+        ] {
+            let shape = if consumer == "window arithmetic" { vec![1] } else { vec![] };
+            let parameters = [
+                (ArrayType::new_static(DataType::U32, shape), access),
+                (ArrayType::scalar(DataType::U32), KernelParameterAccess::WriteOnly),
+            ]
+            .map(|(r#type, access)| KernelParameter::whole_array(r#type, access).unwrap());
+            let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+            let definition = KernelDefinition::trace(call, |(references, _)| {
+                let [scalar, output] = references.as_slice() else { unreachable!() };
+                let context = scalar.context();
+                let value = scalar.read()?;
+                let one = context.scalar::<u32>(1)?;
+                let result = match consumer {
+                    "arithmetic" => value.add(&one)?,
+                    "slice index" => {
+                        let bind = |operation, inputs: &[_]| context.bind(Extension(Tmem(operation)), vec![], inputs);
+                        let allocate = TmemOperation::Allocate { rows: 128, columns: 32, data_type: DataType::F32 };
+                        let allocation = bind(allocate.into(), &[])?.remove(0);
+                        let tile = context.full::<f32>([128, 32], 1.0)?;
+                        bind(TmemOperation::Store.into(), &[tile, allocation.clone()])?;
+                        let slice = TmemSlice::new(0, 16)?.with_index(16, 2)?;
+                        let load = TmemOperation::Load.with_slice(0, slice)?;
+                        let tile = bind(load, &[allocation.clone(), value.and(&one)?])?.remove(0);
+                        bind(TmemOperation::Release.into(), &[allocation])?;
+                        tile.reduce_sum(&[0, 1], None)?.convert_element_type(DataType::U32)?
+                    }
+                    "window arithmetic" => value.add(&context.full::<u32>([1], 1)?)?.reshape([])?,
+                    "stored value" => value,
+                    "loop carry" => {
+                        // The addition alone could use a register, but every consumer has to accept it.
+                        let total = value.add(&one)?;
+                        let states = context.while_loop(
+                            4,
+                            None,
+                            vec![context.scalar::<u32>(0)?, value, total],
+                            |condition, states| states[0].less_than(&condition.scalar::<u32>(4)?),
+                            |body, states| {
+                                let next = states[0].add(&body.scalar::<u32>(1)?)?;
+                                Ok(vec![next, states[2].clone(), states[1].add(&states[2])?])
+                            },
+                        )?;
+                        states[2].clone()
+                    }
+                    _ => unreachable!(),
+                };
+                output.write(&result)
+            })
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let target = Target::new(10, 0).unwrap();
+            let options = Options::default().with_launch(Launch::new(128).unwrap());
+            let plan = Plan::new(&kernel, &target, &options, &KernelSchedule::new()).unwrap();
+            let entry = definition.body().entry_region_ref();
+            let value = entry.instructions()[0].outputs()[0];
+            let loaded = plan.scalar_loads.contains(&ValueId::new(entry.id(), value));
+            assert_eq!(loaded, expected, "{consumer} with {access:?}");
+
+            // The results that the consumers compute from the register need no shared memory either.
+            for row in entry.instructions().iter().filter(|row| expected && row.inputs().contains(&value)) {
+                let result = ValueId::new(entry.id(), row.outputs()[0]);
+                assert!(!plan.storage.iter().any(|(owner, _)| *owner == result), "{consumer}");
+            }
         }
     }
 
@@ -7976,7 +8098,7 @@ mod tests {
 
             let region = program.entry_region_ref();
             let uses = atom_use_counts(region);
-            let mut depths = deferred_depths(region, &Options::default().with_mma(Mma::Tmem));
+            let mut depths = deferred_depths(region, &Options::default().with_mma(Mma::Tmem), false);
             defer_reductions(region, &uses, &HashMap::new(), &mut depths);
             depths
         };
@@ -8011,7 +8133,7 @@ mod tests {
             let entry = definition.body().entry_region_ref();
             let body = entry.instructions().iter().find(|op| !op.regions().is_empty()).unwrap().regions()[1];
             let body = entry.with_id(body).unwrap();
-            let depths = deferred_depths(body, &Options::default());
+            let depths = deferred_depths(body, &Options::default(), false);
             let encode = body.instructions().iter().find(|op| matches!(op.operation(), Extension(_))).unwrap();
             assert_eq!(depths[encode.inputs()[0].index()] > 0, deferred);
         }
@@ -8069,8 +8191,8 @@ mod tests {
                 .unwrap();
             let region = program.entry_region_ref();
             let options = Options::default().with_mma(Mma::Wgmma);
-            assert_eq!(deferred_depths(region, &options), vec![0; region.atoms().len()]);
-            deferred_depths(region, &Options::default())
+            assert_eq!(deferred_depths(region, &options, false), vec![0; region.atoms().len()]);
+            deferred_depths(region, &Options::default(), false)
         };
         assert_eq!(depth(Consumer::Left), [0, 0, 0, 1, 0]);
         assert_eq!(depth(Consumer::Right), [0, 0, 0, 1, 0]);
@@ -8078,6 +8200,168 @@ mod tests {
         assert_eq!(depth(Consumer::Escaping), [0; 5]);
         assert_eq!(depth(Consumer::Broadcast), [0; 5]);
         assert_eq!(depth(Consumer::NonAdjacent), [0; 6]);
+    }
+
+    #[test]
+    fn test_deferred_depths_updates() {
+        #[kernel(crate = "ryft_kernels")]
+        fn products(
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[input(data_type = F32, rank = 1)] w: &Array,
+            #[output(data_type = F32, shape = [8])] y: &mut Array,
+        ) {
+            let left = x.tiles([8]).pad(0.0);
+            let right = w.tiles([8]).pad(0.0);
+            let mut total = zeros::<f32>([8]);
+            for index in 0..3 {
+                total += (left.load([index]) * right.load([index])).exp();
+            }
+            y.store(total);
+        }
+
+        #[kernel(crate = "ryft_kernels")]
+        fn repeated(
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[output(data_type = F32, shape = [8])] y: &mut Array,
+        ) {
+            let tiles = x.tiles([8]).pad(0.0);
+            let mut total = zeros::<f32>([8]);
+            for index in 0..3 {
+                let value = tiles.load([index]).exp();
+                total += value * value;
+            }
+            y.store(total);
+        }
+
+        #[kernel(crate = "ryft_kernels")]
+        fn reduced(
+            #[input(data_type = F32, rank = 2)] x: &Array,
+            #[output(data_type = F32, shape = [8])] y: &mut Array,
+        ) {
+            let tiles = x.tiles([8, 4]).pad(0.0);
+            let mut total = zeros::<f32>([8]);
+            for index in 0..3 {
+                total += tiles.load([index, 0]).exp().sum([1]);
+            }
+            y.store(total);
+        }
+
+        #[kernel(crate = "ryft_kernels")]
+        fn broadcast(
+            #[input(data_type = F32, rank = 2)] x: &Array,
+            #[input(data_type = F32, rank = 1)] w: &Array,
+            #[output(data_type = F32, shape = [4, 8])] y: &mut Array,
+        ) {
+            let tiles = x.tiles([4, 8]).pad(0.0);
+            let rows = w.tiles([8]).pad(0.0);
+            let mut total = zeros::<f32>([4, 8]);
+            for index in 0..3 {
+                total += tiles.load([index, 0]) * rows.load([index]).exp();
+            }
+            y.store(total);
+        }
+
+        #[kernel(crate = "ryft_kernels")]
+        fn contracted(
+            #[input(data_type = F32, rank = 2)] x: &Array,
+            #[output(data_type = F32, shape = [8, 8])] y: &mut Array,
+        ) {
+            let tiles = x.tiles([8, 8]).pad(0.0);
+            let mut total = zeros::<f32>([8, 8]);
+            for index in 0..3 {
+                let tile = tiles.load([index, 0]);
+                total += tile.dot(tile).exp();
+            }
+            y.store(total);
+        }
+
+        // Lists the depths of all pointwise operations in the loop body, without the update of the counter.
+        let depths = |definition: KernelDefinition, update| {
+            let entry = definition.body().entry_region_ref();
+            let body = entry.instructions().iter().find(|op| !op.regions().is_empty()).unwrap().regions()[1];
+            let body = entry.with_id(body).unwrap();
+            let depths = deferred_depths(body, &Options::default(), update);
+            body.instructions()
+                .iter()
+                .filter(|row| matches!(row.operation().name(), "add" | "mul" | "exp"))
+                .filter(|row| array_type(body, row.outputs()[0]).rank() > 0)
+                .map(|row| (row.operation().name(), depths[row.outputs()[0].index()]))
+                .collect::<Vec<_>>()
+        };
+
+        let vector = &ArrayType::new_static(DataType::F32, [24]);
+        let matrix = &ArrayType::new_static(DataType::F32, [24, 8]);
+
+        // Only the total itself needs storage, unless something else can run the body. The tiles have a depth of one.
+        let definition = || products::definition(vector, vector).unwrap();
+        assert_eq!(depths(definition(), true), [("mul", 2), ("exp", 3), ("add", 0)]);
+        assert_eq!(depths(definition(), false), [("mul", 0), ("exp", 0), ("add", 0)]);
+
+        // Several uses, a reduction and a broadcast could each repeat the exponential, so its result is stored.
+        assert_eq!(depths(repeated::definition(vector).unwrap(), true), [("exp", 0), ("mul", 1), ("add", 0)]);
+        assert_eq!(depths(reduced::definition(matrix).unwrap(), true), [("exp", 0), ("add", 0)]);
+        assert_eq!(depths(broadcast::definition(matrix, vector).unwrap(), true), [("exp", 0), ("mul", 2), ("add", 0)]);
+
+        // A matrix product in the body keeps every result in storage.
+        assert_eq!(depths(contracted::definition(matrix).unwrap(), true), [("exp", 0), ("add", 0)]);
+    }
+
+    #[test]
+    fn test_plan_new_loop_updates() {
+        #[kernel(crate = "ryft_kernels")]
+        fn sums(
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[input(data_type = F32, rank = 1)] w: &Array,
+            #[output(data_type = F32, shape = [64])] y: &mut Array,
+        ) {
+            let left = x.tiles([64]).pad(0.0);
+            let right = w.tiles([64]).pad(0.0);
+            let mut total = zeros::<f32>([64]);
+            for index in 0..3 {
+                total += (left.load([index]) * right.load([index])).exp();
+            }
+            for index in 0..3 {
+                total += (left.load([index]) * right.load([index])).exp();
+            }
+            y.store(total);
+        }
+
+        let vector = &ArrayType::new_static(DataType::F32, [192]);
+        let definition = sums::definition(vector, vector).unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(64).unwrap());
+
+        // Lists the pointwise operations of the first loop that need storage.
+        let stored = |definition: &KernelDefinition, options: &Options| {
+            let entry = definition.body().entry_region_ref();
+            let body = entry.instructions().iter().find(|op| !op.regions().is_empty()).unwrap().regions()[1];
+            let body = entry.with_id(body).unwrap();
+            let kernel = definition.verify().unwrap();
+            let plan = Plan::new(&kernel, &target, options, &KernelSchedule::new()).unwrap();
+            let context = MlirContext::new();
+            let module = Compiler.module(&context, &kernel, &target, options, &KernelSchedule::new()).unwrap();
+            assert_serializes(&module);
+            body.instructions()
+                .iter()
+                .filter(|row| matches!(row.operation().name(), "mul" | "exp"))
+                .filter(|row| {
+                    let output = ValueId::new(body.id(), row.outputs()[0]);
+                    plan.storage.iter().any(|(id, _)| *id == output)
+                })
+                .map(|row| row.operation().name())
+                .collect::<Vec<_>>()
+        };
+
+        // A body with two callers evaluates the same expressions in registers. Only its inputs differ.
+        assert!(stored(&share_loops(&definition), &options).is_empty());
+
+        // The assigned warp stores its own result, but it can still evaluate the inputs in registers.
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let body = work.entry().loop_at(0).unwrap().body();
+        let row = body.rows().find(|row| row.operation().name() == "exp").unwrap();
+        let roles = Schedule::ordinary(&work).with_rows(64, |roles| roles.assign(1..2, &row)).unwrap();
+        assert_eq!(stored(&definition, &options.with_loop_schedule(LoopSchedule::Explicit(roles))), ["exp"]);
     }
 
     #[test]
@@ -8124,7 +8408,7 @@ mod tests {
         // Scalar constants are always in registers, so the results omit them.
         let depths = |definition: KernelDefinition, options: &Options| {
             let entry = definition.body().entry_region_ref();
-            let depths = deferred_depths(entry, options);
+            let depths = deferred_depths(entry, options, false);
             entry
                 .instructions()
                 .iter()

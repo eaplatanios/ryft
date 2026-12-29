@@ -3828,8 +3828,8 @@ mod tests {
 
     #[test]
     fn test_rematerialize_differentiation_unbounded_while_body() {
-        // The body `while (x < 16) { x = x * x }` has no reverse mode derivative, but evaluating it and differentiating
-        // it in forward mode derive nothing that only reverse mode needs. At `x = 2`, the loop computes `x⁴` locally.
+        // At `x = 2`, the loop computes `x⁴` in two steps. Only reverse mode needs to transpose the update
+        // `dx = x * dx + dx * x`, which scales the tangent at each step.
         let scalar_type = ArrayType::scalar(DataType::F64);
         let condition = {
             let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
@@ -3872,10 +3872,8 @@ mod tests {
             program.linearize().unwrap().pullback(),
             Err(DifferentiationError::Program(ProgramError::UnsupportedOperation { message })) if message
                 == format!(
-                    "`{WHILE_OPERATION_NAME}` does not support transposition (reverse mode differentiation through \
-                     staged linear `{WHILE_OPERATION_NAME}` loops is not supported; eager differentiation executes \
-                     concrete duals, and the forward mode rule of loops built with `with_iteration_bound` stages a \
-                     transposable masked scan)",
+                    "`{WHILE_OPERATION_NAME}` transposition requires additive linear state, but state 1 changes its \
+                     cotangent",
                 ),
         ));
     }

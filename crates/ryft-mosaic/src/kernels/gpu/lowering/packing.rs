@@ -355,7 +355,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<KernelValue<'c, 't>, Error> {
         match source {
             Source::Global(window) => {
-                self.record_global_access(&window.buffer, ReferenceAccessMode::Read);
+                self.record_access(&window.buffer, ReferenceAccessMode::Read);
                 let index = append(block, arith::addi(window.offset, offset, self.location)?)?;
                 self.element_pointer(block, window.buffer.memref(), index, 1, 1)
             }
