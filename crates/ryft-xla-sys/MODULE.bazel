@@ -38,6 +38,7 @@ archive_override(
         "//patches:xla-eigh-rotation-threshold.patch",
         "//patches:xla-embedded-constants-target.patch",
         "//patches:xla-llvm-sharded-op-defs.patch",
+        "//patches:xla-shardy-unreduced-axes.patch",
         "//patches:xla-triton-nvidia-llvm-bit-cast.patch",
         "//patches:xla-xnnpack-integer-min-max.patch",
     ],
@@ -54,6 +55,7 @@ archive_override(
     patch_strip = 1,
     patches = [
         "//patches:jax-mosaic-c-api-visibility.patch",
+        "//patches:jax-mosaic-gpu-mbarrier-phase.patch",
         "//patches:jax-mosaic-gpu-runtime-symbols.patch",
     ],
     sha256 = JAX_SHA256,

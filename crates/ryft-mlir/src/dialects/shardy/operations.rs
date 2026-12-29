@@ -22,8 +22,9 @@ pub fn is_elementwise<'o, 'c: 'o, 't: 'c, O: Operation<'o, 'c, 't>>(operation: &
 pub const GATHERING_AXES_ATTRIBUTE: &str = "gathering_axes";
 
 /// Name of the [`Attribute`] that is used to store [`AllGatherOperation::out_sharding`],
-/// [`AllReduceOperation::out_sharding`], [`AllSliceOperation::out_sharding`],
-/// [`AllToAllOperation::out_sharding`], and [`ReduceScatterOperation::out_sharding`].
+/// [`AllReduceOperation::out_sharding`], [`AllSliceOperation::out_sharding`], [`AllToAllOperation::out_sharding`],
+/// [`ReduceScatterOperation::out_sharding`], [`ReplicatedToUnreducedOperation::out_sharding`], and
+/// [`ShardedToUnreducedOperation::out_sharding`].
 pub const OUT_SHARDING_ATTRIBUTE: &str = "out_sharding";
 
 /// Shardy [`Operation`] that gathers slices of a tensor across axes.
@@ -619,6 +620,79 @@ pub fn reduce_scatter<
         })
 }
 
+/// Name of the [`Attribute`] that is used to store [`ReplicatedToUnreducedOperation::axes`] and
+/// [`ShardedToUnreducedOperation::axes`].
+pub const AXES_ATTRIBUTE: &str = "axes";
+
+/// Shardy [`Operation`] that moves replicated axes to unreduced axes.
+///
+/// Refer to the [official Shardy documentation](https://openxla.org/shardy/sdy_dialect#sdyreplicated_to_unreduced_sdyreplicatedtounreducedop)
+/// for more information.
+pub trait ReplicatedToUnreducedOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
+    /// Returns the input tensor of this [`ReplicatedToUnreducedOperation`].
+    fn input(&self) -> Result<ValueRef<'o, 'c, 't>, Error> {
+        self.operand_value(0)
+    }
+
+    /// Returns axes metadata.
+    fn axes(&self) -> Result<AttributeRef<'c, 't>, Error> {
+        self.attribute(AXES_ATTRIBUTE)?.ok_or_else(|| {
+            Error::invalid_argument(format!(
+                "missing `{}` attribute in `{}`",
+                AXES_ATTRIBUTE,
+                self.name().as_str().unwrap_or("<unknown>"),
+            ))
+        })
+    }
+
+    /// Returns output sharding metadata.
+    fn out_sharding(&self) -> Result<TensorShardingAttributeRef<'c, 't>, Error> {
+        self.attribute(OUT_SHARDING_ATTRIBUTE)?.and_then(|attribute| attribute.cast()).ok_or_else(|| {
+            Error::invalid_argument(format!(
+                "missing or invalid `{}` attribute in `{}`",
+                OUT_SHARDING_ATTRIBUTE,
+                self.name().as_str().unwrap_or("<unknown>"),
+            ))
+        })
+    }
+}
+
+mlir_op!(ReplicatedToUnreduced);
+mlir_op_trait!(ReplicatedToUnreduced, OneOperand);
+mlir_op_trait!(ReplicatedToUnreduced, OneResult);
+mlir_op_trait!(ReplicatedToUnreduced, ZeroRegions);
+mlir_op_trait!(ReplicatedToUnreduced, ZeroSuccessors);
+
+/// Constructs a new detached/owned [`ReplicatedToUnreducedOperation`] at the specified [`Location`].
+pub fn replicated_to_unreduced<
+    'v,
+    'c: 'v,
+    't: 'c,
+    V: Value<'v, 'c, 't>,
+    A: Attribute<'c, 't>,
+    T: Type<'c, 't>,
+    L: Location<'c, 't>,
+>(
+    input: V,
+    axes: A,
+    out_sharding: TensorShardingAttributeRef<'c, 't>,
+    output_type: T,
+    location: L,
+) -> Result<DetachedReplicatedToUnreducedOperation<'c, 't>, Error> {
+    location.context().load_dialect(DialectHandle::shardy()?)?;
+    OperationBuilder::new("sdy.replicated_to_unreduced", location)
+        .add_operand(input)?
+        .add_attribute(AXES_ATTRIBUTE, axes)?
+        .add_attribute(OUT_SHARDING_ATTRIBUTE, out_sharding)?
+        .add_result(output_type)?
+        .build()
+        .and_then(|operation| unsafe {
+            operation
+                .cast()
+                .ok_or_else(|| Error::invalid_argument("invalid arguments to `shardy::replicated_to_unreduced`"))
+        })
+}
+
 /// Shardy region terminator [`Operation`] used inside Shardy region-based operations.
 ///
 /// Refer to the [official Shardy documentation](https://openxla.org/shardy/sdy_dialect#sdyreturn_sdyreturnop)
@@ -641,6 +715,75 @@ pub fn r#return<'v, 'c: 'v, 't: 'c, V: Value<'v, 'c, 't>, L: Location<'c, 't>>(
         .build()
         .and_then(|operation| unsafe {
             operation.cast().ok_or_else(|| Error::invalid_argument("invalid arguments to `shardy::return`"))
+        })
+}
+
+/// Shardy [`Operation`] that moves sharded axes to unreduced axes.
+///
+/// Refer to the [official Shardy documentation](https://openxla.org/shardy/sdy_dialect#sdysharded_to_unreduced_sdyshardedtounreducedop)
+/// for more information.
+pub trait ShardedToUnreducedOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
+    /// Returns the input tensor of this [`ShardedToUnreducedOperation`].
+    fn input(&self) -> Result<ValueRef<'o, 'c, 't>, Error> {
+        self.operand_value(0)
+    }
+
+    /// Returns axes metadata.
+    fn axes(&self) -> Result<AttributeRef<'c, 't>, Error> {
+        self.attribute(AXES_ATTRIBUTE)?.ok_or_else(|| {
+            Error::invalid_argument(format!(
+                "missing `{}` attribute in `{}`",
+                AXES_ATTRIBUTE,
+                self.name().as_str().unwrap_or("<unknown>"),
+            ))
+        })
+    }
+
+    /// Returns output sharding metadata.
+    fn out_sharding(&self) -> Result<TensorShardingAttributeRef<'c, 't>, Error> {
+        self.attribute(OUT_SHARDING_ATTRIBUTE)?.and_then(|attribute| attribute.cast()).ok_or_else(|| {
+            Error::invalid_argument(format!(
+                "missing or invalid `{}` attribute in `{}`",
+                OUT_SHARDING_ATTRIBUTE,
+                self.name().as_str().unwrap_or("<unknown>"),
+            ))
+        })
+    }
+}
+
+mlir_op!(ShardedToUnreduced);
+mlir_op_trait!(ShardedToUnreduced, OneOperand);
+mlir_op_trait!(ShardedToUnreduced, OneResult);
+mlir_op_trait!(ShardedToUnreduced, ZeroRegions);
+mlir_op_trait!(ShardedToUnreduced, ZeroSuccessors);
+
+/// Constructs a new detached/owned [`ShardedToUnreducedOperation`] at the specified [`Location`].
+pub fn sharded_to_unreduced<
+    'v,
+    'c: 'v,
+    't: 'c,
+    V: Value<'v, 'c, 't>,
+    A: Attribute<'c, 't>,
+    T: Type<'c, 't>,
+    L: Location<'c, 't>,
+>(
+    input: V,
+    axes: A,
+    out_sharding: TensorShardingAttributeRef<'c, 't>,
+    output_type: T,
+    location: L,
+) -> Result<DetachedShardedToUnreducedOperation<'c, 't>, Error> {
+    location.context().load_dialect(DialectHandle::shardy()?)?;
+    OperationBuilder::new("sdy.sharded_to_unreduced", location)
+        .add_operand(input)?
+        .add_attribute(AXES_ATTRIBUTE, axes)?
+        .add_attribute(OUT_SHARDING_ATTRIBUTE, out_sharding)?
+        .add_result(output_type)?
+        .build()
+        .and_then(|operation| unsafe {
+            operation
+                .cast()
+                .ok_or_else(|| Error::invalid_argument("invalid arguments to `shardy::sharded_to_unreduced`"))
         })
 }
 
@@ -1519,6 +1662,90 @@ mod tests {
     }
 
     #[test]
+    fn test_replicated_to_unreduced() {
+        let context = Context::new();
+        context.load_dialect(DialectHandle::shardy().unwrap()).unwrap();
+        let location = context.unknown_location();
+        let module = context.module(location).unwrap();
+        let tensor_type = context.tensor_type(context.float32_type(), &[Size::Static(8)], None, location).unwrap();
+        let mesh_axis = context.shardy_mesh_axis("a", 2).unwrap();
+        let mesh = context.shardy_mesh([mesh_axis], &[]).unwrap();
+        let axis_ref = context.shardy_axis_ref("a", None).unwrap();
+        let empty_dimension_sharding = context.shardy_dimension_sharding([], true, None).unwrap();
+        let input_sharding = context
+            .shardy_tensor_sharding(mesh, &[empty_dimension_sharding], &[axis_ref], &[], ReductionOperation::Sum)
+            .unwrap();
+        let output_sharding = context
+            .shardy_tensor_sharding(mesh, &[empty_dimension_sharding], &[], &[axis_ref], ReductionOperation::Sum)
+            .unwrap();
+        let axes = test_operation_attribute(
+            &context,
+            indoc! {r#"
+                module {
+                  sdy.mesh @mesh = <["a"=2]>
+                  func.func @test(
+                    %arg0: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}], replicated={"a"}>}
+                  ) -> tensor<8xf32> {
+                    %0 = sdy.replicated_to_unreduced {"a"} %arg0 out_sharding=<@mesh, [{}], unreduced={"a"}> : tensor<8xf32>
+                    return %0 : tensor<8xf32>
+                  }
+                }
+            "#},
+            AXES_ATTRIBUTE,
+        );
+        module
+            .body()
+            .unwrap()
+            .append_operation({
+                let mut block = context.block(&[(tensor_type, location)]);
+                let input = block.argument(0).unwrap();
+                let replicated_to_unreduced_op =
+                    replicated_to_unreduced(input, axes, output_sharding, tensor_type, location).unwrap();
+                assert_eq!(replicated_to_unreduced_op.operands().collect::<Result<Vec<_>, _>>().unwrap().len(), 1);
+                assert_eq!(replicated_to_unreduced_op.results().collect::<Result<Vec<_>, _>>().unwrap().len(), 1);
+                assert_eq!(replicated_to_unreduced_op.input().unwrap(), input);
+                assert_eq!(replicated_to_unreduced_op.axes().unwrap(), axes);
+                assert_eq!(replicated_to_unreduced_op.out_sharding().unwrap(), output_sharding);
+                let replicated_to_unreduced_block = block.append_operation(replicated_to_unreduced_op).unwrap();
+                block
+                    .append_operation(
+                        func::r#return(&[replicated_to_unreduced_block.result(0).unwrap()], location).unwrap(),
+                    )
+                    .unwrap();
+                func::func(
+                    "replicated_to_unreduced_test",
+                    func::FuncAttributes {
+                        arguments: vec![TypeAndAttributes {
+                            r#type: tensor_type.as_ref(),
+                            attributes: Some(HashMap::from([(
+                                StringRef::from("sdy.sharding"),
+                                input_sharding.as_ref(),
+                            )])),
+                        }],
+                        results: vec![tensor_type.into()],
+                        ..Default::default()
+                    },
+                    block.try_into().unwrap(),
+                    location,
+                )
+                .unwrap()
+            })
+            .unwrap();
+        assert!(module.verify().unwrap());
+        assert_eq!(
+            module.to_string(),
+            indoc! {"
+                module {
+                  func.func @replicated_to_unreduced_test(%arg0: tensor<8xf32> {sdy.sharding = #sdy.sharding<mesh<[\"a\"=2]>, [{}], replicated={\"a\"}>}) -> tensor<8xf32> {
+                    %0 = sdy.replicated_to_unreduced {\"a\"} %arg0 out_sharding=<mesh<[\"a\"=2]>, [{}], unreduced={\"a\"}> : tensor<8xf32>
+                    return %0 : tensor<8xf32>
+                  }
+                }
+            "},
+        );
+    }
+
+    #[test]
     fn test_return() {
         let context = Context::new();
         context.load_dialect(DialectHandle::shardy().unwrap()).unwrap();
@@ -1578,6 +1805,81 @@ mod tests {
                       out_shardings=[<mesh<[\"a\"=2]>, [{\"a\"}]>] manual_axes={\"a\"} (%arg1: tensor<4xf32>) {
                       sdy.return %arg1 : tensor<4xf32>
                     } : (tensor<8xf32>) -> tensor<8xf32>
+                    return %0 : tensor<8xf32>
+                  }
+                }
+            "},
+        );
+    }
+
+    #[test]
+    fn test_sharded_to_unreduced() {
+        let context = Context::new();
+        context.load_dialect(DialectHandle::shardy().unwrap()).unwrap();
+        let location = context.unknown_location();
+        let module = context.module(location).unwrap();
+        let tensor_type = context.tensor_type(context.float32_type(), &[Size::Static(8)], None, location).unwrap();
+        let (tensor_sharding, _, _) = test_sharding_attributes(&context);
+        let axes = test_operation_attribute(
+            &context,
+            indoc! {r#"
+                module {
+                  sdy.mesh @mesh = <["a"=2]>
+                  func.func @test(
+                    %arg0: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}]>}
+                  ) -> tensor<8xf32> {
+                    %0 = sdy.sharded_to_unreduced [{}] %arg0 out_sharding=<@mesh, [{"a"}]> : tensor<8xf32>
+                    return %0 : tensor<8xf32>
+                  }
+                }
+            "#},
+            AXES_ATTRIBUTE,
+        );
+        module
+            .body()
+            .unwrap()
+            .append_operation({
+                let mut block = context.block(&[(tensor_type, location)]);
+                let input = block.argument(0).unwrap();
+                let sharded_to_unreduced_op =
+                    sharded_to_unreduced(input, axes, tensor_sharding, tensor_type, location).unwrap();
+                assert_eq!(sharded_to_unreduced_op.operands().collect::<Result<Vec<_>, _>>().unwrap().len(), 1);
+                assert_eq!(sharded_to_unreduced_op.results().collect::<Result<Vec<_>, _>>().unwrap().len(), 1);
+                assert_eq!(sharded_to_unreduced_op.input().unwrap(), input);
+                assert_eq!(sharded_to_unreduced_op.axes().unwrap(), axes);
+                assert_eq!(sharded_to_unreduced_op.out_sharding().unwrap(), tensor_sharding);
+                let sharded_to_unreduced_block = block.append_operation(sharded_to_unreduced_op).unwrap();
+                block
+                    .append_operation(
+                        func::r#return(&[sharded_to_unreduced_block.result(0).unwrap()], location).unwrap(),
+                    )
+                    .unwrap();
+                func::func(
+                    "sharded_to_unreduced_test",
+                    func::FuncAttributes {
+                        arguments: vec![TypeAndAttributes {
+                            r#type: tensor_type.as_ref(),
+                            attributes: Some(HashMap::from([(
+                                StringRef::from("sdy.sharding"),
+                                tensor_sharding.as_ref(),
+                            )])),
+                        }],
+                        results: vec![tensor_type.into()],
+                        ..Default::default()
+                    },
+                    block.try_into().unwrap(),
+                    location,
+                )
+                .unwrap()
+            })
+            .unwrap();
+        assert!(module.verify().unwrap());
+        assert_eq!(
+            module.to_string(),
+            indoc! {"
+                module {
+                  func.func @sharded_to_unreduced_test(%arg0: tensor<8xf32> {sdy.sharding = #sdy.sharding<mesh<[\"a\"=2]>, [{\"a\"}]>}) -> tensor<8xf32> {
+                    %0 = sdy.sharded_to_unreduced [{}] %arg0 out_sharding=<mesh<[\"a\"=2]>, [{\"a\"}]> : tensor<8xf32>
                     return %0 : tensor<8xf32>
                   }
                 }

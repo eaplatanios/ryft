@@ -1242,51 +1242,56 @@ mod tests {
 
     #[test]
     fn test_protocol_validate() {
-        let products = split_products(project_definition::<256>());
-        let protocol = products.protocol.as_ref().unwrap();
-        assert!(protocol.publishes_early());
-        assert!(protocol.split());
-        assert!(matches!(
-            protocol.issues(),
-            [
-                Issue::Project { index: 1, advance: false, .. },
-                Issue::Wait(CopyWait::Current(Completion::Staged(0))),
-                Issue::Wait(CopyWait::Current(Completion::Transformed)),
-                Issue::Update { slot: 0 },
-                Issue::Project { index: 0, advance: true, .. },
-                Issue::Wait(CopyWait::Current(Completion::Staged(1))),
-                Issue::Wait(CopyWait::Current(Completion::Ready)),
-                Issue::Update { slot: 1 },
-                Issue::Wait(CopyWait::Previous(Completion::Released)),
-                Issue::Reduce,
-                Issue::Commit { complete: Completion::Reduced },
-            ]
-        ));
-        assert_eq!(
-            protocol.row_steps(),
-            [
-                SplitProductStep::StageRows,
-                SplitProductStep::Acquire(Completion::Projected(0)),
-                SplitProductStep::PublishRows,
-                SplitProductStep::Arrive(Completion::Transformed),
-                SplitProductStep::Acquire(Completion::Projected(1)),
-                SplitProductStep::PublishRows,
-                SplitProductStep::Exchange,
-                SplitProductStep::Arrive(Completion::Ready),
-            ],
-        );
-        for bound in [0, i32::MAX as usize] {
-            protocol.validate(&products, bound, true).unwrap();
+        // Both widths can start the next projection after the first update. Only the wider tile shares
+        // its input panels with the updates one half at a time.
+        for (products, split) in [
+            (split_products(project_definition::<128>()), false),
+            (split_products(project_definition::<256>()), true),
+        ] {
+            let protocol = products.protocol.as_ref().unwrap();
+            assert!(protocol.publishes_early());
+            assert_eq!(protocol.split(), split);
+            assert!(matches!(
+                protocol.issues(),
+                [
+                    Issue::Project { index: 1, advance: false, .. },
+                    Issue::Wait(CopyWait::Current(Completion::Staged(0))),
+                    Issue::Wait(CopyWait::Current(Completion::Transformed)),
+                    Issue::Update { slot: 0 },
+                    Issue::Project { index: 0, advance: true, .. },
+                    Issue::Wait(CopyWait::Current(Completion::Staged(1))),
+                    Issue::Wait(CopyWait::Current(Completion::Ready)),
+                    Issue::Update { slot: 1 },
+                    Issue::Wait(CopyWait::Previous(Completion::Released)),
+                    Issue::Reduce,
+                    Issue::Commit { complete: Completion::Reduced },
+                ]
+            ));
+            assert_eq!(
+                protocol.row_steps(),
+                [
+                    SplitProductStep::StageRows,
+                    SplitProductStep::Acquire(Completion::Projected(0)),
+                    SplitProductStep::PublishRows,
+                    SplitProductStep::Arrive(Completion::Transformed),
+                    SplitProductStep::Acquire(Completion::Projected(1)),
+                    SplitProductStep::PublishRows,
+                    SplitProductStep::Exchange,
+                    SplitProductStep::Arrive(Completion::Ready),
+                ],
+            );
+            for bound in [0, i32::MAX as usize] {
+                protocol.validate(&products, bound, true).unwrap();
+            }
+
+            // Delaying publication also removes the prologue and the lookahead.
+            let protocol = Protocol::new(&products, false);
+            assert!(!protocol.issues().iter().any(|issue| matches!(issue, Issue::Project { advance: true, .. })));
+            protocol.validate(&products, i32::MAX as usize, true).unwrap();
         }
 
-        // Delaying publication also removes the prologue and the lookahead.
-        let protocol = Protocol::new(&products, false);
-        assert!(!protocol.issues().iter().any(|issue| matches!(issue, Issue::Project { advance: true, .. })));
-        protocol.validate(&products, i32::MAX as usize, true).unwrap();
-
-        // The boundary also repeats for the other widths and for block-scaled products.
+        // The boundary also repeats for the remaining width and for block-scaled products.
         for products in [
-            split_products(project_definition::<128>()),
             split_products(project_definition::<512>()),
             split_products(mixed_definition::<bf16>()),
             split_products(scaled_projection_definition()),

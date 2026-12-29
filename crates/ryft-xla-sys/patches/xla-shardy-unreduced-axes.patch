@@ -1,0 +1,76 @@
+diff --git a/third_party/shardy/workspace.bzl b/third_party/shardy/workspace.bzl
+--- a/third_party/shardy/workspace.bzl
++++ b/third_party/shardy/workspace.bzl
+@@ -18,8 +18,8 @@
+ load("//third_party:repo.bzl", "tf_http_archive", "tf_mirror_urls")
+ 
+ def repo():
+-    SHARDY_COMMIT = "b5c10910718c6b9f3d908a4b0affaac0745d483c"
+-    SHARDY_SHA256 = "fbcadddbb0b56a39caa183d315584367a1ac77cd3bfa9ec14249bf5aa631029c"
++    SHARDY_COMMIT = "1e396b93ce874103b3c0d80d9c88b3e0e4d2f153"
++    SHARDY_SHA256 = "fdfa78bd52d1688d60e9babf81c7191c915d19b7039e6e79059ea338747dccb8"
+ 
+     tf_http_archive(
+         name = "shardy",
+diff --git a/xla/service/spmd/shardy/sdy_round_trip/import_shardy_attrs.cc b/xla/service/spmd/shardy/sdy_round_trip/import_shardy_attrs.cc
+--- a/xla/service/spmd/shardy/sdy_round_trip/import_shardy_attrs.cc
++++ b/xla/service/spmd/shardy/sdy_round_trip/import_shardy_attrs.cc
+@@ -671,9 +671,11 @@
+         }
+       }
+ 
+-      if (shouldInsertBarrier) {
++      if (shouldInsertBarrier &&
++          (!calleeSharding || calleeSharding.getUnreducedAxes().empty())) {
+         // Insert the barrier on the argument itself (before the constraint, if
+-        // any).
++        // any). We only do this when there's no unreduced sharding, to avoid
++        // altering JAX's decision for unreduced boundary shardings.
+         auto barrierOp = PropagationBarrierOp::create(
+             rewriter, funcOp.getLoc(), arg, PropagationDirection::FORWARD);
+         rewriter.replaceAllUsesExcept(arg, barrierOp.getResult(), barrierOp);
+diff --git a/xla/service/spmd/shardy/utils.cc b/xla/service/spmd/shardy/utils.cc
+--- a/xla/service/spmd/shardy/utils.cc
++++ b/xla/service/spmd/shardy/utils.cc
+@@ -468,10 +468,6 @@
+   }
+ 
+   const NamedSharding& namedSharding = hloSharding.named_sharding();
+-  CHECK(namedSharding.unreduced_axes().empty())
+-      << "Unreduced axes are not supported when importing shardings into "
+-         "Shardy: "
+-      << hloSharding.ToString();
+   if (namedSharding.IsSingleDevice()) {
+     return mlir::sdy::TensorShardingAttr::getFullyClosed(
+         context, /*rank=*/0,
+@@ -506,9 +502,28 @@
+         toSdyAxisRefAttr(axisRef, namedSharding.mesh(), context));
+   }
+ 
++  SmallVector<mlir::sdy::AxisRefAttr> unreducedAxes;
++  for (const auto& axisRef : namedSharding.unreduced_axes()) {
++    unreducedAxes.push_back(
++        toSdyAxisRefAttr(axisRef, namedSharding.mesh(), context));
++  }
++
++  mlir::sdy::ReductionOp reductionOp = mlir::sdy::ReductionOp::SUM;
++  switch (namedSharding.reduction_op()) {
++    case xla::ReductionOp::kSum:
++      reductionOp = mlir::sdy::ReductionOp::SUM;
++      break;
++    case xla::ReductionOp::kMax:
++      reductionOp = mlir::sdy::ReductionOp::MAX;
++      break;
++    case xla::ReductionOp::kMin:
++      reductionOp = mlir::sdy::ReductionOp::MIN;
++      break;
++  }
++
+   return mlir::sdy::TensorShardingAttr::get(context, meshAttr, dimShardings,
+-                                            replicatedAxes,
+-                                            /*unreducedAxes=*/{});
++                                            replicatedAxes, unreducedAxes,
++                                            reductionOp);
+ }
+ 
+ mlir::sdy::TensorShardingPerValueAttr convertToSdySharding(

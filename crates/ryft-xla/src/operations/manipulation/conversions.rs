@@ -96,8 +96,6 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     let float_type = r#type.clone().with_data_type(DataType::F32);
                     let float_tensor_type = float_type.lower(mlir_context, location)?;
 
-                    // The native dependency patches the finite-only `FP6` NaN predicate, making this exact widening
-                    // conversion valid.
                     let float = block.append_operation(stable_hlo::convert(input, float_tensor_type, location)?)?;
                     let float = float.result(0)?.as_ref();
                     let bits =
@@ -431,12 +429,32 @@ impl LowerableOperation for ReducePrecisionOperation<ArrayType> {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
         check_count!("input", input_values, 1, ProgramError);
-        let result = context.block().append_operation(stable_hlo::reduce_precision(
-            input_values[0],
+        let input = input_values[0];
+        let location = context.location();
+        let mut block = context.block();
+        let result = block.append_operation(stable_hlo::reduce_precision(
+            input,
             self.exponent_bits(),
             self.mantissa_bits(),
-            context.location(),
+            location,
         )?)?;
+        let result = result.result(0)?.as_ref();
+        if self.mantissa_bits() != 0 {
+            return Ok(vec![result]);
+        }
+
+        // XLA maps NaNs to positive infinity when the reduced format has no mantissa bits. Ryft preserves
+        // NaNs in the original storage type even when the simulated format cannot represent them.
+        let is_nan = block.append_operation(stable_hlo::compare(
+            input,
+            input,
+            stable_hlo::ComparisonDirection::NotEqual,
+            stable_hlo::ComparisonType::Float,
+            location,
+        )?)?;
+        let result =
+            block.append_operation(stable_hlo::select(is_nan.result(0)?.as_ref(), input, result, location)?)?;
+
         Ok(vec![result.result(0)?.as_ref()])
     }
 }

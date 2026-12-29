@@ -897,8 +897,8 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Streams `channels` adjacent columns of the calling thread's row from tensor memory to global memory. It applies
-    /// the divisor, the multiplier and the conversion of `epilogue` on the way. Each step handles up to 64 `F32` values
-    /// to limit live registers across the conversion and packed stores.
+    /// the divisor, the multiplier and the conversion of `epilogue` on the way. Each step stores up to 32 packed words
+    /// to limit register pressure when a split product writes both running sums in `F32`.
     ///
     /// # Parameters
     ///
@@ -921,8 +921,9 @@ impl<'c, 't> Lowering<'c, 't> {
         rows: &[KernelValue<'c, 't>],
     ) -> Result<(), Error> {
         let data_type = window.buffer.r#type.data_type();
-        let width = channels.min(64);
-        let columns = width / (32 / data_type.bit_width());
+        let elements = 32 / data_type.bit_width();
+        let width = channels.min(32 * elements);
+        let columns = width / elements;
         let divisor = epilogue.divisor.map(|index| self.broadcast_vector(block, rows[index], width)).transpose()?;
         let multiplier = epilogue
             .multiplier

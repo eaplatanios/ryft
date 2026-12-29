@@ -878,8 +878,8 @@ impl_differentiable_operation! {
 /// Rounds real floating-point elements to the values representable by a narrower floating-point format while keeping
 /// their element type, which simulates the precision of that format (e.g., `bfloat16` inside `f32` arithmetic).
 ///
-/// The semantics are those of [`stablehlo.reduce_precision`](https://openxla.org/stablehlo/spec#reduce_precision)
-/// as implemented by XLA, applied to the bit encoding of each element in its own [`DataType`]:
+/// The rounding rules follow [`stablehlo.reduce_precision`](https://openxla.org/stablehlo/spec#reduce_precision)
+/// and apply to the bit encoding of each element in its own [`DataType`]. Ryft always preserves NaNs.
 ///
 ///   - The mantissa is rounded to `mantissa_bits` bits, to nearest with ties to even. Components whose requested bit
 ///     count is at least the element type's own are left unchanged.
@@ -952,8 +952,7 @@ impl ReducePrecision for Array {
         // [`reducePrecision`](https://github.com/openxla/xla/blob/main/xla/mlir_hlo/mhlo/transforms/transformation_helpers.h),
         // used by the CPU backend's MLIR-based fusion emitters: round the mantissa with a ties-to-even bias and
         // truncate (including a carry into the exponent), select signed infinity or zero from the rounded exponent,
-        // and restore NaN inputs. The legacy `EmitReducePrecisionIR` in `xla/service/llvm_ir/llvm_util.cc` computes
-        // the same bits except that it maps NaNs to positive infinity when `mantissa_bits = 0`. Input bits above
+        // and restore NaN inputs. XLA maps NaNs to positive infinity when `mantissa_bits = 0`. Input bits above
         // `bit_width` must be cleared; `source_mantissa_bits` excludes the implicit leading bit. Type inference
         // has already validated that `exponent_bits` is positive.
         let reduce = |bits: u64, bit_width: u32, source_mantissa_bits: u32| {

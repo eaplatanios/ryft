@@ -1,0 +1,14 @@
+diff --git a/jaxlib/mosaic/gpu/serde.cc b/jaxlib/mosaic/gpu/serde.cc
+--- a/jaxlib/mosaic/gpu/serde.cc
++++ b/jaxlib/mosaic/gpu/serde.cc
+@@ -145,6 +145,10 @@
+     int m = atoi(m_str.substr(3).data());
+     int n = atoi(n_str.substr(4).data());
+     return mlir::NVVM::LdStMatrixShapeAttr::get(ctx, m, n);
++  } else if (tag == "mbarrier_phase") {
++    if (auto val = mlir::NVVM::symbolizeMBarrierPhase(inner)) {
++      return mlir::NVVM::MBarrierPhaseAttr::get(ctx, *val);
++    }
+   } else if (tag == "load_cache_modifier") {
+     if (auto val = mlir::NVVM::symbolizeLoadCacheModifierKind(inner)) {
+       return mlir::NVVM::LoadCacheModifierKindAttr::get(ctx, *val);

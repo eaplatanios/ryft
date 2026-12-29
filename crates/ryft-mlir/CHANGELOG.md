@@ -23,8 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Removed
 
 - Removed `mosaic_gpu.reinterpret_cast` from the Mosaic GPU wrappers following its removal from JAX.
-- Removed the wrappers for `bufferization.clone`, `sdy.replicated_to_unreduced` and `sdy.sharded_to_unreduced`.
-  The pinned dialects no longer register these operations.
+- Removed `bufferization.clone` following its removal from MLIR.
 
 ## [0.0.4] - 2026-12-21
 

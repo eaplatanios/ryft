@@ -96,29 +96,39 @@ __device__ void pack(
         scales[(row + x) * (columns / 32) + column / 32] = Byte(row_code);
     }
 
+    // Both scale rules are monotone in the magnitude. Reduce the scale codes of two adjacent
+    // columns in one shuffle per step, keeping one code in each half of the word.
     unsigned column_code = 0;
     #pragma unroll
-    for (unsigned j = 0; j < 8; ++j) {
-        unsigned maximum = 0;
+    for (unsigned j = 0; j < 8; j += 2) {
+        unsigned codes = 0;
         #pragma unroll
-        for (unsigned i = 0; i < 4; ++i) {
-            maximum = max(maximum, __float_as_uint(values[i][j]) & 0x7fffffff);
+        for (unsigned k = 0; k < 2; ++k) {
+            unsigned maximum = 0;
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                maximum = max(maximum, __float_as_uint(values[i][j + k]) & 0x7fffffff);
+            }
+            codes |= scale(maximum, round_up) << (16 * k);
         }
         #pragma unroll
         for (unsigned step = 4; step < 32; step *= 2) {
-            maximum = max(maximum, __shfl_xor_sync(0xffffffff, maximum, step));
+            codes = __vimax3_u16x2(codes, __shfl_xor_sync(0xffffffff, codes, step), 0);
         }
 
-        const unsigned code = scale(maximum, round_up);
-        if (y == j) column_code = code;
-        const float factor = reciprocal(code);
-        Column packed;
         #pragma unroll
-        for (unsigned i = 0; i < 4; i += 2) {
-            const float2 pair = {values[i][j] * factor, values[i + 1][j] * factor};
-            packed.values[i / 2] = __nv_cvt_float2_to_fp8x2(pair, __NV_SATFINITE, __NV_E4M3);
+        for (unsigned k = 0; k < 2; ++k) {
+            const unsigned code = (codes >> (16 * k)) & 0xff;
+            if (y == j + k) column_code = code;
+            const float factor = reciprocal(code);
+            Column packed;
+            #pragma unroll
+            for (unsigned i = 0; i < 4; i += 2) {
+                const float2 pair = {values[i][j + k] * factor, values[i + 1][j + k] * factor};
+                packed.values[i / 2] = __nv_cvt_float2_to_fp8x2(pair, __NV_SATFINITE, __NV_E4M3);
+            }
+            transposed_elements[(column + j + k) * (rows / 4) + row / 4] = packed;
         }
-        transposed_elements[(column + j) * (rows / 4) + row / 4] = packed;
     }
     transposed_scales[(column + y) * (rows / 32) + row / 32] = Byte(column_code);
 }

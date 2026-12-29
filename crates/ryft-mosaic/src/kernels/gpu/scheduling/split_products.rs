@@ -67,8 +67,8 @@
 //!
 //!   - If `Z` depends only on `U`, the row warps publish `Z` before they wait for `V`. The `transformed` barrier then
 //!     lets the matrix warp issue `Q` without waiting for `W`.
-//!   - In that case, with 256 channels and two dense projections, the matrix warp also issues the next `U` right after
-//!     `Q`. The next `V` stays behind the reduction to protect the exchanged rows from reuse.
+//!   - With early publication and two dense projections of 128 or 256 channels, the matrix warp issues the next `U`
+//!     right after `Q`. The next `V` stays behind the reduction to protect the exchanged rows from reuse.
 //!   - With `BF16` rows, `S` and `R` reuse the slots of the projection inputs. The copy warp waits for the projections
 //!     before it starts these copies. With `F8E4M3FN` rows they have dedicated slots, so it waits only for the updates
 //!     of the previous iteration.
@@ -1337,7 +1337,7 @@ pub(crate) fn issues(channels: usize, panels: [usize; 2], early: bool) -> Vec<Is
     } else {
         // Finish the first projection before the second. The row warps can start on the first result alone, or wait for
         // the second commit to acquire both results.
-        let advance = early && channels == 256 && !mixed;
+        let advance = early && matches!(channels, 128 | 256) && !mixed;
         for pass in (0..channels.div_ceil(256)).rev() {
             for (index, &panels) in panels.iter().enumerate().skip(usize::from(mixed)) {
                 if pass < panels && !(advance && index == 0) {

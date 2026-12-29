@@ -69,6 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Calls of a program with a native peer kernel now copy each input that shares a buffer with an earlier one, such as an
   array that is passed twice. A device could read the wrong input of its peer, or XLA could abort the process.
+- `ReducePrecision` preserves NaNs when reducing to zero mantissa bits, matching the reference backend.
 
 ## [0.0.2] - 2026-12-21
 
