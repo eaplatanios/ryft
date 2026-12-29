@@ -277,7 +277,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// rendezvous. All threads of both blocks must reach it.
     fn publish_products(&mut self, block: &mut DetachedBlock<'c, 't>, rank: KernelValue<'c, 't>) -> Result<(), Error> {
         self.pair_rank = Some(rank);
-        self.barrier(block)?;
+        self.global_barrier(block)?;
         self.pair_rank = None;
         Ok(())
     }

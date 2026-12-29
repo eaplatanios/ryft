@@ -223,7 +223,7 @@ use std::ops::Range;
 
 use ryft_core::{
     ArrayAddressing, ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, Instruction, InstructionId,
-    ReductionKind, ReferenceAccessOperation, ValueId,
+    ReductionKind, ReferenceAccessMode, ReferenceAccessOperation, ValueId,
 };
 use ryft_kernels::KernelOperation;
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
@@ -961,9 +961,9 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     /// The instruction writes the native address to `address_slot`. A block barrier publishes the slot and every thread
     /// then loads it. The 32-bit address counts columns in its low 16 bits and rows in its high 16 bits. In a pair,
-    /// warp zero of both blocks allocates collectively. This function records no allocation event, so pipelines that
-    /// call it directly remain responsible for the lifetime of the columns. Release them with
-    /// [`Self::tmem_release_columns`].
+    /// warp zero of both blocks allocates collectively, which requires that the blocks have met before. This function
+    /// does not record the lifetime of the columns, so pipelines that call it directly remain responsible for it.
+    /// Release the columns with [`Self::tmem_release_columns`].
     pub(super) fn tmem_allocate_columns(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -971,6 +971,7 @@ impl<'c, 't> Lowering<'c, 't> {
         columns: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
         let pointer = self.shared_pointer(block, address_slot)?;
+        self.record_pair_event(SynchronizationEvent::AllocateTensorColumns)?;
         self.with_participants(block, Participants::FirstWarp, |lowering, body| {
             let group = lowering.mlir_context.nvvm_cta_group_kind_attribute(lowering.tmem_group())?;
             let exclusive = lowering.mlir_context.boolean_attribute(columns > 512);
@@ -2050,6 +2051,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
             let mut present = lowering.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
             let source_index = lowering.tmem_source_index(&mut present, source, row, column)?;
+            lowering.record_global_access(&source.buffer, ReferenceAccessMode::Read);
             let value = if wide {
                 let vector = lowering.mlir_context.vector_type(
                     lowering.mlir_context.signless_integer_type(8),
@@ -2274,7 +2276,8 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     /// The blocks of a pair do not wait for each other here. The commit signals both completion barriers only
     /// after the whole operation, so each block knows on its own that its inputs, its rows of the destination and its
-    /// completion barrier are free. Operations that access the storage of the other block synchronize the pair first.
+    /// completion barrier are free. The signal comes from the first block, so the waits of a pair have cluster scope.
+    /// Operations that access the storage of the other block synchronize the pair first.
     pub(super) fn tmem_wait(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -2288,22 +2291,28 @@ impl<'c, 't> Lowering<'c, 't> {
             // Each issue initializes its completion barrier again, so it always starts at phase zero.
             let phase = lowering.integer(body, 32, 0)?;
             if test {
-                let boolean = lowering.mlir_context.signless_integer_type(1);
-                let ready = append(
-                    body,
-                    nvvm::mbarrier_test_wait(
-                        &[token.barrier, phase],
-                        &[boolean.as_ref()],
-                        &[],
-                        false,
-                        lowering.location,
-                    )?,
-                )?;
+                let ready = if lowering.pair_rank.is_some() {
+                    let intrinsic = "llvm.nvvm.mbarrier.test.wait.parity.scope.cluster.space.cta";
+                    lowering.integer_intrinsic(body, intrinsic, &[token.barrier, phase], 1)?
+                } else {
+                    let boolean = lowering.mlir_context.signless_integer_type(1);
+                    append(
+                        body,
+                        nvvm::mbarrier_test_wait(
+                            &[token.barrier, phase],
+                            &[boolean.as_ref()],
+                            &[],
+                            false,
+                            lowering.location,
+                        )?,
+                    )?
+                };
+
                 let one = lowering.integer(body, 1, 1)?;
                 let pending = append(body, arith::xori(ready, one, lowering.location)?)?;
-                lowering.when(body, pending, |block| lowering.await_transfer(block, token.barrier, phase))?;
+                lowering.when(body, pending, |block| lowering.await_completion(block, token.barrier, phase))?;
             } else {
-                lowering.await_transfer(body, token.barrier, phase)?;
+                lowering.await_completion(body, token.barrier, phase)?;
             }
 
             // Only this thread waits on the local barrier. Retire it before publishing completion so the same block
@@ -2477,6 +2486,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 continue;
             }
 
+            self.record_global_access(&output.buffer, ReferenceAccessMode::Write);
             block.append_operation(vector::store(
                 vector::StoreArguments {
                     value_to_store: values,
@@ -2937,6 +2947,7 @@ impl<'c, 't> Lowering<'c, 't> {
         row_start: KernelValue<'c, 't>,
         base: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
+        self.record_global_access(&source.buffer, ReferenceAccessMode::Read);
         let data_type = source.buffer.r#type.data_type();
         let elements_per_column =
             if data_type == destination.accumulation_type { 1 } else { 32 / data_type.bit_width() };
@@ -3203,6 +3214,7 @@ impl<'c, 't> Lowering<'c, 't> {
         index: KernelValue<'c, 't>,
         columns: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
+        self.record_global_access(&source.buffer, ReferenceAccessMode::Read);
         let bytes = ArrayAddressing::element_byte_width_for_data_type(source.buffer.r#type.data_type());
         let pointer = self.element_pointer(block, source.buffer.memref(), index, bytes, 1)?;
         append(block, llvm::load(pointer, self.tmem_words(columns)?, Some(16), false, self.location)?)
@@ -3217,6 +3229,7 @@ impl<'c, 't> Lowering<'c, 't> {
         index: KernelValue<'c, 't>,
         values: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
+        self.record_global_access(&destination.buffer, ReferenceAccessMode::Write);
         let bytes = ArrayAddressing::element_byte_width_for_data_type(destination.buffer.r#type.data_type());
         let pointer = self.element_pointer(block, destination.buffer.memref(), index, bytes, 1)?;
 
@@ -3238,12 +3251,16 @@ impl<'c, 't> Lowering<'c, 't> {
             .as_ref())
     }
 
-    /// Releases a complete allocation after every thread has completed its tensor memory loads.
+    /// Releases a complete allocation after every thread has completed its tensor memory loads. No barrier has to
+    /// follow. Warp zero also executes the next allocation, and [Issue Granularity] in the PTX ISA lets warps exit
+    /// directly after `tcgen05.dealloc`.
     ///
     /// The caller must have waited for every product and scale copy that uses the allocation. A block barrier joins the
-    /// last readers before warp zero emits `tcgen05.dealloc`. In a pair, a second barrier also joins the readers of
-    /// the other block. The simulator checks only the block barrier. This function records one
+    /// last readers before warp zero emits `tcgen05.dealloc`. In a pair, a second barrier also joins the readers of the
+    /// other block. The simulator checks both barriers. This function records one
     /// [`SynchronizationEvent::ReleaseTensorMemory`] for each of the 32 threads of warp zero in every block.
+    ///
+    /// [Issue Granularity]: https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-issue-granularity
     pub(super) fn tmem_release(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -3261,8 +3278,8 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_deallocate(block, value.address, allocation_width(value.columns))
     }
 
-    /// Releases the single allocation of a pipeline, which [`Self::tmem_allocate_columns`] created. A block barrier
-    /// waits for the final readers first. This function records no release event.
+    /// Releases the single allocation of a pipeline, which [`Self::tmem_allocate_columns`] created. It first joins the
+    /// final readers like [`Self::tmem_release`] but does not record the lifetime of the columns.
     pub(super) fn tmem_release_columns(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -3274,14 +3291,14 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_deallocate(block, address, columns)
     }
 
-    /// Emits `tcgen05.dealloc` in warp zero of each block. The following block barrier orders the release before the
-    /// next allocation.
+    /// Emits `tcgen05.dealloc` in warp zero of each block.
     fn tmem_deallocate(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         address: KernelValue<'c, 't>,
         columns: usize,
     ) -> Result<(), Error> {
+        self.record_pair_event(SynchronizationEvent::DeallocateTensorColumns)?;
         self.with_participants(block, Participants::FirstWarp, |lowering, body| {
             let group = lowering.mlir_context.nvvm_cta_group_kind_attribute(lowering.tmem_group())?;
             let exclusive = lowering.mlir_context.boolean_attribute(columns > 512);
@@ -3294,8 +3311,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 lowering.location,
             )?)?;
             Ok(())
-        })?;
-        self.rendezvous(block)
+        })
     }
 
     /// Relinquishes the allocation permit of the block after its final logical grid iteration and all releases.
@@ -3311,8 +3327,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 lowering.location,
             )?)?;
             Ok(())
-        })?;
-        self.rendezvous(block)
+        })
     }
 
     /// Returns the element index of a logical row and column of a window in the buffer that the window refers to. The
@@ -3415,6 +3430,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let (source_row, source_column) =
                 if major_axis == 0 { (source_major, reduction) } else { (reduction, source_major) };
             let source_index = lowering.tmem_source_index(body, window, source_row, source_column)?;
+            lowering.record_global_access(source, ReferenceAccessMode::Read);
 
             // XOR the scale sign into both `E2M1` nibbles of each byte, including signed zeros.
             let apply_sign = |body: &mut DetachedBlock<'c, 't>, value| {
@@ -3591,7 +3607,9 @@ impl<'c, 't> Lowering<'c, 't> {
                 let zero = lowering.integer(first, 32, 0)?;
                 lowering.wait_cluster_barrier(first, barrier, zero)
             })?;
-            self.barrier(block)?;
+
+            // Both blocks have accessed the shared memory of the other one, which needs the full order.
+            self.global_barrier(block)?;
             return self.with_participants(block, Participants::FirstThread, |lowering, first| {
                 first.append_operation(nvvm::mbarrier_inval(&[barrier], &[], &[], false, lowering.location)?)?;
                 Ok(())
@@ -3674,7 +3692,8 @@ impl<'c, 't> Lowering<'c, 't> {
             Ok(())
         })?;
 
-        self.barrier(block)
+        // Each block has read the shared memory of the other one, which needs the full order.
+        self.global_barrier(block)
     }
 
     /// Publishes the packed inputs and returns a pointer to the completion barrier that tracks this issue.
@@ -4089,7 +4108,7 @@ mod tests {
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::vector::CombiningKind;
-    use ryft_mlir::{BlockArgumentRef, Context, Operation, Region};
+    use ryft_mlir::{BlockArgumentRef, Context, Operation, OperationRef, Region};
 
     #[cfg(feature = "xla")]
     use ryft_xla::KernelCompilerBinding;
@@ -4098,7 +4117,8 @@ mod tests {
     use crate::kernels::gpu::interpretation::tests::packed_sparse_slice;
     use crate::kernels::gpu::lowering::memory::CopyRole;
     use crate::kernels::gpu::lowering::tests::{
-        assert_serializes, constant_offset, deserialize, evaluate, integer_constant, is_shared, lowering, producer,
+        assert_serializes, completion_wait, constant_offset, deserialize, evaluate, integer_constant, is_shared,
+        lowering, producer,
     };
     use crate::kernels::gpu::lowering::{Plan, SharedMemory, module, serialize};
     use crate::kernels::gpu::operations::GpuOperation;
@@ -4106,7 +4126,7 @@ mod tests {
     use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, Schedule};
     use crate::kernels::gpu::synchronization::{CtaSynchronization, SynchronizationError};
     use crate::kernels::gpu::tests::{
-        named_operations, operations, sliced_scale_product, sliced_sparse_product, tmem_product,
+        is_named, named_operations, operations, sliced_scale_product, sliced_sparse_product, tmem_product,
     };
     use crate::kernels::gpu::{Accumulation, Compiler, Mma, Options};
 
@@ -4663,21 +4683,22 @@ mod tests {
             let module =
                 Compiler.module(&mlir_context, &verified, &target, &options, &KernelSchedule::default()).unwrap();
 
+            let wait = completion_wait(rows / 128);
             let mut sequence = Vec::new();
             let mut products = Vec::new();
             for operation in operations(&module) {
                 let name = operation.name().as_str().unwrap().to_owned();
                 match name.as_str() {
-                    "llvm.call_intrinsic" => {
+                    "llvm.call_intrinsic" if is_named(&operation, "llvm.nvvm.tcgen05.mma") => {
                         // Operand four selects whether this issue adds the prior accumulator contents.
                         let enabled = integer_constant(operation.operand_value(4).unwrap());
                         products.push((operation.operand_value(0).unwrap(), enabled != 0));
                         sequence.push(name);
                     }
+                    _ if is_named(&operation, wait) => sequence.push("wait".to_owned()),
                     "nvvm.tcgen05.ld"
                     | "nvvm.tcgen05.alloc"
                     | "nvvm.tcgen05.commit"
-                    | "nvvm.mbarrier.try_wait.parity"
                     | "nvvm.tcgen05.dealloc"
                     | "nvvm.tcgen05.relinquish_alloc_permit" => sequence.push(name),
                     _ => {}
@@ -4690,10 +4711,10 @@ mod tests {
                     "nvvm.tcgen05.alloc",
                     "llvm.call_intrinsic",
                     "nvvm.tcgen05.commit",
-                    "nvvm.mbarrier.try_wait.parity",
+                    "wait",
                     "llvm.call_intrinsic",
                     "nvvm.tcgen05.commit",
-                    "nvvm.mbarrier.try_wait.parity",
+                    "wait",
                     "nvvm.tcgen05.ld",
                     "nvvm.tcgen05.dealloc",
                     "nvvm.tcgen05.relinquish_alloc_permit",
@@ -4835,7 +4856,7 @@ mod tests {
 
             let issues = operations(&module)
                 .into_iter()
-                .filter(|operation| operation.name().as_str() == Ok("llvm.call_intrinsic"))
+                .filter(|operation| is_named(operation, "llvm.nvvm.tcgen05.mma"))
                 .map(|issue| {
                     let descriptor = integer_constant(issue.operand_value(3).unwrap());
                     let accumulate = integer_constant(issue.operand_value(4).unwrap()) != 0;
@@ -4938,7 +4959,7 @@ mod tests {
             // Only the first issue of each output part tests the iteration. The next one always adds to the sum.
             let predicates = operations(&module)
                 .into_iter()
-                .filter(|operation| operation.name().as_str() == Ok("llvm.call_intrinsic"))
+                .filter(|operation| is_named(operation, "llvm.nvvm.tcgen05.mma"))
                 .map(|operation| operation.operand_value(4).unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(predicates.len(), 2 * parts);
@@ -5074,6 +5095,7 @@ mod tests {
             assert_eq!(plan.instruction_scratch.len(), 1);
             assert_eq!(plan.instruction_scratch[0].1, [ArrayType::new_static(right_type, [columns * 32 * 128 / rows])]);
             let module = Compiler.module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
+            let wait = completion_wait(rows / 128);
             let mut sequence = Vec::new();
             for operation in operations(&module) {
                 match operation.name().as_str().unwrap() {
@@ -5097,7 +5119,7 @@ mod tests {
                     {
                         sequence.push("loop");
                     }
-                    "llvm.call_intrinsic" => {
+                    "llvm.call_intrinsic" if is_named(&operation, "llvm.nvvm.tcgen05.mma") => {
                         let guard = operation.parent_operation().unwrap().unwrap();
                         assert_eq!(guard.parent_operation().unwrap().unwrap().name().as_str(), Ok("scf.for"));
                         assert_eq!(
@@ -5112,7 +5134,7 @@ mod tests {
                         sequence.push("mma");
                     }
                     "nvvm.tcgen05.commit" => sequence.push("commit"),
-                    "nvvm.mbarrier.try_wait.parity" => sequence.push("complete"),
+                    _ if is_named(&operation, wait) => sequence.push("complete"),
                     "nvvm.tcgen05.ld" => sequence.push("load"),
                     "nvvm.tcgen05.dealloc" => {
                         let guard = operation.parent_operation().unwrap().unwrap();
@@ -5316,7 +5338,7 @@ mod tests {
             let target =
                 if extended || positions == 256 { Target::new(10, 7).unwrap().with_ptx_version(9, 4) } else { target };
             let module = Compiler.module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
-            let products = named_operations::<2>(&module, "llvm.call_intrinsic").map(|operation| {
+            let products = named_operations::<2>(&module, "llvm.nvvm.tcgen05.mma").map(|operation| {
                 assert_eq!(operation.string_attribute("intrin").unwrap().string().as_str(), Ok(intrinsic));
                 // The metadata of a sparse product precedes the scales. Each issue uses two or four columns.
                 let offset = |index| {
@@ -5401,7 +5423,7 @@ mod tests {
             assert!(right.iter().all(|copy| copy.attribute("multicast").unwrap() == Some(four.as_ref())));
 
             // Descriptor bit 26 selects one row per lane. The left scales advance one word per four scales.
-            for (group, operation) in named_operations::<4>(&module, "llvm.call_intrinsic").into_iter().enumerate() {
+            for (group, operation) in named_operations::<4>(&module, "llvm.nvvm.tcgen05.mma").into_iter().enumerate() {
                 assert_eq!(integer_constant(operation.operand_value(3).unwrap()), descriptor);
                 let offsets = [5, 6].map(|index| {
                     let pointer = producer(operation.operand_value(index).unwrap());
@@ -5485,7 +5507,7 @@ mod tests {
             // second instruction for 512 columns starts four groups of 64 columns and 64 rows further.
             let issues = operations(&module)
                 .into_iter()
-                .filter(|operation| operation.name().as_str() == Ok("llvm.call_intrinsic"))
+                .filter(|operation| is_named(operation, "llvm.nvvm.tcgen05.mma"))
                 .map(|issue| [0, 2].map(|index| constant_offset(issue.operand_value(index).unwrap())))
                 .collect::<Vec<_>>();
             let mut expected = vec![[0, 0], [0, 128], [0, 256], [0, 384]];
@@ -5909,7 +5931,7 @@ mod tests {
                 if matches!(name.as_str(), "arith.mulf" | "arith.addf") {
                     post_operations.push(name.clone());
                 }
-                if name == "llvm.call_intrinsic" {
+                if is_named(&operation, "llvm.nvvm.tcgen05.mma") {
                     let intrinsic = if packed {
                         "llvm.nvvm.tcgen05.mma.shared.mxf4nvf4.block_scale.block16"
                     } else {
@@ -5987,7 +6009,7 @@ mod tests {
             assert_eq!(copies, [left, right].concat());
 
             // Both blocks together contribute 128 rows, and every group of four scales takes four columns.
-            let products = named_operations::<2>(&module, "llvm.call_intrinsic").map(|issue| {
+            let products = named_operations::<2>(&module, "llvm.nvvm.tcgen05.mma").map(|issue| {
                 let scales = [5, 6].map(|index| {
                     let pointer = producer(issue.operand_value(index).unwrap());
                     let address = producer(pointer.operand_value(0).unwrap());
@@ -6192,13 +6214,13 @@ mod tests {
                     assert_eq!(operation.attribute("multicast").unwrap(), Some(multicast.as_ref()));
                     sequence.push("copy");
                 }
-                "llvm.call_intrinsic" => sequence.push("issue"),
+                "llvm.call_intrinsic" if is_named(&operation, "llvm.nvvm.tcgen05.mma") => sequence.push("issue"),
                 "nvvm.tcgen05.commit" => {
                     assert_eq!(operation.operand_count(), 2);
                     assert_eq!(integer_constant(operation.operand_value(1).unwrap()), 3);
                     sequence.push("commit");
                 }
-                "nvvm.mbarrier.try_wait.parity" => sequence.push("wait"),
+                _ if is_named(&operation, completion_wait(2)) => sequence.push("wait"),
                 "nvvm.tcgen05.ld" => {
                     assert_eq!(operation.attribute("shape").unwrap(), Some(load.as_ref()));
                     assert_eq!(operation.result_type(0).unwrap().to_string(), "vector<32xi32>");
@@ -6306,8 +6328,14 @@ mod tests {
 
             let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
             let [commit] = named_operations(&module, "nvvm.tcgen05.commit");
-            let [test] = named_operations(&module, "nvvm.mbarrier.test.wait");
-            let [wait] = named_operations(&module, "nvvm.mbarrier.try_wait.parity");
+            let test = if blocks == 2 {
+                "llvm.nvvm.mbarrier.test.wait.parity.scope.cluster.space.cta"
+            } else {
+                "nvvm.mbarrier.test.wait"
+            };
+
+            let [test] = named_operations(&module, test);
+            let [wait] = named_operations(&module, completion_wait(blocks as usize));
             let [retire] = named_operations(&module, "nvvm.mbarrier.inval");
             let barrier = commit.operand_value(0).unwrap();
             for operation in [test, wait, retire] {
@@ -6322,8 +6350,14 @@ mod tests {
             assert_eq!(thread.name().as_str(), Ok("arith.cmpi"));
             assert_eq!(integer_constant(thread.operand_value(1).unwrap()), if threads == 192 { 128 } else { 1 });
 
-            // Only the blocking wait depends on the probe. Retiring the barrier must happen on both paths.
-            let guard = wait.parent_operation().unwrap().unwrap();
+            // Only the blocking wait depends on the probe. Retiring the barrier must happen on both paths. A wait with
+            // cluster scope has a loop of its own.
+            let mut guard = wait.parent_operation().unwrap().unwrap();
+            if blocks == 2 {
+                assert_eq!(guard.name().as_str(), Ok("scf.while"));
+                guard = guard.parent_operation().unwrap().unwrap();
+            }
+
             let pending = producer(guard.operand_value(0).unwrap());
             assert_eq!(pending.name().as_str(), Ok("arith.xori"));
             assert_eq!(producer(pending.operand_value(0).unwrap()), test);
@@ -7238,6 +7272,7 @@ mod tests {
             let module =
                 Compiler.module(&mlir_context, &verified, &target, &options, &KernelSchedule::default()).unwrap();
 
+            let wait = completion_wait(rows / 128);
             let mut sequence = Vec::new();
             let mut products = Vec::new();
             for operation in operations(&module) {
@@ -7256,6 +7291,7 @@ mod tests {
                             .unwrap();
                         sequence.push(kind.value().unwrap().as_str());
                     }
+                    _ if is_named(&operation, wait) => sequence.push("wait"),
                     "llvm.call_intrinsic" => {
                         assert_eq!(
                             operation.attribute("intrin").unwrap().unwrap().to_string(),
@@ -7279,7 +7315,6 @@ mod tests {
                         sequence.push("issue");
                     }
                     "nvvm.tcgen05.commit" => sequence.push("commit"),
-                    "nvvm.mbarrier.try_wait.parity" => sequence.push("wait"),
                     "nvvm.tcgen05.ld" => sequence.push("load"),
                     "nvvm.tcgen05.wait" => sequence.push("wait::ld"),
                     "nvvm.tcgen05.dealloc" => {
@@ -7367,14 +7402,9 @@ mod tests {
             let sequence = operations(&module)
                 .into_iter()
                 .filter_map(|operation| match operation.name().as_str().unwrap() {
-                    "llvm.call_intrinsic" => {
-                        match operation.string_attribute("intrin").unwrap().string().as_str().unwrap() {
-                            "llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta" => Some("receive"),
-                            _ => Some("issue"),
-                        }
-                    }
+                    _ if is_named(&operation, completion_wait(blocks as usize)) => Some("wait"),
+                    _ if is_named(&operation, "llvm.nvvm.tcgen05.mma") => Some("issue"),
                     "nvvm.tcgen05.commit" => Some("commit"),
-                    "nvvm.mbarrier.try_wait.parity" => Some("wait"),
                     "nvvm.tcgen05.ld" => Some("load"),
                     "gpu.barrier" => Some("barrier"),
                     "nvvm.cluster.wait" => Some("cluster wait"),
@@ -7386,7 +7416,7 @@ mod tests {
             // Each load, exchange and write publishes its results before the next step. The first exchange
             // leaves the second product in flight. Each block waits for the product on its own.
             let barrier = if blocks == 2 { &["barrier", "cluster wait"][..] } else { &["barrier"] };
-            let exchange = if blocks == 2 { &["send", "receive", "barrier", "cluster wait"][..] } else { &[] };
+            let exchange = if blocks == 2 { &["send", "wait", "barrier", "cluster wait"][..] } else { &[] };
             let store = [&["load"], barrier, exchange, barrier, barrier].concat();
             let expected = [&["issue", "commit"], &store[..], &["wait", "barrier"], &store].concat();
             let issue = sequence.iter().rposition(|&step| step == "issue").unwrap();
@@ -7653,10 +7683,12 @@ mod tests {
 
                 // Pair barriers also map a remote address. Only the fallback reads it directly.
                 let operations = operations(&module);
-                let reads = operations.iter().any(|operation| {
+                let is_read = |operation: &OperationRef<'_, '_, '_>| {
                     operation.name().as_str() == Ok("llvm.load")
                         && producer(operation.operand_value(0).unwrap()).name().as_str() == Ok("nvvm.mapa")
-                });
+                };
+
+                let reads = operations.iter().any(is_read);
                 let copy = operations
                     .iter()
                     .find(|operation| operation.name().as_str() == Ok("nvvm.cp.async.bulk.shared.cluster.shared.cta"));
@@ -7689,6 +7721,22 @@ mod tests {
                         assert_eq!(evaluate(source, vec![(block, rank)]), first + (rank % 2) * bytes);
                     }
                 }
+
+                // Only the first arrival after the blocks access each other has the full order. It lets each block
+                // overwrite the rows that the other one has read or that it has sent itself, because only the receiver
+                // sees a copy complete.
+                let mut accessed = false;
+                for operation in &operations {
+                    accessed |= Some(operation) == copy || is_read(operation);
+                    let is_any = |names: [&str; 2]| names.iter().any(|name| is_named(operation, name));
+                    if is_any(["nvvm.cluster.arrive", "llvm.nvvm.mbarrier.arrive.scope.cluster"]) {
+                        assert!(std::mem::take(&mut accessed));
+                    } else if is_any(["nvvm.cluster.arrive.relaxed", "llvm.nvvm.mbarrier.arrive.relaxed"]) {
+                        assert!(!accessed);
+                    }
+                }
+
+                assert!(!accessed);
                 assert_serializes(&module);
                 (plan.shared_memory.bytes, copy.is_some(), reads)
             };

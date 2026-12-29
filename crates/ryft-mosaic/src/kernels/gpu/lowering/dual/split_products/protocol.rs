@@ -985,7 +985,7 @@ mod tests {
         let wait = |signal: Completion, generation: usize| Site::Wait {
             barrier: [rank, signal.index()],
             parity: generation % 2,
-            cluster: false,
+            cluster: true,
         };
         let [row_join, reduction_join] = placement.joins().map(usize::from);
         let join = |index, threads| Site::Join { index, threads };
@@ -1099,10 +1099,15 @@ mod tests {
                     for (block, phases) in blocks.iter().enumerate() {
                         for (signal, phase) in phases.iter().enumerate() {
                             let barrier = [block, signal];
-                            let cluster = phase.producers.iter().any(|&index| graph.nodes[index].role != Role::Matrix);
+
+                            // Only the matrix issuer waits for a commit of its own, which needs no cluster scope.
+                            let cluster =
+                                copies || phase.producers.iter().any(|&index| graph.nodes[index].role != Role::Matrix);
+
                             if phase.waits.contains(&index) {
                                 sites.push(Site::Wait { barrier, parity: generation % 2, cluster });
                             }
+
                             if phase.producers.iter().any(|&end| graph.nodes[end].predecessors.first() == Some(&index))
                             {
                                 arrivals.push(barrier);

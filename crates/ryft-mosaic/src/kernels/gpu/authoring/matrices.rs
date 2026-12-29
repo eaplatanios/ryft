@@ -946,13 +946,18 @@ mod tests {
         producer(value).integer_attribute("value").unwrap().signless_value()
     }
 
+    /// Returns the kind of a wait for a barrier that any of the cooperating `blocks` can complete.
+    fn completion_wait(blocks: usize) -> &'static str {
+        if blocks == 1 { "wait" } else { "cluster wait" }
+    }
+
     /// Returns the events of one step along the contraction, where `issuer` is the thread that issues the products. A
     /// step copies both slices, waits for them, issues four products of 16 contraction elements and waits for their
     /// sum. Only the first block of a cluster issues products.
     fn step_events(issuer: i64, blocks: usize) -> Vec<Event> {
         let mut step = vec![("copy", 0, blocks), ("copy", 0, blocks), ("wait", 0, blocks)];
         step.extend([("product", issuer, 1); 4]);
-        step.extend([("commit", issuer, 1), ("wait", issuer, blocks)]);
+        step.extend([("commit", issuer, 1), (completion_wait(blocks), issuer, blocks)]);
         step
     }
 
@@ -960,11 +965,12 @@ mod tests {
     /// the first block, reported as thread zero, waits for the copies, issues the product and signals each block before
     /// the final commit and wait.
     fn ring_events(loops: usize, blocks: usize) -> Vec<(usize, Vec<Event>)> {
-        let mut ring = vec![("wait", 96, blocks), ("copy", 96, blocks), ("copy", 96, blocks), ("wait", 96, blocks)];
-        ring.push((if blocks == 1 { "wait" } else { "cluster wait" }, 0, 1));
+        let wait = completion_wait(blocks);
+        let mut ring = vec![(wait, 96, blocks), ("copy", 96, blocks), ("copy", 96, blocks), (wait, 96, blocks)];
+        ring.push((wait, 0, 1));
         ring.extend([("product", 0, 1); 4]);
         ring.push(("commit", 0, 1));
-        vec![(loops + 1, ring), (loops, vec![("commit", 0, 1), ("wait", 0, blocks)])]
+        vec![(loops + 1, ring), (loops, vec![("commit", 0, 1), (wait, 0, blocks)])]
     }
 
     /// Returns the events of [`matmul`], where `loops` counts the loops around its contraction loop.
@@ -1536,7 +1542,7 @@ mod tests {
             // a slice of its output window, so the threads store their own rows.
             let mut step = if width == 64 { vec![("copy", 0, 1), ("copy", 0, 1), ("wait", 0, 1)] } else { vec![] };
             step.resize(step.len() + width / 16, ("product", 0, 1));
-            step.extend([("commit", 0, 1), ("wait", 0, blocks)]);
+            step.extend([("commit", 0, 1), (completion_wait(blocks), 0, blocks)]);
             assert_eq!(
                 GeneratedLaunch::new(&definition, launch(blocks, 128), Traversal::Static),
                 GeneratedLaunch {

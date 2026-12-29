@@ -805,14 +805,15 @@ impl<'c, 't> PeerMemory<'c, 't> {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
+    use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, Array, ArrayIrType, ArrayIrValue, Broadcast, Compare, CompilationTracer, Context as CoreContext,
-        ConvertElementType, Device, DeviceMesh, DimensionValue, LogicalMesh, MeshAxis, MeshAxisType, Mul, Not,
-        ParameterProjection, ProjectedValue, ReferenceRead, ReferenceWrite, Reshape, ShardMapOptions, Sharding,
-        ShardingDimension, StagedFunction, Sub, TypeError, ValueProjection, bf16, shard_map,
+        Add, Array, ArrayIrType, ArrayIrValue, Broadcast, Compare, CompilationTracer, CompiledFunction,
+        Context as CoreContext, ConvertElementType, Device, DeviceMesh, DimensionValue, LogicalMesh, MeshAxis,
+        MeshAxisType, Mul, Not, ParameterProjection, ProjectedValue, ReferenceRead, ReferenceWrite, Reshape,
+        ShardMapOptions, Sharding, ShardingDimension, StagedFunction, Sub, TypeError, ValueProjection, bf16, shard_map,
     };
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelDefinition, KernelError,
@@ -875,6 +876,19 @@ mod tests {
         #[output(data_type = U32, shape = [4, 8], block = [1, 8], index = [row, 0])] sum: &mut Array,
     ) {
         sum.store(local.load() + remote.load());
+    }
+
+    /// Combines both inputs of the other device so that each has its own decimal digits in the result.
+    #[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(row = 4))]
+    fn weigh_rows(
+        #[input(data_type = U32, rank = 2, block = [1, 8], index = [row, 0])] first: &Array,
+        #[input(data_type = U32, rank = 2, block = [1, 8], index = [row, 0])] second: &Array,
+        #[input(peer = first, block = [1, 8], index = [row, 0])] remote_first: &Array,
+        #[input(peer = second, block = [1, 8], index = [row, 0])] remote_second: &Array,
+        #[output(data_type = U32, shape = [4, 8], block = [1, 8], index = [row, 0])] sum: &mut Array,
+    ) {
+        let local = first.load() + second.load() * 10;
+        sum.store(local * 100 + remote_first.load() + remote_second.load() * 10);
     }
 
     /// Doubles the input, receives the sum over all devices and doubles that sum. Returns the options of its protocol.
@@ -1017,6 +1031,52 @@ mod tests {
         }
     }
 
+    /// Compiles one call of the native kernel, whose arguments and results all have the sharding of the first type. The
+    /// program also doubles each argument that follows those of the kernel.
+    fn compile_binding<const N: usize>(
+        session: &Session,
+        protocol: &PeerProtocol<'_, N, GpuOperation>,
+        native: &PeerKernelBinding<GpuOperation>,
+        types: &[ArrayType],
+    ) -> CompiledFunction<Session, Vec<ArrayIrType>, Vec<ArrayIrType>> {
+        let mesh = protocol.mesh();
+        let sharding = types[0].sharding().unwrap();
+        let input_count = protocol.kernel().local_inputs().count();
+        let kernel_outputs = protocol.kernel().definition().operation().parameter_output_types().count();
+        let output_count = kernel_outputs + types.len() - input_count;
+        let options = CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(native.binding().clone());
+        let staged = StagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
+            |_, _, inputs: Vec<CompilationTracer<Session>>| {
+                let inputs = inputs.project_parameters::<ArrayType>()?;
+                let outputs = shard_map(
+                    |mut inputs: Vec<ArrayTracer>| {
+                        let others = inputs.split_off(input_count);
+                        let inputs = inputs.into_iter().map(ProjectedValue::into_value).collect::<Vec<_>>();
+                        let mut outputs =
+                            native.stage(inputs[0].context(), &inputs)?.project_parameters::<ArrayType>()?;
+                        for other in others {
+                            outputs.push(other.add(&other)?);
+                        }
+
+                        Ok(outputs)
+                    },
+                    inputs,
+                    mesh.logical_mesh().clone(),
+                    vec![sharding.clone(); types.len()],
+                    vec![sharding.clone(); output_count],
+                    ShardMapOptions::new(),
+                )?;
+                Ok(outputs.into_iter().map(ProjectedValue::into_value).collect())
+            },
+            vec![],
+            types.iter().cloned().map(Into::into).collect(),
+            options,
+        )
+        .unwrap();
+
+        staged.lower(session).unwrap().compile(session).unwrap()
+    }
+
     /// Compiles once and checks every result shard against the interpreter for each set of inputs.
     fn check_binding<const INPUTS: usize, const N: usize>(
         session: &Session,
@@ -1026,34 +1086,10 @@ mod tests {
         cases: &[[[Array; INPUTS]; N]],
     ) {
         let mesh = protocol.mesh();
-        let sharding = types[0].sharding().unwrap();
         let operation = protocol.kernel().definition().operation();
         let output_count = operation.parameter_output_types().count();
         let programs = operation.grid().static_extents().unwrap().into_iter().product();
-
-        let options = CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(native.binding().clone());
-        let staged = StagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
-            |_, _, inputs: Vec<CompilationTracer<Session>>| {
-                let inputs = inputs.project_parameters::<ArrayType>()?;
-                let outputs = shard_map(
-                    |inputs: Vec<ArrayTracer>| {
-                        let inputs = inputs.into_iter().map(ProjectedValue::into_value).collect::<Vec<_>>();
-                        native.stage(inputs[0].context(), &inputs)?.project_parameters::<ArrayType>()
-                    },
-                    inputs,
-                    mesh.logical_mesh().clone(),
-                    vec![sharding.clone(); INPUTS],
-                    vec![sharding.clone(); output_count],
-                    ShardMapOptions::new(),
-                )?;
-                Ok(outputs.into_iter().map(ProjectedValue::into_value).collect())
-            },
-            vec![],
-            types.clone().map(Into::into).into(),
-            options,
-        )
-        .unwrap();
-        let compiled = staged.lower(session).unwrap().compile(session).unwrap();
+        let compiled = compile_binding(session, protocol, &native, types);
         for inputs in cases {
             let expected = protocol.interpret(inputs.each_ref().map(|rank| rank.as_slice()), programs).unwrap();
             let arguments = types
@@ -2534,6 +2570,94 @@ mod tests {
         ]
         .map(|(data_type, shape)| ArrayType::new_static(data_type, shape).with_sharding(sharding.clone()).unwrap());
         check_native_peer(&session, &protocol, Options::default().with_loop_schedule(choice), types, &cases);
+    }
+
+    #[test]
+    #[ignore = "requires two peer-connected B200 GPUs and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_bind_peers_shared_buffers_gpu() {
+        let session = gpu_session();
+        let (mesh, _) = vector_mesh(&session, 2);
+        let rows = vec![ShardingDimension::sharded(["device"]), ShardingDimension::Replicated];
+        let sharding = Sharding::new(mesh.logical_mesh().clone(), rows).unwrap();
+        let local = ArrayType::new_static(DataType::U32, [4, 8]);
+        let kernel = weigh_rows::definition(&local, &local).unwrap();
+        let protocol = kernel.verify_protocol(&mesh, [&EXCHANGE, &EXCHANGE]).unwrap();
+        let native = MosaicGpuCustomCallAdapter::bind_peers(
+            &protocol,
+            Target::new(10, 0).unwrap(),
+            Options::default().with_launch(Launch::new(128).unwrap()),
+            KernelSchedule::default(),
+        )
+        .unwrap();
+
+        let global = ArrayType::new_static(DataType::U32, [8, 8]).with_sharding(sharding).unwrap();
+
+        // Element `d` of `values` fills the rows on device `d`.
+        let array = |values: [u32; 2]| {
+            let bytes = values.iter().flat_map(|value| [*value; 32]).flat_map(u32::to_ne_bytes).collect::<Vec<_>>();
+            XlaArray::from_host_buffer(&session, global.clone(), mesh.clone(), None, bytes).unwrap()
+        };
+
+        // Shares the buffer of the given source on each device.
+        let mixed = |sources: [&XlaArray; 2]| {
+            let buffer = |device: usize| Arc::clone(sources[device].device_shard(device).unwrap().buffer().unwrap());
+            let buffers = vec![buffer(0), buffer(1)];
+            XlaArray::from_shared_addressable_buffers(&session, global.clone(), mesh.clone(), None, buffers).unwrap()
+        };
+
+        let check = |output: &XlaValue, expected: [u32; 2]| {
+            let XlaValue::Array(output) = output else { panic!("expected an array") };
+            for (device, value) in expected.into_iter().enumerate() {
+                let bytes = output.device_shard(device).unwrap().copy_to_host_bytes().unwrap();
+                assert_eq!(bytes, [value; 32].map(u32::to_ne_bytes).concat());
+            }
+        };
+
+        // Each device can receive the buffer of the first input also as its second input. The address of a shared
+        // buffer does not tell which input of the peer to read.
+        let [first, second] = [array([1, 2]), array([3, 4])];
+        let compiled = compile_binding(&session, &protocol, &native, &[global.clone(), global.clone()]);
+        for (shared, expected) in [
+            ([false, false], [3142, 4231]),
+            ([true, true], [1122, 2211]),
+            ([true, false], [1142, 4211]),
+            ([false, true], [3122, 2231]),
+        ] {
+            let source = |device: usize| if shared[device] { &first } else { &second };
+            let inputs = [first.clone(), mixed([source(0), source(1)])].map(XlaValue::Array);
+            let outputs = compiled.executable().execute(&session, inputs.to_vec()).unwrap();
+            check(&outputs[0], expected);
+        }
+
+        // XLA sorts the addresses of all buffers of a call with an unstable algorithm, which can reorder equal ones
+        // among more than 16 buffers. Every call passes the first array twice, among arrays that share no buffer. Each
+        // device assigns its buffers to these arrays in another order, so that the order of the addresses differs.
+        const ARRAYS: usize = 17;
+        let compiled = compile_binding(&session, &protocol, &native, &vec![global.clone(); ARRAYS + 1]);
+        let sources = (0..ARRAYS as u32).map(|index| array([10 + index, 30 + index])).collect::<Vec<_>>();
+        let mut order = (0..ARRAYS).collect::<Vec<_>>();
+        order.insert(ARRAYS / 2, 0);
+        for factor in 2..ARRAYS {
+            for shift in 0..ARRAYS {
+                let source = |index: usize| [index + shift, factor * index + shift].map(|index| index % ARRAYS);
+                let inputs =
+                    order.iter().map(|&index| XlaValue::Array(mixed(source(index).map(|index| &sources[index]))));
+                let outputs = compiled.executable().execute(&session, inputs.collect()).unwrap();
+
+                // Returns what each device holds of an array.
+                let values = |index: usize| {
+                    let [left, right] = source(index).map(|index| index as u32);
+                    [10 + left, 30 + right]
+                };
+
+                let [first, second] = [values(0), values(1)];
+                let [left, right] = [0, 1].map(|device| first[device] + 10 * second[device]);
+                check(&outputs[0], [100 * left + right, 100 * right + left]);
+                for (output, &index) in outputs[1..].iter().zip(&order[2..]) {
+                    check(output, values(index).map(|value| 2 * value));
+                }
+            }
+        }
     }
 
     #[test]

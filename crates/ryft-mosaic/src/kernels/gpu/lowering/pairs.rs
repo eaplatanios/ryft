@@ -29,26 +29,7 @@ use ryft_mlir::{Block, DetachedBlock, OperationRef, Type, TypeRef, UnknownLocati
 
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, Participants, append};
-
-/// Memory whose accesses an arrival at cluster scope orders before those that follow the matching wait. The accesses
-/// include those of other threads that the arriving thread has joined, but not asynchronous ones that are still
-/// running.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum ClusterOrder {
-    /// Shared memory of the arriving block. The arrival is relaxed and directly follows a release fence for this
-    /// memory, which together form a [release pattern]. Both need PTX 8.6 and compute capability 9.0.
-    ///
-    /// This does not order accesses to global memory or to the shared memory of another block. Accesses to tensor
-    /// memory need their own [fence](Lowering::tmem_fence) before the arrival.
-    ///
-    /// [release pattern]: https://docs.nvidia.com/cuda/parallel-thread-execution/#release-acquire-patterns
-    Shared,
-
-    /// Shared and global memory. The arrival has release semantics, which is the default of `mbarrier.arrive`. The
-    /// arriving thread waits until its earlier stores to global memory have completed, which can take more than a
-    /// microsecond.
-    Global,
-}
+use crate::kernels::gpu::synchronization::ClusterOrder;
 
 impl<'c, 't> Lowering<'c, 't> {
     /// Converts a mask relative to the current pair into physical cluster ranks. Both transfer and
@@ -100,10 +81,18 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Exchanges arrivals with the other block in this pair. The caller emits the preceding block barrier and
     /// records the exchange as one cluster barrier in the synchronization plan for the two participants.
+    ///
+    /// Only the first thread arrives. Its release also covers the accesses of the other threads, which that block
+    /// barrier has joined.
     pub(super) fn pair_barrier(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
+        order: ClusterOrder,
     ) -> Result<OperationRef<'c, 'c, 't>, Error> {
+        if order == ClusterOrder::Shared {
+            self.global_accesses.borrow_mut().weaken();
+        }
+
         self.with_participants(block, Participants::FirstThread, |lowering, first| {
             let location = lowering.location;
             let word = lowering.mlir_context.signless_integer_type(32);
@@ -117,7 +106,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let (_, rank) = lowering.pair_peer(first)?;
             let pointer = lowering.mlir_context.llvm_pointer_type(7)?;
             let remote = append(first, nvvm::mapa(&[local, rank], &[pointer.as_ref()], &[], false, location)?)?;
-            lowering.arrive_cluster_barrier(first, remote, ClusterOrder::Global)?;
+            lowering.arrive_cluster_barrier(first, remote, order)?;
 
             let next = lowering.add_offset(first, step, 1)?;
             first.append_operation(llvm::store(next, counter, Some(4), false, location)?)?;
@@ -199,16 +188,44 @@ impl<'c, 't> Lowering<'c, 't> {
         // The mapped pointer selects the destination. Disable multicast and leave the CTA mask empty.
         let mask = self.integer(block, 32, 0)?;
         let multicast = self.integer(block, 1, 0)?;
+        if order == ClusterOrder::Shared {
+            self.fence_shared_release(block)?;
+        }
+
         let intrinsic = match order {
-            ClusterOrder::Shared => {
-                // The pinned runtime cannot restore the `order` of `nvvm.fence.sync_restrict` from bytecode.
-                self.void_intrinsic(block, "llvm.nvvm.fence.release.sync_restrict.space.cta.scope.cluster", &[])?;
+            ClusterOrder::Nothing | ClusterOrder::Shared => {
                 "llvm.nvvm.mbarrier.arrive.relaxed.scope.cluster.space.cluster"
             }
             ClusterOrder::Global => "llvm.nvvm.mbarrier.arrive.scope.cluster.space.cluster",
         };
 
         self.void_intrinsic(block, intrinsic, &[barrier, one, mask, multicast])
+    }
+
+    /// Emits a release fence at cluster scope that only orders accesses of the calling block to its own shared memory.
+    /// Together with a relaxed arrival directly after it, the fence has the order [`ClusterOrder::Shared`].
+    ///
+    /// A barrier that publishes data to the other block also has to report in [`Self::global_accesses`] that it does
+    /// not order global memory. The [signals of a stream](crate::kernels::gpu::lowering::streams#memory-ordering) do
+    /// not report it, because a stream only admits kernels whose programs exchange no data through global memory.
+    pub(super) fn fence_shared_release(&self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
+        // The pinned runtime cannot restore the `order` of `nvvm.fence.sync_restrict` from bytecode.
+        self.void_intrinsic(block, "llvm.nvvm.fence.release.sync_restrict.space.cta.scope.cluster", &[])
+    }
+
+    /// Acquires the given phase of a barrier that both blocks of a pair can complete, or only this one without a pair.
+    /// The completion by the other block requires cluster scope. `phase` is the one of [`Self::await_transfer`].
+    pub(super) fn await_completion(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        barrier: KernelValue<'c, 't>,
+        phase: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        if self.pair_rank.is_some() {
+            self.wait_cluster_barrier(block, barrier, phase)
+        } else {
+            self.await_transfer(block, barrier, phase)
+        }
     }
 
     /// Acquires the local barrier's `phase` at cluster scope. A try-wait can resume before the phase completes,
@@ -241,9 +258,19 @@ impl<'c, 't> Lowering<'c, 't> {
 mod tests {
     use pretty_assertions::assert_eq;
 
+    use ryft_core::{
+        ArrayType, AtomId, DataType, InstructionId, ReferenceAccessMode, ReferenceRead, ReferenceWrite, RegionId,
+        ValueId,
+    };
+    use ryft_kernels::{
+        Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSchedule,
+    };
     use ryft_mlir::{Context, Operation, Value, WalkOrder, WalkResult};
 
-    use crate::kernels::gpu::lowering::tests::{evaluate, lowering, producer};
+    use crate::kernels::gpu::lowering::tests::{self, evaluate, producer, tile_definition};
+    use crate::kernels::gpu::synchronization::SynchronizationError;
+    use crate::kernels::gpu::tests::{is_named, operations};
+    use crate::kernels::gpu::{Compiler, GpuOperation, Launch, Options, Target};
 
     use super::*;
 
@@ -255,11 +282,31 @@ mod tests {
         let pointer = context.llvm_pointer_type(3).unwrap().as_ref();
         let mut block = context.block(&[(index, location), (index, location), (index, location), (pointer, location)]);
         let [thread, base, local, scratch] = [0, 1, 2, 3].map(|i| block.argument(i).unwrap().as_ref());
-        let mut lowering = lowering(&context, thread, thread);
+        let mut lowering = tests::lowering(&context, thread, thread);
         lowering.pair_base = Some(base);
         lowering.pair_rank = Some(local);
         lowering.pair_scratch = Some(scratch);
-        lowering.pair_barrier(&mut block).unwrap();
+        lowering.pair_barrier(&mut block, ClusterOrder::Shared).unwrap();
+
+        // A single pair meets at the native barrier instead.
+        let mut native = tests::lowering(&context, thread, thread);
+        let mut entry = context.block(&[(index, location)]);
+        native.whole_cluster_barrier(&mut entry, ClusterOrder::Shared).unwrap();
+
+        // The checker rejects a program that writes one parameter twice, because neither barrier orders the writes.
+        let region = RegionId::new(0);
+        let output = ValueId::new(region, AtomId::new(0));
+        for lowering in [&lowering, &native] {
+            for index in 0..2 {
+                let instruction = InstructionId::new(region, index);
+                lowering.global_accesses.borrow_mut().record(output, instruction, ReferenceAccessMode::Write);
+            }
+
+            assert_eq!(
+                lowering.global_accesses.borrow().check([(output, false)]),
+                Err(SynchronizationError::GlobalOrder { parameter: output }),
+            );
+        }
 
         // The signal and the local wait use the same slot. Only the peer's address is mapped.
         let mut operations = Vec::new();
@@ -271,18 +318,21 @@ mod tests {
                 WalkResult::Advance
             });
         }
-        let [load, arrival, store, wait] = operations[..] else { unreachable!() };
+        let [load, fence, arrival, store, wait] = operations[..] else { unreachable!() };
         let step = load.result(0).unwrap().as_ref();
         let remote = producer(arrival.operand_value(0).unwrap());
         assert_eq!(remote.name().as_str(), Ok("nvvm.mapa"));
         assert_eq!(remote.operand_value(0).unwrap(), wait.operand_value(0).unwrap());
         assert_eq!(load.operand_value(0).unwrap(), store.operand_value(1).unwrap());
 
-        // The blocks can exchange data through global memory, so the arrival must order it.
-        assert_eq!(
-            arrival.string_attribute("intrin").unwrap().string().as_str(),
-            Ok("llvm.nvvm.mbarrier.arrive.scope.cluster.space.cluster"),
-        );
+        // The fence directly precedes the relaxed arrival in the same thread.
+        for (operation, name) in [
+            (fence, "llvm.nvvm.fence.release.sync_restrict.space.cta.scope.cluster"),
+            (arrival, "llvm.nvvm.mbarrier.arrive.relaxed.scope.cluster.space.cluster"),
+        ] {
+            assert_eq!(operation.string_attribute("intrin").unwrap().string().as_str(), Ok(name));
+            assert_eq!(operation.parent_block().unwrap(), load.parent_block().unwrap());
+        }
 
         // Evaluate the emitted arithmetic for every physical rank and both parities of both slots.
         for rank in 0..8 {
@@ -297,5 +347,54 @@ mod tests {
                 assert_eq!(value(store.operand_value(0).unwrap()), exchange + 1);
             }
         }
+    }
+
+    #[test]
+    fn test_lowering_pair_barrier_order() {
+        // One instruction writes disjoint elements. A second one could write the same elements in the other block.
+        // Several pairs in a cluster meet at their own barriers in shared memory.
+        for (blocks, names) in [
+            (2, ["nvvm.cluster.arrive.relaxed", "nvvm.cluster.arrive"]),
+            (4, ["llvm.nvvm.mbarrier.arrive.relaxed", "llvm.nvvm.mbarrier.arrive.scope.cluster"]),
+        ] {
+            for (writes, expected) in [(1, [true, false]), (2, [false, true])] {
+                let definition = tile_definition(1, KernelParameterAccess::WriteOnly, |references| {
+                    let value = references[0].read()?;
+                    (0..writes).try_for_each(|_| references[1].write(&value))
+                });
+
+                let kernel = definition.verify().unwrap();
+                let launch = Launch::new(128).unwrap().with_blocks_per_cluster(blocks).unwrap();
+                let options = Options::default().with_launch(launch);
+                let context = Context::new();
+                let target = Target::new(10, 0).unwrap();
+                let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+                let operations = operations(&module);
+                let arrives = names.map(|name| operations.iter().any(|operation| is_named(operation, name)));
+                assert_eq!(arrives, expected, "{blocks} blocks and {writes} writes");
+            }
+        }
+
+        // A kernel does not have to write an output without elements, so the check of the order ignores it.
+        let parameters = [
+            (256, KernelParameterAccess::ReadOnly),
+            (256, KernelParameterAccess::WriteOnly),
+            (0, KernelParameterAccess::WriteOnly),
+        ];
+        let parameters = parameters.map(|(size, access)| {
+            KernelParameter::whole_array(ArrayType::new_static(DataType::F32, [size]), access).unwrap()
+        });
+
+        let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+        let definition = KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
+            references[1].write(&references[0].read()?)
+        })
+        .unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap());
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        Compiler
+            .module(&context, &kernel, &Target::new(10, 0).unwrap(), &options, &KernelSchedule::new())
+            .unwrap();
     }
 }

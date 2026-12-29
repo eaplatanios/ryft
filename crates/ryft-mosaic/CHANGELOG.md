@@ -196,6 +196,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   a tile load. Derivatives of tiled kernels load their windows this way.
 - The two blocks of a cluster no longer wait for each other after a tensor memory product completes. They also skip the
   closing pair of barriers of a program that already ends with such a pair.
+- The barriers between the two blocks of a cluster no longer order global memory if the programs of a kernel cannot
+  exchange data through it. This shortens copies and tensor memory products in clusters of two or more blocks. It needs
+  PTX 8.6, which `Target::with_ptx_version` has to declare on compute capability 9.0. The blocks also no longer meet
+  after they release tensor memory.
 - A pair of blocks splitting a pointwise output now defaults to two outstanding copy groups. Its first wait publishes
   both groups. Set `KernelSchedule::with_buffering_depth` to one to serialize the transfers.
 - Automatic launches for pointwise kernels now use the output window size. Matching reads, elementwise expressions and a
@@ -214,6 +218,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Local tensor memory accelerator (TMA) copies on Hopper and GB10 no longer request a block group that requires tensor
   memory matrix instructions. LLVM can now select the ordinary copy instruction on both targets.
+- The two blocks of a cluster now meet before they allocate tensor memory together, since the instruction requires both
+  blocks to run. Waits for completions that the other block signals now have cluster scope.
+- Two blocks that run one program each and share tiles now meet before they end, so that neither of them exits while its
+  copies to the other one are still running.
 - A `trace_event` between the read of a matrix and its tensor memory product now separates the two. The compiler used to
   read the matrix at the product, so the time of the read counted toward the wrong interval. Such a product now needs
   more shared memory, because it keeps a copy of the matrix besides the packed one.

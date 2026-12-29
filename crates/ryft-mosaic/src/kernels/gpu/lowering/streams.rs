@@ -68,7 +68,8 @@
 //!
 //! No signal has to order accesses to global memory, because [`ProductStream`] only admits kernels whose programs
 //! exchange no data through it. Within a program, each block stores its own rows. Arrivals that join both blocks
-//! therefore have the order [`ClusterOrder::Shared`].
+//! therefore have the order [`ClusterOrder::Shared`]. The barriers before the first and after the last program
+//! have the [order of the launch](Lowering::cluster_order), which can also cover global memory.
 //!
 //! # Checks
 //!
@@ -101,12 +102,13 @@ use ryft_mlir::{Block, DetachedBlock, Operation, Type, Value};
 
 use crate::kernels::gpu::lowering::allocations::{tmem_instruction, tmem_operation};
 use crate::kernels::gpu::lowering::arrays::is_pointwise;
-use crate::kernels::gpu::lowering::pairs::ClusterOrder;
 use crate::kernels::gpu::lowering::products::{ProductRing, is_dimension_arithmetic, ring_bytes, ring_destination};
 use crate::kernels::gpu::lowering::tmem::Tmem;
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, Participants, Plan, StoreWindow, append};
 use crate::kernels::gpu::operations::GpuExtension;
-use crate::kernels::gpu::synchronization::{SynchronizationError, check_transaction};
+use crate::kernels::gpu::synchronization::{
+    ClusterOrder, SynchronizationError, SynchronizationEvent, check_transaction,
+};
 use crate::kernels::gpu::tmem::TmemOperation;
 use crate::kernels::gpu::{Error, Launch, SPECIALIZED_THREADS};
 
@@ -707,10 +709,9 @@ pub(super) struct Stream<'c, 't> {
 impl<'c, 't> Lowering<'c, 't> {
     /// Runs all programs of the block as a [product stream](self).
     ///
-    /// The emitted code first allocates both accumulators and initializes the barriers, which a block and a cluster
-    /// barrier publish. Then each role runs its own copy of all programs and waits for every signal that is still on
-    /// its way to it. A second pair of barriers joins the roles of both blocks before the barriers are invalidated and
-    /// the accumulators are released.
+    /// The emitted code first initializes the barriers, which a block and a cluster barrier publish, and then allocates
+    /// both accumulators. Each role runs its own copy of all programs and waits for every signal that is still on its
+    /// way to it. A second pair of barriers joins the roles of both blocks before the accumulators are released.
     ///
     /// # Parameters
     ///
@@ -749,8 +750,6 @@ impl<'c, 't> Lowering<'c, 't> {
             counters.push(counter);
         }
 
-        self.allocate_launch_tmem(block, plan, entry)?;
-
         let address = self.shared_address(block, storage)?;
         let responses = append(block, arith::trunci(address, word, location)?)?;
         let signals = self.add_offset(block, responses, stream.response_bytes())?;
@@ -759,10 +758,16 @@ impl<'c, 't> Lowering<'c, 't> {
             .flat_map(|signal| vec![signal.arrivals(); signal.slots(stream.stages)])
             .enumerate();
         self.with_participants(block, Participants::FirstThread, |this, block| {
-            this.set_product_barriers(block, signals, barriers.clone(), true)
+            this.set_product_barriers(block, signals, barriers, true)
         })?;
+
+        self.record_pair_event(SynchronizationEvent::InitializeSignals)?;
         self.fence_async_shared(block)?;
+
+        // Both blocks have to run before they allocate together, so this barrier serves the signals and the allocation.
         self.barrier(block)?;
+        self.record_pair_event(SynchronizationEvent::SignalPeer)?;
+        self.allocate_launch_tmem(block, plan, entry)?;
 
         let mut state = Some(Stream {
             role: StreamRole::CopyIssuer,
@@ -805,11 +810,8 @@ impl<'c, 't> Lowering<'c, 't> {
 
         state.unwrap().synchronization.simulate()?;
 
-        self.barrier(block)?;
-        self.with_participants(block, Participants::FirstThread, |this, block| {
-            this.set_product_barriers(block, signals, barriers, false)
-        })?;
-
+        // The release joins the roles of both blocks first. Each role has waited for all of its signals. Nothing reuses
+        // the storage of the barriers before the launch ends, so they stay valid.
         self.release_launch_tmem(block, plan)
     }
 
@@ -1824,7 +1826,7 @@ mod tests {
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant};
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
-    use crate::kernels::gpu::tests::{named_operations, operations};
+    use crate::kernels::gpu::tests::{is_named, named_operations, operations};
     use crate::kernels::gpu::tmem::TmemSlice;
     use crate::kernels::gpu::{Accumulation, Compiler, GpuOperation, LoopSchedule, Options, Target};
 
@@ -2224,6 +2226,15 @@ mod tests {
             ["dimension_from_scalar", "tile_load", "reshape", "dimension_from_scalar", "add"],
         );
         assert_eq!(instructions[1].inputs()[0], entry.input_ids()[3]);
+
+        // The kernel stores to its output twice, so its cluster barriers order global memory. Its signals do not have
+        // to.
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &stream_target(0), &options, &KernelSchedule::new()).unwrap();
+        let operations = operations(&module);
+        assert!(operations.iter().any(|operation| is_named(operation, "nvvm.cluster.arrive")));
+        let signal = "llvm.nvvm.mbarrier.arrive.relaxed.scope.cluster.space.cluster";
+        assert!(operations.iter().any(|operation| is_named(operation, signal)));
     }
 
     #[test]
@@ -2597,7 +2608,7 @@ mod tests {
             });
             let texts = texts.collect::<Vec<_>>();
             let counts = names.map(|name| texts.iter().filter(|text| *text == name).count());
-            assert_eq!(counts, [6, 4, 2, usize::from(responses.is_some()), 14, 2, 1, 2, 4]);
+            assert_eq!(counts, [3, 0, 3, usize::from(responses.is_some()), 14, 2, 1, 2, 4]);
 
             // Only the first thread of its warp reaches the election, which would wait forever for any other one.
             let [election] = named_operations(&module, "nvvm.elect.sync");
@@ -2607,6 +2618,8 @@ mod tests {
             // `release` and `acquire` the halves of the fence around a request, and `fence` is the one of
             // `ClusterOrder::Shared`. The outermost branch selects the role. Each `>` stands for a further one, which
             // only some of its threads, blocks or iterations take. An unexpected intrinsic appears with its full name.
+            // Outside of the roles, the first thread publishes the barriers that it has initialized to asynchronous
+            // operations. Both blocks join before and after the allocation and before the release.
             let steps = operations.iter().zip(&texts).filter_map(|(operation, text)| {
                 let step = match text.as_str() {
                     "nvvm.clusterlaunchcontrol.try.cancel" => "request",
@@ -2621,6 +2634,7 @@ mod tests {
                         }
                     }
                     "llvm.nvvm.barrier.cta.sync.count" => "join",
+                    "nvvm.fence.proxy" => "publish",
                     "llvm.nvvm.fence.release.sync_restrict.space.cta.scope.cluster" => "fence",
                     "llvm.nvvm.mbarrier.arrive.relaxed.scope.cluster.space.cluster" => "arrive",
                     "llvm.nvvm.fence.proxy.async_generic.release.sync_restrict.space.cta.scope.cluster" => "release",
@@ -2659,7 +2673,7 @@ mod tests {
             // commits would keep the next product from overlapping the stores of this one. From the third slab on, the
             // store warps also join before they overwrite a slot.
             let expected = [
-                &["> wait"][..],
+                &["publish", "fence", "fence", "> wait"][..],
                 issuer,
                 &["> wait"; 3],
                 &["> wait", "after", "wait", "after", "commit", "commit"],
@@ -2667,11 +2681,12 @@ mod tests {
                 &["> wait"; 2],
                 request,
                 &["wait", "after"],
-                &["load", "join", "load", "join"],
-                &["load", "join", "join", "load", "join", "join"],
+                &["load", "publish", "join", "load", "publish", "join"],
+                &["load", "join", "publish", "join", "load", "join", "publish", "join"],
                 &["before", "join", "> fence", "> arrive"],
                 store,
                 reuse,
+                &["fence"],
             ]
             .concat();
             assert_eq!(steps.collect::<Vec<_>>(), expected);

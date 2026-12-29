@@ -440,9 +440,11 @@ impl Protocol {
                     let alternate = append(block, arith::xori(phase, one, location)?)?;
                     let wait = |block: &mut DetachedBlock<'c, 't>, dependency| match dependency {
                         CopyWait::Previous(signal) => this.when(block, previous, |block| {
-                            this.await_transfer(block, barriers.completion(signal), alternate)
+                            this.wait_cluster_barrier(block, barriers.completion(signal), alternate)
                         }),
-                        CopyWait::Current(signal) => this.await_transfer(block, barriers.completion(signal), phase),
+                        CopyWait::Current(signal) => {
+                            this.wait_cluster_barrier(block, barriers.completion(signal), phase)
+                        }
                     };
 
                     if split {
@@ -537,7 +539,7 @@ impl Protocol {
                     let last = append(block, arith::subi(count, one, location)?)?;
                     let phase = append(block, arith::andi(last, one, location)?)?;
                     for &signal in self.drain() {
-                        this.await_transfer(block, barriers.completion(signal), phase)?;
+                        this.wait_cluster_barrier(block, barriers.completion(signal), phase)?;
                     }
 
                     Ok(())
@@ -846,7 +848,8 @@ impl Protocol {
             this.wait_split_product_reductions(block, reducer, false, &barriers)
         })?;
 
-        lowering.barrier(block)?;
+        // The other block can still arrive at the barriers of the leader, which the lighter order does not cover.
+        lowering.global_barrier(block)?;
 
         lowering.when_active(block, rows, |this, block| {
             this.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
@@ -907,7 +910,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let destination = self.row_major_index(block, rank, bytes, exchange)?;
         let destination = self.shared_pointer_at(block, destination)?;
         self.send_rows(block, peer, source, destination, received, bytes)?;
-        self.await_transfer(block, received, phase)
+        self.wait_cluster_barrier(block, received, phase)
     }
 }
 

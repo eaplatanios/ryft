@@ -205,7 +205,7 @@ use crate::kernels::gpu::lowering::{
 use crate::kernels::gpu::operations::GpuExtension;
 use crate::kernels::gpu::scheduling::single_block::{self, Guard, RowInputs, SingleBlockOrder, SingleBlockStep};
 use crate::kernels::gpu::synchronization::{
-    ProductAction, ProductBarrier, ProductRole, ProductSynchronization, StoreAction,
+    ProductAction, ProductBarrier, ProductRole, ProductSynchronization, StoreAction, SynchronizationEvent,
 };
 use crate::kernels::gpu::tmem::{Accumulation, TmemOperation};
 use crate::kernels::gpu::{
@@ -2466,6 +2466,7 @@ impl<'c, 't> Lowering<'c, 't> {
         // so neither block needs to publish ordinary shared writes to its partner.
         let completion = self.shared_pointer(block, completion)?;
         self.set_transaction_barrier(block, completion)?;
+        self.record_pair_event(SynchronizationEvent::InitializeSignals)?;
         self.rendezvous(block)?;
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
         let token = TmemToken::new(owner, completion);
@@ -2803,14 +2804,14 @@ impl<'c, 't> Lowering<'c, 't> {
         let barrier = self.product_barrier(block, barriers, action.barrier(), stages, iteration)?;
         let phase = self.product_phase(block, iteration, stages)?;
         synchronization.record(action);
-        self.await_transfer(block, barrier, phase)
+        self.await_completion(block, barrier, phase)
     }
 
     /// Waits for the barrier that `action` acquires in a [`ProductRing`] and records the wait. The other parameters are
     /// those of [`Self::product_site`].
     ///
-    /// In a cluster, both blocks credit the inputs to the barrier of the first block, so the product warp needs a wait
-    /// with cluster scope. The copy warps wait for the completion signals that reach their own blocks.
+    /// In a pair, both blocks credit the inputs to the barrier of the first block and its commits signal both blocks.
+    /// Every wait of the ring therefore has cluster scope.
     fn await_product(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -2821,11 +2822,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let (iteration, barrier) = self.product_site(block, barriers, synchronization, action, step)?;
         let phase = self.product_phase(block, iteration, synchronization.stages())?;
-        if self.pair_rank.is_some() && action == ProductAction::WaitForInput {
-            self.wait_leader(block, barrier, phase)
-        } else {
-            self.await_transfer(block, barrier, phase)
-        }
+        self.await_completion(block, barrier, phase)
     }
 }
 
@@ -4672,11 +4669,18 @@ pub(super) mod tests {
                 // Every step between two block barriers starts by acquiring earlier products, and by joining the peer
                 // unless the step follows a wait for a product. The initialization follows the wait for the product
                 // before the ring. If the ring computes the first product, it follows the allocation instead.
-                let join = |arrival| {
-                    if blocks == 2 { vec![other(arrival), other("nvvm.cluster.wait")] } else { Vec::new() }
+                let join = if blocks == 2 {
+                    vec![other("nvvm.cluster.arrive.relaxed"), other("nvvm.cluster.wait")]
+                } else {
+                    Vec::new()
                 };
-                let mut initialization =
-                    if starts_sum { join("nvvm.cluster.arrive") } else { vec![Site::Fence(Tcgen05FenceKind::After)] };
+                let mut initialization = Vec::new();
+                if !starts_sum {
+                    initialization.push(Site::Fence(Tcgen05FenceKind::After));
+                } else if blocks == 2 {
+                    initialization.push(other("llvm.nvvm.fence.release.sync_restrict.space.cta.scope.cluster"));
+                    initialization.extend(join.clone());
+                }
 
                 // All threads of an issuing warp follow its waits, but only the first one has the other effects.
                 if index >= copier {
@@ -4697,19 +4701,19 @@ pub(super) mod tests {
                 }
                 initialization.push(Site::Publish(SharedSpace::Cta));
 
-                let mut products = join("nvvm.cluster.arrive.relaxed");
+                let mut products = join;
                 products.push(Site::Fence(Tcgen05FenceKind::After));
-                let wait = |barrier, generation, cluster| Site::Wait {
+                let wait = |barrier, generation| Site::Wait {
                     barrier: [rank, barrier],
                     parity: generation % 2,
-                    cluster,
+                    cluster: blocks == 2,
                 };
                 let elected = index % 32 == 0;
                 if index >= copier {
                     for iteration in 0..iterations {
                         if iteration >= stages {
                             let barrier = if early { left(iteration) } else { release(iteration) };
-                            products.push(wait(barrier, iteration / stages - 1, false));
+                            products.push(wait(barrier, iteration / stages - 1));
                         }
                         products.push(Site::Elect);
 
@@ -4724,7 +4728,7 @@ pub(super) mod tests {
                         }
                         if early {
                             if iteration >= stages {
-                                products.push(wait(release(iteration), iteration / stages - 1, false));
+                                products.push(wait(release(iteration), iteration / stages - 1));
                             }
                             products.push(Site::Elect);
                         }
@@ -4734,9 +4738,9 @@ pub(super) mod tests {
                     }
                     for iteration in iterations - stages..iterations {
                         if early {
-                            products.push(wait(left(iteration), iteration / stages, false));
+                            products.push(wait(left(iteration), iteration / stages));
                         }
-                        products.push(wait(release(iteration), iteration / stages, false));
+                        products.push(wait(release(iteration), iteration / stages));
                     }
                     products.push(Site::Elect);
                     if elected {
@@ -4746,7 +4750,7 @@ pub(super) mod tests {
                 if (issuer..issuer + 32).contains(&index) && rank == 0 {
                     for iteration in 0..iterations {
                         products.extend([
-                            wait(input(iteration), iteration / stages, blocks == 2),
+                            wait(input(iteration), iteration / stages),
                             Site::Fence(Tcgen05FenceKind::After),
                             Site::Elect,
                         ]);
@@ -4770,14 +4774,15 @@ pub(super) mod tests {
                 }
                 if index == issuer {
                     products.extend([
-                        wait(token, 0, false),
+                        wait(token, 0),
                         Site::Retire { barrier: [rank, token] },
                         Site::Fence(Tcgen05FenceKind::Before),
                     ]);
                 }
 
-                // The allocation precedes the ring, and so do the copies and the product that are not part of it.
-                let first = if starts_sum { 1 } else { 5 };
+                // The allocation precedes the ring, and so do the copies and the product that are not part of it. Two
+                // blocks also meet before they allocate.
+                let first = if starts_sum { blocks } else { 4 + blocks };
                 let steps = sites.split(|site| *site == other("gpu.barrier")).collect::<Vec<_>>();
                 assert_eq!(
                     steps[first..first + 2],

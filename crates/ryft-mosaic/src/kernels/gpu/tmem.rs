@@ -2209,7 +2209,7 @@ mod tests {
             };
             let shape = context.nvvm_tcgen05_cp_shape_attribute(Tcgen05CpShape::Shape128x128b).unwrap();
             assert_eq!(copy.attribute("shape").unwrap(), Some(shape.as_ref()));
-            let issues = named_operations::<4>(&module, "llvm.call_intrinsic");
+            let issues = named_operations::<4>(&module, "llvm.nvvm.tcgen05.mma");
             let selectors = issues.map(|issue| {
                 assert_eq!(
                     issue.string_attribute("intrin").unwrap().string().as_str(),

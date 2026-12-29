@@ -6,7 +6,8 @@
 //!   - A _warp barrier_ ([`Lowering::warp_barrier`]) joins a fixed set of whole warps in one block.
 //!   - A _completion barrier_ is a native `mbarrier` object in shared memory. A phase of the barrier ends after a fixed
 //!     number of arrivals and the transfer of all expected bytes. Waiting threads pass the parity of the phase that
-//!     they need, which is zero for the first phase and alternates from there.
+//!     they need, which is zero for the first phase and alternates from there. The other block can complete a phase,
+//!     for example with the commit of a product, so these waits have cluster scope.
 //!
 //! Every block has its own copy of each completion barrier at the same shared memory offset. One thread per block
 //! initializes the local copies and later invalidates them. The caller selects the issuing threads. It also publishes
@@ -37,10 +38,10 @@ use ryft_mlir::dialects::{llvm, nvvm};
 use ryft_mlir::{Block, DetachedBlock, Type};
 
 use crate::kernels::gpu::Error;
-use crate::kernels::gpu::lowering::pairs::ClusterOrder;
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, append};
 use crate::kernels::gpu::scheduling::placement::{Completion, SIGNALS, SplitProductPlacement, WarpJoin};
 use crate::kernels::gpu::scheduling::split_products::{REDUCTION_THREADS, ROW_THREADS};
+use crate::kernels::gpu::synchronization::ClusterOrder;
 
 /// Local completion barriers and warp barriers of a split-product loop, at the locations that its placement selects.
 #[derive(Copy, Clone)]
@@ -80,7 +81,7 @@ impl<'c, 't> Lowering<'c, 't> {
         completion: Completion,
         phase: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
-        self.await_transfer(block, barriers.completion(completion), phase)?;
+        self.wait_cluster_barrier(block, barriers.completion(completion), phase)?;
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)
     }
 
@@ -271,16 +272,13 @@ mod tests {
             ],
         );
 
-        // Acquiring a product waits on this block's copy of the barrier before the fence for tensor reads.
+        // Acquiring a product waits for its completion barrier before the fence for tensor reads.
         let mut block = context.block(&arguments);
         let completions = std::array::from_fn(|index| block.argument(index).unwrap().as_ref());
         let phase = block.argument(SIGNALS).unwrap().as_ref();
         let barriers = SplitProductBarriers::new(&placement, completions);
         lowering.acquire_split_product(&mut block, &barriers, Completion::Staged(0), phase).unwrap();
-        assert_eq!(names(&block), ["arith.constant", "nvvm.mbarrier.try_wait.parity", "nvvm.tcgen05.fence"]);
-        let wait = block.operations().unwrap().map(Result::unwrap).nth(1).unwrap();
-        assert_eq!(wait.operand_value(0).unwrap(), completions[4]);
-        assert_eq!(wait.operand_value(1).unwrap(), phase);
+        assert_eq!(names(&block), ["scf.while", "nvvm.tcgen05.fence"]);
     }
 
     #[test]

@@ -128,6 +128,18 @@
 //! shared memory writes visible to each other. A cluster barrier joins the blocks of a pair. A transaction barrier
 //! or completion barrier is a native object in shared memory that an asynchronous operation signals when it finishes.
 //!
+//! The two blocks of a pair have to meet before one of them relies on what the other one has done. Meeting is cheap.
+//! Waiting until earlier stores to global memory have completed is not, so the barriers of a kernel only do so if its
+//! programs can exchange data through it. [`ClusterOrder`] names the choice.
+//!
+//!   | Function                | Joins                      | Orders                       | Used                    |
+//!   | ----------------------- | -------------------------- | ---------------------------- | ----------------------- |
+//!   | `block_barrier`         | Threads of each block      | Shared memory of the block   | Within each block       |
+//!   | `barrier`               | Also both blocks of a pair | What the kernel needs        | Before the peer goes on |
+//!   | `global_barrier`        | Also both blocks of a pair | All shared and global memory | After accesses to peers |
+//!   | `rendezvous`            | Also both blocks of a pair | Nothing                      | Before an allocation    |
+//!   | `whole_cluster_barrier` | All blocks and idle pairs  | What the caller selects      | Launch, claims and end  |
+//!
 //! Emission records each of these events for the thread that performs it. The
 //! [simulation](crate::kernels::gpu::synchronization) replays the events of every thread. It rejects a protocol that
 //! can deadlock, and one in which a thread accesses storage that pending asynchronous work still reserves or that
@@ -213,6 +225,7 @@
 //! clip each write to the valid part of the destination. Admission checks that tile limits fit the canonical dimension
 //! width and that in-bounds windows fit their views. Checked scalar conversions retain their own traps.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -221,10 +234,12 @@ use std::rc::Rc;
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArraySliceAxis, ArrayType, Atom, AtomId, ConstantOperation, DataType, EffectClass,
-    Instruction, InstructionId, Operation as CoreOperation, ReferenceAccessOperation, ReferenceTransform, RegionId,
-    RegionRef, Typed, ValueId, ZeroOperation, validated_reference_access_descriptors,
+    Instruction, InstructionId, Operation as CoreOperation, ReferenceAccessMode, ReferenceAccessOperation,
+    ReferenceTransform, RegionId, RegionRef, Typed, ValueId, ZeroOperation, validated_reference_access_descriptors,
 };
-use ryft_kernels::{GridExecution, KernelExtension, KernelOperation, KernelSchedule, VerifiedKernel};
+use ryft_kernels::{
+    GridExecution, KernelExtension, KernelOperation, KernelParameterAccess, KernelSchedule, VerifiedKernel,
+};
 use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf};
 use ryft_mlir::{
     Attribute, Block, Context, DetachedBlock, DetachedOp, Module, Operation, OperationRef, Type, TypeRef,
@@ -243,7 +258,7 @@ use crate::kernels::gpu::lowering::tmem::{Accumulate, RowOperation, Tmem, TmemTo
 use crate::kernels::gpu::operations::{AtomicOperation, GpuExtension, GpuOperation};
 use crate::kernels::gpu::scheduling::explicit::{OrdinaryChoices, RowRole, ordered};
 use crate::kernels::gpu::synchronization::{
-    CtaSynchronization, StoreAction, StoreSynchronization, SynchronizationEvent,
+    ClusterOrder, CtaSynchronization, GlobalAccesses, StoreAction, StoreSynchronization, SynchronizationEvent,
 };
 use crate::kernels::gpu::tmem::{Accumulation, TmemOperation};
 use crate::kernels::gpu::{Error, Launch, Options, SPECIALIZED_THREADS, Target, WGMMA_MAXIMUM_STAGES, tensor_issuer};
@@ -888,6 +903,15 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 synchronization: vec![synchronization; launch.blocks_per_cluster().min(2) as usize],
                 current_instruction: None,
                 next_barrier: 0,
+                // Ordering global memory can cost a microsecond per barrier, so only do it if the programs need it or
+                // if the toolchain cannot restrict the fence to shared memory. Dual products always need it, and peers
+                // reject clusters.
+                cluster_order: if plan.exchanges_global_memory(kernel) || !target.supports_shared_fences() {
+                    ClusterOrder::Global
+                } else {
+                    ClusterOrder::Shared
+                },
+                global_accesses: RefCell::default(),
                 local_pipeline: false,
                 last_barrier: None,
                 stream: None,
@@ -938,15 +962,22 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                     lowering.pair_scratch = Some(lowering.shared_pointer(block, shared[slot])?);
                 }
 
-                // Every block joins the initial rendezvous, even if the last pair has no work. Afterward,
-                // ranks 2p and 2p + 1 synchronize only with each other until the next grid claim or final drain.
+                // Every block joins the initial rendezvous, even if the last pair has no work. Afterward, ranks 2p and
+                // 2p + 1 synchronize only with each other until the next grid claim or final drain. A single pair needs
+                // the rendezvous before it allocates tensor memory. A stream has its own and the two blocks of whole
+                // products allocate separately.
                 if launch.programs_per_cluster() > 1 {
                     let blocks = lowering.index(block, launch.blocks_per_cluster() as usize)?;
                     let physical = append(block, arith::remui(block_id, blocks, location)?)?;
                     lowering.pair_base = Some(append(block, arith::subi(physical, rank, location)?)?);
                     lowering.initialize_pair(block)?;
                     lowering.block_barrier(block)?;
-                    lowering.full_cluster_barrier(block)?;
+                    lowering.whole_cluster_barrier(block, lowering.cluster_order)?;
+                } else if plan.uses_tmem
+                    && plan.stream.is_none()
+                    && plan.entry.dual().is_none_or(DualProducts::is_split_products)
+                {
+                    lowering.rendezvous(block)?;
                 }
 
                 block.argument(12)?.as_ref()
@@ -1054,8 +1085,14 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
 
             if lowering.pair_base.is_some() {
                 lowering.block_barrier(block)?;
-                lowering.full_cluster_barrier(block)?;
+                lowering.whole_cluster_barrier(block, lowering.cluster_order)?;
                 lowering.release_pair(block)?;
+            } else if plan.pipelines.values().any(Pipeline::shares_tiles) {
+                // The PTX ISA only requires that the block that receives a copy still exists (section 2.2.2). It leaves
+                // open whether the one that issued the copy may already exit, so both blocks meet once more. The blocks
+                // of a pair have already met after their last copy.
+                lowering.block_barrier(block)?;
+                lowering.whole_cluster_barrier(block, lowering.cluster_order)?;
             }
 
             // Clusters have disjoint storage, and so do independent pairs. All of them follow the same protocol,
@@ -1064,6 +1101,21 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 [first, second] => first.simulate_cluster(second).map(|_| ()),
                 synchronization => synchronization[0].simulate().map(|_| ()),
             };
+
+            let definition = kernel.definition();
+            let entry = definition.body().entry_region_ref();
+            let parameters = definition.operation().parameters().iter().zip(entry.input_ids());
+            let written = parameters
+                .filter(|(parameter, _)| parameter.access() != KernelParameterAccess::ReadOnly)
+                .filter(|(parameter, _)| {
+                    // The kernel does not have to write a parameter without elements.
+                    !matches!(parameter.r#type().element_count(), Ok(Some(0)))
+                })
+                .map(|(parameter, &id)| {
+                    (ValueId::new(entry.id(), id), parameter.access() == KernelParameterAccess::ReadWrite)
+                });
+
+            let result = result.and_then(|()| lowering.global_accesses.borrow().check(written));
 
             result.map_err(|error| {
                 let instruction = error.instruction();
@@ -1659,6 +1711,16 @@ struct Lowering<'c, 't> {
     /// Identifier for the next recorded barrier. The simulator uses it to check that all threads meet at the same one.
     next_barrier: usize,
 
+    /// Memory that the cluster barriers of a launch order. [`ClusterOrder::Shared`] suffices if the blocks do not
+    /// [exchange global memory](Plan::exchanges_global_memory). A join after accesses to the shared memory of the other
+    /// block needs [`Self::global_barrier`] in any case. The end of the launch still completes all stores to global
+    /// memory.
+    cluster_order: ClusterOrder,
+
+    /// Emitted accesses to global memory, which justify [`Self::cluster_order`]. The functions that emit single
+    /// accesses do not modify the lowering otherwise, hence the cell.
+    global_accesses: RefCell<GlobalAccesses>,
+
     /// Whether the current pipeline only accesses the [local ring and carries](Plan::block_local_pipeline).
     local_pipeline: bool,
 
@@ -1856,6 +1918,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
             };
         }
+        self.record_global_access(buffer, ReferenceAccessMode::Read);
         append(
             block,
             memref::load(
@@ -1878,6 +1941,7 @@ impl<'c, 't> Lowering<'c, 't> {
         index: KernelValue<'c, 't>,
         value: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
+        self.record_global_access(buffer, ReferenceAccessMode::Write);
         block.append_operation(memref::store(value, buffer.memref(), &[index], false, None, self.location)?)?;
         Ok(())
     }
@@ -2121,28 +2185,29 @@ impl<'c, 't> Lowering<'c, 't> {
     fn barrier(&mut self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
         self.block_barrier(block)?;
         if !self.local_pipeline {
-            self.cluster_barrier(block)?;
+            self.cluster_barrier(block, self.cluster_order)?;
         }
         Ok(())
     }
 
-    /// Joins the participants without publishing data to another block. Use this after a cluster release
-    /// fence on newly initialized barriers or after retiring a tensor memory allocation. Neither operation
-    /// transfers data to the other block.
-    ///
-    /// The simulator checks that both blocks rendezvous. It cannot tell whether the caller fenced the data.
-    /// Only deallocation can end a program here. Its preceding full barrier already published the final writes,
-    /// so the wait can also serve as the program's [last barrier](Self::last_barrier).
-    /// Independent pairs retain their full pair barriers. A native cluster wait would also wait for idle pairs.
+    /// Joins the same threads as [`Self::barrier`] but always with [`ClusterOrder::Global`]. Use this after a block has
+    /// accessed the shared memory of the other one, which [`ClusterOrder::Shared`] does not cover.
+    fn global_barrier(&mut self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
+        self.block_barrier(block)?;
+        self.cluster_barrier(block, ClusterOrder::Global)
+    }
+
+    /// Joins the threads of each block and then both blocks of a pair without ordering any memory accesses. Use this
+    /// after a cluster release fence on newly initialized barriers or before the first allocation of tensor memory.
+    /// Neither step transfers data to the other block, so the simulator rejects later copies that rely on this barrier
+    /// for data. Independent pairs meet at an ordinary [pair barrier](Self::pair_barrier), since a native cluster wait
+    /// would also wait for idle pairs.
     fn rendezvous(&mut self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
         self.block_barrier(block)?;
         if self.pair_base.is_some() {
-            self.cluster_barrier(block)?;
+            self.cluster_barrier(block, self.cluster_order)?;
         } else if self.pair_rank.is_some() {
-            self.record_cluster_barrier()?;
-            block.append_operation(nvvm::cluster_arrive_relaxed(&[], &[], &[], false, self.location)?)?;
-            self.last_barrier =
-                Some(block.append_operation(nvvm::cluster_wait(&[], &[], &[], false, self.location)?)?);
+            self.whole_cluster_barrier(block, ClusterOrder::Nothing)?;
         }
         Ok(())
     }
@@ -2203,19 +2268,29 @@ impl<'c, 't> Lowering<'c, 't> {
         self.join_threads(block)
     }
 
-    /// Emits a cluster barrier, which publishes the completed writes of each block to the other one and keeps both
-    /// blocks at the same point of the program. It emits nothing for a single block.
+    /// Emits a cluster barrier, which keeps both blocks at the same point of the program and publishes the completed
+    /// writes that `order` covers. It emits nothing for a single block.
     ///
     /// A single pair uses native cluster arrival and wait. Larger clusters use [`Self::pair_barrier`] so that pairs
     /// can make progress independently. Both forms record one [`SynchronizationEvent::ClusterBarrier`].
     /// Writes of other threads in the same block need a block barrier first, which [`Self::barrier`] emits.
-    fn cluster_barrier(&mut self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Block that receives the operations.
+    ///   - `order`: Memory whose accesses the barrier orders.
+    fn cluster_barrier(&mut self, block: &mut DetachedBlock<'c, 't>, order: ClusterOrder) -> Result<(), Error> {
         if self.pair_rank.is_none() || self.stream.is_some() {
             return Ok(());
         }
-        self.record_cluster_barrier()?;
-        self.last_barrier =
-            Some(if self.pair_base.is_some() { self.pair_barrier(block)? } else { self.full_cluster_barrier(block)? });
+
+        self.last_barrier = Some(if self.pair_base.is_none() {
+            self.whole_cluster_barrier(block, order)?
+        } else {
+            self.record_cluster_barrier(order)?;
+            self.pair_barrier(block, order)?
+        });
+
         Ok(())
     }
 
@@ -2226,8 +2301,8 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Checks that both blocks reach the same site after their local barriers.
-    fn record_cluster_barrier(&mut self) -> Result<(), Error> {
-        self.record_uniform_synchronization(SynchronizationEvent::ClusterBarrier { site: self.next_barrier })?;
+    fn record_cluster_barrier(&mut self, order: ClusterOrder) -> Result<(), Error> {
+        self.record_uniform_synchronization(SynchronizationEvent::ClusterBarrier { site: self.next_barrier, order })?;
         self.record_store(StoreAction::JoinPair);
         self.next_barrier += 1;
         Ok(())
@@ -2235,8 +2310,26 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Joins all physical blocks, including idle pairs. Only unconditional launch and grid operations may
     /// use this barrier when the cluster contains more than one pair.
-    fn full_cluster_barrier(&self, block: &mut DetachedBlock<'c, 't>) -> Result<OperationRef<'c, 'c, 't>, Error> {
-        block.append_operation(nvvm::cluster_arrive(&[], &[], &[], false, self.location)?)?;
+    ///
+    /// Every thread arrives. With [`ClusterOrder::Shared`], each of them therefore emits its own fence, which directly
+    /// precedes the arrival and so also covers what the preceding block barrier joined.
+    fn whole_cluster_barrier(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        order: ClusterOrder,
+    ) -> Result<OperationRef<'c, 'c, 't>, Error> {
+        self.record_cluster_barrier(order)?;
+        if order == ClusterOrder::Shared {
+            self.global_accesses.borrow_mut().weaken();
+            self.fence_shared_release(block)?;
+        }
+
+        if order == ClusterOrder::Global {
+            block.append_operation(nvvm::cluster_arrive(&[], &[], &[], false, self.location)?)?;
+        } else {
+            block.append_operation(nvvm::cluster_arrive_relaxed(&[], &[], &[], false, self.location)?)?;
+        }
+
         Ok(block.append_operation(nvvm::cluster_wait(&[], &[], &[], false, self.location)?)?)
     }
 
@@ -2274,13 +2367,41 @@ impl<'c, 't> Lowering<'c, 't> {
             return Ok(());
         }
 
-        // The simulator identifies collectives by instruction. Reserve a region outside the program for barriers
-        // emitted by the launch itself. Such barriers have a site but no instruction provenance to report.
-        let instruction = self.current_instruction.unwrap_or_else(|| InstructionId::new(RegionId::new(usize::MAX), 0));
+        let instruction = self.event_instruction();
         for plan in &mut self.synchronization {
             plan.record_uniform(instruction, event.clone())?;
         }
         Ok(())
+    }
+
+    /// Records a step that the two blocks of a pair take together, in the first thread of each block. It does nothing
+    /// for a single block, while the blocks compute separate products and in the program of a [role](Self::stream).
+    ///
+    /// As in [`Self::record_synchronization`], the caller emits the native operations.
+    fn record_pair_event(&mut self, event: SynchronizationEvent) -> Result<(), Error> {
+        if self.pair_rank.is_none() || self.stream.is_some() {
+            return Ok(());
+        }
+
+        let instruction = self.event_instruction();
+        for plan in &mut self.synchronization {
+            plan.record(0, instruction, event.clone())?;
+        }
+
+        Ok(())
+    }
+
+    /// Returns the instruction that identifies an event in the simulator. Events of the launch itself have no source
+    /// instruction and use a reserved region outside of the program.
+    fn event_instruction(&self) -> InstructionId {
+        self.current_instruction.unwrap_or_else(|| InstructionId::new(RegionId::new(usize::MAX), 0))
+    }
+
+    /// Records a native access to `buffer` if it lives in global memory.
+    fn record_global_access(&self, buffer: &Buffer<'c, 't>, mode: ReferenceAccessMode) {
+        if matches!(buffer.storage, Storage::Global(_)) {
+            self.global_accesses.borrow_mut().record(buffer.owner, self.event_instruction(), mode);
+        }
     }
 
     /// Emits the sequential part of the grid inside one parallel program and lowers the entry region in its innermost
@@ -2322,6 +2443,10 @@ impl<'c, 't> Lowering<'c, 't> {
             let lower = self.index(block, 0)?;
             let upper = self.index(block, plan.grid_extents[axis])?;
             let step = self.index(block, 1)?;
+            if plan.grid_extents[axis] > 1 {
+                self.global_accesses.get_mut().repeat();
+            }
+
             let mut body = self.mlir_context.block(&[(self.mlir_context.index_type().as_ref(), self.location)]);
             coordinates[axis] = body.argument(0)?.as_ref();
             self.grid(&mut body, kernel, plan, globals, coordinates, axis + 1)?;
@@ -4594,14 +4719,14 @@ mod tests {
         AddOperation, ArrayElement, CompareOperation, ComparisonDirection, Condition, ConditionOperation,
         Context as CoreContext, ConvertElementType, Dimension, DimensionBounds, DimensionFromScalarOperation,
         DimensionSizeOperation, DimensionToScalarOperation, DimensionType, DimensionValue, DimensionVariable,
-        DotOperation, Mul, NestedTracingContext, OneOperation, Placeholder, ProgramBuilder, ReferenceAtomicAddUpdate,
-        ReferenceRead, ReferenceSwap, ReferenceWrite, ReferenceWriteOperation, Reshape, Shape, ValueProjection,
-        WhileOperation, bf16, f16,
+        DotOperation, Mul, NestedTracingContext, OneOperation, Placeholder, ProgramBuilder, ProgramError,
+        ReferenceAtomicAddUpdate, ReferenceRead, ReferenceSwap, ReferenceWrite, ReferenceWriteOperation, Reshape,
+        Shape, ValueProjection, WhileOperation, bf16, f16,
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelCompilerConfiguration,
-        KernelContextExtension, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSetting,
+        KernelContextExtension, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSetting, KernelTracer,
         MappingExpression, MaskedLoadOperation, ParameterWindow, TileLoadOperation,
     };
     use ryft_macros::kernel;
@@ -4743,6 +4868,27 @@ mod tests {
         .unwrap()
     }
 
+    /// Runs `body` in two parallel programs, each `steps` times. Its first parameter is the input tile of the program
+    /// and the second one is the matching tile of another array with the given access.
+    pub(super) fn tile_definition(
+        steps: usize,
+        access: KernelParameterAccess,
+        body: impl FnOnce(&[KernelTracer<GpuOperation>]) -> Result<(), ProgramError>,
+    ) -> KernelDefinition<GpuOperation> {
+        let window = ParameterWindow::BlockIndices {
+            block_shape: vec![128],
+            boundary: BoundaryPolicy::InBounds,
+            indices: vec![MappingExpression::GridCoordinate(0)],
+        };
+
+        let array = ArrayType::new_static(DataType::F32, [256]);
+        let parameters =
+            [KernelParameterAccess::ReadOnly, access].map(|access| (array.clone(), access, window.clone()));
+        let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::sequential(steps)]).unwrap();
+        let call = KernelCallOperation::from_windows(grid, parameters.into(), vec![]).unwrap();
+        KernelDefinition::trace(call, |(references, _)| body(&references)).unwrap()
+    }
+
     /// Returns the only loop in a test kernel.
     pub(super) fn loop_id<Extension: KernelExtension>(definition: &KernelDefinition<Extension>) -> InstructionId {
         let entry = definition.body().entry_region_ref();
@@ -4794,6 +4940,8 @@ mod tests {
             synchronization: vec![CtaSynchronization::new(NonZeroU32::new(32).unwrap(), HashMap::new()).unwrap()],
             current_instruction: Some(InstructionId::new(RegionId::new(0), 0)),
             next_barrier: 0,
+            cluster_order: ClusterOrder::Global,
+            global_accesses: RefCell::default(),
             local_pipeline: false,
             last_barrier: None,
             stream: None,
@@ -5268,6 +5416,15 @@ mod tests {
         module(mlir_context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap()
             .into_module()
+    }
+
+    /// Returns the operation that waits for a barrier which any of the cooperating `blocks` can complete.
+    pub(super) fn completion_wait(blocks: usize) -> &'static str {
+        if blocks == 1 {
+            "nvvm.mbarrier.try_wait.parity"
+        } else {
+            "llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta"
+        }
     }
 
     /// Verifies serialization and returns the original lowering before serialization rewrites it in place.

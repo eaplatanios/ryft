@@ -509,6 +509,7 @@ impl<'c, 't> Lowering<'c, 't> {
             unreachable!()
         };
 
+        self.record_global_access(&source.buffer, ReferenceAccessMode::Read);
         let transfers = element_count(&source.shape) / width;
         let participants = self.synchronization[0].participants().get();
         let producers = threads.len();
@@ -666,8 +667,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.fence_async_shared(block)?;
         self.barrier(block)?;
         if pipeline.shares_tiles() {
-            self.record_cluster_barrier()?;
-            self.full_cluster_barrier(block)?;
+            self.whole_cluster_barrier(block, self.cluster_order)?;
         }
         Ok(())
     }
@@ -1133,6 +1133,7 @@ impl<'c, 't> Lowering<'c, 't> {
         bytes: usize,
         multicast: bool,
     ) -> Result<(), Error> {
+        self.record_global_access(&source.buffer, ReferenceAccessMode::Read);
         let bytes = self.integer(block, 32, bytes as u64)?;
         let element_bytes = source.buffer.r#type.data_type().bit_width() / 8;
         let source = self.element_pointer(block, source.buffer.memref(), source.offset, element_bytes, 1)?;
@@ -1211,6 +1212,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.with_participants(block, Participants::FirstThread, |lowering, body| {
             for &(source, destination, store) in transfers {
                 let input = lowering.shared_pointer(body, source.memref())?;
+                lowering.record_global_access(&destination.buffer, ReferenceAccessMode::Write);
                 match store {
                     BulkStore::Copy(bytes) => {
                         let width = ArrayAddressing::element_byte_width_for_data_type(source.r#type.data_type());
@@ -1264,6 +1266,7 @@ impl<'c, 't> Lowering<'c, 't> {
         row_offset: Option<KernelValue<'c, 't>>,
         slabs: &[(KernelValue<'c, 't>, usize)],
     ) -> Result<(), Error> {
+        self.record_global_access(&destination.buffer, ReferenceAccessMode::Write);
         let zero = self.integer(block, 32, 0)?;
         let descriptor = self.tma_descriptors[&(destination.buffer.owner, reduction.window)];
         let emit =
@@ -1512,6 +1515,7 @@ impl<'c, 't> Lowering<'c, 't> {
         operations: &[RowOperation<[KernelValue<'c, 't>; 2]>],
         issuer: Participants,
     ) -> Result<(), Error> {
+        self.record_global_access(&destination.buffer, ReferenceAccessMode::Write);
         let columns = slab.shape()[1];
         let offset = self.slab_offset(block)?;
         let window = self.partition_matrix(block, destination, 0, slab)?;
@@ -1742,9 +1746,9 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Transfers a full parameter through its descriptor, or a contiguous scale tile without one. Each block
-    /// initializes its own transaction barrier in the storage of `owner` and expects the full transfer size.
-    /// Only the first block of a pair issues the multicast. Both destinations receive the same bytes and
-    /// completion, so each synchronization record tracks the transfer against its local barrier.
+    /// initializes its own transaction barrier in the storage of `owner` and expects the full transfer size. Only the
+    /// first block of a pair issues the multicast, which writes the same bytes to both destinations and completes
+    /// against both barriers. The blocks must therefore join after the initialization.
     fn tma_copy(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1754,6 +1758,7 @@ impl<'c, 't> Lowering<'c, 't> {
         descriptor: Option<KernelValue<'c, 't>>,
         thread: u32,
     ) -> Result<CopyToken<'c, 't>, Error> {
+        self.record_global_access(&source.buffer, ReferenceAccessMode::Read);
         let bytes = ArrayAddressing::new(destination.buffer.r#type.clone())?.storage_byte_len();
         let barrier = self.shared_pointer(block, self.storage[&owner].memref())?;
         let destination_pointer = self.shared_pointer(block, destination.buffer.memref())?;
@@ -1768,15 +1773,22 @@ impl<'c, 't> Lowering<'c, 't> {
         let arrival = SynchronizationEvent::ArriveExpectTransaction { barrier: owner, bytes };
 
         self.record_synchronization(None, thread, arrival)?;
-        self.record_synchronization(
-            None,
-            thread,
-            SynchronizationEvent::TmaCopy {
+
+        let source_tile = (source.buffer.owner, source.static_transform.clone().unwrap());
+        let destination_tile = (destination.buffer.owner, destination.static_transform.clone().unwrap());
+        if self.pair_rank.is_some() {
+            let event = SynchronizationEvent::MulticastCopy {
                 barrier: owner,
-                source: (source.buffer.owner, source.static_transform.clone().unwrap()),
-                destination: (destination.buffer.owner, destination.static_transform.clone().unwrap()),
-            },
-        )?;
+                source: source_tile,
+                destination: destination_tile,
+            };
+
+            self.record_synchronization(Some(0), thread, event)?;
+        } else {
+            let event =
+                SynchronizationEvent::TmaCopy { barrier: owner, source: source_tile, destination: destination_tile };
+            self.record_synchronization(None, thread, event)?;
+        }
 
         self.with_participants(block, Participants::Thread(thread), |lowering, body| {
             let expected = lowering.integer(body, 32, bytes as u64)?;
@@ -1936,12 +1948,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.record_synchronization(None, thread, SynchronizationEvent::WaitBarrier { barrier: owner, generation: 0 })?;
         self.with_participants(block, Participants::Thread(thread), |lowering, body| {
             let phase = lowering.integer(body, 32, 0)?;
-            if lowering.pair_rank.is_some() {
-                // The peer's completion can come from another block. Acquire it at cluster scope.
-                lowering.wait_cluster_barrier(body, barrier, phase)
-            } else {
-                lowering.await_transfer(body, barrier, phase)
-            }
+            lowering.await_completion(body, barrier, phase)
         })?;
 
         // Even a multicast completes against a separate barrier in each block. Only local threads use that
@@ -1993,6 +2000,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let context = self.mlir_context;
         let bytes = buffer.r#type.data_type().bit_width() / 8;
+        self.record_global_access(buffer, ReferenceAccessMode::Write);
         let shared = matches!(buffer.storage, Storage::Shared(_));
         let pointer = self.element_pointer(block, buffer.memref(), index, bytes, if shared { 3 } else { 1 })?;
         let reduction = update == AtomicUpdate::ReduceSum;
@@ -2117,6 +2125,7 @@ impl<'c, 't> Lowering<'c, 't> {
         input: &Buffer<'c, 't>,
         operation: AtomicOperation,
     ) -> Result<(), Error> {
+        self.record_global_access(&reference.buffer, ReferenceAccessMode::Write);
         let opcode = match operation {
             AtomicOperation::Add => "add",
             AtomicOperation::Min => "min",
@@ -3671,6 +3680,9 @@ mod tests {
                 events.push(event);
             }
             assert_eq!(events[..expected.len()], expected);
+
+            // Each block only waits for its own barrier, so both meet once more before they exit.
+            assert_eq!(events[events.len() - 2..], ["block", "cluster"]);
             assert_serializes(&module);
         }
     }
@@ -4315,6 +4327,34 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_tma_copy_multicast() {
+        // The first block writes to the shared memory of the other one, which therefore must have initialized its
+        // barrier.
+        let mlir_context = Context::new();
+        copy_module(&mlir_context, true, |lowering, block, source, destination| {
+            lowering.pair_rank = Some(lowering.thread);
+            lowering.synchronization = vec![lowering.synchronization[0].clone(); 2];
+            let owner = ValueId::new(RegionId::new(0), AtomId::new(2));
+            let token = lowering.issue_copy(block, source, destination, owner, None)?;
+            lowering.wait(block, token, 0)?;
+
+            let [first, second] = &lowering.synchronization[..] else { unreachable!() };
+            assert!(first.simulate_cluster(second).is_ok());
+            assert_eq!(
+                first.without_cluster_barriers().simulate_cluster(&second.without_cluster_barriers()),
+                Err(SynchronizationError::TransactionBarrier {
+                    barrier: owner,
+                    instruction: InstructionId::new(RegionId::new(0), 0),
+                    reason: "initialization is not published to the other CTA",
+                }),
+            );
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn test_lowering_wait_tma_multicast() {
         let definition = tma_definition(1);
         let kernel = definition.verify().unwrap();
@@ -4327,11 +4367,7 @@ mod tests {
         // Each block charges and waits on its own local barrier. The multicast covers both destinations once.
         let [copy] = named_operations(&module, "nvvm.cp.async.bulk.tensor.shared.cluster.global");
         let [charge] = named_operations(&module, "nvvm.mbarrier.arrive.expect_tx");
-        let [wait] = named_operations(&module, "llvm.call_intrinsic");
-        assert_eq!(
-            wait.string_attribute("intrin").unwrap().string().as_str(),
-            Ok("llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta"),
-        );
+        let [wait] = named_operations(&module, "llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta");
         assert_eq!(copy.attribute("group").unwrap(), None);
         assert_eq!(integer_constant(copy.operand_value(4).unwrap()), 0b11);
         assert_eq!(copy.operand_value(3).unwrap(), charge.operand_value(0).unwrap());

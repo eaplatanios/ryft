@@ -611,6 +611,12 @@ impl Target {
         self.ptx_version().is_none_or(|version| version >= (8, 0))
     }
 
+    /// Whether the toolchain can issue a release fence that only orders the shared memory of a block.
+    /// Such a fence needs PTX 8.6, which is also the first version with compute capability 10.0.
+    fn supports_shared_fences(&self) -> bool {
+        self.compute_capability() >= (10, 0) || self.ptx_version().is_some_and(|version| version >= (8, 6))
+    }
+
     /// Returns the first PTX version with tensor memory instructions for this target. PTX 9.0 renamed SM 101 to
     /// SM 110. PTX 8.8 and 9.4 introduced the target names for SM 103 and SM 107 respectively.
     pub(crate) fn minimum_tmem_ptx(&self) -> Option<(u32, u32)> {
@@ -2742,14 +2748,21 @@ pub(crate) mod tests {
         operations
     }
 
-    /// Returns the expected number of operations called `name` in program order.
+    /// Returns whether an operation has the given name or calls an intrinsic whose name starts with it.
+    pub(super) fn is_named(operation: &OperationRef<'_, '_, '_>, name: &str) -> bool {
+        operation.name().as_str() == Ok(name)
+            || operation.name().as_str() == Ok("llvm.call_intrinsic")
+                && operation.string_attribute("intrin").unwrap().string().as_str().unwrap().starts_with(name)
+    }
+
+    /// Returns the expected number of operations that are [called](is_named) `name` in program order.
     #[track_caller]
     pub(super) fn named_operations<'o, 'c, 't, const N: usize>(
         module: &'o Module<'c, 't>,
         name: &str,
     ) -> [OperationRef<'o, 'c, 't>; N] {
         let mut matches = operations(module);
-        matches.retain(|operation| operation.name().as_str() == Ok(name));
+        matches.retain(|operation| is_named(operation, name));
         match matches.try_into() {
             Ok(operations) => operations,
             Err(matches) => panic!("expected {N} operations named `{name}`, found {}", matches.len()),
@@ -2814,6 +2827,12 @@ pub(crate) mod tests {
     fn test_target_with_ptx_version() {
         let target = Target::new(10, 0).unwrap().with_ptx_version(9, 4);
         assert_eq!(target.ptx_version(), Some((9, 4)));
+
+        // Only the declared version tells whether a toolchain for 9.0 has the fence. 10.0 needs a newer one anyway.
+        assert!(!Target::new(9, 0).unwrap().supports_shared_fences());
+        assert!(!Target::new(9, 0).unwrap().with_ptx_version(8, 5).supports_shared_fences());
+        assert!(Target::new(9, 0).unwrap().with_ptx_version(8, 6).supports_shared_fences());
+        assert!(Target::new(10, 0).unwrap().supports_shared_fences());
     }
 
     #[test]

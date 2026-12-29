@@ -502,7 +502,7 @@ impl<'c, 't> Lowering<'c, 't> {
         // Each issuer fenced its barrier. All pairs, including idle ones, join the first multicast.
         if self.pair_base.is_some() {
             self.block_barrier(block)?;
-            self.full_cluster_barrier(block)?;
+            self.whole_cluster_barrier(block, self.cluster_order)?;
         } else {
             self.rendezvous(block)?;
         }
@@ -531,11 +531,7 @@ impl<'c, 't> Lowering<'c, 't> {
         }
         run(self, &mut program, current)?;
 
-        if self.pair_rank.is_some() {
-            self.wait_cluster_barrier(&mut program, barrier, phase)?;
-        } else {
-            self.await_transfer(&mut program, barrier, phase)?;
-        }
+        self.await_completion(&mut program, barrier, phase)?;
 
         let pointer = append(&mut program, arith::trunci(address, word, location)?)?;
         let (success, next) = self.query_grid(&mut program, launch, pointer)?;
@@ -546,9 +542,9 @@ impl<'c, 't> Lowering<'c, 't> {
         if self.pair_rank.is_some() {
             if self.deferred_store.is_some() {
                 // A single pair shares this rendezvous with the end of its program.
-                self.cluster_barrier(&mut program)?;
+                self.cluster_barrier(&mut program, self.cluster_order)?;
             } else {
-                self.full_cluster_barrier(&mut program)?;
+                self.whole_cluster_barrier(&mut program, self.cluster_order)?;
             }
             self.fence_async_shared_space(&mut program, nvvm::SharedSpace::Cluster)?;
         }
@@ -1591,11 +1587,7 @@ mod tests {
         let rank = producer(leader.operand_value(0).unwrap());
         assert_eq!(producer(rank.operand_value(0).unwrap()).name().as_str(), Ok("arith.remui"));
         assert_eq!(integer_constant(rank.operand_value(1).unwrap()), 0);
-        let [wait] = named_operations(&module, "llvm.call_intrinsic");
-        assert_eq!(
-            wait.string_attribute("intrin").unwrap().string().as_str(),
-            Ok("llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta"),
-        );
+        let [wait] = named_operations(&module, "llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta");
         assert_eq!(request.operand_value(1).unwrap(), wait.operand_value(0).unwrap());
         assert_eq!(charge.operand_value(0).unwrap(), wait.operand_value(0).unwrap());
 
@@ -1613,8 +1605,7 @@ mod tests {
         // Both barriers must be visible before the first multicast, and all readers must finish before reuse.
         let [publish] = named_operations(&module, "nvvm.fence.mbarrier.init");
         let [release, acquire] = named_operations(&module, "nvvm.fence.proxy");
-        let [start] = named_operations(&module, "nvvm.cluster.arrive.relaxed");
-        let [_, finish] = named_operations(&module, "nvvm.cluster.arrive");
+        let [start, _, finish] = named_operations(&module, "nvvm.cluster.arrive.relaxed");
         let [setup, _, reuse] = named_operations(&module, "nvvm.cluster.wait");
         let mut sequence = operations(&module).into_iter();
         for event in [publish, start, setup, charge, request, wait, query, release, finish, reuse, acquire, condition] {
@@ -1660,6 +1651,15 @@ mod tests {
         let [launch] = named_operations(&module, "gpu.launch");
         assert_eq!(integer_constant(launch.operand_value(1).unwrap()), 18);
         assert_eq!(integer_constant(launch.operand_value(7).unwrap()), 6);
+
+        // All blocks meet after the initialization of the pair barriers, after that of the completion barrier, after
+        // each program and at the end.
+        let names = ["nvvm.fence.mbarrier.init", "nvvm.cluster.wait", "nvvm.clusterlaunchcontrol.try.cancel"];
+        let steps = operations(&module)
+            .iter()
+            .filter_map(|operation| names.iter().position(|name| operation.name().as_str() == Ok(name)))
+            .collect::<Vec<_>>();
+        assert_eq!(steps, [0, 1, 0, 1, 2, 1, 1]);
 
         // The first thread of physical block zero issues the only request, even with three pair leaders.
         let [request] = named_operations(&module, "nvvm.clusterlaunchcontrol.try.cancel");

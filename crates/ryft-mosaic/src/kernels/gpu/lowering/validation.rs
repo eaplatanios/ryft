@@ -610,7 +610,11 @@ impl Plan {
 
         if let Some(product @ (ProductSchedule::WholeProducts | ProductSchedule::SplitProducts)) = candidate.product {
             match DualProducts::new(kernel, &plan, options, product, candidate.producers) {
-                Ok(Some(products)) => plan.entry = EntrySchedule::Dual(Box::new(products)),
+                Ok(Some(products)) => {
+                    // The reduction is an atomic update, which requires a parameter that is read and written.
+                    debug_assert!(plan.exchanges_global_memory(kernel));
+                    plan.entry = EntrySchedule::Dual(Box::new(products));
+                }
                 missed => {
                     plan.product_fallback = missed.err();
                     candidate.failure = plan.product_fallback;

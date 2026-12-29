@@ -500,7 +500,7 @@ pub(super) mod tests {
     use crate::kernels::gpu::quantization::mxfp8_quantize;
     use crate::kernels::gpu::scheduling::split_products::SPLIT_PRODUCT_THREADS;
     use crate::kernels::gpu::scheduling::{LoopSchedule, ProductSchedule};
-    use crate::kernels::gpu::tests::{named_operations, operations};
+    use crate::kernels::gpu::tests::{is_named, named_operations, operations};
     use crate::kernels::gpu::{Compiler, GpuOperation};
 
     /// Builds two scaled projections, two scaled updates and a scaled reduction.
@@ -629,18 +629,26 @@ pub(super) mod tests {
             assert_eq!(integer_constant(launch.operand_value(1).unwrap()), 4);
 
             // Each pair of commits publishes scales to the leader, then a group of products to both blocks. The
-            // reduction and row warps acquire the final commit, which covers both updates and the reduction.
+            // reduction and row warps acquire the final commit, which covers both updates and the reduction. Their
+            // waits have cluster scope, because the leader commits for both blocks. The issuer waits for its own
+            // scales.
             let commits = named_operations::<4>(&module, "nvvm.tcgen05.commit");
-            let waits = named_operations::<5>(&module, "nvvm.mbarrier.try_wait.parity");
             assert_eq!(commits.map(|commit| integer_constant(commit.operand_value(1).unwrap())), [1, 3, 1, 3]);
-            for (wait, source) in waits.into_iter().zip([0, 2, 1, 3, 3]) {
-                assert_eq!(wait.operand_value(0).unwrap(), commits[source].operand_value(0).unwrap());
-            }
-
+            let commits = commits.map(|commit| commit.operand_value(0).unwrap());
             let operations = operations(&module);
+            let sources = |name| {
+                let waits = operations.iter().filter(|operation| is_named(operation, name));
+                waits
+                    .filter_map(|wait| commits.iter().position(|commit| *commit == wait.operand_value(0).unwrap()))
+                    .collect::<Vec<_>>()
+            };
 
-            // Both blocks must observe all initialized barriers before any loop, then finish their stores before
-            // retirement. Only the three active roles have loops when the row warps pack every changing input.
+            assert_eq!(sources("nvvm.mbarrier.try_wait.parity"), [0, 2]);
+            assert_eq!(sources("llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta"), [1, 3, 3]);
+
+            // Both blocks must run before they allocate together. They must observe all initialized barriers before any
+            // loop, then finish their stores before retirement. Only the three active roles have loops when the row
+            // warps pack every changing input.
             let mut joins = 0;
             let mut initialized = Vec::new();
             let mut retired = Vec::new();
@@ -648,15 +656,15 @@ pub(super) mod tests {
                 match operation.name().as_str().unwrap() {
                     "nvvm.cluster.wait" => joins += 1,
                     "nvvm.mbarrier.init" => {
-                        assert_eq!(joins, 1);
+                        assert_eq!(joins, 2);
                         initialized.push(operation.operand_value(0).unwrap());
                     }
-                    "scf.for" | "nvvm.cp.async.bulk.wait_group" => assert_eq!(joins, 2),
+                    "scf.for" | "nvvm.cp.async.bulk.wait_group" => assert_eq!(joins, 3),
                     "nvvm.mbarrier.inval" => {
-                        assert_eq!(joins, 3);
+                        assert_eq!(joins, 4);
                         retired.push(operation.operand_value(0).unwrap());
                     }
-                    "nvvm.tcgen05.dealloc" => assert_eq!(joins, 4),
+                    "nvvm.tcgen05.dealloc" => assert_eq!(joins, 5),
                     _ => {}
                 }
             }

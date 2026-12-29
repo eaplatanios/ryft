@@ -37,6 +37,7 @@
 //!
 //! [`ScaleOrder`] determines how the tiles of several scale groups follow one another.
 
+use ryft_core::ReferenceAccessMode;
 use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::{arith, llvm, nvvm, vector};
 use ryft_mlir::{Block, DetachedBlock, Type};
@@ -354,6 +355,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<KernelValue<'c, 't>, Error> {
         match source {
             Source::Global(window) => {
+                self.record_global_access(&window.buffer, ReferenceAccessMode::Read);
                 let index = append(block, arith::addi(window.offset, offset, self.location)?)?;
                 self.element_pointer(block, window.buffer.memref(), index, 1, 1)
             }

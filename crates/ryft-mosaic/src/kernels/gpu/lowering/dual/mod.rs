@@ -1041,6 +1041,11 @@ mod tests {
     use ryft_mlir::dialects::nvvm;
     use ryft_mlir::{Attribute, Context, Module, Operation};
 
+    #[cfg(feature = "xla")]
+    use ryft_core::{Array, ArrayIrType, ConvertElementType};
+    #[cfg(feature = "xla")]
+    use ryft_xla::KernelCompilerBinding;
+
     use crate::kernels::gpu::authoring::tmem_scaled_matmul;
     use crate::kernels::gpu::lowering::Plan;
     use crate::kernels::gpu::lowering::tests::{assert_serializes, deserialize, integer_constant, loop_id, producer};
@@ -1050,6 +1055,13 @@ mod tests {
     use crate::kernels::gpu::scheduling::{LoopSchedule, ProductSchedule};
     use crate::kernels::gpu::tests::{named_operations, operations};
     use crate::kernels::gpu::{Compiler, Error, GpuExtension, GpuOperation, Launch, Mma, Options, Target};
+
+    #[cfg(feature = "xla")]
+    use crate::kernels::gpu::lowering::dual::scaled::tests::scaled_definition;
+    #[cfg(feature = "xla")]
+    use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel_outputs};
+    #[cfg(feature = "xla")]
+    use crate::xla::MosaicGpuCustomCallAdapter;
 
     /// Makes the full shared memory budget of a Blackwell block available to both two-block schedules.
     pub(super) fn target() -> Target {
@@ -1063,9 +1075,9 @@ mod tests {
     }
 
     /// Builds two projections, two running sums and a reduction with a runtime iteration limit.
-    pub(super) fn project_definition<const WIDTH: usize>() -> KernelDefinition {
+    pub(super) fn project_definition<const WIDTH: usize>() -> KernelDefinition<GpuOperation> {
         /// Reuses each projection's input tile in a sum and the first sum's weights in a reduction.
-        #[kernel(crate = "ryft_kernels", grid(tile = 2, column = 2))]
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(tile = 2, column = 2))]
         fn project<const WIDTH: usize>(
             #[input(data_type = BF16, rank = 2, block = [128, WIDTH], index = [tile, column])] left: &Array,
             #[input(data_type = BF16, rank = 2, block = [128, WIDTH], index = [tile, column])] right: &Array,
@@ -1544,6 +1556,53 @@ mod tests {
             // The second sum in the single-panel kernel can start before the other projection is ready.
             assert_eq!(signals, if partitions == 1 { 3 } else { 2 });
             assert_serializes(&module);
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_dual_products_gpu() {
+        let session = gpu_session();
+        for (definition, selection, limits) in [
+            (project_definition::<128>(), ProductSchedule::SplitProducts, &[256u32, 128][..]),
+            (project_definition::<256>(), ProductSchedule::WholeProducts, &[256]),
+            (scaled_definition::<0>(), ProductSchedule::SplitProducts, &[256]),
+        ] {
+            for &limit in limits {
+                // The factors are -1, 0 or 1 and all scales are one, so that the sums are exact in any order.
+                let inputs = definition.operation().input_types().into_iter().enumerate().map(|(input, r#type)| {
+                    let ArrayIrType::Array(r#type) = r#type else { unreachable!() };
+                    let [rows, columns] = r#type.static_dimensions().unwrap()[..] else {
+                        return Array::scalar(limit).unwrap();
+                    };
+
+                    let scales = r#type.data_type() == DataType::F8E8M0FNU;
+                    let element = |index| match (index * (5 + input) + index / columns) % 7 {
+                        _ if scales => 1.0,
+                        value => (value % 3) as f32 - 1.0,
+                    };
+
+                    let array = Array::matrix(rows, columns, (0..rows * columns).map(element).collect()).unwrap();
+                    array.convert_element_type(r#type.data_type()).unwrap()
+                });
+
+                let inputs = inputs.collect::<Vec<_>>();
+                let expected = definition.interpret(inputs.clone(), 4).unwrap();
+
+                let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                    Compiler,
+                    target(),
+                    Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Products(selection)),
+                    KernelSchedule::new(),
+                    MosaicGpuCustomCallAdapter,
+                    4,
+                )
+                .unwrap();
+                let actual = run_gpu_kernel_outputs(&session, &definition, binding, &inputs);
+                let expected = expected.iter().map(Array::logical_bytes).collect::<Vec<_>>();
+                assert!(actual == expected, "wrong output for {selection:?} with a limit of {limit}");
+            }
         }
     }
 

@@ -309,6 +309,38 @@ impl Plan {
         !stores.is_empty()
     }
 
+    /// Returns whether the two blocks of a program can access the same global memory in conflicting ways, so that their
+    /// cluster barriers have to order it. Different parameters never alias.
+    ///
+    /// Blocks only read a [read-only](KernelParameterAccess::ReadOnly) parameter. They also do not conflict on a
+    /// [write-only](KernelParameterAccess::WriteOnly) one that a single instruction of the entry region writes once
+    /// in each program, because the leader writes it alone or each block writes its own half. A sequential grid axis
+    /// repeats the program. Parallel axes promise no order between programs. Atomic updates need a parameter that is
+    /// [read and written](KernelParameterAccess::ReadWrite).
+    pub(super) fn exchanges_global_memory<Extension: GpuExtension>(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+    ) -> bool {
+        let definition = kernel.definition();
+        let entry = definition.body().entry_region_ref();
+        let counts = atom_use_counts(entry);
+        let mut axes = definition.operation().grid().axes().iter().zip(&self.grid_extents);
+        let repeats = axes.any(|(axis, &extent)| axis.execution() == GridExecution::Sequential && extent > 1);
+        definition.operation().parameters().iter().zip(entry.input_ids()).any(|(parameter, id)| {
+            match parameter.access() {
+                KernelParameterAccess::ReadOnly => false,
+                KernelParameterAccess::ReadWrite => true,
+                KernelParameterAccess::WriteOnly => {
+                    let mut instructions = entry.instructions().iter();
+                    repeats
+                        || counts[id.index()] > 1
+                        || instructions
+                            .any(|instruction| !instruction.regions().is_empty() && instruction.inputs().contains(id))
+                }
+            }
+        })
+    }
+
     /// Selects a store that both blocks of a program can share or two adjacent stores that can share one loop.
     ///
     /// Each store must be the only use of its reference and write a deferred expression to a complete window of a
@@ -564,6 +596,10 @@ impl<'c, 't> Lowering<'c, 't> {
         let predicate = IntegerComparisonPredicate::UnsignedGreaterThanOrEqual;
         let worker = append(block, arith::cmpi(self.thread, first, predicate, self.location)?)?;
         let active = append(block, arith::andi(worker, enabled, self.location)?)?;
+
+        // The store belongs to the load of an earlier program and not to the product that it overlaps.
+        let load = store.synchronization.instruction();
+        let instruction = self.current_instruction.replace(load);
         self.when_active(block, active, |lowering, body| {
             lowering.record_store(StoreAction::Load);
             let source = lowering.store_accumulator(body, true)?;
@@ -571,7 +607,10 @@ impl<'c, 't> Lowering<'c, 't> {
             let mut destination = store.destination.clone();
             destination.offset = store.offset;
             lowering.store_previous_product(body, store.slab, store.slots, &source, &destination)
-        })
+        })?;
+
+        self.current_instruction = instruction;
+        Ok(())
     }
 }
 
@@ -583,17 +622,18 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        ArrayType, Broadcast, Context as CoreContext, ConvertElementType, DataType, ReferenceRead, ReferenceWrite,
+        ArrayType, Broadcast, Context as CoreContext, ConvertElementType, DataType, ProgramError, ReferenceRead,
+        ReferenceWrite,
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition,
-        KernelParameterAccess, KernelSchedule, MappingExpression, ParameterWindow,
+        KernelParameterAccess, KernelSchedule, KernelTracer, MappingExpression, ParameterWindow,
     };
     use ryft_mlir::{Context, Operation};
 
     use crate::kernels::gpu::lowering::products::tests::streamed_product;
-    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, producer};
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, producer, tile_definition};
     use crate::kernels::gpu::lowering::{Plan, pipeline};
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
@@ -684,6 +724,40 @@ mod tests {
         ] {
             assert_eq!(plan(definition, threads, options, bytes), (0, vec![], 16));
         }
+    }
+
+    #[test]
+    fn test_plan_exchanges_global_memory() {
+        let exchanges = |steps, access, write: fn(&[KernelTracer<GpuOperation>]) -> Result<(), ProgramError>| {
+            let definition = tile_definition(steps, access, write);
+            let kernel = definition.verify().unwrap();
+            let options = Options::default().with_launch(Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap());
+            let plan = Plan::new(&kernel, &Target::new(10, 0).unwrap(), &options, &KernelSchedule::new()).unwrap();
+            plan.exchanges_global_memory(&kernel)
+        };
+
+        // Each program writes its output once. An axis with one step does not repeat it.
+        let copy = |references: &[KernelTracer<GpuOperation>]| references[1].write(&references[0].read()?);
+        assert!(!exchanges(1, KernelParameterAccess::WriteOnly, copy));
+
+        // A later step of the grid, another instruction or another iteration can write the same elements, and a program
+        // can read the entering value of its output.
+        assert!(exchanges(2, KernelParameterAccess::WriteOnly, copy));
+        assert!(exchanges(1, KernelParameterAccess::ReadWrite, copy));
+        assert!(exchanges(1, KernelParameterAccess::WriteOnly, |references| {
+            let value = references[0].read()?;
+            references[1].write(&value)?;
+            references[1].write(&value)
+        }));
+
+        assert!(exchanges(1, KernelParameterAccess::WriteOnly, |references| {
+            references[0].context().for_loop(0..2, None, references.to_vec(), |_, state| {
+                state[1].write(&state[0].read()?)?;
+                Ok(state)
+            })?;
+
+            Ok(())
+        }));
     }
 
     #[test]
