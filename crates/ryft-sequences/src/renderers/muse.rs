@@ -1020,20 +1020,7 @@ impl MuseResponseFormat {
                 writer.end_part(range.start)
             }
             MuseResponseState::Body => writer.end_part(range.end),
-            MuseResponseState::Call(call) => {
-                if call.state != MuseToolCallState::Complete {
-                    return Err(RendererError::MalformedResponse {
-                        message: format!(
-                            "the tool call block at position {} is not valid `<atem:function_calls>` markup",
-                            writer.part_start(),
-                        ),
-                    });
-                }
-                let (name, bytes) = call.name.take().unwrap();
-                writer.push_tool_call_from(ToolCallDelta::Name(name), bytes);
-                writer.annotate_arguments(call.start..writer.bytes().start, ArgumentSyntax::Native);
-                writer.end_part(range.end);
-            }
+            MuseResponseState::Call(call) => call.finish(range.end, writer)?,
         }
         Ok(())
     }
@@ -1103,7 +1090,7 @@ impl ResponseFormat for MuseResponseFormat {
                 writer.start_part(kind, start);
 
                 self.state = if kind == ResponsePartKind::ToolCall {
-                    MuseResponseState::Call(MuseToolCall { start: writer.bytes().end, ..MuseToolCall::default() })
+                    MuseResponseState::Call(MuseToolCall::new(writer.bytes().end))
                 } else {
                     MuseResponseState::Body
                 };
@@ -1130,23 +1117,6 @@ impl ResponseFormat for MuseResponseFormat {
     }
 
     fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
-        if writer.is_interrupted()
-            && let MuseResponseState::Call(call) = &mut self.state
-            && !matches!(call.state, MuseToolCallState::Complete | MuseToolCallState::Invalid)
-        {
-            if let Some((name, bytes)) = call.name.take() {
-                writer.interrupt_tool_call(name, bytes);
-                return Ok(());
-            }
-
-            if call.state == MuseToolCallState::Name && !call.field.is_empty() {
-                let end = writer.bytes().start;
-                let bytes = end - call.field.len()..end;
-                writer.interrupt_tool_call(unescape_attribute(take(&mut call.field)), bytes);
-                return Ok(());
-            }
-        }
-
         self.end_block(position..position, writer)
     }
 }
@@ -1234,8 +1204,13 @@ struct MuseToolCall {
 }
 
 impl MuseToolCall {
+    /// Starts the invocation payload at decoded byte `start`, immediately after `<|message|>`.
+    fn new(start: usize) -> Self {
+        Self { start, ..Self::default() }
+    }
+
     /// Emits parameter names at their closing quotes and values at their closing tags. Even valid JSON can become plain
-    /// text if more characters follow. The caller checks the markup when the model ends the block.
+    /// text if more characters follow. Invalid markup is reported only when the block ends.
     fn process(&mut self, text: &str, writer: &mut ResponseWriter) {
         if self.state == MuseToolCallState::Invalid
             || (self.state == MuseToolCallState::Name && writer.is_partial_marker())
@@ -1304,6 +1279,39 @@ impl MuseToolCall {
                 _ => MuseToolCallState::Invalid,
             };
         }
+    }
+
+    /// Closes a complete call at `end`, including any end marker in the part but excluding it from the arguments.
+    /// An interrupted invocation can still supply a full or partial function name if the markup is valid so far.
+    fn finish(&mut self, end: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
+        if self.state == MuseToolCallState::Complete {
+            let (name, bytes) = self.name.take().unwrap();
+            writer.push_tool_call_from(ToolCallDelta::Name(name), bytes);
+            writer.annotate_arguments(self.start..writer.bytes().start, ArgumentSyntax::Native);
+            writer.end_part(end);
+            return Ok(());
+        }
+
+        if writer.is_interrupted() && self.state != MuseToolCallState::Invalid {
+            if let Some((name, bytes)) = self.name.take() {
+                writer.interrupt_tool_call(name, bytes);
+                return Ok(());
+            }
+
+            if self.state == MuseToolCallState::Name && !self.field.is_empty() {
+                let name_end = writer.bytes().start;
+                let bytes = name_end - self.field.len()..name_end;
+                writer.interrupt_tool_call(unescape_attribute(take(&mut self.field)), bytes);
+                return Ok(());
+            }
+        }
+
+        Err(RendererError::MalformedResponse {
+            message: format!(
+                "the tool call block at position {} is not valid `<atem:function_calls>` markup",
+                writer.part_start(),
+            ),
+        })
     }
 }
 
