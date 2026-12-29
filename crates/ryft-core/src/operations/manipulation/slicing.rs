@@ -328,9 +328,8 @@ impl_differentiable_operation! {
             // cotangent type. The padding strategy below needs no such zero, though, and a dynamic axis that the slice
             // keeps whole (i.e., whose limit is its own dynamic extent) needs no padding at all, so it is transposed
             // there. Any other dynamic input axis is rejected with an exact diagnostic. Mixed `ArrayIrType` programs
-            // are unaffected as the `MemberDifferentiableOperation` rule routes a dynamically shaped slice into a
-            // residual-carrying `LinearCallOperation` whose transpose region rebuilds the same zero from the retained
-            // exact extents.
+            // are unaffected as the `MemberDifferentiableOperation` rule routes such a slice into a residual-carrying
+            // `LinearCallOperation` whose transpose region rebuilds the same zero from the retained exact extents.
             //
             // The forward map extracts a (possibly strided) block, so its pullback scatters the output cotangent back
             // into the positions the forward map read, with the strategy split on the strides:
@@ -460,13 +459,14 @@ where
         _driver: &D,
         inputs: &[DifferentiationDual<C::Value>],
     ) -> Result<Vec<DifferentiationDual<C::Value>>, DifferentiationError> {
-        // A dynamically shaped input retains its exact extents as ordinary residual values.
-        // A static input delegates to the homogeneous projected rule.
+        // An input with a static slice of a dynamic axis retains its exact extents as ordinary residual values.
+        // Any other input delegates to the homogeneous projected rule, whose transpose keeps whole dynamic axes.
         let [input] = inputs else {
             return Err(ProgramError::InvalidInputCount { expected: 1, actual: inputs.len() }.into());
         };
         let input_type = <&ArrayType>::try_from(input.primal().r#type().as_ref())?.clone();
-        if input_type.shape().dimensions().iter().all(|dimension| matches!(dimension, Dimension::Static(_))) {
+        let mut axes = input_type.shape().dimensions().iter().zip(self.limits());
+        if axes.all(|(dimension, limit)| dimension.value().is_some() || limit.value().is_none()) {
             let operation: <C::Operation as OperationProjection<ArrayType>>::Projected = self.clone().into();
             return context.jvp_projected_operation(&operation, inputs);
         }
@@ -5325,6 +5325,24 @@ mod tests {
         assert_eq!(
             linearization.pullback().unwrap().program().interpret(pullback_inputs),
             Ok(vec![ArrayIrValue::Array(Array::vector(vec![0.0_f64, 5.0, 7.0, 0.0]).unwrap())]),
+        );
+
+        // A dynamic axis that the slice keeps whole needs no residual, because the transpose does not pad it.
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::new(1, Some(4)).unwrap()));
+        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), 3.into()]));
+        let operation = ArrayOperation::Slice(SliceOperation::new(vec![0, 1], vec![rows, 2.into()]));
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let input = builder.add_input(input_type.into());
+        let outputs = builder.add_instruction(operation, Vec::new(), vec![input], None).unwrap().to_vec();
+        let program = builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(outputs, vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let linearization = program.linearize().unwrap();
+        assert_eq!(linearization.residual_count(), 0);
+        let cotangent = Array::matrix(2, 1, vec![5.0_f64, 7.0]).unwrap();
+        assert_eq!(
+            linearization.pullback().unwrap().program().interpret(vec![ArrayIrValue::Array(cotangent)]),
+            Ok(vec![ArrayIrValue::Array(Array::matrix(2, 3, vec![0.0_f64, 5.0, 0.0, 0.0, 7.0, 0.0]).unwrap())]),
         );
     }
 

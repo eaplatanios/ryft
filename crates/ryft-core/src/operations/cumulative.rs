@@ -62,8 +62,11 @@ use crate::axes::Axis;
 use crate::batching::{
     BatchAxis, BatchableOperation, BatchingContext, BatchingDriver, BatchingError, InterpretableBatchableOperation,
 };
-use crate::contexts::{Context, Domain, StagingContext};
-use crate::differentiation::{DifferentiableType, DifferentiationDual};
+use crate::contexts::{Context, ContextProjection, Domain, ProjectedContext, StagingContext};
+use crate::differentiation::{
+    DifferentiableOperation, DifferentiableType, DifferentiationContext, DifferentiationDriver, DifferentiationDual,
+    DifferentiationError, DifferentiationPolicy, MemberDifferentiableOperation,
+};
 use crate::interpretation::{InterpretableOperation, InterpretationDriver};
 use crate::macros::{check_count, check_types, dispatch_on_array_element_type, impl_differentiable_operation};
 use crate::operations::Capability;
@@ -81,8 +84,8 @@ use crate::operations::reductions::multiply_product_elements;
 use crate::parameters::Parameterized;
 use crate::partial::PartiallyEvaluatableOperation;
 use crate::programs::{
-    MaybeZero, Operation, OperationFormatter, OperationProvider, ProgramError, ProvenanceScope, RegionInterface,
-    TypeError, Typed, Value, ValueDomainDispatch,
+    MaybeZero, Operation, OperationFormatter, OperationProjection, OperationProvider, ProgramError, ProvenanceScope,
+    RegionInterface, RegionRef, TypeError, Typed, Value, ValueDomainDispatch, ValueProjection,
 };
 use crate::tracing::{Tracer, TracingContext};
 
@@ -223,6 +226,49 @@ impl CumulativeOperation {
     pub fn reverse(&self) -> bool {
         self.reverse
     }
+
+    /// Computes this scan with [`associative_scan`] instead of the primitive. The rules of the non-linear kinds trace
+    /// this function and differentiate the resulting program.
+    fn decompose<
+        V: Value<Type = ArrayType, Domain: Context + Zero<V>>
+            + Add
+            + Broadcast
+            + Concatenate
+            + LogAddExp
+            + Maximum
+            + Minimum
+            + Mul
+            + Or
+            + Pad
+            + Slice,
+    >(
+        &self,
+        input: &V,
+    ) -> Result<V, ProgramError> {
+        let combine_fn: fn(&V, &V) -> Result<V, ProgramError> = match self.kind {
+            CumulativeKind::Sum => |left, right| left.add(right),
+            CumulativeKind::Product => |left, right| left.mul(right),
+            CumulativeKind::LogSumExp => |left, right| left.log_add_exp(right),
+            CumulativeKind::Max => |left, right| left.maximum(right),
+            CumulativeKind::Min => |left, right| left.minimum(right),
+        };
+
+        // Attribute the decomposition to the differentiation rule using provenance scopes. Its manipulation primitives
+        // do not preserve rank-specific layouts, so an identity broadcast restores the input layout and makes the
+        // outputs have the cumulative primitive's type. Backends lower that broadcast as a layout constraint (e.g.,
+        // XLA's `LayoutConstraint`).
+        let input_type = input.r#type().into_owned();
+        let domain = input.domain();
+        domain.invoke_with_provenance_scope(ProvenanceScope::new("ryft"), || {
+            domain.invoke_with_provenance_scope(ProvenanceScope::new("differentiation"), || {
+                let output = associative_scan(input, self.axis, self.reverse, &combine_fn)?;
+                match input_type.layout() {
+                    Some(_) => output.broadcast(input_type.clone(), &(0..input_type.rank()).collect::<Vec<_>>()),
+                    None => Ok(output),
+                }
+            })
+        })
+    }
 }
 
 impl Display for CumulativeOperation {
@@ -341,9 +387,9 @@ impl_differentiable_operation! {
             // A cumulative sum is linear in its input, so its tangent is the same prefix sum of the input tangent.
             // Every other kind is non-linear, so its rule differentiates through the associative-scan decomposition
             // with the kind's own combining operator, and every primitive that construction stages contributes its
-            // own forward mode rule. The array IR universe reaches this rule through the default projected
-            // fall-through of `MemberDifferentiableOperation`, because the operation is shape-preserving and its
-            // input never needs the replication that a broadcasting elementwise member does.
+            // own forward mode rule. The array IR universe reaches this rule through its projection for sums and for
+            // structural zero tangents. Its `MemberDifferentiableOperation` rule differentiates the decomposition of
+            // the other kinds in that universe, because a projection has no driver for programs.
             check_count!("input", inputs, 1, ProgramError);
             let (axis, kind, reverse) = (operation.axis, operation.kind, operation.reverse);
             let primal_input = inputs[0].primal();
@@ -355,87 +401,18 @@ impl_differentiable_operation! {
                 return Ok(vec![DifferentiationDual::new(primal, tangent)?]);
             };
 
-            #[allow(clippy::type_complexity)]
-            let combine_fn: fn(
-                &Tracer<TracingContext<C::Constant, C::Operation>>,
-                &Tracer<TracingContext<C::Constant, C::Operation>>,
-            ) -> Result<Tracer<TracingContext<C::Constant, C::Operation>>, ProgramError> = match kind {
-                CumulativeKind::Sum => {
-                    let primal = primal_input.cumulative(axis, kind, reverse)?;
-                    let tangent = tangent_input.cumulative(axis, kind, reverse)?;
-                    return Ok(vec![DifferentiationDual::new(primal, MaybeZero::Value(tangent))?]);
-                }
-                CumulativeKind::Product => |left, right| left.mul(right),
-                CumulativeKind::LogSumExp => |left, right| left.log_add_exp(right),
-                CumulativeKind::Max => |left, right| left.maximum(right),
-                CumulativeKind::Min => |left, right| left.minimum(right),
-            };
-
-            // Only non-linear kinds with a live tangent reach this decomposition. Each staged primitive contributes
-            // its own JVP through the instruction-scoped driver; the shortcuts above avoid unnecessary tracing. The
-            // primal output of a non-linear kind comes from the decomposition, which reassociates combinations and can
-            // change the last bits of floating-point results. It interleaves its halves by zero-padding and adding
-            // them. That addition turns a `-0.0` result into `+0.0`, so under differentiation the primal output of
-            // an extremum scan over signed zeros can differ from the undifferentiated one in the sign of a zero.
-            // Similarly, the decomposition combines log-sum-exp prefixes with the unguarded elementwise `log_add_exp`,
-            // so a complex prefix that combines two arguments with negative-infinite real components is NaN there,
-            // while the primitive returns the other argument, and its first complex prefix is the raw first input,
-            // while the primitive wraps it onto the principal branch.
-
-            // Attribute the decomposition to this differentiation rule using provenance scopes. Its manipulation
-            // primitives do not preserve rank-specific layouts, so an identity broadcast restores the input layout
-            // and makes the outputs have the cumulative primitive's type. Backends lower that broadcast as a layout
-            // constraint (e.g., XLA's `LayoutConstraint`).
-            let input_type = primal_input.r#type().into_owned();
-            let (_, decomposition) = TracingContext::<C::Constant, C::Operation>::trace::<_, ArrayType, _>(
-                |value: Tracer<TracingContext<C::Constant, C::Operation>>| {
-                    let domain = value.domain();
-                    domain.invoke_with_provenance_scope(ProvenanceScope::new("ryft"), || {
-                        domain.invoke_with_provenance_scope(ProvenanceScope::new("differentiation"), || {
-                            let output = associative_scan(&value, axis, reverse, &combine_fn)?;
-                            match input_type.layout() {
-                                Some(_) => output.broadcast(
-                                    input_type.clone(),
-                                    &(0..input_type.rank()).collect::<Vec<_>>(),
-                                ),
-                                None => Ok(output),
-                            }
-                        })
-                    })
-                },
-                input_type.clone(),
-            )?;
-
-            // A shared context can replay the fused program and obtain both primal and tangent in one pass.
-            if std::ptr::eq(context.primal(), context.tangent()) {
-                let fused = driver.jvp_program(decomposition.entry_region_ref(), &[0])?;
-                let mut outputs = fused.interpret_in_context(
-                    context.primal(),
-                    vec![primal_input.clone(), tangent_input.clone()],
-                )?;
-                check_count!("output", outputs, 2, ProgramError);
-                let output_tangent = outputs.remove(1);
-                return Ok(vec![DifferentiationDual::new(outputs.remove(0), MaybeZero::Value(output_tangent))?]);
+            if kind == CumulativeKind::Sum {
+                let primal = primal_input.cumulative(axis, kind, reverse)?;
+                let tangent = tangent_input.cumulative(axis, kind, reverse)?;
+                return Ok(vec![DifferentiationDual::new(primal, MaybeZero::Value(tangent))?]);
             }
 
-            // Separate contexts replay the primal first, then transfer its saved residuals into the tangent context.
-            // Linearizing through the driver preserves the active differentiation rules and policy.
-            let linearization = driver.linearize_program(decomposition.entry_region_ref(), &[0], Some(&[]))?;
-            let mut primal_outputs =
-                linearization.primal().interpret_in_context(context.primal(), vec![primal_input.clone()])?;
-            check_count!("output", primal_outputs, 1 + linearization.residual_count(), ProgramError);
-            let residuals = primal_outputs.split_off(1);
-            let mut tangent_inputs = vec![tangent_input.clone()];
-            tangent_inputs.extend(
-                residuals.into_iter().map(|value| context.primal_to_tangent(value)).collect::<Result<Vec<_>, _>>()?,
-            );
-            let mut tangent_outputs =
-                linearization.tangent().interpret_in_context(context.tangent(), tangent_inputs)?;
-            check_count!("output", tangent_outputs, usize::from(linearization.tangent_output_slots()[0]), ProgramError);
-            Ok(vec![match tangent_outputs.pop() {
-                Some(tangent) => DifferentiationDual::new(primal_outputs.remove(0), MaybeZero::Value(tangent))?,
-                None => DifferentiationDual::new_with_zero_tangent(primal_outputs.remove(0))?,
-            }])
+            let (_, decomposition) = TracingContext::<C::Constant, C::Operation>::trace::<_, ArrayType, _>(
+                |input: Tracer<TracingContext<C::Constant, C::Operation>>| operation.decompose(&input),
+                primal_input.r#type().into_owned(),
+            )?;
+
+            jvp_decomposition(context, driver, decomposition.entry_region_ref(), primal_input, tangent_input)
         }
     },
     transpose<V, O>
@@ -475,6 +452,56 @@ impl_differentiable_operation! {
             accumulators[0].accumulate(context, contribution)
         }
     },
+}
+
+impl<C: ContextProjection<ArrayType, Type = ArrayIrType>> MemberDifferentiableOperation<C> for CumulativeOperation
+where
+    C::Operation: OperationProjection<
+            ArrayType,
+            Projected: DifferentiableOperation<ProjectedContext<C, ArrayType>>
+                           + From<AddOperation<ArrayType>>
+                           + From<MulOperation<ArrayType>>
+                           + From<OrOperation<ArrayType>>
+                           + From<MaxOperation<ArrayType>>
+                           + From<MinOperation<ArrayType>>
+                           + From<LogAddExpOperation<ArrayType>>
+                           + From<CumulativeOperation>
+                           + From<BroadcastOperation>
+                           + From<ConcatenateOperation<ArrayType>>
+                           + From<PadOperation<ArrayType>>
+                           + From<ParallelVaryOperation>
+                           + From<SliceOperation>
+                           + From<ZeroOperation<ArrayType>>,
+        >,
+    TracingContext<C::Constant, C::Operation>:
+        StagingContext<Type = ArrayIrType, Constant = C::Constant, Operation = C::Operation>,
+{
+    fn jvp_in_parent<D: DifferentiationDriver<C>, P: DifferentiationPolicy<C>>(
+        &self,
+        context: &DifferentiationContext<C, P>,
+        driver: &D,
+        inputs: &[DifferentiationDual<C::Value>],
+    ) -> Result<Vec<DifferentiationDual<C::Value>>, DifferentiationError> {
+        check_count!("input", inputs, 1, ProgramError);
+        let primal_input = inputs[0].primal();
+        let tangent_input = match inputs[0].tangent() {
+            MaybeZero::Value(tangent_input) if self.kind != CumulativeKind::Sum => tangent_input,
+            _ => {
+                let operation: <C::Operation as OperationProjection<ArrayType>>::Projected = self.clone().into();
+                return context.jvp_projected_operation(&operation, inputs);
+            }
+        };
+
+        let (_, decomposition) = TracingContext::<C::Constant, C::Operation>::trace::<_, ArrayIrType, Tracer<_>>(
+            |input: Tracer<TracingContext<C::Constant, C::Operation>>| {
+                let input = ValueProjection::<ArrayType>::into_projected(input)?;
+                Ok(ValueProjection::<ArrayType>::from_projected(self.decompose(&input)?))
+            },
+            primal_input.r#type().into_owned(),
+        )?;
+
+        jvp_decomposition(context, driver, decomposition.entry_region_ref(), primal_input, tangent_input)
+    }
 }
 
 /// Value-level cumulative capability that accumulates the elements of an array along one axis based on a chosen
@@ -1205,6 +1232,60 @@ fn scan_interleave<V: Value<Type = ArrayType, Domain: Zero<V>> + Add + Or + Conc
         .collect()
 }
 
+/// Differentiates the traced [`CumulativeOperation::decompose`] of a non-linear scan and replays the result in
+/// `context`. The plain array family and the array IR share this function.
+///
+/// Each staged primitive contributes its own JVP through the instruction-scoped driver. The primal output of a
+/// non-linear kind comes from the decomposition, which reassociates combinations and can change the last bits of
+/// floating-point results. It interleaves its halves by zero-padding and adding them. That addition turns a `-0.0`
+/// result into `+0.0`, so under differentiation the primal output of an extremum scan over signed zeros can differ from
+/// the undifferentiated one in the sign of a zero. Similarly, the decomposition combines log-sum-exp prefixes with the
+/// unguarded elementwise `log_add_exp`, so a complex prefix that combines two arguments with negative-infinite real
+/// components is NaN there, while the primitive returns the other argument, and its first complex prefix is the raw
+/// first input, while the primitive wraps it onto the principal branch.
+///
+/// # Parameters
+///
+///   - `context`: Differentiation context that computes the primal and tangent outputs.
+///   - `driver`: Instruction-scoped driver that differentiates `decomposition`.
+///   - `decomposition`: Program that computes the scan of its one input.
+///   - `primal_input`: Primal input of the scan.
+///   - `tangent_input`: Live tangent of `primal_input`.
+fn jvp_decomposition<C: Context<Type: DifferentiableType>, D: DifferentiationDriver<C>, P: DifferentiationPolicy<C>>(
+    context: &DifferentiationContext<C, P>,
+    driver: &D,
+    decomposition: RegionRef<'_, C::Constant, C::Operation>,
+    primal_input: &C::Value,
+    tangent_input: &C::Value,
+) -> Result<Vec<DifferentiationDual<C::Value>>, DifferentiationError> {
+    // A shared context can replay the fused program and obtain both primal and tangent in one pass.
+    if std::ptr::eq(context.primal(), context.tangent()) {
+        let fused = driver.jvp_program(decomposition, &[0])?;
+        let mut outputs =
+            fused.interpret_in_context(context.primal(), vec![primal_input.clone(), tangent_input.clone()])?;
+        check_count!("output", outputs, 2, ProgramError);
+        let output_tangent = outputs.remove(1);
+        return Ok(vec![DifferentiationDual::new(outputs.remove(0), MaybeZero::Value(output_tangent))?]);
+    }
+
+    // Separate contexts replay the primal first, then transfer its saved residuals into the tangent context.
+    // Linearizing through the driver preserves the active differentiation rules and policy.
+    let linearization = driver.linearize_program(decomposition, &[0], Some(&[]))?;
+    let mut primal_outputs =
+        linearization.primal().interpret_in_context(context.primal(), vec![primal_input.clone()])?;
+    check_count!("output", primal_outputs, 1 + linearization.residual_count(), ProgramError);
+    let residuals = primal_outputs.split_off(1);
+    let mut tangent_inputs = vec![tangent_input.clone()];
+    tangent_inputs
+        .extend(residuals.into_iter().map(|value| context.primal_to_tangent(value)).collect::<Result<Vec<_>, _>>()?);
+    let mut tangent_outputs = linearization.tangent().interpret_in_context(context.tangent(), tangent_inputs)?;
+    check_count!("output", tangent_outputs, usize::from(linearization.tangent_output_slots()[0]), ProgramError);
+    Ok(vec![match tangent_outputs.pop() {
+        Some(tangent) => DifferentiationDual::new(primal_outputs.remove(0), MaybeZero::Value(tangent))?,
+        None => DifferentiationDual::new_with_zero_tangent(primal_outputs.remove(0))?,
+    }])
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -1215,15 +1296,13 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::arrays::{
-        ArrayOperation, DimensionBounds, DimensionVariable, Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, Shape,
-        Sharding, StridedLayout, f4e2m1fn, f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e8m0fnu,
+        ArrayIrOperation, ArrayIrValue, ArrayOperation, DimensionBounds, DimensionVariable, Layout, LogicalMesh,
+        Memory, MeshAxis, MeshAxisType, Shape, Sharding, StridedLayout, f4e2m1fn, f8e4m3fn, f8e4m3fnuz, f8e5m2,
+        f8e8m0fnu,
     };
     use crate::batching::batch;
     use crate::contexts::{EagerContext, StagingContext};
-    use crate::differentiation::{
-        DifferentiableOperation, DifferentiationContext, DifferentiationError, TransposableOperation,
-        TranspositionContext, differentiate_at,
-    };
+    use crate::differentiation::{TransposableOperation, TranspositionContext, differentiate_at};
     use crate::macros::{
         check_gradient, check_operation_batching, check_operation_differentiation, check_operation_partial_evaluation,
         check_operation_transposition, check_operation_type_inference,
@@ -1845,6 +1924,73 @@ mod tests {
                     let (_, static_cotangents) = pullback(&r#static);
                     assert_eq!(dynamic_types, vec![dynamic_type.clone()], "{kind}");
                     assert_eq!(dynamic_cotangents, static_cotangents, "{kind}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_cumulative_differentiation_array_ir() {
+        // Returns the outputs of the derivative programs of `$cumulative` in one operation family: the primal output,
+        // the JVP, the JVP of the JVP, the linearized tangent and the pullback.
+        macro_rules! derivatives {
+            ($value:ty, $operation:ty, $cumulative:expr, $input_type:expr) => {{
+                let mut builder = ProgramBuilder::<$value, $operation>::new();
+                let input = builder.add_input($input_type);
+                let operation = ArrayOperation::from($cumulative);
+                let outputs = builder.add_instruction(operation, vec![], vec![input], None).unwrap().to_vec();
+                let program = builder
+                    .build::<Vec<$value>, Vec<$value>>(outputs, vec![Placeholder], vec![Placeholder])
+                    .unwrap();
+
+                let array = |elements: [f64; 6]| Array::matrix(2, 3, elements.to_vec()).unwrap();
+                let interpret = |program: &Program<$value, $operation, Vec<$value>, Vec<$value>>,
+                                 inputs: Vec<Array>| {
+                    let inputs = inputs.into_iter().map(ValueProjection::<ArrayType>::from_projected).collect();
+                    let outputs = program.interpret(inputs).unwrap().into_iter();
+                    outputs
+                        .map(|output| ValueProjection::<ArrayType>::into_projected(output).unwrap())
+                        .collect::<Vec<_>>()
+                };
+
+                // The elements tie within the first row and with the running extremum of the second one.
+                let primal = array([1.0, 1.0, 3.0, 2.0, -1.0, 2.0]);
+                let [tangent, second_tangent, cotangent] =
+                    [[1.0, 3.0, -2.0, 0.5, 2.0, 1.0], [2.0, -1.0, 1.0, 3.0, 0.5, 1.0], [1.0, 2.0, 4.0, 3.0, -1.0, 0.5]]
+                        .map(array);
+
+                let jvp = program.jvp().unwrap();
+                let second_jvp = jvp.jvp().unwrap();
+                let linearization = program.linearize().unwrap();
+                let mut primal_outputs = interpret(linearization.primal(), vec![primal.clone()]);
+                let residuals = primal_outputs.split_off(1);
+                let pullback = linearization.tangent().transpose_with_respect_to(&[0], &[]).unwrap();
+                vec![
+                    primal_outputs,
+                    interpret(&jvp, vec![primal.clone(), tangent.clone()]),
+                    interpret(&second_jvp, vec![primal, tangent.clone(), second_tangent.clone(), second_tangent]),
+                    interpret(linearization.tangent(), [vec![tangent], residuals.clone()].concat()),
+                    interpret(&pullback, [vec![cotangent], residuals].concat()),
+                ]
+            }};
+        }
+
+        let batch = DimensionVariable::new("batch", DimensionBounds::new(0, Some(5)).unwrap());
+        let dynamic_shape = Shape::new(vec![Dimension::Dynamic(batch), Dimension::Static(3)]);
+        for input_type in [ArrayType::new_static(DataType::F64, [2, 3]), ArrayType::new(DataType::F64, dynamic_shape)] {
+            for kind in [CumulativeKind::Product, CumulativeKind::LogSumExp, CumulativeKind::Max, CumulativeKind::Min] {
+                for reverse in [false, true] {
+                    let operation = CumulativeOperation::new(1, kind).with_reverse(reverse);
+                    assert_eq!(
+                        derivatives!(
+                            ArrayIrValue<Array>,
+                            ArrayIrOperation<Array>,
+                            operation.clone(),
+                            input_type.clone().into()
+                        ),
+                        derivatives!(Array, ArrayOperation<Array>, operation, input_type.clone()),
+                        "{kind}, reverse={reverse}, {input_type}",
+                    );
                 }
             }
         }

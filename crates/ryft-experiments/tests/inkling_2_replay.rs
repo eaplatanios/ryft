@@ -10,8 +10,8 @@ use ryft_core::{
 use ryft_models::{DecoderInputs, Inkling2Cache, Inkling2Configuration, Inkling2Decoder, scoring};
 use ryft_optimizers::Optimizable;
 use ryft_sequences::{
-    Conversation, HuggingFaceTokenizer, Inkling2Renderer, Message, Projection, RenderedConversation, Renderer,
-    ResponseTokens, Role, SpecialTokenEncoding, TokenId, Tokenizer,
+    Conversation, HuggingFaceTokenizer, InklingRenderer, InklingTemplate, Message, Projection, RenderedConversation,
+    Renderer, ResponseTokens, Role, SpecialTokenEncoding, TokenId, Tokenizer,
 };
 
 /// Definition of a `tokenizer.json` with one token for each character of the rollout, the merged token `ll` and the
@@ -204,7 +204,8 @@ fn test_inkling_2_sampled_token_rollout() {
     let configuration = configuration(36, 34);
     let decoder = Inkling2Decoder::random(&configuration, 7).unwrap();
     let model = configuration.bind(&decoder).unwrap();
-    let renderer = Inkling2Renderer::new(HuggingFaceTokenizer::from_json(TOKENIZER).unwrap()).unwrap();
+    let renderer =
+        InklingRenderer::new(HuggingFaceTokenizer::from_json(TOKENIZER).unwrap(), InklingTemplate::V2).unwrap();
     let encode = |text: &str| renderer.tokenizer().encode(text, SpecialTokenEncoding::Parse).unwrap();
 
     // The policy keeps one cache for the episode. Each prompt extends the tokens that the policy has read, so the cache

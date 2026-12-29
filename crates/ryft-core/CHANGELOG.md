@@ -81,6 +81,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   at the global and block scales. Combining both divisors could change the packed elements at a midpoint.
 - `ScaledDotOperation` now accounts for the placement of block scales even when only a scale carries a mesh.
 
+### Fixed
+
+- Cumulative products, maxima, minima, and logarithmic sums of exponentials now have derivatives in programs over
+  `ArrayIrType`, which include all programs of `ryft-xla` and the bodies of kernels. Differentiating them returned an
+  error before.
+- Programs over `ArrayIrType` can now differentiate slices that keep every dynamically sized axis whole.
+
 ## [0.0.4] - 2026-12-21
 
 ### Added
