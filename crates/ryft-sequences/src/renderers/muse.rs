@@ -1303,8 +1303,6 @@ impl Invocation {
     }
 }
 
-// TODO(eaplatanios): Review this module.
-
 /// Delimiter or field expected next in one Muse invocation.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 enum InvocationState {
@@ -1352,7 +1350,6 @@ fn escape(text: &str) -> Cow<'_, str> {
     if !text.contains('<') {
         return Cow::Borrowed(text);
     }
-
     Cow::Owned(text.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>"))
 }
 
@@ -1362,7 +1359,6 @@ fn escape_header(text: &str) -> Cow<'_, str> {
     if !header.contains(['\r', '\n']) {
         return header;
     }
-
     Cow::Owned(header.replace(['\r', '\n'], " "))
 }
 
@@ -1372,7 +1368,6 @@ fn escape_attribute(text: &str) -> Cow<'_, str> {
     if !header.contains(['&', '"', '\'', '<', '>']) {
         return header;
     }
-
     Cow::Owned(
         header
             .replace('&', "&amp;")
@@ -1388,7 +1383,6 @@ fn unescape_attribute(text: String) -> String {
     if !text.contains('&') {
         return text;
     }
-
     text.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&#39;", "'")
