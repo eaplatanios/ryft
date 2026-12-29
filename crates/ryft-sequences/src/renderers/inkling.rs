@@ -14,8 +14,22 @@ use crate::renderers::responses::{
 use crate::renderers::{Renderer, RendererError, impl_render_methods, require_special_token};
 use crate::{TokenId, Tokenizer};
 
-/// Maximum number of tokens that an Inkling 2 conversation can contain.
-pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
+/// Chat template of an Inkling checkpoint.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum InklingTemplate {
+    /// Inkling 2 Mini and Small share the same chat template.
+    V2,
+}
+
+impl InklingTemplate {
+    /// Returns the maximum context length of the template in tokens.
+    #[inline]
+    pub fn maximum_sequence_length(self) -> usize {
+        match self {
+            Self::V2 => 1_048_576,
+        }
+    }
+}
 
 /// [`Renderer`] for the [Inkling 2 chat template].
 ///
@@ -89,26 +103,29 @@ pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
 /// token. The model emits the leading `<|message_model|>`, but the parser also accepts blocks without it. Each block
 /// becomes one part of the message, in order. `<|content_thinking|>` blocks become reasoning, `<|content_text|>`,
 /// `<|content_tool_error|>`, and `<|content_invoke_tool_text|>` blocks become text, and `<|content_invoke_tool_json|>`
-/// blocks become tool calls. The parser ignores author names. See [`Inkling2ResponseFormat`] for the tool call format.
+/// blocks become tool calls. The parser ignores author names. See [`InklingResponseFormat`] for the tool call format.
 ///
 /// [Inkling 2 chat template]: https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/main/chat_template.jinja
 #[derive(Clone, Debug)]
-pub struct Inkling2Renderer<T: Tokenizer> {
+pub struct InklingRenderer<T: Tokenizer> {
     /// Tokenizer of the model.
     tokenizer: T,
 
+    /// Chat template of the checkpoint.
+    template: InklingTemplate,
+
     /// Identifiers of the special tokens of the format.
-    special_tokens: Inkling2SpecialTokens,
+    special_tokens: InklingSpecialTokens,
 }
 
-impl<T: Tokenizer> Inkling2Renderer<T> {
-    /// Creates an [`Inkling2Renderer`] that uses `tokenizer`, which must have all the special tokens of the format.
+impl<T: Tokenizer> InklingRenderer<T> {
+    /// Creates an [`InklingRenderer`] that uses `tokenizer` and `template`.
     ///
     /// # Errors
     ///
     /// Returns [`RendererError::MissingSpecialToken`] if a required token is missing or is an ordinary token.
-    pub fn new(tokenizer: T) -> Result<Self, RendererError> {
-        let special_tokens = Inkling2SpecialTokens {
+    pub fn new(tokenizer: T, template: InklingTemplate) -> Result<Self, RendererError> {
+        let special_tokens = InklingSpecialTokens {
             message_user: require_special_token(&tokenizer, "<|message_user|>")?,
             message_model: require_special_token(&tokenizer, "<|message_model|>")?,
             message_system: require_special_token(&tokenizer, "<|message_system|>")?,
@@ -122,13 +139,20 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
             content_model_end_sampling: require_special_token(&tokenizer, "<|content_model_end_sampling|>")?,
             image_placeholder: require_special_token(&tokenizer, "<|unused_200054|>")?,
         };
-        Ok(Self { tokenizer, special_tokens })
+
+        Ok(Self { tokenizer, template, special_tokens })
     }
 
     /// Returns the tokenizer of this renderer.
     #[inline]
     pub fn tokenizer(&self) -> &T {
         &self.tokenizer
+    }
+
+    /// Returns the chat template of this renderer.
+    #[inline]
+    pub fn template(&self) -> InklingTemplate {
+        self.template
     }
 
     /// Appends the blocks of `conversation` to `rendering`. The format has no generation prefix, so a prompt only
@@ -523,10 +547,10 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
     }
 }
 
-impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
+impl<T: Tokenizer> Renderer for InklingRenderer<T> {
     #[inline]
     fn maximum_sequence_length(&self) -> usize {
-        MAXIMUM_SEQUENCE_LENGTH
+        self.template.maximum_sequence_length()
     }
 
     impl_render_methods!();
@@ -539,7 +563,7 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
     #[inline]
     fn response_parser(&self, prompt: &RenderedConversation) -> Result<ResponseParser<'_>, RendererError> {
         let continued_tokens = prompt.continued_tokens(self.stop_tokens());
-        ResponseParser::new(&self.tokenizer, Inkling2ResponseFormat::default(), continued_tokens)
+        ResponseParser::new(&self.tokenizer, InklingResponseFormat::default(), continued_tokens)
     }
 }
 
@@ -550,24 +574,24 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
 /// `args`, in either order. Within `args`, repeated keys follow [`JsonValue::parse`]. Arguments stream as they arrive.
 /// The parser validates the envelope and confirms the [name](ToolCallDelta::Name) at the end of the block.
 #[derive(Clone, Debug)]
-pub struct Inkling2ResponseFormat {
+pub struct InklingResponseFormat {
     /// Part of the block that comes next.
-    state: Inkling2ResponseState,
+    state: InklingResponseState,
 }
 
-impl Default for Inkling2ResponseFormat {
+impl Default for InklingResponseFormat {
     #[inline]
     fn default() -> Self {
-        Self { state: Inkling2ResponseState::Header(None) }
+        Self { state: InklingResponseState::Header(None) }
     }
 }
 
-impl ResponseFormat for Inkling2ResponseFormat {
+impl ResponseFormat for InklingResponseFormat {
     #[inline]
     fn markers(&self) -> &[&str] {
         // While reading a JSON string, emit marker prefixes as ordinary text. After each quote the reader determines
         // whether the string ended and the block delimiters apply again.
-        if let Inkling2ResponseState::Call(call) = &self.state
+        if let InklingResponseState::Call(call) = &self.state
             && call.in_text_string()
         {
             return &["\""];
@@ -591,20 +615,20 @@ impl ResponseFormat for Inkling2ResponseFormat {
         writer: &mut ResponseWriter,
     ) -> Result<(), RendererError> {
         match (&mut self.state, piece) {
-            (Inkling2ResponseState::Call(call), ResponsePiece::Marker("\"")) if call.in_text_string() => {
+            (InklingResponseState::Call(call), ResponsePiece::Marker("\"")) if call.in_text_string() => {
                 call.push("\"", writer)
             }
             (_, ResponsePiece::Marker("<|content_model_end_sampling|>")) => {
                 self.finish(range.start, writer)?;
                 writer.end_response();
             }
-            (Inkling2ResponseState::Header(None), ResponsePiece::Marker("<|message_model|>")) => {
-                self.state = Inkling2ResponseState::Header(Some(range.start));
+            (InklingResponseState::Header(None), ResponsePiece::Marker("<|message_model|>")) => {
+                self.state = InklingResponseState::Header(Some(range.start));
             }
-            (Inkling2ResponseState::Header(Some(_)), ResponsePiece::Text(_)) => {
+            (InklingResponseState::Header(Some(_)), ResponsePiece::Text(_)) => {
                 // A parsed message has no author name.
             }
-            (Inkling2ResponseState::Header(start), piece) => {
+            (InklingResponseState::Header(start), piece) => {
                 let kind = match piece {
                     ResponsePiece::Marker("<|content_thinking|>") => ResponsePartKind::Reasoning,
                     ResponsePiece::Marker(
@@ -621,29 +645,29 @@ impl ResponseFormat for Inkling2ResponseFormat {
                 writer.start_part(kind, start.unwrap_or(range.start));
 
                 self.state = if kind == ResponsePartKind::ToolCall {
-                    Inkling2ResponseState::Call(Box::new(Inkling2ToolCall::new(
+                    InklingResponseState::Call(Box::new(InklingToolCall::new(
                         writer.bytes().end,
                         writer.is_text_input(),
                     )))
                 } else {
-                    Inkling2ResponseState::Payload
+                    InklingResponseState::Payload
                 };
             }
-            (Inkling2ResponseState::Payload, ResponsePiece::Text(text)) => writer.push_text(text),
-            (Inkling2ResponseState::Call(call), ResponsePiece::Text(text)) => call.push(text, writer),
+            (InklingResponseState::Payload, ResponsePiece::Text(text)) => writer.push_text(text),
+            (InklingResponseState::Call(call), ResponsePiece::Text(text)) => call.push(text, writer),
             (
-                state @ (Inkling2ResponseState::Payload | Inkling2ResponseState::Call(_)),
+                state @ (InklingResponseState::Payload | InklingResponseState::Call(_)),
                 ResponsePiece::Marker("<|end_message|>"),
             ) => {
-                if let Inkling2ResponseState::Call(call) = state {
+                if let InklingResponseState::Call(call) = state {
                     call.finish(writer)?;
                 }
 
                 writer.end_part(range.end);
 
-                self.state = Inkling2ResponseState::Header(None);
+                self.state = InklingResponseState::Header(None);
             }
-            (Inkling2ResponseState::Payload | Inkling2ResponseState::Call(_), ResponsePiece::Marker(_)) => {
+            (InklingResponseState::Payload | InklingResponseState::Call(_), ResponsePiece::Marker(_)) => {
                 return Err(RendererError::MalformedResponse {
                     message: format!("unexpected control token at position {}", range.start),
                 });
@@ -655,17 +679,17 @@ impl ResponseFormat for Inkling2ResponseFormat {
 
     fn finish(&mut self, _position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
         match &mut self.state {
-            Inkling2ResponseState::Header(None) => Ok(()),
-            Inkling2ResponseState::Header(Some(start)) => Err(RendererError::MalformedResponse {
+            InklingResponseState::Header(None) => Ok(()),
+            InklingResponseState::Header(Some(start)) => Err(RendererError::MalformedResponse {
                 message: format!("the block at position {start} ends before its content token"),
             }),
-            Inkling2ResponseState::Call(call) if writer.is_interrupted() => {
+            InklingResponseState::Call(call) if writer.is_interrupted() => {
                 if let Some((name, bytes)) = call.envelope.name.take() {
                     writer.interrupt_tool_call(name, bytes);
                 }
                 Ok(())
             }
-            Inkling2ResponseState::Payload | Inkling2ResponseState::Call(_) => {
+            InklingResponseState::Payload | InklingResponseState::Call(_) => {
                 let start = writer.part_start();
                 Err(RendererError::MalformedResponse {
                     message: format!("the block at position {start} ends without `<|end_message|>`"),
@@ -677,7 +701,7 @@ impl ResponseFormat for Inkling2ResponseFormat {
 
 /// Identifiers of the special tokens of the Inkling 2 format.
 #[derive(Copy, Clone, Debug)]
-struct Inkling2SpecialTokens {
+struct InklingSpecialTokens {
     /// Role token of user messages, `<|message_user|>`.
     message_user: TokenId,
 
@@ -715,9 +739,9 @@ struct Inkling2SpecialTokens {
     image_placeholder: TokenId,
 }
 
-/// State of an [`Inkling2ResponseFormat`].
+/// State of an [`InklingResponseFormat`].
 #[derive(Clone, Debug)]
-enum Inkling2ResponseState {
+enum InklingResponseState {
     /// Before the content token of a block, with the position of its `<|message_model|>` if it has one.
     Header(Option<usize>),
 
@@ -725,28 +749,28 @@ enum Inkling2ResponseState {
     Payload,
 
     /// JSON tool call before `<|end_message|>`.
-    Call(Box<Inkling2ToolCall>),
+    Call(Box<InklingToolCall>),
 }
 
 /// Reads a tool call incrementally. Only the block delimiter confirms a call or reports its malformed payload.
 #[derive(Clone, Debug)]
-struct Inkling2ToolCall {
+struct InklingToolCall {
     /// Incremental reader or the first syntax error, awaiting the block delimiter.
     reader: Result<JsonReader, JsonError>,
 
     /// Fields observed by the reader.
-    envelope: Inkling2Envelope,
+    envelope: InklingEnvelope,
 
     /// The text parser can encounter the spelling of a control token in an ordinary string.
     text_input: bool,
 }
 
-impl Inkling2ToolCall {
+impl InklingToolCall {
     /// Starts the payload at decoded byte `start`.
     fn new(start: usize, text_input: bool) -> Self {
         Self {
             reader: Ok(JsonReader::new(true)),
-            envelope: Inkling2Envelope { start, ..Inkling2Envelope::default() },
+            envelope: InklingEnvelope { start, ..InklingEnvelope::default() },
             text_input,
         }
     }
@@ -796,7 +820,7 @@ impl Inkling2ToolCall {
 
 /// The fields of the outer object. Only values inside `args` contribute argument deltas.
 #[derive(Clone, Debug, Default)]
-struct Inkling2Envelope {
+struct InklingEnvelope {
     /// First byte of the document in the response.
     start: usize,
 
@@ -822,7 +846,7 @@ struct Inkling2Envelope {
     extra_field: bool,
 }
 
-impl Inkling2Envelope {
+impl InklingEnvelope {
     /// Converts document-relative spans to response positions while keeping nested keys inside their values.
     fn push(&mut self, delta: ValueDelta, bytes: Range<usize>, writer: &mut ResponseWriter) {
         let source = self.start + bytes.start..self.start + bytes.end;
@@ -916,42 +940,52 @@ mod tests {
         r#"{"name":"f","args":[],"\u0061rgs":{"x":1}}"#,
     ];
 
-    /// Returns an [`Inkling2Renderer`] that uses a [`TestTokenizer`] with [`SPECIAL_TOKENS`].
-    fn renderer() -> CheckedRenderer<Inkling2Renderer<TestTokenizer>> {
-        CheckedRenderer(Inkling2Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS)).unwrap())
+    /// Returns an [`InklingRenderer`] that uses a [`TestTokenizer`] with [`SPECIAL_TOKENS`].
+    fn renderer() -> CheckedRenderer<InklingRenderer<TestTokenizer>> {
+        CheckedRenderer(InklingRenderer::new(TestTokenizer::new(&SPECIAL_TOKENS), InklingTemplate::V2).unwrap())
     }
 
     /// Loads the tokenizer for the Inkling 2 Mini release parity tests.
-    fn release_renderer() -> CheckedRenderer<Inkling2Renderer<HuggingFaceTokenizer>> {
+    fn release_renderer() -> CheckedRenderer<InklingRenderer<HuggingFaceTokenizer>> {
         let directory = var("RYFT_INKLING_2_RELEASE_DIRECTORY").unwrap();
         let tokenizer = HuggingFaceTokenizer::from_file(Path::new(&directory).join("tokenizer.json")).unwrap();
-        CheckedRenderer(Inkling2Renderer::new(tokenizer).unwrap())
+        CheckedRenderer(InklingRenderer::new(tokenizer, InklingTemplate::V2).unwrap())
     }
 
     #[test]
-    fn test_inkling_2_renderer_new() {
-        Inkling2Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS)).unwrap();
+    fn test_inkling_template_maximum_sequence_length() {
+        assert_eq!(InklingTemplate::V2.maximum_sequence_length(), 1_048_576);
+    }
+
+    #[test]
+    fn test_inkling_renderer_new() {
+        InklingRenderer::new(TestTokenizer::new(&SPECIAL_TOKENS), InklingTemplate::V2).unwrap();
 
         let special_tokens =
             SPECIAL_TOKENS.iter().copied().filter(|token| *token != "<|content_xml|>").collect::<Vec<_>>();
         assert!(matches!(
-            Inkling2Renderer::new(TestTokenizer::new(&special_tokens)),
+            InklingRenderer::new(TestTokenizer::new(&special_tokens), InklingTemplate::V2),
             Err(RendererError::MissingSpecialToken { token }) if token == "<|content_xml|>",
         ));
     }
 
     #[test]
-    fn test_inkling_2_renderer_tokenizer() {
+    fn test_inkling_renderer_tokenizer() {
         assert_eq!(renderer().tokenizer().vocabulary_size(), 270);
     }
 
     #[test]
-    fn test_inkling_2_renderer_maximum_sequence_length() {
-        assert_eq!(renderer().maximum_sequence_length(), 1_048_576);
+    fn test_inkling_renderer_template() {
+        assert_eq!(renderer().template(), InklingTemplate::V2);
     }
 
     #[test]
-    fn test_inkling_2_renderer_render() {
+    fn test_inkling_renderer_maximum_sequence_length() {
+        assert_eq!(renderer().maximum_sequence_length(), InklingTemplate::V2.maximum_sequence_length());
+    }
+
+    #[test]
+    fn test_inkling_renderer_render() {
         let conversation = Conversation::new(vec![
             Message::text(Role::System, "Be brief."),
             Message::text(Role::User, "Hi"),
@@ -975,7 +1009,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_thinking_effort() {
+    fn test_inkling_renderer_render_thinking_effort() {
         // Without messages, or with system messages only, the effort block ends the conversation.
         assert_eq!(
             renderer().render(&Conversation::default()),
@@ -1036,7 +1070,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_tools() {
+    fn test_inkling_renderer_render_tools() {
         let parameters = object(vec![
             ("type", JsonValue::String("object".to_string())),
             ("properties", object(vec![("city", object(vec![("type", JsonValue::String("string".to_string()))]))])),
@@ -1090,7 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_tool_defaults() {
+    fn test_inkling_renderer_render_tool_defaults() {
         // The template replaces every false-valued schema with an empty object, even the Boolean schema `false`.
         let conversation = Conversation::default()
             .with_tool(Tool::new("f").with_type("").with_parameters(JsonValue::Null))
@@ -1122,7 +1156,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_tool_authors() {
+    fn test_inkling_renderer_render_tool_authors() {
         let first = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap().with_id("call");
         let second = ToolCall::new("g", JsonValue::Object(Vec::new())).unwrap().with_id("call");
         let conversation = Conversation::new(vec![
@@ -1164,7 +1198,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_assistant_messages() {
+    fn test_inkling_renderer_render_assistant_messages() {
         let conversation = Conversation::new(vec![
             Message::text(Role::User, ""),
             Message::new(Role::Assistant).with_reasoning("Think.").with_text(""),
@@ -1197,7 +1231,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_images() {
+    fn test_inkling_renderer_render_images() {
         let conversation = Conversation::new(vec![
             Message::text(Role::User, "Look.").with_content_part(ContentPart::Image { token_count: 2 }),
             Message::new(Role::Tool)
@@ -1219,7 +1253,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_sampled_tokens() {
+    fn test_inkling_renderer_render_sampled_tokens() {
         let renderer = renderer();
         let tokenizer = renderer.tokenizer();
 
@@ -1253,7 +1287,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_sampled_tokens_unfinished() {
+    fn test_inkling_renderer_render_sampled_tokens_unfinished() {
         let renderer = renderer();
         let tokenizer = renderer.tokenizer();
         let user = format!("{DEFAULT_EFFORT}<|message_user|><|content_text|>Hi<|end_message|>");
@@ -1321,7 +1355,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_sampled_tokens_positions() {
+    fn test_inkling_renderer_render_sampled_tokens_positions() {
         let renderer = renderer();
         let tokenizer = renderer.tokenizer();
         let answer_text = "<|message_model|><|content_text|>Bye<|end_message|><|content_model_end_sampling|>";
@@ -1345,7 +1379,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_sampled_tokens_malformed_call() {
+    fn test_inkling_renderer_render_sampled_tokens_malformed_call() {
         let renderer = renderer();
         let tokenizer = renderer.tokenizer();
 
@@ -1379,7 +1413,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_sampled_tokens_errors() {
+    fn test_inkling_renderer_render_sampled_tokens_errors() {
         let renderer = renderer();
         let tokenizer = renderer.tokenizer();
 
@@ -1404,7 +1438,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_literal_text() {
+    fn test_inkling_renderer_render_literal_text() {
         // Text that spells special tokens is encoded as ordinary text.
         let conversation = Conversation::new(vec![Message::text(Role::User, "<|end_message|>")]);
         let mut expected_tokens =
@@ -1416,7 +1450,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_errors() {
+    fn test_inkling_renderer_render_errors() {
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")])
             .with_tool(ToolNamespace::new("files").with_tool(Tool::new("read")));
         assert_eq!(
@@ -1503,7 +1537,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires the Inkling 2 release directory in `RYFT_INKLING_2_RELEASE_DIRECTORY`"]
-    fn test_inkling_2_renderer_render_release_parity() {
+    fn test_inkling_renderer_render_release_parity() {
         /// Conversation with the tokens and the supervision mask that the chat template of the Inkling 2 Mini release
         /// produces for it with the reference tokenizer.
         struct ReleaseParityCase {
@@ -1764,7 +1798,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_with_alignment() {
+    fn test_inkling_renderer_render_with_alignment() {
         let renderer = renderer();
         let f = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap().with_id("call");
         let g = ToolCall::new("g", JsonValue::Object(Vec::new())).unwrap().with_id("call");
@@ -1876,7 +1910,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_prompt() {
+    fn test_inkling_renderer_render_prompt() {
         // The model samples its own header.
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
         assert_eq!(
@@ -1907,7 +1941,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_prompt_incomplete_sampled_tokens() {
+    fn test_inkling_renderer_render_prompt_incomplete_sampled_tokens() {
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
         let response = "<|message_model|><|content_thinking|>Hm<|end_message|>\
@@ -1916,7 +1950,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_prompt_incomplete_message() {
+    fn test_inkling_renderer_render_prompt_incomplete_message() {
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
         let assistant = Message::new(Role::Assistant);
@@ -1959,7 +1993,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires the Inkling 2 release directory in `RYFT_INKLING_2_RELEASE_DIRECTORY`"]
-    fn test_inkling_2_renderer_render_prompt_sampled_tokens_release_parity() {
+    fn test_inkling_renderer_render_prompt_sampled_tokens_release_parity() {
         let renderer = release_renderer();
         let tokenizer = renderer.tokenizer();
 
@@ -1986,7 +2020,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_prompt_with_alignment() {
+    fn test_inkling_renderer_render_prompt_with_alignment() {
         // The format has no generation prefix, so a valid prompt has the same tokens and labels as the conversation.
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
@@ -2011,13 +2045,13 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_stop_tokens() {
+    fn test_inkling_renderer_stop_tokens() {
         let renderer = renderer();
         assert_eq!(renderer.stop_tokens(), &[renderer.tokenizer().token_id("<|content_model_end_sampling|>").unwrap()]);
     }
 
     #[test]
-    fn test_inkling_2_renderer_parse() {
+    fn test_inkling_renderer_parse() {
         let renderer = renderer();
 
         // An assistant message with sorted argument names survives rendering and parsing.
@@ -2052,7 +2086,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_parse_tool_call_depth() {
+    fn test_inkling_renderer_parse_tool_call_depth() {
         // The envelope adds one level of nesting to an argument object at the JSON depth limit.
         let arguments = JsonValue::parse(&format!(r#"{{"x":{}0{}}}"#, "[".repeat(127), "]".repeat(127))).unwrap();
         let message = Message::new(Role::Assistant).with_tool_call(ToolCall::new("f", arguments).unwrap());
@@ -2062,7 +2096,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_parse_repeated_fields() {
+    fn test_inkling_renderer_parse_repeated_fields() {
         let renderer = renderer();
         for payload in REPEATED_TOOL_CALL_FIELDS {
             let response = format!("<|content_invoke_tool_json|>{payload}<|end_message|>");
@@ -2076,7 +2110,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_parse_lenient_blocks() {
+    fn test_inkling_renderer_parse_lenient_blocks() {
         // Blocks may omit `<|message_model|>`, author names are ignored, and tool errors and text tool calls are text.
         assert_eq!(
             renderer().parse(&tokens(
@@ -2094,7 +2128,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_parse_errors() {
+    fn test_inkling_renderer_parse_errors() {
         let renderer = renderer();
 
         // The stop token ends the entire response.
@@ -2173,7 +2207,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_parse_with_regions() {
+    fn test_inkling_renderer_parse_with_regions() {
         let call = ToolCall::new("f", object(vec![("x", JsonValue::Integer(1))])).unwrap();
         let message = Message::new(Role::Assistant).with_reasoning("Hm.").with_text("Hi").with_tool_call(call.clone());
         assert_parsed_regions(&renderer(), &message);
@@ -2197,7 +2231,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_response_format() {
+    fn test_inkling_response_format() {
         let call = ToolCall::new("q", object(vec![("é", JsonValue::Integer(1))])).unwrap();
         let message = Message::new(Role::Assistant)
             .with_reasoning("é q")
@@ -2206,7 +2240,7 @@ mod tests {
             .with_text("");
         assert_streamed(
             renderer().tokenizer(),
-            Inkling2ResponseFormat::default(),
+            InklingResponseFormat::default(),
             "<|content_thinking|>é q<|end_message|>\
             <|message_model|>q<|content_invoke_tool_json|>{\"args\":{\"é\":1},\"name\":\"q\"}<|end_message|>\
             <|message_model|><|content_text|>qé<|end_message|><|content_tool_error|><|end_message|>\
@@ -2221,8 +2255,8 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_response_format_arguments() {
-        let mut parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
+    fn test_inkling_response_format_arguments() {
+        let mut parser = ResponseTextParser::new(InklingResponseFormat::default());
         assert_eq!(
             parser.process(r#"<|content_invoke_tool_json|>{"name":"f","args":{"x":"Hi"#).unwrap(),
             [
@@ -2264,10 +2298,10 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_response_format_repeated_fields() {
+    fn test_inkling_response_format_repeated_fields() {
         for payload in REPEATED_TOOL_CALL_FIELDS {
             let mut annotations = None;
-            let parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
+            let parser = ResponseTextParser::new(InklingResponseFormat::default());
             let mut stream = parser.with_argument_annotations(&mut annotations);
             assert_eq!(
                 stream.process("<|content_invoke_tool_json|>").unwrap(),
@@ -2293,7 +2327,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_response_format_repeated_argument_keys() {
+    fn test_inkling_response_format_repeated_argument_keys() {
         let arguments = r#"{ "data": [ {"name":"a","name":"\u0041"} ], "args": 0, "args": -1.20e2 }"#;
         let call = ToolCall::new("g", JsonValue::parse(r#"{"data":[{"name":"A"}],"args":-120.0}"#).unwrap()).unwrap();
         let message = Message::new(Role::Assistant).with_tool_call(call);
@@ -2303,7 +2337,7 @@ mod tests {
             format!(r#"<|content_invoke_tool_json|>{{"name":"g","args": {arguments} }}"#),
         ] {
             let mut annotations = None;
-            let parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
+            let parser = ResponseTextParser::new(InklingResponseFormat::default());
             let mut stream = parser.with_argument_annotations(&mut annotations);
             let mut deltas = stream.process(&response).unwrap();
             deltas.extend(stream.finish("<|end_message|><|content_model_end_sampling|>").unwrap());
@@ -2320,11 +2354,11 @@ mod tests {
 
     #[allow(clippy::single_range_in_vec_init)]
     #[test]
-    fn test_inkling_2_response_format_name_origin() {
+    fn test_inkling_response_format_name_origin() {
         let payload = r#"<|content_invoke_tool_json|>{"name":"a\u0062","args":{}}"#;
         let start = payload.find(r#"a\u0062"#).unwrap();
         let mut origins = None;
-        let parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
+        let parser = ResponseTextParser::new(InklingResponseFormat::default());
         let mut stream = parser.with_alignment(&mut origins);
         assert_eq!(stream.process(payload).unwrap(), [ResponseDelta::PartStart(ResponsePartKind::ToolCall)]);
         let deltas = stream.finish("<|end_message|>").unwrap();
@@ -2333,8 +2367,8 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_response_format_interrupted() {
-        let parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
+    fn test_inkling_response_format_interrupted() {
+        let parser = ResponseTextParser::new(InklingResponseFormat::default());
         let deltas = parser.finish(r#"<|content_invoke_tool_json|>{"args":{},"name":"foo"#).unwrap();
         assert_eq!(
             deltas,
@@ -2347,7 +2381,7 @@ mod tests {
 
         // Without a closing delimiter, only the first name and the original argument preview are available.
         let mut annotations = None;
-        let parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
+        let parser = ResponseTextParser::new(InklingResponseFormat::default());
         let mut stream = parser.with_argument_annotations(&mut annotations);
         let mut deltas = stream.process(r#"<|content_invoke_tool_json|>{"name":"first","args":{"x":1},"#).unwrap();
         deltas.extend(stream.finish(r#""args":{"y":2},"name":"second"}"#).unwrap());

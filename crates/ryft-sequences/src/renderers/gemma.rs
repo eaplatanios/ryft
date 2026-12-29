@@ -18,33 +18,33 @@ use crate::{Annotations, TokenId, Tokenizer, Tokens};
 /// String delimiter in tool declarations, calls and results.
 const QUOTE: &str = "<|\"|>";
 
-/// Instruction-tuned [Gemma 4 template](https://huggingface.co/collections/google/gemma-4) that a [`Gemma4Renderer`]
+/// Instruction-tuned [Gemma 4 template](https://huggingface.co/collections/google/gemma-4) that a [`GemmaRenderer`]
 /// implements. The templates differ in the generation prompt, in whether they accept audio and in their context length.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Gemma4Template {
+pub enum GemmaTemplate {
     /// E2B, which accepts audio and adds no thought channel to the generation prompt.
-    E2B,
+    V4E2B,
 
     /// E4B, which accepts audio and adds no thought channel to the generation prompt.
-    E4B,
+    V4E4B,
 
     /// 12B Unified, which accepts audio.
-    Unified12B,
+    V4_12BUnified,
 
     /// 26B-A4B, which rejects audio.
-    Moe26BA4B,
+    V4_26BA4B,
 
     /// 31B, which rejects audio.
-    Dense31B,
+    V4_31B,
 }
 
-impl Gemma4Template {
+impl GemmaTemplate {
     /// Returns the maximum context length of the template in tokens.
     #[inline]
     pub fn maximum_sequence_length(self) -> usize {
         match self {
-            Self::E2B | Self::E4B => 131_072,
-            Self::Unified12B | Self::Moe26BA4B | Self::Dense31B => 262_144,
+            Self::V4E2B | Self::V4E4B => 131_072,
+            Self::V4_12BUnified | Self::V4_26BA4B | Self::V4_31B => 262_144,
         }
     }
 }
@@ -59,8 +59,8 @@ impl Gemma4Template {
 ///
 /// The generation prompt supplies the model header except after tool calls, where it appends nothing or opens only
 /// the thought channel if the calls have results and thinking is enabled. This rule also applies when the assistant
-/// supplied text alongside calls and the template closed the turn after that text. [`Gemma4Template::E2B`] and
-/// [`Gemma4Template::E4B`] omit the empty thought channel that the larger models append to the header when
+/// supplied text alongside calls and the template closed the turn after that text. [`GemmaTemplate::V4E2B`] and
+/// [`GemmaTemplate::V4E4B`] omit the empty thought channel that the larger models append to the header when
 /// thinking is disabled.
 ///
 /// Thinking is disabled by default. Set [`ReasoningEffort::Named`] to `enabled` to insert the thinking instruction
@@ -146,32 +146,32 @@ impl Gemma4Template {
 ///
 /// [chat template]: https://huggingface.co/google/gemma-4-31B-it/blob/68abe48010cb/chat_template.jinja
 #[derive(Clone, Debug)]
-pub struct Gemma4Renderer<T: Tokenizer> {
+pub struct GemmaRenderer<T: Tokenizer> {
     /// Tokenizer for the instruction-tuned checkpoint.
     tokenizer: T,
 
-    /// Template that this renderer is using.
-    template: Gemma4Template,
+    /// Chat template of the checkpoint.
+    template: GemmaTemplate,
 
     /// Whether the reasoning of tool calls before the last user message is rendered.
     preserve_reasoning: bool,
 
     /// Identifiers of the special tokens of the format.
-    special_tokens: Gemma4SpecialTokens,
+    special_tokens: GemmaSpecialTokens,
 
     /// End of sequence, end of turn and start of tool response, in generation configuration order.
     stop_tokens: [TokenId; 3],
 }
 
-impl<T: Tokenizer> Gemma4Renderer<T> {
-    /// Creates a [`Gemma4Renderer`] without preserved reasoning for the instruction-tuned release `template` that uses
+impl<T: Tokenizer> GemmaRenderer<T> {
+    /// Creates a [`GemmaRenderer`] without preserved reasoning for the instruction-tuned release `template` that uses
     /// `tokenizer`, which must have all the special tokens of the format.
     ///
     /// # Errors
     ///
     /// Returns [`RendererError::MissingSpecialToken`] if the tokenizer lacks a required special token.
-    pub fn new(tokenizer: T, template: Gemma4Template) -> Result<Self, RendererError> {
-        let special_tokens = Gemma4SpecialTokens {
+    pub fn new(tokenizer: T, template: GemmaTemplate) -> Result<Self, RendererError> {
+        let special_tokens = GemmaSpecialTokens {
             sequence_start: require_special_token(&tokenizer, "<bos>")?,
             sequence_end: require_special_token(&tokenizer, "<eos>")?,
             turn_start: require_special_token(&tokenizer, "<|turn>")?,
@@ -213,9 +213,9 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
         &self.tokenizer
     }
 
-    /// Returns the template whose conversation format this renderer implements.
+    /// Returns the chat template of this renderer.
     #[inline]
-    pub fn template(&self) -> Gemma4Template {
+    pub fn template(&self) -> GemmaTemplate {
         self.template
     }
 
@@ -637,7 +637,7 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
             rendering.push_tokens(&[special_tokens.turn_start])?;
             rendering.push_text("model\n", None);
 
-            if !thinking && !matches!(self.template, Gemma4Template::E2B | Gemma4Template::E4B) {
+            if !thinking && !matches!(self.template, GemmaTemplate::V4E2B | GemmaTemplate::V4E4B) {
                 rendering.push_tokens(&[special_tokens.channel_start])?;
                 rendering.push_text("thought\n", None);
                 rendering.push_tokens(&[special_tokens.channel_end])?;
@@ -716,7 +716,7 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                     });
                 }
                 ContentPart::Audio { token_count } => {
-                    if matches!(self.template, Gemma4Template::Dense31B | Gemma4Template::Moe26BA4B) {
+                    if matches!(self.template, GemmaTemplate::V4_26BA4B | GemmaTemplate::V4_31B) {
                         return Err(RendererError::InvalidConversation {
                             message: "the Gemma 4 31B and 26B-A4B models do not accept audio".to_string(),
                         });
@@ -939,7 +939,7 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
     }
 }
 
-impl<T: Tokenizer> Renderer for Gemma4Renderer<T> {
+impl<T: Tokenizer> Renderer for GemmaRenderer<T> {
     #[inline]
     fn maximum_sequence_length(&self) -> usize {
         self.template.maximum_sequence_length()
@@ -956,7 +956,7 @@ impl<T: Tokenizer> Renderer for Gemma4Renderer<T> {
         // Without a prompt, only a lone channel end identifies a response starting inside a thought.
         let in_thought = !tokens.starts_with(&[self.special_tokens.channel_start])
             && tokens.contains(&self.special_tokens.channel_end);
-        ResponseParser::new(&self.tokenizer, Gemma4ResponseFormat::new(in_thought), &[])?.parse(tokens)
+        ResponseParser::new(&self.tokenizer, GemmaResponseFormat::new(in_thought), &[])?.parse(tokens)
     }
 
     fn response_parser(&self, prompt: &RenderedConversation) -> Result<ResponseParser<'_>, RendererError> {
@@ -964,7 +964,7 @@ impl<T: Tokenizer> Renderer for Gemma4Renderer<T> {
         let continued_tokens = prompt.continued_tokens(&self.stop_tokens);
         let prefix = &prompt.tokens()[..prompt.tokens().len() - continued_tokens.len()];
         let last_marker = prefix.iter().rev().find(|&&token| self.tokenizer.is_special_token(token));
-        let format = Gemma4ResponseFormat::new(last_marker == Some(&self.special_tokens.channel_start));
+        let format = GemmaResponseFormat::new(last_marker == Some(&self.special_tokens.channel_start));
         ResponseParser::new(&self.tokenizer, format, continued_tokens)
     }
 }
@@ -972,7 +972,7 @@ impl<T: Tokenizer> Renderer for Gemma4Renderer<T> {
 /// A lexical piece of the Gemma 4 tool grammar. A consumer can distinguish a constructor such as `Inner{x:1}` from an
 /// object by inspecting the word before the opening brace.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Gemma4ToolCallPiece<'o> {
+pub enum GemmaToolCallPiece<'o> {
     /// The initial `call:`.
     Prefix,
 
@@ -1000,12 +1000,12 @@ pub enum Gemma4ToolCallPiece<'o> {
 
 /// Reads one Gemma 4 tool call, leaving the interpretation of argument values to the caller.
 ///
-/// Use [`Gemma4ResponseFormat`] for ordinary calls. A format that allows additional expressions can feed this reader
+/// Use [`GemmaResponseFormat`] for ordinary calls. A format that allows additional expressions can feed this reader
 /// the [pieces](ResponsePiece) between `<|tool_call>` and `<tool_call|>`. Recognize `<|"|>` as a marker, including
 /// inside a string. In text, treat other apparent markers inside a string as literal text. Each callback receives its
 /// original byte range starting at the `c` of `call:`. Only an unconfirmed name or word spans multiple pieces.
 #[derive(Clone, Debug, Default)]
-pub struct Gemma4ToolCall {
+pub struct GemmaToolCall {
     /// Number of bytes consumed, including the prefix and quotes.
     position: usize,
 
@@ -1019,7 +1019,7 @@ pub struct Gemma4ToolCall {
     pending: String,
 }
 
-impl Gemma4ToolCall {
+impl GemmaToolCall {
     /// Creates a reader at the start of `call:`.
     #[inline]
     pub fn new() -> Self {
@@ -1047,7 +1047,7 @@ impl Gemma4ToolCall {
     pub fn push(
         &mut self,
         piece: ResponsePiece<'_>,
-        mut emit: impl FnMut(Gemma4ToolCallPiece<'_>, Range<usize>),
+        mut emit: impl FnMut(GemmaToolCallPiece<'_>, Range<usize>),
     ) -> Result<(), RendererError> {
         const PREFIX: &str = "call:";
 
@@ -1056,7 +1056,7 @@ impl Gemma4ToolCall {
                 self.end_word(&mut emit);
                 self.in_string = !self.in_string;
                 let quote =
-                    if self.in_string { Gemma4ToolCallPiece::StringStart } else { Gemma4ToolCallPiece::StringEnd };
+                    if self.in_string { GemmaToolCallPiece::StringStart } else { GemmaToolCallPiece::StringEnd };
                 emit(quote, self.position..self.position + QUOTE.len());
                 self.position += QUOTE.len();
                 return Ok(());
@@ -1085,7 +1085,7 @@ impl Gemma4ToolCall {
                 return Ok(());
             }
 
-            emit(Gemma4ToolCallPiece::Prefix, 0..PREFIX.len());
+            emit(GemmaToolCallPiece::Prefix, 0..PREFIX.len());
             text = &text[length..];
         }
 
@@ -1098,7 +1098,7 @@ impl Gemma4ToolCall {
                 return Ok(());
             }
 
-            emit(Gemma4ToolCallPiece::Name(&self.pending), PREFIX.len()..self.position);
+            emit(GemmaToolCallPiece::Name(&self.pending), PREFIX.len()..self.position);
             self.pending.clear();
             self.arguments = true;
             text = &text[length..];
@@ -1107,18 +1107,18 @@ impl Gemma4ToolCall {
         while !text.is_empty() {
             let length = match text.as_bytes()[0] {
                 _ if self.in_string => {
-                    emit(Gemma4ToolCallPiece::StringContent(text), self.position..self.position + text.len());
+                    emit(GemmaToolCallPiece::StringContent(text), self.position..self.position + text.len());
                     text.len()
                 }
                 byte @ (b'{' | b'}' | b'[' | b']' | b':' | b',') => {
                     self.end_word(&mut emit);
-                    emit(Gemma4ToolCallPiece::Delimiter(char::from(byte)), self.position..self.position + 1);
+                    emit(GemmaToolCallPiece::Delimiter(char::from(byte)), self.position..self.position + 1);
                     1
                 }
                 b' ' | b'\n' | b'\r' | b'\t' => {
                     self.end_word(&mut emit);
                     let length = text.len() - text.trim_start_matches([' ', '\n', '\r', '\t']).len();
-                    emit(Gemma4ToolCallPiece::Whitespace(&text[..length]), self.position..self.position + length);
+                    emit(GemmaToolCallPiece::Whitespace(&text[..length]), self.position..self.position + length);
                     length
                 }
                 _ => {
@@ -1140,7 +1140,7 @@ impl Gemma4ToolCall {
     /// # Errors
     ///
     /// Returns [`RendererError::MalformedResponse`] if the call has no opening brace or ends inside a string.
-    pub fn finish(&mut self, mut emit: impl FnMut(Gemma4ToolCallPiece<'_>, Range<usize>)) -> Result<(), RendererError> {
+    pub fn finish(&mut self, mut emit: impl FnMut(GemmaToolCallPiece<'_>, Range<usize>)) -> Result<(), RendererError> {
         if !self.arguments {
             return Err(RendererError::MalformedResponse {
                 message: "the tool call ends before its arguments".to_string(),
@@ -1157,10 +1157,10 @@ impl Gemma4ToolCall {
     }
 
     /// A delimiter or the end of the call establishes the exact spelling of an unquoted word.
-    fn end_word(&mut self, emit: &mut impl FnMut(Gemma4ToolCallPiece<'_>, Range<usize>)) {
+    fn end_word(&mut self, emit: &mut impl FnMut(GemmaToolCallPiece<'_>, Range<usize>)) {
         if !self.pending.is_empty() {
             let start = self.position - self.pending.len();
-            emit(Gemma4ToolCallPiece::Word(&self.pending), start..self.position);
+            emit(GemmaToolCallPiece::Word(&self.pending), start..self.position);
             self.pending.clear();
         }
     }
@@ -1172,28 +1172,25 @@ impl Gemma4ToolCall {
 /// already have opened. Text and tool calls follow in any order. A call is `<|tool_call>call:{name}{{arguments}}` up to
 /// `<tool_call|>`, where the arguments are an object with unquoted keys and `<|"|>` around each string.
 #[derive(Clone, Debug, Default)]
-pub struct Gemma4ResponseFormat {
+pub struct GemmaResponseFormat {
     /// Part of the response that comes next.
-    state: Gemma4ResponseState,
+    state: GemmaResponseState,
 }
 
-impl Gemma4ResponseFormat {
-    /// Creates a [`Gemma4ResponseFormat`]. `in_thought` is whether the generation prefix of the prompt opens the
+impl GemmaResponseFormat {
+    /// Creates a [`GemmaResponseFormat`]. `in_thought` is whether the generation prefix of the prompt opens the
     /// thought channel, which it does after tool results if thinking is enabled.
     #[inline]
     pub fn new(in_thought: bool) -> Self {
-        let state = if in_thought {
-            Gemma4ResponseState::Thought { pending_newline: None }
-        } else {
-            Gemma4ResponseState::Start
-        };
+        let state =
+            if in_thought { GemmaResponseState::Thought { pending_newline: None } } else { GemmaResponseState::Start };
         Self { state }
     }
 }
 
-impl ResponseFormat for Gemma4ResponseFormat {
+impl ResponseFormat for GemmaResponseFormat {
     fn markers(&self) -> &[&str] {
-        if let Gemma4ResponseState::Call(call) = &self.state
+        if let GemmaResponseState::Call(call) = &self.state
             && call.syntax.in_string()
         {
             return &[QUOTE];
@@ -1212,13 +1209,13 @@ impl ResponseFormat for Gemma4ResponseFormat {
                 self.finish(range.start, writer)?;
                 writer.end_response();
             }
-            (Gemma4ResponseState::Start, ResponsePiece::Marker("<|channel>")) => {
-                self.state = Gemma4ResponseState::ChannelName { length: 0 }
+            (GemmaResponseState::Start, ResponsePiece::Marker("<|channel>")) => {
+                self.state = GemmaResponseState::ChannelName { length: 0 }
             }
-            (Gemma4ResponseState::ChannelName { length }, ResponsePiece::Text(text)) => {
+            (GemmaResponseState::ChannelName { length }, ResponsePiece::Text(text)) => {
                 let expected = &"thought\n"[*length..];
                 if let Some(thought) = text.strip_prefix(expected) {
-                    self.state = Gemma4ResponseState::Thought { pending_newline: None };
+                    self.state = GemmaResponseState::Thought { pending_newline: None };
                     if !thought.is_empty() {
                         return self.process(ResponsePiece::Text(thought), range, writer);
                     }
@@ -1231,7 +1228,7 @@ impl ResponseFormat for Gemma4ResponseFormat {
                     });
                 }
             }
-            (Gemma4ResponseState::Thought { pending_newline }, ResponsePiece::Text(text)) => {
+            (GemmaResponseState::Thought { pending_newline }, ResponsePiece::Text(text)) => {
                 // The channel can only be at the start of the response. An empty one is not a part.
                 if writer.open_part().is_none() {
                     writer.start_part(ResponsePartKind::Reasoning, 0);
@@ -1249,33 +1246,33 @@ impl ResponseFormat for Gemma4ResponseFormat {
                 *pending_newline = (thought.len() < text.len()).then_some(end);
                 writer.push_text_from(thought, start..end);
             }
-            (Gemma4ResponseState::Thought { .. }, ResponsePiece::Marker("<channel|>")) => {
+            (GemmaResponseState::Thought { .. }, ResponsePiece::Marker("<channel|>")) => {
                 writer.end_part(range.end);
-                self.state = Gemma4ResponseState::Content;
+                self.state = GemmaResponseState::Content;
             }
-            (Gemma4ResponseState::Start | Gemma4ResponseState::Content, ResponsePiece::Text(text)) => {
+            (GemmaResponseState::Start | GemmaResponseState::Content, ResponsePiece::Text(text)) => {
                 if writer.open_part().is_none() {
                     writer.start_part(ResponsePartKind::Text, range.start);
                 }
                 writer.push_text(text);
-                self.state = Gemma4ResponseState::Content;
+                self.state = GemmaResponseState::Content;
             }
-            (Gemma4ResponseState::Start | Gemma4ResponseState::Content, ResponsePiece::Marker("<|tool_call>")) => {
+            (GemmaResponseState::Start | GemmaResponseState::Content, ResponsePiece::Marker("<|tool_call>")) => {
                 writer.end_part(range.start);
                 writer.start_part(ResponsePartKind::ToolCall, range.start);
-                self.state = Gemma4ResponseState::Call(Box::new(Gemma4Call::new(writer.bytes().end)));
+                self.state = GemmaResponseState::Call(Box::new(GemmaCall::new(writer.bytes().end)));
             }
-            (Gemma4ResponseState::Call(call), ResponsePiece::Text(_)) if !writer.is_partial_marker() => {
+            (GemmaResponseState::Call(call), ResponsePiece::Text(_)) if !writer.is_partial_marker() => {
                 call.push(piece, writer)?
             }
-            (Gemma4ResponseState::Call(_), ResponsePiece::Text(_)) => {}
-            (Gemma4ResponseState::Call(call), ResponsePiece::Marker(QUOTE)) if call.syntax.arguments => {
+            (GemmaResponseState::Call(_), ResponsePiece::Text(_)) => {}
+            (GemmaResponseState::Call(call), ResponsePiece::Marker(QUOTE)) if call.syntax.arguments => {
                 call.push(piece, writer)?
             }
-            (Gemma4ResponseState::Call(call), ResponsePiece::Marker("<tool_call|>")) if call.syntax.arguments => {
+            (GemmaResponseState::Call(call), ResponsePiece::Marker("<tool_call|>")) if call.syntax.arguments => {
                 call.finish(writer)?;
                 writer.end_part(range.end);
-                self.state = Gemma4ResponseState::Content;
+                self.state = GemmaResponseState::Content;
             }
             (_, ResponsePiece::Marker(_)) => {
                 return Err(RendererError::MalformedResponse {
@@ -1289,10 +1286,10 @@ impl ResponseFormat for Gemma4ResponseFormat {
 
     fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
         match &mut self.state {
-            Gemma4ResponseState::Start | Gemma4ResponseState::Content => writer.end_part(position),
-            Gemma4ResponseState::ChannelName { .. } | Gemma4ResponseState::Thought { .. } => {
+            GemmaResponseState::Start | GemmaResponseState::Content => writer.end_part(position),
+            GemmaResponseState::ChannelName { .. } | GemmaResponseState::Thought { .. } => {
                 // Without `<channel|>`, the last newline belongs to the reasoning.
-                if let Gemma4ResponseState::Thought { pending_newline: Some(start) } = self.state {
+                if let GemmaResponseState::Thought { pending_newline: Some(start) } = self.state {
                     writer.push_text_from("\n", start..start + 1);
                 }
 
@@ -1300,7 +1297,7 @@ impl ResponseFormat for Gemma4ResponseFormat {
                     message: "the thought channel at position 0 ends without `<channel|>`".to_string(),
                 });
             }
-            Gemma4ResponseState::Call(call)
+            GemmaResponseState::Call(call)
                 if writer.is_interrupted() && !call.syntax.arguments && !call.syntax.pending().is_empty() =>
             {
                 let end = call.start + call.syntax.position;
@@ -1308,7 +1305,7 @@ impl ResponseFormat for Gemma4ResponseFormat {
                 let source = end - name.len()..end;
                 writer.interrupt_tool_call(name, source);
             }
-            Gemma4ResponseState::Call(_) => {
+            GemmaResponseState::Call(_) => {
                 let start = writer.part_start();
                 return Err(RendererError::MalformedResponse {
                     message: format!("the tool call at position {start} ends without `<tool_call|>`"),
@@ -1346,7 +1343,7 @@ enum TurnState {
 
 /// Identifiers of the special tokens of the Gemma 4 format.
 #[derive(Copy, Clone, Debug)]
-struct Gemma4SpecialTokens {
+struct GemmaSpecialTokens {
     /// Start of sequence, `<bos>`.
     sequence_start: TokenId,
 
@@ -1411,9 +1408,9 @@ struct Gemma4SpecialTokens {
     audio_end: TokenId,
 }
 
-/// State of a [`Gemma4ResponseFormat`].
+/// State of a [`GemmaResponseFormat`].
 #[derive(Clone, Debug, Default)]
-enum Gemma4ResponseState {
+enum GemmaResponseState {
     /// Start of the response, where a thought channel can open.
     #[default]
     Start,
@@ -1434,17 +1431,17 @@ enum Gemma4ResponseState {
     Content,
 
     /// Call after its opening marker.
-    Call(Box<Gemma4Call>),
+    Call(Box<GemmaCall>),
 }
 
 /// The native lexical reader and the JSON argument grammar used by the renderer.
 #[derive(Clone, Debug)]
-struct Gemma4Call {
+struct GemmaCall {
     /// Reader for the name, separators and quote markers.
-    syntax: Gemma4ToolCall,
+    syntax: GemmaToolCall,
 
     /// Standard argument object, without native expression extensions.
-    arguments: Gemma4Arguments,
+    arguments: GemmaArguments,
 
     /// First byte of `call:` in the response.
     start: usize,
@@ -1453,10 +1450,10 @@ struct Gemma4Call {
     arguments_start: usize,
 }
 
-impl Gemma4Call {
+impl GemmaCall {
     /// Starts a tool call at byte position `start`, immediately after its opening marker.
     fn new(start: usize) -> Self {
-        Self { syntax: Gemma4ToolCall::new(), arguments: Gemma4Arguments::new(), start, arguments_start: start }
+        Self { syntax: GemmaToolCall::new(), arguments: GemmaArguments::new(), start, arguments_start: start }
     }
 
     /// Emits the function name at the opening brace and streams the argument object thereafter.
@@ -1487,8 +1484,8 @@ impl Gemma4Call {
                 }
                 let source = self.start + bytes.start..self.start + bytes.end;
                 match piece {
-                    Gemma4ToolCallPiece::Prefix => {}
-                    Gemma4ToolCallPiece::Name(name) => {
+                    GemmaToolCallPiece::Prefix => {}
+                    GemmaToolCallPiece::Name(name) => {
                         if validate_name(name).is_err() {
                             result = Err(RendererError::MalformedResponse {
                                 message: format!("invalid function name in the tool call at position {position}"),
@@ -1513,7 +1510,7 @@ impl Gemma4Call {
         let position = writer.part_start();
         self.syntax
             .finish(|piece, _| {
-                if let Gemma4ToolCallPiece::Word(word) = piece {
+                if let GemmaToolCallPiece::Word(word) = piece {
                     self.arguments.pending.push_str(word);
                 }
             })
@@ -1541,7 +1538,7 @@ impl Gemma4Call {
 /// Gemma uses unquoted keys and literal strings. Feed the corresponding JSON syntax to [`JsonReader`] while keeping
 /// each delta's source in the original response. No escaped copy of a string is needed.
 #[derive(Clone, Debug)]
-struct Gemma4Arguments {
+struct GemmaArguments {
     /// The first JSON error is reported when the call closes, after validating native names and quotes.
     reader: Result<JsonReader, JsonError>,
 
@@ -1558,7 +1555,7 @@ struct Gemma4Arguments {
     invalid_key: bool,
 }
 
-impl Gemma4Arguments {
+impl GemmaArguments {
     /// Starts reading the argument object at its opening brace.
     fn new() -> Self {
         Self {
@@ -1573,18 +1570,18 @@ impl Gemma4Arguments {
     /// Processes a lexical piece of the argument object at `source` in the response.
     fn push(
         &mut self,
-        piece: Gemma4ToolCallPiece<'_>,
+        piece: GemmaToolCallPiece<'_>,
         source: Range<usize>,
         writer: &mut ResponseWriter,
     ) -> Result<(), RendererError> {
         match piece {
-            Gemma4ToolCallPiece::Prefix | Gemma4ToolCallPiece::Name(_) => unreachable!(),
-            Gemma4ToolCallPiece::Word(text) | Gemma4ToolCallPiece::Whitespace(text) => self.pending.push_str(text),
-            Gemma4ToolCallPiece::Delimiter(delimiter) => self.delimiter(Some(delimiter), source, writer)?,
-            Gemma4ToolCallPiece::StringStart | Gemma4ToolCallPiece::StringEnd => {
+            GemmaToolCallPiece::Prefix | GemmaToolCallPiece::Name(_) => unreachable!(),
+            GemmaToolCallPiece::Word(text) | GemmaToolCallPiece::Whitespace(text) => self.pending.push_str(text),
+            GemmaToolCallPiece::Delimiter(delimiter) => self.delimiter(Some(delimiter), source, writer)?,
+            GemmaToolCallPiece::StringStart | GemmaToolCallPiece::StringEnd => {
                 self.delimiter(Some('"'), source, writer)?;
             }
-            Gemma4ToolCallPiece::StringContent(_) => unreachable!(),
+            GemmaToolCallPiece::StringContent(_) => unreachable!(),
         }
         Ok(())
     }
@@ -1949,15 +1946,15 @@ mod tests {
     ];
 
     /// Returns a renderer with one token per ordinary byte and separate control tokens.
-    fn renderer(template: Gemma4Template) -> CheckedRenderer<Gemma4Renderer<TestTokenizer>> {
-        CheckedRenderer(Gemma4Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS), template).unwrap())
+    fn renderer(template: GemmaTemplate) -> CheckedRenderer<GemmaRenderer<TestTokenizer>> {
+        CheckedRenderer(GemmaRenderer::new(TestTokenizer::new(&SPECIAL_TOKENS), template).unwrap())
     }
 
     /// Loads the 31B-IT tokenizer shared by the release parity tests.
-    fn release_renderer() -> CheckedRenderer<Gemma4Renderer<HuggingFaceTokenizer>> {
+    fn release_renderer() -> CheckedRenderer<GemmaRenderer<HuggingFaceTokenizer>> {
         let directory = var("RYFT_GEMMA_4_RELEASE_DIRECTORY").unwrap();
         let tokenizer = HuggingFaceTokenizer::from_file(Path::new(&directory).join("tokenizer.json")).unwrap();
-        let renderer = Gemma4Renderer::new(tokenizer, Gemma4Template::Dense31B).unwrap();
+        let renderer = GemmaRenderer::new(tokenizer, GemmaTemplate::V4_31B).unwrap();
         assert_eq!(renderer.stop_tokens(), &[1, 106, 50]);
         CheckedRenderer(renderer)
     }
@@ -2008,28 +2005,28 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_template_maximum_sequence_length() {
-        assert_eq!(Gemma4Template::E2B.maximum_sequence_length(), 131_072);
-        assert_eq!(Gemma4Template::E4B.maximum_sequence_length(), 131_072);
-        assert_eq!(Gemma4Template::Unified12B.maximum_sequence_length(), 262_144);
-        assert_eq!(Gemma4Template::Moe26BA4B.maximum_sequence_length(), 262_144);
-        assert_eq!(Gemma4Template::Dense31B.maximum_sequence_length(), 262_144);
+    fn test_gemma_template_maximum_sequence_length() {
+        assert_eq!(GemmaTemplate::V4E2B.maximum_sequence_length(), 131_072);
+        assert_eq!(GemmaTemplate::V4E4B.maximum_sequence_length(), 131_072);
+        assert_eq!(GemmaTemplate::V4_12BUnified.maximum_sequence_length(), 262_144);
+        assert_eq!(GemmaTemplate::V4_26BA4B.maximum_sequence_length(), 262_144);
+        assert_eq!(GemmaTemplate::V4_31B.maximum_sequence_length(), 262_144);
     }
 
     #[test]
-    fn test_gemma_4_renderer_new() {
-        let renderer = Gemma4Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS), Gemma4Template::E2B).unwrap();
+    fn test_gemma_renderer_new() {
+        let renderer = GemmaRenderer::new(TestTokenizer::new(&SPECIAL_TOKENS), GemmaTemplate::V4E2B).unwrap();
         assert_eq!(renderer.tokenizer().token_id("<audio|>"), Some(276));
 
         assert!(matches!(
-            Gemma4Renderer::new(TestTokenizer::new(&["<bos>"]), Gemma4Template::E2B),
+            GemmaRenderer::new(TestTokenizer::new(&["<bos>"]), GemmaTemplate::V4E2B),
             Err(RendererError::MissingSpecialToken { token }) if token == "<eos>",
         ));
     }
 
     #[test]
-    fn test_gemma_4_renderer_with_preserve_reasoning() {
-        let renderer = CheckedRenderer(renderer(Gemma4Template::E2B).0.with_preserve_reasoning(true));
+    fn test_gemma_renderer_with_preserve_reasoning() {
+        let renderer = CheckedRenderer(renderer(GemmaTemplate::V4E2B).0.with_preserve_reasoning(true));
         let mut history = tool_conversation().messages().to_vec();
         history[3] = Message::new(Role::Assistant).with_reasoning("Answer.").with_text("Done.");
         history.push(Message::text(Role::User, "Tomorrow?"));
@@ -2056,31 +2053,32 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_tokenizer() {
-        assert_eq!(renderer(Gemma4Template::Dense31B).tokenizer().token_id("<bos>"), Some(256));
+    fn test_gemma_renderer_tokenizer() {
+        assert_eq!(renderer(GemmaTemplate::V4_31B).tokenizer().token_id("<bos>"), Some(256));
     }
 
     #[test]
-    fn test_gemma_4_renderer_template() {
-        assert_eq!(renderer(Gemma4Template::Unified12B).template(), Gemma4Template::Unified12B);
+    fn test_gemma_renderer_template() {
+        assert_eq!(renderer(GemmaTemplate::V4_12BUnified).template(), GemmaTemplate::V4_12BUnified);
     }
 
     #[test]
-    fn test_gemma_4_renderer_preserve_reasoning() {
-        let renderer = renderer(Gemma4Template::E2B);
+    fn test_gemma_renderer_preserve_reasoning() {
+        let renderer = renderer(GemmaTemplate::V4E2B);
         assert!(!renderer.preserve_reasoning());
         assert!(renderer.0.with_preserve_reasoning(true).preserve_reasoning());
     }
 
     #[test]
-    fn test_gemma_4_renderer_maximum_sequence_length() {
-        assert_eq!(renderer(Gemma4Template::E4B).maximum_sequence_length(), 131_072);
-        assert_eq!(renderer(Gemma4Template::Dense31B).maximum_sequence_length(), 262_144);
+    fn test_gemma_renderer_maximum_sequence_length() {
+        for template in [GemmaTemplate::V4E4B, GemmaTemplate::V4_31B] {
+            assert_eq!(renderer(template).maximum_sequence_length(), template.maximum_sequence_length());
+        }
     }
 
     #[test]
-    fn test_gemma_4_renderer_render() {
-        let renderer = renderer(Gemma4Template::Unified12B);
+    fn test_gemma_renderer_render() {
+        let renderer = renderer(GemmaTemplate::V4_12BUnified);
         let conversation = Conversation::new(vec![
             Message::text(Role::System, " Be brief. "),
             Message::text(Role::User, " <turn|> "),
@@ -2117,7 +2115,7 @@ mod tests {
 
     #[allow(clippy::single_range_in_vec_init)]
     #[test]
-    fn test_gemma_4_renderer_render_consecutive_assistant_messages() {
+    fn test_gemma_renderer_render_consecutive_assistant_messages() {
         // Consecutive assistant messages continue one turn, which only the last of them ends. Their text is encoded
         // together, so a byte level tokenizer with the merge of `A` and `B` produces a single token for it.
         let added_tokens = (14..)
@@ -2138,7 +2136,7 @@ mod tests {
             },
         });
         let tokenizer = HuggingFaceTokenizer::from_json(&definition.to_string()).unwrap();
-        let renderer = Gemma4Renderer::new(tokenizer, Gemma4Template::Unified12B).unwrap();
+        let renderer = GemmaRenderer::new(tokenizer, GemmaTemplate::V4_12BUnified).unwrap();
         let conversation = Conversation::new(vec![
             Message::text(Role::User, "Hi"),
             Message::text(Role::Assistant, "A"),
@@ -2180,8 +2178,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_tools() {
-        let renderer = renderer(Gemma4Template::Moe26BA4B);
+    fn test_gemma_renderer_render_tools() {
+        let renderer = renderer(GemmaTemplate::V4_26BA4B);
         let conversation = tool_conversation();
         assert_eq!(
             renderer.render(&conversation),
@@ -2254,10 +2252,10 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_tool_schemas() {
+    fn test_gemma_renderer_render_tool_schemas() {
         // The release preserves the trailing space of a one-part list and filters schema keys only in the flattened
         // object. The explicit property maps use all five names that would otherwise be filtered.
-        let renderer = renderer(Gemma4Template::Dense31B);
+        let renderer = renderer(GemmaTemplate::V4_31B);
         let expected = "<bos><|turn>system\nHi <|tool>declaration:f{description:<|\"|><|\"|>,parameters:{properties:{\
                         items:{items:{properties:{required:{type:<|\"|>INTEGER<|\"|>}},type:<|\"|>OBJECT<|\"|>},\
                         type:<|\"|>ARRAY<|\"|>},nullable:{nullable:true,properties:{n:{type:<|\"|>INTEGER<|\"|>}},\
@@ -2272,8 +2270,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_return_schema() {
-        let renderer = renderer(Gemma4Template::Dense31B);
+    fn test_gemma_renderer_render_return_schema() {
+        let renderer = renderer(GemmaTemplate::V4_31B);
         let schema = JsonValue::parse(r#"{"type":"Object","properties":{"x":{"type":"number"}}}"#).unwrap();
         let tool = Tool::new("f").with_return_schema(schema).with_defer_loading(true);
         let conversation = Conversation::default().with_tool(tool);
@@ -2290,8 +2288,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_parallel_tools() {
-        let renderer = renderer(Gemma4Template::E4B);
+    fn test_gemma_renderer_render_parallel_tools() {
+        let renderer = renderer(GemmaTemplate::V4E4B);
         let first = ToolCall::new("weather", JsonValue::Object(Vec::new())).unwrap();
         let second = ToolCall::new("time", JsonValue::Object(Vec::new())).unwrap();
         let calls = Message::new(Role::Assistant)
@@ -2332,8 +2330,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_tool_results() {
-        let renderer = renderer(Gemma4Template::E2B);
+    fn test_gemma_renderer_render_tool_results() {
+        let renderer = renderer(GemmaTemplate::V4E2B);
         let value = JsonValue::parse(r#"{"b":[1.5,"x"],"a":{"c":null}}"#).unwrap();
         let first = ToolResult::new(value).with_call_id("a");
         let second = ToolResult::new(JsonValue::Boolean(true)).with_call_id("b");
@@ -2384,8 +2382,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_part_order() {
-        let renderer = renderer(Gemma4Template::E2B);
+    fn test_gemma_renderer_render_part_order() {
+        let renderer = renderer(GemmaTemplate::V4E2B);
         let first = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap().with_id("f");
         let second = ToolCall::new("g", JsonValue::Object(Vec::new())).unwrap().with_id("g");
         let conversation = Conversation::new(vec![
@@ -2427,8 +2425,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_thought_history() {
-        let renderer = renderer(Gemma4Template::E2B);
+    fn test_gemma_renderer_render_thought_history() {
+        let renderer = renderer(GemmaTemplate::V4E2B);
         let mut history = tool_conversation().messages().to_vec();
         history.push(Message::text(Role::User, "Tomorrow?"));
         let conversation = Conversation::new(history).with_reasoning_effort(ReasoningEffort::Named("enabled".into()));
@@ -2493,8 +2491,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_sampled_tokens() {
-        let renderer = renderer(Gemma4Template::Dense31B);
+    fn test_gemma_renderer_render_sampled_tokens() {
+        let renderer = renderer(GemmaTemplate::V4_31B);
         let tokenizer = renderer.tokenizer();
 
         // The sampled arguments include a space that the renderer would omit.
@@ -2545,8 +2543,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_sampled_tokens_turn_boundaries() {
-        let renderer = renderer(Gemma4Template::Dense31B);
+    fn test_gemma_renderer_render_sampled_tokens_turn_boundaries() {
+        let renderer = renderer(GemmaTemplate::V4_31B);
         let tokenizer = renderer.tokenizer();
 
         // With thinking disabled, the larger models sample after the empty thought channel of the prompt, and the
@@ -2588,8 +2586,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_sampled_tokens_tool_results() {
-        let renderer = renderer(Gemma4Template::E2B);
+    fn test_gemma_renderer_render_sampled_tokens_tool_results() {
+        let renderer = renderer(GemmaTemplate::V4E2B);
         let tokenizer = renderer.tokenizer();
         let user = "<bos><|turn>user\nHi<turn|>\n<|turn>model\n";
         let calls_text = "<|tool_call>call:a{}<tool_call|><|tool_call>call:b{}<tool_call|><|tool_response>";
@@ -2655,8 +2653,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_sampled_tokens_tool_continuations() {
-        let renderer = renderer(Gemma4Template::E2B);
+    fn test_gemma_renderer_render_sampled_tokens_tool_continuations() {
+        let renderer = renderer(GemmaTemplate::V4E2B);
         let tokenizer = renderer.tokenizer();
         let user = "<bos><|turn>user\nHi<turn|>\n<|turn>model\n";
 
@@ -2734,8 +2732,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_sampled_tokens_malformed_call() {
-        let renderer = renderer(Gemma4Template::E2B);
+    fn test_gemma_renderer_render_sampled_tokens_malformed_call() {
+        let renderer = renderer(GemmaTemplate::V4E2B);
         let tokenizer = renderer.tokenizer();
         let user = "<bos><|turn>user\nHi<turn|>\n<|turn>model\n";
 
@@ -2767,8 +2765,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_response_tokens_unfinished() {
-        let renderer = renderer(Gemma4Template::E2B);
+    fn test_gemma_renderer_render_response_tokens_unfinished() {
+        let renderer = renderer(GemmaTemplate::V4E2B);
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")])
             .with_reasoning_effort(ReasoningEffort::Named("enabled".to_string()));
         let base = renderer.render_prompt(&conversation).unwrap();
@@ -2790,8 +2788,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_sampled_tokens_unfinished() {
-        let renderer = renderer(Gemma4Template::E2B);
+    fn test_gemma_renderer_render_sampled_tokens_unfinished() {
+        let renderer = renderer(GemmaTemplate::V4E2B);
         let tokenizer = renderer.tokenizer();
         let user = "<bos><|turn>user\nHi<turn|>\n<|turn>model\n";
 
@@ -2886,8 +2884,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_sampled_tokens_errors() {
-        let renderer = renderer(Gemma4Template::E2B);
+    fn test_gemma_renderer_render_sampled_tokens_errors() {
+        let renderer = renderer(GemmaTemplate::V4E2B);
         let tokenizer = renderer.tokenizer();
         let user = Message::text(Role::User, "Hi");
 
@@ -2937,8 +2935,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_sampled_tokens_ambiguous_results() {
-        let renderer = renderer(Gemma4Template::E2B);
+    fn test_gemma_renderer_render_sampled_tokens_ambiguous_results() {
+        let renderer = renderer(GemmaTemplate::V4E2B);
         let tokenizer = renderer.tokenizer();
 
         // A positional result needs one result per call.
@@ -2979,8 +2977,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_media() {
-        let renderer = renderer(Gemma4Template::E4B);
+    fn test_gemma_renderer_render_media() {
+        let renderer = renderer(GemmaTemplate::V4E4B);
         let message = Message::new(Role::User)
             .with_content_part(ContentPart::Image { token_count: 2 })
             .with_content_part(ContentPart::video(1, [1, 65].map(Duration::from_secs)))
@@ -2999,8 +2997,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_video_frames() {
-        let renderer = renderer(Gemma4Template::Dense31B);
+    fn test_gemma_renderer_render_video_frames() {
+        let renderer = renderer(GemmaTemplate::V4_31B);
         let frames = vec![
             VideoFrame::new(Duration::ZERO, 2),
             VideoFrame::new(Duration::from_millis(9_999), 5),
@@ -3041,8 +3039,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_errors() {
-        let renderer = renderer(Gemma4Template::Dense31B);
+    fn test_gemma_renderer_render_errors() {
+        let renderer = renderer(GemmaTemplate::V4_31B);
 
         // Only the named efforts of this template are valid.
         let conversation = Conversation::default().with_reasoning_effort(ReasoningEffort::Named("high".into()));
@@ -3102,8 +3100,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_tool_result_errors() {
-        let renderer = renderer(Gemma4Template::E2B);
+    fn test_gemma_renderer_render_tool_result_errors() {
+        let renderer = renderer(GemmaTemplate::V4E2B);
         let repeated = JsonValue::Object(vec![("x".to_string(), JsonValue::Null), ("x".to_string(), JsonValue::Null)]);
         for (result, expected) in [
             (
@@ -3125,8 +3123,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_media_errors() {
-        let renderer = renderer(Gemma4Template::Dense31B);
+    fn test_gemma_renderer_render_media_errors() {
+        let renderer = renderer(GemmaTemplate::V4_31B);
 
         // The message role and checkpoint both constrain the accepted media.
         let message = Message::new(Role::Assistant).with_content_part(ContentPart::Image { token_count: 1 });
@@ -3179,8 +3177,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_tool_errors() {
-        let renderer = renderer(Gemma4Template::Dense31B);
+    fn test_gemma_renderer_render_tool_errors() {
+        let renderer = renderer(GemmaTemplate::V4_31B);
 
         let namespace = ToolNamespace::new("files").with_tool(Tool::new("read"));
         assert!(matches!(
@@ -3285,7 +3283,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Gemma 4 31B-IT tokenizer in `RYFT_GEMMA_4_RELEASE_DIRECTORY`"]
-    fn test_gemma_4_renderer_render_release_parity() {
+    fn test_gemma_renderer_render_release_parity() {
         // Recorded with the 31B-IT template at `68abe48010cb`, Jinja 3.1.6 and tokenizers 0.23.3.
         let renderer = release_renderer();
         assert_eq!(
@@ -3333,8 +3331,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_with_alignment() {
-        let renderer = renderer(Gemma4Template::E4B);
+    fn test_gemma_renderer_render_with_alignment() {
+        let renderer = renderer(GemmaTemplate::V4E4B);
         let arguments = JsonValue::parse(r#"{"a":"b"}"#).unwrap();
         let conversation = Conversation::new(vec![
             Message::new(Role::System).with_content_part(ContentPart::Text(" Hi ".to_string())),
@@ -3440,10 +3438,10 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_prompt() {
+    fn test_gemma_renderer_render_prompt() {
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
         let prefix = "<bos><|turn>user\nHi<turn|>\n<|turn>model\n";
-        for template in [Gemma4Template::E2B, Gemma4Template::E4B] {
+        for template in [GemmaTemplate::V4E2B, GemmaTemplate::V4E4B] {
             let renderer = renderer(template);
             assert_eq!(
                 renderer.render_prompt(&conversation),
@@ -3451,7 +3449,7 @@ mod tests {
             );
         }
 
-        let renderer = renderer(Gemma4Template::Dense31B);
+        let renderer = renderer(GemmaTemplate::V4_31B);
         assert_eq!(
             renderer.render_prompt(&conversation),
             rendered(renderer.tokenizer(), &[(prefix, false), ("<|channel>thought\n<channel|>", false)], Vec::new()),
@@ -3481,9 +3479,9 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_prompt_after_tool_content() {
+    fn test_gemma_renderer_render_prompt_after_tool_content() {
         // The template still selects the prefix for tool results when assistant text closed the turn.
-        let renderer = renderer(Gemma4Template::Dense31B);
+        let renderer = renderer(GemmaTemplate::V4_31B);
         let tokenizer = renderer.tokenizer();
         let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
         let conversation = Conversation::new(vec![
@@ -3499,9 +3497,9 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_prompt_incomplete_message() {
-        let small_renderer = renderer(Gemma4Template::E2B);
-        let renderer = renderer(Gemma4Template::Dense31B);
+    fn test_gemma_renderer_render_prompt_incomplete_message() {
+        let small_renderer = renderer(GemmaTemplate::V4E2B);
+        let renderer = renderer(GemmaTemplate::V4_31B);
         let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
         let assistant = Message::new(Role::Assistant);
         let user = Conversation::new(vec![Message::text(Role::User, "Hi")]);
@@ -3531,8 +3529,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_prompt_incomplete_sampled_tokens() {
-        let renderer = renderer(Gemma4Template::Dense31B);
+    fn test_gemma_renderer_render_prompt_incomplete_sampled_tokens() {
+        let renderer = renderer(GemmaTemplate::V4_31B);
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
         for response in ["The answer is<turn|>", "<|tool_call>call:f{}<tool_call|><|tool_response>"] {
             assert_resumed(&renderer, &conversation, &tokens(renderer.tokenizer(), response));
@@ -3540,8 +3538,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_prompt_incomplete_message_errors() {
-        let renderer = renderer(Gemma4Template::Dense31B);
+    fn test_gemma_renderer_render_prompt_incomplete_message_errors() {
+        let renderer = renderer(GemmaTemplate::V4_31B);
         let user = Message::text(Role::User, "Hi");
         let sampled = Message::new(Role::Assistant).with_sampled_tokens(tokens(renderer.tokenizer(), "A"));
         let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
@@ -3574,7 +3572,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Gemma 4 31B-IT tokenizer in `RYFT_GEMMA_4_RELEASE_DIRECTORY`"]
-    fn test_gemma_4_renderer_render_prompt_release_parity() {
+    fn test_gemma_renderer_render_prompt_release_parity() {
         // The release template at `68abe48010cb` supplies the empty thought channel before sampling.
         let renderer = release_renderer();
         let tokenizer = renderer.tokenizer();
@@ -3632,9 +3630,9 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_render_prompt_with_alignment() {
+    fn test_gemma_renderer_render_prompt_with_alignment() {
         // The text after the result ends the turn, but the response to it has no header and continues the turn.
-        let renderer = renderer(Gemma4Template::Dense31B);
+        let renderer = renderer(GemmaTemplate::V4_31B);
         let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
         let conversation = Conversation::new(vec![
             Message::text(Role::Assistant, "answer").with_tool_call(call),
@@ -3682,13 +3680,13 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_stop_tokens() {
-        assert_eq!(renderer(Gemma4Template::E2B).stop_tokens(), &[257, 258, 259]);
+    fn test_gemma_renderer_stop_tokens() {
+        assert_eq!(renderer(GemmaTemplate::V4E2B).stop_tokens(), &[257, 258, 259]);
     }
 
     #[test]
-    fn test_gemma_4_renderer_parse() {
-        let renderer = renderer(Gemma4Template::E2B);
+    fn test_gemma_renderer_parse() {
+        let renderer = renderer(GemmaTemplate::V4E2B);
         let response = "<|channel>thought\nThink.\n<channel|><|tool_call>call:f{a:[true,null,{b:<|\"|>hi: {x}<|\"|>}]}\
                         <tool_call|><|tool_response>";
         let arguments = JsonValue::parse(r#"{"a":[true,null,{"b":"hi: {x}"}]}"#).unwrap();
@@ -3710,9 +3708,9 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_parse_part_order() {
+    fn test_gemma_renderer_parse_part_order() {
         // The model can write text before and between its tool calls, although the template moves it behind them.
-        let renderer = renderer(Gemma4Template::E2B);
+        let renderer = renderer(GemmaTemplate::V4E2B);
         let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
         assert_eq!(
             renderer.parse(&tokens(
@@ -3730,8 +3728,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_parse_errors() {
-        let renderer = renderer(Gemma4Template::E2B);
+    fn test_gemma_renderer_parse_errors() {
+        let renderer = renderer(GemmaTemplate::V4E2B);
 
         // The first stop ends the response even when a later token is also a stop.
         assert!(matches!(
@@ -3814,8 +3812,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_parse_with_regions() {
-        let renderer = renderer(Gemma4Template::E2B);
+    fn test_gemma_renderer_parse_with_regions() {
+        let renderer = renderer(GemmaTemplate::V4E2B);
         let call = ToolCall::new("f", JsonValue::parse(r#"{"x":"a"}"#).unwrap()).unwrap();
         let message = Message::new(Role::Assistant)
             .with_reasoning("Hm.")
@@ -3840,8 +3838,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_renderer_response_parser() {
-        let renderer = renderer(Gemma4Template::Dense31B);
+    fn test_gemma_renderer_response_parser() {
+        let renderer = renderer(GemmaTemplate::V4_31B);
         let parse = |prompt: &RenderedConversation, response: &str| {
             let tokens = tokens(renderer.tokenizer(), response);
             renderer.response_parser(prompt).unwrap().parse(&tokens)
@@ -3886,8 +3884,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_tool_call_new() {
-        let mut reader = Gemma4ToolCall::new();
+    fn test_gemma_tool_call_new() {
+        let mut reader = GemmaToolCall::new();
         assert_eq!(reader.push(ResponsePiece::Text("cal"), |_, _| panic!("the prefix is incomplete")), Ok(()));
         assert!(matches!(
             reader.push(ResponsePiece::Text("é"), |_, _| panic!("invalid prefix")),
@@ -3896,8 +3894,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_tool_call_in_string() {
-        let mut reader = Gemma4ToolCall::new();
+    fn test_gemma_tool_call_in_string() {
+        let mut reader = GemmaToolCall::new();
         reader.push(ResponsePiece::Text("call:f{x:"), |_, _| {}).unwrap();
         reader.push(ResponsePiece::Marker(QUOTE), |_, _| {}).unwrap();
         assert!(reader.in_string());
@@ -3905,7 +3903,7 @@ mod tests {
         let mut content = String::new();
         reader
             .push(ResponsePiece::Text("{x}"), |piece, bytes| {
-                let Gemma4ToolCallPiece::StringContent(text) = piece else { panic!("expected string content") };
+                let GemmaToolCallPiece::StringContent(text) = piece else { panic!("expected string content") };
                 assert_eq!(bytes, 14..17);
                 content.push_str(text);
             })
@@ -3916,8 +3914,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_tool_call_pending() {
-        let mut reader = Gemma4ToolCall::new();
+    fn test_gemma_tool_call_pending() {
+        let mut reader = GemmaToolCall::new();
         reader.push(ResponsePiece::Text("call:look"), |_, _| {}).unwrap();
         assert_eq!(reader.pending(), "look");
         reader.push(ResponsePiece::Text("up{x:1e"), |_, _| {}).unwrap();
@@ -3927,27 +3925,27 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_tool_call_push() {
+    fn test_gemma_tool_call_push() {
         // The constructor starts with the literal `null`. Wait for the opening brace to establish the word.
         let input = "call:f{x:nullable{y: 1}}";
         let expected = [
-            (Gemma4ToolCallPiece::Prefix, 0..5),
-            (Gemma4ToolCallPiece::Name("f"), 5..6),
-            (Gemma4ToolCallPiece::Delimiter('{'), 6..7),
-            (Gemma4ToolCallPiece::Word("x"), 7..8),
-            (Gemma4ToolCallPiece::Delimiter(':'), 8..9),
-            (Gemma4ToolCallPiece::Word("nullable"), 9..17),
-            (Gemma4ToolCallPiece::Delimiter('{'), 17..18),
-            (Gemma4ToolCallPiece::Word("y"), 18..19),
-            (Gemma4ToolCallPiece::Delimiter(':'), 19..20),
-            (Gemma4ToolCallPiece::Whitespace(" "), 20..21),
-            (Gemma4ToolCallPiece::Word("1"), 21..22),
-            (Gemma4ToolCallPiece::Delimiter('}'), 22..23),
-            (Gemma4ToolCallPiece::Delimiter('}'), 23..24),
+            (GemmaToolCallPiece::Prefix, 0..5),
+            (GemmaToolCallPiece::Name("f"), 5..6),
+            (GemmaToolCallPiece::Delimiter('{'), 6..7),
+            (GemmaToolCallPiece::Word("x"), 7..8),
+            (GemmaToolCallPiece::Delimiter(':'), 8..9),
+            (GemmaToolCallPiece::Word("nullable"), 9..17),
+            (GemmaToolCallPiece::Delimiter('{'), 17..18),
+            (GemmaToolCallPiece::Word("y"), 18..19),
+            (GemmaToolCallPiece::Delimiter(':'), 19..20),
+            (GemmaToolCallPiece::Whitespace(" "), 20..21),
+            (GemmaToolCallPiece::Word("1"), 21..22),
+            (GemmaToolCallPiece::Delimiter('}'), 22..23),
+            (GemmaToolCallPiece::Delimiter('}'), 23..24),
         ];
 
         for split in 0..=input.len() {
-            let mut reader = Gemma4ToolCall::new();
+            let mut reader = GemmaToolCall::new();
             let mut pieces = expected.iter();
             for text in [&input[..split], &input[split..]] {
                 reader
@@ -3959,13 +3957,13 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_tool_call_finish() {
-        let mut reader = Gemma4ToolCall::new();
+    fn test_gemma_tool_call_finish() {
+        let mut reader = GemmaToolCall::new();
         reader.push(ResponsePiece::Text("call:f{x:Color.Red"), |_, _| {}).unwrap();
         let mut word = None;
         reader
             .finish(|piece, bytes| {
-                assert_eq!(piece, Gemma4ToolCallPiece::Word("Color.Red"));
+                assert_eq!(piece, GemmaToolCallPiece::Word("Color.Red"));
                 word = Some(bytes);
             })
             .unwrap();
@@ -3973,7 +3971,7 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_response_format() {
+    fn test_gemma_response_format() {
         let arguments = "{é:<|\"|>q {q}: \"é\"<|\"|>,q:[1,{q:true}]}";
         let call = JsonValue::parse(r#"{"é": "q {q}: \"é\"", "q": [1, {"q": true}]}"#).unwrap();
         let call = ToolCall::new("q", call).unwrap();
@@ -4006,23 +4004,23 @@ mod tests {
         // Either the response or the prompt opens the thought channel.
         let tokenizer = TestTokenizer::new(&SPECIAL_TOKENS);
         let response = format!("<|channel>thought\n{rest}");
-        assert_streamed(&tokenizer, Gemma4ResponseFormat::default(), &response, &message, &call_deltas);
-        assert_streamed(&tokenizer, Gemma4ResponseFormat::new(true), &rest, &message, &call_deltas);
+        assert_streamed(&tokenizer, GemmaResponseFormat::default(), &response, &message, &call_deltas);
+        assert_streamed(&tokenizer, GemmaResponseFormat::new(true), &rest, &message, &call_deltas);
 
         // In text, only the end of a string is a marker inside that string.
         let response = "<|tool_call>call:q{q:<|\"|><turn|><tool_call|><|\"|>}<tool_call|><turn|>";
         let arguments = JsonValue::parse(r#"{"q": "<turn|><tool_call|>"}"#).unwrap();
         let message = Message::new(Role::Assistant).with_tool_call(ToolCall::new("q", arguments).unwrap());
-        let parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+        let parser = ResponseTextParser::new(GemmaResponseFormat::default());
         assert_eq!(final_message(&parser.finish(response).unwrap()), message);
 
         // Only `<channel|>` shows that the last newline is not part of the reasoning.
-        let parser = ResponseTextParser::new(Gemma4ResponseFormat::new(true));
+        let parser = ResponseTextParser::new(GemmaResponseFormat::new(true));
         let message = Message::new(Role::Assistant).with_reasoning("q\n").with_is_complete(false);
         assert_eq!(final_message(&parser.finish("q\n").unwrap()), message);
 
         // A wrong start of a tool call is an error as soon as it arrives.
-        let mut parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+        let mut parser = ResponseTextParser::new(GemmaResponseFormat::default());
         assert!(parser.process("<|tool_call>ca").is_ok());
         assert!(matches!(
             parser.process("q"),
@@ -4032,8 +4030,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_response_format_process() {
-        let mut parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+    fn test_gemma_response_format_process() {
+        let mut parser = ResponseTextParser::new(GemmaResponseFormat::default());
         let prefix = r#"<|tool_call>call:write_preamble{language:<|"|>American English<|"|>,text:<|"|>Checking"#;
         let language = ValueDelta::StringContent("American English".to_string());
         assert_eq!(
@@ -4074,8 +4072,8 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_response_format_process_nested_keys() {
-        let mut parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+    fn test_gemma_response_format_process_nested_keys() {
+        let mut parser = ResponseTextParser::new(GemmaResponseFormat::default());
         assert_eq!(
             parser.process("<|tool_call>call:f{x:{null").unwrap(),
             [
@@ -4100,9 +4098,9 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_response_format_process_quoted_markers() {
+    fn test_gemma_response_format_process_quoted_markers() {
         let tokenizer = TestTokenizer::new(&SPECIAL_TOKENS);
-        let parser = ResponseParser::new(&tokenizer, Gemma4ResponseFormat::default(), &[]).unwrap();
+        let parser = ResponseParser::new(&tokenizer, GemmaResponseFormat::default(), &[]).unwrap();
         let mut response = tokens(&tokenizer, r#"<|tool_call>call:f{x:<|"|>"#);
 
         // Only an actual special token ends the string. The ordinary bytes of its spelling belong to the value.
@@ -4115,10 +4113,10 @@ mod tests {
 
     #[allow(clippy::single_range_in_vec_init)]
     #[test]
-    fn test_gemma_4_response_format_process_origins() {
+    fn test_gemma_response_format_process_origins() {
         let response = r#"<|tool_call>call:lookup{city:<|"|>é<|"|>,zip:123}<tool_call|><|tool_response>"#;
         for split in (0..=response.len()).filter(|index| response.is_char_boundary(*index)) {
-            let parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+            let parser = ResponseTextParser::new(GemmaResponseFormat::default());
             let mut origins = None;
             let mut content = None;
             let mut stream = parser.with_content_alignment(&mut origins, &mut content);
@@ -4137,7 +4135,7 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_response_format_process_argument_annotations() {
+    fn test_gemma_response_format_process_argument_annotations() {
         let prefix = "東京<|tool_call>call:f";
         let arguments = r#"{note:<|"|>a\b, "c"<|"|>,x:-1.20e+4}"#;
         let response = format!("{prefix}{arguments}<tool_call|><|tool_response>");
@@ -4146,13 +4144,13 @@ mod tests {
 
         // The function name and the opening brace arrive in the same piece.
         let mut annotations = None;
-        let parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+        let parser = ResponseTextParser::new(GemmaResponseFormat::default());
         parser.with_argument_annotations(&mut annotations).finish(&response).unwrap();
         assert_eq!(annotations.unwrap().entries(), &expected);
 
         // Splitting the preceding characters across tokens preserves the same byte positions.
         let tokenizer = TestTokenizer::new(&SPECIAL_TOKENS);
-        let parser = ResponseParser::new(&tokenizer, Gemma4ResponseFormat::default(), &[]).unwrap();
+        let parser = ResponseParser::new(&tokenizer, GemmaResponseFormat::default(), &[]).unwrap();
         let mut annotations = None;
         let mut stream = parser.with_argument_annotations(&mut annotations);
         for token in tokens(&tokenizer, &response) {
@@ -4163,9 +4161,9 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_response_format_process_invalid_quoted_key() {
+    fn test_gemma_response_format_process_invalid_quoted_key() {
         // The malformed key occupies six JSON bytes, including the escaped backslashes and quotes.
-        let mut parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+        let mut parser = ResponseTextParser::new(GemmaResponseFormat::default());
         assert!(matches!(
             parser.process(r#"<|tool_call>call:f{<|"|>\\<|"|>,x:1}<tool_call|>"#),
             Err(RendererError::MalformedResponse { message })
@@ -4175,11 +4173,11 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_response_format_process_depth() {
+    fn test_gemma_response_format_process_depth() {
         // The outer argument object consumes one of the 128 available levels.
         let parse = |depth| {
             let arguments = format!("{{x:{}0{}}}", "[".repeat(depth), "]".repeat(depth));
-            let parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+            let parser = ResponseTextParser::new(GemmaResponseFormat::default());
             parser.finish(&format!("<|tool_call>call:f{arguments}<tool_call|><turn|>"))
         };
         assert!(final_message(&parse(127).unwrap()).is_complete());
@@ -4193,9 +4191,9 @@ mod tests {
 
     #[allow(clippy::single_range_in_vec_init)]
     #[test]
-    fn test_gemma_4_response_format_finish() {
+    fn test_gemma_response_format_finish() {
         let mut origins = None;
-        let parser = ResponseTextParser::new(Gemma4ResponseFormat::default()).with_alignment(&mut origins);
+        let parser = ResponseTextParser::new(GemmaResponseFormat::default()).with_alignment(&mut origins);
         assert_eq!(
             parser.finish("<|tool_call>call:look<|to").unwrap(),
             [
@@ -4208,7 +4206,7 @@ mod tests {
         // A possible closing delimiter is neither content nor permission to execute the call.
         for end in 0..QUOTE.len() {
             let response = format!("Hi<|tool_call>call:f{{x:{QUOTE}Checking{}", &QUOTE[..end]);
-            let parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+            let parser = ResponseTextParser::new(GemmaResponseFormat::default());
             let deltas = parser.finish(&response).unwrap();
             assert_eq!(
                 deltas[deltas.len() - 2..],
