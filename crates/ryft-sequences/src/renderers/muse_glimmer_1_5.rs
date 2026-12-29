@@ -17,8 +17,8 @@ use crate::renderers::conversations::{
 use crate::renderers::json::{JsonFormat, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
-    MarkerScanner, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta,
-    ValueDelta, malformed, unexpected_marker,
+    ArgumentSyntax, MarkerScanner, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter,
+    ToolCallDelta, ValueDelta, malformed, unexpected_marker,
 };
 use crate::renderers::{Renderer, RendererError, content_output, special_token, unsupported};
 use crate::{AlignedOutput, TokenId, Tokenizer, Tokens};
@@ -884,7 +884,7 @@ impl MuseGlimmer1_5ResponseFormat {
                 }
                 let (name, bytes) = invocation.name.take().unwrap();
                 writer.push_tool_call(ToolCallDelta::Name(name), bytes);
-                writer.finish_arguments(false);
+                writer.annotate_arguments(invocation.start..writer.bytes().start, ArgumentSyntax::Native);
                 writer.end_part(range.end);
             }
         }
@@ -936,7 +936,11 @@ impl ResponseFormat for MuseGlimmer1_5ResponseFormat {
                     None => return Err(unexpected_header(prefix, *start)),
                 };
                 writer.start_part(kind, start);
-                self.state = if kind == ResponsePartKind::ToolCall { Call(Invocation::default()) } else { Body };
+                self.state = if kind == ResponsePartKind::ToolCall {
+                    Call(Invocation { start: writer.bytes().end, ..Invocation::default() })
+                } else {
+                    Body
+                };
             }
             (Body, Text(text)) => writer.push_text(text),
             (Call(invocation), Text(text)) => invocation.process(text, writer),
@@ -1034,6 +1038,9 @@ enum MuseGlimmer1_5ResponseState {
 /// One `<atem:function_calls>` block. Its tags are ordinary text even on the token path.
 #[derive(Clone, Debug, Default)]
 struct Invocation {
+    /// First byte after `<|message|>`, including any whitespace before the opening tag.
+    start: usize,
+
     /// Next element of the markup.
     state: InvocationState,
 
@@ -1054,7 +1061,6 @@ impl Invocation {
     /// Emits parameter names at their closing quotes and values at their closing tags. Even valid JSON can become plain
     /// text if more characters follow. The caller checks the markup when the model ends the block.
     fn process(&mut self, text: &str, writer: &mut ResponseWriter) {
-        writer.capture_arguments(text);
         if self.state == Invalid || (self.state == Name && writer.is_partial_marker()) {
             return;
         }
@@ -1379,7 +1385,7 @@ mod tests {
 
     use crate::renderers::conversations::{ResponseTokens, Turn};
     use crate::renderers::json::JsonError;
-    use crate::renderers::responses::{ArgumentSource, ResponseDelta, ResponseEnd, ResponseTextParser};
+    use crate::renderers::responses::{ResponseDelta, ResponseEnd, ResponseTextParser, ToolCallArguments};
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
         assert_response_regions, assert_resumed, assert_sampled_response, assert_streamed, object, rendered,
@@ -2937,17 +2943,25 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_response_format_argument_capture() {
+    fn test_muse_glimmer_1_5_response_format_argument_annotations() {
+        let header = " to=tool<|message|>";
         let first = "\n<atem:function_calls><atem:invoke name=\"a&amp;b\"><atem:parameter name=\"x\">";
         let last = " { \"y\": 1e1 } </atem:parameter></atem:invoke></atem:function_calls>\n";
-        let mut sources = Vec::new();
-        let mut parser =
-            ResponseTextParser::new(MuseGlimmer1_5ResponseFormat::default()).with_argument_capture(&mut sources);
-        parser.process(" to=tool<|message|>").unwrap();
-        parser.process(first).unwrap();
-        parser.process(last).unwrap();
-        parser.finish("<|eot|>").unwrap();
-        assert_eq!(sources, [ArgumentSource::Native([first, last].concat())]);
+        let range = header.len()..header.len() + first.len() + last.len();
+
+        // A complete invocation can also end at the end of input if the sampler omits the stop marker.
+        for stop in ["<|eot|>", ""] {
+            let mut annotations = None;
+            let parser = ResponseTextParser::new(MuseGlimmer1_5ResponseFormat::default());
+            let mut stream = parser.with_argument_annotations(&mut annotations);
+            stream.process(header).unwrap();
+            stream.process(first).unwrap();
+            stream.process(last).unwrap();
+            stream.finish(stop).unwrap();
+
+            let expected = ToolCallArguments::new(0, ArgumentSyntax::Native);
+            assert_eq!(annotations.unwrap().entries(), &[(range.clone(), expected)]);
+        }
     }
 
     #[test]

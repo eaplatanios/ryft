@@ -448,6 +448,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(&replay.tokens()[offset..], &[11, 12, 20]);
     assert_eq!(replay.sampled_spans(), &[offset + 1..offset + 3]);
 
+    // Another sample follows the greeting with a call to `hi`. Its argument span counts the initial `h` too.
+    let suffix = [12, 27, 18, 28, 0, 2, 20];
+    let mut annotations = None;
+    let parser = renderer.response_parser(&continued)?;
+    parser.with_argument_annotations(&mut annotations).finish(&suffix)?;
+    let tokens = [continued.continued_tokens(renderer.stop_tokens()), &suffix].concat();
+    let decoded = renderer.tokenizer().decode(&tokens, SpecialTokenDecoding::Keep)?;
+    assert_eq!(decoded, "hi[TOOL_CALLS]hi[ARGS]{}</s>");
+    let annotations = annotations.unwrap();
+    let (bytes, arguments) = &annotations.entries()[0];
+    assert_eq!(arguments.part(), 1);
+    assert_eq!(&decoded[bytes.clone()], "{}");
+
     // Each of the four image features replaces one placeholder embedding. Keep the two marker embeddings.
     let image = ContentPart::ImageGrid { rows: 2, columns: 2 };
     let user = Message::new(Role::User).with_content_part(image);
@@ -497,7 +510,7 @@ completed sentence while the function name is still uncertain.
 
 ```rust
 use ryft::sequences::{
-    ArgumentSource, JsonValue, Message, MessageBuilder, Mistral5ResponseFormat, ResponseDelta, ResponseEnd,
+    ArgumentSyntax, JsonValue, Message, MessageBuilder, Mistral5ResponseFormat, ResponseDelta, ResponseEnd,
     ResponseTextParser, Role, StreamingProcessor, ToolCallDelta,
 };
 
@@ -507,8 +520,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let end = format!("ther[ARGS]{arguments}</s>");
     let parser = || ResponseTextParser::new(Mistral5ResponseFormat::default());
 
-    let mut sources = Vec::new();
-    let mut stream = parser().with_argument_capture(&mut sources);
+    let mut annotations = None;
+    let mut stream = parser().with_argument_annotations(&mut annotations);
     let mut builder = MessageBuilder::new();
     let first = stream.process(start)?;
     assert_eq!(builder.process(&first)?, None);
@@ -519,7 +532,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let message = builder.finish(&last)?.unwrap();
     let call = message.tool_calls().next().unwrap();
     assert_eq!(call.arguments(), &JsonValue::parse(r#"{"city":"Paris"}"#)?);
-    assert_eq!(sources, [ArgumentSource::Json(arguments.to_string())]);
+
+    // The parsed city is Paris. The original arguments still spell the `i` as a Unicode escape.
+    let input = [start, &end].concat();
+    let annotations = annotations.unwrap();
+    let (bytes, label) = &annotations.entries()[0];
+    assert_eq!(label.part(), 1);
+    assert_eq!(label.syntax(), ArgumentSyntax::Json);
+    assert_eq!(&input[bytes.clone()], arguments);
 
     // If sampling stops after the first chunk, only the sentence belongs to the message.
     let partial = parser().finish(start)?;
@@ -539,10 +559,24 @@ In Mistral 5, `[ARGS]` confirms the name. `ToolCallDelta::Argument` introduces e
 a delimiter because `1` can still become `12`. Some formats put the name after the arguments. Treat the deltas as a
 preview until the call closes and the application validates the arguments against the tool declaration.
 
-`with_argument_capture` saves the spelling of each completed call's arguments in order on successful `finish`.
-For a call that began in the prompt, the parser may lack the start of the arguments and omits that call. Pass
-`ArgumentSource::Json` text to `ToolCall::from_json` to preserve spaces and escapes. `ArgumentSource::Native` uses
-the model's own syntax. For exact token replay, keep the [sampled tokens](#sampled-tokens).
+To recover the original spelling, keep the decoded response and request `with_argument_annotations` before the first
+chunk. A successful `finish` publishes `Annotations<Bytes, ToolCallArguments>` for completed calls, even if sampling
+stops during a later call. A failed push leaves the destination empty even if you drain the deltas and finish. Each
+label identifies the index in `Message::parts()` and the syntax. Here `Checking.` is part 0 and the call is part 1.
+
+Slice the response at the annotated UTF-8 byte ranges. For text input, concatenate all chunks in order, including any
+ignored suffix. For token input, prepend `prompt.continued_tokens(renderer.stop_tokens())` to the sample, as in the
+[renderer example](#renderer-example). The parser counts the spelling of each marker and decodes the ordinary tokens
+between markers with `SpecialTokenDecoding::Keep`. If decoding depends on context, reproduce those runs when building
+the string. Tokens the parser skips after it stops reading contribute no bytes. Parts in the continued prefix count
+toward the part index, but calls already open at the prompt boundary have no annotation.
+
+`ArgumentSyntax::Json` marks the object in Inkling 2's `args` field or the JSON after Mistral 5's `[ARGS]`, including
+any surrounding whitespace in Mistral. Pass JSON without repeated keys to `ToolCall::from_json` to preserve spaces and
+escapes. `ArgumentSyntax::Native` marks the model's own syntax. Gemma 4 includes the opening `{` and everything up to
+`<tool_call|>`, including trailing whitespace. GLM 5.2 includes the argument tags and marks a call without arguments
+with a point at its closing tag. Muse Glimmer 1.5 includes the entire invocation after `<|message|>`, including
+surrounding whitespace. For exact token replay, keep the [sampled tokens](#sampled-tokens).
 
 ### Tracing Deltas to Their Sources
 

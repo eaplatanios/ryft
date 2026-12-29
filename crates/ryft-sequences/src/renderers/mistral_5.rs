@@ -11,8 +11,8 @@ use crate::renderers::conversations::{
 use crate::renderers::json::{JsonError, JsonFormat, JsonReader, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
-    ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta, ValueDelta,
-    malformed, push_json_argument, unexpected_marker,
+    ArgumentSyntax, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta,
+    ValueDelta, malformed, push_json_argument, unexpected_marker,
 };
 use crate::renderers::{Renderer, RendererError, content_output, special_token, unsupported};
 use crate::{AlignedOutput, TokenId, Tokenizer, Tokens};
@@ -552,7 +552,7 @@ impl ResponseFormat for Mistral5ResponseFormat {
                         "the arguments of the tool call at position {start} must be a JSON object"
                     )));
                 }
-                writer.finish_arguments(true);
+                writer.annotate_arguments(arguments.start..writer.bytes().start, ArgumentSyntax::Json);
                 writer.end_part(position);
             }
         }
@@ -667,7 +667,6 @@ impl Mistral5Arguments {
     /// the format rejects their shape.
     fn push(&mut self, text: &str, writer: &mut ResponseWriter) {
         let Ok(reader) = &mut self.reader else { return };
-        writer.capture_arguments(text);
         let result = reader.push(text, |delta, bytes| {
             if self.depth == 0 {
                 self.object = matches!(delta, ValueDelta::ObjectStart);

@@ -310,9 +310,9 @@ pub use json::{JsonError, JsonFormat, JsonValue};
 pub use mistral_5::{Mistral5Renderer, Mistral5ResponseFormat};
 pub use muse_glimmer_1_5::{MuseGlimmer1_5Renderer, MuseGlimmer1_5ResponseFormat};
 pub use responses::{
-    ArgumentSource, MarkerScanner, MessageBuilder, ResponseBoundary, ResponseDelta, ResponseDeltas, ResponseEnd,
-    ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseTextParser, ResponseWriter, ToolCallDelta,
-    ValueDelta,
+    ArgumentSyntax, MarkerScanner, MessageBuilder, ResponseBoundary, ResponseDelta, ResponseDeltas, ResponseEnd,
+    ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseTextParser, ResponseWriter,
+    ToolCallArguments, ToolCallDelta, ValueDelta,
 };
 
 use std::rc::Rc;

@@ -23,9 +23,9 @@ pair. Compare rows for the same input.
 
 The Gemma 4 cases feed four ASCII characters at a time into a text parser. The size is the payload of one string
 argument, excluding the enclosing call. The suite checks the first four characters as soon as they arrive and the
-complete message at the end. Compare repeated time per KiB and peak bytes as the string grows. At 64 KiB, `aligned`
-also returns the byte origins of the deltas and `captured` retains the original spelling of the argument object.
-The suite checks the alignment extent and the captured string before timing.
+complete message at the end. Compare repeated time per KiB and peak bytes as the string grows. At 64 KiB, `aligned` also
+returns the byte origins of the deltas and `annotated` marks the argument object in the input without copying it. The
+suite checks both extents and the argument span, part index and syntax before timing.
 
 The GLM 5.2 cases use `ResponseTextParser::process_with` to reuse the buffer of deltas across pushes. The last number in
 each label is the chunk size in bytes. Compare 1, 4 and 128 bytes per push for a single 4 KiB string, then compare 4 and

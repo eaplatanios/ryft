@@ -22,10 +22,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use ryft_sequences::{
-    AlignmentBuilder, Annotations, ArgumentSource, Bytes, ContentPart, Conversation, Gemma4ResponseFormat,
+    AlignmentBuilder, Annotations, ArgumentSyntax, Bytes, ContentPart, Conversation, Gemma4ResponseFormat,
     Glm5_2ResponseFormat, HuggingFaceTokenizer, Inkling2Renderer, JsonValue, Message, MessageBuilder, Projection,
     RenderedConversation, Renderer, ResponseDelta, ResponseTextParser, ResponseTokens, Role, SpecialTokenDecoding,
-    SpecialTokenEncoding, StreamingProcessor, Tokenizer, Tokens, Tool, ToolCall, ToolCallDelta, ToolResult, ValueDelta,
+    SpecialTokenEncoding, StreamingProcessor, Tokenizer, Tokens, Tool, ToolCall, ToolCallArguments, ToolCallDelta,
+    ToolResult, ValueDelta,
 };
 
 /// Special tokens that [`Inkling2Renderer`] needs.
@@ -253,7 +254,8 @@ fn measure_gemma() {
     for size in [1, 4, 16, 64, 256, 1_024] {
         let text = "x".repeat(size * 1_024);
         let arguments = format!(r#"{{text:<|"|>{text}<|"|>}}"#);
-        let response = format!("<|tool_call>call:echo{arguments}<tool_call|><|tool_response>");
+        let prefix = "<|tool_call>call:echo";
+        let response = format!("{prefix}{arguments}<tool_call|><|tool_response>");
         let inputs = response.as_bytes().chunks(4).map(|bytes| str::from_utf8(bytes).unwrap()).collect::<Vec<_>>();
         let chunks = || inputs.iter().copied();
         let name = format!("parse / Gemma / {size} KiB");
@@ -279,15 +281,23 @@ fn measure_gemma() {
                 let deltas = stream_response(parser().with_alignment(&mut origins), chunks());
                 (deltas, origins.unwrap())
             };
-            let captured = |_: &()| {
-                let mut sources = Vec::new();
-                let deltas = stream_response(parser().with_argument_capture(&mut sources), chunks());
-                (deltas, sources)
+            let annotated = |_: &()| {
+                let mut annotations = None;
+                let deltas = stream_response(parser().with_argument_annotations(&mut annotations), chunks());
+                (deltas, annotations.unwrap())
             };
+
             assert_eq!(aligned(&()).1.source_extent(), response.len());
-            assert_eq!(captured(&()).1, [ArgumentSource::Native(arguments)]);
+            let annotations = annotated(&()).1;
+            let start = prefix.len();
+            assert_eq!(annotations.extent(), response.len());
+            assert_eq!(
+                annotations.entries(),
+                [(start..start + arguments.len(), ToolCallArguments::new(0, ArgumentSyntax::Native))],
+            );
+
             measure(&format!("{name} / aligned"), || (), aligned);
-            measure(&format!("{name} / captured"), || (), captured);
+            measure(&format!("{name} / annotated"), || (), annotated);
         }
     }
 }

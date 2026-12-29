@@ -52,6 +52,8 @@ use std::collections::HashMap;
 use std::mem::{replace, take};
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 use crate::renderers::conversations::{ContentPart, Message, MessagePart, Region, ToolCall};
 use crate::renderers::json::{JsonObject, JsonValue, MAXIMUM_DEPTH};
 use crate::renderers::{RendererError, is_special_token};
@@ -183,28 +185,68 @@ pub enum ValueDelta {
     ObjectEnd,
 }
 
-/// Original argument text of one completed tool call. The order is the order of the calls in the response.
-/// Use [`ToolCall::from_json`] only with the JSON variant.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ArgumentSource {
-    /// A JSON object, including its original whitespace, key order, escapes and number spelling.
-    Json(String),
+/// Syntax of the original [arguments](ToolCallArguments) of a tool call.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ArgumentSyntax {
+    /// A JSON object, including the original whitespace, key order, escapes and number spelling.
+    Json,
 
-    /// Native model syntax, which need not be JSON.
-    Native(String),
+    /// Model-specific syntax, such as the key and value tags of GLM 5.2.
+    Native,
 }
 
-/// Piece of the input of a [`ResponseFormat`].
+/// Label for the UTF-8 byte range of one completed call's arguments in the decoded response.
+///
+/// [Token parsers](ResponseParser::with_argument_annotations) and
+/// [text parsers](ResponseTextParser::with_argument_annotations) report the spelling that the format validated.
+/// For example, Inkling 2 selects just the `args` object inside the envelope. A GLM 5.2 call with no arguments
+/// contributes a point immediately before `</tool_call>`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ToolCallArguments {
+    /// Index of the call in the assistant message.
+    part: usize,
+
+    /// Syntax of the annotated bytes.
+    syntax: ArgumentSyntax,
+}
+
+impl ToolCallArguments {
+    /// Creates a label for the arguments of the tool call at index `part` in [`Message::parts`].
+    #[inline]
+    pub fn new(part: usize, syntax: ArgumentSyntax) -> Self {
+        Self { part, syntax }
+    }
+
+    /// Returns the index in [`Message::parts`], counting all parts, including those continued from the prompt.
+    #[inline]
+    pub fn part(&self) -> usize {
+        self.part
+    }
+
+    /// Returns the syntax of the annotated bytes.
+    #[inline]
+    pub fn syntax(&self) -> ArgumentSyntax {
+        self.syntax
+    }
+}
+
+/// Input to one step of a [`ResponseFormat`]. The format chooses the active [markers](ResponseFormat::markers)
+/// for its current state and [interprets](ResponseFormat::process) each piece. The parser decides which pieces
+/// are markers based on the input it receives.
+///
+/// For example, when `[THINK]` is active, a [`ResponseParser`] delivers a single token spelling `[THINK]`
+/// as a [marker](Self::Marker). Several ordinary tokens spelling the same string remain [text](Self::Text).
+/// A [`ResponseTextParser`] has no token identities and recognizes `[THINK]` even across a split between
+/// `[TH` and `INK]`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ResponsePiece<'o> {
-    /// String that structures the response (e.g., `[THINK]`).
+    /// An active marker or, on the token path, any special token. A marker need not change the structure of
+    /// the response. For example, the format can pass a quote inside a JSON string to its JSON reader.
     Marker(&'o str),
 
-    /// Non-empty text between two markers, or a part of it.
+    /// Non-empty ordinary text, possibly just a fragment of a longer run.
     Text(&'o str),
 }
-
-// TODO(eaplatanios): Review from here onwards.
 
 /// State machine that parses the responses of one model family. Implement this trait to support another format.
 /// A [`ResponseParser`] or a [`ResponseTextParser`] supplies the pieces of the response, so that the state machine
@@ -312,8 +354,8 @@ pub trait ResponseFormat: Send {
     fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError>;
 }
 
-/// Output of a [`ResponseFormat`] for the current chunk. Positions in part boundaries count input tokens or text
-/// bytes. Ranges for individual deltas always count decoded UTF-8 bytes.
+/// Output of a [`ResponseFormat`] for the current chunk. Positions in part boundaries count input tokens or text bytes.
+/// Ranges for individual deltas always count decoded UTF-8 bytes.
 #[derive(Clone, Debug, Default)]
 pub struct ResponseWriter {
     /// Deltas waiting to be drained, including the valid prefix of a failed push.
@@ -352,8 +394,8 @@ pub struct ResponseWriter {
     /// Whether the driver recognizes markers in decoded text.
     text_input: bool,
 
-    /// Original spelling of tool arguments when requested by the caller.
-    capture: Option<Box<ArgumentCapture>>,
+    /// Decoded byte ranges of completed calls when requested by the caller.
+    arguments: Option<Box<ArgumentSpans>>,
 
     /// Whether the format is flushing after the input ended without a stop.
     interrupted: bool,
@@ -371,26 +413,30 @@ impl ResponseWriter {
         Self::default()
     }
 
-    /// Returns whether markers were recognized in decoded text. A marker spelling inside a quoted string can
-    /// be literal on this path even when a special token with that spelling would be invalid.
+    /// Returns whether markers were recognized in decoded text. A marker spelling inside a quoted string can be literal
+    /// on this path even when a special token with that spelling would be invalid.
+    #[inline]
     pub fn is_text_input(&self) -> bool {
         self.text_input
     }
 
-    /// Returns whether the last piece was held back for a possible longer marker. It can be a shorter marker or
-    /// text that could have become a marker with more input.
-    /// A format can withhold such a suffix when publishing it would turn markup into speech.
+    /// Returns whether the last piece was held back for a possible longer marker. It can be a shorter marker or text
+    /// that could have become a marker with more input. A format can withhold such a suffix when publishing it would
+    /// turn markup into speech.
+    #[inline]
     pub fn is_partial_marker(&self) -> bool {
         self.partial_marker
     }
 
-    /// Returns whether [`ResponseFormat::finish`] is recovering a stream that ran out of input before a stop.
-    /// This is false for a complete response, even when the sampler omitted the stop marker.
+    /// Returns whether [`ResponseFormat::finish`] is recovering a stream that ran out of input before a stop. This is
+    /// `false` for complete responses, even when the sampler omitted the stop marker.
+    #[inline]
     pub fn is_interrupted(&self) -> bool {
         self.interrupted
     }
 
     /// Returns the decoded bytes of this piece, counting the prompt continuation and all markers.
+    #[inline]
     pub fn bytes(&self) -> Range<usize> {
         self.bytes.clone()
     }
@@ -437,9 +483,11 @@ impl ResponseWriter {
     pub fn push_text_at(&mut self, text: &str, bytes: Range<usize>) {
         let kind = self.open_part.expect("text should belong to an open part");
         assert_ne!(kind, ResponsePartKind::ToolCall);
+
         if text.is_empty() {
             return;
         }
+
         if let Some(batch) = &mut self.batch {
             if matches!(batch.message, Ok(None)) {
                 batch.message = batch.builder.push_text(text).map(|()| None);
@@ -460,32 +508,20 @@ impl ResponseWriter {
         self.emit(ResponseDelta::ToolCall(delta), bytes);
     }
 
-    /// Adds verbatim argument text when the caller requested argument capture.
-    pub fn capture_arguments(&mut self, text: &str) {
-        if let Some(capture) = &mut self.capture {
-            capture.text.push_str(text);
-        }
-    }
-
-    /// Commits the current argument source. Set `json` only for a complete JSON object.
-    pub fn finish_arguments(&mut self, json: bool) {
-        if let Some(capture) = &mut self.capture {
-            let text = take(&mut capture.text);
-            if take(&mut capture.continued) {
-                return;
-            }
-            capture.sources.push(if json { ArgumentSource::Json(text) } else { ArgumentSource::Native(text) });
-        }
-    }
-
-    /// Keeps just the original argument object of a JSON envelope.
-    pub(super) fn finish_envelope_arguments(&mut self, bytes: Range<usize>) {
-        if let Some(capture) = &mut self.capture {
-            let text = take(&mut capture.text);
-            if take(&mut capture.continued) {
-                return;
-            }
-            capture.sources.push(ArgumentSource::Json(text[bytes].to_string()));
+    /// Labels the original arguments of the current tool call. Call this once after validating the call and immediately
+    /// before [closing the part](Self::end_part). Both endpoints must lie on UTF-8 character boundaries in the decoded
+    /// response. Use the positions from [`Self::bytes`], including any prompt continuation. An empty range marks the
+    /// position of an empty argument list.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a tool call.
+    pub fn annotate_arguments(&mut self, bytes: Range<usize>, syntax: ArgumentSyntax) {
+        assert_eq!(self.open_part, Some(ResponsePartKind::ToolCall), "arguments should belong to an open tool call");
+        if let Some(arguments) = &mut self.arguments
+            && self.parts >= arguments.first_part
+        {
+            arguments.entries.push((bytes, ToolCallArguments::new(self.parts, syntax)));
         }
     }
 
@@ -494,6 +530,7 @@ impl ResponseWriter {
         if self.open_part.take().is_none() {
             return;
         }
+
         if let Some(batch) = &mut self.batch {
             let range =
                 self.part_start.saturating_sub(self.continued_length)..end.saturating_sub(self.continued_length);
@@ -501,7 +538,9 @@ impl ResponseWriter {
                 batch.regions.push((range, Region::Part { message: 0, part: self.parts }));
             }
         }
+
         self.parts += 1;
+
         self.emit(ResponseDelta::PartEnd, self.syntax());
     }
 
@@ -539,8 +578,8 @@ impl ResponseWriter {
         self.emit(ResponseDelta::End(reason), self.syntax());
     }
 
-    /// Ends an unfinished tool call with its unconfirmed name and the bytes spelling it. The end itself
-    /// is generated by the interruption.
+    /// Ends an unfinished tool call with its unconfirmed name and the bytes spelling it. The end itself is generated
+    /// by the interruption.
     ///
     /// # Panics
     ///
@@ -560,10 +599,22 @@ impl ResponseWriter {
     }
 
     /// Consumes only the first `length` bytes of this text piece. The text parser searches the remainder for the
-    /// markers of the new state. The token parser keeps ordinary text separate from marker tokens.
-    /// The parser rejects an empty prefix, a split character or a length outside the piece.
+    /// markers of the new state. The token parser keeps ordinary text separate from marker tokens. The parser rejects
+    /// an empty prefix, a split character, or a length outside the piece.
     pub fn consume_prefix(&mut self, length: usize) {
         self.consumed = Some(length);
+    }
+
+    /// Omits a call already open in the prompt, even if its arguments start in the sample.
+    fn track_arguments(&mut self) {
+        let first_part = self.parts + usize::from(self.open_part == Some(ResponsePartKind::ToolCall));
+        self.arguments = Some(Box::new(ArgumentSpans { first_part, entries: Vec::new() }));
+    }
+
+    /// Builds the index only after the last piece has been validated.
+    fn take_arguments(&mut self, extent: usize) -> Result<Annotations<Bytes, ToolCallArguments>, RendererError> {
+        Annotations::new(extent, self.arguments.take().unwrap().entries)
+            .map_err(|_| malformed("invalid tool call argument range"))
     }
 
     /// Returns the marker responsible for a transition or an empty range for an implicit transition.
@@ -576,9 +627,10 @@ impl ResponseWriter {
         if let Some(origins) = &mut self.origins {
             origins.push(&delta, bytes);
         }
+
         if let Some(batch) = &mut self.batch {
-            // The format can still fail later in the chunk. Preserve its diagnostic in preference to any
-            // incomplete value the collector may have seen while processing that chunk.
+            // The format can still fail later in the chunk. Preserve its diagnostic in preference to any incomplete
+            // value the collector may have seen while processing that chunk.
             if matches!(batch.message, Ok(None)) {
                 batch.message = match delta {
                     ResponseDelta::ToolCall(delta) => batch.builder.push_tool_call(Cow::Owned(delta)).map(|()| None),
@@ -592,7 +644,6 @@ impl ResponseWriter {
     }
 
     /// Delivers one piece and returns the number of bytes the format consumed.
-    #[inline]
     fn process(
         &mut self,
         format: &mut dyn ResponseFormat,
@@ -600,23 +651,29 @@ impl ResponseWriter {
         range: Range<usize>,
     ) -> Result<usize, RendererError> {
         let (ResponsePiece::Text(text) | ResponsePiece::Marker(text)) = piece;
+
         self.is_marker = matches!(piece, ResponsePiece::Marker(_));
         self.bytes = self.bytes.end..self.bytes.end + text.len();
+
         let start = range.start;
         if self.is_ended {
             return Err(unexpected_text(start));
         }
+
         // A partial marker at interruption can be invalid as text and still be a valid response prefix.
         if let Err(error) = format.process(piece, range, self)
             && (self.is_marker || !self.partial_marker)
         {
             return Err(error);
         }
+
         let length = self.consumed.take().unwrap_or(text.len());
         if length == 0 || !text.is_char_boundary(length) || (self.is_marker && length != text.len()) {
             return Err(malformed(format!("invalid piece length at position {start}")));
         }
+
         self.bytes.end = self.bytes.start + length;
+
         Ok(length)
     }
 
@@ -627,16 +684,21 @@ impl ResponseWriter {
             if !self.partial_marker {
                 self.bytes.start = self.bytes.end;
             }
+
             self.interrupted = true;
+
             if format.finish(position, self).is_err() && self.open_part != Some(ResponsePartKind::ToolCall) {
                 self.end_part(position);
             }
+
             if !self.is_ended {
                 self.end(ResponseEnd::Interrupted { tool_name: None });
             }
         }
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// [`StreamingProcessor`] that parses the sampled tokens of a response. Create one with
 /// [`Renderer::response_parser`](crate::Renderer::response_parser). See the
@@ -737,19 +799,24 @@ impl<'o> ResponseParser<'o> {
         Ok(parser)
     }
 
-    /// Captures the original argument spelling of every complete call started in this stream. Call this before
-    /// processing any input. A successful flush replaces `destination` with the sources in order. A call already
-    /// open in the prompt is omitted because its source can start outside the stream.
-    pub fn with_argument_capture(
+    /// Annotates the original arguments of completed tool calls without tracking delta or content alignments.
+    /// Call this before the first push. The parser clears `destination` now and publishes the annotations only
+    /// on a successful [`StreamingProcessor::finish`]. An interrupted call and a call already open in the prompt
+    /// have no entry.
+    ///
+    /// Retain the decoded response to slice it with [`Annotations::entries`]. Byte zero starts at the first
+    /// [continued token](crate::RenderedConversation::continued_tokens), or the first sampled token if there is
+    /// no continuation. Include each marker's spelling and decode the runs between markers with
+    /// [`SpecialTokenDecoding::Keep`], continuing across the prompt boundary. Tokens ignored after a stop do
+    /// not contribute bytes. A range can start or end inside a token.
+    pub fn with_argument_annotations(
         mut self,
-        destination: &mut Vec<ArgumentSource>,
+        destination: &mut Option<Annotations<Bytes, ToolCallArguments>>,
     ) -> impl StreamingProcessor<[TokenId], Output = Vec<ResponseDelta>, Error = RendererError> {
-        destination.clear();
-        self.writer.capture = Some(Box::new(ArgumentCapture {
-            continued: self.writer.open_part == Some(ResponsePartKind::ToolCall),
-            ..ArgumentCapture::default()
-        }));
-        CapturingResponse { parser: self, destination }
+        *destination = None;
+        self.writer.track_arguments();
+        let failed = self.position != self.writer.continued_length;
+        TrackedResponse::<_, Tokens> { parser: self, output: Tracking::Arguments(destination), extent: 0, failed }
     }
 
     /// Tracks the sampled tokens contributing to each delta. Call this before the first push. The parser clears
@@ -840,7 +907,7 @@ impl<'o> ResponseParser<'o> {
             ..DeltaOrigins::default()
         }));
         let failed = self.position != self.writer.continued_length;
-        TrackedResponse { parser: self, destination, content, extent: 0, failed }
+        TrackedResponse { parser: self, output: Tracking::Alignment { destination, content }, extent: 0, failed }
     }
 
     /// Splits `tokens` into pieces and passes them to the format.
@@ -956,19 +1023,20 @@ impl<F: ResponseFormat> ResponseTextParser<F> {
         }
     }
 
-    /// Captures the original argument spelling of every complete call started in this stream. Call this before
-    /// processing any input. A successful flush replaces `destination` with the sources in order. A call already
-    /// open in the prompt is omitted because its source can start outside the stream.
-    pub fn with_argument_capture(
+    /// Annotates the original arguments of completed tool calls without tracking delta or content alignments.
+    /// Call this before the first push. The parser clears `destination` now and publishes the annotations only
+    /// on a successful [`StreamingProcessor::finish`]. Completed calls before an interruption keep their entries.
+    ///
+    /// Retain the concatenation of the input chunks, including markers and any prefix fed to the parser.
+    /// Each range in [`Annotations::entries`] selects the original UTF-8 bytes in that string.
+    pub fn with_argument_annotations(
         mut self,
-        destination: &mut Vec<ArgumentSource>,
+        destination: &mut Option<Annotations<Bytes, ToolCallArguments>>,
     ) -> impl StreamingProcessor<str, Output = Vec<ResponseDelta>, Error = RendererError> {
-        destination.clear();
-        self.writer.capture = Some(Box::new(ArgumentCapture {
-            continued: self.writer.open_part == Some(ResponsePartKind::ToolCall),
-            ..ArgumentCapture::default()
-        }));
-        CapturingResponse { parser: self, destination }
+        *destination = None;
+        self.writer.track_arguments();
+        let failed = self.position != 0 || !self.scanner.rest().is_empty();
+        TrackedResponse::<_, Bytes> { parser: self, output: Tracking::Arguments(destination), extent: 0, failed }
     }
 
     /// Tracks the UTF-8 bytes contributing to each delta across all chunks. Call this before the first push.
@@ -1024,7 +1092,7 @@ impl<F: ResponseFormat> ResponseTextParser<F> {
             ..DeltaOrigins::default()
         }));
         let failed = self.position != 0 || !self.scanner.rest().is_empty();
-        TrackedResponse { parser: self, destination, content, extent: 0, failed }
+        TrackedResponse { parser: self, output: Tracking::Alignment { destination, content }, extent: 0, failed }
     }
 
     /// Discards the unconsumed input on error so the caller can still drain the preceding deltas.
@@ -1679,65 +1747,33 @@ impl TokenOrigins {
     }
 }
 
-/// Verbatim text of calls requested explicitly by a consumer.
-#[derive(Clone, Debug, Default)]
-struct ArgumentCapture {
-    /// The first call started before the stream.
-    continued: bool,
+/// Argument spans collected independently of the origins of individual deltas.
+#[derive(Clone, Debug)]
+struct ArgumentSpans {
+    /// Index of the first part that can contribute an entry.
+    first_part: usize,
 
-    /// Source of the current call, before removing any envelope.
-    text: String,
-
-    /// Calls for which the format has confirmed the entire argument list.
-    sources: Vec<ArgumentSource>,
+    /// Validated argument ranges in the decoded response.
+    entries: Vec<(Range<usize>, ToolCallArguments)>,
 }
 
-/// Publishes the captured arguments after a successful flush without adding payloads to the delta stream.
-struct CapturingResponse<'a, P> {
-    parser: P,
-    destination: &'a mut Vec<ArgumentSource>,
+/// Output requested in addition to the stream of deltas.
+enum Tracking<'a, U> {
+    /// Arguments of completed calls, always in decoded bytes.
+    Arguments(&'a mut Option<Annotations<Bytes, ToolCallArguments>>),
+
+    /// Origins of deltas and optionally their decoded content, in input units.
+    Alignment {
+        destination: &'a mut Option<Alignment<U, ResponseDeltas>>,
+        content: Option<&'a mut Option<Alignment<U, Bytes>>>,
+    },
 }
 
-impl StreamingProcessor<[TokenId]> for CapturingResponse<'_, ResponseParser<'_>> {
-    type Output = Vec<ResponseDelta>;
-    type Error = RendererError;
-
-    fn process(&mut self, chunk: &[TokenId]) -> Result<Self::Output, RendererError> {
-        self.parser.process(chunk).inspect_err(|_| self.parser.writer.capture = None)
-    }
-
-    fn finish(mut self, chunk: &[TokenId]) -> Result<Self::Output, RendererError> {
-        self.parser.finish_tokens(chunk)?;
-        if let Some(capture) = self.parser.writer.capture {
-            *self.destination = capture.sources;
-        }
-        Ok(self.parser.writer.deltas)
-    }
-}
-
-impl<F: ResponseFormat> StreamingProcessor<str> for CapturingResponse<'_, ResponseTextParser<F>> {
-    type Output = Vec<ResponseDelta>;
-    type Error = RendererError;
-
-    fn process(&mut self, chunk: &str) -> Result<Self::Output, RendererError> {
-        self.parser.process(chunk).inspect_err(|_| self.parser.writer.capture = None)
-    }
-
-    fn finish(mut self, chunk: &str) -> Result<Self::Output, RendererError> {
-        self.parser.finish_text(chunk)?;
-        if let Some(capture) = self.parser.writer.capture {
-            *self.destination = capture.sources;
-        }
-        Ok(self.parser.writer.deltas)
-    }
-}
-
-/// Holds the destination until the parser flushes successfully. A failed push invalidates the relation even if
+/// Holds the destination until the parser flushes successfully. A failed push invalidates the output even if
 /// the consumer drains earlier deltas afterwards.
 struct TrackedResponse<'a, P, U> {
     parser: P,
-    destination: &'a mut Option<Alignment<U, ResponseDeltas>>,
-    content: Option<&'a mut Option<Alignment<U, Bytes>>>,
+    output: Tracking<'a, U>,
     extent: usize,
     failed: bool,
 }
@@ -1754,11 +1790,19 @@ impl<F: ResponseFormat> StreamingProcessor<str> for TrackedResponse<'_, Response
     fn finish(mut self, text: &str) -> Result<Self::Output, RendererError> {
         self.parser.finish_text(text)?;
         if !self.failed {
-            let (deltas, content) = self.parser.writer.origins.unwrap().finish(self.extent + text.len())?;
-            if let Some(destination) = self.content {
-                *destination = content;
+            let extent = self.extent + text.len();
+            match self.output {
+                Tracking::Arguments(destination) => {
+                    *destination = Some(self.parser.writer.take_arguments(extent)?);
+                }
+                Tracking::Alignment { destination, content } => {
+                    let (deltas, bytes) = self.parser.writer.origins.unwrap().finish(extent)?;
+                    if let Some(content) = content {
+                        *content = bytes;
+                    }
+                    *destination = Some(deltas);
+                }
             }
-            *self.destination = Some(deltas);
         }
         Ok(self.parser.writer.deltas)
     }
@@ -1775,15 +1819,23 @@ impl StreamingProcessor<[TokenId]> for TrackedResponse<'_, ResponseParser<'_>, T
 
     fn finish(mut self, tokens: &[TokenId]) -> Result<Self::Output, RendererError> {
         self.parser.finish_tokens(tokens)?;
-        let writer = self.parser.writer;
+        let mut writer = self.parser.writer;
         if !self.failed {
-            let decoded = self.parser.origins.unwrap().finish(writer.continued_length, self.extent + tokens.len())?;
-            let (deltas, content) = writer.origins.unwrap().finish(decoded.target_extent())?;
-            let alignment = decoded.then(&deltas)?;
-            if let Some(destination) = self.content {
-                *destination = content.map(|alignment| decoded.then(&alignment)).transpose()?;
+            match self.output {
+                Tracking::Arguments(destination) => {
+                    *destination = Some(writer.take_arguments(writer.bytes.end)?);
+                }
+                Tracking::Alignment { destination, content } => {
+                    let decoded =
+                        self.parser.origins.unwrap().finish(writer.continued_length, self.extent + tokens.len())?;
+                    let (deltas, bytes) = writer.origins.unwrap().finish(decoded.target_extent())?;
+                    let alignment = decoded.then(&deltas)?;
+                    if let Some(content) = content {
+                        *content = bytes.map(|alignment| decoded.then(&alignment)).transpose()?;
+                    }
+                    *destination = Some(alignment);
+                }
             }
-            *self.destination = Some(alignment);
         }
         Ok(writer.deltas)
     }
@@ -1820,6 +1872,7 @@ mod tests {
     use crate::renderers::conversations::{Role, ToolCall};
     use crate::renderers::gemma_4::Gemma4ResponseFormat;
     use crate::renderers::glm_5_2::Glm5_2ResponseFormat;
+    use crate::renderers::inkling_2::Inkling2ResponseFormat;
     use crate::renderers::json::JsonValue;
     use crate::renderers::mistral_5::Mistral5ResponseFormat;
     use crate::renderers::responses::ResponseDelta::{End, PartEnd, PartStart, Text, ToolCall as CallDelta};
@@ -1879,6 +1932,13 @@ mod tests {
     /// Returns a [`ResponseParser`] for the Mistral 5 format.
     fn parser(tokenizer: &TestTokenizer) -> ResponseParser<'_> {
         ResponseParser::new(tokenizer, Mistral5ResponseFormat::default(), &[]).unwrap()
+    }
+
+    #[test]
+    fn test_tool_call_arguments_new() {
+        let arguments = ToolCallArguments::new(2, ArgumentSyntax::Json);
+        assert_eq!(arguments.part(), 2);
+        assert_eq!(arguments.syntax(), ArgumentSyntax::Json);
     }
 
     #[test]
@@ -1971,6 +2031,23 @@ mod tests {
     }
 
     #[test]
+    fn test_response_writer_annotate_arguments() {
+        let mut writer = ResponseWriter::new();
+        writer.track_arguments();
+        writer.start_part(ResponsePartKind::ToolCall, 0);
+        writer.annotate_arguments(4..8, ArgumentSyntax::Native);
+        assert_eq!(writer.deltas, [PartStart(ResponsePartKind::ToolCall)]);
+        let annotations = writer.take_arguments(10).unwrap();
+        assert_eq!(annotations.entries(), &[(4..8, ToolCallArguments::new(0, ArgumentSyntax::Native))]);
+    }
+
+    #[test]
+    #[should_panic(expected = "arguments should belong to an open tool call")]
+    fn test_response_writer_annotate_arguments_closed() {
+        ResponseWriter::new().annotate_arguments(0..0, ArgumentSyntax::Json);
+    }
+
+    #[test]
     fn test_response_writer_end_part() {
         let mut writer = ResponseWriter::new();
         writer.end_part(0);
@@ -2038,10 +2115,21 @@ mod tests {
         // The parser discards the remainder of this chunk and all subsequent chunks.
         let format = BodyFormat { terminators: ["<end><next>", "<end>"], in_body: false };
         let tokenizer = TestTokenizer::new(&format.terminators);
-        let mut parser = ResponseParser::new(&tokenizer, format, &[]).unwrap();
+        let parser = ResponseParser::new(&tokenizer, format, &[]).unwrap();
+        let mut annotations = None;
+        let mut parser = parser.with_argument_annotations(&mut annotations);
         let response = tokens(&tokenizer, "name:é<end>ignored");
         assert_eq!(final_message(&parser.process(&response).unwrap()), Message::text(Role::Assistant, "é"));
         assert_eq!(parser.finish(&response), Ok(vec![]));
+        assert_eq!(annotations.unwrap().extent(), "name:é<end>".len());
+
+        // Text input already has a byte position for every character, even those the format ignores.
+        let format = BodyFormat { terminators: ["<end><next>", "<end>"], in_body: false };
+        let mut annotations = None;
+        let mut parser = ResponseTextParser::new(format).with_argument_annotations(&mut annotations);
+        parser.process("name:é<end>ignored").unwrap();
+        assert_eq!(parser.finish("more"), Ok(vec![]));
+        assert_eq!(annotations.unwrap().extent(), "name:é<end>ignoredmore".len());
     }
 
     #[test]
@@ -2135,7 +2223,7 @@ mod tests {
     }
 
     #[test]
-    fn test_response_parser_with_argument_capture() {
+    fn test_response_parser_with_argument_annotations() {
         let tokenizer = TestTokenizer::new(&[
             "<tool_call>",
             "</tool_call>",
@@ -2147,25 +2235,85 @@ mod tests {
         let arguments = "<arg_key>code</arg_key><arg_value> 001 </arg_value>";
         let response = format!("<tool_call>f{arguments}</tool_call><tool_call>g</tool_call><tool_call>h");
         let parser = ResponseParser::new(&tokenizer, Glm5_2ResponseFormat::default(), &[]).unwrap();
-        let mut sources = Vec::new();
-        let mut stream = parser.with_argument_capture(&mut sources).then(MessageBuilder::new());
+        let mut annotations = None;
+        let mut stream = parser.with_argument_annotations(&mut annotations).then(MessageBuilder::new());
         for token in tokens(&tokenizer, &response) {
             assert_eq!(stream.process(&[token]), Ok(None));
         }
         assert_eq!(stream.finish(&[]).unwrap().unwrap().parts().len(), 2);
-        assert_eq!(sources, [ArgumentSource::Native(arguments.to_string()), ArgumentSource::Native(String::new())]);
+
+        let annotations = annotations.unwrap();
+        let start = "<tool_call>f".len();
+        let point = response.find("</tool_call><tool_call>h").unwrap();
+        let empty = (point..point, ToolCallArguments::new(1, ArgumentSyntax::Native));
+        assert_eq!(annotations.extent(), response.len());
+        assert_eq!(
+            annotations.entries(),
+            &[(start..start + arguments.len(), ToolCallArguments::new(0, ArgumentSyntax::Native)), empty.clone()],
+        );
+        assert_eq!(annotations.points_at(point).unwrap().collect::<Vec<_>>(), [&empty]);
     }
 
     #[test]
-    fn test_response_parser_with_argument_capture_error() {
+    fn test_response_parser_with_argument_annotations_inside_token() {
+        // The entire envelope is one ordinary token. Its token range cannot isolate the argument object.
+        let tokenizer = HuggingFaceTokenizer::from_json(
+            r#"{
+                "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+                "decoder": {"type": "ByteLevel"},
+                "model": {
+                    "type": "BPE",
+                    "vocab": {
+                        "<|content_invoke_tool_json|>": 0,
+                        "{\"name\":\"f\",\"args\":{}}": 1,
+                        "<|end_message|>": 2
+                    },
+                    "merges": []
+                }
+            }"#,
+        )
+        .unwrap();
+        let parser = ResponseParser::new(&tokenizer, Inkling2ResponseFormat::default(), &[]).unwrap();
+        let mut annotations = None;
+        parser.with_argument_annotations(&mut annotations).finish(&[0, 1, 2]).unwrap();
+        let start = r#"<|content_invoke_tool_json|>{"name":"f","args":"#.len();
+        assert_eq!(
+            annotations.unwrap().entries(),
+            &[(start..start + 2, ToolCallArguments::new(0, ArgumentSyntax::Json))]
+        );
+    }
+
+    #[test]
+    fn test_response_parser_with_argument_annotations_continuation() {
+        // The first call opens in the prompt. Only the second call contributes an entry, at its full message index.
+        let tokenizer = tokenizer();
+        let prefix = "é[TOOL_CALLS]f";
+        let sample = "[ARGS]{}[TOOL_CALLS]g[ARGS]";
+        let parser =
+            ResponseParser::new(&tokenizer, Mistral5ResponseFormat::default(), &tokens(&tokenizer, prefix)).unwrap();
+        let builder = parser.message_builder().unwrap();
+        let mut annotations = None;
+        let mut stream = parser.with_argument_annotations(&mut annotations).then(builder);
+        assert_eq!(stream.process(&tokens(&tokenizer, sample)), Ok(None));
+        let message = stream.finish(&tokens(&tokenizer, "{}</s>")).unwrap().unwrap();
+        assert_eq!(message.parts().len(), 3);
+
+        let start = prefix.len() + sample.len();
+        let annotations = annotations.unwrap();
+        assert_eq!(annotations.extent(), start + "{}</s>".len());
+        assert_eq!(annotations.entries(), &[(start..start + 2, ToolCallArguments::new(2, ArgumentSyntax::Json))]);
+    }
+
+    #[test]
+    fn test_response_parser_with_argument_annotations_error() {
         let tokenizer = TestTokenizer::new(&["[TOOL_CALLS]", "[ARGS]", "[THINK]"]);
         let parser = ResponseParser::new(&tokenizer, Mistral5ResponseFormat::default(), &[]).unwrap();
-        let mut sources = Vec::new();
-        let mut stream = parser.with_argument_capture(&mut sources);
+        let mut annotations = None;
+        let mut stream = parser.with_argument_annotations(&mut annotations);
         assert!(stream.process(&tokens(&tokenizer, "[TOOL_CALLS]f[ARGS]{}[THINK]")).is_err());
         assert!(!stream.process(&[]).unwrap().is_empty());
         stream.finish(&[]).unwrap();
-        assert!(sources.is_empty());
+        assert_eq!(annotations, None);
     }
 
     #[allow(clippy::single_range_in_vec_init)]
@@ -2503,28 +2651,34 @@ mod tests {
     }
 
     #[test]
-    fn test_response_text_parser_with_argument_capture() {
+    fn test_response_text_parser_with_argument_annotations() {
         let arguments = r#" { "z" : "\u0041", "x" : -1.234500e+12 }  "#;
         let response = format!("[TOOL_CALLS]f[ARGS]{arguments}</s>");
-        let mut sources = Vec::new();
+        let mut annotations = None;
         for split in 0..=response.len() {
             let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
-            let mut stream = parser.with_argument_capture(&mut sources);
+            let mut stream = parser.with_argument_annotations(&mut annotations);
             stream.process(&response[..split]).unwrap();
             stream.finish(&response[split..]).unwrap();
-            assert_eq!(sources, [ArgumentSource::Json(arguments.to_string())]);
+            let annotations = annotations.take().unwrap();
+            let start = "[TOOL_CALLS]f[ARGS]".len();
+            assert_eq!(annotations.extent(), response.len());
+            assert_eq!(
+                annotations.entries(),
+                &[(start..start + arguments.len(), ToolCallArguments::new(0, ArgumentSyntax::Json))],
+            );
         }
     }
 
     #[test]
-    fn test_response_text_parser_with_argument_capture_error() {
+    fn test_response_text_parser_with_argument_annotations_error() {
         let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
-        let mut sources = Vec::new();
-        let mut stream = parser.with_argument_capture(&mut sources);
-        assert!(stream.process("[TOOL_CALLS]f[ARGS]{}[THINK]").is_err());
+        let mut annotations = Some(Annotations::new(0, []).unwrap());
+        let mut stream = parser.with_argument_annotations(&mut annotations);
+        assert!(stream.process("[TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]g[THINK]").is_err());
         assert!(!stream.process("").unwrap().is_empty());
         stream.finish("").unwrap();
-        assert!(sources.is_empty());
+        assert_eq!(annotations, None);
     }
 
     #[allow(clippy::single_range_in_vec_init)]

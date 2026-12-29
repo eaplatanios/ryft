@@ -13,8 +13,8 @@ use crate::renderers::conversations::{
 use crate::renderers::json::{JsonError, JsonFormat, JsonReader, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
-    ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta, ValueDelta,
-    malformed, push_json_argument, unexpected_marker,
+    ArgumentSyntax, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta,
+    ValueDelta, malformed, push_json_argument, unexpected_marker,
 };
 use crate::renderers::{Renderer, RendererError, is_special_token, special_token, unsupported};
 use crate::{AlignedOutput, Annotations, TokenId, Tokenizer, Tokens};
@@ -1312,12 +1312,15 @@ struct Gemma4Call {
 
     /// First byte of `call:` in the response.
     start: usize,
+
+    /// Byte of the opening brace in the response, established when the reader emits the name.
+    arguments_start: usize,
 }
 
 impl Gemma4Call {
     /// Starts a tool call at byte position `start`, immediately after its opening marker.
     fn new(start: usize) -> Self {
-        Self { syntax: Gemma4ToolCall::new(), arguments: Gemma4Arguments::new(), start }
+        Self { syntax: Gemma4ToolCall::new(), arguments: Gemma4Arguments::new(), start, arguments_start: start }
     }
 
     /// Emits the function name at the opening brace and streams the argument object thereafter.
@@ -1327,7 +1330,6 @@ impl Gemma4Call {
             && self.syntax.in_string()
         {
             self.syntax.position += text.len();
-            writer.capture_arguments(text);
             if let Ok(reader) = &mut self.arguments.reader
                 && reader.advance_string(text)
             {
@@ -1338,9 +1340,6 @@ impl Gemma4Call {
         }
 
         let position = writer.part_start();
-        let (Text(text) | Marker(text)) = piece;
-        let offset = self.syntax.position;
-        let mut capture = self.syntax.arguments.then_some(0);
         let mut result = Ok(());
         self.syntax
             .push(piece, |piece, bytes| {
@@ -1357,19 +1356,14 @@ impl Gemma4Call {
                             )));
                             return;
                         }
+                        self.arguments_start = source.end;
                         writer.push_tool_call(ToolCallDelta::Name(name.to_string()), source);
-                        capture = Some(bytes.end - offset);
                     }
                     piece => result = self.arguments.push(piece, source, writer),
                 }
             })
             .map_err(|_| malformed(format!("the tool call at position {position} does not start with `call:`")))?;
-        result?;
-
-        if let Some(start) = capture {
-            writer.capture_arguments(&text[start..]);
-        }
-        Ok(())
+        result
     }
 
     /// Flushes the final word and checks the argument grammar before closing the call.
@@ -1391,7 +1385,7 @@ impl Gemma4Call {
         result.map_err(|error| {
             malformed(format!("the arguments of the tool call at position {position} are not valid: {error}"))
         })?;
-        writer.finish_arguments(false);
+        writer.annotate_arguments(self.arguments_start..end, ArgumentSyntax::Native);
         Ok(())
     }
 }
@@ -1820,7 +1814,7 @@ mod tests {
     use serde_json::json;
 
     use crate::renderers::conversations::{ToolCall, ToolNamespace, Turn, VideoFrame};
-    use crate::renderers::responses::{ArgumentSource, ResponseDelta, ResponseEnd, ResponseTextParser};
+    use crate::renderers::responses::{ResponseDelta, ResponseEnd, ResponseTextParser, ToolCallArguments};
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
         assert_response_regions, assert_resumed, assert_sampled_response, assert_streamed, final_message, rendered,
@@ -4032,18 +4026,29 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_4_response_format_process_capture() {
+    fn test_gemma_4_response_format_process_argument_annotations() {
+        let prefix = "東京<|tool_call>call:f";
         let arguments = r#"{note:<|"|>a\b, "c"<|"|>,x:-1.20e+4}"#;
+        let response = format!("{prefix}{arguments}<tool_call|><|tool_response>");
+        let range = prefix.len()..prefix.len() + arguments.len();
+        let expected = [(range, ToolCallArguments::new(1, ArgumentSyntax::Native))];
+
+        // The function name and the opening brace arrive in the same piece.
+        let mut annotations = None;
+        let parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+        parser.with_argument_annotations(&mut annotations).finish(&response).unwrap();
+        assert_eq!(annotations.unwrap().entries(), &expected);
+
+        // Splitting the preceding characters across tokens preserves the same byte positions.
         let tokenizer = TestTokenizer::new(&SPECIAL_TOKENS);
-        let response = tokens(&tokenizer, &format!("<|tool_call>call:f{arguments}<tool_call|><|tool_response>"));
         let parser = ResponseParser::new(&tokenizer, Gemma4ResponseFormat::default(), &[]).unwrap();
-        let mut sources = Vec::new();
-        let mut stream = parser.with_argument_capture(&mut sources);
-        for token in response {
+        let mut annotations = None;
+        let mut stream = parser.with_argument_annotations(&mut annotations);
+        for token in tokens(&tokenizer, &response) {
             stream.process(&[token]).unwrap();
         }
         stream.finish(&[]).unwrap();
-        assert_eq!(sources, [ArgumentSource::Native(arguments.to_string())]);
+        assert_eq!(annotations.unwrap().entries(), &expected);
     }
 
     #[test]

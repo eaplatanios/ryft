@@ -12,8 +12,8 @@ use crate::renderers::conversations::{
 use crate::renderers::json::{JsonError, JsonFormat, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
-    ResponseEnd, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta,
-    ValueDelta, malformed, unexpected_marker,
+    ArgumentSyntax, ResponseEnd, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter,
+    ToolCallDelta, ValueDelta, malformed, unexpected_marker,
 };
 use crate::renderers::{Renderer, RendererError, content_output, require_text, special_token, unsupported};
 use crate::{AlignedOutput, Annotations, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, Tokens};
@@ -728,6 +728,9 @@ pub struct Glm5_2ToolCall {
     /// Contents of the open field, excluding its delimiters.
     text: String,
 
+    /// Decoded byte of the first `<arg_key>`, or of `</tool_call>` for a call without arguments.
+    arguments_start: usize,
+
     /// Checks for ordinary GLM responses. A custom format can leave these decisions to its consumer.
     validation: Option<Glm5_2CallValidation>,
 }
@@ -756,10 +759,6 @@ impl Glm5_2ToolCall {
         writer: &mut ResponseWriter,
         tools: &[Tool],
     ) -> Result<(), RendererError> {
-        if self.state != Name && !matches!(piece, Marker("</tool_call>")) {
-            let (Text(text) | Marker(text)) = piece;
-            writer.capture_arguments(text);
-        }
         let end = writer.bytes().start;
         let bytes = end.saturating_sub(self.text.len())..end;
         match (self.state, piece) {
@@ -769,6 +768,7 @@ impl Glm5_2ToolCall {
                     validation.tool = tools.iter().position(|tool| tool.name() == self.text);
                 }
                 writer.push_tool_call(ToolCallDelta::Name(take(&mut self.text)), bytes);
+                self.arguments_start = end;
                 self.state = BeforeKey;
                 return self.process_piece(piece, range, writer, tools);
             }
@@ -807,7 +807,7 @@ impl Glm5_2ToolCall {
                         return Err(malformed(format!("the tool call at position {start} has a repeated key")));
                     }
                 }
-                writer.finish_arguments(false);
+                writer.annotate_arguments(self.arguments_start..end, ArgumentSyntax::Native);
                 writer.end_part(range.end);
                 self.state = Complete;
             }

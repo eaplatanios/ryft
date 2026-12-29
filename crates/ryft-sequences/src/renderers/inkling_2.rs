@@ -11,8 +11,8 @@ use crate::renderers::conversations::{
 use crate::renderers::json::{JsonError, JsonFormat, JsonReader, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
-    ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta, ValueDelta,
-    malformed, push_json_argument, unexpected_marker,
+    ArgumentSyntax, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta,
+    ValueDelta, malformed, push_json_argument, unexpected_marker,
 };
 use crate::renderers::{Renderer, RendererError, content_output, special_token, unsupported};
 use crate::{AlignedOutput, TokenId, Tokenizer, Tokens};
@@ -676,10 +676,9 @@ impl Inkling2ToolCall {
         self.text_input && self.reader.as_ref().is_ok_and(JsonReader::in_string)
     }
 
-    /// Reads a fragment without retaining the payload unless the caller requested its spelling.
+    /// Reads a fragment without retaining the payload.
     fn push(&mut self, text: &str, writer: &mut ResponseWriter) {
         let Ok(reader) = &mut self.reader else { return };
-        writer.capture_arguments(text);
         if let Err(error) = reader.push(text, |delta, bytes| self.envelope.push(delta, bytes, writer)) {
             self.reader = Err(error);
         }
@@ -706,7 +705,7 @@ impl Inkling2ToolCall {
             )));
         };
         writer.push_tool_call(ToolCallDelta::Name(name), bytes);
-        writer.finish_envelope_arguments(arguments);
+        writer.annotate_arguments(arguments, ArgumentSyntax::Json);
         Ok(())
     }
 }
@@ -726,7 +725,7 @@ struct Inkling2Envelope {
     /// Function name and its source bytes in the response, excluding quotes.
     name: Option<(String, Range<usize>)>,
 
-    /// Span of the argument object in the document, including the braces.
+    /// Span of the argument object in the decoded response, including the braces.
     arguments: Option<Range<usize>>,
 
     /// Whether the envelope has a `name` key, regardless of the type of its value.
@@ -770,8 +769,8 @@ impl Inkling2Envelope {
                 name.push_str(&text);
                 span.end = source.end;
             }
-            (1, "args", ValueDelta::ObjectStart) => self.arguments = Some(bytes),
-            (1, "args", ValueDelta::ObjectEnd) => self.arguments.as_mut().unwrap().end = bytes.end,
+            (1, "args", ValueDelta::ObjectStart) => self.arguments = Some(source),
+            (1, "args", ValueDelta::ObjectEnd) => self.arguments.as_mut().unwrap().end = source.end,
             (2.., "args", delta) if self.arguments.is_some() => {
                 push_json_argument(writer, delta, source, self.depth - 1);
             }
@@ -870,7 +869,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::renderers::conversations::{ToolNamespace, Turn};
-    use crate::renderers::responses::{ArgumentSource, ResponseDelta, ResponseEnd, ResponseTextParser};
+    use crate::renderers::responses::{ResponseDelta, ResponseEnd, ResponseTextParser, ToolCallArguments};
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
         assert_response_regions, assert_resumed, assert_sampled_response, assert_streamed, final_message, object,
@@ -2256,9 +2255,9 @@ mod tests {
     #[test]
     fn test_inkling_2_response_format_repeated_fields() {
         for payload in REPEATED_TOOL_CALL_FIELDS {
-            let mut sources = Vec::new();
+            let mut annotations = None;
             let parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
-            let mut stream = parser.with_argument_capture(&mut sources);
+            let mut stream = parser.with_argument_annotations(&mut annotations);
             assert_eq!(
                 stream.process("<|content_invoke_tool_json|>").unwrap(),
                 [ResponseDelta::PartStart(ResponsePartKind::ToolCall)],
@@ -2278,27 +2277,34 @@ mod tests {
 
             assert_eq!(stream.process(""), Ok(vec![]));
             stream.finish("").unwrap();
-            assert!(sources.is_empty());
+            assert_eq!(annotations, None);
         }
     }
 
     #[test]
     fn test_inkling_2_response_format_repeated_argument_keys() {
         let arguments = r#"{ "data": [ {"name":"a","name":"\u0041"} ], "args": 0, "args": -1.20e2 }"#;
-        let response = format!(r#"<|content_invoke_tool_json|>{{"args": {arguments} ,"name":"g"}}"#);
-        let mut sources = Vec::new();
-        let parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
-        let mut stream = parser.with_argument_capture(&mut sources);
-        let mut deltas = stream.process(&response).unwrap();
-        deltas.extend(stream.finish("<|end_message|><|content_model_end_sampling|>").unwrap());
         let call = ToolCall::new("g", JsonValue::parse(r#"{"data":[{"name":"A"}],"args":-120.0}"#).unwrap()).unwrap();
         let message = Message::new(Role::Assistant).with_tool_call(call);
-        assert_eq!(final_message(&deltas), message);
-        assert_eq!(sources, [ArgumentSource::Json(arguments.to_string())]);
-
         let renderer = renderer();
-        let response = format!("{response}<|end_message|>");
-        assert_eq!(renderer.parse(&tokens(renderer.tokenizer(), &response)), Ok(message));
+        for response in [
+            format!(r#"<|content_invoke_tool_json|>{{"args": {arguments} ,"name":"g"}}"#),
+            format!(r#"<|content_invoke_tool_json|>{{"name":"g","args": {arguments} }}"#),
+        ] {
+            let mut annotations = None;
+            let parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
+            let mut stream = parser.with_argument_annotations(&mut annotations);
+            let mut deltas = stream.process(&response).unwrap();
+            deltas.extend(stream.finish("<|end_message|><|content_model_end_sampling|>").unwrap());
+            assert_eq!(final_message(&deltas), message);
+
+            let start = response.find(arguments).unwrap();
+            let label = ToolCallArguments::new(0, ArgumentSyntax::Json);
+            assert_eq!(annotations.unwrap().entries(), &[(start..start + arguments.len(), label)]);
+
+            let response = format!("{response}<|end_message|>");
+            assert_eq!(renderer.parse(&tokens(renderer.tokenizer(), &response)), Ok(message.clone()));
+        }
     }
 
     #[allow(clippy::single_range_in_vec_init)]
@@ -2329,9 +2335,9 @@ mod tests {
         assert_eq!(final_message(&deltas), Message::new(Role::Assistant).with_is_complete(false));
 
         // Without a closing delimiter, only the first name and the original argument preview are available.
-        let mut sources = Vec::new();
+        let mut annotations = None;
         let parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
-        let mut stream = parser.with_argument_capture(&mut sources);
+        let mut stream = parser.with_argument_annotations(&mut annotations);
         let mut deltas = stream.process(r#"<|content_invoke_tool_json|>{"name":"first","args":{"x":1},"#).unwrap();
         deltas.extend(stream.finish(r#""args":{"y":2},"name":"second"}"#).unwrap());
         assert_eq!(
@@ -2344,6 +2350,6 @@ mod tests {
             ],
         );
         assert_eq!(final_message(&deltas), Message::new(Role::Assistant).with_is_complete(false));
-        assert!(sources.is_empty());
+        assert!(annotations.unwrap().entries().is_empty());
     }
 }
