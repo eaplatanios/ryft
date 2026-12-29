@@ -207,15 +207,13 @@ pub struct MuseRenderer<T: Tokenizer> {
     stop_tokens: [TokenId; 2],
 }
 
-// TODO(eaplatanios): Review this module.
-
 impl<T: Tokenizer> MuseRenderer<T> {
     /// Creates a [`MuseRenderer`] for `template` with the given `tokenizer` and no current date.
     ///
     /// # Errors
     ///
-    /// Returns [`RendererError::MissingSpecialToken`] if a token of the format is missing or is an ordinary token of
-    /// `tokenizer`.
+    /// Returns [`RendererError::MissingSpecialToken`] if a token of the format is missing or is an ordinary token
+    /// of `tokenizer`.
     pub fn new(tokenizer: T, template: MuseTemplate) -> Result<Self, RendererError> {
         let special_tokens = MuseSpecialTokens {
             begin_of_text: require_special_token(&tokenizer, "<|begin_of_text|>")?,
@@ -229,7 +227,6 @@ impl<T: Tokenizer> MuseRenderer<T> {
             image_placeholder: require_special_token(&tokenizer, "<|patch|>")?,
         };
         let stop_tokens = [special_tokens.end_of_text, special_tokens.end_of_turn];
-
         Ok(Self {
             tokenizer,
             template,
@@ -244,6 +241,7 @@ impl<T: Tokenizer> MuseRenderer<T> {
     /// after the knowledge cutoff. The chat template of the release uses the date of the system clock when its caller
     /// supplies none, so set the date to reproduce its output. Without a date, or with an empty one, the system block
     /// omits it like the template does for a `current_date` of `None`.
+    #[inline]
     pub fn with_current_date(mut self, current_date: impl Into<String>) -> Self {
         let current_date = current_date.into();
         self.current_date = (!current_date.is_empty()).then_some(current_date);
@@ -253,6 +251,7 @@ impl<T: Tokenizer> MuseRenderer<T> {
     /// Selects the template's `tool_name_only` mode when `enabled` is true. The system block then names deferred
     /// members of a deferred namespace and omits the descriptions of deferred functions and namespaces. The default
     /// `tool_name_and_description` mode preserves their descriptions but hides deferred members of deferred namespaces.
+    #[inline]
     pub fn with_deferred_tool_names_only(mut self, enabled: bool) -> Self {
         self.deferred_tool_names_only = enabled;
         self
@@ -349,8 +348,9 @@ impl<T: Tokenizer> MuseRenderer<T> {
             if ended {
                 return Err(RendererError::InvalidConversation {
                     message: format!(
-                        "the `{}` message at index {index} follows sampled tokens that end the conversation with \
-                        `<|end_of_text|>`",
+                        "the `{}` message at index {} follows sampled tokens that end the conversation \
+                         with `<|end_of_text|>`",
+                        index,
                         message.role(),
                     ),
                 });
@@ -361,7 +361,7 @@ impl<T: Tokenizer> MuseRenderer<T> {
                 return Err(RendererError::InvalidConversation {
                     message: format!(
                         "the response in the `assistant` message at index {index} follows sampled tokens that end \
-                        inside a block",
+                         inside a block",
                     ),
                 });
             }
@@ -369,6 +369,7 @@ impl<T: Tokenizer> MuseRenderer<T> {
             if !continuing || message.role() != Role::Assistant {
                 rendering.begin_turn();
             }
+
             rendering.add_message(index);
             unfinished = false;
             continuing = match message.role() {
@@ -405,11 +406,13 @@ impl<T: Tokenizer> MuseRenderer<T> {
                         self.render_tool_result(rendering, name, source, result, index)?;
                         rendering.end_region();
                     }
+
                     false
                 }
                 Role::Assistant => match message.response_tokens() {
                     Some(response_tokens) => {
                         self.render_generation_prompt(rendering)?;
+
                         let stop_token = rendering.push_response_tokens(
                             response_tokens,
                             &self.stop_tokens,
@@ -418,6 +421,7 @@ impl<T: Tokenizer> MuseRenderer<T> {
                         )?;
                         let ends_with_message =
                             response_tokens.sampled_tokens().last() == Some(&special_tokens.end_of_message);
+
                         ended = stop_token == Some(special_tokens.end_of_text);
                         unfinished = stop_token.is_none() && !ends_with_message;
 
@@ -425,6 +429,7 @@ impl<T: Tokenizer> MuseRenderer<T> {
                         if unfinished && index + 1 < messages.len() {
                             rendering.push_tokens(&[special_tokens.end_of_turn])?;
                         }
+
                         ends_with_message
                     }
                     None => {
@@ -448,6 +453,7 @@ impl<T: Tokenizer> MuseRenderer<T> {
                     message: "a prompt cannot follow sampled tokens that end the conversation".to_string(),
                 });
             }
+
             if unfinished {
                 return Err(RendererError::InvalidConversation {
                     message: "a prompt cannot follow sampled tokens that end inside a block".to_string(),
@@ -457,6 +463,7 @@ impl<T: Tokenizer> MuseRenderer<T> {
             if !continuing {
                 rendering.begin_turn();
             }
+
             rendering.begin_region(Region::GenerationPrefix);
             self.render_generation_prompt(rendering)?;
             rendering.end_region();
@@ -548,8 +555,8 @@ impl<T: Tokenizer> MuseRenderer<T> {
         rendering.push_text(
             "\n\nUse the appropriate recipient for each message:\n\n\
              - \"self\": private reasoning and tool planning.\n\
-             - \"commentary\": user-visible intermediate updates while the assistant will continue working, including \
-             messages sent to the user before or between tool calls.\n",
+             - \"commentary\": user-visible intermediate updates while the assistant will continue working, \
+             including messages sent to the user before or between tool calls.\n",
             None,
         );
         if !tools.is_empty() {
@@ -570,6 +577,7 @@ impl<T: Tokenizer> MuseRenderer<T> {
             rendering.push_text(&escape_header(&recipient), None);
             rendering.push_text("\"", None);
         }
+
         rendering.push_text(", \"user\".", None);
         rendering.push_tokens(&[self.special_tokens.end_of_turn])
     }
@@ -639,8 +647,8 @@ impl<T: Tokenizer> MuseRenderer<T> {
             };
             let deferred_namespace = namespace.is_some_and(ToolNamespace::defer_loading);
 
-            // If every member opts out, the template still defers the entire namespace. An explicit false takes
-            // effect only when at least one member inherits deferral or explicitly requests it.
+            // If every member opts out, the template still defers the entire namespace. An explicit false takes effect
+            // only when at least one member inherits deferral or explicitly requests it.
             let has_deferred_member =
                 deferred_namespace && functions.iter().any(|tool| tool.defer_loading() != Some(false));
             for tool in functions {
@@ -649,6 +657,7 @@ impl<T: Tokenizer> MuseRenderer<T> {
                     None => Cow::Borrowed(tool.name()),
                 };
                 validate_tool_name(&name)?;
+
                 if tool.r#type() == "namespace" {
                     return Err(RendererError::InvalidConversation {
                         message: format!(
@@ -713,6 +722,7 @@ impl<T: Tokenizer> MuseRenderer<T> {
                 rendering.end_region();
             }
         }
+
         rendering.push_text("\n\n", None);
         Ok(recipients)
     }
@@ -779,8 +789,8 @@ impl<T: Tokenizer> MuseRenderer<T> {
         rendering.push_tokens(&[self.special_tokens.end_of_turn])
     }
 
-    /// Appends `content`, which is in the message with the role `role` and the index `index`, to `rendering`. Adjacent
-    /// text is encoded together so that merges can cross the boundaries of content parts.
+    /// Appends `content`, which is in the message with the role `role` and the index `index`, to `rendering`.
+    /// Adjacent text is encoded together so that merges can cross the boundaries of content parts.
     fn render_content(
         &self,
         rendering: &mut RenderedConversationBuilder<'_, T>,
@@ -806,8 +816,8 @@ impl<T: Tokenizer> MuseRenderer<T> {
         }
     }
 
-    /// Appends the blocks of the assistant `message` to `rendering` and returns whether they end with `<|eom|>`, after
-    /// which the model samples the opener of the next assistant message.
+    /// Appends the blocks of the assistant `message` to `rendering` and returns whether they end with `<|eom|>`,
+    /// after which the model samples the opener of the next assistant message.
     ///
     /// # Parameters
     ///
@@ -816,8 +826,8 @@ impl<T: Tokenizer> MuseRenderer<T> {
     ///   - `index`: Index of `message`.
     ///   - `continuing`: Whether the previous message ended with `<|eom|>`, which makes the opener of this message
     ///     supervised if the message is complete. The prompt supplies the opener of an incomplete message.
-    ///   - `followed_by_assistant`: Whether a complete assistant message without sampled tokens follows this one, in
-    ///     which case its last tool call ends with `<|eom|>` instead of `<|eot|>`.
+    ///   - `followed_by_assistant`: Whether a complete assistant message without sampled tokens follows this one,
+    ///     in which case its last tool call ends with `<|eom|>` instead of `<|eot|>`.
     fn render_assistant_message(
         &self,
         rendering: &mut RenderedConversationBuilder<'_, T>,
@@ -865,6 +875,7 @@ impl<T: Tokenizer> MuseRenderer<T> {
                     MessagePart::ToolCall(_) => message.is_complete() && !followed_by_assistant,
                     MessagePart::Commentary(_) | MessagePart::Reasoning(_) | MessagePart::ToolResult(_) => false,
                 };
+
             let block_end = if is_last && message.open_part().is_some() {
                 [].as_slice()
             } else if ends_turn {
@@ -872,6 +883,7 @@ impl<T: Tokenizer> MuseRenderer<T> {
             } else {
                 from_ref(&special_tokens.end_of_message)
             };
+
             ends_with_message = !ends_turn;
 
             // The region of content excludes the header, which adjacent content parts share.
@@ -933,6 +945,7 @@ impl<T: Tokenizer> MuseRenderer<T> {
                     message: format!("the value of tool argument `{key}` contains the closing tag `</atem:parameter>`"),
                 });
             }
+
             writeln!(markup, "<atem:parameter name=\"{}\">{}</atem:parameter>", escape_attribute(key), escape(&value))
                 .unwrap();
         }
@@ -983,9 +996,9 @@ impl<T: Tokenizer> Renderer for MuseRenderer<T> {
 /// Each part of a response is a block `<|start|>assistant to={recipient}<|message|>{body}<|eom|>`, where the first
 /// block can lack the `<|start|>assistant` from the prompt and the last one can end with `<|eot|>`. The recipient
 /// determines the kind of the part. Each parameter produces a [`ValueDelta::Literal`] at its closing tag. The
-/// [`MessageBuilder`](crate::MessageBuilder) parses it as JSON if possible and otherwise keeps the exact text. The
-/// invocation determines the function name, which can differ from the recipient. The parser publishes that name after
-/// the arguments, once it has validated the entire block.
+/// [`MessageBuilder`](crate::MessageBuilder) parses it as JSON if possible and otherwise keeps the exact text.
+/// The invocation determines the function name, which can differ from the recipient. The parser publishes that
+/// name after the arguments, once it has validated the entire block.
 #[derive(Clone, Debug, Default)]
 pub struct MuseResponseFormat {
     /// Part of the block that comes next.
@@ -1002,8 +1015,8 @@ impl MuseResponseFormat {
                     message: format!("the block at position {start} ends before `<|message|>`"),
                 });
             }
-            // The region of content excludes the end marker, like the region of a rendered content part.
             MuseResponseState::Body if writer.open_part() == Some(ResponsePartKind::Text) => {
+                // The region of content excludes the end marker, like the region of a rendered content part.
                 writer.end_part(range.start)
             }
             MuseResponseState::Body => writer.end_part(range.end),
@@ -1073,18 +1086,22 @@ impl ResponseFormat for MuseResponseFormat {
                 let (kind, start) = match recipient {
                     Some("self") => (ResponsePartKind::Reasoning, *start),
                     Some("commentary") => (ResponsePartKind::Commentary, *start),
-                    // The region of content excludes the header, like the region of a rendered content part.
-                    Some("user") => (ResponsePartKind::Text, range.end),
+                    Some("user") => {
+                        // The region of content excludes the header, like the region of a rendered content part.
+                        (ResponsePartKind::Text, range.end)
+                    }
                     Some(_) => (ResponsePartKind::ToolCall, *start),
                     None => {
                         return Err(RendererError::MalformedResponse {
                             message: format!(
-                                "expected the header `{prefix}{{recipient}}` in the block at position {start}"
+                                "expected the header `{prefix}{{recipient}}` in the block at position {start}",
                             ),
                         });
                     }
                 };
+
                 writer.start_part(kind, start);
+
                 self.state = if kind == ResponsePartKind::ToolCall {
                     MuseResponseState::Call(Invocation { start: writer.bytes().end, ..Invocation::default() })
                 } else {
@@ -1108,6 +1125,7 @@ impl ResponseFormat for MuseResponseFormat {
                 });
             }
         }
+
         Ok(())
     }
 
@@ -1120,6 +1138,7 @@ impl ResponseFormat for MuseResponseFormat {
                 writer.interrupt_tool_call(name, bytes);
                 return Ok(());
             }
+
             if invocation.state == InvocationState::Name && !invocation.field.is_empty() {
                 let end = writer.bytes().start;
                 let bytes = end - invocation.field.len()..end;
@@ -1283,6 +1302,8 @@ impl Invocation {
         }
     }
 }
+
+// TODO(eaplatanios): Review this module.
 
 /// Delimiter or field expected next in one Muse invocation.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
