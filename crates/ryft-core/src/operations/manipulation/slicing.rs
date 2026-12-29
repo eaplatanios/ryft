@@ -1374,6 +1374,11 @@ pub enum DynamicSliceBounds {
 /// Canonical operation name for [`DynamicSliceOperation`].
 pub const DYNAMIC_SLICE_OPERATION_NAME: &str = "dynamic_slice";
 
+// TODO(eaplatanios): Consider splitting `DynamicSliceOperation<T>` into `DynamicSliceOperation` for `ArrayType` and
+//  `DynamicSliceWithDimensionsOperation` for `ArrayIrType` so each stores only the fields it uses. The latter could
+//  derive `Serialize` and `Deserialize` directly, replacing `SerializedArrayIrDynamicSliceOperation` while preserving
+//  both wire formats.
+
 /// [`Operation`] that extracts a sub-array at runtime start indices. The [`ArrayType`] form stores its sizes
 /// and accepts scalar-array starts with unit strides, counting negative signed starts from the end of their axes
 /// under its [`allows_negative_indices`](DynamicSliceOperation::<ArrayType>::allows_negative_indices) policy and
