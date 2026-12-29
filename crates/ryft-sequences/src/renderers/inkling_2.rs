@@ -12,7 +12,7 @@ use crate::renderers::json::{JsonError, JsonFormat, JsonReader, JsonValue, write
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
     ArgumentSyntax, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta,
-    ValueDelta, malformed, push_json_argument, unexpected_marker,
+    ValueDelta, push_json_argument,
 };
 use crate::renderers::{Renderer, RendererError, content_output, special_token, unsupported};
 use crate::{AlignedOutput, TokenId, Tokenizer, Tokens};
@@ -551,7 +551,9 @@ impl ResponseFormat for Inkling2ResponseFormat {
                     }
                     Marker("<|content_invoke_tool_json|>") => ResponsePartKind::ToolCall,
                     Marker(_) | Text(_) => {
-                        return Err(malformed(format!("expected a content token at position {}", range.start)));
+                        return Err(RendererError::MalformedResponse {
+                            message: format!("expected a content token at position {}", range.start),
+                        });
                     }
                 };
                 writer.start_part(kind, start.unwrap_or(range.start));
@@ -570,7 +572,11 @@ impl ResponseFormat for Inkling2ResponseFormat {
                 writer.end_part(range.end);
                 self.state = Header(None);
             }
-            (Payload | Call(_), Marker(_)) => return Err(unexpected_marker(range.start)),
+            (Payload | Call(_), Marker(_)) => {
+                return Err(RendererError::MalformedResponse {
+                    message: format!("unexpected control token at position {}", range.start),
+                });
+            }
         }
         Ok(())
     }
@@ -578,9 +584,9 @@ impl ResponseFormat for Inkling2ResponseFormat {
     fn finish(&mut self, _position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
         match &mut self.state {
             Header(None) => Ok(()),
-            Header(Some(start)) => {
-                Err(malformed(format!("the block at position {start} ends before its content token")))
-            }
+            Header(Some(start)) => Err(RendererError::MalformedResponse {
+                message: format!("the block at position {start} ends before its content token"),
+            }),
             Call(call) if writer.is_interrupted() => {
                 if let Some((name, bytes)) = call.envelope.name.take() {
                     writer.interrupt_tool_call(name, bytes);
@@ -589,7 +595,9 @@ impl ResponseFormat for Inkling2ResponseFormat {
             }
             Payload | Call(_) => {
                 let start = writer.part_start();
-                Err(malformed(format!("the block at position {start} ends without `<|end_message|>`")))
+                Err(RendererError::MalformedResponse {
+                    message: format!("the block at position {start} ends without `<|end_message|>`"),
+                })
             }
         }
     }
@@ -691,18 +699,20 @@ impl Inkling2ToolCall {
             Ok(reader) => reader.finish(|_, _| {}),
             Err(error) => Err(error.clone()),
         }
-        .map_err(|error| {
-            malformed(format!("the payload of the tool call block at position {position} is not valid: {error}"))
+        .map_err(|error| RendererError::MalformedResponse {
+            message: format!("the payload of the tool call block at position {position} is not valid: {error}"),
         })?;
 
         let envelope = &mut self.envelope;
         let (Some((name, bytes)), Some(arguments), false) =
             (envelope.name.take(), envelope.arguments.take(), envelope.extra_field)
         else {
-            return Err(malformed(format!(
-                "the payload of the tool call block at position {position} must be a JSON object with exactly a \
-                string `name` and an object `args`",
-            )));
+            return Err(RendererError::MalformedResponse {
+                message: format!(
+                    "the payload of the tool call block at position {position} must be a JSON object with exactly a \
+                    string `name` and an object `args`",
+                ),
+            });
         };
         writer.push_tool_call_from(ToolCallDelta::Name(name), bytes);
         writer.annotate_arguments(arguments, ArgumentSyntax::Json);

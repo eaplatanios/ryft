@@ -14,7 +14,7 @@ use crate::renderers::json::{JsonError, JsonFormat, JsonReader, JsonValue, write
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
     ArgumentSyntax, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta,
-    ValueDelta, malformed, push_json_argument, unexpected_marker,
+    ValueDelta, push_json_argument,
 };
 use crate::renderers::{Renderer, RendererError, is_special_token, special_token, unsupported};
 use crate::{AlignedOutput, Annotations, TokenId, Tokenizer, Tokens};
@@ -973,14 +973,20 @@ impl Gemma4ToolCall {
                 return Ok(());
             }
             Marker(delimiter @ ("{" | "}" | "[" | "]" | ":" | ",")) | Text(delimiter) => delimiter,
-            Marker(_) => return Err(unexpected_marker(self.position)),
+            Marker(_) => {
+                return Err(RendererError::MalformedResponse {
+                    message: format!("unexpected control token at position {}", self.position),
+                });
+            }
         };
 
         if self.position < PREFIX.len() {
             let remaining = &PREFIX[self.position..];
             let length = remaining.len().min(text.len());
             if text.as_bytes()[..length] != remaining.as_bytes()[..length] {
-                return Err(malformed("the tool call does not start with `call:`"));
+                return Err(RendererError::MalformedResponse {
+                    message: "the tool call does not start with `call:`".to_string(),
+                });
             }
             self.position += length;
             if self.position < PREFIX.len() {
@@ -1034,10 +1040,12 @@ impl Gemma4ToolCall {
     /// Returns [`RendererError::MalformedResponse`] if the call has no opening brace or ends inside a string.
     pub fn finish(&mut self, mut emit: impl FnMut(Gemma4ToolCallPiece<'_>, Range<usize>)) -> Result<(), RendererError> {
         if !self.arguments {
-            return Err(malformed("the tool call ends before its arguments"));
+            return Err(RendererError::MalformedResponse {
+                message: "the tool call ends before its arguments".to_string(),
+            });
         }
         if self.in_string {
-            return Err(malformed("the tool call ends inside a string"));
+            return Err(RendererError::MalformedResponse { message: "the tool call ends inside a string".to_string() });
         }
         self.end_word(&mut emit);
         Ok(())
@@ -1106,9 +1114,10 @@ impl ResponseFormat for Gemma4ResponseFormat {
                 } else if expected.starts_with(text) {
                     *length += text.len();
                 } else {
-                    return Err(malformed(
-                        "the thought channel at position 0 does not start with `thought` and a newline",
-                    ));
+                    return Err(RendererError::MalformedResponse {
+                        message: "the thought channel at position 0 does not start with `thought` and a newline"
+                            .to_string(),
+                    });
                 }
             }
             (Thought { pending_newline }, Text(text)) => {
@@ -1153,7 +1162,11 @@ impl ResponseFormat for Gemma4ResponseFormat {
                 writer.end_part(range.end);
                 self.state = Content;
             }
-            (_, Marker(_)) => return Err(unexpected_marker(range.start)),
+            (_, Marker(_)) => {
+                return Err(RendererError::MalformedResponse {
+                    message: format!("unexpected control token at position {}", range.start),
+                });
+            }
         }
         Ok(())
     }
@@ -1166,7 +1179,9 @@ impl ResponseFormat for Gemma4ResponseFormat {
                 if let Thought { pending_newline: Some(start) } = self.state {
                     writer.push_text_from("\n", start..start + 1);
                 }
-                return Err(malformed("the thought channel at position 0 ends without `<channel|>`"));
+                return Err(RendererError::MalformedResponse {
+                    message: "the thought channel at position 0 ends without `<channel|>`".to_string(),
+                });
             }
             Call(call) if writer.is_interrupted() && !call.syntax.arguments && !call.syntax.pending().is_empty() => {
                 let end = call.start + call.syntax.position;
@@ -1176,7 +1191,9 @@ impl ResponseFormat for Gemma4ResponseFormat {
             }
             Call(_) => {
                 let start = writer.part_start();
-                return Err(malformed(format!("the tool call at position {start} ends without `<tool_call|>`")));
+                return Err(RendererError::MalformedResponse {
+                    message: format!("the tool call at position {start} ends without `<tool_call|>`"),
+                });
             }
         }
         Ok(())
@@ -1353,9 +1370,9 @@ impl Gemma4Call {
                     Gemma4ToolCallPiece::Prefix => {}
                     Gemma4ToolCallPiece::Name(name) => {
                         if validate_name(name).is_err() {
-                            result = Err(malformed(format!(
-                                "invalid function name in the tool call at position {position}"
-                            )));
+                            result = Err(RendererError::MalformedResponse {
+                                message: format!("invalid function name in the tool call at position {position}"),
+                            });
                             return;
                         }
                         self.arguments_start = source.end;
@@ -1364,7 +1381,9 @@ impl Gemma4Call {
                     piece => result = self.arguments.push(piece, source, writer),
                 }
             })
-            .map_err(|_| malformed(format!("the tool call at position {position} does not start with `call:`")))?;
+            .map_err(|_| RendererError::MalformedResponse {
+                message: format!("the tool call at position {position} does not start with `call:`"),
+            })?;
         result
     }
 
@@ -1377,15 +1396,17 @@ impl Gemma4Call {
                     self.arguments.pending.push_str(word);
                 }
             })
-            .map_err(|_| malformed(format!("the tool call at position {position} ends inside a string")))?;
+            .map_err(|_| RendererError::MalformedResponse {
+                message: format!("the tool call at position {position} ends inside a string"),
+            })?;
         let end = writer.bytes().start;
         self.arguments.delimiter(None, end..end, writer)?;
         let result = match &mut self.arguments.reader {
             Ok(reader) => reader.finish(|_, _| {}),
             Err(error) => Err(error.clone()),
         };
-        result.map_err(|error| {
-            malformed(format!("the arguments of the tool call at position {position} are not valid: {error}"))
+        result.map_err(|error| RendererError::MalformedResponse {
+            message: format!("the arguments of the tool call at position {position} are not valid: {error}"),
         })?;
         writer.annotate_arguments(self.arguments_start..end, ArgumentSyntax::Native);
         Ok(())
@@ -1458,10 +1479,14 @@ impl Gemma4Arguments {
         if matches!(delimiter, None | Some('"')) {
             let start = writer.part_start();
             if self.bare_quote {
-                return Err(malformed(format!("the tool call at position {start} has a string without `{QUOTE}`")));
+                return Err(RendererError::MalformedResponse {
+                    message: format!("the tool call at position {start} has a string without `{QUOTE}`"),
+                });
             }
             if self.invalid_key {
-                return Err(malformed(format!("invalid argument name in the tool call at position {start}")));
+                return Err(RendererError::MalformedResponse {
+                    message: format!("invalid argument name in the tool call at position {start}"),
+                });
             }
         }
         if self.bare_quote || self.invalid_key || self.reader.is_err() {

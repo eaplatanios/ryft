@@ -12,7 +12,7 @@ use crate::renderers::json::{JsonError, JsonFormat, JsonReader, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
     ArgumentSyntax, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta,
-    ValueDelta, malformed, push_json_argument, unexpected_marker,
+    ValueDelta, push_json_argument,
 };
 use crate::renderers::{Renderer, RendererError, content_output, special_token, unsupported};
 use crate::{AlignedOutput, TokenId, Tokenizer, Tokens};
@@ -523,7 +523,11 @@ impl ResponseFormat for Mistral5ResponseFormat {
             (Arguments(arguments), Marker("\"")) if arguments.in_text_string() => {
                 arguments.push("\"", writer);
             }
-            (_, Marker(_)) => return Err(unexpected_marker(range.start)),
+            (_, Marker(_)) => {
+                return Err(RendererError::MalformedResponse {
+                    message: format!("unexpected control token at position {}", range.start),
+                });
+            }
         }
         Ok(())
     }
@@ -533,7 +537,9 @@ impl ResponseFormat for Mistral5ResponseFormat {
         match &mut self.state {
             Content => writer.end_part(position),
             Reasoning => {
-                return Err(malformed(format!("the reasoning at position {start} ends without `[/THINK]`")));
+                return Err(RendererError::MalformedResponse {
+                    message: format!("the reasoning at position {start} ends without `[/THINK]`"),
+                });
             }
             ToolName(name) if writer.is_interrupted() && !name.is_empty() => {
                 let end = writer.bytes().start;
@@ -541,16 +547,18 @@ impl ResponseFormat for Mistral5ResponseFormat {
                 writer.interrupt_tool_call(take(name), bytes);
             }
             ToolName(_) => {
-                return Err(malformed(format!("the tool call at position {start} ends without `[ARGS]`")));
+                return Err(RendererError::MalformedResponse {
+                    message: format!("the tool call at position {start} ends without `[ARGS]`"),
+                });
             }
             Arguments(arguments) => {
-                arguments.finish().map_err(|error| {
-                    malformed(format!("the arguments of the tool call at position {start} are not valid: {error}"))
+                arguments.finish().map_err(|error| RendererError::MalformedResponse {
+                    message: format!("the arguments of the tool call at position {start} are not valid: {error}"),
                 })?;
                 if !arguments.object {
-                    return Err(malformed(format!(
-                        "the arguments of the tool call at position {start} must be a JSON object"
-                    )));
+                    return Err(RendererError::MalformedResponse {
+                        message: format!("the arguments of the tool call at position {start} must be a JSON object"),
+                    });
                 }
                 writer.annotate_arguments(arguments.start..writer.bytes().start, ArgumentSyntax::Json);
                 writer.end_part(position);

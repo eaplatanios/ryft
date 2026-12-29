@@ -354,18 +354,25 @@ pub trait ResponseFormat: Send {
     fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError>;
 }
 
-/// Output of a [`ResponseFormat`] for the current chunk. Positions in part boundaries count input tokens or text bytes.
-/// Ranges for individual deltas always count decoded UTF-8 bytes.
+/// Output of a [`ResponseFormat`] for the current chunk. Part boundaries count input tokens or text bytes.
+///
+/// The suffix `_from` identifies the source of an emitted [`ResponseDelta`]. Pass the decoded UTF-8 byte range
+/// that produced the delta to [`Self::push_text_from`], [`Self::push_tool_call_from`] or [`Self::boundary_from`].
+/// For example, if the format holds back a newline until the next piece, use the range of the original newline.
+///
+/// [`Self::annotate_arguments`] labels the decoded byte range itself. It emits no delta. A single annotation can
+/// span many argument deltas or mark the position of an empty argument list. Both kinds of ranges use the
+/// coordinates of [`Self::bytes`], including any prompt continuation.
 #[derive(Clone, Debug, Default)]
 pub struct ResponseWriter {
     /// Deltas waiting to be drained, including the valid prefix of a failed push.
     deltas: Vec<ResponseDelta>,
 
-    /// Optional byte origins across all pushes, independent of the part regions collected in batch mode.
+    /// Optional byte origins across all pushes, independent of the token regions of completed parts.
     origins: Option<Box<DeltaOrigins>>,
 
     /// Direct collector used only when the caller requests a complete message.
-    batch: Option<Box<BatchResponse>>,
+    collector: Option<Box<ResponseCollector>>,
 
     /// Number of prompt tokens before the first sampled token.
     continued_length: usize,
@@ -492,10 +499,10 @@ impl ResponseWriter {
             return;
         }
 
-        if let Some(batch) = &mut self.batch {
-            if matches!(batch.message, Ok(None)) {
-                batch.message = batch.builder.push_text(text).map(|()| None);
-                batch.builder.position += 1;
+        if let Some(collector) = &mut self.collector {
+            if matches!(collector.message, Ok(None)) {
+                collector.message = collector.builder.push_text(text).map(|()| None);
+                collector.builder.position += 1;
             }
         } else {
             self.emit(ResponseDelta::Text(text.to_string()), bytes);
@@ -535,11 +542,11 @@ impl ResponseWriter {
             return;
         }
 
-        if let Some(batch) = &mut self.batch {
+        if let Some(collector) = &mut self.collector {
             let range =
                 self.part_start.saturating_sub(self.continued_length)..end.saturating_sub(self.continued_length);
             if !range.is_empty() {
-                batch.regions.push((range, Region::Part { message: 0, part: self.parts }));
+                collector.regions.push((range, Region::Part { message: 0, part: self.parts }));
             }
         }
 
@@ -583,17 +590,17 @@ impl ResponseWriter {
         self.emit(ResponseDelta::End(reason), self.syntax());
     }
 
-    /// Ends an unfinished tool call with its unconfirmed name and the bytes spelling it. The end itself is generated
-    /// by the interruption.
+    /// Ends an unfinished tool call with its unconfirmed `name`. The decoded byte range `name_bytes` covers the
+    /// name alone. The interruption generates the end of the response.
     ///
     /// # Panics
     ///
     /// Panics if the response has already ended.
-    pub fn interrupt_tool_call(&mut self, name: String, bytes: Range<usize>) {
+    pub fn interrupt_tool_call(&mut self, name: String, name_bytes: Range<usize>) {
         if let Some(origins) = &mut self.origins
-            && !bytes.is_empty()
+            && !name_bytes.is_empty()
         {
-            origins.builder.add_shared(bytes, origins.count..origins.count + 1);
+            origins.builder.add_shared(name_bytes, origins.count..origins.count + 1);
         }
         self.end(ResponseEnd::Interrupted { tool_name: Some(name) });
     }
@@ -619,7 +626,7 @@ impl ResponseWriter {
     /// Builds the index only after the last piece has been validated.
     fn take_arguments(&mut self, extent: usize) -> Result<Annotations<Bytes, ToolCallArguments>, RendererError> {
         Annotations::new(extent, self.arguments.take().unwrap().entries)
-            .map_err(|_| malformed("invalid tool call argument range"))
+            .map_err(|_| RendererError::MalformedResponse { message: "invalid tool call argument range".to_string() })
     }
 
     /// Returns the marker responsible for a transition or an empty range for an implicit transition.
@@ -633,15 +640,17 @@ impl ResponseWriter {
             origins.push(&delta, bytes);
         }
 
-        if let Some(batch) = &mut self.batch {
+        if let Some(collector) = &mut self.collector {
             // The format can still fail later in the chunk. Preserve its diagnostic in preference to any incomplete
             // value the collector may have seen while processing that chunk.
-            if matches!(batch.message, Ok(None)) {
-                batch.message = match delta {
-                    ResponseDelta::ToolCall(delta) => batch.builder.push_tool_call(Cow::Owned(delta)).map(|()| None),
-                    _ => batch.builder.push(&delta),
+            if matches!(collector.message, Ok(None)) {
+                collector.message = match delta {
+                    ResponseDelta::ToolCall(delta) => {
+                        collector.builder.push_tool_call(Cow::Owned(delta)).map(|()| None)
+                    }
+                    _ => collector.builder.push(&delta),
                 };
-                batch.builder.position += 1;
+                collector.builder.position += 1;
             }
         } else {
             self.deltas.push(delta);
@@ -662,7 +671,9 @@ impl ResponseWriter {
 
         let start = range.start;
         if self.is_ended {
-            return Err(unexpected_text(start));
+            return Err(RendererError::MalformedResponse {
+                message: format!("unexpected text at position {start} after the stop token"),
+            });
         }
 
         // A partial marker at interruption can be invalid as text and still be a valid response prefix.
@@ -674,7 +685,9 @@ impl ResponseWriter {
 
         let length = self.consumed.take().unwrap_or(text.len());
         if length == 0 || !text.is_char_boundary(length) || (self.is_marker && length != text.len()) {
-            return Err(malformed(format!("invalid piece length at position {start}")));
+            return Err(RendererError::MalformedResponse {
+                message: format!("invalid piece length at position {start}"),
+            });
         }
 
         self.bytes.end = self.bytes.start + length;
@@ -797,7 +810,9 @@ impl<'o> ResponseParser<'o> {
         parser.process_tokens(continued_tokens)?;
 
         if parser.writer.is_ended {
-            return Err(malformed(format!("unexpected stop token at position {}", parser.position - 1)));
+            return Err(RendererError::MalformedResponse {
+                message: format!("unexpected stop token at position {}", parser.position - 1),
+            });
         }
 
         parser.prefix = take(&mut parser.writer.deltas);
@@ -872,8 +887,11 @@ impl<'o> ResponseParser<'o> {
     /// Returns [`RendererError::MalformedResponse`] for malformed output, tokens after a stop token, or a response
     /// that ends where the format requires more input, and [`RendererError::Tokenizer`] if decoding fails.
     pub fn parse(mut self, tokens: &[TokenId]) -> Result<(Message, Annotations<Tokens, Region>), RendererError> {
-        self.writer.batch =
-            Some(Box::new(BatchResponse { builder: self.message_builder()?, message: Ok(None), regions: Vec::new() }));
+        self.writer.collector = Some(Box::new(ResponseCollector {
+            builder: self.message_builder()?,
+            message: Ok(None),
+            regions: Vec::new(),
+        }));
         self.prefix = Vec::new();
         self.continuation = None;
 
@@ -889,10 +907,14 @@ impl<'o> ResponseParser<'o> {
             }
         }
 
-        let batch = self.writer.batch.unwrap();
-        let message = batch.message?.ok_or_else(|| malformed("missing response end"))?;
+        let collector = self.writer.collector.unwrap();
+        let message = collector
+            .message?
+            .ok_or_else(|| RendererError::MalformedResponse { message: "missing response end".to_string() })?;
 
-        Ok((message, Annotations::new(tokens.len(), batch.regions).map_err(|_| malformed("invalid response region"))?))
+        let regions = Annotations::new(tokens.len(), collector.regions)
+            .map_err(|_| RendererError::MalformedResponse { message: "invalid response region".to_string() })?;
+        Ok((message, regions))
     }
 
     /// Starts tracking only if the parser has processed at most the prompt continuation.
@@ -919,7 +941,9 @@ impl<'o> ResponseParser<'o> {
     fn process_tokens(&mut self, mut tokens: &[TokenId]) -> Result<(), RendererError> {
         while !tokens.is_empty() && !self.writer.ignored {
             if self.writer.is_ended {
-                return Err(malformed(format!("unexpected token at position {} after the stop token", self.position)));
+                return Err(RendererError::MalformedResponse {
+                    message: format!("unexpected token at position {} after the stop token", self.position),
+                });
             }
 
             let markers = self.format.markers();
@@ -1125,7 +1149,9 @@ impl<F: ResponseFormat> ResponseTextParser<F> {
         let input_length = rest.len();
         while !self.writer.ignored && !rest.is_empty() {
             if self.writer.is_ended {
-                return Err(unexpected_text(self.position));
+                return Err(RendererError::MalformedResponse {
+                    message: format!("unexpected text at position {} after the stop token", self.position),
+                });
             }
 
             self.writer.partial_marker = false;
@@ -1395,15 +1421,19 @@ impl MessageBuilder {
         match self.part.as_mut() {
             Some(Part::Text(value) | Part::Commentary(value) | Part::Reasoning(value)) => value.push_str(text),
             None | Some(Part::ToolCall(_)) => {
-                return Err(malformed(format!("invalid response delta at position {}", self.position)));
+                return Err(RendererError::MalformedResponse {
+                    message: format!("invalid response delta at position {}", self.position),
+                });
             }
         }
         Ok(())
     }
 
-    /// Batch parsing can transfer the strings of a call directly. A streaming consumer borrows the caller's deltas.
+    /// The collector can transfer the strings of a call directly. A streaming consumer borrows the caller's deltas.
     fn push_tool_call(&mut self, delta: Cow<'_, ToolCallDelta>) -> Result<(), RendererError> {
-        let invalid = || malformed(format!("invalid response delta at position {}", self.position));
+        let invalid = || RendererError::MalformedResponse {
+            message: format!("invalid response delta at position {}", self.position),
+        };
         let Some(Part::ToolCall(call)) = &mut self.part else { return Err(invalid()) };
         call.push(delta).ok_or_else(invalid)
     }
@@ -1411,7 +1441,8 @@ impl MessageBuilder {
     /// Applies one delta. An invalid transition reports only its position because the payload can be private.
     fn push(&mut self, delta: &ResponseDelta) -> Result<Option<Message>, RendererError> {
         let position = self.position;
-        let invalid = || malformed(format!("invalid response delta at position {position}"));
+        let invalid =
+            || RendererError::MalformedResponse { message: format!("invalid response delta at position {position}") };
         if self.ended {
             return Err(invalid());
         }
@@ -1476,7 +1507,9 @@ impl StreamingProcessor<[ResponseDelta]> for MessageBuilder {
     fn finish(mut self, chunk: &[ResponseDelta]) -> Result<Self::Output, Self::Error> {
         let message = self.process(chunk)?;
         if !self.ended {
-            return Err(malformed(format!("expected the end of the response at position {}", self.position)));
+            return Err(RendererError::MalformedResponse {
+                message: format!("expected the end of the response at position {}", self.position),
+            });
         }
         Ok(message)
     }
@@ -1613,7 +1646,7 @@ pub struct ResponseDeltas;
 /// Complete parsing consumes each delta as the format produces it. Even a single input chunk can contain thousands
 /// of calls, so only the final message and its regions need to grow with the number of parts.
 #[derive(Clone, Debug)]
-struct BatchResponse {
+struct ResponseCollector {
     /// Collects the parts of the message, starting with any continuation from the prompt.
     builder: MessageBuilder,
 
@@ -1924,7 +1957,9 @@ impl TokenOrigins {
         if last {
             let result = tokenizer.decode_with_alignment(&self.run.tokens, SpecialTokenDecoding::Keep)?;
             if result.output() != &self.run.text {
-                return Err(malformed(format!("inconsistent decoding at token position {}", self.tokens)));
+                return Err(RendererError::MalformedResponse {
+                    message: format!("inconsistent decoding at token position {}", self.tokens),
+                });
             }
 
             self.builder.add_alignment(result.alignment(), self.tokens, self.bytes);
@@ -1998,24 +2033,6 @@ pub(super) fn push_json_argument(writer: &mut ResponseWriter, delta: ValueDelta,
         value => ToolCallDelta::Value(value),
     };
     writer.push_tool_call_from(delta, bytes);
-}
-
-// TODO(eaplatanios): Inline this helper.
-/// Returns the error for a malformed response with `message`, which cannot quote the response.
-pub(super) fn malformed(message: impl Into<String>) -> RendererError {
-    RendererError::MalformedResponse { message: message.into() }
-}
-
-// TODO(eaplatanios): Inline this helper.
-/// Returns the error for text at `position`, which is after the stop marker.
-fn unexpected_text(position: usize) -> RendererError {
-    malformed(format!("unexpected text at position {position} after the stop token"))
-}
-
-// TODO(eaplatanios): Inline this helper.
-/// Returns the error for a marker at `position` that the format does not allow there.
-pub(super) fn unexpected_marker(position: usize) -> RendererError {
-    malformed(format!("unexpected control token at position {position}"))
 }
 
 #[cfg(test)]
@@ -2209,18 +2226,21 @@ mod tests {
         writer.end_part(0);
         assert!(writer.deltas.is_empty());
 
-        writer.batch =
-            Some(Box::new(BatchResponse { builder: MessageBuilder::new(), message: Ok(None), regions: Vec::new() }));
+        writer.collector = Some(Box::new(ResponseCollector {
+            builder: MessageBuilder::new(),
+            message: Ok(None),
+            regions: Vec::new(),
+        }));
         writer.start_part(ResponsePartKind::Commentary, 0);
         writer.end_part(0);
         assert_eq!(writer.open_part(), None);
         assert!(writer.deltas.is_empty());
-        assert_eq!(writer.batch.as_ref().unwrap().builder.parts(), &[MessagePart::Commentary(String::new())]);
+        assert_eq!(writer.collector.as_ref().unwrap().builder.parts(), &[MessagePart::Commentary(String::new())]);
 
         // A part without tokens has no region but still counts toward the index of the next part.
         writer.start_part(ResponsePartKind::Reasoning, 0);
         writer.end_part(2);
-        assert_eq!(writer.batch.unwrap().regions, [(0..2, Region::Part { message: 0, part: 1 })]);
+        assert_eq!(writer.collector.unwrap().regions, [(0..2, Region::Part { message: 0, part: 1 })]);
     }
 
     #[test]

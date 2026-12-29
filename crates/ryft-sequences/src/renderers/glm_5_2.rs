@@ -13,7 +13,7 @@ use crate::renderers::json::{JsonError, JsonFormat, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
     ArgumentSyntax, ResponseEnd, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter,
-    ToolCallDelta, ValueDelta, malformed, unexpected_marker,
+    ToolCallDelta, ValueDelta,
 };
 use crate::renderers::{Renderer, RendererError, content_output, require_text, special_token, unsupported};
 use crate::{AlignedOutput, Annotations, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, Tokens};
@@ -695,14 +695,22 @@ impl ResponseFormat for Glm5_2ResponseFormat {
                     self.state = Content;
                 }
             }
-            (_, Marker(_)) => return Err(unexpected_marker(range.start)),
+            (_, Marker(_)) => {
+                return Err(RendererError::MalformedResponse {
+                    message: format!("unexpected control token at position {}", range.start),
+                });
+            }
         }
         Ok(())
     }
 
     fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
         match &mut self.state {
-            Reasoning => return Err(malformed("the reasoning at position 0 ends without `</think>`")),
+            Reasoning => {
+                return Err(RendererError::MalformedResponse {
+                    message: "the reasoning at position 0 ends without `</think>`".to_string(),
+                });
+            }
             Content => writer.end_part(position),
             Call(call) => return call.finish(position, writer),
         }
@@ -799,12 +807,16 @@ impl Glm5_2ToolCall {
             (BeforeKey | BeforeValue, Marker("</tool_call>")) => {
                 if let Some(validation) = &self.validation {
                     if self.state == BeforeValue {
-                        return Err(unexpected_marker(range.start));
+                        return Err(RendererError::MalformedResponse {
+                            message: format!("unexpected control token at position {}", range.start),
+                        });
                     }
                     // Delay this error until the closing marker, when the complete parser validates the call.
                     if validation.repeated {
                         let start = writer.part_start();
-                        return Err(malformed(format!("the tool call at position {start} has a repeated key")));
+                        return Err(RendererError::MalformedResponse {
+                            message: format!("the tool call at position {start} has a repeated key"),
+                        });
                     }
                 }
                 writer.annotate_arguments(self.arguments_start..end, ArgumentSyntax::Native);
@@ -814,11 +826,21 @@ impl Glm5_2ToolCall {
             (BeforeKey | BeforeValue, Text(_)) => {
                 if self.validation.is_some() {
                     let next = if self.state == BeforeKey { "<arg_key>" } else { "<arg_value>" };
-                    return Err(malformed(format!("expected `{next}` at position {}", range.start)));
+                    return Err(RendererError::MalformedResponse {
+                        message: format!("expected `{next}` at position {}", range.start),
+                    });
                 }
             }
-            (Complete, Text(_)) => return Err(malformed(format!("unexpected text at position {}", range.start))),
-            (_, Marker(_)) => return Err(unexpected_marker(range.start)),
+            (Complete, Text(_)) => {
+                return Err(RendererError::MalformedResponse {
+                    message: format!("unexpected text at position {}", range.start),
+                });
+            }
+            (_, Marker(_)) => {
+                return Err(RendererError::MalformedResponse {
+                    message: format!("unexpected control token at position {}", range.start),
+                });
+            }
         }
         Ok(())
     }
@@ -868,7 +890,9 @@ impl ResponseFormat for Glm5_2ToolCall {
         }
         if self.validation.is_some() && !writer.is_interrupted() {
             let start = writer.part_start();
-            return Err(malformed(format!("the tool call at position {start} ends without `</tool_call>`")));
+            return Err(RendererError::MalformedResponse {
+                message: format!("the tool call at position {start} ends without `</tool_call>`"),
+            });
         }
         if self.state == Name && !self.text.is_empty() {
             let end = writer.bytes().start;

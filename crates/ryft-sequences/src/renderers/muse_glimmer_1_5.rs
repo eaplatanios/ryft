@@ -18,7 +18,7 @@ use crate::renderers::json::{JsonFormat, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
     ArgumentSyntax, MarkerScanner, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter,
-    ToolCallDelta, ValueDelta, malformed, unexpected_marker,
+    ToolCallDelta, ValueDelta,
 };
 use crate::renderers::{Renderer, RendererError, content_output, special_token, unsupported};
 use crate::{AlignedOutput, TokenId, Tokenizer, Tokens};
@@ -870,17 +870,21 @@ impl MuseGlimmer1_5ResponseFormat {
         match &mut self.state {
             Start | End => {}
             Header { start, .. } => {
-                return Err(malformed(format!("the block at position {start} ends before `<|message|>`")));
+                return Err(RendererError::MalformedResponse {
+                    message: format!("the block at position {start} ends before `<|message|>`"),
+                });
             }
             // The region of content excludes the end marker, like the region of a rendered content part.
             Body if writer.open_part() == Some(ResponsePartKind::Text) => writer.end_part(range.start),
             Body => writer.end_part(range.end),
             Call(invocation) => {
                 if invocation.state != Complete {
-                    return Err(malformed(format!(
-                        "the tool call block at position {} is not valid `<atem:function_calls>` markup",
-                        writer.part_start(),
-                    )));
+                    return Err(RendererError::MalformedResponse {
+                        message: format!(
+                            "the tool call block at position {} is not valid `<atem:function_calls>` markup",
+                            writer.part_start(),
+                        ),
+                    });
                 }
                 let (name, bytes) = invocation.name.take().unwrap();
                 writer.push_tool_call_from(ToolCallDelta::Name(name), bytes);
@@ -948,8 +952,16 @@ impl ResponseFormat for MuseGlimmer1_5ResponseFormat {
                 self.end_block(range, writer)?;
                 self.state = End;
             }
-            (End, Text(_)) => return Err(malformed(format!("expected `<|start|>` at position {}", range.start))),
-            (_, Marker(_)) => return Err(unexpected_marker(range.start)),
+            (End, Text(_)) => {
+                return Err(RendererError::MalformedResponse {
+                    message: format!("expected `<|start|>` at position {}", range.start),
+                });
+            }
+            (_, Marker(_)) => {
+                return Err(RendererError::MalformedResponse {
+                    message: format!("unexpected control token at position {}", range.start),
+                });
+            }
         }
         Ok(())
     }
@@ -1138,7 +1150,9 @@ enum InvocationState {
 
 /// Returns the error for the block at `position`, whose header does not start with `prefix`.
 fn unexpected_header(prefix: &str, position: usize) -> RendererError {
-    malformed(format!("expected the header `{prefix}{{recipient}}` in the block at position {position}"))
+    RendererError::MalformedResponse {
+        message: format!("expected the header `{prefix}{{recipient}}` in the block at position {position}"),
+    }
 }
 
 /// Returns the reasoning strength for `reasoning_effort`, where [`None`] and an empty name select the default strength.
