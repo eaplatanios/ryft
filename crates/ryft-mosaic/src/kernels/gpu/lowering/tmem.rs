@@ -22,13 +22,13 @@
 //!   | Allocate and release     | Threads 0 to 31        | Threads 0 to 31        | Threads 0 to 31 of both      |
 //!   | Pack inputs, load, store | Threads 0 to 127       | Threads 0 to 127       | Threads 0 to 127 of both     |
 //!   | Issue and commit         | Thread 0               | Thread 128             | Thread 0 of the first        |
-//!   | Wait for completion      | Thread 0               | Thread 128             | Thread 0 of both             |
+//!   | Wait for completion      | Thread 0 or all        | Thread 128             | Thread 0 of both             |
 //!
 //! A cluster can contain several pairs of blocks. Each pair runs one program and numbers its blocks from zero when
 //! dividing the work. The multicast mask of a commit and the address of a remote load use the physical ranks in
 //! the cluster. For example, blocks 2 and 3 use the same rows as blocks 0 and 1, but commit with mask `0b1100`.
 //! The commit signals a completion barrier at the same shared memory offset in each block of the pair, so each block
-//! waits on its own copy.
+//! waits on its own copy. [Ordering and Fences](#ordering-and-fences) describes when all threads of a block wait.
 //!
 //! Two blocks with 192 threads each assign the threads of the second column in each block, as `streams` describes. In
 //! the rings of `products`, the whole warp of the issuing thread runs the loop, and an election picks the thread for
@@ -64,6 +64,21 @@
 //!  tensor memory rows    output rows    output columns
 //!  32w+0  to 32w+15      16w to 16w+15  0 to N/2-1       first instruction
 //!  32w+16 to 32w+31      16w to 16w+15  N/2 to N-1       second instruction, destination offset 16 << 16
+//! ```
+//!
+//! An unmodified `F32` result with 128 rows per block and a multiple of 32 columns leaves tensor memory with
+//! `tcgen05.ld.16x256b` instead ([PTX ISA 9.5] §9.7.18.2.3.1.4). One such load covers 16 rows, and a second one at
+//! a row offset of 16 covers the rest of the warp. The threads of a warp receive these elements of column group `g`,
+//! where words `4g` and `4g+1` of a thread hold its first row and words `4g+2` and `4g+3` hold its second row:
+//!
+//! ```text
+//!  columns         8g and 8g+1   8g+2 and 8g+3   8g+4 and 8g+5   8g+6 and 8g+7
+//!                 ┌─────────────┬───────────────┬───────────────┬───────────────┐
+//!  rows 0 and 8   │ thread 0    │ thread 1      │ thread 2      │ thread 3      │
+//!  rows 1 and 9   │ thread 4    │ thread 5      │ thread 6      │ thread 7      │
+//!   ...           │  ...        │  ...          │  ...          │  ...          │
+//!  rows 7 and 15  │ thread 28   │ thread 29     │ thread 30     │ thread 31     │
+//!                 └─────────────┴───────────────┴───────────────┴───────────────┘
 //! ```
 //!
 //! Complete output windows take the rows of a block directly. A shared result requires each block to gather the rows of
@@ -201,6 +216,10 @@
 //!            all            block barrier
 //! ```
 //!
+//! In a single block with 128 threads, every thread waits for phase 0 and executes `fence::after` if the next
+//! instruction loads the result straight into global memory without a mask. The wait then needs no block barrier.
+//! Thread 0 invalidates the completion barrier after the block barrier of the load.
+//!
 //! In a pair, both blocks synchronize after the block barriers of the issue and the load. The wait needs no such
 //! synchronization because the commit signals a completion barrier in each block and each waits for its own. Before
 //! one block accesses the other's storage, the next issue, row exchange or release synchronizes the pair again.
@@ -228,7 +247,7 @@ use ryft_core::{
 use ryft_kernels::KernelOperation;
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::{arith, gpu, llvm, math, memref, nvvm, scf, vector};
-use ryft_mlir::{Attribute, Block, DetachedBlock, Type, TypeRef, UnknownLocationRef, Value};
+use ryft_mlir::{Attribute, AttributeRef, Block, DetachedBlock, Operation, Type, TypeRef, UnknownLocationRef, Value};
 
 use crate::kernels::gpu::lowering::epilogue::{Epilogue, Initializer};
 use crate::kernels::gpu::lowering::mma::MAX_DESCRIPTOR_STRIDE;
@@ -533,8 +552,9 @@ impl<'c, 't> ScaleSigns<'c, 't> {
 ///
 /// [`Lowering::tmem_mma`], [`Lowering::tmem_scale_copy`] and [`Lowering::tmem_copy`] return a token after
 /// issuing the native instructions. The caller passes it once to [`Lowering::tmem_commit`] and then once to
-/// [`Lowering::tmem_wait`]. Until that wait, the destination and the inputs of the operation stay reserved.
-/// The wait invalidates the native barrier, so the next issue can reuse its shared slot.
+/// [`Lowering::tmem_wait`] or [`Lowering::tmem_wait_in_every_thread`]. Until that wait, the destination and the inputs
+/// of the operation stay reserved. The first function also invalidates the native barrier, so the next issue can reuse
+/// its shared slot. After the second one, [`Lowering::tmem_retire`] does so.
 #[derive(Clone)]
 pub(super) struct TmemToken<'c, 't> {
     /// Canonical completion token result that identifies the operation in synchronization events.
@@ -964,6 +984,8 @@ impl<'c, 't> Lowering<'c, 't> {
     /// warp zero of both blocks allocates collectively, which requires that the blocks have met before. This function
     /// does not record the lifetime of the columns, so pipelines that call it directly remain responsible for it.
     /// Release the columns with [`Self::tmem_release_columns`].
+    ///
+    /// An allocation of more than 512 columns leaves none for other blocks and owns the permit until its release.
     pub(super) fn tmem_allocate_columns(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -971,20 +993,23 @@ impl<'c, 't> Lowering<'c, 't> {
         columns: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
         let pointer = self.shared_pointer(block, address_slot)?;
+        let is_exclusive = columns > 512;
         self.record_pair_event(SynchronizationEvent::AllocateTensorColumns)?;
         self.with_participants(block, Participants::FirstWarp, |lowering, body| {
             let group = lowering.mlir_context.nvvm_cta_group_kind_attribute(lowering.tmem_group())?;
-            let exclusive = lowering.mlir_context.boolean_attribute(columns > 512);
+            let exclusive = lowering.mlir_context.boolean_attribute(is_exclusive);
             let columns = lowering.integer(body, 32, columns as u64)?;
-            body.append_operation(nvvm::tcgen05_alloc(
+            let allocation = body.append_operation(nvvm::tcgen05_alloc(
                 &[pointer, columns],
                 &[],
                 &[("group", group.as_ref()), ("isExclusive", exclusive.as_ref())],
                 false,
                 lowering.location,
             )?)?;
+            lowering.last_allocation = (!is_exclusive).then_some(allocation);
             Ok(())
         })?;
+
         self.barrier(block)?;
 
         let zero = self.index(block, 0)?;
@@ -2286,6 +2311,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let issuer = if self.specialized { Participants::TensorIssuer } else { Participants::FirstThread };
         self.tmem_issue_event(SynchronizationEvent::WaitTensorMemory { token: token.owner })?;
+        self.tmem_issue_event(SynchronizationEvent::ResetCompletionBarrier)?;
         self.record_store(StoreAction::Wait);
         self.with_participants(block, issuer, |lowering, body| {
             // Each issue initializes its completion barrier again, so it always starts at phase zero.
@@ -2325,8 +2351,33 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)
     }
 
+    /// Waits for the committed operation in every thread, so that the load that follows needs no block barrier.
+    ///
+    /// A thread that observes the completion itself only needs a tensor memory fence before it reads the destination
+    /// ([PTX ISA 9.5] §9.7.18.6.4.4). The block barrier of [`Self::tmem_wait`] would also publish the shared arrays
+    /// that other threads wrote before the wait. Leaving it out is only correct because the load reads no shared array
+    /// and writes to global memory. `Plan::waits_in_every_thread` checks both.
+    ///
+    /// The completion barrier must keep its phase until the last thread has observed it. The caller therefore
+    /// invalidates it with [`Self::tmem_retire`] after the block barrier of the load. This function records
+    /// [`SynchronizationEvent::WaitTensorMemory`] in every thread.
+    ///
+    /// [PTX ISA 9.5]: https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-memory-consistency-model-canonical-sync-patterns-non-pipelined-diff-thread
+    pub(super) fn tmem_wait_in_every_thread(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        token: &TmemToken<'c, 't>,
+    ) -> Result<(), Error> {
+        self.record_uniform_synchronization(SynchronizationEvent::WaitTensorMemory { token: token.owner })?;
+        let phase = self.integer(block, 32, 0)?;
+        self.await_transfer(block, token.barrier, phase)?;
+
+        self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)
+    }
+
     /// Loads an accumulator or a left-hand side input into an array, one row per computation thread, or half of a row
-    /// if the block owns 64 rows.
+    /// if the block owns 64 rows. An unmodified `F32` result can leave in [column pairs](Self::tmem_load_column_pairs)
+    /// instead.
     ///
     /// The caller must have waited for the last product or store that wrote `source`. A final barrier publishes
     /// the output and lets later operations reuse the columns. For a shared output split between two blocks, the
@@ -2355,16 +2406,49 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         self.record_tmem_load(source)?;
         self.record_stream_load();
+
+        // Load pairs of columns if no step needs a whole row in one thread. On a B200 this was faster for nine of ten
+        // shapes and 0.4% slower for the other one. Only the measured kind of result uses it.
+        let output = outputs.0;
+        let column_pairs = operations.is_empty()
+            && reduction.is_none()
+            && source.input_type.is_none()
+            && !source.half_rows
+            && source.columns.is_multiple_of(32)
+            && source.accumulation_type == DataType::F32
+            && output.buffer.r#type.data_type() == DataType::F32
+            && matches!(output.buffer.storage, Storage::Global(_));
+
         self.with_participants(block, Participants::Compute, |lowering, body| {
-            lowering.tmem_load_rows(body, source, outputs, operations, mask, reduction)
+            if column_pairs {
+                lowering.tmem_load_column_pairs(body, source, output)
+            } else {
+                lowering.tmem_load_rows(body, source, outputs, operations, mask, reduction)
+            }
         })?;
 
         if self.gathers_rows(&outputs.0.buffer) { Ok(()) } else { self.barrier(block) }
     }
 
+    /// Invalidates the completion barrier of an operation for which
+    /// [every thread waited](Self::tmem_wait_in_every_thread). A block barrier must have joined the threads since then.
+    pub(super) fn tmem_retire(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        token: &TmemToken<'c, 't>,
+    ) -> Result<(), Error> {
+        self.record_first_thread(SynchronizationEvent::ResetCompletionBarrier)?;
+
+        self.with_participants(block, Participants::FirstThread, |lowering, body| {
+            body.append_operation(nvvm::mbarrier_inval(&[token.barrier], &[], &[], false, lowering.location)?)?;
+            Ok(())
+        })
+    }
+
     /// Records the exact row and column interval read by each of the 128 computation threads in every block. Rows count
     /// from the first block and columns count from the start of the allocation. A packed input records its 32-bit
-    /// columns instead of its elements.
+    /// columns instead of its elements. A load of [column pairs](Self::tmem_load_column_pairs) records the same rows
+    /// because replay only uses their union over each warp, which does not depend on the shape of the load.
     pub(super) fn record_tmem_load(&mut self, source: &Tmem<'c, 't>) -> Result<(), Error> {
         let (rows, run) = self.row_layout(source);
         let columns = source.columns;
@@ -2393,6 +2477,93 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         Ok(())
+    }
+
+    /// Emits the body of [`Self::tmem_load`] with `tcgen05.ld.16x256b`, which gives each thread two adjacent columns of
+    /// every eight in four rows. The number of columns must be a multiple of 32.
+    ///
+    /// One load covers 16 rows, so each warp needs two of them for its 32 rows. The module documentation shows which
+    /// elements a thread receives. At most 64 words are live at a time.
+    fn tmem_load_column_pairs(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        source: &Tmem<'c, 't>,
+        output: &Reference<'c, 't>,
+    ) -> Result<(), Error> {
+        // Thread `t` of a warp starts at row `t / 4` and column `2 * (t % 4)`.
+        let warp_size = self.index(block, 32)?;
+        let four = self.index(block, 4)?;
+        let two = self.index(block, 2)?;
+        let position = append(block, arith::remui(self.thread, warp_size, self.location)?)?;
+        let first_row = append(block, arith::subi(self.thread, position, self.location)?)?;
+        let local_row = append(block, arith::divui(position, four, self.location)?)?;
+        let mut row = append(block, arith::addi(first_row, local_row, self.location)?)?;
+        if let Some(rank) = self.pair_rank {
+            let rows = self.index(block, 128)?;
+            row = self.row_major_index(block, rank, rows, row)?;
+        }
+
+        let pair = append(block, arith::remui(position, four, self.location)?)?;
+        let column = append(block, arith::muli(pair, two, self.location)?)?;
+        let stride = self.index(block, output.strides[0])?;
+        let start = self.row_major_index(block, row, stride, column)?;
+        let start = append(block, arith::addi(output.offset, start, self.location)?)?;
+        let base = self.tmem_row_base(block, source)?;
+        self.record_global_access(&output.buffer, ReferenceAccessMode::Write);
+
+        let vector = self.mlir_context.vector_type(
+            element_type(self.mlir_context, DataType::F32)?,
+            &[VectorTypeDimension::Fixed(2)],
+            self.location,
+        )?;
+
+        // One load returns at most 64 words per thread, i.e., 128 columns of one half.
+        for group in column_groups(source.columns, 128) {
+            // Each half of the rows takes half as many words per thread as the group has columns.
+            let words = group.len() / 2;
+            for halves in [0, 1].chunks(if words == 64 { 1 } else { 2 }) {
+                let mut loads = Vec::with_capacity(halves.len());
+                for &half in halves {
+                    let address = ((16 * half) << 16) + group.start;
+                    let shape = nvvm::Tcgen05LdStShape::Shape16x256b;
+                    loads.push((16 * half, self.tmem_issue_load(block, base, address, words, shape)?));
+                }
+
+                self.tmem_complete(block, nvvm::Tcgen05WaitKind::Load)?;
+
+                for (half_row, loaded) in loads {
+                    let elements = self.tmem_elements(block, loaded, words, DataType::F32)?;
+                    for pair in 0..words / 2 {
+                        let mask = [2 * pair, 2 * pair + 1].map(|word| word as i64);
+                        let arguments = vector::ShuffleArguments {
+                            first: elements,
+                            second: elements,
+                            result_type: vector.as_ref(),
+                            mask: self.mlir_context.dense_i64_array_attribute(&mask)?,
+                        };
+
+                        let values = append(block, vector::shuffle(arguments, self.location)?)?;
+
+                        // Consecutive pairs of words alternate between two rows with a distance of eight.
+                        let offset = (half_row + 8 * (pair % 2)) * output.strides[0] + group.start + 8 * (pair / 2);
+                        let offset = self.index(block, offset)?;
+                        let index = append(block, arith::addi(start, offset, self.location)?)?;
+                        block.append_operation(vector::store(
+                            vector::StoreArguments {
+                                value_to_store: values,
+                                base: output.buffer.memref(),
+                                indices: vec![index],
+                                non_temporal: None,
+                                alignment: None,
+                            },
+                            self.location,
+                        )?)?;
+                    }
+                }
+            }
+        }
+
+        self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)
     }
 
     /// Emits the body of [`Self::tmem_load`] for one computation thread, which transfers all of its columns in groups
@@ -2456,8 +2627,14 @@ impl<'c, 't> Lowering<'c, 't> {
             } else if let Some(words) = next.take() {
                 self.tmem_elements(block, words, width, DataType::F32)?
             } else if pair && source.columns - column >= 2 * LOAD_WIDTH {
-                let words = self.tmem_issue_load(block, base, column, width)?;
-                next = Some(self.tmem_issue_load(block, base, column + width, width)?);
+                let words = self.tmem_issue_load(block, base, column, width, nvvm::Tcgen05LdStShape::Shape32x32b)?;
+                next = Some(self.tmem_issue_load(
+                    block,
+                    base,
+                    column + width,
+                    width,
+                    nvvm::Tcgen05LdStShape::Shape32x32b,
+                )?);
                 self.tmem_complete(block, nvvm::Tcgen05WaitKind::Load)?;
                 self.tmem_elements(block, words, width, DataType::F32)?
             } else {
@@ -2786,23 +2963,26 @@ impl<'c, 't> Lowering<'c, 't> {
         columns: usize,
         data_type: DataType,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        let words = self.tmem_issue_load(block, base, start, columns)?;
+        let words = self.tmem_issue_load(block, base, start, columns, nvvm::Tcgen05LdStShape::Shape32x32b)?;
         self.tmem_complete(block, nvvm::Tcgen05WaitKind::Load)?;
         self.tmem_elements(block, words, columns, data_type)
     }
 
-    /// Issues a load of consecutive 32-bit words. The calling warp must complete all of its loads with
-    /// [`Self::tmem_complete`] before using any of the returned registers.
+    /// Issues a load of `words` 32-bit words per thread at an offset of `start` from the address `base`. The `shape`
+    /// determines the rows and columns of these words, which are consecutive columns of one row for `32x32b`.
+    /// The calling warp must complete all of its loads with [`Self::tmem_complete`] before using any of the returned
+    /// registers.
     fn tmem_issue_load(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         base: KernelValue<'c, 't>,
         start: usize,
-        columns: usize,
+        words: usize,
+        shape: nvvm::Tcgen05LdStShape,
     ) -> Result<KernelValue<'c, 't>, Error> {
         let address = self.tmem_address(block, base, start)?;
-        let words = self.tmem_words(columns)?;
-        let shape = self.mlir_context.nvvm_tcgen05_ld_st_shape_attribute(nvvm::Tcgen05LdStShape::Shape32x32b)?;
+        let words = self.tmem_words(words)?;
+        let shape = self.mlir_context.nvvm_tcgen05_ld_st_shape_attribute(shape)?;
         append(block, nvvm::tcgen05_ld(&[address], &[words], &[("shape", shape.as_ref())], false, self.location)?)
     }
 
@@ -3252,8 +3432,8 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Releases a complete allocation after every thread has completed its tensor memory loads. No barrier has to
-    /// follow. Warp zero also executes the next allocation, and [Issue Granularity] in the PTX ISA lets warps exit
-    /// directly after `tcgen05.dealloc`.
+    /// follow. Warp zero also executes the next allocation, which is synchronous like the release (PTX ISA 9.5
+    /// §9.7.18.6.1), and [Issue Granularity] in the PTX ISA lets warps exit directly after `tcgen05.dealloc`.
     ///
     /// The caller must have waited for every product and scale copy that uses the allocation. A block barrier joins the
     /// last readers before warp zero emits `tcgen05.dealloc`. In a pair, a second barrier also joins the readers of the
@@ -3314,18 +3494,35 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Relinquishes the allocation permit of the block after its final logical grid iteration and all releases.
+    /// Gives up the allocation permit of the block. Call this once, at the end of the launch in `block`.
     ///
-    /// Warp zero emits `tcgen05.relinquish_alloc_permit`. The block cannot allocate tensor memory afterward.
+    /// Tensor memory belongs to a processor, which can run several blocks. Only the block with the permit can allocate,
+    /// so the others wait until it gives up the permit with `tcgen05.relinquish_alloc_permit`. It cannot allocate
+    /// afterward, no matter which of its threads would do so, but its columns stay valid ([PTX ISA 9.5] §9.7.18.7.1).
+    ///
+    /// Warp zero therefore executes the instruction right after its last allocation. If that is in a loop or a branch,
+    /// the block could allocate again or not at all, and warp zero executes the instruction at the end. No barrier
+    /// follows in either case because the instruction is synchronous (§9.7.18.6.1).
+    ///
+    /// [PTX ISA 9.5]: https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-alloc-dealloc-relinquish-alloc-permit-instructions
     pub(super) fn tmem_relinquish(&mut self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
-        self.with_participants(block, Participants::FirstWarp, |lowering, body| {
-            body.append_operation(nvvm::tcgen05_relinquish_alloc_permit(
-                &[],
-                &[],
-                &[("group", lowering.mlir_context.nvvm_cta_group_kind_attribute(lowering.tmem_group())?.as_ref())],
-                false,
-                lowering.location,
-            )?)?;
+        let relinquish = |group: AttributeRef<'c, 't>| {
+            nvvm::tcgen05_relinquish_alloc_permit(&[], &[], &[("group", group)], false, self.location)
+        };
+
+        if let Some(allocation) = self.last_allocation
+            && let Some(branch) = allocation.parent_operation()?
+            && branch.parent_block()? == Some(block.as_ref())
+        {
+            let relinquish = relinquish(allocation.attribute("group")?.unwrap())?;
+            allocation.parent_block()?.unwrap().insert_operation_after(relinquish, Some(allocation))?;
+            return Ok(());
+        }
+
+        let group = self.mlir_context.nvvm_cta_group_kind_attribute(self.tmem_group())?;
+        let relinquish = relinquish(group.as_ref())?;
+        self.with_participants(block, Participants::FirstWarp, |_, body| {
+            body.append_operation(relinquish)?;
             Ok(())
         })
     }
@@ -3405,113 +3602,134 @@ impl<'c, 't> Lowering<'c, 't> {
                 .integer_attribute(self.mlir_context.signless_integer_type(64), vector_width as i64)
         });
 
-        self.distributed(block, local_major * contraction / vector_width, |lowering, body, index| {
-            let index = if vector_width == 1 {
-                index
-            } else {
-                let stride = lowering.index(body, vector_width)?;
-                append(body, arith::muli(index, stride, lowering.location)?)?
-            };
+        // A store has to wait for its own load, and a loop with one element per iteration would also delay the next
+        // load until then. Group rounds of the threads so that their loads from global memory are in flight together.
+        // The limit of four rounds is a register budget of at most 16 live words. Only `F16` and `BF16` inputs form
+        // groups because the effect on the vectors and signs of the other types has not been measured.
+        let count = local_major * contraction / vector_width;
+        let rounds = if element_bytes == 2 {
+            (2..=4).rev().find(|rounds| count.is_multiple_of(128 * rounds)).unwrap_or(1)
+        } else {
+            1
+        };
 
-            let width = lowering.index(body, local_columns)?;
-            let row = append(body, arith::divui(index, width, lowering.location)?)?;
-            let column = append(body, arith::remui(index, width, lowering.location)?)?;
-            let (major, reduction) = if contraction_minor { (row, column) } else { (column, row) };
-            let swizzled = lowering.swizzled_index(body, major, reduction, contraction, element_bytes, swizzle)?;
-
-            let source_major = if let Some(rank) = lowering.pair_rank {
-                let extent = lowering.index(body, local_major)?;
-                let offset = append(body, arith::muli(rank, extent, lowering.location)?)?;
-                append(body, arith::addi(major, offset, lowering.location)?)?
-            } else {
-                major
-            };
-
-            let (source_row, source_column) =
-                if major_axis == 0 { (source_major, reduction) } else { (reduction, source_major) };
-            let source_index = lowering.tmem_source_index(body, window, source_row, source_column)?;
-            lowering.record_global_access(source, ReferenceAccessMode::Read);
-
-            // XOR the scale sign into both `E2M1` nibbles of each byte, including signed zeros.
-            let apply_sign = |body: &mut DetachedBlock<'c, 't>, value| {
-                let Some(signs) = signs else { return Ok(value) };
-                let block_bytes = lowering.index(body, contraction / signs.blocks)?;
-                let scale_column = append(body, arith::divui(source_column, block_bytes, lowering.location)?)?;
-                let scale_index = signs.index(lowering, body, source_row, scale_column)?;
-                let sign = lowering.load(body, &signs.buffer, scale_index)?;
-                let shift = lowering.integer(body, 8, 4)?;
-                let low_sign = append(body, arith::shrui(sign, shift, lowering.location)?)?;
-                let mask = append(body, arith::ori(sign, low_sign, lowering.location)?)?;
-                let mask = if vector_width > 1 { lowering.broadcast_vector(body, mask, vector_width)? } else { mask };
-                append(body, arith::xori(value, mask, lowering.location)?)
-            };
-
-            if vector_width > 1 {
+        self.with_participants(block, Participants::Compute, |lowering, body| {
+            lowering.strided_rounds(body, count, 128, rounds, |lowering, body, indices| {
                 let element = element_type(lowering.mlir_context, source.r#type.data_type())?;
-                let vector = lowering.mlir_context.vector_type(
-                    element,
-                    &[VectorTypeDimension::Fixed(vector_width)],
-                    lowering.location,
-                )?;
+                let mut loaded = Vec::with_capacity(indices.len());
+                for &index in indices {
+                    let index = if vector_width == 1 {
+                        index
+                    } else {
+                        let stride = lowering.index(body, vector_width)?;
+                        append(body, arith::muli(index, stride, lowering.location)?)?
+                    };
 
-                let values = append(
-                    body,
-                    vector::load(
-                        vector::LoadArguments {
-                            base: source.memref(),
-                            indices: vec![source_index],
-                            result_type: vector.as_ref(),
-                            non_temporal: None,
-                            alignment,
-                        },
-                        lowering.location,
-                    )?,
-                )?;
-                let values = apply_sign(body, values)?;
+                    let width = lowering.index(body, local_columns)?;
+                    let row = append(body, arith::divui(index, width, lowering.location)?)?;
+                    let column = append(body, arith::remui(index, width, lowering.location)?)?;
+                    let (major, reduction) = if contraction_minor { (row, column) } else { (column, row) };
+                    let swizzled =
+                        lowering.swizzled_index(body, major, reduction, contraction, element_bytes, swizzle)?;
 
-                if !contraction_minor {
-                    for element_index in 0..vector_width {
-                        let offset = lowering.integer(body, 32, element_index as u64)?;
-                        let value = append(body, llvm::extract_element(values, offset, element, lowering.location)?)?;
-                        let index = if element_index == 0 {
-                            swizzled
-                        } else {
-                            let offset = lowering.index(body, element_index)?;
-                            let major = append(body, arith::addi(major, offset, lowering.location)?)?;
-                            lowering.swizzled_index(body, major, reduction, contraction, element_bytes, swizzle)?
-                        };
+                    let source_major = if let Some(rank) = lowering.pair_rank {
+                        let extent = lowering.index(body, local_major)?;
+                        let offset = append(body, arith::muli(rank, extent, lowering.location)?)?;
+                        append(body, arith::addi(major, offset, lowering.location)?)?
+                    } else {
+                        major
+                    };
+
+                    let (source_row, source_column) =
+                        if major_axis == 0 { (source_major, reduction) } else { (reduction, source_major) };
+                    let source_index = lowering.tmem_source_index(body, window, source_row, source_column)?;
+                    lowering.record_global_access(source, ReferenceAccessMode::Read);
+
+                    let mut value = if vector_width == 1 {
+                        lowering.load(body, source, source_index)?
+                    } else {
+                        let dimensions = [VectorTypeDimension::Fixed(vector_width)];
+                        let vector = lowering.mlir_context.vector_type(element, &dimensions, lowering.location)?;
+                        append(
+                            body,
+                            vector::load(
+                                vector::LoadArguments {
+                                    base: source.memref(),
+                                    indices: vec![source_index],
+                                    result_type: vector.as_ref(),
+                                    non_temporal: None,
+                                    alignment,
+                                },
+                                lowering.location,
+                            )?,
+                        )?
+                    };
+
+                    // XOR the scale sign into both `E2M1` nibbles of each byte, including signed zeros.
+                    if let Some(signs) = signs {
+                        let block_bytes = lowering.index(body, contraction / signs.blocks)?;
+                        let scale_column = append(body, arith::divui(source_column, block_bytes, lowering.location)?)?;
+                        let scale_index = signs.index(lowering, body, source_row, scale_column)?;
+                        let sign = lowering.load(body, &signs.buffer, scale_index)?;
+                        let shift = lowering.integer(body, 8, 4)?;
+                        let low_sign = append(body, arith::shrui(sign, shift, lowering.location)?)?;
+                        let mask = append(body, arith::ori(sign, low_sign, lowering.location)?)?;
+                        let mask =
+                            if vector_width > 1 { lowering.broadcast_vector(body, mask, vector_width)? } else { mask };
+                        value = append(body, arith::xori(value, mask, lowering.location)?)?;
+                    }
+
+                    loaded.push((major, reduction, swizzled, value));
+                }
+
+                for (major, reduction, swizzled, value) in loaded {
+                    if vector_width == 1 {
                         body.append_operation(memref::store(
                             value,
                             transport,
-                            &[index],
+                            &[swizzled],
                             false,
                             None,
                             lowering.location,
                         )?)?;
-                    }
+                    } else if contraction_minor {
+                        body.append_operation(vector::store(
+                            vector::StoreArguments {
+                                value_to_store: value,
+                                base: transport,
+                                indices: vec![swizzled],
+                                non_temporal: None,
+                                alignment,
+                            },
+                            lowering.location,
+                        )?)?;
+                    } else {
+                        for element_index in 0..vector_width {
+                            let offset = lowering.integer(body, 32, element_index as u64)?;
+                            let value =
+                                append(body, llvm::extract_element(value, offset, element, lowering.location)?)?;
+                            let index = if element_index == 0 {
+                                swizzled
+                            } else {
+                                let offset = lowering.index(body, element_index)?;
+                                let major = append(body, arith::addi(major, offset, lowering.location)?)?;
+                                lowering.swizzled_index(body, major, reduction, contraction, element_bytes, swizzle)?
+                            };
 
-                    return Ok(());
+                            body.append_operation(memref::store(
+                                value,
+                                transport,
+                                &[index],
+                                false,
+                                None,
+                                lowering.location,
+                            )?)?;
+                        }
+                    }
                 }
 
-                body.append_operation(vector::store(
-                    vector::StoreArguments {
-                        value_to_store: values,
-                        base: transport,
-                        indices: vec![swizzled],
-                        non_temporal: None,
-                        alignment,
-                    },
-                    lowering.location,
-                )?)?;
-
-                return Ok(());
-            }
-
-            let value = lowering.load(body, source, source_index)?;
-            let value = apply_sign(body, value)?;
-            body.append_operation(memref::store(value, transport, &[swizzled], false, None, lowering.location)?)?;
-
-            Ok(())
+                Ok(())
+            })
         })
     }
 
@@ -3710,6 +3928,7 @@ impl<'c, 't> Lowering<'c, 't> {
         // tensor memory fence orders the next asynchronous write after loads by other warps, even when a scale copy
         // targets columns recycled from a previous accumulator.
         let barrier = self.shared_pointer(block, slot)?;
+        self.record_first_thread(SynchronizationEvent::ResetCompletionBarrier)?;
         self.initialize_barrier(block, barrier)?;
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
         Ok(barrier)
@@ -4564,6 +4783,12 @@ mod tests {
                     Some(restored.boolean_attribute(true).as_ref())
                 );
             }
+
+            // An exclusive allocation owns the permit until its release.
+            let mut operations = operations(&module).into_iter().skip_while(|operation| *operation != release);
+            assert!(
+                operations.any(|operation| operation.name().as_str() == Ok("nvvm.tcgen05.relinquish_alloc_permit"))
+            );
         }
     }
 
@@ -4709,6 +4934,7 @@ mod tests {
                 sequence,
                 [
                     "nvvm.tcgen05.alloc",
+                    "nvvm.tcgen05.relinquish_alloc_permit",
                     "llvm.call_intrinsic",
                     "nvvm.tcgen05.commit",
                     "wait",
@@ -4716,8 +4942,8 @@ mod tests {
                     "nvvm.tcgen05.commit",
                     "wait",
                     "nvvm.tcgen05.ld",
+                    "nvvm.tcgen05.ld",
                     "nvvm.tcgen05.dealloc",
-                    "nvvm.tcgen05.relinquish_alloc_permit",
                 ],
             );
             let destination = products[0].0;
@@ -4789,12 +5015,18 @@ mod tests {
             assert_eq!(issues.map(|[descriptor, _, kind]| [descriptor, kind]), [[shape | types, kind]; 2]);
             assert!(issues.iter().all(|&[_, accumulate, _]| accumulate != 0));
 
-            // Every element fills a column, so 32 columns take two stores of 16 words and one load of 32 words.
+            // Every element fills a column, so 32 columns take two stores of 16 words. An `F32` result comes back in
+            // two loads of 16 words, one for each half of the rows, and other results in one load of 32 words.
             let stores = named_operations::<2>(&module, "nvvm.tcgen05.st");
-            let [load] = named_operations(&module, "nvvm.tcgen05.ld");
+            let halves = accumulator == DataType::F32 && output == DataType::F32;
+            let loads = operations(&module)
+                .iter()
+                .filter(|operation| operation.name().as_str() == Ok("nvvm.tcgen05.ld"))
+                .map(|load| load.result_type(0).unwrap().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(loads, if halves { vec!["vector<16xi32>"; 2] } else { vec!["vector<32xi32>"] });
             let names = operations(&module).iter().map(|operation| operation.name().to_string()).collect::<Vec<_>>();
             let position = names.iter().position(|name| name == "nvvm.tcgen05.ld").unwrap();
-            assert_eq!(load.result(0).unwrap().r#type().unwrap().to_string(), "vector<32xi32>");
             let extended =
                 stores.map(|store| producer(store.operand_value(1).unwrap()).name().as_str() == Ok("arith.extui"));
             assert_eq!(extended, [accumulator == DataType::F16; 2]);
@@ -4814,10 +5046,10 @@ mod tests {
             (1, 64, DataType::BF16, 48, vec![16, 8]),
             (1, 64, DataType::F32, 256, vec![32; 4]),
             (1, 128, DataType::BF16, 24, vec![16, 8]),
-            (1, 128, DataType::BF16, 512, vec![32; 16]),
+            (1, 128, DataType::BF16, 512, vec![64; 8]),
             (2, 128, DataType::BF16, 32, vec![16]),
             (2, 128, F8E4M3FN, 128, vec![32; 2]),
-            (2, 256, DataType::BF16, 96, vec![32; 3]),
+            (2, 256, DataType::BF16, 96, vec![32, 32, 16, 16]),
         ] {
             // Two instructions along the contraction.
             let contraction = 2 * (256 / data_type.bit_width());
@@ -4882,6 +5114,18 @@ mod tests {
                 expected.push((shape, true, blocks as i64, [address, start + 16]));
             }
             assert_eq!(issues, expected);
+
+            // Other tests cover the loads of column pairs, which split 128 rows into halves.
+            let widths = operations(&module)
+                .iter()
+                .filter(|operation| operation.name().as_str() == Ok("nvvm.tcgen05.ld"))
+                .map(|load| load.result_type(0).unwrap().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(widths, loads.iter().map(|width| format!("vector<{width}xi32>")).collect::<Vec<_>>());
+            if !half_rows && columns % 32 == 0 {
+                assert_serializes(&module);
+                continue;
+            }
 
             // Pairs of full loads share a wait before either store. Remaining groups drain separately.
             let mut expected = ["load", "load", "wait", "store", "store"].repeat(row_columns / 64);
@@ -5160,7 +5404,9 @@ mod tests {
             expected.extend(vec!["store"; physical.div_ceil(16)]);
             expected.extend(["wait::st", "store", "store", "wait::st", "loop"]);
             expected.extend(vec!["mma"; physical / 8]);
-            expected.extend(["commit", "complete", "load", "wait::ld", "release", "release"]);
+            expected.extend(["commit", "complete"]);
+            expected.extend(vec!["load"; if accumulator_type == DataType::F32 { 2 } else { 1 }]);
+            expected.extend(["wait::ld", "release", "release"]);
             assert_eq!(sequence, expected);
             assert_serializes(&module);
         }
@@ -5557,8 +5803,9 @@ mod tests {
                 }
             }
             let mut expected =
-                ["pack", "pack", "barrier", "issue", "commit", "copy", "copy", "drain", "wait", "barrier"].repeat(4);
-            expected.extend(["pack", "pack", "barrier", "issue", "commit", "wait", "barrier"]);
+                ["pack", "pack", "pack", "barrier", "issue", "commit", "copy", "copy", "drain", "wait", "barrier"]
+                    .repeat(4);
+            expected.extend(["pack", "pack", "pack", "barrier", "issue", "commit", "wait"]);
             assert_eq!(sequence, expected);
             assert_serializes(&module);
         }
@@ -6181,7 +6428,7 @@ mod tests {
         let group = restored_context.nvvm_cta_group_kind_attribute(nvvm::CtaGroupKind::Cta2).unwrap();
         let shape = restored_context.nvvm_tcgen05_cp_shape_attribute(nvvm::Tcgen05CpShape::Shape32x128b).unwrap();
         let multicast = restored_context.nvvm_tcgen05_cp_multicast_attribute(nvvm::Tcgen05CpMulticast::Warpx4).unwrap();
-        let load = restored_context.nvvm_tcgen05_ld_st_shape_attribute(nvvm::Tcgen05LdStShape::Shape32x32b).unwrap();
+        let load = restored_context.nvvm_tcgen05_ld_st_shape_attribute(nvvm::Tcgen05LdStShape::Shape16x256b).unwrap();
         let wait = restored_context.nvvm_tcgen05_wait_kind_attribute(nvvm::Tcgen05WaitKind::Load).unwrap();
 
         let mut sequence = Vec::new();
@@ -6223,7 +6470,7 @@ mod tests {
                 _ if is_named(&operation, completion_wait(2)) => sequence.push("wait"),
                 "nvvm.tcgen05.ld" => {
                     assert_eq!(operation.attribute("shape").unwrap(), Some(load.as_ref()));
-                    assert_eq!(operation.result_type(0).unwrap().to_string(), "vector<32xi32>");
+                    assert_eq!(operation.result_type(0).unwrap().to_string(), "vector<16xi32>");
                     sequence.push("load");
                 }
                 "nvvm.tcgen05.wait" => {
@@ -6238,9 +6485,9 @@ mod tests {
 
         let mut expected =
             ["allocate", "proxy", "after", "copy", "copy", "commit", "wait", "before", "after"].repeat(2);
-        expected.extend(["allocate", "proxy", "after", "issue", "issue", "commit", "wait", "before", "after"]);
-        expected.extend(["load", "wait::ld", "before"]);
-        expected.extend(["release", "release", "release", "relinquish"]);
+        expected.extend(["allocate", "relinquish", "proxy", "after", "issue", "issue", "commit", "wait"]);
+        expected.extend(["before", "after", "load", "load", "wait::ld", "before"]);
+        expected.extend(["release", "release", "release"]);
         assert_eq!(sequence, expected);
     }
 
@@ -6304,6 +6551,188 @@ mod tests {
             let plan = Schedule::ordinary(&work).with_rows(128, |roles| roles.assign(1..2, &transpose)).unwrap();
             check(&options.clone().with_loop_schedule(LoopSchedule::Explicit(plan)));
         }
+    }
+
+    #[test]
+    fn test_lowering_tmem_wait_in_every_thread() {
+        // The load of the last product can share its barrier with the wait, so every thread waits. An array operation
+        // between the commit and the wait needs the barrier of the wait. So do a load that reads a mask and one that
+        // stages its result in shared memory.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(column = 2))]
+        fn staged(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2, block = [64, 256], index = [0, column])] right: &Array,
+            #[input(data_type = F32, rank = 2)] rows: &Array,
+            #[output(data_type = BF16, shape = [128, 512], block = [128, 256], index = [0, column])] output: &mut Array,
+        ) {
+            output.store((tmem_matmul(left.load(), right.load()) * rows.load()) as bf16);
+        }
+
+        let left = ArrayType::new_static(DataType::BF16, [128, 32]);
+        let right = ArrayType::new_static(DataType::BF16, [32, 32]);
+        let product = product::definition::<bf16>(&left, &right).unwrap();
+        let parameters = [
+            (left.clone(), KernelParameterAccess::ReadOnly),
+            (right.clone(), KernelParameterAccess::ReadOnly),
+            (ArrayType::new_static(DataType::F32, [128, 32]), KernelParameterAccess::WriteOnly),
+            (right.clone(), KernelParameterAccess::WriteOnly),
+        ]
+        .map(|(array, access)| KernelParameter::whole_array(array, access).unwrap());
+        let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+        let overlapped = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let bind = |operation, inputs: &[_]| context.bind(Extension(Tmem(operation)), vec![], inputs);
+            let right = references[1].read()?;
+            let allocate = TmemOperation::Allocate { rows: 128, columns: 32, data_type: DataType::F32 };
+            let accumulator = bind(allocate.into(), &[])?;
+            let issue = TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false };
+            let token = bind(issue.into(), &[references[0].read()?, right.clone(), accumulator[0].clone()])?;
+            bind(TmemOperation::Commit.into(), &token)?;
+            let transpose = ValueProjection::<ArrayType>::into_projected(right)?.matrix_transpose()?;
+            bind(TmemOperation::Wait.into(), &token)?;
+            let result = bind(TmemOperation::Load.into(), &accumulator)?;
+            bind(TmemOperation::Release.into(), &accumulator)?;
+            references[2].write(&result[0])?;
+            references[3].write(transpose.value())
+        })
+        .unwrap();
+
+        let parameters = [
+            (left.clone(), KernelParameterAccess::ReadOnly),
+            (right.clone(), KernelParameterAccess::ReadOnly),
+            (ArrayType::new_static(DataType::I64, [128, 1]), KernelParameterAccess::ReadOnly),
+            (ArrayType::new_static(DataType::F16, [128, 32]), KernelParameterAccess::WriteOnly),
+        ]
+        .map(|(array, access)| KernelParameter::whole_array(array, access).unwrap());
+        let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+        let masked = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            references[3].write(&context.full([128, 32], f16::ZERO)?)?;
+            context.for_loop(0..2, None, references.clone(), |index, state| {
+                let context = index.context();
+                let bind = |operation, inputs: &[_]| context.bind(Extension(Tmem(operation)), vec![], inputs);
+                let mask = ArrayType::new_static(DataType::Boolean, [128, 32]);
+                let mask = state[2].read()?.greater_than_or_equal(&index)?.broadcast(mask, &[0, 1])?;
+                let allocate = TmemOperation::Allocate { rows: 128, columns: 32, data_type: DataType::F32 };
+                let accumulator = bind(allocate.into(), &[])?;
+                let issue = TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false };
+                let token = bind(issue.into(), &[state[0].read()?, state[1].read()?, accumulator[0].clone()])?;
+                bind(TmemOperation::Commit.into(), &token)?;
+                bind(TmemOperation::Wait.into(), &token)?;
+                let result = bind(TmemOperation::Load.into(), &accumulator)?;
+                context.masked_store(&state[3], &result[0].convert_element_type(DataType::F16)?, &mask)?;
+                bind(TmemOperation::Release.into(), &accumulator)?;
+                Ok(state)
+            })?;
+
+            Ok(())
+        })
+        .unwrap();
+
+        let [left, right] = [[128, 64], [64, 512]].map(|shape| ArrayType::new_static(DataType::BF16, shape));
+        let staged = staged::definition(&left, &right, &ArrayType::new_static(DataType::F32, [128, 1])).unwrap();
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        for (definition, threads, blocks, tma, every) in [
+            (&product, 128, 1, false, true),
+            (&product, 192, 1, false, false),
+            (&product, 128, 2, false, false),
+            (&overlapped, 128, 1, false, false),
+            (&masked, 128, 1, false, false),
+            (&staged, 128, 1, true, false),
+        ] {
+            let kernel = definition.verify().unwrap();
+            let launch = Launch::new(threads).unwrap().with_blocks_per_cluster(blocks).unwrap();
+            let options = Options::default().with_launch(launch).with_tma(tma);
+            let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+            let mut sequence = Vec::new();
+            for operation in operations(&module) {
+                match operation.name().as_str().unwrap() {
+                    "nvvm.tcgen05.commit" => sequence.push("commit"),
+                    _ if is_named(&operation, completion_wait(blocks as usize)) => {
+                        // A wait with cluster scope has a loop of its own.
+                        let mut parent = operation.parent_operation().unwrap().unwrap();
+                        if blocks == 2 {
+                            parent = parent.parent_operation().unwrap().unwrap();
+                        }
+
+                        assert_eq!(parent.name().as_str(), Ok(if every { "gpu.launch" } else { "scf.if" }));
+                        sequence.push("wait");
+                    }
+                    "gpu.barrier" if !sequence.is_empty() => sequence.push("barrier"),
+                    "nvvm.tcgen05.fence" => sequence.push("fence"),
+                    "nvvm.mbarrier.inval" => sequence.push("retire"),
+                    "nvvm.tcgen05.wait" => sequence.push("load"),
+                    _ => (),
+                }
+            }
+
+            let start = sequence.iter().position(|step| *step == "commit").unwrap();
+
+            // The invalidation follows the block barrier of the load if the other threads can still wait.
+            let expected = if every {
+                ["commit", "wait", "fence", "load", "fence", "barrier", "retire"]
+            } else {
+                ["commit", "wait", "retire", "fence", "barrier", "fence", "load"]
+            };
+
+            assert_eq!(sequence[start..start + expected.len()], expected);
+            assert_serializes(&module);
+        }
+    }
+
+    #[test]
+    fn test_lowering_tmem_reset_completion_barrier() {
+        let mlir_context = Context::new();
+        let target = Target::new(10, 0).unwrap();
+        let shared = [(ArrayType::new_static(DataType::I64, [1]), 16)];
+        let shared = SharedMemory::new(shared.into(), target.maximum_shared_memory_bytes()).unwrap();
+        let launch = Launch::new(128).unwrap();
+        let module = module::build(
+            &mlir_context,
+            &target,
+            launch,
+            "reset",
+            &[],
+            &shared,
+            &[],
+            [1, 1, 1],
+            |block, _, shared, _| {
+                let mut lowering = lowering(&mlir_context, block.argument(3)?.as_ref(), block.argument(9)?.as_ref());
+                lowering.synchronization =
+                    vec![CtaSynchronization::new(NonZeroU32::new(128).unwrap(), HashMap::new())?];
+
+                // Each step initializes the barrier, invalidates it or does both. The replay can only order them with
+                // the waits of other threads if the lowering records every change.
+                let barrier = lowering.tmem_issue_barrier(block, shared[0])?;
+                let token = TmemToken::new(ValueId::new(RegionId::new(0), AtomId::new(0)), barrier);
+                let mut resets = vec![1];
+                for step in 0..3 {
+                    match step {
+                        0 => lowering.tmem_wait(block, &token, false)?,
+                        1 => lowering.stage_matrices(block, &[], barrier)?,
+                        _ => lowering.tmem_retire(block, &token)?,
+                    }
+
+                    let events = lowering.synchronization[0].events();
+                    resets.push(events.filter(|event| **event == SynchronizationEvent::ResetCompletionBarrier).count());
+                }
+
+                assert_eq!(resets, [1, 2, 4, 5]);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let changes = operations(&module)
+            .iter()
+            .filter_map(|operation| match operation.name().as_str().unwrap() {
+                "nvvm.mbarrier.init" => Some("initialize"),
+                "nvvm.mbarrier.inval" => Some("invalidate"),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(changes, ["initialize", "invalidate", "initialize", "invalidate", "invalidate"]);
     }
 
     #[test]
@@ -6478,7 +6907,8 @@ mod tests {
             for load in named_operations::<8>(&module, "vector.load") {
                 assert_eq!(is_shared(load.operand_value(0).unwrap()), reuse);
             }
-            for store in named_operations::<2>(&module, "vector.store") {
+
+            for store in named_operations::<32>(&module, "vector.store") {
                 assert!(!is_shared(store.operand_value(1).unwrap()));
             }
 
@@ -6523,6 +6953,156 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_tmem_load_column_pairs() {
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap();
+        for (rows, columns, shape) in [
+            (128, 32, "16x256b"),
+            (128, 96, "16x256b"),
+            (128, 256, "16x256b"),
+            (256, 64, "16x256b"),
+            (128, 48, "32x32b"),
+            (64, 32, "32x32b"),
+        ] {
+            let left = ArrayType::new_static(DataType::BF16, [rows, 16]);
+            let right = ArrayType::new_static(DataType::BF16, [16, columns]);
+            let definition = product::definition::<bf16>(&left, &right).unwrap();
+            let kernel = definition.verify().unwrap();
+            let blocks = rows.div_ceil(128);
+            let options = Options::default()
+                .with_launch(Launch::new(128).unwrap().with_blocks_per_cluster(blocks as u32).unwrap());
+            let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+
+            let loads = operations(&module)
+                .into_iter()
+                .filter(|operation| operation.name().as_str() == Ok("nvvm.tcgen05.ld"))
+                .collect::<Vec<_>>();
+            assert!(!loads.is_empty());
+            assert!(loads.iter().all(|load| load.to_string().contains(&format!("shape_{shape}"))));
+            if shape == "32x32b" {
+                assert_serializes(&module);
+                continue;
+            }
+
+            // Follow every word from its row and column in tensor memory to its position in the output. Each element
+            // must arrive exactly once.
+            let [launch] = named_operations(&module, "gpu.launch");
+            let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+            let [block, thread] = [0, 3].map(|index| body.argument(index).unwrap().as_ref());
+            let mut stored = vec![0; rows * columns];
+            for operation in operations(&module) {
+                if operation.name().as_str() != Ok("vector.store") || is_shared(operation.operand_value(1).unwrap()) {
+                    continue;
+                }
+
+                let shuffle = producer(operation.operand_value(0).unwrap());
+                let words = shuffle.dense_integer_64_array_attribute("mask").unwrap().values().collect::<Vec<_>>();
+                let load = producer(producer(shuffle.operand_value(0).unwrap()).operand_value(0).unwrap());
+                assert!(loads.contains(&load));
+                for rank in 0..blocks {
+                    for index in 0..128 {
+                        let values = vec![(block, rank), (thread, index)];
+                        let address = evaluate(load.operand_value(0).unwrap(), values.clone());
+                        let position = evaluate(operation.operand_value(2).unwrap(), values);
+                        for (offset, &word) in words.iter().enumerate() {
+                            let word = word as usize;
+                            let row = 128 * rank + (address >> 16) + index % 32 / 4 + 8 * (word / 2 % 2);
+                            let column = (address & 0xffff) + 8 * (word / 4) + 2 * (index % 4) + word % 2;
+                            assert_eq!(position + offset, row * columns + column);
+                            stored[position + offset] += 1;
+                        }
+                    }
+                }
+            }
+
+            assert_eq!(stored, vec![1; rows * columns]);
+            assert_serializes(&module);
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_tmem_load_column_pairs_gpu() {
+        // The product at each position is 256 times its row plus its column. Only the device can check which elements
+        // a thread receives from each load.
+        let session = gpu_session();
+        for (rows, columns) in [(128, 32), (128, 64), (128, 96), (128, 128), (128, 256), (256, 64)] {
+            let left = (0..16 * rows).map(|index| match index % 16 {
+                0 => (index / 16) as f32,
+                1 => 1.0,
+                _ => 0.0,
+            });
+
+            let right = (0..16 * columns).map(|index| match index / columns {
+                0 => 256.0,
+                1 => (index % columns) as f32,
+                _ => 0.0,
+            });
+
+            let types = [[rows, 16], [16, columns]].map(|shape| ArrayType::new_static(DataType::BF16, shape));
+            let inputs = [
+                Array::matrix(rows, 16, left.map(bf16::from_f32).collect::<Vec<_>>()).unwrap(),
+                Array::matrix(16, columns, right.map(bf16::from_f32).collect::<Vec<_>>()).unwrap(),
+            ];
+
+            let definition = product::definition::<bf16>(&types[0], &types[1]).unwrap();
+            let launch = Launch::new(128).unwrap().with_blocks_per_cluster(rows as u32 / 128).unwrap();
+            let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                Compiler,
+                Target::new(10, 0).unwrap(),
+                Options::default().with_launch(launch),
+                KernelSchedule::new(),
+                MosaicGpuCustomCallAdapter,
+                2,
+            )
+            .unwrap();
+            let output = run_gpu_kernel(&session, &definition, binding, &inputs);
+            let expected = (0..rows * columns).map(|index| (256 * (index / columns) + index % columns) as f32);
+            let expected = Array::matrix(rows, columns, expected.collect::<Vec<_>>()).unwrap();
+            assert_eq!(output.len(), expected.storage_bytes().len());
+            assert_eq!(output.iter().zip(expected.storage_bytes()).position(|(x, y)| x != y), None);
+        }
+
+        // A slice can start at any group of eight columns, also between two groups of 32 columns.
+        let input = Array::matrix(128, 64, (0..128 * 64).map(|index| index as f32).collect::<Vec<_>>()).unwrap();
+        for start in [8, 24] {
+            let parameters = [
+                (ArrayType::new_static(DataType::F32, [128, 64]), KernelParameterAccess::ReadOnly),
+                (ArrayType::new_static(DataType::F32, [128, 32]), KernelParameterAccess::WriteOnly),
+            ]
+            .map(|(array, access)| KernelParameter::whole_array(array, access).unwrap());
+            let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+            let definition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                let bind = |operation, inputs: &[_]| context.bind(Extension(Tmem(operation)), vec![], inputs);
+                let allocate = TmemOperation::Allocate { rows: 128, columns: 64, data_type: DataType::F32 };
+                let accumulator = bind(allocate.into(), &[])?;
+                bind(TmemOperation::Store.into(), &[references[0].read()?, accumulator[0].clone()])?;
+                let load = TmemOperation::Load.with_slice(0, TmemSlice::new(start, 32)?)?;
+                let result = bind(load, &accumulator)?;
+                bind(TmemOperation::Release.into(), &accumulator)?;
+                references[1].write(&result[0])
+            })
+            .unwrap();
+
+            let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                Compiler,
+                Target::new(10, 0).unwrap(),
+                Options::default().with_launch(Launch::new(128).unwrap()),
+                KernelSchedule::new(),
+                MosaicGpuCustomCallAdapter,
+                2,
+            )
+            .unwrap();
+            let output = run_gpu_kernel(&session, &definition, binding, std::slice::from_ref(&input));
+            let expected = (0..128 * 32).map(|index| (index / 32 * 64 + start as usize + index % 32) as f32);
+            let expected = Array::matrix(128, 32, expected.collect::<Vec<_>>()).unwrap();
+            assert_eq!(output, expected.storage_bytes());
+        }
+    }
+
+    #[test]
     fn test_lowering_tmem_load_row_factors() {
         #[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(tile = 2))]
         fn scaled(
@@ -6548,7 +7128,7 @@ mod tests {
         assert_eq!(module.verify(), Ok(true));
 
         // Multiply the loaded vector twice in the original order before writing it directly to the output.
-        let [_, store] = named_operations(&module, "vector.store");
+        let [_, _, store] = named_operations(&module, "vector.store");
         assert!(!is_shared(store.operand_value(1).unwrap()));
         let [first, second] = named_operations(&module, "arith.mulf");
         assert_eq!(producer(store.operand_value(0).unwrap()), second);
@@ -7217,18 +7797,23 @@ mod tests {
         assert_eq!(module.verify(), Ok(true));
 
         // Keep the unscaled product available for the second reader.
-        let [_, store] = named_operations(&module, "vector.store");
+        let [_, _, store] = named_operations(&module, "vector.store");
         assert!(is_shared(store.operand_value(1).unwrap()));
         assert_eq!(producer(store.operand_value(0).unwrap()).name().as_str(), Ok("arith.bitcast"));
     }
 
     #[test]
     fn test_lowering_tmem_load_before_reuse() {
-        for (data_type, rows) in
-            [(DataType::F16, 128), (DataType::BF16, 128), (DataType::F16, 256), (DataType::BF16, 256)]
-        {
+        // The results with 32 columns leave tensor memory in pairs of columns, the one with 48 columns in rows.
+        for (data_type, rows, columns) in [
+            (DataType::F16, 128, 32),
+            (DataType::BF16, 128, 32),
+            (DataType::F16, 256, 32),
+            (DataType::BF16, 256, 32),
+            (DataType::BF16, 128, 48),
+        ] {
             let left = ArrayType::new_static(data_type, [rows, 16]);
-            let right = ArrayType::new_static(data_type, [16, 32]);
+            let right = ArrayType::new_static(data_type, [16, columns]);
             let product = match data_type {
                 DataType::F16 => product::definition::<f16>(&left, &right),
                 DataType::BF16 => product::definition::<bf16>(&left, &right),
@@ -7238,7 +7823,8 @@ mod tests {
 
             let definition = KernelDefinition::trace(product.operation().clone(), |(references, _)| {
                 let context = references[0].context();
-                let allocate = TmemOperation::Allocate { rows: rows as u16, columns: 32, data_type: DataType::F32 };
+                let [rows, columns] = [rows, columns].map(|size| size as u16);
+                let allocate = TmemOperation::Allocate { rows, columns, data_type: DataType::F32 };
                 let destination = context.bind(Extension(Tmem(allocate.into())), vec![], &[])?.remove(0);
 
                 // Reuse the allocation for an overwrite and an accumulation after reading the preceding result.
@@ -7317,30 +7903,44 @@ mod tests {
                     "nvvm.tcgen05.commit" => sequence.push("commit"),
                     "nvvm.tcgen05.ld" => sequence.push("load"),
                     "nvvm.tcgen05.wait" => sequence.push("wait::ld"),
-                    "nvvm.tcgen05.dealloc" => {
-                        sequence.push("release");
-                        break;
-                    }
+                    "nvvm.tcgen05.dealloc" => sequence.push("release"),
+                    "nvvm.tcgen05.relinquish_alloc_permit" => sequence.push("relinquish"),
                     _ => (),
                 }
             }
 
-            let shape = if rows == 256 { 0x1008_0000 } else { 0x0808_0000 };
+            let shape = (rows as i64 / 16) << 24 | (columns as i64 / 8) << 17;
             let descriptor = shape | if data_type == DataType::BF16 { 0x490 } else { 0x10 };
             assert_eq!(products, [(descriptor, false), (descriptor, false), (descriptor, true)]);
 
             let barrier = if rows == 256 { &["barrier", "arrive", "cluster wait"][..] } else { &["barrier"] };
-            let mut expected = vec!["allocate"];
+            let mut expected = vec!["allocate", "relinquish"];
             expected.extend_from_slice(barrier);
             for _ in 0..3 {
                 expected.push("proxy");
                 expected.extend_from_slice(barrier);
-                expected.extend(["after", "issue", "commit", "wait", "before", "barrier", "after"]);
+                expected.extend(["after", "issue", "commit", "wait"]);
+                if rows == 256 {
+                    expected.extend(["before", "barrier"]);
+                }
+
+                expected.extend(["after", "load"]);
+                if columns == 48 {
+                    expected.push("wait::ld");
+                }
+
                 expected.extend(["load", "wait::ld", "before"]);
                 expected.extend_from_slice(barrier);
             }
             expected.extend_from_slice(barrier);
+
             expected.push("release");
+
+            // The release needs no barrier after it. Only the program of a pair ends with one.
+            if rows == 256 {
+                expected.extend_from_slice(barrier);
+            }
+
             assert_eq!(sequence, expected);
             assert_serializes(&module);
         }
@@ -7454,6 +8054,97 @@ mod tests {
                     context.vector_type(element, &dimensions, location).unwrap().as_ref(),
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_lowering_tmem_pack_rounds() {
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap();
+        for (threads, depth, columns, expected) in [
+            (128, 16, 32, [(256, 2), (128, 1)]),
+            (128, 32, 96, [(512, 4), (384, 3)]),
+            (128, 48, 64, [(384, 3), (384, 3)]),
+            (192, 48, 64, [(384, 3), (384, 3)]),
+        ] {
+            let left = ArrayType::new_static(DataType::BF16, [128, depth]);
+            let right = ArrayType::new_static(DataType::BF16, [depth, columns]);
+            let definition = product::definition::<bf16>(&left, &right).unwrap();
+            let kernel = definition.verify().unwrap();
+            let options = Options::default().with_launch(Launch::new(threads).unwrap());
+            let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+
+            // An iteration covers several rounds of the 128 computation threads if whole groups fill the matrix.
+            // The first dependent store follows the last load of its group. The other threads of a larger block never
+            // reach the loop.
+            let [launch] = named_operations(&module, "gpu.launch");
+            let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+            let size = body.argument(9).unwrap().as_ref();
+            let mut groups = Vec::new();
+            for copy in operations(&module).into_iter().filter(|operation| operation.name().as_str() == Ok("scf.for")) {
+                let block = copy.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+                let names = block
+                    .operations()
+                    .unwrap()
+                    .map(|operation| operation.unwrap().name().to_string())
+                    .collect::<Vec<_>>();
+                let loads = names.iter().filter(|name| *name == "vector.load").count();
+                if loads == 0 {
+                    continue;
+                }
+
+                let last = names.iter().rposition(|name| name == "vector.load").unwrap();
+                assert!(!names[..last].iter().any(|name| name.ends_with(".store")));
+                let [end, step] =
+                    [1, 2].map(|index| evaluate(copy.operand_value(index).unwrap(), vec![(size, threads as usize)]));
+                groups.push((step, loads));
+                let guard = copy.parent_operation().unwrap().unwrap();
+                assert_eq!(guard.name().as_str() == Ok("scf.if"), threads == 192);
+
+                // Follow every element from the source to its swizzled position. The first loop packs the rows of
+                // the left-hand side input and the second one the columns of the right-hand side input.
+                let is_left = groups.len() == 1;
+                let shape = if is_left { [128, depth] } else { [depth, columns] };
+                let mut packed = vec![0; shape[0] * shape[1]];
+                let index = block.argument(0).unwrap().as_ref();
+                for store in block.operations().unwrap().map(Result::unwrap) {
+                    // A row of the contraction moves as a vector. The elements of the other input leave it one by one.
+                    let value = match store.name().as_str().unwrap() {
+                        "vector.store" => store.operand_value(0).unwrap(),
+                        "memref.store" => producer(store.operand_value(0).unwrap()).operand_value(0).unwrap(),
+                        _ => continue,
+                    };
+
+                    let is_vector = store.name().as_str() == Ok("vector.store");
+                    let load = producer(value);
+                    let elements = if is_vector {
+                        0..8
+                    } else {
+                        let element = producer(store.operand_value(0).unwrap()).operand_value(1).unwrap();
+                        let element = integer_constant(element) as usize;
+                        element..element + 1
+                    };
+
+                    for position in (0..128).flat_map(|thread| (thread..end).step_by(step)) {
+                        let source = evaluate(load.operand_value(1).unwrap(), vec![(index, position)]);
+                        let target = evaluate(store.operand_value(2).unwrap(), vec![(index, position)]);
+                        for (offset, element) in elements.clone().enumerate() {
+                            let [row, column] = [(source + element) / shape[1], (source + element) % shape[1]];
+                            let [major, contraction] = if is_left { [row, column] } else { [column, row] };
+                            let atom = major / 8 * (depth / 16) + contraction / 16;
+                            let sector = if major % 8 < 4 { 0 } else { 8 };
+                            let expected = 128 * atom + 16 * (major % 8) + (contraction % 16 ^ sector);
+                            assert_eq!(target + offset, expected);
+                            packed[expected] += 1;
+                        }
+                    }
+                }
+
+                assert_eq!(packed, vec![1; shape[0] * shape[1]]);
+            }
+
+            assert_eq!(groups, expected);
+            assert_serializes(&module);
         }
     }
 

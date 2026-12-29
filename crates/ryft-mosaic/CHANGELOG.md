@@ -176,6 +176,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   type. Multiple warps can now reduce a shared `NVFP4` maximum before encoding a tile.
 - `TmemOperation::Store` now limits the elements that a thread loads ahead of its stores. Storing 512 columns of 32-bit
   elements no longer spills registers in a block with 128 threads.
+- Tensor memory products now load faster and wait less. Threads group the loads of `F16` and `BF16` inputs, unmodified
+  `F32` results with a multiple of 32 columns leave tensor memory in pairs of columns, and a single block skips barriers
+  that it does not need.
+- Several blocks that use tensor memory can now run on one processor at the same time, which shortens launches with more
+  blocks than processors. Each block lets the next one allocate right after its own last allocation. A block that
+  allocates in a loop still holds the others back until its end.
 - A product pipeline can now use TMA to load strided `BF16` and `F16` windows directly for either orientation of a
   right-hand side input.
 - Array operations, complete writes, tile stores and loads of other accumulators can now synchronize the block between

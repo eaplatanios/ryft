@@ -357,6 +357,11 @@ impl Schedule {
     /// together before the next one starts. Only the roles that the compiler creates can work on different claims at
     /// the same time.
     ///
+    /// With tensor memory, prefer clusters of one or two blocks. The pairs of a larger cluster meet after each claim
+    /// while they keep their tensor memory columns. In theory, two such clusters on the same processors can each hold
+    /// columns that the other one needs before its pairs can meet, and then neither finishes. No run has shown this so
+    /// far.
+    ///
     /// # Errors
     ///
     /// Rejects a product schedule. Admission checks the target and the grid.

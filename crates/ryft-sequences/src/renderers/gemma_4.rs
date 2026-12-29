@@ -1,6 +1,3 @@
-//! [`Gemma4Renderer`] renders conversations for instruction-tuned Gemma 4 models. Select the [`Gemma4Template`] of the
-//! checkpoint when constructing the renderer. Base checkpoints consume plain prompts.
-
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem::take;
@@ -8,7 +5,7 @@ use std::ops::Range;
 
 use crate::renderers::conversations::{
     AnnotatedConversation, ContentPart, Conversation, MediaKind, Message, MessagePart, Messages, ReasoningEffort,
-    Region, RenderedConversation, RenderedConversationBuilder, ResponseTokens, Role, Tool, ToolOutput, ToolResult,
+    Region, RenderedConversation, RenderedConversationBuilder, ResponseTokens, Role, ToolOutput, ToolResult,
 };
 use crate::renderers::json::{JsonError, JsonFormat, JsonReader, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
@@ -20,8 +17,6 @@ use crate::renderers::{Renderer, RendererError, is_special_token, special_token,
 use crate::{AlignedOutput, Annotations, TokenId, Tokenizer, Tokens};
 
 use self::Gemma4ResponseState::{Call, ChannelName, Content, Start, Thought};
-
-// TODO(eaplatanios): Review this module.
 
 /// String delimiter in tool declarations, calls and results.
 const QUOTE: &str = "<|\"|>";
@@ -58,6 +53,8 @@ impl Gemma4Template {
     }
 }
 
+// TODO(eaplatanios): Review from here onwards.
+
 /// [`Renderer`] for instruction-tuned Gemma 4 models, including tool declarations, calls and responses. It implements
 /// the [chat template] of revision `68abe48010cb` (2026-07-15) of `google/gemma-4-31b-it`, which the Unified 12B and
 /// 26B-A4B releases share. Use [`Renderer::render`] for completed turns and [`Renderer::render_prompt`] for the context
@@ -86,7 +83,7 @@ impl Gemma4Template {
 /// presentation order, allowing multiple frames within the same second. Use [`ContentPart::video`] for the uniform
 /// frame size of the release processor. Ryft also supports [`ContentPart::Video`] with different counts per frame.
 ///
-/// Tool declarations use typed parameter schemas. A [return schema](Tool::with_return_schema) must declare an object.
+/// Tools use typed parameter schemas. A [return schema](crate::Tool::with_return_schema) must declare an object.
 /// The template includes its description and type but omits its properties. It declares deferred functions too. The
 /// renderer rejects namespaces. The literal string delimiter `<|"|>` cannot be escaped in a tool payload, and a `null`
 /// argument is spelled as in JSON.
@@ -204,7 +201,6 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
             audio_end: special_token(&tokenizer, "<audio|>")?,
         };
         let stop_tokens = [special_tokens.sequence_end, special_tokens.turn_end, special_tokens.tool_response_start];
-
         Ok(Self { tokenizer, template, preserve_reasoning: false, special_tokens, stop_tokens })
     }
 
@@ -282,7 +278,49 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                 let tool = declaration.function("Gemma 4")?;
                 rendering.begin_region(Region::ToolDeclaration { tool: tool_index });
                 rendering.push_tokens(&[special_tokens.tool_start])?;
-                self.render_payload(rendering, &format_tool_declaration(tool)?, None)?;
+
+                let name = tool.name();
+                validate_name(name)?;
+                let mut text = format!("declaration:{name}{{description:");
+                write_quoted(tool.description(), &mut text)?;
+
+                let parameters = tool.parameters();
+                if parameters.is_truthy() {
+                    if let Some(key) = parameters.duplicate_key() {
+                        return Err(RendererError::InvalidConversation {
+                            message: format!("duplicate property `{key}` in the schema of `{name}`"),
+                        });
+                    }
+                    text.push_str(",parameters:");
+                    write_schema(parameters, true, &mut text)?;
+                }
+
+                if let Some(schema) = tool.return_schema() {
+                    // The template closes the response block only for object types.
+                    let kind = schema.get("type");
+                    if !matches!(kind, Some(JsonValue::String(kind)) if kind.eq_ignore_ascii_case("object")) {
+                        return Err(RendererError::InvalidConversation {
+                            message: format!("the Gemma 4 return schema of `{name}` must declare an object"),
+                        });
+                    }
+                    text.push_str(",response:{");
+                    if let Some(description) = schema.get("description").filter(|value| value.is_truthy()) {
+                        let JsonValue::String(description) = description else {
+                            return Err(RendererError::InvalidConversation {
+                                message: format!("the Gemma 4 return description of `{name}` must be a string"),
+                            });
+                        };
+                        text.push_str("description:");
+                        write_quoted(description, &mut text)?;
+                        text.push(',');
+                    }
+                    text.push_str("type:");
+                    write_quoted("OBJECT", &mut text)?;
+                    text.push('}');
+                }
+                text.push('}');
+
+                self.render_payload(rendering, &text, None)?;
                 rendering.push_tokens(&[special_tokens.tool_end])?;
                 rendering.end_region();
             }
@@ -339,9 +377,7 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                     (index, state) = if let Some(response_tokens) = message.response_tokens() {
                         self.render_response_tokens(rendering, messages, index, response_tokens, channel_open)?
                     } else {
-                        validate_parts(message, thinking)?;
-                        let after_last_user = last_user.is_none_or(|last| index > last);
-                        self.render_assistant_message(rendering, messages, index, channel_open, after_last_user)?
+                        self.render_assistant_message(rendering, messages, index, last_user, thinking, channel_open)?
                     };
                 }
                 Role::System | Role::Developer | Role::Tool => {
@@ -381,29 +417,59 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
     ///   - `rendering`: Conversation under construction, which already has the header of the turn.
     ///   - `messages`: Messages of the conversation.
     ///   - `index`: Index of the assistant message.
+    ///   - `last_user`: Index of the last user message, if any. The template keeps reasoning after that message.
+    ///   - `thinking`: Whether the conversation enables thinking.
     ///   - `channel_open`: Whether the generation prefix opened the thought channel.
-    ///   - `after_last_user`: Whether the message comes after the last user message, in which case the template keeps
-    ///     its reasoning.
     fn render_assistant_message(
         &self,
         rendering: &mut RenderedConversationBuilder<'_, T>,
         messages: &[Message],
         index: usize,
+        last_user: Option<usize>,
+        thinking: bool,
         channel_open: bool,
-        after_last_user: bool,
     ) -> Result<(usize, TurnState), RendererError> {
         let special_tokens = &self.special_tokens;
         let message = &messages[index];
-        let has_calls = message.tool_calls().next().is_some();
+
+        // Validate the original order before rendering calls ahead of the message's content.
+        let mut reasoning = None;
+        let mut has_calls = false;
+        let mut has_prior_content = false;
+        for (part_index, part) in message.parts().iter().enumerate() {
+            match part {
+                MessagePart::Content(_) => has_prior_content = true,
+                MessagePart::Commentary(_) => return Err(unsupported("Gemma 4", "commentary")),
+                // Empty reasoning renders nothing unless the model continues it.
+                MessagePart::Reasoning(text) if text.is_empty() && message.open_part() != Some(part_index) => {}
+                MessagePart::Reasoning(_) if part_index > 0 => {
+                    return Err(unsupported("Gemma 4", "reasoning after another part of the same message"));
+                }
+                MessagePart::Reasoning(_) if !message.is_complete() && !thinking => {
+                    return Err(RendererError::InvalidConversation {
+                        message: "reasoning in an incomplete Gemma 4 message requires the reasoning effort `enabled`"
+                            .to_string(),
+                    });
+                }
+                MessagePart::Reasoning(text) => reasoning = Some(text),
+                MessagePart::ToolCall(_) if !message.is_complete() && has_prior_content => {
+                    return Err(RendererError::InvalidConversation {
+                        message: "a tool call cannot follow text in an incomplete Gemma 4 message, because the format \
+                            writes the text after the calls"
+                            .to_string(),
+                    });
+                }
+                MessagePart::ToolCall(_) => has_calls = true,
+                MessagePart::ToolResult(_) => {}
+            }
+        }
+
         rendering.add_message(index);
         rendering.set_supervised(true)?;
 
-        // Only the first part can be non-empty reasoning, and empty reasoning renders nothing unless the model
-        // continues it.
         let is_open = message.open_part() == Some(0);
-        let keeps_reasoning = after_last_user || (self.preserve_reasoning && has_calls);
-        let reasoning = message.reasoning().next();
-        if let Some(reasoning) = reasoning.filter(|text| is_open || (keeps_reasoning && !text.is_empty())) {
+        let keeps_reasoning = last_user.is_none_or(|last| index > last) || (self.preserve_reasoning && has_calls);
+        if let Some(reasoning) = reasoning.filter(|_| is_open || keeps_reasoning) {
             rendering.begin_region(Region::Part { message: index, part: 0 });
             if !channel_open {
                 rendering.push_tokens(&[special_tokens.channel_start])?;
@@ -1543,38 +1609,6 @@ impl Gemma4Arguments {
     }
 }
 
-/// Validates the parts of `message`, which has no sampled tokens, and their order. `thinking` is whether thinking is
-/// enabled.
-fn validate_parts(message: &Message, thinking: bool) -> Result<(), RendererError> {
-    let mut has_content = false;
-    for (index, part) in message.parts().iter().enumerate() {
-        match part {
-            MessagePart::Content(_) => has_content = true,
-            MessagePart::Commentary(_) => return Err(unsupported("Gemma 4", "commentary")),
-            // Empty reasoning renders nothing unless the model continues it.
-            MessagePart::Reasoning(text) if text.is_empty() && message.open_part() != Some(index) => {}
-            MessagePart::Reasoning(_) if index > 0 => {
-                return Err(unsupported("Gemma 4", "reasoning after another part of the same message"));
-            }
-            MessagePart::Reasoning(_) if !message.is_complete() && !thinking => {
-                return Err(RendererError::InvalidConversation {
-                    message: "reasoning in an incomplete Gemma 4 message requires the reasoning effort `enabled`"
-                        .to_string(),
-                });
-            }
-            MessagePart::ToolCall(_) if !message.is_complete() && has_content => {
-                return Err(RendererError::InvalidConversation {
-                    message: "a tool call cannot follow text in an incomplete Gemma 4 message, because the format \
-                        writes the text after the calls"
-                        .to_string(),
-                });
-            }
-            MessagePart::Reasoning(_) | MessagePart::ToolCall(_) | MessagePart::ToolResult(_) => {}
-        }
-    }
-    Ok(())
-}
-
 /// Checks a function name or an unquoted object key before embedding it in the tool grammar.
 fn validate_name(name: &str) -> Result<(), RendererError> {
     if name.is_empty() || name.contains(['{', '}', '[', ']', ',', ':', '"', '\\']) || name.trim() != name {
@@ -1584,49 +1618,6 @@ fn validate_name(name: &str) -> Result<(), RendererError> {
     }
 
     Ok(())
-}
-
-/// Formats a function declaration, preserving all explicit property names in its parameter schema.
-fn format_tool_declaration(tool: &Tool) -> Result<String, RendererError> {
-    validate_name(tool.name())?;
-    let mut text = format!("declaration:{}{{description:", tool.name());
-    write_quoted(tool.description(), &mut text)?;
-
-    let parameters = tool.parameters();
-    if parameters.is_truthy() {
-        if let Some(key) = parameters.duplicate_key() {
-            return Err(RendererError::InvalidConversation {
-                message: format!("duplicate property `{key}` in the schema of `{}`", tool.name()),
-            });
-        }
-        text.push_str(",parameters:");
-        write_schema(parameters, true, &mut text)?;
-    }
-
-    if let Some(schema) = tool.return_schema() {
-        // The template closes the response block only for object types.
-        if !matches!(schema.get("type"), Some(JsonValue::String(kind)) if kind.eq_ignore_ascii_case("object")) {
-            return Err(RendererError::InvalidConversation {
-                message: format!("the Gemma 4 return schema of `{}` must declare an object", tool.name()),
-            });
-        }
-        text.push_str(",response:{");
-        if let Some(description) = schema.get("description").filter(|value| value.is_truthy()) {
-            let JsonValue::String(description) = description else {
-                return Err(RendererError::InvalidConversation {
-                    message: format!("the Gemma 4 return description of `{}` must be a string", tool.name()),
-                });
-            };
-            text.push_str("description:");
-            write_quoted(description, &mut text)?;
-            text.push(',');
-        }
-        text.push_str("type:");
-        write_quoted("OBJECT", &mut text)?;
-        text.push('}');
-    }
-    text.push('}');
-    Ok(text)
 }
 
 /// Writes a schema into `text`. Only nested properties can have a description, choices, array items or nullability.
@@ -1840,7 +1831,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    use crate::renderers::conversations::{ToolCall, ToolNamespace, Turn, VideoFrame};
+    use crate::renderers::conversations::{Tool, ToolCall, ToolNamespace, Turn, VideoFrame};
     use crate::renderers::responses::{ResponseDelta, ResponseEnd, ResponseTextParser, ToolCallArguments};
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,

@@ -1249,6 +1249,38 @@ impl Plan {
         self.uses_tmem && self.launch.threads_per_block() == SPECIALIZED_THREADS
     }
 
+    /// Returns whether every thread can wait for the tensor memory operation that the instruction at `index` completes,
+    /// because the block barrier of the load that follows can also serve the wait.
+    ///
+    /// All 128 threads of a single block take part in that load. A larger block has threads that do not load, and
+    /// a pair also synchronizes its two blocks. Without a barrier at the wait, the load must not depend on shared
+    /// memory that other threads wrote. It can therefore have no mask, and its result must go straight to a global
+    /// parameter in the original order of the program. Slices and widened results are also excluded because they have
+    /// not been measured. An array operation that [overlaps](overlaps_tensor_memory) the tensor memory work leaves its
+    /// own barrier to the wait, so the wait keeps it.
+    pub(super) fn waits_in_every_thread<Extension: GpuExtension>(
+        &self,
+        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        index: usize,
+    ) -> bool {
+        let instructions = region.instructions();
+        let Some(load) = instructions.get(index + 1) else { return false };
+        if tmem_operation(load) != Some(TmemOperation::Load)
+            || self.choices.barrier_tests()
+            || self.launch.threads_per_block() != 128
+            || self.launch.blocks_per_program() != 1
+        {
+            return false;
+        }
+
+        let result = ValueId::new(region.id(), load.outputs()[0]);
+        let id = InstructionId::new(region.id(), index + 1);
+        self.matrix.direct.contains_key(&result)
+            && !self.matrix.store_windows.contains_key(&result)
+            && !self.matrix.stores.contains_key(&id)
+            && !(index > 0 && overlaps_tensor_memory(instructions, index - 1))
+    }
+
     /// Returns whether every thread holds the unchanged scalar inputs of the loop body `region` in registers. The
     /// threads that emit copies for later iterations need them there, and a loop with a runtime limit loads them before
     /// it starts.

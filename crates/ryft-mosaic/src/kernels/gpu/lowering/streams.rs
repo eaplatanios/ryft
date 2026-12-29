@@ -2610,6 +2610,14 @@ mod tests {
             let counts = names.map(|name| texts.iter().filter(|text| *text == name).count());
             assert_eq!(counts, [3, 0, 3, usize::from(responses.is_some()), 14, 2, 1, 2, 4]);
 
+            // Both accumulators share one allocation, so the block gives up its permit before any role starts.
+            let mut allocation = operations.iter().filter_map(|operation| {
+                let name = operation.name().as_str().unwrap().strip_prefix("nvvm.tcgen05.")?.to_owned();
+                matches!(name.as_str(), "alloc" | "relinquish_alloc_permit" | "commit").then_some(name)
+            });
+
+            assert_eq!([(); 3].map(|()| allocation.next().unwrap()), ["alloc", "relinquish_alloc_permit", "commit"]);
+
             // Only the first thread of its warp reaches the election, which would wait forever for any other one.
             let [election] = named_operations(&module, "nvvm.elect.sync");
             assert_eq!(integer_constant(election.operand_value(0).unwrap()), 1);

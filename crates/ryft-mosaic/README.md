@@ -1067,6 +1067,11 @@ The compiler packs temporary arrays, copy slots and barriers into one dynamic sh
 the strictest alignment at the base, so only gaps between buffers count toward the budget alongside their contents.
 The [compiler documentation][gpu] describes how source revisions and lowering changes affect cache keys.
 
+A processor can run several blocks at the same time if their shared memory and tensor memory columns fit together. For
+a launch with more blocks than processors, compare schedules that use less of both, even if they make a single block
+slower. A block that allocates tensor memory inside a loop keeps other blocks from allocating until it ends, so allocate
+before the loop if possible.
+
 The [schedule comparison][schedules] varies pipeline stages and scratch budgets. Pipeline stages also control warpgroup
 matrix products with automatic grouping. A `BF16` product with 32 contracting elements issues two groups of 16.
 Requesting more than two stages for that product leaves the generated waits unchanged, so the compiler reports two

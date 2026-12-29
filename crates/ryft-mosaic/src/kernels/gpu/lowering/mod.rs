@@ -101,7 +101,7 @@
 //! describes how reads and writes use that validity.
 //!
 //! Tensor memory holds 128 rows per block and the compiler places at most 512 columns of 32 bits. The computation warps
-//! load and store it one row per thread. A matrix product therefore moves data through all four spaces.
+//! usually load and store it one row per thread. A matrix product therefore moves data through all four spaces.
 //!
 //! ```text
 //!                   copy                  product                  load
@@ -246,6 +246,7 @@ use ryft_mlir::{
     UnknownLocationRef, Value, ValueRef,
 };
 
+use crate::kernels::gpu::lowering::allocations::tmem_operation;
 use crate::kernels::gpu::lowering::dual::DualProducts;
 use crate::kernels::gpu::lowering::memory::{BulkStore, CopyRole, CopyToken, TmaCopyPlan};
 use crate::kernels::gpu::lowering::module::{TmaWindow, element_type};
@@ -473,8 +474,9 @@ pub(super) struct Plan {
     /// `Plan::plan_body` fills this. Emission reads it through [`Lowering::instruction_scratch`].
     instruction_scratch: Vec<(InstructionId, Vec<ArrayType>)>,
 
-    /// Whether the kernel uses tensor memory. If so, the block relinquishes its allocation permit after the last grid
-    /// iteration, and a block with 192 threads specializes its last two warps (refer to [`Plan::specialized`]).
+    /// Whether the kernel uses tensor memory. If so, the block relinquishes its allocation permit after its last
+    /// allocation or its last grid iteration (refer to [`Lowering::tmem_relinquish`]), and a block with 192 threads
+    /// specializes its last two warps (refer to [`Plan::specialized`]).
     uses_tmem: bool,
 
     /// Placement of matrix products, their inputs and their scales.
@@ -914,6 +916,7 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 global_accesses: RefCell::default(),
                 local_pipeline: false,
                 last_barrier: None,
+                last_allocation: None,
                 stream: None,
                 #[cfg(feature = "xla")]
                 peers: None,
@@ -1728,6 +1731,10 @@ struct Lowering<'c, 't> {
     /// can reuse it if it still [ends the current block](Self::ends_with_barrier).
     last_barrier: Option<OperationRef<'c, 'c, 't>>,
 
+    /// Latest native [tensor memory allocation](Self::tmem_allocate_columns), or [`None`] if it takes the whole tensor
+    /// memory. [`Self::tmem_relinquish`] places the end of the allocation permit after it.
+    last_allocation: Option<OperationRef<'c, 'c, 't>>,
+
     /// Role of a [product stream](streams) whose program is being emitted. It is [`None`] for code that all threads of
     /// the block execute.
     ///
@@ -2374,12 +2381,10 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Records a step that the two blocks of a pair take together, in the first thread of each block. It does nothing
-    /// for a single block, while the blocks compute separate products and in the program of a [role](Self::stream).
-    ///
-    /// As in [`Self::record_synchronization`], the caller emits the native operations.
-    fn record_pair_event(&mut self, event: SynchronizationEvent) -> Result<(), Error> {
-        if self.pair_rank.is_none() || self.stream.is_some() {
+    /// Records an event for the first thread of each block. Unlike [`Self::record_synchronization`], this also works
+    /// for steps of the launch itself, which have no source instruction. The caller emits the native operation.
+    fn record_first_thread(&mut self, event: SynchronizationEvent) -> Result<(), Error> {
+        if self.stream.is_some() {
             return Ok(());
         }
 
@@ -2389,6 +2394,14 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         Ok(())
+    }
+
+    /// Records a step that the two blocks of a pair take together, in the first thread of each block. It does nothing
+    /// for a single block, while the blocks compute separate products and in the program of a [role](Self::stream).
+    ///
+    /// As in [`Self::record_synchronization`], the caller emits the native operations.
+    fn record_pair_event(&mut self, event: SynchronizationEvent) -> Result<(), Error> {
+        if self.pair_rank.is_some() { self.record_first_thread(event) } else { Ok(()) }
     }
 
     /// Returns the instruction that identifies an event in the simulator. Events of the launch itself have no source
@@ -2408,10 +2421,11 @@ impl<'c, 't> Lowering<'c, 't> {
     /// loop.
     ///
     /// The function handles one axis and recurses for the next one, starting from `axis`. The launch body in
-    /// [`module()`] has already decoded the coordinates of parallel axes. Each sequential axis becomes a loop in source
-    /// order, and its induction variable replaces the entry in `coordinates`. After the last axis, each kernel
-    /// parameter becomes a window at the position that its mapping computes from the coordinates. The entry region
-    /// receives these windows followed by all coordinates.
+    /// [`module()`] has already decoded the coordinates of parallel axes. Each sequential axis with more than one step
+    /// becomes a loop in source order, and its induction variable replaces the entry in `coordinates`. The coordinate
+    /// of an axis with one step is zero. After the last axis, each kernel parameter becomes a window at the position
+    /// that its mapping computes from the coordinates. The entry region receives these windows followed by all
+    /// coordinates.
     ///
     /// ```text
     /// grid axes: [parallel 4, sequential 3, sequential 2]
@@ -2440,13 +2454,18 @@ impl<'c, 't> Lowering<'c, 't> {
             if call.grid().axes()[axis].execution() == GridExecution::Parallel {
                 return self.grid(block, kernel, plan, globals, coordinates, axis + 1);
             }
+
+            // A loop with one step would hide that the block runs the entry region only once, for example from
+            // `Self::tmem_relinquish`.
             let lower = self.index(block, 0)?;
-            let upper = self.index(block, plan.grid_extents[axis])?;
-            let step = self.index(block, 1)?;
-            if plan.grid_extents[axis] > 1 {
-                self.global_accesses.get_mut().repeat();
+            if plan.grid_extents[axis] == 1 {
+                coordinates[axis] = lower;
+                return self.grid(block, kernel, plan, globals, coordinates, axis + 1);
             }
 
+            let upper = self.index(block, plan.grid_extents[axis])?;
+            let step = self.index(block, 1)?;
+            self.global_accesses.get_mut().repeat();
             let mut body = self.mlir_context.block(&[(self.mlir_context.index_type().as_ref(), self.location)]);
             coordinates[axis] = body.argument(0)?.as_ref();
             self.grid(&mut body, kernel, plan, globals, coordinates, axis + 1)?;
@@ -3950,7 +3969,11 @@ impl<'c, 't> Lowering<'c, 't> {
                     }
                     TmemOperation::Wait => {
                         let Lowered::TmemToken(token) = &inputs[0] else { unreachable!() };
-                        self.tmem_wait(block, token, plan.choices.barrier_tests())?;
+                        if plan.waits_in_every_thread(region, instruction_index) {
+                            self.tmem_wait_in_every_thread(block, token)?;
+                        } else {
+                            self.tmem_wait(block, token, plan.choices.barrier_tests())?;
+                        }
                         Vec::new()
                     }
                     TmemOperation::Load
@@ -4014,6 +4037,17 @@ impl<'c, 't> Lowering<'c, 't> {
                                 mask,
                                 reduction,
                             )?;
+
+                            // Every thread waited for this result. The barrier of the load has now joined them.
+                            if let Some(index) = instruction_index.checked_sub(1)
+                                && let wait = &region.instructions()[index]
+                                && tmem_operation(wait) == Some(TmemOperation::Wait)
+                                && plan.waits_in_every_thread(region, index)
+                            {
+                                let token = values[wait.inputs()[0].index()].as_ref().unwrap();
+                                let Lowered::TmemToken(token) = token else { unreachable!() };
+                                self.tmem_retire(block, token)?;
+                            }
                         }
                         self.release_stream_accumulator(block)?;
                         self.cluster_gather_rows(block, &destination.buffer)?;
@@ -4716,7 +4750,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        AddOperation, ArrayElement, CompareOperation, ComparisonDirection, Condition, ConditionOperation,
+        Add, AddOperation, ArrayElement, Compare, CompareOperation, ComparisonDirection, Condition, ConditionOperation,
         Context as CoreContext, ConvertElementType, Dimension, DimensionBounds, DimensionFromScalarOperation,
         DimensionSizeOperation, DimensionToScalarOperation, DimensionType, DimensionValue, DimensionVariable,
         DotOperation, Mul, NestedTracingContext, OneOperation, Placeholder, ProgramBuilder, ProgramError,
@@ -4944,6 +4978,7 @@ mod tests {
             global_accesses: RefCell::default(),
             local_pipeline: false,
             last_barrier: None,
+            last_allocation: None,
             stream: None,
             #[cfg(feature = "xla")]
             peers: None,
@@ -5863,6 +5898,7 @@ mod tests {
             ),
         ] {
             let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+            // An axis with one step needs no loop.
             for steps in [1, 2] {
                 let call = matrix_call(&inputs, [128 * blocks as usize, 256], 2, steps);
                 let definition = KernelDefinition::trace(call, |(references, _)| {
@@ -5880,7 +5916,7 @@ mod tests {
                 let schedule = KernelSchedule::new();
                 let persistent = schedule.with_persistent_workers(NonZeroUsize::MIN);
                 for (options, schedule, loops) in
-                    [(&ordinary, &schedule, 1), (&ordinary, &persistent, 2), (&dynamic, &schedule, 2)]
+                    [(&ordinary, &schedule, 0), (&ordinary, &persistent, 1), (&dynamic, &schedule, 1)]
                 {
                     let LoweredKernel { module, launch: resolved, .. } =
                         module(&context, &kernel, &target, options, schedule).unwrap();
@@ -5895,9 +5931,13 @@ mod tests {
                                 widths.push(integer_constant(operation.operand_value(1).unwrap()));
                                 assert_eq!((enclosing_loops(operation), products), (0, 0));
                             }
+                            "nvvm.tcgen05.relinquish_alloc_permit" => {
+                                // No loop repeats the allocations, so the last one ends the permit.
+                                assert_eq!((widths.len(), products), (expected.len(), 0));
+                            }
                             "nvvm.tcgen05.commit" => {
                                 products += 1;
-                                assert_eq!((enclosing_loops(operation), releases), (loops, 0));
+                                assert_eq!((enclosing_loops(operation), releases), (loops + steps - 1, 0));
                             }
                             "nvvm.tcgen05.dealloc" => {
                                 releases += 1;
@@ -5921,12 +5961,13 @@ mod tests {
     fn test_module_repeated_scratch_and_tensor_memory() {
         // Each program copies its left-hand side input into scratch storage. Programs that run in the same block share
         // the explicit allocation of 32 columns, but the sequential steps of a single program allocate it again. With
-        // 64 rows per block, every thread loads only half of a row, also from a shared allocation.
+        // 64 rows per block, every thread loads only half of a row, also from a shared allocation. With 128 rows, it
+        // loads a quarter of two rows from each half. The block keeps its permit while it can allocate again.
         let context = Context::new();
         for (blocks, block_rows) in [(1, 128), (2, 128), (1, 64), (2, 64)] {
             let rows = block_rows * blocks as usize;
             let inputs = [[rows, 16], [16, 32]].map(|shape| ArrayType::new_static(DataType::BF16, shape));
-            let definition = KernelDefinition::trace(matrix_call(&inputs, [rows, 32], 3, 1), |(references, _)| {
+            let definition = KernelDefinition::trace(matrix_call(&inputs, [rows, 32], 3, 2), |(references, _)| {
                 let context = references[0].context();
                 let scratch = context.scratch::<bf16>([rows, 16], 16)?;
                 let token = context.async_copy(&references[0], &scratch)?;
@@ -5957,24 +5998,119 @@ mod tests {
                         "nvvm.tcgen05.commit" => "commit",
                         "nvvm.tcgen05.ld" => {
                             let result = operation.result(0).unwrap().r#type().unwrap().to_string();
-                            assert_eq!(result, format!("vector<{}xi32>", block_rows / 4));
+                            assert_eq!(result, "vector<16xi32>");
                             "load"
                         }
                         "nvvm.tcgen05.dealloc" => "release",
+                        "nvvm.tcgen05.relinquish_alloc_permit" => "relinquish",
                         _ => continue,
                     };
-                    let launch = shared && matches!(step, "allocate" | "release");
+
+                    if matches!(step, "allocate" | "release" | "relinquish") {
+                        // Warp zero executes all three, and a pair executes them together.
+                        let kind = if blocks == 2 { nvvm::CtaGroupKind::Cta2 } else { nvvm::CtaGroupKind::Cta1 };
+                        let group = context.nvvm_cta_group_kind_attribute(kind).unwrap();
+                        assert_eq!(operation.attribute("group").unwrap(), Some(group.as_ref()));
+
+                        let guard = operation.parent_operation().unwrap().unwrap().operand_value(0).unwrap();
+                        assert_eq!(integer_constant(producer(guard).operand_value(1).unwrap()), 32);
+                    }
+
+                    let launch = step == "relinquish" || shared && matches!(step, "allocate" | "release");
                     assert_eq!(enclosing_loops(operation), if launch { 0 } else { loops });
                     sequence.push(step);
                 }
-                let expected = if shared {
-                    ["allocate", "copy", "complete", "commit", "load", "release"]
+
+                let mut expected = if shared {
+                    vec!["allocate", "relinquish", "copy", "complete", "commit"]
                 } else {
-                    ["copy", "complete", "allocate", "commit", "load", "release"]
+                    vec!["copy", "complete", "allocate", "commit"]
                 };
+
+                expected.extend(vec!["load"; block_rows / 64]);
+                expected.push("release");
+                expected.extend((!shared).then_some("relinquish"));
                 assert_eq!(sequence, expected);
                 assert_serializes(&module);
             }
+        }
+    }
+
+    #[test]
+    fn test_module_tensor_memory_permit() {
+        // Each program allocates and releases twice in its entry region, or in each of two iterations of a loop.
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap();
+        for (programs, blocks, allocation, workers, expected) in [
+            // The permit ends after the last of two allocations.
+            (4, 1, "sum", 4, "allocate release allocate relinquish release"),
+            (4, 2, "sum", 4, "allocate release allocate relinquish release"),
+            (4, 4, "sum", 4, "allocate release allocate relinquish release"),
+            // The second pair of the last cluster has no program and allocates nothing.
+            (3, 4, "sum", 3, "allocate release allocate release relinquish"),
+            // Shared allocations stay live together until the block has finished its last program.
+            (4, 1, "sum", 2, "allocate allocate relinquish release release"),
+            // An allocation that a loop repeats keeps the permit until the end.
+            (4, 1, "loop", 4, "allocate release relinquish"),
+        ] {
+            let launch = Launch::new(128).unwrap().with_blocks_per_cluster(blocks).unwrap();
+            let rows = 128 * launch.blocks_per_program() as u16;
+            let window = ParameterWindow::BlockIndices {
+                block_shape: vec![1],
+                boundary: BoundaryPolicy::InBounds,
+                indices: vec![MappingExpression::GridCoordinate(0)],
+            };
+
+            let output = (ArrayType::new_static(DataType::F32, [programs]), KernelParameterAccess::WriteOnly, window);
+
+            // A sequential axis with one step repeats nothing.
+            let grid = Grid::new(vec![GridAxis::parallel(programs), GridAxis::sequential(1)]).unwrap();
+            let call = KernelCallOperation::from_windows(grid, vec![output], vec![]).unwrap();
+            let definition = KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
+                let context = references[0].context();
+                let allocate = TmemOperation::Allocate { rows, columns: 32, data_type: DataType::F32 };
+                let [allocate, release] = [allocate, TmemOperation::Release].map(|step| Extension(Tmem(step.into())));
+                if allocation == "loop" {
+                    context.while_loop(
+                        2,
+                        None,
+                        vec![context.scalar::<i64>(0)?],
+                        |condition, state| state[0].less_than(&condition.scalar::<i64>(2)?),
+                        |body, state| {
+                            let allocation = body.bind(allocate, vec![], &[])?;
+                            body.bind(release, vec![], &allocation)?;
+                            Ok(vec![state[0].add(&body.scalar::<i64>(1)?)?])
+                        },
+                    )?;
+                } else {
+                    for _ in 0..2 {
+                        let allocation = context.bind(allocate.clone(), vec![], &[])?;
+                        context.bind(release.clone(), vec![], &allocation)?;
+                    }
+                }
+
+                references[0].write(&context.scalar::<f32>(1)?.reshape([1])?)
+            })
+            .unwrap();
+
+            let kernel = definition.verify().unwrap();
+            let options = Options::default().with_launch(launch);
+            let schedule = KernelSchedule::new().with_persistent_workers(NonZeroUsize::new(workers).unwrap());
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let sequence = operations(&module)
+                .into_iter()
+                .filter_map(|operation| match operation.name().as_str().unwrap() {
+                    "nvvm.tcgen05.alloc" => Some("allocate"),
+                    "nvvm.tcgen05.dealloc" => Some("release"),
+                    "nvvm.tcgen05.relinquish_alloc_permit" => {
+                        assert_eq!(enclosing_loops(operation), 0);
+                        Some("relinquish")
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(sequence.join(" "), expected, "{programs} {blocks} {allocation} {workers}");
+            assert_serializes(&module);
         }
     }
 

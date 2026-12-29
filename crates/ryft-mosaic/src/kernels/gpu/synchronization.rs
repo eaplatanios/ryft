@@ -44,14 +44,15 @@
 //! waits. All matrix work must finish before a CTA barrier. Canonical input owners identify the packed storage.
 //! Lowering handles descriptor encoding and accumulation.
 //!
-//! The first warp allocates and releases tensor memory. The elected thread issues, commits and waits for matrix
-//! operations. A CTA barrier publishes each allocation, collective store and completed result. Allocation leaves the
-//! contents undefined, so accumulation requires a completed overwrite. Every product except a block-scaled sparse one
-//! can reserve its left-hand side input in tensor memory until completion. Each completion token must be committed and
-//! waited on exactly once. An operation can stay in flight across CTA barriers. Until the first barrier after its wait,
-//! no thread can access its destination, and only the thread that waited can overwrite its inputs. The computation
-//! warps can load any other completed allocation. The four computation warps load their own selections. A CTA barrier
-//! orders those reads before an overwrite or release. Lowering emits the proxy, load and store fences.
+//! The first warp allocates and releases tensor memory. The elected thread issues and commits matrix operations. It
+//! also waits for them, or all 128 threads of a CTA do. A CTA barrier publishes each allocation, collective store and
+//! completed result. Allocation leaves the contents undefined, so accumulation requires a completed overwrite. Every
+//! product except a block-scaled sparse one can reserve its left-hand side input in tensor memory until completion.
+//! Each completion token must be committed once, and each waiting thread waits on it once. An operation can stay in
+//! flight across CTA barriers. Until the first barrier after its wait, no thread can access its destination, unless
+//! every thread has waited. Only a thread that waited can overwrite its inputs. The computation warps can load any
+//! other completed allocation. The four computation warps load their own selections. A CTA barrier orders those reads
+//! before an overwrite or release. Lowering emits the proxy, load and store fences.
 //!
 //! With 128 threads, thread zero issues tensor memory products. In a specialized CTA of 192 threads, thread 128 issues
 //! them and the last warp copies the next tiles of a pipelined loop. If a warp elects its issuer, these threads
@@ -408,11 +409,19 @@ pub enum SynchronizationEvent {
         token: ValueId,
     },
 
-    /// Acquires a committed tensor memory completion in the elected thread before CTA publication.
+    /// Acquires a committed tensor memory completion before CTA publication, either in the elected thread or in every
+    /// thread of a CTA with 128 threads. In the second case, the threads can load the destination without a barrier.
     WaitTensorMemory {
         /// Committed token whose completion this CTA acquires.
         token: ValueId,
     },
+
+    /// Initializes or invalidates a hardware completion barrier. Several operations can share its storage, so the event
+    /// names no barrier and concerns every operation that is not published yet. No other thread may wait for one of
+    /// them until a CTA barrier has joined all threads. The elected thread knows the order of its own steps, so replay
+    /// does not check its later waits. In a cluster, product rings and streams record [`Self::InitializeSignals`] when
+    /// they initialize their barriers.
+    ResetCompletionBarrier,
 
     /// Reads this thread's tensor memory selection as part of a uniform load by the four computation warps.
     LoadTensorMemory {
@@ -532,7 +541,7 @@ pub enum SynchronizationEvent {
     },
 
     /// Allocates tensor memory columns together with the other CTA. The other CTA must be running, which an earlier
-    /// cluster barrier proves.
+    /// cluster barrier proves. [`Self::AllocateTensorMemory`] describes the lifetime of the columns instead.
     AllocateTensorColumns,
 
     /// Deallocates tensor memory columns together with the other CTA. A cluster barrier must come directly before, so
@@ -541,7 +550,9 @@ pub enum SynchronizationEvent {
 
     /// Initializes hardware barriers of this CTA at which the other one arrives. A cluster barrier has to follow before
     /// a [joint matrix operation](Self::IssueTensorMemoryCluster) or [`Self::SignalPeer`]. The replay of each protocol
-    /// checks the arrivals themselves.
+    /// checks the arrivals themselves. An explicit joint operation resets its
+    /// [completion barrier](Self::ResetCompletionBarrier) instead, because its inputs still need a cluster barrier that
+    /// publishes them.
     InitializeSignals,
 
     /// Starts a protocol in which the CTAs arrive at the hardware barriers of each other, without recording its steps.
@@ -737,6 +748,12 @@ impl CtaSynchronization {
             });
         }
         synchronization
+    }
+
+    /// Returns the recorded events in order. A uniform event counts once.
+    #[cfg(test)]
+    pub(super) fn events(&self) -> impl Iterator<Item = &SynchronizationEvent> {
+        self.records.iter().map(|record| &record.operation.1)
     }
 
     /// Returns the number of records so far, which delimits the range of a later [`Self::repeat`].
@@ -1114,6 +1131,9 @@ impl CtaSynchronization {
                     // Charge the range count for this thread. Replay checks the full column selection at the load.
                     cost = cost.max(self.resolve_access(*value, transform, false)?.ranges.len());
                 }
+            }
+            SynchronizationEvent::WaitTensorMemory { .. } if participants == 128 && threads.len() == 128 => {
+                // Every thread can also wait for the completion itself.
             }
             SynchronizationEvent::IssueTensorMemory { token, .. }
             | SynchronizationEvent::IssueTensorMemoryCluster { token, .. }
@@ -1717,9 +1737,6 @@ struct TensorOperation<'o> {
     /// Instruction that created the reservation.
     instruction: InstructionId,
 
-    /// Thread elected to issue the operation and acquire its completion.
-    issuer: usize,
-
     /// Canonical destination allocation.
     destination: ValueId,
 
@@ -1732,8 +1749,11 @@ struct TensorOperation<'o> {
     /// Sparse metadata allocation, reserved as a whole.
     metadata: Option<ValueId>,
 
-    /// Progress of the elected thread and the CTA through the completion protocol.
+    /// Progress of the waiting threads and the CTA through the completion protocol.
     completion: TensorCompletion,
+
+    /// Threads that have acquired the completion.
+    waited: Vec<usize>,
 }
 
 impl TensorOperation<'_> {
@@ -1744,10 +1764,9 @@ impl TensorOperation<'_> {
                 || self.sources.iter().any(|source| source.value == value))
     }
 
-    /// Only the elected thread observes its own wait before CTA publication.
+    /// Only a thread that has waited itself observes the completion before CTA publication.
     fn visible_to(&self, thread: usize) -> bool {
-        self.completion == TensorCompletion::Published
-            || self.completion == TensorCompletion::Waited && thread == self.issuer
+        self.completion == TensorCompletion::Published || self.waited.contains(&thread)
     }
 }
 
@@ -1760,7 +1779,7 @@ enum TensorCompletion {
     /// The elected thread attached the issue to its completion barrier.
     Committed,
 
-    /// The elected thread acquired completion.
+    /// At least one thread acquired completion.
     Waited,
 
     /// All threads crossed the CTA barrier after completion.
@@ -1823,6 +1842,10 @@ struct CtaState<'o> {
     /// Canonical tensor memory completion tokens.
     tensor_operations: BTreeMap<ValueId, TensorOperation<'o>>,
 
+    /// Whether a hardware completion barrier has been [reset](SynchronizationEvent::ResetCompletionBarrier) since
+    /// the last CTA barrier. Until the next one, only the elected thread can wait for one safely.
+    completion_barrier_reset: bool,
+
     /// Transaction barrier generations and reservations.
     transactions: BTreeMap<ValueId, TransactionBarrier>,
 
@@ -1863,6 +1886,7 @@ impl<'o> CtaState<'o> {
             tensor_slices: &synchronization.tensor_slices,
             tensor_memory: BTreeMap::new(),
             tensor_operations: BTreeMap::new(),
+            completion_barrier_reset: false,
             transactions: BTreeMap::new(),
             acquired: BTreeMap::new(),
             trace: Vec::with_capacity(synchronization.event_count),
@@ -1881,6 +1905,7 @@ impl<'o> CtaState<'o> {
                 committed,
                 tensor_memory,
                 tensor_operations,
+                completion_barrier_reset,
                 transactions,
                 acquired,
                 ..
@@ -1913,9 +1938,11 @@ impl<'o> CtaState<'o> {
                 }
                 SynchronizationEvent::CommitTensorMemory { token } => self.commit_tensor(*token, instruction, false)?,
                 SynchronizationEvent::WaitTensorMemory { token } => {
-                    // A peer may reach its wait before the elected CTA has issued or committed the operation.
+                    // A peer or another thread may reach its wait before the elected thread has issued or committed
+                    // the operation.
+                    let elected = thread == tensor_issuer(count as u32) as usize;
                     let Some(operation) = tensor_operations.get_mut(token) else {
-                        if clustered {
+                        if clustered || !elected {
                             continue;
                         }
 
@@ -1927,7 +1954,7 @@ impl<'o> CtaState<'o> {
                     };
 
                     match operation.completion {
-                        TensorCompletion::Issued { cluster: true } => continue,
+                        TensorCompletion::Issued { cluster } if cluster || !elected => continue,
                         TensorCompletion::Issued { .. } => {
                             return Err(SynchronizationError::TensorMemory {
                                 value: *token,
@@ -1935,8 +1962,21 @@ impl<'o> CtaState<'o> {
                                 reason: "is waited before commit",
                             });
                         }
-                        TensorCompletion::Committed => operation.completion = TensorCompletion::Waited,
-                        TensorCompletion::Waited | TensorCompletion::Published => {
+                        TensorCompletion::Committed | TensorCompletion::Waited
+                            if !operation.waited.contains(&thread) =>
+                        {
+                            if *completion_barrier_reset && !elected {
+                                return Err(SynchronizationError::TensorMemory {
+                                    value: *token,
+                                    instruction,
+                                    reason: "is waited after its completion barrier changed",
+                                });
+                            }
+
+                            operation.completion = TensorCompletion::Waited;
+                            operation.waited.push(thread);
+                        }
+                        _ => {
                             return Err(SynchronizationError::TensorMemory {
                                 value: *token,
                                 instruction,
@@ -1945,7 +1985,27 @@ impl<'o> CtaState<'o> {
                         }
                     }
 
-                    tensor_memory.get_mut(&operation.destination).unwrap().initialized = true;
+                    let memory = tensor_memory.get_mut(&operation.destination).unwrap();
+                    memory.initialized = true;
+                    if operation.waited.len() == positions.len() {
+                        memory.pending = None;
+                    }
+                }
+                SynchronizationEvent::ResetCompletionBarrier => {
+                    // The hardware does not order this thread and the waits of the others until the next CTA barrier.
+                    // Reject both a wait that replay has already seen and one that it reaches later.
+                    if let Some((token, _)) = tensor_operations.iter().find(|(_, operation)| {
+                        operation.completion == TensorCompletion::Waited
+                            && operation.waited.iter().any(|&waiter| waiter != thread)
+                    }) {
+                        return Err(SynchronizationError::TensorMemory {
+                            value: *token,
+                            instruction,
+                            reason: "completion barrier changes while other threads can wait",
+                        });
+                    }
+
+                    *completion_barrier_reset = true;
                 }
                 SynchronizationEvent::InitializeBarrier { barrier, arrival_count } => {
                     if transactions.contains_key(barrier) {
@@ -2331,12 +2391,12 @@ impl<'o> CtaState<'o> {
             *token,
             TensorOperation {
                 instruction,
-                issuer,
                 destination: *destination,
                 sources,
                 scales,
                 metadata,
                 completion: TensorCompletion::Issued { cluster: block.is_some() },
+                waited: vec![],
             },
         );
 
@@ -2561,6 +2621,7 @@ impl<'o> CtaState<'o> {
             wgmma_groups,
             tensor_memory,
             tensor_operations,
+            completion_barrier_reset,
             transactions,
             acquired,
             trace,
@@ -2627,7 +2688,7 @@ impl<'o> CtaState<'o> {
                 trace.push((thread, instruction));
             }
 
-            // The barrier publishes only the operations that the elected thread has waited for. All others keep their
+            // The barrier publishes only the operations that some thread has waited for. All others keep their
             // destinations and inputs reserved, so work on other allocations can synchronize the CTA in the meantime.
             for operation in tensor_operations.values_mut() {
                 if operation.completion == TensorCompletion::Waited {
@@ -2635,6 +2696,8 @@ impl<'o> CtaState<'o> {
                     tensor_memory.get_mut(&operation.destination).unwrap().pending = None;
                 }
             }
+
+            *completion_barrier_reset = false;
 
             for memory in tensor_memory.values_mut() {
                 memory.published = true;
@@ -4706,14 +4769,19 @@ mod tests {
                 reason: "ordinary tile accesses require a computation warp",
             }),
         );
-        assert_eq!(
-            synchronization.record(0, instruction(3), SynchronizationEvent::WaitTensorMemory { token: value(4) }),
-            Err(SynchronizationError::TensorMemory {
-                value: value(4),
-                instruction: instruction(3),
-                reason: "issue, commit, and wait require the elected CTA thread",
-            }),
-        );
+
+        // The computation threads cannot wait here, neither one of them nor all together.
+        for threads in [0..1, 0..128] {
+            let wait = SynchronizationEvent::WaitTensorMemory { token: value(4) };
+            assert_eq!(
+                synchronization.record_threads(threads, instruction(3), wait),
+                Err(SynchronizationError::TensorMemory {
+                    value: value(4),
+                    instruction: instruction(3),
+                    reason: "issue, commit, and wait require the elected CTA thread",
+                }),
+            );
+        }
     }
 
     #[test]
@@ -6087,6 +6155,77 @@ mod tests {
                 reason: "is waited more than once",
             }),
         );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_tensor_memory_wait_in_every_thread() {
+        // Threads `0..waits` wait and all threads load. The first thread changes a completion barrier right before
+        // instruction `change`. The CTA barrier follows the loads.
+        let mut original = tensor_plan();
+        tensor_completion(&mut original, 2, value(3), false);
+        let committed = replay_with(&original, |_, _, source, _| source < instruction(4));
+        let record = |waits, change| {
+            let mut synchronization = committed.clone();
+            let step = |synchronization: &mut CtaSynchronization, threads, index, event| {
+                if change == index {
+                    synchronization
+                        .record(0, instruction(index), SynchronizationEvent::ResetCompletionBarrier)
+                        .unwrap();
+                }
+
+                synchronization.record_threads(threads, instruction(index), event).unwrap();
+            };
+
+            step(&mut synchronization, 0..waits, 4, SynchronizationEvent::WaitTensorMemory { token: value(3) });
+            for thread in 0..128 {
+                let axes = vec![ArraySliceAxis::new(thread, 1, 1), ArraySliceAxis::new(0, 8, 1)];
+                let transform = ArrayReferenceTransform::Slice { axes };
+                let load = SynchronizationEvent::LoadTensorMemory { value: value(2), transform };
+                synchronization.record(thread as u32, instruction(5), load).unwrap();
+            }
+
+            step(&mut synchronization, 0..128, 6, SynchronizationEvent::Barrier { site: 6 });
+            step(&mut synchronization, 0..32, 7, SynchronizationEvent::ReleaseTensorMemory { value: value(2) });
+            synchronization
+        };
+
+        let error = |token, index, reason| {
+            Err(SynchronizationError::TensorMemory { value: value(token), instruction: instruction(index), reason })
+        };
+
+        // The load needs no barrier of its own if every thread waits.
+        assert!(record(128, 7).simulate().is_ok());
+        assert_eq!(record(1, 7).simulate().map(drop), error(2, 5, "matrix completion is not published to the CTA"));
+
+        // Other threads can still wait until the CTA barrier, even if the first thread has already loaded.
+        assert_eq!(
+            record(128, 6).simulate().map(drop),
+            error(3, 6, "completion barrier changes while other threads can wait")
+        );
+
+        // The first thread can also change the barrier before the issue or while the operation is in flight, before any
+        // thread waits. That is only safe if a CTA barrier separates the change from the waits.
+        let [initialized, early] = [2, 3].map(|index| {
+            replay_with(&committed, |result, thread, source, _| {
+                if thread == 0 && source == instruction(index) {
+                    result.record(0, instruction(2), SynchronizationEvent::ResetCompletionBarrier).unwrap();
+                }
+
+                true
+            })
+        });
+
+        let mut separated = early.clone();
+        collective(&mut separated, 4, SynchronizationEvent::Barrier { site: 4 });
+        let changed = error(3, 5, "is waited after its completion barrier changed");
+        for (mut synchronization, expected) in [(initialized, changed.clone()), (early, changed), (separated, Ok(()))] {
+            collective(&mut synchronization, 5, SynchronizationEvent::WaitTensorMemory { token: value(3) });
+            collective(&mut synchronization, 6, SynchronizationEvent::Barrier { site: 6 });
+            synchronization
+                .record_threads(0..32, instruction(7), SynchronizationEvent::ReleaseTensorMemory { value: value(2) })
+                .unwrap();
+            assert_eq!(synchronization.simulate().map(drop), expected);
+        }
     }
 
     #[test]

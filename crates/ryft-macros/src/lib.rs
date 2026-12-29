@@ -341,10 +341,10 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// kernel. The binder checks types only. The caller must select the matching executable and validate any additional
 /// runtime requirements before submitting work.
 ///
-/// With XLA tracers, forward mode uses `VerifiedKernel::jvp` for eligible calls. The kernel needs separate inputs
-/// and outputs, supported portable operations and only local array effects. Specialize scalar prefetch values first.
-/// Wrap the ordinary function in `ryft::composite` to supply a derivative or batching rule. Reverse mode requires an
-/// explicit rule. A symbolic grid or an explicit operation family generates only the definition module.
+/// With XLA tracers, forward mode, linearization and reverse mode derive new kernels for eligible calls. The kernel
+/// needs separate inputs and outputs, supported portable operations and only local array effects. Specialize scalar
+/// prefetch values first. Wrap the ordinary function in `ryft::composite` to supply a derivative or batching rule. A
+/// symbolic grid or an explicit operation family generates only the definition module.
 ///
 /// # Scheduling a Verified Kernel
 ///

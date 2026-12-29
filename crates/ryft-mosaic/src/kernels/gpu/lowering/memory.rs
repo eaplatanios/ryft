@@ -2881,6 +2881,7 @@ fn copy_element(mut index: usize, axes: &[ArraySliceAxis], width: usize) -> Arra
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::num::{NonZeroU32, NonZeroUsize};
 
     use pretty_assertions::assert_eq;
@@ -4023,6 +4024,21 @@ mod tests {
                 .with_tma(true);
             let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
 
+            // Later operations initialize the same slots again, so each barrier has to be invalidated before that.
+            let mut barriers = BTreeMap::<_, Vec<_>>::new();
+            for operation in operations(&module) {
+                let name = operation.name();
+                if let Ok(name @ ("nvvm.mbarrier.init" | "nvvm.mbarrier.inval")) = name.as_str() {
+                    let slot = evaluate(operation.operand_value(0).unwrap(), vec![]);
+                    barriers.entry(slot).or_default().push(name.to_owned());
+                }
+            }
+
+            assert!(!barriers.is_empty());
+            for changes in barriers.values() {
+                assert_eq!(*changes, ["nvvm.mbarrier.init", "nvvm.mbarrier.inval"].repeat(changes.len() / 2));
+            }
+
             // The third and fourth slab wait until the transfer two slabs earlier has read their slot. The last wait
             // covers the global writes.
             let mut sequence = operations(&module)
@@ -4080,11 +4096,10 @@ mod tests {
             assert_eq!(columns, [0, 64, 128, 192]);
 
             if blocks == 2 {
-                // Deallocation already joins both blocks. The end of the program needs no second exchange.
+                // Neither the release nor the end of the launch joins the blocks. Only the end of the program does.
                 let waits = operations(&module)
                     .into_iter()
                     .skip_while(|operation| operation.name().as_str() != Ok("nvvm.tcgen05.dealloc"))
-                    .take_while(|operation| operation.name().as_str() != Ok("nvvm.tcgen05.relinquish_alloc_permit"))
                     .filter(|operation| operation.name().as_str() == Ok("nvvm.cluster.wait"));
                 assert_eq!(waits.count(), 1);
             }

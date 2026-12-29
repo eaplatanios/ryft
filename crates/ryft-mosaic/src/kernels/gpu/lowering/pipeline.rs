@@ -136,6 +136,7 @@ use crate::kernels::gpu::lowering::{
     KernelValue, LoopLoad, Lowered, Lowering, Participants, Plan, Reference, append, arrays, shape,
 };
 use crate::kernels::gpu::operations::GpuExtension;
+use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::tmem::TmemOperation;
 use crate::kernels::gpu::{Error, Launch, MAXIMUM_COPY_GROUPS};
 
@@ -1611,7 +1612,10 @@ impl<'c, 't> Lowering<'c, 't> {
         copies: &[(MatrixCopy, &Reference<'c, 't>, KernelValue<'c, 't>)],
         barrier: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
+        self.record_first_thread(SynchronizationEvent::ResetCompletionBarrier)?;
         self.initialize_barrier(block, barrier)?;
+
+        self.record_first_thread(SynchronizationEvent::ResetCompletionBarrier)?;
         self.with_participants(block, Participants::FirstThread, |lowering, body| {
             lowering.transfer_matrices(body, copies, barrier, TmaLoad::Matrix(nvvm::CtaGroupKind::Cta1))?;
             body.append_operation(nvvm::mbarrier_inval(&[barrier], &[], &[], false, lowering.location)?)?;
