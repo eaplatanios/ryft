@@ -698,8 +698,6 @@ impl ResponseWriter {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// [`StreamingProcessor`] that parses the sampled tokens of a response. Create one with
 /// [`Renderer::response_parser`](crate::Renderer::response_parser). See the
 /// [module documentation](crate::renderers::responses) for an overview.
@@ -741,8 +739,8 @@ pub struct ResponseParser<'o> {
 }
 
 impl<'o> ResponseParser<'o> {
-    /// Creates a [`ResponseParser`] that has already processed `continued_tokens`. It returns no deltas for them, but
-    /// the final message contains their parts.
+    /// Creates a [`ResponseParser`] that has already processed `continued_tokens`. It returns no deltas for them,
+    /// but the final message contains their parts.
     ///
     /// # Parameters
     ///
@@ -753,8 +751,8 @@ impl<'o> ResponseParser<'o> {
     ///
     /// # Errors
     ///
-    /// Returns [`RendererError::MalformedResponse`] if `continued_tokens` are malformed or contain a stop token, and
-    /// [`RendererError::Tokenizer`] if decoding fails.
+    /// Returns [`RendererError::MalformedResponse`] if `continued_tokens` are malformed or contain a stop token,
+    /// and [`RendererError::Tokenizer`] if decoding fails.
     pub fn new(
         tokenizer: &'o impl Tokenizer,
         format: impl ResponseFormat + 'o,
@@ -789,8 +787,10 @@ impl<'o> ResponseParser<'o> {
             position: 0,
             text_start: None,
         };
+
         parser.writer.continued_length = continued_tokens.len();
         parser.process_tokens(continued_tokens)?;
+
         if parser.writer.is_ended {
             return Err(malformed(format!("unexpected stop token at position {}", parser.position - 1)));
         }
@@ -799,16 +799,15 @@ impl<'o> ResponseParser<'o> {
         Ok(parser)
     }
 
-    /// Annotates the original arguments of completed tool calls without tracking delta or content alignments.
-    /// Call this before the first push. The parser clears `destination` now and publishes the annotations only
-    /// on a successful [`StreamingProcessor::finish`]. An interrupted call and a call already open in the prompt
-    /// have no entry.
+    /// Annotates the original arguments of completed tool calls without tracking delta or content alignments. Call this
+    /// before the first push. The parser clears `destination` now and publishes the annotations only on a successful
+    /// [`StreamingProcessor::finish`]. An interrupted call and a call already open in the prompt have no entry.
     ///
     /// Retain the decoded response to slice it with [`Annotations::entries`]. Byte zero starts at the first
-    /// [continued token](crate::RenderedConversation::continued_tokens), or the first sampled token if there is
-    /// no continuation. Include each marker's spelling and decode the runs between markers with
-    /// [`SpecialTokenDecoding::Keep`], continuing across the prompt boundary. Tokens ignored after a stop do
-    /// not contribute bytes. A range can start or end inside a token.
+    /// [continued token](crate::RenderedConversation::continued_tokens), or the first sampled token if there
+    /// is no continuation. Include each marker's spelling and decode the runs between markers with
+    /// [`SpecialTokenDecoding::Keep`], continuing across the prompt boundary. Tokens ignored after
+    /// a stop do not contribute bytes. A range can start or end inside a token.
     pub fn with_argument_annotations(
         mut self,
         destination: &mut Option<Annotations<Bytes, ToolCallArguments>>,
@@ -824,6 +823,7 @@ impl<'o> ResponseParser<'o> {
     /// Contributions from the prompt are marked generated. The parser retains ordinary tokens until the decoder
     /// flushes, then uses [`Tokenizer::decode_with_alignment`] once to recover their byte origins. A tokenizer can
     /// conservatively relate an entire run to every byte in it.
+    #[inline]
     pub fn with_alignment(
         self,
         destination: &mut Option<Alignment<Tokens, ResponseDeltas>>,
@@ -831,9 +831,10 @@ impl<'o> ResponseParser<'o> {
         self.track(destination, None)
     }
 
-    /// Also aligns concatenated UTF-8 bytes of [`ResponseDelta::Text`] and [`ValueDelta::StringContent`], in
-    /// emission order. This lets a consumer locate a substring within a delta. Escapes share their entire spelling
-    /// and the precision of a token source depends on the tokenizer. Both results are published together.
+    /// Also aligns concatenated UTF-8 bytes of [`ResponseDelta::Text`] and [`ValueDelta::StringContent`], in emission
+    /// order. This lets a consumer locate a substring within a delta. Escapes share their entire spelling and the
+    /// precision of a token source depends on the tokenizer. Both results are published together.
+    #[inline]
     pub fn with_content_alignment<'a>(
         self,
         destination: &'a mut Option<Alignment<Tokens, ResponseDeltas>>,
@@ -849,6 +850,7 @@ impl<'o> ResponseParser<'o> {
     /// # Errors
     ///
     /// Returns [`RendererError::MalformedResponse`] if the format emitted an invalid prefix.
+    #[inline]
     pub fn message_builder(&self) -> Result<MessageBuilder, RendererError> {
         let mut builder = MessageBuilder::new();
         builder.process(&self.prefix)?;
@@ -860,20 +862,22 @@ impl<'o> ResponseParser<'o> {
     /// account. If the prompt continues a message, the result contains the parts of that message as well, and the
     /// regions cover only `tokens`.
     ///
-    /// The end of `tokens` counts as a stop token, because samplers can omit it. Use [`StreamingProcessor::finish`] for
-    /// a response that was interrupted.
+    /// The end of `tokens` counts as a stop token, because samplers can omit it. Use [`StreamingProcessor::finish`]
+    /// for a response that was interrupted.
     ///
     /// # Errors
     ///
-    /// Returns [`RendererError::MalformedResponse`] for malformed output, tokens after a stop token, or a response that
-    /// ends where the format requires more input, and [`RendererError::Tokenizer`] if decoding fails.
+    /// Returns [`RendererError::MalformedResponse`] for malformed output, tokens after a stop token, or a response
+    /// that ends where the format requires more input, and [`RendererError::Tokenizer`] if decoding fails.
     pub fn parse(mut self, tokens: &[TokenId]) -> Result<(Message, Annotations<Tokens, Region>), RendererError> {
         self.writer.batch =
             Some(Box::new(BatchResponse { builder: self.message_builder()?, message: Ok(None), regions: Vec::new() }));
         self.prefix = Vec::new();
         self.continuation = None;
+
         self.process_tokens(tokens)?;
         self.process_text(&[], true)?;
+
         if !self.writer.is_ended {
             self.writer.is_marker = false;
             self.writer.bytes.start = self.writer.bytes.end;
@@ -882,8 +886,10 @@ impl<'o> ResponseParser<'o> {
                 self.writer.end_response();
             }
         }
+
         let batch = self.writer.batch.unwrap();
         let message = batch.message?.ok_or_else(|| malformed("missing response end"))?;
+
         Ok((message, Annotations::new(tokens.len(), batch.regions).map_err(|_| malformed("invalid response region"))?))
     }
 
@@ -894,18 +900,22 @@ impl<'o> ResponseParser<'o> {
         content: Option<&'a mut Option<Alignment<Tokens, Bytes>>>,
     ) -> TrackedResponse<'a, Self, Tokens> {
         *destination = None;
+
         let run = self.continuation.take().map(|run| *run).unwrap_or_default();
         let bytes = self.writer.bytes.end - run.text.len();
         let tokens = self.position - run.tokens.len();
+
         let mut builder = AlignmentBuilder::new();
         if bytes != 0 {
             builder.add_generated(0..bytes);
         }
+
         self.origins = Some(Box::new(TokenOrigins { run, tokens, bytes, builder }));
         self.writer.origins = Some(Box::new(DeltaOrigins {
             content: content.is_some().then(AlignmentBuilder::new),
             ..DeltaOrigins::default()
         }));
+
         let failed = self.position != self.writer.continued_length;
         TrackedResponse { parser: self, output: Tracking::Alignment { destination, content }, extent: 0, failed }
     }
@@ -919,10 +929,13 @@ impl<'o> ResponseParser<'o> {
 
             let markers = self.format.markers();
             let text_end = tokens.iter().position(|token| (self.marker)(*token, markers).is_some());
+
             self.process_text(&tokens[..text_end.unwrap_or(tokens.len())], text_end.is_some())?;
+
             if self.writer.ignored {
                 return Ok(());
             }
+
             let Some(text_end) = text_end else { return Ok(()) };
             tokens = &tokens[text_end..];
 
@@ -930,13 +943,17 @@ impl<'o> ResponseParser<'o> {
             if let Some(marker) = (self.marker)(tokens[0], self.format.markers()) {
                 let range = self.position..self.position + 1;
                 self.position += 1;
+
                 if let Some(origins) = &mut self.origins {
                     origins.marker(marker);
                 }
+
                 self.writer.process(&mut *self.format, ResponsePiece::Marker(marker), range)?;
+
                 tokens = &tokens[1..];
             }
         }
+
         Ok(())
     }
 
@@ -949,6 +966,7 @@ impl<'o> ResponseParser<'o> {
 
         let start = self.text_start.unwrap_or(self.position);
         let text = (self.decode)(tokens, is_last, self.origins.as_deref_mut())?;
+
         self.position += tokens.len();
         self.text_start = (!is_last).then_some(if text.is_empty() { start } else { self.position });
 
@@ -957,9 +975,11 @@ impl<'o> ResponseParser<'o> {
             let length = self.writer.process(&mut *self.format, ResponsePiece::Text(rest), start..self.position)?;
             rest = &rest[length..];
         }
+
         if !is_last && self.position <= self.writer.continued_length && !tokens.is_empty() {
             self.continuation = Some(Box::new(DecodingRun { tokens: tokens.to_vec(), text }));
         }
+
         Ok(())
     }
 
@@ -1023,12 +1043,12 @@ impl<F: ResponseFormat> ResponseTextParser<F> {
         }
     }
 
-    /// Annotates the original arguments of completed tool calls without tracking delta or content alignments.
-    /// Call this before the first push. The parser clears `destination` now and publishes the annotations only
-    /// on a successful [`StreamingProcessor::finish`]. Completed calls before an interruption keep their entries.
+    /// Annotates the original arguments of completed tool calls without tracking delta or content alignments. Call this
+    /// before the first push. The parser clears `destination` now and publishes the annotations only on a successful
+    /// [`StreamingProcessor::finish`]. Completed calls before an interruption keep their entries.
     ///
-    /// Retain the concatenation of the input chunks, including markers and any prefix fed to the parser.
-    /// Each range in [`Annotations::entries`] selects the original UTF-8 bytes in that string.
+    /// Retain the concatenation of the input chunks, including markers and any prefix fed to the parser. Each range
+    /// in [`Annotations::entries`] selects the original UTF-8 bytes in that string.
     pub fn with_argument_annotations(
         mut self,
         destination: &mut Option<Annotations<Bytes, ToolCallArguments>>,
@@ -1039,9 +1059,10 @@ impl<F: ResponseFormat> ResponseTextParser<F> {
         TrackedResponse::<_, Bytes> { parser: self, output: Tracking::Arguments(destination), extent: 0, failed }
     }
 
-    /// Tracks the UTF-8 bytes contributing to each delta across all chunks. Call this before the first push.
-    /// Clears `destination` immediately and writes it only after a successful [`StreamingProcessor::finish`].
-    /// A delta is one unit. If it contains a language and speech, both share the entire range after composition.
+    /// Tracks the UTF-8 bytes contributing to each delta across all chunks. Call this before the first push. Clears
+    /// `destination` immediately and writes it only after a successful [`StreamingProcessor::finish`]. A delta is one
+    /// unit. If it contains a language and speech, both share the entire range after composition.
+    #[inline]
     pub fn with_alignment(
         self,
         destination: &mut Option<Alignment<Bytes, ResponseDeltas>>,
@@ -1049,9 +1070,10 @@ impl<F: ResponseFormat> ResponseTextParser<F> {
         self.track(destination, None)
     }
 
-    /// Also aligns concatenated UTF-8 bytes of [`ResponseDelta::Text`] and [`ValueDelta::StringContent`], in
-    /// emission order. This lets a consumer locate a substring within a delta. Escapes share their entire spelling
-    /// and the precision of a token source depends on the tokenizer. Both results are published together.
+    /// Also aligns concatenated UTF-8 bytes of [`ResponseDelta::Text`] and [`ValueDelta::StringContent`], in emission
+    /// order. This lets a consumer locate a substring within a delta. Escapes share their entire spelling and the
+    /// precision of a token source depends on the tokenizer. Both results are published together.
+    #[inline]
     pub fn with_content_alignment<'a>(
         self,
         destination: &'a mut Option<Alignment<Bytes, ResponseDeltas>>,
@@ -1183,8 +1205,8 @@ impl<F: ResponseFormat> StreamingProcessor<str> for ResponseTextParser<F> {
 /// returns [`None`]. An interrupted message keeps unfinished text but omits an open tool call.
 ///
 /// A tool call needs one name, at most one identifier and one value per argument. The name and identifier may follow
-/// the arguments. For repeated keys, the first position and the last value are retained as in [`JsonValue::parse`]. A
-/// format can reject repeated keys before closing the call. An argument can contain up to 128 nested objects and
+/// the arguments. For repeated keys, the first position and the last value are retained as in [`JsonValue::parse`].
+/// A format can reject repeated keys before closing the call. An argument can contain up to 128 nested objects and
 /// arrays. [`ValueDelta::Literal`] supplies a whole argument and is interpreted as JSON if possible or as a string
 /// otherwise.
 ///
@@ -1208,13 +1230,15 @@ pub struct MessageBuilder {
 }
 
 impl MessageBuilder {
-    /// Creates an empty builder. To collect a continued response with its prefix, use
-    /// [`ResponseParser::message_builder`](crate::ResponseParser::message_builder).
+    /// Creates an empty builder. To collect a continued response with its prefix,
+    /// use [`ResponseParser::message_builder`].
+    #[inline]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Returns the completed parts in order. When the response ends, these parts move into the returned [`Message`].
+    #[inline]
     pub fn parts(&self) -> &[MessagePart] {
         &self.parts
     }
@@ -1274,6 +1298,7 @@ impl MessageBuilder {
                         {
                             self.parts.push(part.finish().unwrap());
                         }
+
                         false
                     }
                 };
@@ -1283,6 +1308,7 @@ impl MessageBuilder {
             }
             ResponseDelta::PartStart(_) | ResponseDelta::Text(_) | ResponseDelta::Boundary(_) => return Err(invalid()),
         }
+
         Ok(None)
     }
 }
@@ -1311,7 +1337,7 @@ impl StreamingProcessor<[ResponseDelta]> for MessageBuilder {
 
 /// Splits text that arrives in chunks into markers and the text between them.
 ///
-/// A [`ResponseTextParser`] uses this scanner. Use it on its own for a parser that does not build a [`Message`].
+/// [`ResponseTextParser`]s uses such scanners. Use it on its own for parsers that do not build [`Message`]s.
 ///
 /// Add each chunk with [`Self::push`] and then call [`Self::next`] until it returns [`None`]. The scanner returns text
 /// immediately and holds back only an ending that could be the start of a marker. This is what happens for the markers
@@ -1336,8 +1362,7 @@ impl StreamingProcessor<[ResponseDelta]> for MessageBuilder {
 /// This parser ignores markers inside a quoted string:
 ///
 /// ```rust
-/// use ryft_sequences::{MarkerScanner, ResponsePiece};
-///
+/// # use ryft_sequences::{MarkerScanner, ResponsePiece};
 /// let mut scanner = MarkerScanner::default();
 /// let mut in_string = false;
 /// let mut calls = vec![String::new()];
@@ -1367,8 +1392,8 @@ pub struct MarkerScanner {
 }
 
 impl MarkerScanner {
-    /// Returns the text that is not consumed yet. After [`Self::next`] returned [`None`], this is empty or the start of
-    /// a marker.
+    /// Returns the text that is not consumed yet. After [`Self::next`] returned [`None`], this is empty or the start
+    /// of a marker.
     #[inline]
     pub fn rest(&self) -> &str {
         &self.text[self.position..]
@@ -1376,6 +1401,7 @@ impl MarkerScanner {
 
     /// Returns the piece that [`Self::next`] would return, but does not consume it. Use this to decide by its first
     /// marker how to read the text that follows.
+    #[inline]
     pub fn peek<'o>(&'o self, markers: &[&'o str]) -> Option<ResponsePiece<'o>> {
         let (length, marker) = Self::find(self.rest(), markers)?;
         Some(marker.map_or_else(|| ResponsePiece::Text(&self.rest()[..length]), ResponsePiece::Marker))
@@ -1413,11 +1439,13 @@ impl MarkerScanner {
     fn find<'o>(rest: &str, markers: &[&'o str]) -> Option<(usize, Option<&'o str>)> {
         for (index, _) in rest.char_indices() {
             let candidate = &rest[index..];
+
             // Most characters cannot start any marker. Only compare the full prefix on a matching first byte.
             let marker = markers.iter().find(|marker| {
                 marker.as_bytes().first().is_none_or(|first| *first == candidate.as_bytes()[0])
                     && (candidate.starts_with(**marker) || marker.starts_with(candidate))
             });
+
             if let Some(marker) = marker {
                 return if index > 0 {
                     Some((index, None))
@@ -1426,6 +1454,7 @@ impl MarkerScanner {
                 };
             }
         }
+
         (!rest.is_empty()).then_some((rest.len(), None))
     }
 }
@@ -1434,8 +1463,10 @@ impl MarkerScanner {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ResponseDeltas;
 
-/// Complete parsing consumes each delta as the format produces it. Even a single input chunk can contain
-/// thousands of calls, so only the final message and its regions need to grow with the number of parts.
+// TODO(eaplatanios): Review from here onwards.
+
+/// Complete parsing consumes each delta as the format produces it. Even a single input chunk can contain thousands
+/// of calls, so only the final message and its regions need to grow with the number of parts.
 #[derive(Clone, Debug)]
 struct BatchResponse {
     builder: MessageBuilder,
