@@ -266,9 +266,6 @@ pub fn sort<'o, 'c: 'o, 't: 'c, L: Location<'c, 't>>(
 /// Name of the [`Attribute`] that stores Mosaic TPU operand segment sizes.
 pub const OPERAND_SEGMENT_SIZES_ATTRIBUTE: &str = "operand_segment_sizes";
 
-/// Name of the [`Attribute`] that stores the `sublane_mask` value.
-pub const SUBLANE_MASK_ATTRIBUTE: &str = "sublane_mask";
-
 /// Name of the [`Attribute`] that stores the `sublane_stride` value.
 pub const SUBLANE_STRIDE_ATTRIBUTE: &str = "sublane_stride";
 
@@ -310,9 +307,22 @@ pub trait StoreOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
             .collect()
     }
 
+    /// Returns the vector of enabled sublanes.
+    fn sublane_mask(&self) -> Result<ValueRef<'o, 'c, 't>, Error> {
+        let range = self.dense_integer_32_array_attribute_segment_range(OPERAND_SEGMENT_SIZES_ATTRIBUTE, 3)?;
+        if range.len() != 1 {
+            return Err(Error::invalid_argument(format!(
+                "invalid `{}` attribute in `{}`",
+                OPERAND_SEGMENT_SIZES_ATTRIBUTE,
+                self.name(),
+            )));
+        }
+        self.operand_value(range.start)
+    }
+
     /// Returns the optional `mask` operand.
     fn mask(&self) -> Result<Option<ValueRef<'o, 'c, 't>>, Error> {
-        let range = self.dense_integer_32_array_attribute_segment_range(OPERAND_SEGMENT_SIZES_ATTRIBUTE, 3)?;
+        let range = self.dense_integer_32_array_attribute_segment_range(OPERAND_SEGMENT_SIZES_ATTRIBUTE, 4)?;
         match range.len() {
             0 => Ok(None),
             1 => self.operand_value(range.start).map(Some),
@@ -322,11 +332,6 @@ pub trait StoreOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
                 self.name(),
             ))),
         }
-    }
-
-    /// Returns the `sublane_mask` attribute.
-    fn sublane_mask(&self) -> Result<DenseBooleanArrayAttributeRef<'c, 't>, Error> {
-        self.dense_boolean_array_attribute(SUBLANE_MASK_ATTRIBUTE)
     }
 
     /// Returns the `sublane_stride` attribute.
@@ -377,31 +382,26 @@ pub fn store<'o, 'c: 'o, 't: 'c, L: Location<'c, 't>>(
     value_to_store: ValueRef<'o, 'c, 't>,
     base: ValueRef<'o, 'c, 't>,
     indices: &[ValueRef<'o, 'c, 't>],
+    sublane_mask: ValueRef<'o, 'c, 't>,
     mask: Option<ValueRef<'o, 'c, 't>>,
-    sublane_mask: DenseBooleanArrayAttributeRef<'c, 't>,
     sublane_stride: Option<IntegerAttributeRef<'c, 't>>,
     add: Option<BooleanAttributeRef<'c, 't>>,
     location: L,
 ) -> Result<DetachedStoreOperation<'c, 't>, Error> {
     let mut builder = OperationBuilder::new("tpu.store", location);
-    let mut operands = Vec::new();
-    let mut operand_segment_sizes = Vec::new();
-    operands.push(value_to_store);
-    operand_segment_sizes.push(1);
-    operands.push(base);
-    operand_segment_sizes.push(1);
-    operands.extend_from_slice(indices);
-    operand_segment_sizes.push(indices.len() as i32);
+    builder = builder
+        .add_operand(value_to_store)?
+        .add_operand(base)?
+        .add_operands(indices)?
+        .add_operand(sublane_mask)?;
     if let Some(mask) = mask {
-        operands.push(mask);
-        operand_segment_sizes.push(1);
-    } else {
-        operand_segment_sizes.push(0);
+        builder = builder.add_operand(mask)?;
     }
-    builder = builder.add_operands(&operands)?;
-    let operand_segment_sizes = builder.context().dense_i32_array_attribute(&operand_segment_sizes)?;
+    let operand_segment_sizes =
+        builder
+            .context()
+            .dense_i32_array_attribute(&[1, 1, indices.len() as i32, 1, i32::from(mask.is_some())])?;
     builder = builder.add_attribute(OPERAND_SEGMENT_SIZES_ATTRIBUTE, operand_segment_sizes)?;
-    builder = builder.add_attribute(SUBLANE_MASK_ATTRIBUTE, sublane_mask)?;
     if let Some(sublane_stride) = sublane_stride {
         builder = builder.add_attribute(SUBLANE_STRIDE_ATTRIBUTE, sublane_stride)?;
     }
@@ -421,13 +421,16 @@ pub trait LoadOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
 
     /// Returns the `indices` operands.
     fn indices(&self) -> Result<Vec<ValueRef<'o, 'c, 't>>, Error> {
-        let count = self.operand_count().saturating_sub(1);
-        (0..count).map(|index| self.operand_value(1 + index)).collect()
+        (1..self.operand_count().saturating_sub(1)).map(|index| self.operand_value(index)).collect()
     }
 
-    /// Returns the `sublane_mask` attribute.
-    fn sublane_mask(&self) -> Result<DenseBooleanArrayAttributeRef<'c, 't>, Error> {
-        self.dense_boolean_array_attribute(SUBLANE_MASK_ATTRIBUTE)
+    /// Returns the vector of enabled sublanes.
+    fn sublane_mask(&self) -> Result<ValueRef<'o, 'c, 't>, Error> {
+        let count = self.operand_count();
+        if count < 2 {
+            return Err(Error::invalid_argument("missing sublane mask in `tpu.load`"));
+        }
+        self.operand_value(count - 1)
     }
 
     /// Returns the `sublane_stride` attribute.
@@ -463,17 +466,13 @@ mlir_op_trait!(Load, ZeroSuccessors);
 pub fn load<'o, 'c: 'o, 't: 'c, L: Location<'c, 't>>(
     base: ValueRef<'o, 'c, 't>,
     indices: &[ValueRef<'o, 'c, 't>],
-    sublane_mask: DenseBooleanArrayAttributeRef<'c, 't>,
+    sublane_mask: ValueRef<'o, 'c, 't>,
     sublane_stride: Option<IntegerAttributeRef<'c, 't>>,
     result_type: TypeRef<'c, 't>,
     location: L,
 ) -> Result<DetachedLoadOperation<'c, 't>, Error> {
     let mut builder = OperationBuilder::new("tpu.load", location);
-    let mut operands = Vec::new();
-    operands.push(base);
-    operands.extend_from_slice(indices);
-    builder = builder.add_operands(&operands)?;
-    builder = builder.add_attribute(SUBLANE_MASK_ATTRIBUTE, sublane_mask)?;
+    builder = builder.add_operand(base)?.add_operands(indices)?.add_operand(sublane_mask)?;
     if let Some(sublane_stride) = sublane_stride {
         builder = builder.add_attribute(SUBLANE_STRIDE_ATTRIBUTE, sublane_stride)?;
     }
@@ -775,6 +774,9 @@ pub fn strided_store<'o, 'c: 'o, 't: 'c, L: Location<'c, 't>>(
     unsafe { operation.cast::<DetachedStridedStoreOperation>() }
         .ok_or_else(|| Error::internal("invalid operation cast"))
 }
+
+/// Name of the [`Attribute`] that stores the `sublane_mask` value.
+pub const SUBLANE_MASK_ATTRIBUTE: &str = "sublane_mask";
 
 /// Name of the [`Attribute`] that stores the `sublane_offsets` value.
 pub const SUBLANE_OFFSETS_ATTRIBUTE: &str = "sublane_offsets";
@@ -4632,8 +4634,8 @@ mod tests {
             values[0],
             values[1],
             &[values[2], values[3]],
-            Some(values[4]),
-            attributes.dense_bool,
+            values[4],
+            Some(values[5]),
             Some(attributes.two),
             Some(attributes.boolean),
             location,
@@ -4644,21 +4646,20 @@ mod tests {
         assert_eq!(operation.value_to_store().unwrap(), values[0]);
         assert_eq!(operation.base().unwrap(), values[1]);
         assert_eq!(operation.indices().unwrap(), vec![values[2], values[3]]);
-        assert_eq!(operation.mask().unwrap(), Some(values[4]));
-        assert_eq!(operation.sublane_mask().unwrap().values().collect::<Vec<_>>(), vec![true, false]);
+        assert_eq!(operation.sublane_mask().unwrap(), values[4]);
+        assert_eq!(operation.mask().unwrap(), Some(values[5]));
         assert_eq!(operation.sublane_stride().unwrap(), attributes.two);
         assert!(operation.add().unwrap().value());
     });
 
     mosaic_tpu_operation_test!(test_load_operation, |_context, location, values, types, attributes| {
         let operation =
-            load(values[0], &[values[1], values[2]], attributes.dense_bool, Some(attributes.two), types.i32, location)
-                .unwrap();
+            load(values[0], &[values[1], values[2]], values[3], Some(attributes.two), types.i32, location).unwrap();
 
         assert_eq!(operation.name().as_str(), Ok("tpu.load"));
         assert_eq!(operation.base().unwrap(), values[0]);
         assert_eq!(operation.indices().unwrap(), vec![values[1], values[2]]);
-        assert_eq!(operation.sublane_mask().unwrap().values().collect::<Vec<_>>(), vec![true, false]);
+        assert_eq!(operation.sublane_mask().unwrap(), values[3]);
         assert_eq!(operation.sublane_stride().unwrap(), attributes.two);
     });
 

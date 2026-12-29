@@ -2051,12 +2051,11 @@ impl<'s> Client<'s> {
     }
 
     /// Loads the provided [`Executable`] into this [`Client`], returning a [`LoadedExecutable`] that is ready for
-    /// execution. If any [`CompilationOptions`] are provided, they will override the compilation options that were
-    /// used when creating the provided [`Executable`].
+    /// execution. The plugin decides whether to apply the provided [`CompilationOptions`]. The XLA CPU plugin
+    /// retains the options recorded during compilation, including the resolved layouts and device assignment.
     ///
-    /// Note that if the provided [`Executable`] is obtained by calling [`LoadedExecutable::executable`], then this
-    /// function will fall back to serializing it and then calling [`Client::deserialize_and_load_executable`] due
-    /// to a PJRT limitation around how [`Client::load_executable`] works.
+    /// Older plugins may reject an [`Executable`] obtained from [`LoadedExecutable::executable`]. In that case,
+    /// this method falls back to serializing it and calling [`Client::deserialize_and_load_executable`].
     pub fn load_executable(
         &'_ self,
         executable: &Executable,
@@ -3759,7 +3758,7 @@ mod tests {
                 }
             };
 
-            // Test using a Just-In-Time (JIT)-compiled executable which goes through the fallback code path.
+            // Test reloading a Just-In-Time (JIT)-compiled executable.
             let loaded_executable = client.compile(&program, &options).unwrap();
             let executable = loaded_executable.executable().unwrap();
             let loaded_executable_from_executable = client.load_executable(&executable, Some(&options));
@@ -3801,7 +3800,9 @@ mod tests {
                         )),
                     }
                     assert_eq!(executable_from_loaded_executable.fingerprint(), executable.fingerprint());
-                    assert_eq!(executable_from_loaded_executable.compilation_options(), Ok(options));
+                    let compiled_options = executable.compilation_options().unwrap();
+                    assert_eq!(executable_from_loaded_executable.compilation_options(), Ok(compiled_options));
+
                     // The loaded executable optimized program and memory statistics
                     // are not guaranteed to match the original.
                     assert!(executable_from_loaded_executable.optimized_program().is_ok());

@@ -427,6 +427,18 @@ impl BuildConfiguration {
                 println!("cargo::rustc-link-arg=-Wl,-rpath,{}", library_directory.display());
             }
             OperatingSystem::MacOS => {
+                // XNNPACK's Arm SME kernels call compiler-rt routines such as `__arm_tpidr2_save`. Rust passes
+                // `-nodefaultlibs` to Clang, so consumers of the static archive must link the runtime explicitly.
+                if self.architecture == Architecture::AArch64 {
+                    let runtime = Command::new("clang")
+                        .args(["--target=arm64-apple-macos", "--print-runtime-dir"])
+                        .output()
+                        .expect("failed to locate the macOS Clang runtime");
+                    assert!(runtime.status.success(), "{}", String::from_utf8_lossy(&runtime.stderr));
+                    println!("cargo::rustc-link-search=native={}", String::from_utf8_lossy(&runtime.stdout).trim());
+                    println!("cargo::rustc-link-lib=static:-bundle=clang_rt.osx");
+                }
+
                 println!("cargo::rustc-link-lib=c++");
                 println!("cargo::rustc-link-lib=framework=CoreFoundation");
                 println!("cargo::rustc-link-arg=-g");
@@ -943,8 +955,8 @@ impl BuildConfiguration {
         match artifact {
             Artifact::RyftXlaSys => format!("ryft-xla-sys-{self}.tar.gz"),
             Artifact::PjrtPlugin => match self.device {
-                Device::Tpu => "libtpu-0.0.53.1-cp311-cp311-manylinux_2_31_x86_64.whl".to_string(),
-                Device::Neuron => "libneuronxla-3.0.12293.0%2B7d133f20-py3-none-linux_x86_64.whl".to_string(),
+                Device::Tpu => "libtpu-0.0.55-cp311-cp311-manylinux_2_31_x86_64.whl".to_string(),
+                Device::Neuron => "libneuronxla-3.0.14080.0%2Bc36166a1-py3-none-linux_x86_64.whl".to_string(),
                 Device::Metal => "jax_metal-0.1.1-py3-none-macosx_13_0_arm64.whl".to_string(),
                 Device::Mps => "jax_mps-0.11.1-py3-none-macosx_14_0_arm64.whl".to_string(),
                 _ => format!("pjrt-plugin-{}.tar.gz", self.platform_string()),
@@ -957,7 +969,7 @@ impl BuildConfiguration {
     fn precompiled_artifact_url_prefix(&self, artifact: Artifact) -> String {
         match (artifact, self.device) {
             (Artifact::PjrtPlugin, Device::Tpu) => {
-                "https://files.pythonhosted.org/packages/15/57/8a5cc3ce52d57206da3ffaeecc19c13a62515f502e22521ee88c6eddcfaf"
+                "https://files.pythonhosted.org/packages/48/50/448de2fde6fc53cd035c79d0106bf30842cd64059d61f1b4601434d1a672"
                     .to_string()
             }
             (Artifact::PjrtPlugin, Device::Neuron) => "https://pip.repos.neuron.amazonaws.com/libneuronxla".to_string(),
@@ -1023,10 +1035,10 @@ impl BuildConfiguration {
                 Some("d44da536b6dcd1d415ee5fa556fba5843076beb07fa4fddda9cd76680c4bbdc8")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Tpu) => {
-                Some("e300a3ccd01933894103303c9886c6c0dc88fcd3166928cecfd1e36b54ae95d3")
+                Some("42f11fcd905b03e50d555eb1abfe769a1483695a30cd80e52f7c6c86b8902abc")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Neuron) => {
-                Some("998b4e39a7bb4b78d13c35b7762a3d1ea2f74441acaa1958c54287beae2e30d9")
+                Some("5259a423c52671524e54077d3356fbbc5a5ed4c1cc140b132798b2d29c73d68b")
             }
             (Artifact::PjrtPlugin, OperatingSystem::MacOS, Architecture::AArch64, Device::Metal) => {
                 Some("f1dbfecb298cdd3ba6da3ad6dc9a2adb63d71741f8b8ece28c296b32d608b6c8")

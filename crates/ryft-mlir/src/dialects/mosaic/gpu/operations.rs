@@ -1847,6 +1847,9 @@ pub fn slice_tmem<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
     })
 }
 
+/// Name of the attribute that limits a commit to shared memory reads of operand A.
+pub const COMMIT_A_READ_ONLY_ATTRIBUTE: &str = "commit_a_read_only";
+
 /// Mosaic GPU [`Operation`] that makes a barrier track prior async `tcgen05` operations.
 pub trait TcGen05CommitArriveOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
     /// Returns the barrier memref.
@@ -1863,6 +1866,11 @@ pub trait TcGen05CommitArriveOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't
     fn collective(&self) -> Result<BooleanAttributeRef<'c, 't>, Error> {
         self.boolean_attribute(COLLECTIVE_TMEM_ATTRIBUTE)
     }
+
+    /// Returns whether the barrier tracks only the reads of operand A by preceding matrix multiplications.
+    fn commit_a_read_only(&self) -> Result<BooleanAttributeRef<'c, 't>, Error> {
+        self.boolean_attribute(COMMIT_A_READ_ONLY_ATTRIBUTE)
+    }
 }
 
 mlir_op!(TcGen05CommitArrive);
@@ -1874,6 +1882,7 @@ pub fn tcgen05_commit_arrive<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
     barrier: ValueRef<'v, 'c, 't>,
     collective: bool,
     predicate: ValueRef<'v, 'c, 't>,
+    commit_a_read_only: bool,
     location: L,
 ) -> Result<DetachedTcGen05CommitArriveOperation<'c, 't>, Error> {
     let context = location.context();
@@ -1882,6 +1891,7 @@ pub fn tcgen05_commit_arrive<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
         .add_operand(barrier)?
         .add_operand(predicate)?
         .add_attribute(COLLECTIVE_TMEM_ATTRIBUTE, context.boolean_attribute(collective))?
+        .add_attribute(COMMIT_A_READ_ONLY_ATTRIBUTE, context.boolean_attribute(commit_a_read_only))?
         .build()
         .and_then(|operation| unsafe {
             operation
@@ -4021,9 +4031,10 @@ mod tests {
         let mut block = context.block(&[(barrier_type, location), (predicate_type, location)]);
         let barrier = block.argument(0).unwrap().as_ref();
         let predicate = block.argument(1).unwrap().as_ref();
-        let operation = tcgen05_commit_arrive(barrier, true, predicate, location).unwrap();
+        let operation = tcgen05_commit_arrive(barrier, true, predicate, true, location).unwrap();
         assert_eq!(operation.barrier().unwrap(), barrier);
         assert!(operation.collective().unwrap().value());
+        assert!(operation.commit_a_read_only().unwrap().value());
         assert_eq!(operation.predicate().unwrap(), predicate);
         block.append_operation(operation).unwrap();
         append_void_function(&module, "tcgen05_commit_arrive", &[barrier_type, predicate_type], block, location);
@@ -4034,7 +4045,7 @@ mod tests {
                 module {
                   func.func @tcgen05_commit_arrive(%arg0: memref<!mosaic_gpu.barrier, \
                 #gpu.address_space<workgroup>>, %arg1: i1) {
-                    \"mosaic_gpu.tcgen05_commit_arrive\"(%arg0, %arg1) <{collective = true}> : \
+                    \"mosaic_gpu.tcgen05_commit_arrive\"(%arg0, %arg1) <{collective = true, commit_a_read_only = true}> : \
                 (memref<!mosaic_gpu.barrier, #gpu.address_space<workgroup>>, i1) -> ()
                     return
                   }

@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Updated the PJRT C API to 0.123 and the XLA FFI API to 0.6.
+- Updated CPU tests for the new `swap` memory space and the compilation options retained when reloading an executable.
 
 ## [0.0.4] - 2026-12-21
 

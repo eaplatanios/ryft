@@ -1246,7 +1246,7 @@ mod tests {
                         assert_eq!(device.kind().map(|kind| kind.to_string()), Ok("cpu".to_string()));
                         assert_eq!(device.attributes().map(|attributes| attributes.is_empty()), Ok(true));
                         assert_eq!(device.local_hardware_id().unwrap(), Some(index));
-                        assert_eq!(device.addressable_memories().map(|memories| memories.len()), Ok(3));
+                        assert_eq!(device.addressable_memories().map(|memories| memories.len()), Ok(4));
                         assert!(device.default_memory().is_ok());
                         assert!(device.memory_statistics().is_err());
                         assert_eq!(format!("{device}"), format!("CpuDevice(id={})", index));

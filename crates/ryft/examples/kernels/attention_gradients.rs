@@ -1,6 +1,6 @@
 //! Computes causal attention and its query, key and value gradients in the host interpreter.
 //!
-//! The example splits four tokens into two tiles. Each cell pairs a query tile with a key/value tile.
+//! The example splits four tokens into two ranges. Each cell pairs a range of queries with a range of keys and values.
 //! Causality excludes the top-right cell because tokens 0 and 1 cannot attend to tokens 2 and 3.
 //!
 //! ```text
@@ -13,21 +13,21 @@
 //!                          └───────────┴───────────┘
 //! ```
 //!
-//! The forward pass reads across a row. Queries 2 and 3 attend to both key tiles. Inside each diagonal tile the mask
-//! still excludes future tokens, so query 2 cannot attend to key 3.
+//! Read across a row for the forward pass. Queries 2 and 3 can attend to every key in the first range. On the
+//! diagonal the mask still excludes future tokens, so query 2 cannot attend to key 3.
 //!
-//! The backward pass reads down a column. Both query tiles contribute to the gradients of keys and values 0 and 1.
-//! Only the second query tile contributes to those of keys and values 2 and 3. Each column also contributes to the
-//! query gradients of the rows it visits. This traversal assumes each visible pair occurs once. An arbitrary visit list
-//! could skip or repeat pairs.
+//! Each forward program handles one cell. It visits one key at a time in this example, keeping a running maximum
+//! and two sums per query. To combine the cells of a row, `merge` rescales both sums to the largest maximum in
+//! that row before adding them. A skipped cell contributes zeros.
 //!
-//! In a long sequence, the first column can keep one program busy long after the last column finishes. To share this
-//! work, split each column into ranges of query tiles. Each program computes the key and value gradients for its range.
-//! The caller adds those partial results before rounding.
+//! Read down a column for the backward pass. Both query ranges contribute to the gradients of keys and values
+//! 0 and 1. Only the second range contributes to those of keys and values 2 and 3. Each visit also contributes to
+//! the query gradients of its row. This traversal assumes each visible pair occurs once.
 //!
-//! Each head has its own copy of this grid. The forward pass computes the softmax online and saves the maximum and
-//! denominator for each query in contiguous rows indexed by head. The backward pass reads a whole tile of these
-//! statistics at once.
+//! Early columns have more work than later ones. Splitting a column across programs lets them process different
+//! query ranges in parallel. Each program sums the contributions of all query heads sharing a key/value head.
+//! The caller adds the partial gradients in `F32` before rounding. For short sequences, one program per column
+//! can store the final gradients directly.
 //!
 //! The pullback treats the final maximum as a constant. In exact arithmetic the common scale cancels in the quotient.
 //! Rounding weights to `BF16` before rescaling can change the result. This example opts into that approximation.
@@ -40,82 +40,84 @@ use std::error::Error;
 
 use ryft::kernels::KernelOperation;
 use ryft::{
-    Array, ArrayElement, ArrayIrType, ArrayIrValue, ArrayType, ConvertElementType, DataType, Div, ProgramError,
-    ProjectedValue, Reduce, ReductionKind, Reshape, StagingContext, Tracer, Transpose, Typed, ValueProjection,
-    differentiate_at, kernel,
+    Array, ArrayElement, ArrayIrType, ArrayIrValue, ArrayType, ConvertElementType, DataType, Div, Exp, Mul,
+    ProgramError, ProjectedValue, Reduce, ReductionKind, Reshape, StagingContext, Sub, Tracer, Transpose, Typed,
+    ValueProjection, differentiate_at, kernel,
 };
 
 type Tile<C> = ProjectedValue<ArrayType, Tracer<C>>;
 
-/// Inside a tile the backward pass puts keys on rows and queries on columns. The forward pass transposes this
-/// mask to match the orientation of its scores.
-#[kernel(inline)]
-fn causal_mask<const WIDTH: usize>(query_tile: &Array, key_tile: &Array) -> Array {
-    let query = iota::<u32>(WIDTH) + query_tile * scalar::<u32>(WIDTH);
-    let key = iota::<u32>(WIDTH) + key_tile * scalar::<u32>(WIDTH);
-    key.broadcast([WIDTH, WIDTH], [0]) <= query.broadcast([WIDTH, WIDTH], [1])
-}
-
-/// The forward pass uses a running maximum and the backward pass uses the final one.
-#[kernel(inline)]
-fn weights(scores: &Array, maximum: &Array, allowed: &Array) -> Array {
-    select(allowed, (scores - maximum).exp(), 0.0)
-}
-
-/// Rescale both partial sums whenever a larger score changes a row's maximum.
+/// Compute the partial softmax sums for one query tile and one range of key tiles.
+/// Each key/value head serves `MEMBERS` consecutive query heads. All heads store their row statistics
+/// contiguously by token, so the backward pass can load them without a transpose.
 #[kernel(
-    inline(causal_mask, weights),
-    grid(tile = queries.shape()[0] / WIDTH, head = queries.shape()[1] / CHANNELS),
-    requires = queries.shape()[0] % WIDTH == 0 && queries.shape()[1] % CHANNELS == 0
-        && keys.shape()[0] == queries.shape()[0] && keys.shape()[1] == queries.shape()[1]
-        && values.shape()[0] == queries.shape()[0] && values.shape()[1] == queries.shape()[1],
+    grid(
+        tile = queries.shape()[0] / QUERIES,
+        group = keys.shape()[1] / CHANNELS,
+        member = MEMBERS,
+        part = PARTS,
+    ),
+    requires = PARTS > 0 && MEMBERS > 0 && QUERIES % KEYS == 0
+        && queries.shape()[0] % QUERIES == 0 && keys.shape()[0] % (KEYS * PARTS) == 0
+        && keys.shape()[1] % CHANNELS == 0
+        && keys.shape()[0] == queries.shape()[0] && keys.shape()[1] * MEMBERS == queries.shape()[1]
+        && values.shape()[0] == queries.shape()[0] && values.shape()[1] == keys.shape()[1],
 )]
-fn forward<const WIDTH: usize, const CHANNELS: usize>(
-    #[input(data_type = BF16, rank = 2, block = [WIDTH, CHANNELS], index = [tile, head])] queries: &Array,
+fn forward<const QUERIES: usize, const KEYS: usize, const CHANNELS: usize, const MEMBERS: usize, const PARTS: usize>(
+    #[input(data_type = BF16, rank = 2, block = [QUERIES, CHANNELS], index = [tile, group * MEMBERS + member])]
+    queries: &Array,
     #[input(data_type = BF16, rank = 2)] keys: &Array,
     #[input(data_type = BF16, rank = 2)] values: &Array,
     #[output(
         data_type = F32,
-        shape = [queries.shape()[1] / CHANNELS, queries.shape()[0]],
-        block = [1, WIDTH],
-        index = [head, tile],
+        shape = [PARTS * (queries.shape()[1] / CHANNELS), queries.shape()[0]],
+        block = [1, QUERIES],
+        index = [part * (queries.shape()[1] / CHANNELS) + group * MEMBERS + member, tile],
     )]
     maxima: &mut Array,
     #[output(
         data_type = F32,
-        shape = [queries.shape()[0], queries.shape()[1]],
-        block = [WIDTH, CHANNELS],
-        index = [tile, head],
+        shape = [PARTS * queries.shape()[0], queries.shape()[1]],
+        block = [QUERIES, CHANNELS],
+        index = [part * (queries.shape()[0] / QUERIES) + tile, group * MEMBERS + member],
     )]
     numerators: &mut Array,
     #[output(
         data_type = F32,
-        shape = [queries.shape()[1] / CHANNELS, queries.shape()[0]],
-        block = [1, WIDTH],
-        index = [head, tile],
+        shape = [PARTS * (queries.shape()[1] / CHANNELS), queries.shape()[0]],
+        block = [1, QUERIES],
+        index = [part * (queries.shape()[1] / CHANNELS) + group * MEMBERS + member, tile],
     )]
     denominators: &mut Array,
 ) {
     let query = queries.load();
-    let key_tiles = keys.tiles([WIDTH, CHANNELS]).pad(0.0);
-    let value_tiles = values.tiles([WIDTH, CHANNELS]).pad(0.0);
+    let key_tiles = keys.tiles([KEYS, CHANNELS]).pad(0.0);
+    let value_tiles = values.tiles([KEYS, CHANNELS]).pad(0.0);
     let query_tile = tile as u32;
-    let count = query_tile + 1u32;
 
-    let mut maximum = full::<f32>([WIDTH, 1], -3.4028235e38);
-    let mut numerator = zeros::<f32>([WIDTH, CHANNELS]);
-    let mut denominator = zeros::<f32>([WIDTH, 1]);
+    // Stop at the end of this range or the last key tile that any query in the program can see.
+    let span = scalar::<u32>(keys.shape()[0] / KEYS / PARTS);
+    let first = (part as u32) * span;
+    let stop = (query_tile + 1u32) * scalar::<u32>(QUERIES / KEYS);
+    let count = stop.minimum(first + span).maximum(first) - first;
+
+    let mut maximum = full::<f32>([QUERIES, 1], -3.4028235e38);
+    let mut numerator = zeros::<f32>([QUERIES, CHANNELS]);
+    let mut denominator = zeros::<f32>([QUERIES, 1]);
     let mut visit = 0u32;
 
-    #[bound(keys.shape()[0] / WIDTH)]
+    #[bound(keys.shape()[0] / KEYS / PARTS)]
     while visit < count {
-        let key = key_tiles.load([visit, head as u32]);
-        let value = value_tiles.load([visit, head as u32]);
-        let allowed = causal_mask::<WIDTH>(query_tile, visit).transpose([1, 0]);
+        let key_tile = first + visit;
+        let key = key_tiles.load([key_tile, group as u32]);
+        let value = value_tiles.load([key_tile, group as u32]);
+        let rows = iota::<u32>(QUERIES) + query_tile * scalar::<u32>(QUERIES);
+        let columns = iota::<u32>(KEYS) + key_tile * scalar::<u32>(KEYS);
+        let allowed = columns.broadcast([QUERIES, KEYS], [1]) <= rows.broadcast([QUERIES, KEYS], [0]);
         let scores = select(allowed, query.dot::<f32>(key.transpose([1, 0])), -3.4028235e38);
         let next = maximum.maximum(scores.max_keep_dims([1]));
         let decay = (maximum - next).exp();
-        let weight = weights(scores, next, allowed);
+        let weight = select(allowed, (scores - next).exp(), 0.0);
 
         numerator = numerator * decay + (weight as bf16).dot::<f32>(value);
         denominator = denominator * decay + weight.sum_keep_dims([1]);
@@ -123,14 +125,38 @@ fn forward<const WIDTH: usize, const CHANNELS: usize>(
         visit += 1u32;
     }
 
-    maxima.store(maximum.reshape([1, WIDTH]));
+    maxima.store(maximum.reshape([1, QUERIES]));
     numerators.store(numerator);
-    denominators.store(denominator.reshape([1, WIDTH]));
+    denominators.store(denominator.reshape([1, QUERIES]));
+}
+
+/// Combine partial sums in the scale of the largest score for each query. An empty range has zero sums.
+/// The numerator has one entry per channel, while the maximum and denominator have one entry per head and token.
+fn merge<V>(
+    maxima: &V,
+    numerators: &V,
+    denominators: &V,
+    parts: usize,
+    [tokens, heads, channels]: [usize; 3],
+) -> Result<(V, V, V), ProgramError>
+where
+    V: Exp + Mul + Reduce + Reshape + Sub + Transpose,
+{
+    let maxima = maxima.reshape([parts, heads, tokens])?;
+    let maximum = maxima.max(&[0])?;
+    let factors = maxima.sub(&maximum.reshape([1, heads, tokens])?)?.exp()?;
+    let denominator = denominators.reshape([parts, heads, tokens])?.mul(&factors)?.sum(&[0])?;
+
+    let factors = factors.transpose([0, 2, 1])?.reshape([parts, tokens, heads, 1])?;
+    let rows = numerators.reshape([parts, tokens, heads, channels])?;
+    let numerator = rows.mul(&factors)?.sum(&[0])?.reshape([tokens, heads * channels])?;
+
+    Ok((maximum, numerator, denominator))
 }
 
 /// One tile's contributions to the sums in the final scale. Put keys on the row axis so the pullback can
 /// reuse the same rows for both the key gradient and the query gradient.
-#[kernel(inline(weights))]
+#[kernel]
 fn contribution(
     #[input(data_type = BF16, rank = 2)] queries: &Array,
     #[input(data_type = BF16, rank = 2)] keys: &Array,
@@ -142,8 +168,9 @@ fn contribution(
 ) {
     let allowed = mask.load();
     let product = keys.load().dot::<f32>(queries.load(), contracting = ([1], [1]), cotangent = bf16);
-    let scores = select(allowed, product, -3.4028235e38);
-    let weight = weights(scores, maxima.load(), allowed);
+
+    // Mask after subtracting the saved maximum so one selection suffices even for a very negative maximum.
+    let weight = select(allowed, product - maxima.load(), -3.4028235e38).exp();
     let weighted = (weight as bf16).dot::<f32>(values.load(), contracting = ([0], [0]), cotangent = bf16);
 
     // The BF16 result lets the pullback take the rounded seed directly. The forward sums the F32 contributions.
@@ -179,24 +206,25 @@ where
     Ok((query.into_projected()?, key.into_projected()?, value.into_projected()?))
 }
 
-/// A program owns one column of the diagram within one range of query tiles. With one range it can store the
-/// final gradients in `BF16`. With several ranges, use `F32` for the partial sums.
+/// Compute the gradients of one key/value tile over a range of queries. Set `T` to `bf16` for a single range
+/// or `f32` for partial sums. `MEMBERS` must be a power of two so a bit mask selects the head within each group.
 #[kernel(
-    inline(causal_mask),
-    grid(tile = keys.shape()[0] / WIDTH, head = keys.shape()[1] / CHANNELS, part = PARTS),
-    requires = PARTS > 0 && keys.shape()[0] % (PARTS * WIDTH) == 0 && keys.shape()[1] % CHANNELS == 0
-        && queries.shape()[0] == keys.shape()[0] && queries.shape()[1] == keys.shape()[1]
+    grid(group = keys.shape()[1] / CHANNELS, tile = keys.shape()[0] / WIDTH, part = PARTS),
+    requires = (MEMBERS == 1 || MEMBERS == 2 || MEMBERS == 4 || MEMBERS == 8)
+        && PARTS > 0 && keys.shape()[0] % (PARTS * WIDTH) == 0 && keys.shape()[1] % CHANNELS == 0
+        && queries.shape()[0] == keys.shape()[0] && queries.shape()[1] == keys.shape()[1] * MEMBERS
         && values.shape()[0] == keys.shape()[0] && values.shape()[1] == keys.shape()[1]
-        && maxima.shape()[0] == keys.shape()[1] / CHANNELS && maxima.shape()[1] == queries.shape()[0]
-        && numerator_cotangents.shape()[0] == queries.shape()[0] && numerator_cotangents.shape()[1] == keys.shape()[1]
+        && maxima.shape()[0] == queries.shape()[1] / CHANNELS && maxima.shape()[1] == queries.shape()[0]
+        && numerator_cotangents.shape()[0] == queries.shape()[0]
+        && numerator_cotangents.shape()[1] == queries.shape()[1]
         && denominator_cotangents.shape()[0] == maxima.shape()[0]
         && denominator_cotangents.shape()[1] == maxima.shape()[1]
-        && query_gradients.shape()[0] == queries.shape()[0] && query_gradients.shape()[1] == keys.shape()[1],
+        && query_gradients.shape()[0] == queries.shape()[0] && query_gradients.shape()[1] == queries.shape()[1],
 )]
-fn backward<T: ArrayElement, const WIDTH: usize, const CHANNELS: usize, const PARTS: usize>(
+fn backward<T: ArrayElement, const WIDTH: usize, const CHANNELS: usize, const MEMBERS: usize, const PARTS: usize>(
     #[input(data_type = BF16, rank = 2)] queries: &Array,
-    #[input(data_type = BF16, rank = 2, block = [WIDTH, CHANNELS], index = [tile, head])] keys: &Array,
-    #[input(data_type = BF16, rank = 2, block = [WIDTH, CHANNELS], index = [tile, head])] values: &Array,
+    #[input(data_type = BF16, rank = 2, block = [WIDTH, CHANNELS], index = [tile, group])] keys: &Array,
+    #[input(data_type = BF16, rank = 2, block = [WIDTH, CHANNELS], index = [tile, group])] values: &Array,
     #[input(data_type = F32, rank = 2)] maxima: &Array,
     #[input(data_type = BF16, rank = 2)] numerator_cotangents: &Array,
     #[input(data_type = F32, rank = 2)] denominator_cotangents: &Array,
@@ -205,14 +233,14 @@ fn backward<T: ArrayElement, const WIDTH: usize, const CHANNELS: usize, const PA
         data_type = T,
         shape = [PARTS * keys.shape()[0], keys.shape()[1]],
         block = [WIDTH, CHANNELS],
-        index = [part * (keys.shape()[0] / WIDTH) + tile, head],
+        index = [part * (keys.shape()[0] / WIDTH) + tile, group],
     )]
     key_gradients: &mut Array,
     #[output(
         data_type = T,
         shape = [PARTS * keys.shape()[0], keys.shape()[1]],
         block = [WIDTH, CHANNELS],
-        index = [part * (keys.shape()[0] / WIDTH) + tile, head],
+        index = [part * (keys.shape()[0] / WIDTH) + tile, group],
     )]
     value_gradients: &mut Array,
 ) {
@@ -227,7 +255,7 @@ fn backward<T: ArrayElement, const WIDTH: usize, const CHANNELS: usize, const PA
     let mut key_gradient = zeros::<f32>([WIDTH, CHANNELS]);
     let mut value_gradient = zeros::<f32>([WIDTH, CHANNELS]);
     let key_tile = tile as u32;
-    let query_head = head as u32;
+    let first_head = (group as u32) * scalar::<u32>(MEMBERS);
 
     // Intersect this range with the causal suffix of the column. A range above the diagonal contributes zeros.
     let tiles = scalar::<u32>(queries.shape()[0] / WIDTH);
@@ -235,17 +263,23 @@ fn backward<T: ArrayElement, const WIDTH: usize, const CHANNELS: usize, const PA
     let first = (part as u32) * span;
     let start = key_tile.maximum(first).minimum(tiles);
     let stop = (first + span).maximum(start).minimum(tiles);
-    let count = stop - start;
+    let count = (stop - start) * scalar::<u32>(MEMBERS);
 
     let mut visit = 0u32;
-    #[bound(queries.shape()[0] / WIDTH / PARTS)]
+    #[bound(queries.shape()[0] / WIDTH / PARTS * MEMBERS)]
     while visit < count {
-        let query_tile = start + visit;
+        // Consecutive visits reuse the same keys and values across the query heads in this group.
+        let query_tile = start + visit / scalar::<u32>(MEMBERS);
+        let query_head = first_head + (visit & scalar::<u32>(MEMBERS - 1));
         let query = query_tiles.load([query_tile, query_head]);
         let maximum = maximum_tiles.load([query_head, query_tile]);
         let numerator_cotangent = numerator_tiles.load([query_tile, query_head]);
         let denominator_cotangent = denominator_tiles.load([query_head, query_tile]);
-        let mask = causal_mask::<WIDTH>(query_tile, key_tile);
+
+        // The backward pass puts the keys on rows so both products can reuse the same scores.
+        let rows = iota::<u32>(WIDTH) + key_tile * scalar::<u32>(WIDTH);
+        let columns = iota::<u32>(WIDTH) + query_tile * scalar::<u32>(WIDTH);
+        let mask = rows.broadcast([WIDTH, WIDTH], [0]) <= columns.broadcast([WIDTH, WIDTH], [1]);
 
         let (dq, dk, dv) = gradients(query, key, value, maximum, mask, numerator_cotangent, denominator_cotangent);
         key_gradient += dk;
@@ -265,13 +299,15 @@ fn backward<T: ArrayElement, const WIDTH: usize, const CHANNELS: usize, const PA
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // The third query finds its largest score in the second tile. Its earlier contributions underflow when
+    // The third query finds its largest score in the second range. Its earlier contributions underflow when
     // rescaled. Every other query averages the values in its prefix.
     let queries =
         Array::matrix(4, 2, vec![1f32, 0., 1., 0., 1., -128., 1., 0.])?.convert_element_type(DataType::BF16)?;
     let keys = Array::matrix(4, 2, vec![0f32, 0., 0., 1., 0., -1., 0., 1.])?.convert_element_type(DataType::BF16)?;
     let values = Array::matrix(4, 2, vec![1f32, 0., 3., 0., 3., 0., 1., 0.])?.convert_element_type(DataType::BF16)?;
-    let (maxima, numerators, denominators) = forward::<2, 2, _>(&queries, &keys, &values)?;
+
+    let (maxima, numerators, denominators) = forward::<2, 1, 2, 1, 2, _>(&queries, &keys, &values)?;
+    let (maxima, numerators, denominators) = merge(&maxima, &numerators, &denominators, 2, [4, 1, 2])?;
 
     // The example has one head with two channels. Transpose the denominator inside the differentiated function
     // so the pullback returns its cotangent in the same [heads, tokens] layout that the backward pass reads.
@@ -290,7 +326,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Use two ranges even in this small example to exercise the empty range above the diagonal.
     let (query, keys, values) =
-        backward::<f32, 2, 2, 2, _>(&queries, &keys, &values, &maxima, &weighted, &denominator_cotangent, &initial)?;
+        backward::<f32, 2, 2, 1, 2, _>(&queries, &keys, &values, &maxima, &weighted, &denominator_cotangent, &initial)?;
 
     // Each range contributes one matrix. The query gradients were already summed across columns in the kernel.
     let sum = |partials: Array| {
@@ -310,19 +346,65 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[cfg(all(test, feature = "mosaic"))]
+#[cfg(test)]
 mod tests {
+    #[cfg(feature = "mosaic")]
     use std::num::NonZeroUsize;
 
     use ryft::bf16;
+    #[cfg(feature = "mosaic")]
     use ryft::kernels::{KernelCompiler, KernelSchedule};
-    use ryft::mosaic::kernels::gpu::{Compiler, LoopSchedule, Mma, Options, ProductSchedule, Target};
+    #[cfg(feature = "mosaic")]
+    use ryft::mosaic::kernels::gpu::{Compiler, Launch, LoopSchedule, Mma, Options, ProductSchedule, Target};
 
     use super::*;
 
+    #[cfg(feature = "mosaic")]
+    #[test]
+    fn test_forward_definition() -> Result<(), Box<dyn Error>> {
+        let queries = ArrayType::new_static(DataType::BF16, [1024, 512]);
+        let shared = ArrayType::new_static(DataType::BF16, [1024, 256]);
+        let definition = forward::definition::<128, 64, 256, 2, 2>(&queries, &shared, &shared)?;
+
+        // The two ranges must both fit the same three-stage pipeline, including a range with no visible keys.
+        let target = Target::new(10, 0)?.with_maximum_shared_memory_bytes(227 * 1024)?;
+        let options = Options::default().with_mma(Mma::Tmem).with_launch(Launch::new(192)?);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+        let kernel = definition.verify()?;
+        Compiler.report(&kernel, &target, &options, &schedule).require_applied("product_pipeline")?;
+        kernel.compile(&Compiler, &target, &options, &schedule)?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_backward_grouped_query_heads() -> Result<(), Box<dyn Error>> {
+        let queries = Array::matrix(2, 4, vec![1f32; 8])?.convert_element_type(DataType::BF16)?;
+        let keys = Array::matrix(2, 2, vec![0f32; 4])?.convert_element_type(DataType::BF16)?;
+        let values = Array::matrix(2, 2, vec![2f32, 3., 4., 7.])?.convert_element_type(DataType::BF16)?;
+        let (maxima, numerators, denominators) = forward::<2, 1, 1, 2, 2, _>(&queries, &keys, &values)?;
+        let (maxima, numerators, _) = merge(&maxima, &numerators, &denominators, 2, [2, 4, 1])?;
+        assert_eq!(numerators.elements::<f32>()?, [2., 2., 3., 3., 6., 6., 10., 10.]);
+
+        // Only the second token contributes. Both keys are visible and the scores are zero, so the two
+        // query heads in each group contribute 1 + 2 and 4 + 8 to the respective value gradients.
+        let weighted =
+            Array::matrix(2, 4, vec![0f32, 0., 0., 0., 1., 2., 4., 8.])?.convert_element_type(DataType::BF16)?;
+        let scale = Array::matrix(4, 2, vec![0f32; 8])?;
+        let initial = Array::matrix(2, 4, vec![0f32; 8])?;
+        let (_, keys, values) =
+            backward::<bf16, 2, 1, 2, 1, _>(&queries, &keys, &values, &maxima, &weighted, &scale, &initial)?;
+        assert_eq!(keys.convert_element_type(DataType::F32)?.elements::<f32>()?, [6., 36., 12., 84.]);
+        assert_eq!(values.convert_element_type(DataType::F32)?.elements::<f32>()?, [3., 12., 3., 12.]);
+
+        Ok(())
+    }
+
+    #[cfg(feature = "mosaic")]
     #[test]
     fn test_backward_definition() -> Result<(), Box<dyn Error>> {
         let matrix = ArrayType::new_static(DataType::BF16, [1024, 512]);
+        let shared = ArrayType::new_static(DataType::BF16, [1024, 256]);
         let row = ArrayType::new_static(DataType::F32, [2, 1024]);
         let gradient = matrix.clone().with_data_type(DataType::F32);
 
@@ -333,8 +415,8 @@ mod tests {
             .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         for definition in [
-            backward::definition::<bf16, 128, 256, 1>(&matrix, &matrix, &matrix, &row, &matrix, &row, &gradient)?,
-            backward::definition::<f32, 128, 256, 2>(&matrix, &matrix, &matrix, &row, &matrix, &row, &gradient)?,
+            backward::definition::<bf16, 128, 256, 2, 1>(&matrix, &shared, &shared, &row, &matrix, &row, &gradient)?,
+            backward::definition::<f32, 128, 256, 2, 2>(&matrix, &shared, &shared, &row, &matrix, &row, &gradient)?,
         ] {
             let kernel = definition.verify()?;
             Compiler.report(&kernel, &target, &options, &schedule).require_applied("split_product_protocol")?;

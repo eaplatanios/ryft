@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Fixed linking on Apple Silicon when XNNPACK's Arm SME kernels require Clang runtime support.
 - The Triton compiler accepts accelerated CUDA targets such as `9.0a` and `10.3a` and rejects architectures that XLA
   would downgrade for the selected PTX version.
 - Fixed duplicate Zstandard symbols on Linux by linking XLA and other Rust dependencies to the same `zstd-sys` library.
