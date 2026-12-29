@@ -27,6 +27,13 @@ impl Plan {
 
         let (family, order, descriptors) = match &self.entry {
             EntrySchedule::Ordinary => {
+                if let Some((count, width)) = self.channel_groups {
+                    report = report.with_setting(
+                        "channel_groups",
+                        KernelSetting::Applied(format!("{count} groups of {width} columns")),
+                    );
+                }
+
                 if let Some((id, reason)) = self.product_fallback {
                     let instruction = kernel.definition().body().instruction(id).unwrap();
                     let location = KernelInstructionLocation::new(id, instruction.provenance().clone());

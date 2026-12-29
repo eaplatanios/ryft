@@ -250,6 +250,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   native products for separate groups of output channels while preserving full-width contractions. Tensor memory
   products can share packing buffers and round single-use results on load so that fewer groups repeat those
   contractions.
+- `LoopSchedule::Auto` can assign more channel groups to a tensor memory update when the extra blocks can use idle
+  processors. Use `Target::with_multiprocessor_count` to specify how many streaming multiprocessors are available.
+  The compiler reports the chosen group count and width.
 - The GPU compiler now reuses shared memory across temporaries with disjoint lifetimes and evaluates more single-use
   expressions directly in their consumers. A product sum split across blocks can also save its unnormalized output
   alongside the normalized result.

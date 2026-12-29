@@ -588,6 +588,13 @@ For example, a derived attention gradient can assign channels `c` to one block. 
 normalization. Transposing a product before a store moves the split to the product's rows. The contraction order and the
 points at which the derivative rounds to `BF16` stay the same.
 
+For these updates, `LoopSchedule::Auto` can split a group of 128 channels into two groups of 64. This lets more blocks
+work in parallel, but both blocks compute the scores. The compiler tries the split only if the entire larger grid fits
+at one block per streaming multiprocessor and within any persistent worker limit. For example, on a device with 120
+multiprocessors, 24 programs can run four groups each. With 40 programs the compiler keeps two groups if they fit in
+shared memory. `LoopSchedule::Ordinary` keeps the widest group that fits. Inspect `channel_groups` in `Compiler::report`
+for the chosen count and width.
+
 An exclusive `total += left.dot::<f32>(right)` can accumulate directly in tensor memory. When the loop predicate does
 not read the sum, the compiler can keep it there across iterations, even if each update takes several products. It can
 also keep an unchanged left-hand side input there. Both need enough columns for the other products in the loop to use
@@ -1176,6 +1183,10 @@ The default limit is 48 KiB of shared memory per block. To request more, set `Ta
 to a capacity that every selected device supports. XLA checks this limit against each device's opt-in capacity before
 execution. If PJRT omits that capacity, the limit remains 48 KiB. A smaller scratch budget in the schedule still
 applies.
+
+Set `Target::with_multiprocessor_count` from the CUDA PJRT `core_count` attribute when available, especially for a GPU
+partition. Otherwise, the compiler estimates the count for a whole GPU from its compute capability. If no estimate is
+available, the compiler splits updates only as needed to fit in shared memory.
 
 The compiler packs temporary arrays, copy slots and barriers into one dynamic shared memory allocation. It requests
 the strictest alignment at the base, so only gaps between buffers count toward the budget alongside their contents.

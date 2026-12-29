@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `7b35e54aea340b84b74a02c2cbf010e385bea89e`. Both CUDA builds use NCCL 2.32.7.
 - Updated JAX to `0b6c3c1920bbb531972484e135636c0bf6dd0c19` for Mosaic GPU resource version 6. The handler accepts
   a memory mode for each buffer and can reuse the collective address table across launches.
+- Updated the TPU and Neuron PJRT plugins to `libtpu` version `0.0.55` and `libneuronxla` version
+  `3.0.14080.0+c36166a1`, respectively.
 
 ### Fixed
 

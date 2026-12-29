@@ -123,6 +123,9 @@ struct Candidate<'a> {
     /// It also runs without one, while a cluster with as many threads per block always needs one.
     stream: bool,
 
+    /// Whether this candidate has already tried a smaller group to use idle processors.
+    tried_smaller_group: bool,
+
     /// Producers in the original loop body, indexed only if the two-block recognizer reaches that loop.
     producers: &'a OnceCell<KernelProducers>,
 
@@ -269,8 +272,15 @@ impl Plan {
         let attempt = |launch, product: Option<ProductSchedule>, failure| {
             // A product schedule has its own pipeline, so only an ordinary attempt can run a stream.
             let stream = product.is_none() && ProductStream::applies(launch) && launch.blocks_per_cluster() == 1;
-            let mut candidate =
-                Candidate { launch, product, stream, producers: &producers, paired_atomics: &paired_atomics, failure };
+            let mut candidate = Candidate {
+                launch,
+                product,
+                stream,
+                tried_smaller_group: false,
+                producers: &producers,
+                paired_atomics: &paired_atomics,
+                failure,
+            };
 
             // Selecting only a dynamic grid leaves the pipeline automatic. A kernel hint, including a
             // single stage, takes precedence.
@@ -286,6 +296,13 @@ impl Plan {
             let ring_limit = if infer_rings { 6 } else { 1 };
             let narrow = target.supports_bulk_copies();
             let mut result = Self::build(kernel, target, &mut candidate, options, schedule, narrow, ring_limit);
+
+            // A smaller group can change both the issue widths and the storage of the other products.
+            // If that optional split failed, rebuild with the widest group that fit.
+            if candidate.tried_smaller_group && result.is_err() {
+                result = Self::build(kernel, target, &mut candidate, options, schedule, narrow, ring_limit);
+            }
+
             if candidate.stream
                 && let Err(error) = &result
                 && error.can_try_another_launch()
@@ -500,6 +517,20 @@ impl Plan {
             && !self.matrix.stores.is_empty()
             && self.product_rings.values().any(Result::is_ok)
             && OrdinaryChoices::validate_dynamic_grid(target, self.launch).is_ok()
+    }
+
+    /// Whether a further split of the update can keep all the blocks in one wave.
+    ///
+    /// A transposed tensor memory product can compute either 128 or 64 rows per block. Halving the width
+    /// shortens the independent updates but repeats the contractions shared by both groups. Count one block
+    /// per streaming multiprocessor and keep the wider group if another block would have to wait.
+    pub(crate) fn benefits_from_more_groups(&self, target: &Target, options: &Options) -> bool {
+        self.partitioned_update.is_some()
+            && !self.matrix.warp
+            && matches!(options.loop_schedule(), LoopSchedule::Auto)
+            && matches!(self.channel_groups, Some((_, 128)))
+            && self.parallel_count > 0
+            && target.processors().is_some_and(|count| self.parallel_count <= count / 2)
     }
 
     /// Runs every planning step in the order of the module documentation.
@@ -914,7 +945,7 @@ impl Plan {
         // Without two stages there is no stream. Report the missing memory instead of the missing ring.
         let minimum = if plan.stream.is_some() { 2 } else { 1 };
 
-        let ordinary = (plan.matrix.warp || plan.matrix.placement.has_products())
+        let mut can_partition = (plan.matrix.warp || plan.matrix.placement.has_products())
             && !options.has_peers()
             && matches!(options.loop_schedule(), LoopSchedule::Auto | LoopSchedule::Ordinary)
             && launch.blocks_per_cluster() == 1
@@ -1024,14 +1055,26 @@ impl Plan {
             }
 
             match layout(&plan, buffers) {
+                Ok(_)
+                    if !candidate.tried_smaller_group
+                        && plan.benefits_from_more_groups(target, options)
+                        && schedule.persistent_workers().is_none_or(|limit| plan.parallel_count <= limit.get() / 2)
+                        && plan.partition_updates(kernel).is_some() =>
+                {
+                    // If narrower issues cannot make this layout fit, return to the wider group.
+                    // A further split would exceed the grid size we just checked.
+                    can_partition = false;
+                    candidate.tried_smaller_group = true;
+                    continue;
+                }
                 Err(Error::SharedMemory { required: bytes, .. }) => match fallback(&mut plan, &mut reduction, false) {
                     Some(Fallback::Retry) => continue,
                     Some(Fallback::Shorten) => return shorten(&plan, candidate),
                     None if plan.release_packed_inputs() => continue,
                     None if plan.split_product() => continue,
                     None if plan.partition_sum(kernel).is_some() => continue,
-                    None if ordinary && plan.matrix.warp && plan.defer_matrix_inputs(kernel) => continue,
-                    None if ordinary && plan.partition_updates(kernel).is_some() => continue,
+                    None if can_partition && plan.matrix.warp && plan.defer_matrix_inputs(kernel) => continue,
+                    None if can_partition && plan.partition_updates(kernel).is_some() => continue,
                     None if !launch.shares_tiles()
                         && plan.pipelines.values().any(pipeline::Pipeline::requires_bulk) =>
                     {
@@ -2002,7 +2045,7 @@ impl Plan {
     }
 
     /// Returns the checked number of parallel programs before cluster expansion.
-    pub(super) fn parallel_count(&self) -> usize {
+    pub(crate) fn parallel_count(&self) -> usize {
         self.parallel_count
     }
 
@@ -7482,9 +7525,9 @@ mod tests {
         let tensor = normalized::definition::<128, 64, 256>(&full, &full, &full).unwrap();
 
         let context = MlirContext::new();
-        for (definition, mma, target, budget, width) in [
-            (&warp, Mma::Warp, Target::new(12, 1).unwrap(), 32, 64),
-            (&tensor, Mma::Tmem, Target::new(10, 0).unwrap(), 227, 128),
+        for (definition, mma, target, budget, groups) in [
+            (&warp, Mma::Warp, Target::new(12, 1).unwrap(), 32, 2),
+            (&tensor, Mma::Tmem, Target::new(10, 0).unwrap(), 227, 4),
         ] {
             let kernel = definition.verify().unwrap();
             let target = target.with_maximum_shared_memory_bytes(budget * 1024).unwrap();
@@ -7495,7 +7538,7 @@ mod tests {
                 let pullback = kernel.pullback_with_saved_outputs(&[0, 1, 2], &[0], saved).unwrap();
                 let gradient = pullback.definitions()[0].verify().unwrap();
                 let plan = Plan::new(&gradient, &target, &options, &schedule).unwrap();
-                assert_eq!(plan.channel_groups, Some((2, width)));
+                assert_eq!(plan.channel_groups, Some((groups, 64)));
                 let resources = plan.loop_resources(&gradient);
                 assert!(resources.iter().all(|usage| usage.shared_bytes <= budget * 1024));
 
@@ -7506,8 +7549,29 @@ mod tests {
                     let entry = gradient.definition().body().entry_region_ref();
                     let products =
                         entry.instructions_in_closure().filter(|(id, _)| plan.matrix.placement.contains(*id));
-                    let split = products.filter(|(id, _)| plan.product_description(*id).contains("across 2 blocks"));
+                    let split = products.filter(|(id, _)| plan.product_description(*id).contains("across 4 blocks"));
                     assert_eq!(split.count(), 3);
+
+                    // The two wider groups fit. Only repeat the score work if all four blocks can run at once.
+                    let limited = target.clone().with_multiprocessor_count(NonZeroUsize::new(3).unwrap());
+                    let workers = schedule.with_persistent_workers(NonZeroUsize::new(3).unwrap());
+                    let ordinary = options.clone().with_loop_schedule(LoopSchedule::Ordinary);
+                    for (target, options, schedule) in [
+                        (&limited, &options, &schedule),
+                        (&target, &options, &workers),
+                        (&target, &ordinary, &schedule),
+                    ] {
+                        let wide = Plan::new(&gradient, target, options, schedule).unwrap();
+                        assert_eq!(wide.channel_groups, Some((2, 128)));
+                    }
+
+                    let key = |options| {
+                        let report = Compiler.report(&gradient, &target, options, &schedule);
+                        Compiler.code_generation_key(&target, options, &report).unwrap()
+                    };
+                    assert_ne!(key(&options), key(&ordinary));
+                    let report = Compiler.report(&gradient, &target, &options, &workers);
+                    assert_eq!(report.effective_schedule().persistent_workers(), NonZeroUsize::new(2));
 
                     assert!(module.to_string().contains("tcgen05.mma"));
                     assert!(operations(&module).iter().any(|op| {

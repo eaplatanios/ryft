@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Added `mosaic_gpu.cumulative_reduction` and `CumulativeReductionKind` for inclusive scans in either direction.
 
+### Changed
+
+- Updated StableHLO to 1.27.6. Shape refinement now handles bitcasts that change the element width, and the interpreter
+  preserves unsigned indices when evaluating slices, gathers and scatters.
+
 ### Removed
 
 - Removed `mosaic_gpu.reinterpret_cast` from the Mosaic GPU wrappers following its removal from JAX.

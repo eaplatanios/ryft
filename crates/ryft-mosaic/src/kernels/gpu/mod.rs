@@ -527,6 +527,9 @@ pub struct Target {
 
     /// Per-block shared memory capacity that every selected device must support.
     maximum_shared_memory_bytes: usize,
+
+    /// Number of streaming multiprocessors available to this device, when reported by the caller.
+    multiprocessor_count: Option<NonZeroUsize>,
 }
 
 impl Target {
@@ -547,6 +550,7 @@ impl Target {
             compute_capability: (major, minor),
             ptx_version: None,
             maximum_shared_memory_bytes: DEFAULT_SHARED_MEMORY_BYTES,
+            multiprocessor_count: None,
         })
     }
 
@@ -590,6 +594,16 @@ impl Target {
         Ok(self)
     }
 
+    /// Sets the number of streaming multiprocessors available for scheduling independent blocks.
+    ///
+    /// CUDA PJRT reports this count as `core_count`. Supply it when targeting a device partition or when the
+    /// compute capability alone does not identify the size of the GPU. This is a scheduling hint. The kernel
+    /// can still run on a compatible device with fewer processors.
+    pub fn with_multiprocessor_count(mut self, count: NonZeroUsize) -> Self {
+        self.multiprocessor_count = Some(count);
+        self
+    }
+
     /// Returns the exact admitted CUDA compute capability.
     #[inline]
     pub fn compute_capability(&self) -> (u32, u32) {
@@ -608,12 +622,21 @@ impl Target {
         self.maximum_shared_memory_bytes
     }
 
-    /// Returns the smallest number of processors among the whole devices below with this compute capability. The values
+    /// Returns the declared streaming multiprocessor count, if any.
+    #[inline]
+    pub fn multiprocessor_count(&self) -> Option<NonZeroUsize> {
+        self.multiprocessor_count
+    }
+
+    /// Returns the declared count or a conservative estimate for a whole device. The default values
     /// follow the device specifications in OpenXLA: 114 for the H100 PCIe (132 for its SXM version), 148 for the B200
     /// and B300 (152 in the GB200 and GB300) and 212 for the Vera Rubin NVL72. Returns [`None`] for other devices,
     /// whose processor counts vary more.
-    #[cfg(feature = "xla")]
-    pub(crate) fn processors(&self) -> Option<usize> {
+    fn processors(&self) -> Option<usize> {
+        if let Some(count) = self.multiprocessor_count {
+            return Some(count.get());
+        }
+
         match self.compute_capability {
             (9, 0) => Some(114),
             (10, 0) | (10, 3) => Some(148),
@@ -1254,6 +1277,16 @@ impl Compiler {
 
         let mut loops = plan.as_ref().map(|plan| plan.loop_resources(kernel)).unwrap_or_default();
         let (mut effective, matrix_groups) = effective_schedule(kernel, options, schedule, plan.as_ref(), &mut loops);
+
+        // A worker limit can prevent a further split even when the final grid needs no persistent loop.
+        if let Ok(plan) = &plan
+            && let Some(workers) = schedule.persistent_workers()
+            && plan.benefits_from_more_groups(target, options)
+            && plan.parallel_count() > workers.get() / 2
+        {
+            effective =
+                effective.with_persistent_workers(workers.min(NonZeroUsize::new(plan.parallel_count()).unwrap()));
+        }
 
         // The worker limit also bounds the blocks that share the leading transfers of a peer protocol.
         #[cfg(feature = "xla")]
@@ -2869,6 +2902,7 @@ pub(crate) mod tests {
         assert_eq!(target.compute_capability(), (9, 0));
         assert_eq!(target.ptx_version(), None);
         assert_eq!(target.maximum_shared_memory_bytes(), 48 * 1024);
+        assert_eq!(target.multiprocessor_count(), None);
         assert_eq!(HashMap::from([(target.clone(), "hopper")]).get(&target), Some(&"hopper"));
         assert_ne!(target, Target::new(12, 1).unwrap());
         assert!(matches!(
@@ -2904,6 +2938,13 @@ pub(crate) mod tests {
             Target::new(9, 0).unwrap().with_maximum_shared_memory_bytes(i32::MAX as usize + 1),
             Err(Error::Invalid { message }) if message == "shared memory capacity exceeds the native byte count range",
         ));
+    }
+
+    #[test]
+    fn test_target_with_multiprocessor_count() {
+        let target = Target::new(10, 0).unwrap().with_multiprocessor_count(NonZeroUsize::new(32).unwrap());
+        assert_eq!(target.multiprocessor_count().unwrap().get(), 32);
+        assert_eq!(target.processors(), Some(32));
     }
 
     #[test]
@@ -3130,7 +3171,8 @@ pub(crate) mod tests {
             format!(
                 "Mosaic GPU 1; lowering {LOWERING_SHA256}; analysis {KERNEL_ANALYSIS_SHA256}; xla {XLA_COMMIT}; \
                  jax {JAX_COMMIT}; serde {MOSAIC_GPU_SERDE_VERSION}; resource {MOSAIC_GPU_RESOURCE_SCHEMA_VERSION}; \
-                 Target {{ compute_capability: (9, 0), ptx_version: None, maximum_shared_memory_bytes: 49152 }}; \
+                 Target {{ compute_capability: (9, 0), ptx_version: None, maximum_shared_memory_bytes: 49152, \
+                 multiprocessor_count: None }}; \
                  Options {{ maximum_instructions: 16384, tma: false, mma: None, approximate_exp: false, \
                  loop_schedule: Auto, launch: None{peers} }}; pipeline_stages=None; buffering_depth=None; \
                  producer_warps=None; persistent_workers=None; maximum_scratch_bytes=None",

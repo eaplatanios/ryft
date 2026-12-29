@@ -646,7 +646,14 @@ mod cuda {
         };
         let (major, minor) = capability.split_once('.').ok_or("malformed compute capability")?;
         let mut target = Target::new(major.parse()?, minor.parse()?)?;
-        if let Some(PjrtValue::I64(bytes)) = device.attributes()?.get("shared_memory_per_block_optin")
+        let attributes = device.attributes()?;
+        if let Some(PjrtValue::I64(count)) = attributes.get("core_count")
+            && let Ok(count) = usize::try_from(*count)
+            && let Some(count) = NonZeroUsize::new(count)
+        {
+            target = target.with_multiprocessor_count(count);
+        }
+        if let Some(PjrtValue::I64(bytes)) = attributes.get("shared_memory_per_block_optin")
             && *bytes > 0
         {
             target = target.with_maximum_shared_memory_bytes(usize::try_from(*bytes)?)?;

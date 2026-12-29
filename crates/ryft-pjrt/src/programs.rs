@@ -403,6 +403,34 @@ impl Executable {
             .map_err(|error| error.clone())
     }
 
+    /// Acquires another owning reference to the same compiled program. Either [`Executable`] can be dropped
+    /// independently. This does not recompile the program or load it onto a device.
+    ///
+    /// Returns [`Error::MissingFunction`] if the plugin does not support retaining executables, as this functionality
+    /// was added in PJRT 0.121.
+    pub fn try_clone(&self) -> Result<Self, Error> {
+        let version = self.api().version();
+        let unavailable = || Error::missing_function("PJRT_Executable_FunctionTable::inc_ref", version);
+
+        // Executables were opaque before PJRT 0.121. Only read the table pointer after checking the plugin version.
+        if version.major != crate::VERSION.major || version.minor < 121 {
+            return Err(unavailable());
+        }
+
+        let table = unsafe { (*self.handle).vtable };
+        if table.is_null() || unsafe { (*table).struct_size } < size_of::<ffi::PJRT_Executable_FunctionTable>() {
+            return Err(unavailable());
+        }
+
+        let inc_ref = unsafe { (*table).inc_ref }.ok_or_else(unavailable)?;
+
+        // Each owner releases one reference through `PJRT_Executable_Destroy`.
+        unsafe {
+            inc_ref(self.handle);
+            Self::from_c_api(self.handle, self.api())
+        }
+    }
+
     /// Serializes this [`Executable`] into a string (i.e., byte array).
     pub fn serialize(&self) -> Result<SerializedExecutable, Error> {
         use ffi::PJRT_Executable_Serialize_Args;
@@ -428,7 +456,7 @@ impl Executable {
 impl Drop for Executable {
     fn drop(&mut self) {
         use ffi::PJRT_Executable_Destroy_Args;
-        invoke_pjrt_api_error_fn!(self.api(), PJRT_Executable_Destroy, { event = self.to_c_api() })
+        invoke_pjrt_api_error_fn!(self.api(), PJRT_Executable_Destroy, { executable = self.to_c_api() })
             .expect("failed to destroy PJRT executable");
     }
 }
@@ -3948,6 +3976,29 @@ mod tests {
                 }
             };
         });
+    }
+
+    #[test]
+    fn test_executable_try_clone() {
+        let client = test_cpu_client();
+        let loaded = client.compile(&test_program(false, false), &test_compilation_options()).unwrap();
+        let executable = Executable::try_from(loaded).unwrap();
+
+        // A plugin predating the function table must be rejected even if the handle happens to contain one.
+        let mut table = Box::new(unsafe { std::ptr::read(executable.api().to_c_api()) });
+        table.pjrt_api_version.minor_version = 120;
+        let api = unsafe { Api::from_c_api(&*table) }.unwrap();
+        let alias = ManuallyDrop::new(unsafe { Executable::from_c_api(executable.handle, api).unwrap() });
+        assert!(matches!(
+            alias.try_clone(),
+            Err(Error::MissingFunction { function_name: "PJRT_Executable_FunctionTable::inc_ref", .. }),
+        ));
+
+        // Once the loaded executable and original reference are gone, the clone is the only owner.
+        let cloned = executable.try_clone().unwrap();
+        assert_eq!(cloned.handle, executable.handle);
+        drop(executable);
+        assert_eq!(cloned.name().unwrap(), "main");
     }
 
     #[test]
