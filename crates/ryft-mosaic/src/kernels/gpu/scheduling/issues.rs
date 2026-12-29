@@ -164,13 +164,13 @@ impl MatrixIssuer<'_> {
         self.issue(product, panel, false)
     }
 
-    /// Issues the next iteration's first projection here. The compiler issues its first instance before a non-empty
+    /// Issues a projection of the next iteration here. The compiler issues its first instance before a non-empty
     /// loop and skips the advance in the last iteration.
     ///
     /// # Errors
     ///
-    /// Checks the same conditions as [`Self::product`] for panel zero. Admission checks that `product` is the first
-    /// projection and that issuing it early preserves its dependencies.
+    /// Checks the same conditions as [`Self::product`] for panel zero. Admission checks that the projection
+    /// fits in one panel and that issuing it early preserves its dependencies.
     pub fn advance(&mut self, product: &WorkProduct<'_>) -> Result<(), Error> {
         self.issue(product, 0, true)
     }
@@ -248,7 +248,7 @@ pub(crate) enum MatrixStep {
         /// Panel of the contraction, which is zero or one. A product with a single panel uses zero.
         panel: usize,
 
-        /// Whether to issue the product for the next iteration. Only the first projection supports this.
+        /// Whether to issue the product for the next iteration. Only projections can advance.
         advance: bool,
     },
 

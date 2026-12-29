@@ -550,8 +550,6 @@ impl Protocol {
             })?;
         }
 
-        // When both projections fit in one panel, issue the next first projection after the first update consumes its
-        // transformed rows. Keep the second projection behind the reduction to protect the exchanged rows from reuse.
         lowering.when_active(block, issuer, |this, block| {
             // Elect once for the entire loop. The same thread must issue all products and their commits.
             let elected = append(block, nvvm::elect_sync(&[], &[], &[], true, location)?)?;
@@ -591,6 +589,7 @@ impl Protocol {
                     this.commit_split_product(block, barriers.completion(complete), 0b11)
                 };
 
+                // Prime each advanced projection once. An empty loop has no input transfers to wait for.
                 for &issue in self.issues() {
                     let Issue::Project { index, panel, advance: true, complete } = issue else { continue };
                     let active =
@@ -796,6 +795,7 @@ impl Protocol {
                                 left[1],
                                 exchange,
                                 early.then_some(phase),
+                                self.advances_second_projection().then_some(iteration),
                                 scales,
                                 &barriers,
                             )?;
@@ -1127,13 +1127,15 @@ mod tests {
         let mut steps = order.steps().to_vec();
         let first = steps.iter().position(|step| matches!(step, Copy { .. })).unwrap();
         steps.swap(first, first + 1);
-        let order = SplitProductOrder::new(&step, &steps).unwrap();
-        let plan = plan.with_split_product_order(order).unwrap();
-        let matrices = MatrixOrder::from_products(&plan, &step, projections, updates).unwrap();
+        let reversed = SplitProductOrder::new(&step, &steps).unwrap();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-        for plan in [plan.clone(), plan.with_matrix_order(matrices).unwrap()] {
-            let options = cluster_options(SPLIT_PRODUCT_THREADS).with_loop_schedule(LoopSchedule::Explicit(plan));
-            Compiler.admit(&kernel, &target(), &options, &schedule).unwrap();
+        for order in [order, reversed] {
+            let plan = plan.clone().with_split_product_order(order).unwrap();
+            let matrices = MatrixOrder::from_products(&plan, &step, projections, updates).unwrap();
+            for plan in [plan.clone(), plan.with_matrix_order(matrices).unwrap()] {
+                let options = cluster_options(SPLIT_PRODUCT_THREADS).with_loop_schedule(LoopSchedule::Explicit(plan));
+                Compiler.admit(&kernel, &target(), &options, &schedule).unwrap();
+            }
         }
     }
 

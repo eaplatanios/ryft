@@ -13,12 +13,12 @@
 //!                                               completion ──▶ arrival ──▶ row wait
 //! ```
 //!
-//! A logical iteration owns the projection of its own inputs, even when the issuer starts that projection during
-//! the preceding iteration. Extending a run by one iteration adds edges only to the last iteration. In particular,
-//! inserting the next projection between the updates preserves the existing edge from the first update to the second.
-//! Final drains only add sinks. The reachability relation on the last two iterations therefore suffices to check the
-//! next extension. The two iterations cover both permutations of the split slots. [`Protocol::validate`] stops only
-//! at the bound or when this relation repeats with the same slot permutation.
+//! Each projection belongs to the iteration that consumes it, even if the issuer starts it one iteration earlier.
+//! Extending a run preserves the order of the existing issues. The first projection can start between the updates
+//! and the second between the last update and the reduction. Final drains only add sinks. The reachability relation
+//! on the last two iterations therefore suffices to check the next extension. These iterations cover both permutations
+//! of the split slots. [`Protocol::validate`] stops only at the bound or when the relation repeats with the same
+//! slot permutation.
 
 use std::ops::Range;
 
@@ -40,7 +40,7 @@ impl Protocol {
     ///
     /// Each exit is checked before it serves as the starting point of the next iteration. Every active barrier advances
     /// exactly once per iteration. No obligation crosses a boundary except a wait on the preceding generation or a
-    /// lookahead of one projection. Thus, an equal boundary with equal parity has the same successors and drains.
+    /// lookahead of one iteration. Thus, an equal boundary with equal parity has the same successors and drains.
     ///
     /// # Parameters
     ///
@@ -312,6 +312,9 @@ impl Protocol {
             for &step in self.row_steps() {
                 if let SplitProductStep::Acquire(signal) = step {
                     graph.wait(role, generation, rank, CopyWait::Current(signal));
+                    if signal == Completion::Projected(1) && self.advances_second_projection() {
+                        graph.wait(role, generation, rank, CopyWait::Previous(Completion::Reduced));
+                    }
                     continue;
                 }
 
@@ -1013,6 +1016,15 @@ mod tests {
                         SplitProductStep::StageRows => sites.push(join(row_join, 256)),
                         SplitProductStep::Acquire(signal) => {
                             sites.extend([wait(signal, generation), Site::Fence(Tcgen05FenceKind::After)]);
+                            if signal == Completion::Projected(1)
+                                && protocol.advances_second_projection()
+                                && generation > 0
+                            {
+                                sites.extend([
+                                    wait(Completion::Reduced, generation - 1),
+                                    Site::Fence(Tcgen05FenceKind::After),
+                                ]);
+                            }
                         }
                         SplitProductStep::PublishRows => {
                             let space = if layout.is_some() { SharedSpace::Cta } else { SharedSpace::Cluster };
@@ -1245,18 +1257,32 @@ mod tests {
 
     #[test]
     fn test_protocol_validate() {
-        // Both widths can start the next projection after the first update. Only the wider tile shares
-        // its input panels with the updates one half at a time.
+        // Both widths advance the first projection. Only the narrower tile advances the second projection
+        // between the second update and the reduction.
         for (products, split) in
             [(split_products(project_definition::<128>()), false), (split_products(project_definition::<256>()), true)]
         {
             let protocol = products.protocol.as_ref().unwrap();
             assert!(protocol.publishes_early());
             assert_eq!(protocol.split(), split);
+
+            let [
+                updates @ ..,
+                Issue::Wait(CopyWait::Previous(Completion::Released)),
+                Issue::Reduce,
+                Issue::Commit { complete: Completion::Reduced },
+            ] = protocol.issues()
+            else {
+                panic!()
+            };
+            let updates = match updates {
+                [Issue::Project { index: 1, advance: false, .. }, updates @ ..] if split => updates,
+                [updates @ .., Issue::Project { index: 1, advance: true, .. }] if !split => updates,
+                _ => panic!(),
+            };
             assert!(matches!(
-                protocol.issues(),
+                updates,
                 [
-                    Issue::Project { index: 1, advance: false, .. },
                     Issue::Wait(CopyWait::Current(Completion::Staged(0))),
                     Issue::Wait(CopyWait::Current(Completion::Transformed)),
                     Issue::Update { slot: 0 },
@@ -1264,11 +1290,9 @@ mod tests {
                     Issue::Wait(CopyWait::Current(Completion::Staged(1))),
                     Issue::Wait(CopyWait::Current(Completion::Ready)),
                     Issue::Update { slot: 1 },
-                    Issue::Wait(CopyWait::Previous(Completion::Released)),
-                    Issue::Reduce,
-                    Issue::Commit { complete: Completion::Reduced },
                 ]
             ));
+
             assert_eq!(
                 protocol.row_steps(),
                 [
@@ -1385,18 +1409,19 @@ mod tests {
             assert!(matches!(error, Error::Invalid { message } if message == expected));
         }
 
-        // Start the next second projection just before the reduction, after both of its inputs have been released.
-        // The projection can then let the row warps overwrite the exchange tile while the reduction still reads it.
-        let mut protocol = products.protocol.as_ref().unwrap().clone();
-        let issues = issues_mut(&mut protocol);
-        issues.remove(0);
-        issues.insert(
-            issues.len() - 2,
-            Issue::Project { index: 1, panel: 0, advance: true, complete: Completion::Projected(1) },
-        );
-        let error = protocol.validate(&products, 2, true).unwrap_err();
+        // Advancing both projections lets the row warps overwrite the exchange tile unless they also wait
+        // for the preceding reduction. Leave the reduction warps' own waits intact.
+        let narrow = split_products(project_definition::<128>());
+        let protocol = narrow.protocol.as_ref().unwrap();
+        let mut graph = protocol.graph(&narrow, 2);
+        for block in &mut graph.phases[0] {
+            block[Completion::Reduced.index()]
+                .waits
+                .retain(|&node| !matches!(graph.nodes[node].role, Role::Rows(_)));
+        }
+        let error = graph.validate(protocol, &narrow, false).unwrap_err();
         let expected = "split-product loop has unordered `Rows(0)` and `Matrix` accesses to block 0 shared bytes \
-             `196608..204800` at generations 1 and 0";
+             `114688..122880` at generations 1 and 0";
         assert!(matches!(error, Error::Invalid { message } if message == expected));
 
         let mut protocol = products.protocol.as_ref().unwrap().clone();

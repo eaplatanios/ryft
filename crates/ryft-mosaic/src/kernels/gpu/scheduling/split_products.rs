@@ -5,14 +5,15 @@
 //! compiler checks the resulting dependencies before [lowering](crate::kernels::gpu::lowering).
 //!
 //! Each projection produces a tile of rows. The row warps transform these tiles into the left inputs of two updates.
-//! One of those inputs also supplies the reduction. Its transpose must remain available until both blocks finish
-//! exchanging quadrants. This dependence keeps the second projection of the next iteration behind the reduction.
+//! The blocks also exchange quadrants of `W` to form the reduction input `Wᵀ`. With 128 channels, the matrix warp
+//! can start both projections of the next iteration before the reduction. The row warps can then compute the next
+//! `Z` while the reduction reads `Wᵀ`. They must wait for that read to finish before overwriting the exchange tile.
 //!
 //! ```text
-//!   row warps      transform Z ─────────── transform W ── exchange Wᵀ ──┐
-//!                      │                      │                        │
-//!                      ▼                      ▼                        ▼
-//!   matrix warp       Q += Z S     next U    P += W R                 Wᵀ F
+//!   row warps      publish Z ─── publish W ── exchange ────── publish next Z ──┐
+//!                      │                         │                             │
+//!                      ▼                         ▼                             ▼
+//!   matrix warp    Q += Z S ── next U ────── P += W R ── next V ── D = Wᵀ F ── next Q
 //! ```
 //!
 //! If computing `Z` needs both projections, wait for both before either update. If all five products are encoded,
@@ -69,8 +70,8 @@
 //!   - If `Z` depends only on `U`, the row warps publish `Z` before they wait for `V`. The `transformed` barrier then
 //!     lets the matrix warp issue `Q` without waiting for `W`.
 //!   - With early publication and two dense projections of 128 or 256 channels, the matrix warp issues the next `U`
-//!     right after `Q` if the copy order permits it. The next `V` stays behind the reduction to protect the exchanged
-//!     rows from reuse.
+//!     right after `Q` if the copy order permits it. With 128 channels it also issues the next `V` right after `P`.
+//!     The row warps then acquire the preceding `reduced` completion before publishing `W` again.
 //!   - With `BF16` rows, `S` and `R` reuse the slots of the projection inputs. The copy warp waits for the projections
 //!     before it starts these copies. With `F8E4M3FN` rows they have dedicated slots, so it waits only for the updates
 //!     of the previous iteration.
@@ -281,7 +282,7 @@ impl Layout {
 ///   | 10, 11 | `updated`     | 1        | Last product of an update                            | Copy warps         |
 ///   | 12     | `transformed` | 2        | Thread 0 of each block after it publishes `Z` early  | Matrix warp        |
 ///   | 13     | `ready`       | 2        | Thread 128 after exchange, otherwise thread 0        | Matrix warp        |
-///   | 14     | `reduced`     | 1        | Product `D`                                          | Reduction warps    |
+///   | 14     | `reduced`     | 1        | Product `D`                                          | Reduction and rows |
 ///   | 15     | `released`    | 2        | Thread 256 of each block after the last read of `D`  | Matrix warp        |
 ///   | 16     | `received`    | 1        | Quadrant of `W` that the peer sends                  | Thread 128         |
 ///
@@ -392,6 +393,8 @@ pub enum SplitProductStep {
     StageRows,
 
     /// Wait for the local copy of a product completion before reading its tensor columns or reusing its inputs.
+    /// When the matrix warp advances the second projection, acquiring it also waits for the previous reduction
+    /// to finish reading the exchange tile. The first iteration skips that wait.
     Acquire(Completion),
 
     /// Transform the available projections and publish their rows. With early publication this occurs twice.
@@ -956,6 +959,11 @@ impl<Matrix> SplitProductProtocol<Matrix> {
         self.early
     }
 
+    /// When the next `V` precedes the reduction, acquiring `V` alone cannot release the exchange tile.
+    pub(crate) fn advances_second_projection(&self) -> bool {
+        self.issues.iter().any(|issue| matches!(issue, Issue::Project { index: 1, advance: true, .. }))
+    }
+
     /// Whether the projections swap slots between iterations to share their split tiles with the updates.
     pub(crate) fn split(&self) -> bool {
         self.split
@@ -1352,12 +1360,13 @@ pub(crate) fn issues(
             })
         });
         let waits_for_second = first_copy == Some(CopyWait::Previous(Completion::Updated(1)));
-        let advance = early && !mixed && (channels == 256 || channels == 128 && !waits_for_second);
+        let first = early && !mixed && (channels == 256 || channels == 128 && !waits_for_second);
+        let advance = [first, first && channels == 128];
 
         // The row warps can start on the first result alone or wait for the second commit to acquire both.
         for pass in (0..channels.div_ceil(256)).rev() {
             for (index, &panels) in panels.iter().enumerate().skip(usize::from(mixed)) {
-                if pass < panels && !(advance && index == 0) {
+                if pass < panels && !advance[index] {
                     let complete = if pass == 0 { Completion::Projected(index) } else { Completion::Partial(index) };
                     issues.push(Issue::Project { index, panel: panels - pass - 1, advance: false, complete });
                 }
@@ -1367,14 +1376,19 @@ pub(crate) fn issues(
         if !early {
             issues.push(Issue::Wait(CopyWait::Current(Completion::Ready)));
         }
-        for slot in 0..2 {
+        for (slot, advance) in advance.into_iter().enumerate() {
             issues.push(Issue::Wait(CopyWait::Current(Completion::Staged(slot))));
             if early {
                 issues.push(Issue::Wait(CopyWait::Current([Completion::Transformed, Completion::Ready][slot])));
             }
             issues.push(Issue::Update { slot });
-            if advance && slot == 0 {
-                issues.push(Issue::Project { index: 0, panel: 0, advance: true, complete: Completion::Projected(0) });
+            if advance {
+                issues.push(Issue::Project {
+                    index: slot,
+                    panel: 0,
+                    advance: true,
+                    complete: Completion::Projected(slot),
+                });
             }
         }
 

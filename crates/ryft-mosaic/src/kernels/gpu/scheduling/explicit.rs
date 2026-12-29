@@ -29,8 +29,8 @@ use crate::kernels::gpu::{
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RowPublication {
     /// Publish the second input as soon as the first projection completes. Admission requires that the input can be
-    /// computed independently of the second projection. In a dense loop with 128 or 256 channels the default order
-    /// also advances the next iteration's first projection when the copy order permits it.
+    /// computed independently of the second projection. When the copy order permits, the default dense schedule
+    /// advances both projections of the next iteration at 128 channels and the first projection at 256 channels.
     Early,
 
     /// Wait for both projections before publishing either input. Block-scaled updates require this order because they

@@ -794,6 +794,8 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `exchange`: Byte address of the tile that the reduced product reads.
     ///   - `early`: Phase of the second projection's completion when the second store can precede that projection.
     ///     The caller waits only for the first projection in this case and for both otherwise.
+    ///   - `reuse`: Iteration number when the second projection can finish before the preceding reduction. In that
+    ///     case the row warps must acquire the preceding reduction before reusing `exchange`.
     ///   - `scales`: Byte addresses of the block scales of `first`, `second` and `exchange`, if the products use them.
     ///     The stored tiles are then `F32` and this function quantizes them.
     ///   - `barriers`: Joins and completion barriers for early publication and the second projection.
@@ -810,6 +812,7 @@ impl<'c, 't> Lowering<'c, 't> {
         second: KernelValue<'c, 't>,
         exchange: KernelValue<'c, 't>,
         early: Option<KernelValue<'c, 't>>,
+        reuse: Option<KernelValue<'c, 't>>,
         scales: Option<[KernelValue<'c, 't>; 3]>,
         barriers: &SplitProductBarriers<'_, 'c, 't>,
     ) -> Result<(), Error> {
@@ -935,6 +938,17 @@ impl<'c, 't> Lowering<'c, 't> {
             let leader = append(block, arith::cmpi(self.thread, zero, IntegerComparisonPredicate::Equal, location)?)?;
             self.when(block, leader, |block| self.signal_leader(block, barriers, Completion::Transformed))?;
             self.acquire_split_product(block, barriers, Completion::Projected(1), phase)?;
+
+            if let Some(iteration) = reuse {
+                let zero = self.integer(block, 32, 0)?;
+                let one = self.integer(block, 32, 1)?;
+                let previous =
+                    append(block, arith::cmpi(iteration, zero, IntegerComparisonPredicate::NotEqual, location)?)?;
+                self.when(block, previous, |block| {
+                    let alternate = append(block, arith::xori(phase, one, location)?)?;
+                    self.acquire_split_product(block, barriers, Completion::Reduced, alternate)
+                })?;
+            }
         }
 
         publish(block, &widths)
