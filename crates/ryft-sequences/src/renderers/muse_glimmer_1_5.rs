@@ -883,7 +883,7 @@ impl MuseGlimmer1_5ResponseFormat {
                     )));
                 }
                 let (name, bytes) = invocation.name.take().unwrap();
-                writer.push_tool_call(ToolCallDelta::Name(name), bytes);
+                writer.push_tool_call_from(ToolCallDelta::Name(name), bytes);
                 writer.annotate_arguments(invocation.start..writer.bytes().start, ArgumentSyntax::Native);
                 writer.end_part(range.end);
             }
@@ -1097,7 +1097,7 @@ impl Invocation {
                         self.name = Some((name, bytes));
                         AfterName
                     } else if self.state == Key && self.keys.insert(name.clone()) {
-                        writer.push_tool_call(ToolCallDelta::Argument(name), bytes);
+                        writer.push_tool_call_from(ToolCallDelta::Argument(name), bytes);
                         AfterKey
                     } else {
                         Invalid
@@ -1109,7 +1109,7 @@ impl Invocation {
                 (AfterKey, Marker(_)) => Value,
                 (Value, Marker(_)) => {
                     let bytes = position - self.field.len()..position;
-                    writer.push_tool_call(ToolCallDelta::Value(ValueDelta::Literal(take(&mut self.field))), bytes);
+                    writer.push_tool_call_from(ToolCallDelta::Value(ValueDelta::Literal(take(&mut self.field))), bytes);
                     Parameter
                 }
                 (Closing, Marker(_)) => Complete,

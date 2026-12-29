@@ -516,7 +516,7 @@ impl ResponseFormat for Mistral5ResponseFormat {
             (ToolName(name), Marker("[ARGS]")) => {
                 let bytes = writer.bytes();
                 let start = bytes.start.saturating_sub(name.len());
-                writer.push_tool_call(ToolCallDelta::Name(take(name)), start..bytes.start);
+                writer.push_tool_call_from(ToolCallDelta::Name(take(name)), start..bytes.start);
                 self.state = Arguments(Mistral5Arguments::new(bytes.end, writer.is_text_input()));
             }
             (Arguments(arguments), Text(text)) => arguments.push(text, writer),

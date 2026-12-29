@@ -704,7 +704,7 @@ impl Inkling2ToolCall {
                 string `name` and an object `args`",
             )));
         };
-        writer.push_tool_call(ToolCallDelta::Name(name), bytes);
+        writer.push_tool_call_from(ToolCallDelta::Name(name), bytes);
         writer.annotate_arguments(arguments, ArgumentSyntax::Json);
         Ok(())
     }

@@ -1119,7 +1119,7 @@ impl ResponseFormat for Gemma4ResponseFormat {
 
                 // The last newline before `<channel|>` belongs to the format, so hold it back until more text follows.
                 if let Some(position) = pending_newline.take() {
-                    writer.push_text_at("\n", position..position + 1);
+                    writer.push_text_from("\n", position..position + 1);
                 }
 
                 // The channel name can end in the same piece as the first words of the thought.
@@ -1127,7 +1127,7 @@ impl ResponseFormat for Gemma4ResponseFormat {
                 let thought = text.strip_suffix('\n').unwrap_or(text);
                 let end = start + thought.len();
                 *pending_newline = (thought.len() < text.len()).then_some(end);
-                writer.push_text_at(thought, start..end);
+                writer.push_text_from(thought, start..end);
             }
             (Thought { .. }, Marker("<channel|>")) => {
                 writer.end_part(range.end);
@@ -1164,7 +1164,7 @@ impl ResponseFormat for Gemma4ResponseFormat {
             ChannelName { .. } | Thought { .. } => {
                 // Without `<channel|>`, the last newline belongs to the reasoning.
                 if let Thought { pending_newline: Some(start) } = self.state {
-                    writer.push_text_at("\n", start..start + 1);
+                    writer.push_text_from("\n", start..start + 1);
                 }
                 return Err(malformed("the thought channel at position 0 ends without `<channel|>`"));
             }
@@ -1333,8 +1333,10 @@ impl Gemma4Call {
             if let Ok(reader) = &mut self.arguments.reader
                 && reader.advance_string(text)
             {
-                writer
-                    .push_tool_call(ToolCallDelta::Value(ValueDelta::StringContent(text.to_string())), writer.bytes());
+                writer.push_tool_call_from(
+                    ToolCallDelta::Value(ValueDelta::StringContent(text.to_string())),
+                    writer.bytes(),
+                );
             }
             return Ok(());
         }
@@ -1357,7 +1359,7 @@ impl Gemma4Call {
                             return;
                         }
                         self.arguments_start = source.end;
-                        writer.push_tool_call(ToolCallDelta::Name(name.to_string()), source);
+                        writer.push_tool_call_from(ToolCallDelta::Name(name.to_string()), source);
                     }
                     piece => result = self.arguments.push(piece, source, writer),
                 }

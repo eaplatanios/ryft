@@ -394,6 +394,9 @@ pub struct ResponseWriter {
     /// Whether the driver recognizes markers in decoded text.
     text_input: bool,
 
+    /// Whether the caller has pushed a chunk, even an empty or invalid one. Priming from the prompt does not count.
+    started: bool,
+
     /// Decoded byte ranges of completed calls when requested by the caller.
     arguments: Option<Box<ArgumentSpans>>,
 
@@ -472,15 +475,16 @@ impl ResponseWriter {
     ///
     /// Panics outside an open text, reasoning or commentary part.
     pub fn push_text(&mut self, text: &str) {
-        self.push_text_at(text, self.bytes());
+        self.push_text_from(text, self.bytes());
     }
 
-    /// Appends text from `bytes`, for example when the format held back a newline in a previous piece.
+    /// Appends `text` from the decoded byte range `bytes`. Use this when the source differs from the current
+    /// piece, for example when the format held back a newline in a previous piece.
     ///
     /// # Panics
     ///
     /// Panics outside an open text, reasoning or commentary part.
-    pub fn push_text_at(&mut self, text: &str, bytes: Range<usize>) {
+    pub fn push_text_from(&mut self, text: &str, bytes: Range<usize>) {
         let kind = self.open_part.expect("text should belong to an open part");
         assert_ne!(kind, ResponsePartKind::ToolCall);
 
@@ -498,12 +502,12 @@ impl ResponseWriter {
         }
     }
 
-    /// Adds a field or argument value from `bytes` to the current call.
+    /// Adds a field or argument value from the decoded byte range `bytes` to the current tool call.
     ///
     /// # Panics
     ///
     /// Panics outside a tool call.
-    pub fn push_tool_call(&mut self, delta: ToolCallDelta, bytes: Range<usize>) {
+    pub fn push_tool_call_from(&mut self, delta: ToolCallDelta, bytes: Range<usize>) {
         assert_eq!(self.open_part, Some(ResponsePartKind::ToolCall), "a tool field should belong to an open tool call");
         self.emit(ResponseDelta::ToolCall(delta), bytes);
     }
@@ -546,11 +550,12 @@ impl ResponseWriter {
 
     /// Reports a separator that allows another action.
     pub fn boundary(&mut self, boundary: ResponseBoundary) {
-        self.boundary_at(boundary, self.syntax());
+        self.boundary_from(boundary, self.syntax());
     }
 
-    /// Reports a separator whose spelling in `bytes` was held back until later input or a final flush.
-    pub fn boundary_at(&mut self, boundary: ResponseBoundary, bytes: Range<usize>) {
+    /// Reports a separator from the decoded byte range `bytes`. Use this when the format recognizes a separator
+    /// within a piece or holds it back until later input or a final flush.
+    pub fn boundary_from(&mut self, boundary: ResponseBoundary, bytes: Range<usize>) {
         self.emit(ResponseDelta::Boundary(boundary), bytes);
     }
 
@@ -799,8 +804,8 @@ impl<'o> ResponseParser<'o> {
         Ok(parser)
     }
 
-    /// Annotates the original arguments of completed tool calls without tracking delta or content alignments. Call this
-    /// before the first push. The parser clears `destination` now and publishes the annotations only on a successful
+    /// Annotates the original arguments of completed tool calls. Optionally chain an alignment method on the returned
+    /// [`TrackedResponseParser`] before the first push. Clears `destination` now and publishes it only on successful
     /// [`StreamingProcessor::finish`]. An interrupted call and a call already open in the prompt have no entry.
     ///
     /// Retain the decoded response to slice it with [`Annotations::entries`]. Byte zero starts at the first
@@ -808,14 +813,12 @@ impl<'o> ResponseParser<'o> {
     /// is no continuation. Include each marker's spelling and decode the runs between markers with
     /// [`SpecialTokenDecoding::Keep`], continuing across the prompt boundary. Tokens ignored after
     /// a stop do not contribute bytes. A range can start or end inside a token.
+    #[inline]
     pub fn with_argument_annotations(
-        mut self,
+        self,
         destination: &mut Option<Annotations<Bytes, ToolCallArguments>>,
-    ) -> impl StreamingProcessor<[TokenId], Output = Vec<ResponseDelta>, Error = RendererError> {
-        *destination = None;
-        self.writer.track_arguments();
-        let failed = self.position != self.writer.continued_length;
-        TrackedResponse::<_, Tokens> { parser: self, output: Tracking::Arguments(destination), extent: 0, failed }
+    ) -> TrackedResponseParser<'_, Self, Tokens> {
+        self.track().with_argument_annotations(destination)
     }
 
     /// Tracks the sampled tokens contributing to each delta. Call this before the first push. The parser clears
@@ -827,8 +830,8 @@ impl<'o> ResponseParser<'o> {
     pub fn with_alignment(
         self,
         destination: &mut Option<Alignment<Tokens, ResponseDeltas>>,
-    ) -> impl StreamingProcessor<[TokenId], Output = Vec<ResponseDelta>, Error = RendererError> {
-        self.track(destination, None)
+    ) -> TrackedResponseParser<'_, Self, Tokens> {
+        self.track().with_alignment(destination)
     }
 
     /// Also aligns concatenated UTF-8 bytes of [`ResponseDelta::Text`] and [`ValueDelta::StringContent`], in emission
@@ -839,9 +842,8 @@ impl<'o> ResponseParser<'o> {
         self,
         destination: &'a mut Option<Alignment<Tokens, ResponseDeltas>>,
         content: &'a mut Option<Alignment<Tokens, Bytes>>,
-    ) -> impl StreamingProcessor<[TokenId], Output = Vec<ResponseDelta>, Error = RendererError> {
-        *content = None;
-        self.track(destination, Some(content))
+    ) -> TrackedResponseParser<'a, Self, Tokens> {
+        self.track().with_content_alignment(destination, content)
     }
 
     /// Creates a collector that already includes the prompt continuation. Call this before the first input chunk,
@@ -893,14 +895,14 @@ impl<'o> ResponseParser<'o> {
         Ok((message, Annotations::new(tokens.len(), batch.regions).map_err(|_| malformed("invalid response region"))?))
     }
 
-    /// Starts a relation over deltas and optionally one over just their decoded content.
-    fn track<'a>(
-        mut self,
-        destination: &'a mut Option<Alignment<Tokens, ResponseDeltas>>,
-        content: Option<&'a mut Option<Alignment<Tokens, Bytes>>>,
-    ) -> TrackedResponse<'a, Self, Tokens> {
-        *destination = None;
+    /// Starts tracking only if the parser has processed at most the prompt continuation.
+    fn track<'a>(self) -> TrackedResponseParser<'a, Self, Tokens> {
+        let failed = self.writer.started;
+        TrackedResponseParser::new(self, failed)
+    }
 
+    /// Continues the last ordinary decoding run of the prompt. Earlier prompt bytes have no sampled source.
+    fn track_tokens(&mut self) {
         let run = self.continuation.take().map(|run| *run).unwrap_or_default();
         let bytes = self.writer.bytes.end - run.text.len();
         let tokens = self.position - run.tokens.len();
@@ -911,13 +913,6 @@ impl<'o> ResponseParser<'o> {
         }
 
         self.origins = Some(Box::new(TokenOrigins { run, tokens, bytes, builder }));
-        self.writer.origins = Some(Box::new(DeltaOrigins {
-            content: content.is_some().then(AlignmentBuilder::new),
-            ..DeltaOrigins::default()
-        }));
-
-        let failed = self.position != self.writer.continued_length;
-        TrackedResponse { parser: self, output: Tracking::Alignment { destination, content }, extent: 0, failed }
     }
 
     /// Splits `tokens` into pieces and passes them to the format.
@@ -997,6 +992,7 @@ impl StreamingProcessor<[TokenId]> for ResponseParser<'_> {
     type Error = RendererError;
 
     fn process(&mut self, tokens: &[TokenId]) -> Result<Vec<ResponseDelta>, RendererError> {
+        self.writer.started = true;
         self.continuation = None;
         self.prefix = Vec::new();
         self.process_tokens(tokens)?;
@@ -1043,20 +1039,18 @@ impl<F: ResponseFormat> ResponseTextParser<F> {
         }
     }
 
-    /// Annotates the original arguments of completed tool calls without tracking delta or content alignments. Call this
-    /// before the first push. The parser clears `destination` now and publishes the annotations only on a successful
-    /// [`StreamingProcessor::finish`]. Completed calls before an interruption keep their entries.
+    /// Annotates the original arguments of completed tool calls. Optionally chain an alignment method on the
+    /// returned [`TrackedResponseParser`] before the first push. Clears `destination` now and publishes it only on
+    /// successful [`StreamingProcessor::finish`]. Completed calls before an interruption keep their entries.
     ///
     /// Retain the concatenation of the input chunks, including markers and any prefix fed to the parser. Each range
     /// in [`Annotations::entries`] selects the original UTF-8 bytes in that string.
+    #[inline]
     pub fn with_argument_annotations(
-        mut self,
+        self,
         destination: &mut Option<Annotations<Bytes, ToolCallArguments>>,
-    ) -> impl StreamingProcessor<str, Output = Vec<ResponseDelta>, Error = RendererError> {
-        *destination = None;
-        self.writer.track_arguments();
-        let failed = self.position != 0 || !self.scanner.rest().is_empty();
-        TrackedResponse::<_, Bytes> { parser: self, output: Tracking::Arguments(destination), extent: 0, failed }
+    ) -> TrackedResponseParser<'_, Self, Bytes> {
+        self.track().with_argument_annotations(destination)
     }
 
     /// Tracks the UTF-8 bytes contributing to each delta across all chunks. Call this before the first push. Clears
@@ -1066,8 +1060,8 @@ impl<F: ResponseFormat> ResponseTextParser<F> {
     pub fn with_alignment(
         self,
         destination: &mut Option<Alignment<Bytes, ResponseDeltas>>,
-    ) -> impl StreamingProcessor<str, Output = Vec<ResponseDelta>, Error = RendererError> {
-        self.track(destination, None)
+    ) -> TrackedResponseParser<'_, Self, Bytes> {
+        self.track().with_alignment(destination)
     }
 
     /// Also aligns concatenated UTF-8 bytes of [`ResponseDelta::Text`] and [`ValueDelta::StringContent`], in emission
@@ -1078,9 +1072,8 @@ impl<F: ResponseFormat> ResponseTextParser<F> {
         self,
         destination: &'a mut Option<Alignment<Bytes, ResponseDeltas>>,
         content: &'a mut Option<Alignment<Bytes, Bytes>>,
-    ) -> impl StreamingProcessor<str, Output = Vec<ResponseDelta>, Error = RendererError> {
-        *content = None;
-        self.track(destination, Some(content))
+    ) -> TrackedResponseParser<'a, Self, Bytes> {
+        self.track().with_content_alignment(destination, content)
     }
 
     /// Passes this chunk's deltas to `consume` and returns its result. Like [`StreamingProcessor::process`], this
@@ -1102,23 +1095,15 @@ impl<F: ResponseFormat> ResponseTextParser<F> {
         Ok(result)
     }
 
-    /// Starts a relation over deltas and optionally one over just their decoded content.
-    fn track<'a>(
-        mut self,
-        destination: &'a mut Option<Alignment<Bytes, ResponseDeltas>>,
-        content: Option<&'a mut Option<Alignment<Bytes, Bytes>>>,
-    ) -> TrackedResponse<'a, Self, Bytes> {
-        *destination = None;
-        self.writer.origins = Some(Box::new(DeltaOrigins {
-            content: content.is_some().then(AlignmentBuilder::new),
-            ..DeltaOrigins::default()
-        }));
-        let failed = self.position != 0 || !self.scanner.rest().is_empty();
-        TrackedResponse { parser: self, output: Tracking::Alignment { destination, content }, extent: 0, failed }
+    /// Starts tracking only if no chunk has reached the parser, including a pending marker.
+    fn track<'a>(self) -> TrackedResponseParser<'a, Self, Bytes> {
+        let failed = self.writer.started;
+        TrackedResponseParser::new(self, failed)
     }
 
     /// Discards the unconsumed input on error so the caller can still drain the preceding deltas.
     fn push(&mut self, text: &str) -> Result<(), RendererError> {
+        self.writer.started = true;
         self.process_text(text, false).inspect_err(|_| self.scanner = MarkerScanner::default())
     }
 
@@ -1195,6 +1180,168 @@ impl<F: ResponseFormat> StreamingProcessor<str> for ResponseTextParser<F> {
     fn finish(mut self, text: &str) -> Result<Vec<ResponseDelta>, RendererError> {
         self.finish_text(text)?;
         Ok(self.writer.deltas)
+    }
+}
+
+/// A [`ResponseParser`] or [`ResponseTextParser`] that also produces alignments or argument annotations.
+///
+/// Chain the tracking methods in either order before the first push. Each method clears the destinations it receives
+/// and replaces only those destinations. For example, [`Self::with_alignment`] replaces the delta alignment while
+/// preserving any request for content alignment or argument annotations.
+///
+/// The parser publishes all requested results together on a successful [`StreamingProcessor::finish`], including an
+/// interruption. If a push fails or tracking is configured after the first push, all destinations stay empty, even
+/// if the caller drains earlier deltas and finishes successfully. An empty push counts as the first push.
+///
+/// The input unit `U` is [`Tokens`] for sampled tokens and [`Bytes`] for text. Argument ranges always refer to
+/// decoded bytes, including any response prefix continued from the prompt.
+pub struct TrackedResponseParser<'a, P, U> {
+    /// Parser that consumes the input and produces the deltas.
+    parser: P,
+
+    /// Destinations held until the parser finishes.
+    tracking: Tracking<'a, U>,
+
+    /// Input units received so far, excluding the prompt. Stays [`None`] until the first chunk.
+    extent: Option<usize>,
+
+    /// Whether a failed push or late configuration prevents publication.
+    failed: bool,
+}
+
+impl<'a, P, U> TrackedResponseParser<'a, P, U> {
+    /// Wraps a parser before any destinations have been selected.
+    fn new(parser: P, failed: bool) -> Self {
+        let tracking = Tracking { alignment: None, content: None, arguments: None };
+        Self { parser, tracking, extent: None, failed }
+    }
+
+    /// Requests [argument annotations](ToolCallArguments) for completed calls in the decoded response.
+    pub fn with_argument_annotations(
+        mut self,
+        destination: &'a mut Option<Annotations<Bytes, ToolCallArguments>>,
+    ) -> Self {
+        *destination = None;
+        self.tracking.arguments = Some(destination);
+        self.failed |= self.extent.is_some();
+        self
+    }
+
+    /// Requests the input origins of each [`ResponseDelta`] across all chunks.
+    pub fn with_alignment(mut self, destination: &'a mut Option<Alignment<U, ResponseDeltas>>) -> Self {
+        *destination = None;
+        self.tracking.alignment = Some(destination);
+        self.failed |= self.extent.is_some();
+        self
+    }
+
+    /// Requests the origins of each delta and of the concatenated UTF-8 bytes of [`ResponseDelta::Text`] and
+    /// [`ValueDelta::StringContent`] in emission order.
+    pub fn with_content_alignment(
+        mut self,
+        destination: &'a mut Option<Alignment<U, ResponseDeltas>>,
+        content: &'a mut Option<Alignment<U, Bytes>>,
+    ) -> Self {
+        *content = None;
+        self.tracking.content = Some(content);
+        self.with_alignment(destination)
+    }
+}
+
+impl<F: ResponseFormat> TrackedResponseParser<'_, ResponseTextParser<F>, Bytes> {
+    /// Counts all input bytes, including any suffix the format ignores.
+    fn advance(&mut self, length: usize) -> usize {
+        let extent = self.extent.get_or_insert_with(|| {
+            self.tracking.start(&mut self.parser.writer);
+            0
+        });
+        *extent += length;
+        *extent
+    }
+}
+
+impl TrackedResponseParser<'_, ResponseParser<'_>, Tokens> {
+    /// Starts token tracking before the first push can release the continuation of the prompt.
+    fn advance(&mut self, length: usize) -> usize {
+        let extent = self.extent.get_or_insert_with(|| {
+            self.tracking.start(&mut self.parser.writer);
+            if self.tracking.alignment.is_some() {
+                self.parser.track_tokens();
+            }
+            0
+        });
+        *extent += length;
+        *extent
+    }
+}
+
+impl<F: ResponseFormat> StreamingProcessor<str> for TrackedResponseParser<'_, ResponseTextParser<F>, Bytes> {
+    type Output = Vec<ResponseDelta>;
+    type Error = RendererError;
+
+    fn process(&mut self, text: &str) -> Result<Self::Output, RendererError> {
+        self.advance(text.len());
+        self.parser.process(text).inspect_err(|_| self.failed = true)
+    }
+
+    fn finish(mut self, text: &str) -> Result<Self::Output, RendererError> {
+        let extent = self.advance(text.len());
+        self.parser.finish_text(text)?;
+        let mut writer = self.parser.writer;
+
+        if !self.failed {
+            // Finish every fallible operation before publishing any result.
+            let arguments = self.tracking.arguments.as_ref().map(|_| writer.take_arguments(extent)).transpose()?;
+            if let Some(destination) = self.tracking.alignment {
+                let (deltas, content) = writer.origins.unwrap().finish(extent)?;
+                if let Some(output) = self.tracking.content {
+                    *output = content;
+                }
+                *destination = Some(deltas);
+            }
+
+            if let Some(destination) = self.tracking.arguments {
+                *destination = arguments;
+            }
+        }
+
+        Ok(writer.deltas)
+    }
+}
+
+impl StreamingProcessor<[TokenId]> for TrackedResponseParser<'_, ResponseParser<'_>, Tokens> {
+    type Output = Vec<ResponseDelta>;
+    type Error = RendererError;
+
+    fn process(&mut self, tokens: &[TokenId]) -> Result<Self::Output, RendererError> {
+        self.advance(tokens.len());
+        self.parser.process(tokens).inspect_err(|_| self.failed = true)
+    }
+
+    fn finish(mut self, tokens: &[TokenId]) -> Result<Self::Output, RendererError> {
+        let extent = self.advance(tokens.len());
+        self.parser.finish_tokens(tokens)?;
+        let mut writer = self.parser.writer;
+
+        if !self.failed {
+            let arguments =
+                self.tracking.arguments.as_ref().map(|_| writer.take_arguments(writer.bytes.end)).transpose()?;
+            if let Some(destination) = self.tracking.alignment {
+                let decoded = self.parser.origins.unwrap().finish(writer.continued_length, extent)?;
+                let (deltas, bytes) = writer.origins.unwrap().finish(decoded.target_extent())?;
+                let alignment = decoded.then(&deltas)?;
+                if let Some(content) = self.tracking.content {
+                    *content = bytes.map(|alignment| decoded.then(&alignment)).transpose()?;
+                }
+                *destination = Some(alignment);
+            }
+
+            if let Some(destination) = self.tracking.arguments {
+                *destination = arguments;
+            }
+        }
+
+        Ok(writer.deltas)
     }
 }
 
@@ -1469,17 +1616,30 @@ pub struct ResponseDeltas;
 /// of calls, so only the final message and its regions need to grow with the number of parts.
 #[derive(Clone, Debug)]
 struct BatchResponse {
+    /// Collects the parts of the message, starting with any continuation from the prompt.
     builder: MessageBuilder,
+
+    /// Stays `Ok(None)` until the builder completes the message or rejects a delta. A later format error
+    /// takes precedence over a builder error.
     message: Result<Option<Message>, RendererError>,
+
+    /// Sampled token ranges of completed parts. Parts entirely in the prompt still count toward the part index.
     regions: Vec<(Range<usize>, Region)>,
 }
 
 /// The open part retains only the text or call being assembled.
 #[derive(Clone, Debug)]
 enum Part {
+    /// Text of the assistant's reply so far.
     Text(String),
+
+    /// Update for the user while the assistant is working.
     Commentary(String),
+
+    /// Reasoning accumulated since the start of this part.
     Reasoning(String),
+
+    /// Tool call awaiting its name or arguments, or the delimiter that confirms it.
     ToolCall(Call),
 }
 
@@ -1624,7 +1784,10 @@ impl Call {
 /// An unfinished container. An object's pending key belongs to that object even while its value is open.
 #[derive(Clone, Debug)]
 enum Scope {
+    /// Completed array elements in input order.
     Array(Vec<JsonValue>),
+
+    /// Completed entries and the key awaiting its value, if any. The outermost object holds the named arguments.
     Object(JsonObject, Option<String>),
 }
 
@@ -1788,87 +1951,31 @@ struct ArgumentSpans {
     entries: Vec<(Range<usize>, ToolCallArguments)>,
 }
 
-/// Output requested in addition to the stream of deltas.
-enum Tracking<'a, U> {
-    /// Arguments of completed calls, always in decoded bytes.
-    Arguments(&'a mut Option<Annotations<Bytes, ToolCallArguments>>),
+/// Destinations for the optional results of a [`TrackedResponseParser`].
+struct Tracking<'a, U> {
+    /// Origins of every emitted delta in input units.
+    alignment: Option<&'a mut Option<Alignment<U, ResponseDeltas>>>,
 
-    /// Origins of deltas and optionally their decoded content, in input units.
-    Alignment {
-        destination: &'a mut Option<Alignment<U, ResponseDeltas>>,
-        content: Option<&'a mut Option<Alignment<U, Bytes>>>,
-    },
+    /// Origins of concatenated text and string contents, requested together with the delta alignment.
+    content: Option<&'a mut Option<Alignment<U, Bytes>>>,
+
+    /// Validated argument spans in decoded bytes, independent of the input unit.
+    arguments: Option<&'a mut Option<Annotations<Bytes, ToolCallArguments>>>,
 }
 
-/// Holds the destination until the parser flushes successfully. A failed push invalidates the output even if
-/// the consumer drains earlier deltas afterwards.
-struct TrackedResponse<'a, P, U> {
-    parser: P,
-    output: Tracking<'a, U>,
-    extent: usize,
-    failed: bool,
-}
-
-impl<F: ResponseFormat> StreamingProcessor<str> for TrackedResponse<'_, ResponseTextParser<F>, Bytes> {
-    type Output = Vec<ResponseDelta>;
-    type Error = RendererError;
-
-    fn process(&mut self, text: &str) -> Result<Self::Output, RendererError> {
-        self.extent += text.len();
-        self.parser.process(text).inspect_err(|_| self.failed = true)
-    }
-
-    fn finish(mut self, text: &str) -> Result<Self::Output, RendererError> {
-        self.parser.finish_text(text)?;
-        if !self.failed {
-            let extent = self.extent + text.len();
-            match self.output {
-                Tracking::Arguments(destination) => {
-                    *destination = Some(self.parser.writer.take_arguments(extent)?);
-                }
-                Tracking::Alignment { destination, content } => {
-                    let (deltas, bytes) = self.parser.writer.origins.unwrap().finish(extent)?;
-                    if let Some(content) = content {
-                        *content = bytes;
-                    }
-                    *destination = Some(deltas);
-                }
-            }
+impl<U> Tracking<'_, U> {
+    /// Initializes only the requested collectors, once the caller has supplied all destinations.
+    fn start(&self, writer: &mut ResponseWriter) {
+        if self.arguments.is_some() {
+            writer.track_arguments();
         }
-        Ok(self.parser.writer.deltas)
-    }
-}
 
-impl StreamingProcessor<[TokenId]> for TrackedResponse<'_, ResponseParser<'_>, Tokens> {
-    type Output = Vec<ResponseDelta>;
-    type Error = RendererError;
-
-    fn process(&mut self, tokens: &[TokenId]) -> Result<Self::Output, RendererError> {
-        self.extent += tokens.len();
-        self.parser.process(tokens).inspect_err(|_| self.failed = true)
-    }
-
-    fn finish(mut self, tokens: &[TokenId]) -> Result<Self::Output, RendererError> {
-        self.parser.finish_tokens(tokens)?;
-        let mut writer = self.parser.writer;
-        if !self.failed {
-            match self.output {
-                Tracking::Arguments(destination) => {
-                    *destination = Some(writer.take_arguments(writer.bytes.end)?);
-                }
-                Tracking::Alignment { destination, content } => {
-                    let decoded =
-                        self.parser.origins.unwrap().finish(writer.continued_length, self.extent + tokens.len())?;
-                    let (deltas, bytes) = writer.origins.unwrap().finish(decoded.target_extent())?;
-                    let alignment = decoded.then(&deltas)?;
-                    if let Some(content) = content {
-                        *content = bytes.map(|alignment| decoded.then(&alignment)).transpose()?;
-                    }
-                    *destination = Some(alignment);
-                }
-            }
+        if self.alignment.is_some() {
+            writer.origins = Some(Box::new(DeltaOrigins {
+                content: self.content.is_some().then(AlignmentBuilder::new),
+                ..DeltaOrigins::default()
+            }));
         }
-        Ok(writer.deltas)
     }
 }
 
@@ -1878,7 +1985,7 @@ pub(super) fn push_json_argument(writer: &mut ResponseWriter, delta: ValueDelta,
         ValueDelta::Key(name) if depth == 1 => ToolCallDelta::Argument(name),
         value => ToolCallDelta::Value(value),
     };
-    writer.push_tool_call(delta, bytes);
+    writer.push_tool_call_from(delta, bytes);
 }
 
 /// Returns the error for a malformed response with `message`, which cannot quote the response.
@@ -1916,7 +2023,10 @@ mod tests {
 
     /// A colon opens the body. Its two possible terminators share a prefix.
     struct BodyFormat<'o> {
+        /// Handoff marker followed by the shorter stop marker.
         terminators: [&'o str; 2],
+
+        /// Whether the parser has consumed the colon that opens the body.
         in_body: bool,
     }
 
@@ -2038,27 +2148,27 @@ mod tests {
     }
 
     #[test]
-    fn test_response_writer_push_text_at() {
+    fn test_response_writer_push_text_from() {
         let mut writer = ResponseWriter::new();
         writer.start_part(ResponsePartKind::Reasoning, 0);
-        writer.push_text_at("\n", 0..1);
+        writer.push_text_from("\n", 0..1);
         assert_eq!(writer.deltas[1..], [ResponseDelta::Text("\n".to_string())]);
     }
 
     #[test]
-    fn test_response_writer_push_tool_call() {
+    fn test_response_writer_push_tool_call_from() {
         let mut writer = ResponseWriter::new();
         writer.start_part(ResponsePartKind::ToolCall, 0);
-        writer.push_tool_call(ToolCallDelta::Name("f".to_string()), 1..2);
+        writer.push_tool_call_from(ToolCallDelta::Name("f".to_string()), 1..2);
         assert_eq!(writer.deltas[1..], [ResponseDelta::ToolCall(ToolCallDelta::Name("f".to_string()))]);
     }
 
     #[test]
     #[should_panic(expected = "a tool field should belong to an open tool call")]
-    fn test_response_writer_push_tool_call_text() {
+    fn test_response_writer_push_tool_call_from_text() {
         let mut writer = ResponseWriter::new();
         writer.start_part(ResponsePartKind::Text, 0);
-        writer.push_tool_call(ToolCallDelta::Name("f".to_string()), 0..1);
+        writer.push_tool_call_from(ToolCallDelta::Name("f".to_string()), 0..1);
     }
 
     #[test]
@@ -2107,6 +2217,16 @@ mod tests {
             writer.deltas,
             [ResponseDelta::Boundary(ResponseBoundary::Turn), ResponseDelta::PartStart(ResponsePartKind::Text)],
         );
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_response_writer_boundary_from() {
+        let mut writer = ResponseWriter { origins: Some(Box::default()), ..ResponseWriter::new() };
+        writer.boundary_from(ResponseBoundary::Action, 2..4);
+        assert_eq!(writer.deltas, [ResponseDelta::Boundary(ResponseBoundary::Action)]);
+        let (alignment, _) = writer.origins.unwrap().finish(5).unwrap();
+        assert_eq!(alignment.sources(&[0..1]), Ok(vec![2..4]));
     }
 
     #[test]
@@ -2705,10 +2825,15 @@ mod tests {
     fn test_response_text_parser_with_argument_annotations_error() {
         let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
         let mut annotations = Some(Annotations::new(0, []).unwrap());
-        let mut stream = parser.with_argument_annotations(&mut annotations);
+        let mut deltas = None;
+        let mut content = None;
+        let mut stream =
+            parser.with_content_alignment(&mut deltas, &mut content).with_argument_annotations(&mut annotations);
         assert!(stream.process("[TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]g[THINK]").is_err());
         assert!(!stream.process("").unwrap().is_empty());
         stream.finish("").unwrap();
+        assert!(deltas.is_none());
+        assert!(content.is_none());
         assert_eq!(annotations, None);
     }
 
@@ -2929,6 +3054,96 @@ mod tests {
     fn test_response_text_parser_send() {
         fn assert_send(_: impl Send) {}
         assert_send(ResponseTextParser::new(Mistral5ResponseFormat::default()));
+    }
+
+    #[test]
+    fn test_tracked_response_parser_with_argument_annotations() {
+        let prefix = "[TOOL_CALLS]f[ARGS]";
+        let input = format!("{prefix}{{}}[TOOL_CALLS]g");
+        let mut alignment = None;
+        let mut previous = Some(Annotations::new(0, []).unwrap());
+        let mut arguments = None;
+        let parser = ResponseTextParser::new(Mistral5ResponseFormat::default())
+            .with_alignment(&mut alignment)
+            .with_argument_annotations(&mut previous)
+            .with_argument_annotations(&mut arguments);
+
+        // The second call is interrupted. The first still has an annotation and all deltas have origins.
+        let deltas = parser.finish(&input).unwrap();
+        assert_eq!(previous, None);
+        assert_eq!(alignment.unwrap().target_extent(), deltas.len());
+        let range = prefix.len()..prefix.len() + 2;
+        assert_eq!(arguments.unwrap().entries(), &[(range, ToolCallArguments::new(0, ArgumentSyntax::Json))]);
+    }
+
+    #[test]
+    fn test_tracked_response_parser_with_alignment() {
+        // Replacing only the delta alignment preserves both other destinations.
+        let mut previous = Some(AlignmentBuilder::new().build(0, 0).unwrap());
+        let mut alignment = None;
+        let mut content = None;
+        let mut arguments = None;
+        let parser = ResponseTextParser::new(Mistral5ResponseFormat::default())
+            .with_content_alignment(&mut previous, &mut content)
+            .with_argument_annotations(&mut arguments)
+            .with_alignment(&mut alignment);
+        let input = r#"[TOOL_CALLS]f[ARGS]{"x":"é"}</s>"#;
+        let deltas = parser.finish(input).unwrap();
+        assert!(previous.is_none());
+        assert_eq!(alignment.unwrap().target_extent(), deltas.len());
+        assert_eq!(content.unwrap().target_extent(), "é".len());
+        assert_eq!(arguments.unwrap().extent(), input.len());
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_tracked_response_parser_with_content_alignment() {
+        // A character spans the prompt boundary. Its sampled byte has a token origin and its first byte is generated.
+        let tokenizer = tokenizer();
+        let prefix = "é[TOOL_CALLS]f[ARGS]";
+        let input = tokens(&tokenizer, &format!("{prefix}{{}}</s>"));
+        let parser = ResponseParser::new(&tokenizer, Mistral5ResponseFormat::default(), &input[..1]).unwrap();
+        let builder = parser.message_builder().unwrap();
+        let mut alignment = None;
+        let mut content = None;
+        let mut arguments = None;
+        let mut stream = parser
+            .with_argument_annotations(&mut arguments)
+            .with_content_alignment(&mut alignment, &mut content)
+            .then(builder);
+        assert_eq!(stream.process(&[]), Ok(None));
+        let message = stream.finish(&input[1..]).unwrap().unwrap();
+        assert_eq!(message.parts().len(), 2);
+
+        assert_eq!(alignment.unwrap().source_extent(), input.len() - 1);
+        let content = content.unwrap();
+        assert_eq!(content.sources(&[0..2]), Ok(vec![0..1]));
+        assert_eq!(content.has_generated_part(0), Ok(true));
+        let range = prefix.len()..prefix.len() + 2;
+        assert_eq!(arguments.unwrap().entries(), &[(range, ToolCallArguments::new(1, ArgumentSyntax::Json))]);
+    }
+
+    #[test]
+    fn test_tracked_response_parser_late_configuration() {
+        let mut alignment = None;
+        let mut arguments = None;
+        let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        assert!(matches!(
+            parser.process_with("[ARGS]", |_| ()),
+            Err(RendererError::MalformedResponse { message }) if message == "unexpected control token at position 0",
+        ));
+        parser.with_alignment(&mut alignment).finish("").unwrap();
+        assert!(alignment.is_none());
+
+        let tokenizer = tokenizer();
+        let mut parser = ResponseParser::new(&tokenizer, Mistral5ResponseFormat::default(), &[])
+            .unwrap()
+            .with_argument_annotations(&mut arguments);
+        assert_eq!(parser.process(&[]), Ok(vec![]));
+        let mut tokens = None;
+        parser.with_alignment(&mut tokens).finish(&[]).unwrap();
+        assert!(tokens.is_none());
+        assert_eq!(arguments, None);
     }
 
     #[test]

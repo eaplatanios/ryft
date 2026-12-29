@@ -767,7 +767,7 @@ impl Glm5_2ToolCall {
                 if let Some(validation) = &mut self.validation {
                     validation.tool = tools.iter().position(|tool| tool.name() == self.text);
                 }
-                writer.push_tool_call(ToolCallDelta::Name(take(&mut self.text)), bytes);
+                writer.push_tool_call_from(ToolCallDelta::Name(take(&mut self.text)), bytes);
                 self.arguments_start = end;
                 self.state = BeforeKey;
                 return self.process_piece(piece, range, writer, tools);
@@ -777,7 +777,7 @@ impl Glm5_2ToolCall {
                 if let Some(validation) = &mut self.validation {
                     validation.key.clone_from(&self.text);
                 }
-                writer.push_tool_call(ToolCallDelta::Argument(take(&mut self.text)), bytes);
+                writer.push_tool_call_from(ToolCallDelta::Argument(take(&mut self.text)), bytes);
                 self.state = BeforeValue;
             }
             (BeforeValue, Marker("<arg_value>")) => self.state = Value,
@@ -786,13 +786,13 @@ impl Glm5_2ToolCall {
                 let string =
                     self.validation.as_mut().is_some_and(|validation| validation.commit_argument(tools, &text));
                 if string {
-                    writer.push_tool_call(ToolCallDelta::Value(ValueDelta::StringStart), bytes.start..bytes.start);
+                    writer.push_tool_call_from(ToolCallDelta::Value(ValueDelta::StringStart), bytes.start..bytes.start);
                     if !text.is_empty() {
-                        writer.push_tool_call(ToolCallDelta::Value(ValueDelta::StringContent(text)), bytes);
+                        writer.push_tool_call_from(ToolCallDelta::Value(ValueDelta::StringContent(text)), bytes);
                     }
-                    writer.push_tool_call(ToolCallDelta::Value(ValueDelta::StringEnd), end..end);
+                    writer.push_tool_call_from(ToolCallDelta::Value(ValueDelta::StringEnd), end..end);
                 } else {
-                    writer.push_tool_call(ToolCallDelta::Value(ValueDelta::Literal(text)), bytes);
+                    writer.push_tool_call_from(ToolCallDelta::Value(ValueDelta::Literal(text)), bytes);
                 }
                 self.state = BeforeKey;
             }

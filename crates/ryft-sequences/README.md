@@ -589,14 +589,20 @@ use ryft::sequences::{Mistral5ResponseFormat, ResponseTextParser, StreamingProce
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let input = r#"[TOOL_CALLS]weather[ARGS]{"city": "Par\u0069s"}</s>"#;
-    let mut origins = None;
+    let mut annotations = None;
+    let mut deltas = None;
     let mut content = None;
-    let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
-    let stream = parser.with_content_alignment(&mut origins, &mut content);
+    let stream = ResponseTextParser::new(Mistral5ResponseFormat::default())
+        .with_argument_annotations(&mut annotations)
+        .with_content_alignment(&mut deltas, &mut content);
     stream.finish(input)?;
 
+    let annotations = annotations.unwrap();
+    let (bytes, _) = &annotations.entries()[0];
+    assert_eq!(&input[bytes.clone()], r#"{"city": "Par\u0069s"}"#);
+
     // The first delta opens the call. The second gives its name.
-    let name = origins.unwrap().sources(&[1..2])?;
+    let name = deltas.unwrap().sources(&[1..2])?;
     assert_eq!(&input[name[0].clone()], "weather");
     let letter = content.unwrap().sources(&[3..4])?;
     assert_eq!(&input[letter[0].clone()], r#"\u0069"#);
@@ -605,9 +611,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Request alignments before the first chunk. A successful `finish` publishes them even on interruption. Source positions
-count bytes for text input and sampled tokens for token input, across all chunks. Prompt contributions count as
-generated. Token sources can cover a whole run when the tokenizer cannot distinguish the origins of individual bytes.
+Both parsers return a `TrackedResponseParser` when you request annotations or alignments. Before the first chunk,
+chain `with_argument_annotations` and `with_content_alignment` in either order. For delta origins alone, use
+`with_alignment(&mut deltas)` in place of `with_content_alignment`. Each method clears its destinations immediately and
+replaces only those it configures. For example, calling `with_alignment` last keeps the destinations for content and
+arguments. A successful `finish` publishes all results together, even on interruption. After a failed push, all
+destinations stay empty.
+
+Alignment sources count bytes for text input and sampled tokens for token input, across all chunks. Prompt contributions
+count as generated. Token sources can cover a whole run when the tokenizer cannot distinguish the origins of individual
+bytes. Argument annotations always count decoded bytes.
 
 ### Sampled Tokens
 
