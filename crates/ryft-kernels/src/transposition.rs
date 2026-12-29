@@ -551,9 +551,23 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
 fn tile_sums(body: RegionRef<'_, ArrayIrValue<Array>, ArrayIrOperation<Array>>) -> Vec<bool> {
     let mut scatter = vec![false; body.atoms().len()];
     for update in body.instructions() {
-        if matches!(update.operation(), ArrayIrOperation::Array(ArrayOperation::DynamicUpdateSlice(_)))
-            || (continues_sum(update.operation()) && update.inputs().iter().any(|input| scatter[input.index()]))
-        {
+        let is_sum = match update.operation() {
+            ArrayIrOperation::Array(ArrayOperation::DynamicUpdateSlice(_)) => true,
+            ArrayIrOperation::Array(
+                ArrayOperation::Add(_)
+                | ArrayOperation::Sub(_)
+                | ArrayOperation::Neg(_)
+                | ArrayOperation::Reshape(_)
+                | ArrayOperation::Transpose(_)
+                | ArrayOperation::Reverse(_)
+                | ArrayOperation::Slice(_)
+                | ArrayOperation::Pad(_)
+                | ArrayOperation::Select(_),
+            ) => update.inputs().iter().any(|input| scatter[input.index()]),
+            _ => false,
+        };
+
+        if is_sum {
             scatter[update.outputs()[0].index()] = true;
         }
     }
@@ -694,24 +708,6 @@ fn widen_sums(
     widen_additions(entry, entry.input_types(), wide)?.into_simplified()
 }
 
-/// Operations that combine contributions or only change their signs or positions.
-fn continues_sum(operation: &ArrayIrOperation<Array>) -> bool {
-    matches!(
-        operation,
-        ArrayIrOperation::Array(
-            ArrayOperation::Add(_)
-                | ArrayOperation::Sub(_)
-                | ArrayOperation::Neg(_)
-                | ArrayOperation::Reshape(_)
-                | ArrayOperation::Transpose(_)
-                | ArrayOperation::Reverse(_)
-                | ArrayOperation::Slice(_)
-                | ArrayOperation::Pad(_)
-                | ArrayOperation::Select(_)
-        )
-    )
-}
-
 /// Keep the original precision of products and other consumers of a sum. In particular, leave conversions in the
 /// derivative of a dot product in place and convert its result only where it enters the sum.
 fn widen_additions(
@@ -724,11 +720,24 @@ fn widen_additions(
     let producers = region.region().instruction_by_output();
     let is_zero =
         |atom: AtomId| producers[atom.index()].is_some_and(|index| region.instructions()[index].operation().is_zero(0));
-    let propagates = |step: &Instruction<_>| {
-        continues_sum(step.operation())
-            || (matches!(step.operation(), ArrayIrOperation::Array(ArrayOperation::DynamicUpdateSlice(_)))
-                && is_zero(step.inputs()[0]))
+
+    // Widen operations that combine contributions or only change their signs or positions.
+    let propagates = |step: &Instruction<_>| match step.operation() {
+        ArrayIrOperation::Array(ArrayOperation::DynamicUpdateSlice(_)) => is_zero(step.inputs()[0]),
+        ArrayIrOperation::Array(
+            ArrayOperation::Add(_)
+            | ArrayOperation::Sub(_)
+            | ArrayOperation::Neg(_)
+            | ArrayOperation::Reshape(_)
+            | ArrayOperation::Transpose(_)
+            | ArrayOperation::Reverse(_)
+            | ArrayOperation::Slice(_)
+            | ArrayOperation::Pad(_)
+            | ArrayOperation::Select(_),
+        ) => true,
+        _ => false,
     };
+
     for step in region.instructions() {
         if propagates(step) && step.inputs().iter().any(|input| wide[input.index()]) {
             wide[step.outputs()[0].index()] = true;

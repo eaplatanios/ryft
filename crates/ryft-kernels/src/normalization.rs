@@ -598,12 +598,17 @@ impl<Extension: KernelExtension> NormalizedKernel<Extension> {
     }
 }
 
-/// Reference in a derived kernel that replaces a whole array in the program over values. The padding, when present,
-/// is an atom in the rebuilt entry region. A tangent load can have different padding from its primal.
+/// Reference in a derived kernel that replaces a whole array in the program over values.
 #[derive(Clone, Copy)]
 struct TileInput<'a> {
+    /// Position of the input in the original kernel, before splitting it into windows.
     input: usize,
+
+    /// Original tile load whose block shape and transforms determine how to read each slice.
     load: &'a TileLoadOperation,
+
+    /// Padding value in the rebuilt entry region once the input has been padded. A tangent load can have
+    /// different padding from its primal.
     padding: Option<AtomId>,
 }
 
@@ -669,8 +674,13 @@ impl TileInput<'_> {
 /// start. Only that tile needs to be added, including when several loads select the same tile.
 #[derive(Clone, Copy)]
 struct TileReduction<'a> {
+    /// Position in the original kernel of the input whose cotangent receives the tile updates.
     input: usize,
+
+    /// Original tile load whose block shape, boundary policy, and transforms apply to each tile update.
     load: &'a TileLoadOperation,
+
+    /// Reference that accumulates the tile updates. Inside a loop, this is the body input that carries the reference.
     destination: AtomId,
 }
 
@@ -833,8 +843,12 @@ fn tile_loop_regions<Extension: KernelExtension>(
     accesses: &BTreeMap<usize, TileInput<'_>>,
     updates: &BTreeMap<usize, TileReduction<'_>>,
 ) -> Result<Vec<ValueProgram<KernelOperation<Extension>>>, ProgramError> {
+    /// Source of a tile load's padding value in the rebuilt loop body.
     enum Padding {
+        /// Constant inserted directly into the body.
         Constant(Array),
+
+        /// Position of an invariant loop input, reusing an existing input when possible.
         Input(usize),
     }
 

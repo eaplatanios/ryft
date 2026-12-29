@@ -930,12 +930,12 @@ pub struct DotOperation {
     /// Optional accumulation data type. Refer to the documentation of [`Self::with_accumulation_type`].
     accumulation_type: Option<DataType>,
 
-    /// Optional requested output [`Sharding`]. Refer to the documentation of [`Self::with_output_sharding`].
-    output_sharding: Option<Sharding>,
-
-    /// Element type of the incoming cotangent in the two adjoint contractions.
+    /// Optional cotangent data type. Refer to the documentation of [`Self::with_cotangent_type`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cotangent_type: Option<DataType>,
+
+    /// Optional requested output [`Sharding`]. Refer to the documentation of [`Self::with_output_sharding`].
+    output_sharding: Option<Sharding>,
 }
 
 impl DotOperation {
@@ -971,23 +971,12 @@ impl DotOperation {
     /// A [`DotAlgorithm`] or a [`DotAlgorithmPreset`] that accumulates at a type of its own converts its result to the
     /// accumulation type, so it supports every accumulation type, like in JAX (e.g., `i16` inputs that the
     /// `F32_F32_F32` preset contracts at `f32` and returns as `f16`). Dots with an accumulation type differentiate like
-    /// ordinary dots, with tangents and cotangents carried at the accumulation type (refer to the forward mode and
-    /// transposition documentation of this operation), and they can also request an output sharding (refer to
-    /// [`Self::with_output_sharding`]).
+    /// ordinary dots, with tangents and cotangents carried at the accumulation type. The pullback can round the
+    /// output cotangent before contracting it (refer to [`Self::with_cotangent_type`]). The operation can also
+    /// request an output sharding (refer to [`Self::with_output_sharding`]).
     #[inline]
     pub fn with_accumulation_type<D: Into<Option<DataType>>>(mut self, accumulation_type: D) -> Self {
         self.accumulation_type = accumulation_type.into();
-        self
-    }
-
-    /// Returns this [`DotOperation`] with a requested output [`Sharding`]. Type inference validates its rank, its mesh,
-    /// the absence of auto axes, and the rule for unreduced outputs before using it instead of the inferred sharding.
-    /// The request bypasses the ordinary consistency checks for batching and contracting dimension shardings. This is
-    /// the only way to produce an output with unreduced axes, which represents partial results on each device whose
-    /// reduction across devices is delayed. Logical dependence on manual shards still comes from the input values.
-    #[inline]
-    pub fn with_output_sharding<S: Into<Option<Sharding>>>(mut self, output_sharding: S) -> Self {
-        self.output_sharding = output_sharding.into();
         self
     }
 
@@ -1001,6 +990,17 @@ impl DotOperation {
     #[inline]
     pub fn with_cotangent_type<D: Into<Option<DataType>>>(mut self, cotangent_type: D) -> Self {
         self.cotangent_type = cotangent_type.into();
+        self
+    }
+
+    /// Returns this [`DotOperation`] with a requested output [`Sharding`]. Type inference validates its rank, its mesh,
+    /// the absence of auto axes, and the rule for unreduced outputs before using it instead of the inferred sharding.
+    /// The request bypasses the ordinary consistency checks for batching and contracting dimension shardings. This is
+    /// the only way to produce an output with unreduced axes, which represents partial results on each device whose
+    /// reduction across devices is delayed. Logical dependence on manual shards still comes from the input values.
+    #[inline]
+    pub fn with_output_sharding<S: Into<Option<Sharding>>>(mut self, output_sharding: S) -> Self {
+        self.output_sharding = output_sharding.into();
         self
     }
 
@@ -1024,16 +1024,16 @@ impl DotOperation {
         self.accumulation_type
     }
 
-    /// Returns the requested output sharding of this [`DotOperation`], if any.
-    #[inline]
-    pub fn output_sharding(&self) -> Option<&Sharding> {
-        self.output_sharding.as_ref()
-    }
-
     /// Returns the optional element type for rounding the output cotangent (refer to [`Self::with_cotangent_type`]).
     #[inline]
     pub fn cotangent_type(&self) -> Option<DataType> {
         self.cotangent_type
+    }
+
+    /// Returns the requested output sharding of this [`DotOperation`], if any.
+    #[inline]
+    pub fn output_sharding(&self) -> Option<&Sharding> {
+        self.output_sharding.as_ref()
     }
 
     /// Applies this operation with the precision selected for the primal or a tangent term. Both must preserve
@@ -1123,11 +1123,11 @@ impl Operation for DotOperation {
             if let Some(accumulation_type) = self.accumulation_type {
                 operation.field("accumulation_type", accumulation_type)?;
             }
-            if let Some(output_sharding) = &self.output_sharding {
-                operation.field("output_sharding", output_sharding)?;
-            }
             if let Some(cotangent_type) = self.cotangent_type {
                 operation.field("cotangent_type", cotangent_type)?;
+            }
+            if let Some(output_sharding) = &self.output_sharding {
+                operation.field("output_sharding", output_sharding)?;
             }
             Ok(())
         })
@@ -1445,12 +1445,13 @@ pub trait Dot<T = <Self as Capability>::Universe>: Capability + Sized {
 
     /// Computes the generalized dot product of `self` and `rhs` using `dimensions` and the provided [`DotPrecision`].
     /// The optional `accumulation_type` determines the element type of the result (refer to
-    /// [`Self::dot_with_accumulation_type`]) and `output_sharding` requests its placement (refer to
-    /// [`Self::dot_with_output_sharding`]).
+    /// [`Self::dot_with_accumulation_type`]). In reverse mode, `cotangent_type` requests
+    /// [rounding of the output cotangent](DotOperation::with_cotangent_type) before both adjoint products.
+    /// Pass [`None`] to keep the original cotangent type. The optional `output_sharding` requests the placement
+    /// of the result (refer to [`Self::dot_with_output_sharding`]).
     ///
-    /// In reverse mode, `cotangent_type` requests [rounding of the output cotangent](DotOperation::with_cotangent_type)
-    /// before both adjoint products. Pass [`None`] to keep the original cotangent type. Returns a [`ProgramError`] if
-    /// the configuration is invalid or the contraction cannot be recorded in the value's context.
+    /// Returns a [`ProgramError`] if the configuration is invalid or the contraction cannot be recorded in the
+    /// value's context.
     fn dot_with_configuration(
         &self,
         rhs: &Self,
@@ -4094,8 +4095,8 @@ mod tests {
         assert_eq!(operation.output_sharding(), Some(&sharding));
         assert_eq!(DotOperation::matmul().precision(), DotPrecision::default());
         assert_eq!(DotOperation::matmul().accumulation_type(), None);
-        assert_eq!(DotOperation::matmul().output_sharding(), None);
         assert_eq!(DotOperation::matmul().cotangent_type(), None);
+        assert_eq!(DotOperation::matmul().output_sharding(), None);
         assert_eq!(
             operation.to_string(),
             formatdoc! {"
@@ -4124,8 +4125,8 @@ mod tests {
             format!("{:?}", DotOperation::matmul()),
             "DotOperation { dimensions: DotDimensionNumbers { lhs_contracting_dimensions: [1], \
              rhs_contracting_dimensions: [0], lhs_batching_dimensions: [], rhs_batching_dimensions: [] }, \
-             precision: Inputs { lhs: Default, rhs: Default }, accumulation_type: None, output_sharding: None, \
-             cotangent_type: None }",
+             precision: Inputs { lhs: Default, rhs: Default }, accumulation_type: None, cotangent_type: None, \
+             output_sharding: None }",
         );
 
         // Program rendering uses the canonical operation name and includes the dimension numbers.
@@ -4168,8 +4169,8 @@ mod tests {
                 let %2:f32[2, 4][sharding={sharding}] = dot [
                     dimensions=(lhs_contracting=[1], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
                     accumulation_type=f32,
-                    output_sharding={sharding},
                     cotangent_type=bf16,
+                    output_sharding={sharding},
                 ] %0 %1
                 in (%2)
             "}
@@ -4204,8 +4205,8 @@ mod tests {
 
     #[test]
     fn test_dot_operation_serialization() {
-        // Default `DotOperation` encodes null `accumulation_type` and `output_sharding`, and requires `precision` on
-        // decode.
+        // A default `DotOperation` omits `cotangent_type` but encodes `accumulation_type` and `output_sharding`
+        // as null. Decoding requires `precision`.
         let matmul = DotOperation::matmul();
         let encoded_matmul = serde_json::to_value(&matmul).unwrap();
         assert_eq!(
