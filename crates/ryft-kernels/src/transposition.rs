@@ -7,8 +7,8 @@ use ryft_core::macros::check_count;
 use ryft_core::{
     AddOperation, Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType,
     Context, DifferentiableType, Dimension, EagerContext, InterpretableOperation, PartialEvaluationOutput, Placeholder,
-    ProgramBuilder, ProgramError, ReduceOperation, ReductionKind, ResidualInputSource, ShardingDimension, Type, Typed,
-    TypedProgram, Value, ValueProjection, ZeroOperation,
+    Program, ProgramBuilder, ProgramError, ReduceOperation, ReductionKind, ResidualInputSource, ShardingDimension,
+    Type, Typed, TypedProgram, Value, ValueProjection, ZeroOperation,
 };
 
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
@@ -248,6 +248,19 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
 
             let known = partition.known_program();
             let linear = partition.residual_program();
+
+            // Core has no transpose for a loop and recommends an iteration bound, which has no effect in a kernel.
+            // The linear part can still contain loops whose results it does not use.
+            let used = linear.clone().into_simplified().and_then(Program::into_pruned).map_err(KernelError::from)?;
+            let mut instructions = used.entry_region_ref().instructions_in_closure();
+            if instructions.any(|(_, instruction)| matches!(instruction.operation(), ArrayIrOperation::While(_))) {
+                return Err(KernelTransformError::Unsupported {
+                    message: "a kernel cannot be transposed if the state of a loop depends on a selected input, so \
+                              use a `for` loop with a fixed number of iterations and `#[unroll]`"
+                        .to_owned(),
+                });
+            }
+
             let residual_indices = linear_windows
                 .iter()
                 .map(|&input| {
@@ -540,6 +553,7 @@ mod tests {
     use ryft_macros::kernel;
 
     use crate::authoring::KernelCallContext;
+    use crate::differentiation::tests::integer_matrix;
     use crate::grids::GridExecution::{Parallel, Sequential};
     use crate::initialization::DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
 
@@ -590,12 +604,6 @@ mod tests {
 
         let [x, w] = [vec![2, 3], vec![count]].map(|shape| ArrayType::new_static(DataType::F32, shape));
         diagonal::definition(&x, &w)
-    }
-
-    /// Returns a matrix of small integers that differ along both axes.
-    fn integer_matrix(shape: [usize; 2], seed: usize) -> Array {
-        let values = (0..shape[0] * shape[1]).map(|index| ((index * 7 + seed) % 11) as f32 - 5.).collect::<Vec<_>>();
-        Array::vector(values).unwrap().reshape(shape).unwrap()
     }
 
     /// Returns the cotangent of the given input of a kernel that is linear in it. For each element of the input, this
@@ -744,9 +752,9 @@ mod tests {
                         body={{
                             {signature}
                             let %6:f32[1, 1] = reference_read %1
-                                %7:f32[1] = reshape [shape=[1]] %6
-                                %8:f32[1] = reference_read %0
-                                %9:f32[1] = mul %8 %7
+                                %7:f32[1] = reference_read %0
+                                %8:f32[1] = reshape [shape=[1]] %6
+                                %9:f32[1] = mul %7 %8
                                 %10:f32[1] = reference_read [transforms=[index(axis=0, index=0)]] %2
                                 %11:f32[1] = add %10 %9
                                 () = reference_write [transforms=[index(axis=0, index=0)]] %2 %11
@@ -962,10 +970,10 @@ mod tests {
             transpose.definitions()[0].body().to_string(),
             formatdoc! {"
                 {signature}
-                let %5:f32[1] = reference_read %0
-                    %6:f32[1, 1] = reshape [shape=[1, 1]] %5
-                    %7:f32[1, 1] = reference_read %1
-                    %8:f32[1, 1] = mul %6 %7
+                let %5:f32[1, 1] = reference_read %1
+                    %6:f32[1] = reference_read %0
+                    %7:f32[1, 1] = reshape [shape=[1, 1]] %6
+                    %8:f32[1, 1] = mul %7 %5
                     %9:f32[1, 1] = reference_read %2
                     %10:f32[1, 1] = add %9 %8
                     () = reference_write %2 %10
@@ -1384,15 +1392,15 @@ mod tests {
             transpose.definitions()[0].body().to_string(),
             formatdoc! {"
                 {signature}
-                let %5:i32[1] = reference_read %1
-                    %6:i32[] = reshape [shape=[]] %5
-                    %7:f32[1, 2] = reference_read %2
-                    %8:f32[2] = reshape [shape=[2]] %7
+                let %5:f32[1, 2] = reference_read %2
+                    %6:i32[1] = reference_read %1
+                    %7:i32[] = reshape [shape=[]] %6
+                    %8:f32[2] = reshape [shape=[2]] %5
                     %9:f32[1, 2] = reshape [shape=[1, 2]] %8
                     %10:f32[3, 2] = zero [type=f32[3, 2]]
                     () = reference_write [transforms=[index(axis=0, index=0)]] %3 %10
                     %11:f32[2] = reshape [shape=[2]] %9
-                    () = reference_write [transforms=[index(axis=0, index=0), index(axis=0, index=dynamic)]] %3 %11 %6
+                    () = reference_write [transforms=[index(axis=0, index=0), index(axis=0, index=dynamic)]] %3 %11 %7
                 in ()"},
         );
         assert_eq!(

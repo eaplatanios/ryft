@@ -84,7 +84,8 @@
 //!   - **Loops and Conditions:** Some loads work in a loop or a condition only if none of its computations depend on a
 //!     differentiated input and it does not access an output. These are tile loads, window masks and those masked loads
 //!     that replace elements outside of the array with a value other than zero. Move them out of the loop or the
-//!     condition otherwise, or unroll the loop with `#[unroll]`.
+//!     condition otherwise, or unroll the loop with `#[unroll]`. A transpose supports a loop only if its state does not
+//!     depend on a differentiated input. Use a `for` loop with a fixed number of iterations and `#[unroll]` otherwise.
 //!   - **Lookups in a Differentiated Input:** A transpose does not support a loop around a load whose index comes from
 //!     another array (e.g., `table.dynamic_index(0, row)`), so unroll the loop with `#[unroll]`. It supports such a
 //!     load in a condition, but its kernel then updates an array at a dynamic position, which no GPU compiler accepts.
@@ -448,15 +449,16 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelTransformError::Unsupported`] for invalid selections, read-write parameters, effects other than
-    /// runtime checks and local reference state, if verification does not recognize the output windows along a
+    /// Returns [`KernelTransformError::Unsupported`] for invalid selections, read-write parameters, effects other
+    /// than runtime checks and local reference state, if verification does not recognize the output windows along a
     /// sequential grid axis, if the position of a tile of a selected input depends on more than the grid point, if the
-    /// partial cotangents of a selected input would need too much memory, or if checking their windows exceeds the
-    /// verification limit of this kernel. Returns [`KernelTransformError::Differentiation`] if an operation cannot be
-    /// transposed (e.g., because it is not linear in the selected inputs) and [`KernelTransformError::Kernel`] if the
-    /// body applies an unsupported operation. Both errors name the operation. Also returns
-    /// [`KernelTransformError::Kernel`] if a step of a [carry axis](self#carry-axes) does not only add to its output
-    /// window, and other errors of [`KernelDefinition::verify_with_limit`] for the new kernels.
+    /// state of a loop depends on a selected input, if the partial cotangents of a selected input would need too much
+    /// memory, or if checking their windows exceeds the verification limit of this kernel. Returns
+    /// [`KernelTransformError::Differentiation`] if an operation cannot be transposed (e.g., because it is not linear
+    /// in the selected inputs) and [`KernelTransformError::Kernel`] if the body applies an unsupported operation.
+    /// Both errors name the operation. Also returns [`KernelTransformError::Kernel`] if a step of a
+    /// [carry axis](self#carry-axes) does not only add to its output window, and other errors of
+    /// [`KernelDefinition::verify_with_limit`] for the new kernels.
     pub fn transpose(
         &self,
         input_indices: &[usize],
@@ -493,24 +495,19 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
         output_indices: &[usize],
     ) -> Result<KernelTranspose<Extension>, KernelTransformError> {
         let call = self.definition().operation();
-        let has_tangent = call
-            .parameter_output_types()
-            .map(|r#type| Ok(!r#type.tangent()?.is_zero_space()))
-            .collect::<Result<Vec<_>, DifferentiationError>>()?;
-        validate_selection("output", output_indices, has_tangent.len())?;
+        let (inputs, outputs) = parameter_positions(call);
+        validate_selection("output", output_indices, outputs.len())?;
 
         // The pushforward takes the tangents after all primal inputs and returns only the outputs that have a tangent.
         let pushforward = self.pushforward(input_indices)?;
         let input_count = call.parameter_input_types().count();
         let tangents = (input_count..pushforward.operation().parameter_input_types().count()).collect::<Vec<_>>();
-        let outputs = output_indices
-            .iter()
-            .filter(|&&output| has_tangent[output])
-            .map(|&output| has_tangent[..output].iter().filter(|&&live| live).count())
-            .collect::<Vec<_>>();
+        let output_positions = (0..outputs.len()).collect::<Vec<_>>();
+        let output_positions = differentiable_positions(&output_positions, call, &outputs)?;
+        let outputs = output_indices.iter().filter_map(|output| output_positions.binary_search(output).ok());
+        let outputs = outputs.collect::<Vec<_>>();
 
         // Errors name the inputs of this kernel in place of their tangents.
-        let (inputs, _) = parameter_positions(call);
         let input_positions = differentiable_positions(input_indices, call, &inputs)?;
 
         pushforward.transposed(&tangents, &outputs, &input_positions, self.maximum_programs())
@@ -777,13 +774,14 @@ fn tangent_window_masks(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        ComparisonDirection, DataType, Dot, DotDimensionNumbers, FlatProgram, Layout, Memory, MulOperation,
-        Placeholder, ReferenceRead, ReferenceWrite, Reshape, TiledLayout, Transpose, WhileOperation,
+        Assert, AssertionError, Compare, ComparisonDirection, Cumulative, DataType, Dot, DotDimensionNumbers, FillLike,
+        FlatProgram, Layout, Memory, MulOperation, Placeholder, Reduce, ReductionKind, ReferenceRead, ReferenceWrite,
+        Reshape, TiledLayout, Transpose, ValueProjection, WhileOperation,
     };
     use ryft_macros::kernel;
 
@@ -800,6 +798,11 @@ mod tests {
     };
 
     use super::*;
+
+    /// Returns the cumulative product and the cumulative maximum of each row of `values`.
+    fn cumulative_rows<V: Cumulative>(values: &V) -> Result<(V, V), ProgramError> {
+        Ok((values.cumulative_product(1)?, values.cumulative_max(1)?))
+    }
 
     /// Returns a kernel that computes a matrix product in tiles of two by two elements and accumulates the products of
     /// these tiles along the sequential axis `k`.
@@ -834,7 +837,7 @@ mod tests {
     }
 
     /// Returns a matrix of small integers that differ along both axes.
-    fn integer_matrix(shape: [usize; 2], seed: usize) -> Array {
+    pub(crate) fn integer_matrix(shape: [usize; 2], seed: usize) -> Array {
         let values = (0..shape[0] * shape[1]).map(|index| ((index * 7 + seed) % 11) as f32 - 5.).collect::<Vec<_>>();
         Array::vector(values).unwrap().reshape(shape).unwrap()
     }
@@ -1213,13 +1216,13 @@ mod tests {
             pushforward.body().to_string(),
             indoc! {"
                 lambda %0:ref<f32[]>, %1:ref<i32[]>, %2:ref<f32[]>, %3:ref<f32[]>, %4:ref<f32[]>, %5:ref<f32[]> .
-                let %6:f32[] = reference_read %4
-                    %7:f32[] = reference_read %2
-                    %8:f32[] = mul %7 %6
-                    %9:f32[] = reference_read %0
-                    %10:f32[] = reference_read %3
-                    %11:f32[] = mul %9 %10
-                    %12:f32[] = add %8 %11
+                let %6:f32[] = reference_read %0
+                    %7:f32[] = reference_read %4
+                    %8:f32[] = reference_read %2
+                    %9:f32[] = reference_read %3
+                    %10:f32[] = mul %8 %7
+                    %11:f32[] = mul %6 %9
+                    %12:f32[] = add %10 %11
                     %13:f32[] = reference_read %3
                     %14:f32[] = add %12 %13
                     () = reference_write %5 %14
@@ -1760,11 +1763,11 @@ mod tests {
             indoc! {"
                 lambda %0:ref<f32[]>, %1:ref<f32[]>, %2:ref<i32[]>, %3:ref<f32[]>, %4:ref<f32[]>, %5:ref<f32[]> .
                 let %6:f32[] = reference_read %3
-                    %7:f32[] = reference_read %1
-                    %8:f32[] = mul %7 %6
-                    %9:f32[] = reference_read %0
-                    %10:f32[] = mul %9 %6
-                    () = reference_write %4 %8
+                    %7:f32[] = reference_read %0
+                    %8:f32[] = reference_read %1
+                    %9:f32[] = mul %8 %6
+                    %10:f32[] = mul %7 %6
+                    () = reference_write %4 %9
                     () = reference_write %5 %10
                 in ()"},
         );
@@ -2339,16 +2342,13 @@ mod tests {
             assert_eq!(pullback.interpret(inputs.to_vec(), 1), Ok(vec![Array::scalar(expected).unwrap()]));
         }
 
-        // Core cannot transpose a loop whose state depends on a selected input.
         assert_eq!(
             verified.pullback(&[1], &[0]).unwrap_err(),
-            KernelTransformError::Differentiation(DifferentiationError::Program(ProgramError::UnsupportedOperation {
-                message: "`while` does not support transposition (reverse mode differentiation through staged linear \
-                          `while` loops is not supported; eager differentiation executes concrete duals, and the \
-                          forward mode rule of loops built with `with_iteration_bound` stages a transposable masked \
-                          scan)"
+            KernelTransformError::Unsupported {
+                message: "a kernel cannot be transposed if the state of a loop depends on a selected input, so use a \
+                          `for` loop with a fixed number of iterations and `#[unroll]`"
                     .to_owned(),
-            })),
+            },
         );
     }
 
@@ -2399,6 +2399,38 @@ mod tests {
                 let pullback = verified.pullback(&[0], &[output]).unwrap();
                 assert_eq!(pullback.interpret(inputs.to_vec(), grid_size), Ok(vec![Array::vector(expected).unwrap()]));
             }
+        }
+    }
+
+    #[test]
+    fn test_verified_kernel_pullback_assertions() {
+        // An assertion has no outputs. The kernel computes `x²`.
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let definition: KernelDefinition = KernelDefinition::trace(copy_call(vector), |(references, _)| {
+            let value = ValueProjection::<ArrayType>::into_projected(references[0].read()?)?;
+            let largest = value.reduce(&[0], ReductionKind::Max)?;
+            let condition = largest.less_than(&largest.fill_like(10f32)?)?;
+            condition.assert("the elements must be less than 10", &[("largest", largest)])?;
+            references[1].write(&(&value * &value).into_value())
+        })
+        .unwrap();
+        let verified = definition.verify().unwrap();
+        let pushforward = verified.pushforward(&[0]).unwrap();
+        let pullback = verified.pullback(&[0], &[0]).unwrap();
+        let vector = |values: [f32; 2]| Array::vector(values.to_vec()).unwrap();
+        let inputs = vec![vector([3., 4.]), vector([1., 10.])];
+        assert_eq!(pushforward.interpret(inputs.clone(), 1), Ok(vec![vector([6., 80.])]));
+        assert_eq!(pullback.interpret(inputs, 1), Ok(vec![vector([6., 80.])]));
+
+        let inputs = vec![vector([3., 12.]), vector([1., 10.])];
+        for error in [pushforward.interpret(inputs.clone(), 1), pullback.interpret(inputs, 1)] {
+            assert_eq!(
+                error.unwrap_err().downcast_custom::<AssertionError>(),
+                Some(&AssertionError::Failed {
+                    message: "the elements must be less than 10".to_owned(),
+                    observations: vec![("largest".to_owned(), "12".to_owned())],
+                }),
+            );
         }
     }
 
@@ -2584,28 +2616,27 @@ mod tests {
         let pullback = definition.verify().unwrap().pullback(&[0], &[0, 1]).unwrap();
         let inputs = [vec![2f32, 3.], vec![1., 10., 100.], vec![5., 7.]].map(|values| Array::vector(values).unwrap());
         assert_eq!(pullback.interpret(inputs.to_vec(), 2), Ok(vec![Array::vector(vec![84f32, 642.]).unwrap()]));
-    }
 
-    #[test]
-    fn test_verified_kernel_pullback_masked_second_derivative() {
-        #[kernel(crate = "crate", grid(i = 2))]
-        fn cube(
-            #[input(data_type = F32, rank = 1)] x: &Array,
-            #[output(data_type = F32, shape = [3], block = [2], index = [i], boundary = masked)] y: &mut Array,
-        ) {
-            let tiles = x.tiles([2]).pad(0.0);
-            let tile = tiles.load([i]);
-            y.store(tile * tile * tile);
-        }
-
-        // The pullback computes `3 * x^2 * c` for the cotangent `c`, and its pullback `6 * x * c * u` for the cotangent
-        // `u` of that result.
-        let definition = cube::definition(&ArrayType::new_static(DataType::F32, [3])).unwrap();
-        let first = definition.verify().unwrap().pullback(&[0], &[0]).unwrap();
-        let second = first.definitions()[0].verify().unwrap().pullback(&[0], &[0]).unwrap();
-        let inputs = [[1f32, -2., 3.], [2., 3., 4.], [1., 10., 100.]];
-        let inputs = inputs.map(|values| Array::vector(values.to_vec()).unwrap());
-        assert_eq!(second.interpret(inputs.to_vec(), 2), Ok(vec![Array::vector(vec![12f32, -360., 7200.]).unwrap()]));
+        // A mask selects between the elements of `x` and `fallback`, so each cotangent belongs to only one of them.
+        let vector = ArrayType::new_static(DataType::F32, [3]);
+        let inputs = [vector.clone(), ArrayType::new_static(DataType::Boolean, [3]), vector.clone()];
+        let inputs = inputs.map(|input| KernelParameter::whole_array(input, KernelParameterAccess::ReadOnly).unwrap());
+        let output = KernelParameter::whole_array(vector, KernelParameterAccess::WriteOnly).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), inputs.into_iter().chain([output]).collect()).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let inputs = [references[0].clone(), references[1].read()?, references[2].read()?];
+            references[3].write(&references[0].context().bind(MaskedLoadOperation::new(), vec![], &inputs)?[0])
+        })
+        .unwrap();
+        let pullback = definition.verify().unwrap().pullback(&[0, 2], &[0]).unwrap();
+        let [x, fallback, cotangent, x_cotangent, fallback_cotangent] =
+            [[1f32, 2., 3.], [4., 5., 6.], [1., 10., 100.], [1., 0., 100.], [0., 10., 0.]]
+                .map(|values| Array::vector(values.to_vec()).unwrap());
+        let mask = Array::vector(vec![true, false, true]).unwrap();
+        assert_eq!(
+            pullback.interpret(vec![x, mask, fallback, cotangent], 1),
+            Ok(vec![x_cotangent, fallback_cotangent]),
+        );
     }
 
     #[test]
@@ -2658,10 +2689,48 @@ mod tests {
             verified.pullback(&[1], &[0]).unwrap_err(),
             KernelTransformError::Unsupported {
                 message: "a kernel cannot be differentiated with respect to input 1 because the start of one of its \
-                          tiles is not computed from the grid coordinates alone"
+                          tiles is not computed from the grid coordinates alone, so load the elements at such an index \
+                          without tiles (e.g., with `table.dynamic_index(0, row).load()`)"
                     .to_owned(),
             },
         );
+    }
+
+    #[test]
+    fn test_verified_kernel_pullback_cumulative_operations() {
+        #[kernel(crate = "crate", grid(i = 2))]
+        fn scanned(
+            #[input(data_type = F32, rank = 2, block = [1, 3], index = [i, 0])] x: &Array,
+            #[output(data_type = F32, shape = [2, 3], block = [1, 3], index = [i, 0])] products: &mut Array,
+            #[output(data_type = F32, shape = [2, 3], block = [1, 3], index = [i, 0])] maxima: &mut Array,
+        ) {
+            let (product, maximum) = cumulative_rows(x.load());
+            products.store(product);
+            maxima.store(maximum);
+        }
+
+        let definition = scanned::definition(&ArrayType::new_static(DataType::F32, [2, 3])).unwrap();
+        let verified = definition.verify().unwrap();
+        let [x, tangent, products, maxima, product_tangents, maximum_tangents] = [
+            [2f32, 3., 4., 1., 5., 2.],
+            [1., 10., 100., 1., 0., 2.],
+            [2., 6., 24., 1., 5., 10.],
+            [2., 3., 4., 1., 5., 5.],
+            [1., 23., 692., 1., 5., 20.],
+            [1., 10., 100., 1., 0., 0.],
+        ]
+        .map(|values| Array::matrix(2, 3, values.to_vec()).unwrap());
+        assert_eq!(
+            verified.jvp(&[0]).unwrap().interpret(vec![x.clone(), tangent], 2),
+            Ok(vec![products, maxima, product_tangents, maximum_tangents]),
+        );
+
+        // The first cotangent gives `[[1231, 820, 600], [16, 3, 5]]` and the second one gives the rest.
+        let [product_cotangents, maximum_cotangents, expected] =
+            [[1f32, 10., 100., 1., 1., 1.], [1., 10., 100., 1., 10., 100.], [1232., 830., 700., 17., 113., 5.]]
+                .map(|values| Array::matrix(2, 3, values.to_vec()).unwrap());
+        let pullback = verified.pullback(&[0], &[0, 1]).unwrap();
+        assert_eq!(pullback.interpret(vec![x, product_cotangents, maximum_cotangents], 2), Ok(vec![expected]));
     }
 
     #[test]

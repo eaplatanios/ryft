@@ -71,14 +71,13 @@ use ryft_core::programs::serialization::{
 use ryft_core::{
     Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArraySliceAxis,
     ArrayType, Atom, Context, DataType, Dimension, DimensionBounds, DimensionError, DimensionFromScalar,
-    DimensionFromScalarOperation, DimensionType, DimensionValue, DimensionVariable, EagerContext, EffectClass,
-    EffectClasses, Effects, EffectsSummary, FlatProgram, InputRegionProvenance, Instruction, InstructionId,
-    LogicalMesh, MAX_DIMENSION_EXTENT, Operation, OperationFormatter, PadOperation, PartialEvaluationContext,
-    PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation, Placeholder, ProgramBuilder,
-    ProgramError, ProgramKey, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation, ReferenceType,
-    RegionDataFlow, RegionInterface, RegionRef, RegionSlot, SemanticKeyEncoder, SerializedArrayType,
-    SerializedDimension, ShardableType, Sharding, Tracer, TracingContext, Type, TypeError, TypeIdentityRenaming, Typed,
-    TypedProgram,
+    DimensionFromScalarOperation, DimensionType, DimensionVariable, EagerContext, EffectClass, EffectClasses, Effects,
+    EffectsSummary, FlatProgram, InputRegionProvenance, Instruction, InstructionId, LogicalMesh, MAX_DIMENSION_EXTENT,
+    Operation, OperationFormatter, PadOperation, PartialEvaluationContext, PartialEvaluationDriver,
+    PartialEvaluationValue, PartiallyEvaluatableOperation, Placeholder, ProgramBuilder, ProgramError, ProgramKey,
+    ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation, ReferenceType, RegionDataFlow,
+    RegionInterface, RegionRef, RegionSlot, SemanticKeyEncoder, SerializedArrayType, SerializedDimension,
+    ShardableType, Sharding, Tracer, TracingContext, Type, TypeError, TypeIdentityRenaming, Typed, TypedProgram,
 };
 
 use crate::authoring::{MAXIMUM_UNROLLED_ITERATIONS, with_kernel_unroll_budget};
@@ -281,19 +280,7 @@ impl KernelParameter {
         let dimensions = r#type
             .static_dimensions()
             .ok_or_else(|| TypeError::invalid("whole array kernel parameters require a static shape"))?;
-        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-
-        // All axes share one zero start. A scalar has no axes and needs no constant.
-        let outputs = if dimensions.is_empty() {
-            vec![]
-        } else {
-            let zero = DimensionValue::constant(0).map_err(ProgramError::from)?;
-            vec![builder.add_constant(ArrayIrValue::Dimension(zero)); dimensions.len()]
-        };
-
-        let program = builder.build(outputs, vec![], vec![Placeholder; dimensions.len()])?;
-
-        Self::new(r#type, access, BlockMapping::new(program, dimensions, BoundaryPolicy::InBounds)?)
+        Self::new(r#type, access, BlockMapping::whole_array(&[], dimensions)?)
     }
 
     /// Returns a parameter with `type` as its full array type and the same access and window mapping, recomputing its
@@ -1933,11 +1920,11 @@ mod tests {
     use ryft_core::{
         Add, AddOperation, AssertOperation, AssertionError, AtomId, AxisError, Condition, ConditionOperation,
         DIMENSION_DIV_OPERATION_NAME, DIMENSION_FROM_SCALAR_OPERATION_NAME, DimensionAddOperation, DimensionOperation,
-        Layout, Memory, MeshAxis, MeshAxisType, PartialEvaluationOutput, PartialTracer, PartialValue, PrintOperation,
-        REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, ReferenceFreezeOperation, ReferenceRead,
-        ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation, RegionId, SHARD_MAP_OPERATION_NAME,
-        SerializedDimensionVariable, Shape, ShardMapBoundary, ShardMapOperation, ShardingDimension, ShardingError,
-        StagingContext, StridedLayout, TiledLayout, ZeroOperation,
+        DimensionValue, Layout, Memory, MeshAxis, MeshAxisType, PartialEvaluationOutput, PartialTracer, PartialValue,
+        PrintOperation, REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, ReferenceFreezeOperation,
+        ReferenceRead, ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation, RegionId,
+        SHARD_MAP_OPERATION_NAME, SerializedDimensionVariable, Shape, ShardMapBoundary, ShardMapOperation,
+        ShardingDimension, ShardingError, StagingContext, StridedLayout, TiledLayout, ZeroOperation,
     };
 
     use crate::authoring::{KernelContextExtension, MappingExpression, ParameterWindow};

@@ -397,7 +397,10 @@ fn test_kernel_tile_pipeline_transforms() {
     assert_eq!(
         program.jvp().unwrap_err(),
         DifferentiationError::from(ProgramError::UnsupportedOperation {
-            message: format!("kernel differentiation does not support `{SCRATCH_OPERATION_NAME}`"),
+            message: format!(
+                "kernel pushforwards and transposes do not support `{SCRATCH_OPERATION_NAME}` (use an explicit kernel \
+                 derivative or a pure fallback instead)",
+            ),
         }),
     );
 }

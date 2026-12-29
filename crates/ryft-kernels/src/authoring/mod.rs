@@ -728,14 +728,8 @@ impl KernelCallOperation {
                             ))
                         })?;
 
-                        let starts = if dimensions.is_empty() {
-                            vec![]
-                        } else {
-                            let zero = DimensionValue::constant(0).map_err(ProgramError::from)?;
-                            vec![builder.add_constant(ArrayIrValue::Dimension(zero)); dimensions.len()]
-                        };
-
-                        (dimensions, BoundaryPolicy::InBounds, starts)
+                        let mapping = BlockMapping::whole_array(&input_types, dimensions)?;
+                        return KernelParameter::new(r#type, access, mapping);
                     }
                     ParameterWindow::BlockIndices { block_shape, boundary, indices } => {
                         let starts = indices

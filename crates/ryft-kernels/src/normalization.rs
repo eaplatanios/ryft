@@ -26,12 +26,10 @@
 //! steps stored. A normalized kernel starts every step from zeros instead, after checking that all steps but the first
 //! one only add to the window.
 //!
-//! Building a kernel from a program over values evaluates the program and stores its results. Each window or tile is
-//! loaded right before its first use, so that a kernel with many tiles does not hold all of them at once.
-//!
-//! A transposed program extends the cotangent of each slice of a window with zeros to the whole window and adds up
-//! these arrays. The kernel stores each of them to its slice instead, so the work does not grow with the number of
-//! slices times the size of the window. For example, this is what it does for two slices of `x[0..4]`:
+//! Building a kernel from a program over values evaluates the program and stores its results. A transposed program
+//! extends the cotangent of each slice of a window with zeros to the whole window and adds up these arrays. The kernel
+//! stores each of them to its slice instead, so the work does not grow with the number of slices times the size of the
+//! window. For example, this is what it does for two slices of `x[0..4]`:
 //!
 //! ```text
 //!     program over values                        kernel
@@ -39,6 +37,11 @@
 //!     second = zeros(4) with [2..4] = b    ──▶   write b to cx[2..4]
 //!     cx     = first + second
 //! ```
+//!
+//! A kernel that stores several such blocks for an output stores each of them as soon as it is known. It also moves
+//! loads of windows and tiles next to their first use, so it does not hold all of them at once. Loads with a runtime
+//! check and loads inside conditions or loops stay in place. Any other kernel keeps the order of the program and stores
+//! its results at the end, which is faster for a few large blocks.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -173,15 +176,7 @@ impl<Extension: KernelExtension> NormalizedKernel<Extension> {
         let mapping = if windows.len() == 1 {
             window.mapping().clone()
         } else {
-            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-            self.call.coordinate_types().iter().for_each(|coordinate| {
-                builder.add_input(coordinate.clone().into());
-            });
-            let zero = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(0).unwrap()));
-            let shape = r#type.static_shape().unwrap().dimensions().to_vec();
-            let (input_count, rank) = (builder.input_ids().len(), shape.len());
-            let program = builder.build(vec![zero; rank], vec![Placeholder; input_count], vec![Placeholder; rank])?;
-            BlockMapping::new(program, shape, BoundaryPolicy::InBounds)?
+            BlockMapping::whole_array(self.call.coordinate_types(), r#type.static_dimensions().unwrap())?
         };
         let parameter = KernelParameter::new(r#type, KernelParameterAccess::ReadOnly, mapping)?;
         Ok(DerivedInput { windows, parameter })
@@ -418,7 +413,7 @@ impl<Extension: KernelExtension> NormalizedKernel<Extension> {
             for (output, destination, leading_axes, first_step, block) in &stores {
                 if block.position == position {
                     if block.needs_zeros {
-                        store_zeros(&mut builder, *destination, *first_step, leading_axes)?;
+                        store_zeros(&mut builder, output, *destination, *first_step, leading_axes)?;
                     }
                     store_block(&mut builder, output, *destination, block, &atoms)?;
                 }
@@ -461,11 +456,11 @@ impl<Extension: KernelExtension> NormalizedKernel<Extension> {
 
         let body = body.with_boundary(&(0..body_inputs.len()).collect::<Vec<_>>(), &[])?;
 
-        // Run each load of an input right before the first instruction that uses it, so that the kernel does not hold
-        // all loaded tiles at the same time. Whatever only loads use (e.g., indices and masks) moves along with them.
-        // This changes no value because the inputs are immutable. A load of an output is next to its use already, and
-        // everything else keeps its order.
-        let body = {
+        // If an output has several blocks, then run each load of an input right before the first instruction that
+        // uses it, so that the kernel does not hold all loaded tiles at the same time. Whatever only loads use (e.g.,
+        // indices and masks) moves along with them. This changes no value because the inputs are immutable. A load of
+        // an output is next to its use already, and everything else keeps its order.
+        let body = if stores.len() > outputs.len() {
             let entry = body.entry_region();
             let mut first_uses = vec![usize::MAX; entry.atoms().len()];
             let mut has_fixed_use = vec![false; entry.atoms().len()];
@@ -492,6 +487,8 @@ impl<Extension: KernelExtension> NormalizedKernel<Extension> {
             let instructions = instructions.into_iter().map(|(_, instruction)| instruction).collect();
             let (atoms, input_ids) = (entry.atoms().to_vec(), entry.input_ids().to_vec());
             with_entry_region(&body, Region::new(atoms, input_ids, vec![], instructions))?
+        } else {
+            body
         };
 
         with_masked_reads(&KernelDefinition::new(call, body)?)
@@ -842,7 +839,10 @@ fn load_window<Extension: KernelExtension>(
     for ((&axis, &extent), start) in axes.iter().zip(load.block_shape()).zip(&inputs[1..]) {
         block_shape[axis] = extent;
         starts[axis] = *atoms.get(start).ok_or_else(|| {
-            unsupported("the start of one of its tiles is not computed from the grid coordinates alone")
+            unsupported(
+                "the start of one of its tiles is not computed from the grid coordinates alone, so load the elements \
+                 at such an index without tiles (e.g., with `table.dynamic_index(0, row).load()`)",
+            )
         })?;
     }
 
@@ -1222,13 +1222,10 @@ fn output_blocks<Extension: KernelExtension>(
     has_contents: bool,
 ) -> Result<Vec<OutputBlock>, ProgramError> {
     let instructions = region.instructions();
-    let mut producers = BTreeMap::new();
+    let producers = region.region().instruction_by_output();
     let mut use_counts = vec![0; region.atoms().len()];
-    for (position, instruction) in instructions.iter().enumerate() {
-        producers.extend(instruction.outputs().iter().map(|&output| (output, position)));
-        instruction.inputs().iter().for_each(|input| use_counts[input.index()] += 1);
-    }
-
+    let inputs = instructions.iter().flat_map(|instruction| instruction.inputs());
+    inputs.for_each(|input| use_counts[input.index()] += 1);
     region.output_ids().iter().for_each(|output| use_counts[output.index()] += 1);
 
     let shape = |atom: AtomId| match &*region.atoms()[atom.index()].r#type() {
@@ -1242,7 +1239,7 @@ fn output_blocks<Extension: KernelExtension>(
     let mut sums = BTreeMap::new();
     for instruction in instructions {
         let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = instruction.operation() else { continue };
-        let (inputs, output) = (instruction.inputs(), instruction.outputs()[0]);
+        let (inputs, &[output]) = (instruction.inputs(), instruction.outputs()) else { continue };
         if matches!(operation, ArrayOperation::Zero(_)) {
             zeros.insert(output);
         }
@@ -1317,12 +1314,12 @@ fn output_blocks<Extension: KernelExtension>(
 
         let indices = path.bound_transforms().iter().flat_map(|transform| transform.bindings());
         let atoms = indices.map(|index| index.atom()).chain([value]);
-        let position = atoms.filter_map(|atom| producers.get(&atom)).max().map_or(0, |position| position + 1);
+        let position = atoms.filter_map(|atom| producers[atom.index()]).max().map_or(0, |position| position + 1);
         blocks.push(OutputBlock { value, path, position, needs_zeros: false, is_added: has_contents });
     }
 
-    // Kernels with a single block run faster if all computations are in front of the first store. With several blocks,
-    // it is faster to store each of them as soon as it is known.
+    // Kernels with a single block run faster if all loads and computations are in front of the first store. With
+    // several blocks, it is faster to store each of them as soon as it is known. The caller then also moves the loads.
     blocks.sort_by_key(|block| block.position);
     if let [block] = &mut blocks[..] {
         block.position = instructions.len();
@@ -1388,14 +1385,13 @@ fn store_block<Extension: KernelExtension>(
 /// then only the first step does this, and the later steps find the results of the steps before them there.
 fn store_zeros<Extension: KernelExtension>(
     builder: &mut KernelBuilder<Extension>,
+    parameter: &KernelParameter,
     reference: AtomId,
     step: Option<AtomId>,
     transforms: &[ArrayReferenceTransform],
 ) -> Result<(), ProgramError> {
-    let reference_type = builder.atoms()[reference.index()].r#type().into_owned();
-    let read = ReferenceReadOperation::<ArrayType, ArrayIrType, _>::new().with_transforms(transforms.to_vec());
-    let window_type = read.infer_output_types(std::slice::from_ref(&reference_type), &[])?.remove(0);
-    let zeros = ZeroOperation::new(<&ArrayType>::try_from(&window_type)?.clone());
+    let window = ArrayReferenceTransformPath::<ValueId>::from_transforms(transforms, &[])?;
+    let zeros = ZeroOperation::new(window.output_type(parameter.referent_type())?);
     let store = |builder: &mut KernelBuilder<Extension>, reference: AtomId| {
         let zeros = builder.add_instruction(ArrayOperation::Zero(zeros), vec![], vec![], None)?[0];
         let write = ReferenceWriteOperation::new().with_transforms(transforms.to_vec());
@@ -1404,12 +1400,12 @@ fn store_zeros<Extension: KernelExtension>(
     let Some(step) = step else { return store(builder, reference) };
 
     let mut first = KernelBuilder::new();
-    let window = first.add_input(reference_type.clone());
+    let window = first.add_input(parameter.body_type());
     store(&mut first, window)?;
     let first: ValueProgram<KernelOperation<Extension>> = first.build(vec![], vec![Placeholder], vec![])?;
 
     let mut skip = KernelBuilder::new();
-    skip.add_input(reference_type);
+    skip.add_input(parameter.body_type());
     let skip: ValueProgram<KernelOperation<Extension>> = skip.build(vec![], vec![Placeholder], vec![])?;
 
     let first_step = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(0)?));
@@ -1677,30 +1673,30 @@ mod tests {
             #[input(data_type = F32, rank = 1, block = [2], index = [i])] factors: &Array,
             #[input(data_type = F32, rank = 1, block = [2], index = [i], boundary = masked)] weights: &Array,
             #[input(data_type = I32, rank = 0)] index: &Array,
-            #[output(data_type = F32, shape = [4], block = [2], index = [i])] y: &mut Array,
-            #[output(data_type = F32, shape = [4], block = [2], index = [i])] z: &mut Array,
+            #[output(data_type = F32, shape = [2], block = [1], index = [i])] y: &mut Array,
+            #[output(data_type = F32, shape = [2], block = [1], index = [i])] z: &mut Array,
         ) {
             let position = index.load();
             let factor = factors.dynamic_index(0, position).load();
             let weight = weights.dynamic_index(0, position).load_or(1.0);
-            let mut value = x.load();
-            y.store(value * weight.broadcast([2], []));
+            y.store(x.slice([0..1]).load() * weight.reshape([1]));
+            let mut value = x.slice([1..2]).load();
             if i > 0 {
-                value = value * factor.broadcast([2], []);
+                value = value * factor.reshape([1]);
             }
             z.store(value);
         }
 
-        // Each load runs right before the first instruction that uses its result. The mask and the padding of a masked
-        // load move along with it, and a load for a condition remains in front of the condition. The two arrays share
-        // a dynamic index, which must be there for the earlier use.
+        // The cotangent of `x` has two blocks, so each load runs right before the first instruction that uses its
+        // result. The mask and the padding of a masked load move along with it, and a load for a condition remains in
+        // front of the condition. The two arrays share a dynamic index, which must be there for the earlier use.
         let [four, three] = [4, 3].map(|size| ArrayType::new_static(DataType::F32, [size]));
         let definition = scaled::definition(&four, &four, &three, &ArrayType::scalar(DataType::I32)).unwrap();
-        let pushforward = definition.verify().unwrap().pushforward(&[0]).unwrap();
-        let signature = "lambda %0:ref<f32[2]>, %1:ref<f32[2]>, %2:ref<f32[2]>, %3:ref<i32[]>, %4:ref<f32[2]>, \
-                         %5:ref<f32[2]>, %6:ref<f32[2]>, %7:dimension<program_0 ∈ [0, 2)> .";
+        let pullback = definition.verify().unwrap().pullback(&[0], &[0, 1]).unwrap();
+        let signature = "lambda %0:ref<f32[2]>, %1:ref<f32[2]>, %2:ref<f32[2]>, %3:ref<i32[]>, %4:ref<f32[1]>, \
+                         %5:ref<f32[1]>, %6:ref<f32[2]>, %7:dimension<program_0 ∈ [0, 2)> .";
         assert_eq!(
-            pushforward.body().to_string(),
+            pullback.definitions()[0].body().to_string(),
             formatdoc! {"
                 {signature}
                 let %8:i32[] = reference_read %3
@@ -1715,39 +1711,50 @@ mod tests {
                     %17:f32[1] = dynamic_slice [sizes=[1]] %15 %16
                     %18:f32[] = reshape [shape=[]] %17
                     %19:f32[] = select %9 %18 %11
-                    %20:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %19
-                    %21:f32[2] = reference_read %4
-                    %22:f32[2] = mul %20 %21
-                    %23:dimension<0> = const 0
-                    %24:bool[] = compare [direction=GreaterThan] %7 %23
-                    %25:f32[] = reference_read [transforms=[index(axis=0, index=dynamic)]] %1 %16
-                    %26:f32[2] = condition %24 %25 %21 [
+                    %20:f32[1] = reshape [shape=[1]] %19
+                    %21:dimension<0> = const 0
+                    %22:bool[] = compare [direction=GreaterThan] %7 %21
+                    %23:f32[] = reference_read [transforms=[index(axis=0, index=dynamic)]] %1 %16
+                    %24:f32[1] = condition %22 %23 [
                         true={{
-                            lambda %0:f32[], %1:f32[2] .
-                            let %2:f32[2] = broadcast [output_type=f32[2], output_axes=[]] %0
-                                %3:f32[2] = mul %2 %1
-                            in (%3)
+                            lambda %0:f32[] .
+                            let %1:f32[1] = reshape [shape=[1]] %0
+                            in (%1)
                         }},
                         false={{
-                            lambda %0:f32[], %1:f32[2] .
+                            lambda %0:f32[] .
+                            let %1:f32[1] = zero [type=f32[1]]
                             in (%1)
                         }},
                     ]
-                    () = reference_write %5 %22
-                    () = reference_write %6 %26
+                    %25:f32[1] = reference_read %5
+                    %26:f32[1] = condition %22 %25 %24 [
+                        true={{
+                            lambda %0:f32[1], %1:f32[1] .
+                            let %2:f32[1] = mul %1 %0
+                            in (%2)
+                        }},
+                        false={{
+                            lambda %0:f32[1], %1:f32[1] .
+                            in (%0)
+                        }},
+                    ]
+                    () = reference_write [transforms=[slice(axes=[1:2])]] %6 %26
+                    %27:f32[1] = reference_read %4
+                    %28:f32[1] = mul %20 %27
+                    () = reference_write [transforms=[slice(axes=[0:1])]] %6 %28
                 in ()"},
         );
-        let vector = |values: [f32; 4]| Array::vector(values.to_vec()).unwrap();
-        let weights = Array::vector(vec![2f32, 3., 4.]).unwrap();
+        let vector = |values: &[f32]| Array::vector(values.to_vec()).unwrap();
         let inputs = vec![
-            vector([0.; 4]),
-            vector([5., 6., 7., 8.]),
-            weights,
+            vector(&[0.; 4]),
+            vector(&[5., 6., 7., 8.]),
+            vector(&[2., 3., 4.]),
             Array::scalar(1i32).unwrap(),
-            vector([1., 2., 3., 4.]),
+            vector(&[1., 2.]),
+            vector(&[3., 4.]),
         ];
-        let expected = vec![vector([3., 6., 3., 4.]), vector([1., 2., 24., 32.])];
-        assert_eq!(pushforward.interpret(inputs, 2), Ok(expected));
+        assert_eq!(pullback.interpret(inputs, 2), Ok(vec![vector(&[3., 3., 2., 32.])]));
     }
 
     #[test]

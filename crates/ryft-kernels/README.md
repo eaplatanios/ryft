@@ -1047,10 +1047,11 @@ to host arrays or in an XLA context. The differentiated kernel can also accumula
 axis, such as a tiled matrix product, if the steps after the first one only add to the output. The
 [differentiation module][differentiation] explains how cotangents add up and lists the supported kernels.
 
-XLA forward mode applies this transform automatically when the body has supported portable operations, separate inputs
-and outputs and only local array effects. Specialize scalar prefetch values first. Supply a rule for an `inout`
-parameter, which aliases an input and an output. To override the derivative, wrap the call in a
-[projected composite][rules] or attach a rule or pure fallback with [`ryft::xla::KernelStagingContext`][xla-staging].
+Forward mode, linearization and reverse mode in XLA derive these kernels automatically. The guide has a
+[complete gradient and a table of the supported kernels][kernel-gradients]. Specialize scalar prefetch values first.
+Supply a rule for an `inout` parameter, which aliases an input and an output, and for operations that only one kernel
+compiler defines. To override the derivative, wrap the call in a [projected composite][rules] or attach a rule or pure
+fallback with [`ryft::xla::KernelStagingContext`][xla-staging].
 
 ## Loops and Pipelines
 
@@ -1406,6 +1407,7 @@ independent calculation after the launch completes.
 [inline]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#writing-an-inline-helper
 [inputs]: https://docs.rs/crate/ryft-kernels/latest/source/src/inputs.rs
 [interpretation]: https://docs.rs/crate/ryft-kernels/latest/source/src/interpretation.rs
+[kernel-gradients]: https://platanios.ai/ryft/kernels/using-kernels-in-programs.html#differentiating-a-kernel
 [kernel-rules]: https://docs.rs/crate/ryft/latest/source/examples/kernels/rules.rs
 [lib]: https://docs.rs/crate/ryft-kernels/latest/source/src/lib.rs
 [loop]:

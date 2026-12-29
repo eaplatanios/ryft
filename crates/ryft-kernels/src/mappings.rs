@@ -322,6 +322,31 @@ impl BlockMapping {
         Ok(Self { program, block_shape, boundary_policy })
     }
 
+    /// Returns a mapping that selects a whole array with the extents `shape` for every binding of its inputs,
+    /// which have the types `input_types`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlockMappingError::InvalidBlockExtent`] when an extent exceeds [`MAX_DIMENSION_EXTENT`].
+    pub(crate) fn whole_array(input_types: &[DimensionType], shape: Vec<usize>) -> Result<Self, BlockMappingError> {
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        for r#type in input_types {
+            builder.add_input(r#type.clone().into());
+        }
+
+        // All axes share one zero start. A scalar has no axes and needs no constant.
+        let rank = shape.len();
+        let starts = if rank == 0 {
+            vec![]
+        } else {
+            let zero = DimensionValue::constant(0).map_err(ProgramError::from)?;
+            vec![builder.add_constant(ArrayIrValue::Dimension(zero)); rank]
+        };
+
+        let program = builder.build(starts, vec![Placeholder; input_types.len()], vec![Placeholder; rank])?;
+        Self::new(program, shape, BoundaryPolicy::InBounds)
+    }
+
     /// Returns this mapping with `block_shape` as its logical block shape.
     ///
     /// # Errors
@@ -1822,6 +1847,26 @@ mod tests {
                     .to_owned(),
             ))),
         );
+    }
+
+    #[test]
+    fn test_block_mapping_whole_array() {
+        let types = [DimensionType::new("i", DimensionBounds::non_negative(Some(8)).unwrap())];
+        for (shape, program) in [
+            (
+                vec![4, 2],
+                indoc! {"
+                    lambda %0:dimension<i ∈ [0, 8)> .
+                    let %1:dimension<0> = const 0
+                    in (%1, %1)"},
+            ),
+            (vec![], "lambda %0:dimension<i ∈ [0, 8)> .\nin ()"),
+        ] {
+            let mapping = BlockMapping::whole_array(&types, shape.clone()).unwrap();
+            assert_eq!(mapping.program().to_string(), program);
+            assert_eq!(mapping.block_shape(), shape);
+            assert_eq!(mapping.boundary_policy(), BoundaryPolicy::InBounds);
+        }
     }
 
     #[test]
