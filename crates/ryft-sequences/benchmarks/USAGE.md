@@ -11,11 +11,13 @@ cargo bench --locked -p ryft-sequences --bench sequences --features benchmark-al
 
 ## Compare Response Parsers
 
-The commands above print one row per case. The Inkling 2 cases use one long multilingual answer, 2,000 tool calls or
-2,000 calls with nested JSON, escapes and a surrogate pair. Compare rows for the same input.
+The commands above print one row per case. The Inkling 2 cases use a long multilingual answer, a single tool call, 2,000
+repetitions of that call, one call with 128 numeric arguments and 2,000 calls with nested JSON, escapes and a surrogate
+pair. Compare rows for the same input.
 
 - `parse` parses the complete token sequence into a message.
-- `streamed` gives the parser one token at a time and releases each group of deltas as it arrives.
+- `streamed` processes one token at a time and releases each group of deltas as it arrives. Compare the `4 tokens` row
+  for the same text to see how much the number of pushes matters.
 - `collected` sends those deltas to a `MessageBuilder`. The suite checks the message against the complete parse before
   timing.
 
@@ -25,11 +27,16 @@ complete message at the end. Compare repeated time per KiB and peak bytes as the
 also returns the byte origins of the deltas and `captured` retains the original spelling of the argument object.
 The suite checks the alignment extent and the captured string before timing.
 
+The GLM 5.2 cases use `ResponseTextParser::process_with` to reuse the buffer of deltas across pushes. The last number in
+each label is the chunk size in bytes. Compare 1, 4 and 128 bytes per push for a single 4 KiB string, then compare 4 and
+128 numeric arguments at 4 bytes per push to measure the cost of repeated field delimiters. The second row for 128
+arguments uses 128 bytes per push. The suite checks that the deltas match those of a single push before timing.
+
 Each stream includes parser construction and the final flush with the chunk that completes the stop marker. Preparing
 tokens and splitting text into chunks happen outside the measurement. For Inkling, the cold trials use fresh renderers
-and the repeated trials share a renderer. The Gemma text parser needs no renderer or tokenizer, so both columns measure
-independent streams. The timing build reports median milliseconds per response. The allocation build includes the final
-result in the peak and counts its storage in `result_bytes`.
+and the repeated trials share a renderer. The Gemma and GLM text parsers need no renderer or tokenizer, so both columns
+measure independent streams. The timing build reports median milliseconds per response. The allocation build includes
+the final result in the peak and counts its storage in `result_bytes`.
 
 ## Select a Tokenizer Workload
 

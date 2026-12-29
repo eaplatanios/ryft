@@ -124,9 +124,8 @@ pub enum ResponseEnd {
     },
 }
 
-/// One field of a tool call or a step in reading an argument. The name can follow the arguments. A repeated argument
-/// object in a JSON envelope starts with [`Self::ResetArguments`] because only the final object contributes arguments
-/// to the call. Wait for a validated part before using its arguments.
+/// One field of a tool call or a step in reading an argument. The name can follow the arguments. Wait for a validated
+/// part before using its arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolCallDelta {
     /// Identifier supplied by the model, if any.
@@ -137,9 +136,6 @@ pub enum ToolCallDelta {
 
     /// Starts one named argument. Its value follows.
     Argument(String),
-
-    /// Starts a replacement argument object when the envelope repeats this field.
-    ResetArguments,
 
     /// Contributes to the current argument.
     Value(ValueDelta),
@@ -187,9 +183,7 @@ pub enum ValueDelta {
     ObjectEnd,
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Original argument text of one completed call. The order is the order of the calls in the response.
+/// Original argument text of one completed tool call. The order is the order of the calls in the response.
 /// Use [`ToolCall::from_json`] only with the JSON variant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArgumentSource {
@@ -210,20 +204,22 @@ pub enum ResponsePiece<'o> {
     Text(&'o str),
 }
 
-/// State machine that parses the responses of one model family.
-///
-/// Implement this trait to support another format. A [`ResponseParser`] or a [`ResponseTextParser`] supplies the pieces
-/// of the response, so that the state machine does not depend on whether its input is tokens or text.
+// TODO(eaplatanios): Review from here onwards.
+
+/// State machine that parses the responses of one model family. Implement this trait to support another format.
+/// A [`ResponseParser`] or a [`ResponseTextParser`] supplies the pieces of the response, so that the state machine
+/// does not depend on whether its input is tokens or text.
 ///
 /// This format ends a single text part at a caller-supplied delimiter.
 ///
-/// ```rust
-/// use std::ops::Range;
+/// # Example
 ///
-/// use ryft_sequences::{
-///     Message, MessageBuilder, RendererError, ResponseFormat, ResponsePartKind, ResponsePiece, ResponseTextParser,
-///     ResponseWriter, Role, StreamingProcessor,
-/// };
+/// ```rust
+/// # use std::ops::Range;
+/// # use ryft_sequences::{
+/// #     Message, MessageBuilder, RendererError, ResponseFormat, ResponsePartKind, ResponsePiece, ResponseTextParser,
+/// #     ResponseWriter, Role, StreamingProcessor,
+/// # };
 ///
 /// struct Answer<'a>([&'a str; 1]);
 ///
@@ -272,9 +268,9 @@ pub trait ResponseFormat: Send {
     /// several of them match, the first one wins. Everything else is text, except that a [`ResponseParser`] also treats
     /// every special token of the vocabulary as a marker.
     ///
-    /// Both parsers search ahead before passing a piece to the format. Only a marker can introduce new markers
-    /// on the token path. On the text path [`ResponseWriter::consume_prefix`] can also request a new search over
-    /// the remainder of a piece after the format changes state.
+    /// Both parsers search ahead before passing a piece to the format. Only a marker can introduce new markers on the
+    /// token path. On the text path [`ResponseWriter::consume_prefix`] can also request a new search over the remainder
+    /// of a piece after the format changes state.
     fn markers(&self) -> &[&str];
 
     /// Selects the grammar for the start of unconsumed text before [`ResponseTextParser`] scans for markers.
@@ -1447,7 +1443,6 @@ impl Call {
             ToolCallDelta::Id(id) if self.id.is_none() => self.id = Some(id),
             ToolCallDelta::Name(name) if self.name.is_none() => self.name = Some(name),
             ToolCallDelta::Argument(name) => *key = Some(name),
-            ToolCallDelta::ResetArguments => self.scope = Scope::default(),
             ToolCallDelta::Id(_) | ToolCallDelta::Name(_) | ToolCallDelta::Value(_) => return None,
         }
         Some(())

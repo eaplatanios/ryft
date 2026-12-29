@@ -23,9 +23,9 @@ use serde_json::{Value, json};
 
 use ryft_sequences::{
     AlignmentBuilder, Annotations, ArgumentSource, Bytes, ContentPart, Conversation, Gemma4ResponseFormat,
-    HuggingFaceTokenizer, Inkling2Renderer, JsonValue, Message, MessageBuilder, Projection, RenderedConversation,
-    Renderer, ResponseDelta, ResponseTextParser, ResponseTokens, Role, SpecialTokenDecoding, SpecialTokenEncoding,
-    StreamingProcessor, Tokenizer, Tokens, Tool, ToolCall, ToolCallDelta, ToolResult, ValueDelta,
+    Glm5_2ResponseFormat, HuggingFaceTokenizer, Inkling2Renderer, JsonValue, Message, MessageBuilder, Projection,
+    RenderedConversation, Renderer, ResponseDelta, ResponseTextParser, ResponseTokens, Role, SpecialTokenDecoding,
+    SpecialTokenEncoding, StreamingProcessor, Tokenizer, Tokens, Tool, ToolCall, ToolCallDelta, ToolResult, ValueDelta,
 };
 
 /// Special tokens that [`Inkling2Renderer`] needs.
@@ -80,7 +80,7 @@ fn measure<V, O>(name: &str, prepare: impl Fn() -> V, call: impl Fn(&V) -> O) {
         times.push(time(&value));
     }
 
-    println!("{name:<40} {:>9.3} ms {:>9.3} ms", cold.as_secs_f64() * 1e3, median(times).as_secs_f64() * 1e3);
+    println!("{name:<40} {:>11.6} ms {:>11.6} ms", cold.as_secs_f64() * 1e3, median(times).as_secs_f64() * 1e3);
 }
 
 /// Warms the tokenizer before measuring memory use for the repeated case.
@@ -210,19 +210,24 @@ fn conversations() -> Vec<(&'static str, Conversation)> {
     ]
 }
 
-/// Returns Inkling responses with one long part, many short parts and nested arguments with JSON escapes.
-fn responses() -> [(&'static str, String); 3] {
+/// Returns a long Inkling text response and tool calls with different numbers of parts and arguments.
+fn responses() -> [(&'static str, String); 5] {
     let call = r#"{"name":"get_forecast","args":{"city":"Paris","days":[1,2,3]}}"#;
     let nested = r#"{"name":"lookup","args":{"items":[{"city":"Z\u00fcrich","note":"a\n\uD83D\uDE00"},null]}}"#;
-    let calls = |payload| {
+    let arguments = (0..128).map(|index| format!(r#""x{index}":1"#)).collect::<Vec<_>>().join(",");
+    let many_arguments = format!(r#"{{"name":"echo","args":{{{arguments}}}}}"#);
+    let calls = |payload: &str, count| {
         let block = format!("<|message_model|><|content_invoke_tool_json|>{payload}<|end_message|>");
-        format!("{}<|content_model_end_sampling|>", block.repeat(2_000))
+        format!("{}<|content_model_end_sampling|>", block.repeat(count))
     };
+
     let text = MULTILINGUAL_TEXT.repeat(2_000);
     [
         ("text", format!("<|content_text|>{text}<|end_message|><|content_model_end_sampling|>")),
-        ("tool calls", calls(call)),
-        ("nested JSON", calls(nested)),
+        ("one tool call", calls(call, 1)),
+        ("tool calls", calls(call, 2_000)),
+        ("128 arguments", calls(&many_arguments, 1)),
+        ("nested JSON", calls(nested, 2_000)),
     ]
 }
 
@@ -287,6 +292,56 @@ fn measure_gemma() {
     }
 }
 
+/// Lets the GLM parser reuse its delta buffer across chunks. Only the final batch leaves the parser by value.
+fn stream_glm(chunks: &[&str], mut consume: impl FnMut(&[ResponseDelta])) -> Vec<ResponseDelta> {
+    let mut parser = ResponseTextParser::new(Glm5_2ResponseFormat::default());
+    let (last, chunks) = chunks.split_last().unwrap();
+    for chunk in chunks {
+        parser.process_with(chunk, &mut consume).unwrap();
+    }
+    parser.finish(last).unwrap()
+}
+
+/// Separates the cost of splitting a long value across pushes from the cost of processing many field delimiters.
+fn measure_glm() {
+    let text = "x".repeat(4_096);
+    let string = format!("<arg_key>text</arg_key><arg_value>{text}</arg_value>");
+    let fields = |count| {
+        (0..count)
+            .map(|index| format!("<arg_key>x{index}</arg_key><arg_value>1</arg_value>"))
+            .collect::<String>()
+    };
+
+    for (name, arguments, widths) in [
+        ("4 KiB", string, &[1, 4, 128][..]),
+        ("4 arguments", fields(4), &[4]),
+        ("128 arguments", fields(128), &[4, 128]),
+    ] {
+        let response = format!("<tool_call>echo{arguments}</tool_call><|endoftext|>");
+        let expected = ResponseTextParser::new(Glm5_2ResponseFormat::default()).finish(&response).unwrap();
+
+        for &width in widths {
+            let chunks =
+                response.as_bytes().chunks(width).map(|bytes| str::from_utf8(bytes).unwrap()).collect::<Vec<_>>();
+            let mut actual = Vec::new();
+            let last = stream_glm(&chunks, |deltas| actual.extend_from_slice(deltas));
+            actual.extend(last);
+            assert_eq!(actual, expected);
+
+            let name = format!("parse / GLM / {name} / {width} B");
+            measure(
+                &name,
+                || (),
+                |_| {
+                    stream_glm(&chunks, |deltas| {
+                        black_box(deltas);
+                    })
+                },
+            );
+        }
+    }
+}
+
 /// Returns the range of every single position in a sequence with `extent` positions.
 fn positions(extent: usize) -> impl Iterator<Item = Range<usize>> {
     (0..extent).map(|position| position..position + 1)
@@ -300,7 +355,7 @@ fn main() {
     }
 
     #[cfg(not(feature = "benchmark-allocations"))]
-    println!("{:<40} {:>12} {:>12}", "case", "cold", "repeated");
+    println!("{:<40} {:>14} {:>14}", "case", "cold", "repeated");
 
     let text = MULTILINGUAL_TEXT.repeat(2_000);
     measure("encode / multilingual", tokenizer, |tokenizer| {
@@ -338,18 +393,29 @@ fn main() {
     let prompt = RenderedConversation::default();
     for (name, response) in responses() {
         let tokens = tokenizer().encode(&response, SpecialTokenEncoding::Parse).unwrap();
-        let collect = |renderer: &Inkling2Renderer<_>| {
+        let collect = |renderer: &Inkling2Renderer<_>, width| {
             let parser = renderer.response_parser(&prompt).unwrap();
-            stream_response(parser.then(MessageBuilder::new()), tokens.chunks(1)).unwrap()
+            stream_response(parser.then(MessageBuilder::new()), tokens.chunks(width)).unwrap()
         };
-        assert_eq!(collect(&renderer()), renderer().parse(&tokens).unwrap());
+        let expected = renderer().parse(&tokens).unwrap();
+        assert_eq!(collect(&renderer(), 1), expected);
+
         measure(&format!("parse / {name}"), renderer, |renderer| renderer.parse(&tokens).unwrap());
         measure(&format!("parse / {name} / streamed"), renderer, |renderer| {
             stream_response(renderer.response_parser(&prompt).unwrap(), tokens.chunks(1))
         });
-        measure(&format!("parse / {name} / collected"), renderer, collect);
+        measure(&format!("parse / {name} / collected"), renderer, |renderer| collect(renderer, 1));
+
+        if name == "text" {
+            assert_eq!(collect(&renderer(), 4), expected);
+            measure("parse / text / streamed / 4 tokens", renderer, |renderer| {
+                stream_response(renderer.response_parser(&prompt).unwrap(), tokens.chunks(4))
+            });
+        }
     }
+
     measure_gemma();
+    measure_glm();
 
     // Build an alignment with the index that its first lookup by source creates, and look up every position.
     let encoded = tokenizer().encode_with_alignment(&text, SpecialTokenEncoding::Literal).unwrap();

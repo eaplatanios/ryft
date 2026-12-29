@@ -98,7 +98,7 @@ pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
 /// token. The model emits the leading `<|message_model|>`, but the parser also accepts blocks without it. Each block
 /// becomes one part of the message, in order. `<|content_thinking|>` blocks become reasoning, `<|content_text|>`,
 /// `<|content_tool_error|>`, and `<|content_invoke_tool_text|>` blocks become text, and `<|content_invoke_tool_json|>`
-/// blocks become tool calls. The parser ignores author names.
+/// blocks become tool calls. The parser ignores author names. See [`Inkling2ResponseFormat`] for the tool call format.
 #[derive(Clone, Debug)]
 pub struct Inkling2Renderer<T: Tokenizer> {
     /// Tokenizer of the model.
@@ -490,9 +490,9 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
 /// [`ResponseFormat`] of Inkling 2, which starts at the beginning of a response.
 ///
 /// Each part of a response is a block that consists of an optional `<|message_model|>` with an author name, a content
-/// token, a payload and `<|end_message|>`. The payload of a tool call is JSON with a string `name` and an object
-/// `args` in either order. Arguments stream as they arrive. A later field can replace an earlier one, so the
-/// [name](ToolCallDelta::Name) is confirmed only at the end of the block.
+/// token, a payload and `<|end_message|>`. A tool call is a JSON object with exactly one string `name` and one object
+/// `args`, in either order. Within `args`, repeated keys follow [`JsonValue::parse`]. Arguments stream as they arrive.
+/// The parser validates the envelope and confirms the [name](ToolCallDelta::Name) at the end of the block.
 #[derive(Clone, Debug)]
 pub struct Inkling2ResponseFormat {
     /// Part of the block that comes next.
@@ -723,16 +723,19 @@ struct Inkling2Envelope {
     /// Current top-level key.
     field: String,
 
-    /// Latest string name and its source bytes in the response, excluding quotes.
+    /// Function name and its source bytes in the response, excluding quotes.
     name: Option<(String, Range<usize>)>,
 
-    /// Span of the latest argument object in the document, including the braces.
+    /// Span of the argument object in the document, including the braces.
     arguments: Option<Range<usize>>,
 
-    /// Whether an earlier argument object may have emitted deltas.
+    /// Whether the envelope has a `name` key, regardless of the type of its value.
+    seen_name: bool,
+
+    /// Whether the envelope has an `args` key, regardless of the type of its value.
     seen_arguments: bool,
 
-    /// Whether the envelope has a field other than `name` or `args`.
+    /// Whether the envelope has a repeated or unknown field.
     extra_field: bool,
 }
 
@@ -747,12 +750,18 @@ impl Inkling2Envelope {
 
         match (self.depth, self.field.as_str(), delta) {
             (1, _, ValueDelta::Key(key)) => {
-                // As in JsonValue::parse, the last value for a repeated key wins even if its type changes.
+                // Check decoded keys before reading their values. An invalid field cannot contribute deltas,
+                // but the reader still checks the rest of the JSON before the block ends.
                 match key.as_str() {
-                    "name" => self.name = None,
-                    "args" => self.arguments = None,
-                    _ => self.extra_field = true,
+                    "name" if !self.seen_name => self.seen_name = true,
+                    "args" if !self.seen_arguments => self.seen_arguments = true,
+                    _ => {
+                        self.extra_field = true;
+                        self.field.clear();
+                        return;
+                    }
                 }
+
                 self.field = key;
             }
             (1, "name", ValueDelta::StringStart) => self.name = Some((String::new(), source.end..source.end)),
@@ -761,13 +770,7 @@ impl Inkling2Envelope {
                 name.push_str(&text);
                 span.end = source.end;
             }
-            (1, "args", ValueDelta::ObjectStart) => {
-                if self.seen_arguments {
-                    writer.push_tool_call(ToolCallDelta::ResetArguments, source);
-                }
-                self.seen_arguments = true;
-                self.arguments = Some(bytes);
-            }
+            (1, "args", ValueDelta::ObjectStart) => self.arguments = Some(bytes),
             (1, "args", ValueDelta::ObjectEnd) => self.arguments.as_mut().unwrap().end = bytes.end,
             (2.., "args", delta) if self.arguments.is_some() => {
                 push_json_argument(writer, delta, source, self.depth - 1);
@@ -897,6 +900,14 @@ mod tests {
 
     /// Thinking effort block for the default effort.
     const DEFAULT_EFFORT: &str = "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>";
+
+    /// Repeated envelope keys, including escaped spellings and fields whose first value has the wrong type.
+    const REPEATED_TOOL_CALL_FIELDS: [&str; 4] = [
+        r#"{"name":"f","args":{},"name":"g"}"#,
+        r#"{"args":{},"args":{"x":1},"name":"f"}"#,
+        r#"{"name":null,"na\u006de":"f","args":{}}"#,
+        r#"{"name":"f","args":[],"\u0061rgs":{"x":1}}"#,
+    ];
 
     /// Returns an [`Inkling2Renderer`] that uses a [`TestTokenizer`] with [`SPECIAL_TOKENS`].
     fn renderer() -> CheckedRenderer<Inkling2Renderer<TestTokenizer>> {
@@ -2041,6 +2052,20 @@ mod tests {
     }
 
     #[test]
+    fn test_inkling_2_renderer_parse_repeated_fields() {
+        let renderer = renderer();
+        for payload in REPEATED_TOOL_CALL_FIELDS {
+            let response = format!("<|content_invoke_tool_json|>{payload}<|end_message|>");
+            assert!(matches!(
+                renderer.parse(&tokens(renderer.tokenizer(), &response)),
+                Err(RendererError::MalformedResponse { message })
+                    if message == "the payload of the tool call block at position 0 must be a JSON object with exactly a \
+                    string `name` and an object `args`",
+            ));
+        }
+    }
+
+    #[test]
     fn test_inkling_2_renderer_parse_lenient_blocks() {
         // Blocks may omit `<|message_model|>`, author names are ignored, and tool errors and text tool calls are text.
         assert_eq!(
@@ -2230,19 +2255,50 @@ mod tests {
 
     #[test]
     fn test_inkling_2_response_format_repeated_fields() {
-        let arguments = r#"{ "data": [ {"name":"\u0041"} ], "n": -1.20e2 }"#;
-        let response = format!(
-            r#"<|content_invoke_tool_json|>{{"name":"f","args":{{"discard":1}},"args": {arguments} ,"name":"g"}}"#
-        );
+        for payload in REPEATED_TOOL_CALL_FIELDS {
+            let mut sources = Vec::new();
+            let parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
+            let mut stream = parser.with_argument_capture(&mut sources);
+            assert_eq!(
+                stream.process("<|content_invoke_tool_json|>").unwrap(),
+                [ResponseDelta::PartStart(ResponsePartKind::ToolCall)],
+            );
+
+            // Split even the escapes in the keys. A repeated field must not publish replacement arguments.
+            for index in 0..payload.len() {
+                assert_eq!(stream.process(&payload[index..index + 1]), Ok(vec![]));
+            }
+            assert_eq!(stream.process("<|end_"), Ok(vec![]));
+            assert!(matches!(
+                stream.process("message|>"),
+                Err(RendererError::MalformedResponse { message })
+                    if message == "the payload of the tool call block at position 0 must be a JSON object with exactly a \
+                    string `name` and an object `args`",
+            ));
+
+            assert_eq!(stream.process(""), Ok(vec![]));
+            stream.finish("").unwrap();
+            assert!(sources.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_inkling_2_response_format_repeated_argument_keys() {
+        let arguments = r#"{ "data": [ {"name":"a","name":"\u0041"} ], "args": 0, "args": -1.20e2 }"#;
+        let response = format!(r#"<|content_invoke_tool_json|>{{"args": {arguments} ,"name":"g"}}"#);
         let mut sources = Vec::new();
         let parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
         let mut stream = parser.with_argument_capture(&mut sources);
         let mut deltas = stream.process(&response).unwrap();
-        assert_eq!(deltas[3], ResponseDelta::ToolCall(ToolCallDelta::ResetArguments));
         deltas.extend(stream.finish("<|end_message|><|content_model_end_sampling|>").unwrap());
-        let call = ToolCall::new("g", JsonValue::parse(arguments).unwrap()).unwrap();
-        assert_eq!(final_message(&deltas), Message::new(Role::Assistant).with_tool_call(call));
+        let call = ToolCall::new("g", JsonValue::parse(r#"{"data":[{"name":"A"}],"args":-120.0}"#).unwrap()).unwrap();
+        let message = Message::new(Role::Assistant).with_tool_call(call);
+        assert_eq!(final_message(&deltas), message);
         assert_eq!(sources, [ArgumentSource::Json(arguments.to_string())]);
+
+        let renderer = renderer();
+        let response = format!("{response}<|end_message|>");
+        assert_eq!(renderer.parse(&tokens(renderer.tokenizer(), &response)), Ok(message));
     }
 
     #[allow(clippy::single_range_in_vec_init)]
@@ -2271,5 +2327,23 @@ mod tests {
             ],
         );
         assert_eq!(final_message(&deltas), Message::new(Role::Assistant).with_is_complete(false));
+
+        // Without a closing delimiter, only the first name and the original argument preview are available.
+        let mut sources = Vec::new();
+        let parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
+        let mut stream = parser.with_argument_capture(&mut sources);
+        let mut deltas = stream.process(r#"<|content_invoke_tool_json|>{"name":"first","args":{"x":1},"#).unwrap();
+        deltas.extend(stream.finish(r#""args":{"y":2},"name":"second"}"#).unwrap());
+        assert_eq!(
+            deltas,
+            [
+                ResponseDelta::PartStart(ResponsePartKind::ToolCall),
+                ResponseDelta::ToolCall(ToolCallDelta::Argument("x".to_string())),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::Number("1".to_string()))),
+                ResponseDelta::End(ResponseEnd::Interrupted { tool_name: Some("first".to_string()) }),
+            ],
+        );
+        assert_eq!(final_message(&deltas), Message::new(Role::Assistant).with_is_complete(false));
+        assert!(sources.is_empty());
     }
 }
