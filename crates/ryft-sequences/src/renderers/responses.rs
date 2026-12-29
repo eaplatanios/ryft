@@ -1610,8 +1610,6 @@ impl MarkerScanner {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ResponseDeltas;
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Complete parsing consumes each delta as the format produces it. Even a single input chunk can contain thousands
 /// of calls, so only the final message and its regions need to grow with the number of parts.
 #[derive(Clone, Debug)]
@@ -1619,8 +1617,8 @@ struct BatchResponse {
     /// Collects the parts of the message, starting with any continuation from the prompt.
     builder: MessageBuilder,
 
-    /// Stays `Ok(None)` until the builder completes the message or rejects a delta. A later format error
-    /// takes precedence over a builder error.
+    /// Stays `Ok(None)` until the builder completes the message or rejects a delta. A later format error takes
+    /// precedence over a builder error.
     message: Result<Option<Message>, RendererError>,
 
     /// Sampled token ranges of completed parts. Parts entirely in the prompt still count toward the part index.
@@ -1655,10 +1653,12 @@ impl Part {
                 if !call.parents.is_empty() {
                     return None;
                 }
+
                 let mut result = ToolCall::new(call.name?, arguments.into_value()).ok()?;
                 if let Some(id) = call.id {
                     result = result.with_id(id);
                 }
+
                 MessagePart::ToolCall(result)
             }
         })
@@ -1704,6 +1704,7 @@ impl Call {
             ToolCallDelta::Argument(name) => *key = Some(name),
             ToolCallDelta::Id(_) | ToolCallDelta::Name(_) | ToolCallDelta::Value(_) => return None,
         }
+
         Some(())
     }
 
@@ -1767,6 +1768,7 @@ impl Call {
                 object.insert(key.take()?, value);
             }
         }
+
         Some(())
     }
 
@@ -1825,6 +1827,7 @@ impl DeltaOrigins {
         {
             let target = self.length..self.length + text.len();
             self.length = target.end;
+
             if bytes.is_empty() {
                 content.add_generated(target);
             } else if bytes.len() == text.len() {
@@ -1835,20 +1838,24 @@ impl DeltaOrigins {
                 content.add_shared(bytes.clone(), target);
             }
         }
+
         if self.previous.as_ref() != Some(&bytes) {
             if let Some(previous) = self.previous.take() {
                 self.builder.add_boundary(previous.end, self.count);
             }
+
             if !bytes.is_empty() {
                 self.builder.add_boundary(bytes.start, self.count);
                 self.previous = Some(bytes.clone());
             }
         }
+
         if bytes.is_empty() {
             self.builder.add_generated(self.count..self.count + 1);
         } else {
             self.builder.add_shared(bytes, self.count..self.count + 1);
         }
+
         self.count += 1;
     }
 
@@ -1913,17 +1920,22 @@ impl TokenOrigins {
     ) -> Result<(), RendererError> {
         self.run.tokens.extend_from_slice(tokens);
         self.run.text.push_str(text);
+
         if last {
             let result = tokenizer.decode_with_alignment(&self.run.tokens, SpecialTokenDecoding::Keep)?;
             if result.output() != &self.run.text {
                 return Err(malformed(format!("inconsistent decoding at token position {}", self.tokens)));
             }
+
             self.builder.add_alignment(result.alignment(), self.tokens, self.bytes);
+
             self.tokens += self.run.tokens.len();
             self.bytes += self.run.text.len();
+
             self.run.tokens.clear();
             self.run.text.clear();
         }
+
         Ok(())
     }
 
@@ -1988,16 +2000,19 @@ pub(super) fn push_json_argument(writer: &mut ResponseWriter, delta: ValueDelta,
     writer.push_tool_call_from(delta, bytes);
 }
 
+// TODO(eaplatanios): Inline this helper.
 /// Returns the error for a malformed response with `message`, which cannot quote the response.
 pub(super) fn malformed(message: impl Into<String>) -> RendererError {
     RendererError::MalformedResponse { message: message.into() }
 }
 
+// TODO(eaplatanios): Inline this helper.
 /// Returns the error for text at `position`, which is after the stop marker.
 fn unexpected_text(position: usize) -> RendererError {
     malformed(format!("unexpected text at position {position} after the stop token"))
 }
 
+// TODO(eaplatanios): Inline this helper.
 /// Returns the error for a marker at `position` that the format does not allow there.
 pub(super) fn unexpected_marker(position: usize) -> RendererError {
     malformed(format!("unexpected control token at position {position}"))
