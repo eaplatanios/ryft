@@ -82,21 +82,40 @@ impl LowerableOperation for UpdateSliceOperation {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = input_types;
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        let block = &mut context.block();
+
         check_count!("input", input_values, 2, ProgramError);
+        check_count!("input", input_types, 2, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        let index_values = self
+
+        // A dynamic update axis covers the entire corresponding input axis, including its padding when we expose both
+        // physical allocations. All other windows fit even at the input's minimum extent. Restoring the input extents
+        // after the update therefore discards every write to padding without needing a mask.
+        let dynamic_update = input_types[1].shape().dimensions().iter().any(|dimension| dimension.value().is_none());
+        let (input, update) = if dynamic_update {
+            (
+                input_types[0].lower_physical_storage(input_values[0], block, mlir_context, location)?,
+                input_types[1].lower_physical_storage(input_values[1], block, mlir_context, location)?,
+            )
+        } else {
+            (input_values[0], input_values[1])
+        };
+
+        let starts = self
             .start_indices()
             .iter()
-            .map(|index| lower_index_constant(*index, &mut context.block(), context.location()))
+            .map(|index| lower_index_constant(*index, block, location))
             .collect::<Result<Vec<_>, _>>()?;
-        let result = context.block().append_operation(stable_hlo::dynamic_update_slice(
-            input_values[0],
-            input_values[1],
-            index_values.as_slice(),
-            context.location(),
-        )?)?;
-        Ok(vec![result.result(0)?.as_ref()])
+        let result = block.append_operation(stable_hlo::dynamic_update_slice(input, update, &starts, location)?)?;
+        let result = result.result(0)?.as_ref();
+        if !dynamic_update {
+            return Ok(vec![result]);
+        }
+
+        let sources = (0..input_types[0].rank()).map(|axis| (input_values[0], axis)).collect::<Vec<_>>();
+        Ok(vec![output_types[0].restore_dynamic_dimensions(result, &sources, block, mlir_context, location)?])
     }
 }
 
@@ -616,7 +635,9 @@ mod tests {
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
 
     use crate::lowering::contexts::ProgramLoweringContext;
-    use crate::lowering::tests::{ProgramBuilder, test_matrix_type, unproject_plain_program};
+    use crate::lowering::tests::{
+        MixedValue, ProgramBuilder, dynamic_dimension, execute_mixed_program, test_matrix_type, unproject_plain_program,
+    };
     use crate::operations::Operation;
     use crate::sessions::tests::{
         domain_mesh, f32_vector, program_array, read_first_shard, replicated_scalar_type, replicated_vector_type,
@@ -806,6 +827,42 @@ mod tests {
     }
 
     #[test]
+    fn test_slice_operation_lower_mixed_dynamic_pullback() -> Result<(), Error> {
+        // Keep every column but select rows 1 and 3. The pullback pads between the selected rows before updating
+        // a zero array whose two runtime extents come from the primal. Neither axis fills its allocation.
+        let rows = DimensionVariable::new("rows", DimensionBounds::new(4, Some(6))?);
+        let columns = dynamic_dimension("columns", Some(4));
+        let mut builder = ProgramBuilder::new();
+        let input = builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![rows.into(), columns.clone()])));
+        let output = builder.add_instruction(
+            SliceOperation::new(vec![1, 0], vec![4.into(), columns]).with_strides(vec![2, 1])?,
+            Vec::new(),
+            vec![input],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
+        let pullback = unproject_plain_program(program).linearize()?.pullback()?.into_program();
+        let inputs = [
+            MixedValue::Array(vec![1., 2., f64::NAN, 3., 4., f64::NAN], vec![2, 3]),
+            MixedValue::Dimension(4),
+            MixedValue::Dimension(2),
+        ];
+        assert_eq!(
+            execute_mixed_program(execution_client(), &pullback, &inputs, &[2], None)?,
+            [
+                MixedValue::Array(vec![0., 0., 1., 2., 0., 0., 3., 4.], vec![4, 2]),
+                MixedValue::Dimension(4),
+                MixedValue::Dimension(2),
+            ],
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_update_slice_operation_lower() -> Result<(), Error> {
         let mut builder = ProgramBuilder::new();
         let input = builder.add_input(test_matrix_type(2, 3));
@@ -837,6 +894,57 @@ mod tests {
         let input = replicated_array(&session, &mesh, DataType::F32, &[4], &values_to_bytes(&[1f32, 2.0, 3.0, 4.0]));
         let update = replicated_array(&session, &mesh, DataType::F32, &[2], &values_to_bytes(&[5f32, 6.0]));
         assert_eq!(input.update_slice(&update, &[1])?.copy_to_host()?.elements::<f32>()?, vec![1.0, 5.0, 6.0, 4.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_update_slice_operation_lower_dynamic_update() -> Result<(), Error> {
+        let rows = dynamic_dimension("rows", Some(4));
+        let columns = DimensionVariable::new("columns", DimensionBounds::new(3, Some(5))?);
+        let mut builder = ProgramBuilder::new();
+        let input = builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), columns.into()])));
+        let update = builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![rows, 2.into()])));
+        let output =
+            builder.add_instruction(UpdateSliceOperation::new(vec![0, 1]), Vec::new(), vec![input, update], None)?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder; 2],
+            vec![Placeholder],
+        )?;
+        let pullback = unproject_plain_program(program.transpose_with_respect_to(&[0, 1], &[])?);
+        let program = unproject_plain_program(program);
+
+        // The update replaces two columns of every live row. The result keeps both runtime extents of the input,
+        // even when there are no rows to update.
+        let client = execution_client();
+        let inputs = [
+            MixedValue::Array(vec![1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.], vec![3, 4]),
+            MixedValue::Array(vec![20., 30., 60., 70., f64::NAN, f64::NAN], vec![3, 2]),
+        ];
+        assert_eq!(
+            execute_mixed_program(client, &program, &inputs, &[2, 3, 2], None)?,
+            [
+                MixedValue::Array(vec![1., 20., 30., 5., 60., 70.], vec![2, 3]),
+                MixedValue::Dimension(2),
+                MixedValue::Dimension(3),
+            ],
+        );
+        assert_eq!(
+            execute_mixed_program(client, &program, &inputs, &[0, 4, 0], None)?,
+            [MixedValue::Array(Vec::new(), vec![0, 4]), MixedValue::Dimension(0), MixedValue::Dimension(4)],
+        );
+
+        // Split the cotangent between the untouched input and the overwritten window at the same runtime shape.
+        assert_eq!(
+            execute_mixed_program(client, &pullback, &inputs[..1], &[2, 3], None)?,
+            [
+                MixedValue::Array(vec![1., 0., 0., 5., 0., 0.], vec![2, 3]),
+                MixedValue::Array(vec![2., 3., 6., 7.], vec![2, 2]),
+                MixedValue::Dimension(2),
+                MixedValue::Dimension(3),
+                MixedValue::Dimension(2),
+            ],
+        );
         Ok(())
     }
 

@@ -61,6 +61,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `BlockGlobalScale` and prepare both orientations together. A quantizer that supports `bf16` inputs can widen their
   values during packing. It can also specialize each contraction, whose result must preserve the placement inferred by
   `BlockQuantizedValue::scaled_dot_output_type`. A declined contraction uses the portable implementation directly.
+- `UpdateSlice` now accepts a dynamic update dimension when it matches the input dimension and starts at zero.
+  For example, an update of shape `[n, 2]` can replace two columns across all `n` rows.
 
 ### Changed
 
@@ -86,7 +88,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Cumulative products, maxima, minima, and logarithmic sums of exponentials now have derivatives in programs over
   `ArrayIrType`, which include all programs of `ryft-xla` and the bodies of kernels. Differentiating them returned an
   error before.
-- Programs over `ArrayIrType` can now differentiate slices that keep every dynamically sized axis whole.
+- Programs over `ArrayIrType` can now differentiate slices that keep dynamically sized axes whole, including slices that
+  take a fixed or strided window along another dynamically sized axis.
 
 ## [0.0.4] - 2026-12-21
 
