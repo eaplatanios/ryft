@@ -639,6 +639,49 @@ impl<R: Renderer> Processor<Conversation> for ConversationProcessor<'_, R> {
     }
 }
 
+/// Implements the four conversation and prompt methods of [`Renderer`] for a built-in renderer. Each renderer
+/// provides its tokenizer and renders turns in its own format. Only the aligned methods collect origins and regions.
+macro_rules! impl_render_methods {
+    // Invoke inside a Renderer implementation whose type provides tokenizer and render_turns.
+    () => {
+        $crate::macros::impl_render_methods!(@pair render, render_with_alignment, false);
+        $crate::macros::impl_render_methods!(@pair render_prompt, render_prompt_with_alignment, true);
+    };
+
+    // Both methods render the same turns. Only the prompt pair requests a generation prefix.
+    (@pair $plain:ident, $aligned:ident, $prompt:literal) => {
+        fn $plain(
+            &self,
+            conversation: &$crate::Conversation,
+        ) -> Result<$crate::RenderedConversation, $crate::RendererError> {
+            let mut rendering = $crate::renderers::conversations::RenderedConversationBuilder::new(
+                self.tokenizer(),
+                self.maximum_sequence_length(),
+            );
+            self.render_turns(&mut rendering, conversation, $prompt)?;
+            rendering.finish()
+        }
+
+        fn $aligned(
+            &self,
+            conversation: &$crate::Conversation,
+        ) -> Result<
+            $crate::AlignedOutput<$crate::Messages, $crate::Tokens, $crate::AnnotatedConversation>,
+            $crate::RendererError,
+        > {
+            let mut rendering = $crate::renderers::conversations::RenderedConversationBuilder::with_alignment(
+                self.tokenizer(),
+                self.maximum_sequence_length(),
+                conversation,
+            );
+            self.render_turns(&mut rendering, conversation, $prompt)?;
+            rendering.finish_with_alignment()
+        }
+    };
+}
+
+pub(crate) use impl_render_methods;
+
 /// Implements [`Renderer`] for a pointer to a renderer `R` by forwarding every function to that renderer.
 macro_rules! impl_renderer_for_pointer {
     // Accepts the pointer type, which must dereference to `R`.

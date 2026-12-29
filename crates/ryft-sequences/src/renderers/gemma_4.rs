@@ -3,9 +3,10 @@ use std::collections::HashMap;
 use std::mem::take;
 use std::ops::Range;
 
+use crate::macros::impl_render_methods;
 use crate::renderers::conversations::{
-    AnnotatedConversation, ContentPart, Conversation, MediaKind, Message, MessagePart, Messages, ReasoningEffort,
-    Region, RenderedConversation, RenderedConversationBuilder, ResponseTokens, Role, ToolOutput, ToolResult,
+    ContentPart, Conversation, MediaKind, Message, MessagePart, ReasoningEffort, Region, RenderedConversation,
+    RenderedConversationBuilder, ResponseTokens, Role, ToolOutput, ToolResult,
 };
 use crate::renderers::json::{JsonError, JsonFormat, JsonReader, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
@@ -14,7 +15,7 @@ use crate::renderers::responses::{
     ValueDelta, push_json_argument,
 };
 use crate::renderers::{Renderer, RendererError, is_special_token, special_token, unsupported};
-use crate::{AlignedOutput, Annotations, TokenId, Tokenizer, Tokens};
+use crate::{Annotations, TokenId, Tokenizer, Tokens};
 
 use self::Gemma4ResponseState::{Call, ChannelName, Content, Start, Thought};
 
@@ -895,37 +896,7 @@ impl<T: Tokenizer> Renderer for Gemma4Renderer<T> {
         self.template.maximum_sequence_length()
     }
 
-    fn render(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
-        let mut rendering = RenderedConversationBuilder::new(&self.tokenizer, self.maximum_sequence_length());
-        self.render_turns(&mut rendering, conversation, false)?;
-        rendering.finish()
-    }
-
-    fn render_with_alignment(
-        &self,
-        conversation: &Conversation,
-    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
-        let capacity = self.maximum_sequence_length();
-        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
-        self.render_turns(&mut rendering, conversation, false)?;
-        rendering.finish_with_alignment()
-    }
-
-    fn render_prompt(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
-        let mut rendering = RenderedConversationBuilder::new(&self.tokenizer, self.maximum_sequence_length());
-        self.render_turns(&mut rendering, conversation, true)?;
-        rendering.finish()
-    }
-
-    fn render_prompt_with_alignment(
-        &self,
-        conversation: &Conversation,
-    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
-        let capacity = self.maximum_sequence_length();
-        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
-        self.render_turns(&mut rendering, conversation, true)?;
-        rendering.finish_with_alignment()
-    }
+    impl_render_methods!();
 
     #[inline]
     fn stop_tokens(&self) -> &[TokenId] {
