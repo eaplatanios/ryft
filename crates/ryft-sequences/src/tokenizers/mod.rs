@@ -16,7 +16,8 @@
 //! Use [`Tokenizer::token_bytes`] to inspect a vocabulary entry even when its bytes do not form valid UTF-8.
 //! [`Tokenizer::token_ids_for_bytes`] finds every token whose text representation matches those bytes. Use
 //! [`Tokenizer::special_token_id`] to look up a special token by its spelling and [`Tokenizer::is_special_token`]
-//! to check an identifier. An ordinary token and a special token can have the same spelling.
+//! to check an identifier. An ordinary token and a special token can have the same spelling. Use
+//! [`Tokenizer::token_with_special_flag`] to look up both the spelling and the flag by identifier.
 //!
 //! # Encoding Text as It Arrives
 //!
@@ -228,6 +229,18 @@ pub trait Tokenizer: Send + Sync {
     /// distinguish those cases.
     fn token(&self, id: TokenId) -> Option<&str>;
 
+    /// Returns the vocabulary string of `id` and whether the token is special. Like [`Self::token`], returns [`None`]
+    /// for an unknown identifier or a token whose bytes are not valid UTF-8.
+    ///
+    /// [`ResponseParser`](crate::ResponseParser) calls this function for each token to recognize markers in the current
+    /// state of the response format. The default implementation calls [`Self::token`] and [`Self::is_special_token`].
+    /// Override the latter to avoid decoding each token, or override this function to read the string and flag from
+    /// the same vocabulary entry in one lookup.
+    #[inline]
+    fn token_with_special_flag(&self, id: TokenId) -> Option<(&str, bool)> {
+        self.token(id).map(|token| (token, self.is_special_token(id)))
+    }
+
     /// Returns the vocabulary bytes of the token with identifier `id`, including special tokens, or [`None`] if the
     /// identifier is unknown. These bytes can be invalid UTF-8 and can differ from the text that [`Self::decode`]
     /// produces. For example, a byte level tokenizer stores `Ġ` for a space.
@@ -427,6 +440,11 @@ macro_rules! impl_tokenizer_for_pointer {
             #[inline]
             fn token(&self, id: TokenId) -> Option<&str> {
                 (**self).token(id)
+            }
+
+            #[inline]
+            fn token_with_special_flag(&self, id: TokenId) -> Option<(&str, bool)> {
+                (**self).token_with_special_flag(id)
             }
 
             #[inline]
@@ -987,6 +1005,7 @@ mod tests {
         assert_eq!(tokenizer.special_token_id("<s>"), Some(3));
         assert_eq!(tokenizer.token_ids_for_bytes(b"<s>").collect::<Vec<_>>(), vec![3]);
         assert_eq!(tokenizer.token(1), Some("b"));
+        assert_eq!(tokenizer.token_with_special_flag(3), Some(("<s>", true)));
         assert_eq!(tokenizer.token_bytes(2), Some("Ã".as_bytes()));
         assert!(tokenizer.is_special_token(3));
 
@@ -1036,6 +1055,17 @@ mod tests {
         assert_eq!(CharacterTokenizer.special_token_id("<s>"), Some(128));
         assert_eq!(CharacterTokenizer.special_token_id("a"), None);
         assert_eq!(CharacterTokenizer.special_token_id("<unknown>"), None);
+    }
+
+    #[test]
+    fn test_tokenizer_token_with_special_flag() {
+        // The ordinary byte and the special token have the same spelling.
+        let ranks = (0..=u8::MAX).map(|byte| vec![byte]).collect();
+        let tokenizer = BytePairEncodingTokenizer::from_ranks(ranks, r"\w+|\W", vec!["a".to_string()]).unwrap();
+        assert_eq!(tokenizer.token_with_special_flag(0), Some(("a", true)));
+        assert_eq!(tokenizer.token_with_special_flag(1 + TokenId::from(b'a')), Some(("a", false)));
+        assert_eq!(tokenizer.token_with_special_flag(1 + 0xc3), None);
+        assert_eq!(tokenizer.token_with_special_flag(TokenId::MAX), None);
     }
 
     #[test]

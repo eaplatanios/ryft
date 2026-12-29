@@ -23,10 +23,10 @@ use serde_json::{Value, json};
 
 use ryft_sequences::{
     AlignmentBuilder, Annotations, ArgumentSyntax, Bytes, ContentPart, Conversation, Gemma4ResponseFormat,
-    Glm5_2ResponseFormat, HuggingFaceTokenizer, Inkling2Renderer, JsonValue, Message, MessageBuilder, Projection,
-    RenderedConversation, Renderer, ResponseDelta, ResponseTextParser, ResponseTokens, Role, SpecialTokenDecoding,
-    SpecialTokenEncoding, StreamingProcessor, Tokenizer, Tokens, Tool, ToolCall, ToolCallArguments, ToolCallDelta,
-    ToolResult, ValueDelta,
+    GlmResponseFormat, GlmTemplate, HuggingFaceTokenizer, Inkling2Renderer, JsonValue, Message, MessageBuilder,
+    Projection, RenderedConversation, Renderer, ResponseDelta, ResponseTextParser, ResponseTokens, Role,
+    SpecialTokenDecoding, SpecialTokenEncoding, StreamingProcessor, Tokenizer, Tokens, Tool, ToolCall,
+    ToolCallArguments, ToolCallDelta, ToolResult, ValueDelta,
 };
 
 /// Special tokens that [`Inkling2Renderer`] needs.
@@ -304,7 +304,7 @@ fn measure_gemma() {
 
 /// Lets the GLM parser reuse its delta buffer across chunks. Only the final batch leaves the parser by value.
 fn stream_glm(chunks: &[&str], mut consume: impl FnMut(&[ResponseDelta])) -> Vec<ResponseDelta> {
-    let mut parser = ResponseTextParser::new(Glm5_2ResponseFormat::default());
+    let mut parser = ResponseTextParser::new(GlmResponseFormat::new(GlmTemplate::V5_4, false));
     let (last, chunks) = chunks.split_last().unwrap();
     for chunk in chunks {
         parser.process_with(chunk, &mut consume).unwrap();
@@ -328,7 +328,8 @@ fn measure_glm() {
         ("128 arguments", fields(128), &[4, 128]),
     ] {
         let response = format!("<tool_call>echo{arguments}</tool_call><|endoftext|>");
-        let expected = ResponseTextParser::new(Glm5_2ResponseFormat::default()).finish(&response).unwrap();
+        let expected =
+            ResponseTextParser::new(GlmResponseFormat::new(GlmTemplate::V5_4, false)).finish(&response).unwrap();
 
         for &width in widths {
             let chunks =

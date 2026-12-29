@@ -64,8 +64,8 @@ a string spelling a special token stays ordinary text. Pass `SpecialTokenEncodin
 trusted text.
 
 Some models do not flag all the markers of their chat format as special tokens, so `SpecialTokenEncoding::Literal`
-still recognizes `<think>`, for example. Use `HuggingFaceTokenizer::with_special_tokens` to flag them after loading. The
-renderers for these models require it, and their modules have the list (e.g., `renderers::glm_5_2::SPECIAL_TOKENS`).
+still recognizes `<think>`, for example. Use `HuggingFaceTokenizer::with_special_tokens` to flag them after loading.
+The renderer needs the markers of the selected template (e.g., `GlmTemplate::V5_4.special_tokens()`).
 
 Encoding never adds tokens that the text does not contain. If a model expects a token at the start of its input, insert
 it before the tokens of the text. `HuggingFaceTokenizer::start_token` returns the one that a `tokenizer.json` names in
@@ -229,7 +229,7 @@ In the `renderers` module, a `Conversation` holds messages, tool declarations an
 | Renderer                 | Format                                                              |
 | ------------------------ | ------------------------------------------------------------------- |
 | `Gemma4Renderer`         | Instruction-tuned Gemma 4, with a `Gemma4Template` for each release |
-| `Glm5_2Renderer`         | GLM 5.2                                                             |
+| `GlmRenderer`            | GLM 5.2, 5.3, and 5.4, selected with `GlmTemplate`                  |
 | `Inkling2Renderer`       | Inkling 2                                                           |
 | `Mistral5Renderer`       | Mistral 5                                                           |
 | `MuseGlimmer1_5Renderer` | Muse Glimmer 1.5                                                    |
@@ -263,12 +263,13 @@ fn main() -> Result<(), RendererError> {
 }
 ```
 
-Use `Conversation::validate` to check the roles and parts. Each renderer also checks its format. For example, only Muse
-Glimmer 1.5 has commentary, and only another tool call can follow a tool call in GLM 5.2 and Mistral 5. See
-the [table of supported parts][message-parts] for each format.
+Use `Conversation::validate` to check the roles and parts. Each renderer also checks its format. For example, only
+Muse Glimmer 1.5 has commentary, and only another tool call can follow a tool call in GLM and Mistral 5. See the
+[table of supported parts][message-parts] for each format.
 
-GLM 5.2 and Mistral 5 omit names and identifiers from results, so supply results in call order. All built-in renderers
-reject results marked as errors. To describe a failure to the model, put the explanation in the output.
+GLM and Mistral 5 omit names and identifiers from results. Supply results in call order. GLM 5.3 and 5.4 can also
+restore that order when the calls and results have unique identifiers and every result matches a call. All built-in
+renderers reject results marked as errors. To describe a failure to the model, put the explanation in the output.
 
 For complete histories, use `Conversation::validate_tool_history` to check references or
 `Conversation::validate_tool_result_order` to also check result order. The latter counts every call and result when
@@ -305,7 +306,7 @@ fn main() -> Result<(), JsonError> {
 Use the qualified name `travel.weather` for the call and its result in Muse. Use `with_defer_loading` on a namespace or
 function to defer its declaration. The other renderers reject namespaces.
 
-If you supply a return schema, Gemma 4 requires an object schema and shows the model its type and description. GLM 5.2
+If you supply a return schema, Gemma 4 requires an object schema and shows the model its type and description. GLM
 includes the full schema. The remaining formats omit the return schema. The caller checks the actual result against
 the schema.
 
@@ -328,8 +329,8 @@ the schema.
 - `Renderer::response_parser` returns a `ResponseParser` for a given prompt. It takes tokens as the model samples them
   and returns [deltas][responses] for text, [tool calls](#streaming-tool-calls) and their boundaries. A `MessageBuilder`
   collects the deltas into an assistant message. If the prompt continues a message or opens a thought, use
-  `ResponseParser::parse` even when you have the complete response. GLM 5.2 opens a thought by default and
-  Gemma 4 does so after tool results.
+  `ResponseParser::parse` even when you have the complete response. GLM opens a thought by default and Gemma 4
+  does so after tool results.
 
 ### Renderer Example
 
@@ -574,7 +575,7 @@ toward the part index, but calls already open at the prompt boundary have no ann
 `ArgumentSyntax::Json` marks the object in Inkling 2's `args` field or the JSON after Mistral 5's `[ARGS]`, including
 any surrounding whitespace in Mistral. Pass JSON without repeated keys to `ToolCall::from_json` to preserve spaces and
 escapes. `ArgumentSyntax::Native` marks the model's own syntax. Gemma 4 includes the opening `{` and everything up to
-`<tool_call|>`, including trailing whitespace. GLM 5.2 includes the argument tags and marks a call without arguments
+`<tool_call|>`, including trailing whitespace. GLM includes the argument tags and marks a call without arguments
 with a point at its closing tag. Muse Glimmer 1.5 includes the entire invocation after `<|message|>`, including
 surrounding whitespace. For exact token replay, keep the [sampled tokens](#sampled-tokens).
 
@@ -657,7 +658,7 @@ reasoning effort fixed, retain every sampled response and give every tool result
   supplies the missing terminators as context. Neither a prompt nor another sampled response can follow unfinished
   tokens directly. Muse Glimmer 1.5 permits both after `<|eom|>` because the model continues its turn after that marker.
 - Rendering rejects empty samples, identifiers outside the vocabulary, tokens after a stop token and messages after
-  sampled tokens that end the conversation (e.g., `<eos>` in Gemma 4 and `<|endoftext|>` in GLM 5.2).
+  sampled tokens that end the conversation (e.g., `<eos>` in Gemma 4 and `<|endoftext|>` in GLM).
 
 The documentation of each renderer describes where its format puts sampled tokens.
 
@@ -670,8 +671,9 @@ features.
 
 `image_groups()` gives the placeholder ranges of each image in order. A flat `ContentPart::Image` has one range. A
 Mistral 5 `ContentPart::ImageGrid` has one per row. Use `image_spans()` when you only need the ranges across all images.
-Gemma 4 accepts flat images and video. Its `video_spans()` gives one range per frame, excluding the timestamp and
-delimiters. E2B, E4B and Unified 12B also accept audio, with one range per clip in `audio_spans()`.
+Gemma 4 and GLM 5.4 accept flat images and video. Their `video_spans()` gives one range per frame, excluding the
+timestamp and delimiters. For GLM 5.4, supply the feature count and first timestamp of each temporal group after
+processing. Gemma 4 E2B, E4B and Unified 12B also accept audio, with one range per clip in `audio_spans()`.
 
 ### Tracing Tokens to Messages
 
@@ -787,6 +789,9 @@ for example.
 
 ### Migrating Existing Conversations
 
+- Select the template when loading a GLM tokenizer and pass it to `GlmRenderer::new(tokenizer, template)`. Use
+  `GlmTemplate::V5_2` for existing GLM 5.2 conversations. Versions 5.3 and 5.4 keep earlier reasoning by default and
+  accept `low` reasoning effort in place of `none`.
 - Handle `Role::Developer` and `ContentPart::ImageGrid` in exhaustive matches. Gemma 4 accepts developer instructions at
   the start. Muse Glimmer 1.5 also accepts later developer instructions and gives them their own block. The other
   renderers reject this role.

@@ -649,6 +649,10 @@ impl Tokenizer for HuggingFaceTokenizer {
         self.entries.get(&id).map(|entry| entry.content.as_str())
     }
 
+    fn token_with_special_flag(&self, id: TokenId) -> Option<(&str, bool)> {
+        self.entries.get(&id).map(|entry| (entry.content.as_str(), entry.special))
+    }
+
     fn token_bytes(&self, id: TokenId) -> Option<&[u8]> {
         let token = self.token(id)?;
         if matches!(self.encoding_scheme, EncodingScheme::Unicode(_))
@@ -2760,6 +2764,15 @@ mod tests {
         assert_eq!(tokenizer.token(9), Some("Ġab"));
         assert_eq!(tokenizer.token(16), Some("<c>!"));
         assert_eq!(tokenizer.token(18), None);
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_token_with_special_flag() {
+        let tokenizer = modified_tokenizer(|definition| definition["added_tokens"][0]["id"] = json!(1000)).unwrap();
+        assert_eq!(tokenizer.token_with_special_flag(9), Some(("Ġab", false)));
+        assert_eq!(tokenizer.token_with_special_flag(15), None);
+        assert_eq!(tokenizer.token_with_special_flag(17), Some(("<b>", false)));
+        assert_eq!(tokenizer.token_with_special_flag(1000), Some(("<c>", true)));
     }
 
     #[test]

@@ -47,7 +47,7 @@ pub use processors::{
 };
 pub use renderers::{
     AnnotatedConversation, ArgumentSyntax, ContentPart, Conversation, Gemma4Renderer, Gemma4ResponseFormat,
-    Gemma4Template, Gemma4ToolCall, Gemma4ToolCallPiece, Glm5_2Renderer, Glm5_2ResponseFormat, Glm5_2ToolCall,
+    Gemma4Template, Gemma4ToolCall, Gemma4ToolCallPiece, GlmRenderer, GlmResponseFormat, GlmTemplate, GlmToolCall,
     Inkling2Renderer, Inkling2ResponseFormat, JsonError, JsonFormat, JsonValue, MarkerScanner, Message, MessageBuilder,
     MessagePart, Messages, Mistral5Renderer, Mistral5ResponseFormat, MuseGlimmer1_5Renderer,
     MuseGlimmer1_5ResponseFormat, ReasoningEffort, Region, RenderedConversation, Renderer, RendererError,

@@ -1106,22 +1106,27 @@ impl Gemma4ToolCall {
         }
 
         while !text.is_empty() {
-            let length = if self.in_string {
-                emit(Gemma4ToolCallPiece::StringContent(text), self.position..self.position + text.len());
-                text.len()
-            } else if let byte @ (b'{' | b'}' | b'[' | b']' | b':' | b',') = text.as_bytes()[0] {
-                self.end_word(&mut emit);
-                emit(Gemma4ToolCallPiece::Delimiter(char::from(byte)), self.position..self.position + 1);
-                1
-            } else if matches!(text.as_bytes()[0], b' ' | b'\n' | b'\r' | b'\t') {
-                self.end_word(&mut emit);
-                let length = text.len() - text.trim_start_matches([' ', '\n', '\r', '\t']).len();
-                emit(Gemma4ToolCallPiece::Whitespace(&text[..length]), self.position..self.position + length);
-                length
-            } else {
-                let length = text.find(['{', '}', '[', ']', ':', ',', ' ', '\n', '\r', '\t']).unwrap_or(text.len());
-                self.pending.push_str(&text[..length]);
-                length
+            let length = match text.as_bytes()[0] {
+                _ if self.in_string => {
+                    emit(Gemma4ToolCallPiece::StringContent(text), self.position..self.position + text.len());
+                    text.len()
+                }
+                byte @ (b'{' | b'}' | b'[' | b']' | b':' | b',') => {
+                    self.end_word(&mut emit);
+                    emit(Gemma4ToolCallPiece::Delimiter(char::from(byte)), self.position..self.position + 1);
+                    1
+                }
+                b' ' | b'\n' | b'\r' | b'\t' => {
+                    self.end_word(&mut emit);
+                    let length = text.len() - text.trim_start_matches([' ', '\n', '\r', '\t']).len();
+                    emit(Gemma4ToolCallPiece::Whitespace(&text[..length]), self.position..self.position + length);
+                    length
+                }
+                _ => {
+                    let length = text.find(['{', '}', '[', ']', ':', ',', ' ', '\n', '\r', '\t']).unwrap_or(text.len());
+                    self.pending.push_str(&text[..length]);
+                    length
+                }
             };
 
             text = &text[length..];

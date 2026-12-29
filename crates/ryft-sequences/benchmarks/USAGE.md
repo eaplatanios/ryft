@@ -27,7 +27,7 @@ complete message at the end. Compare repeated time per KiB and peak bytes as the
 returns the byte origins of the deltas and `annotated` marks the argument object in the input without copying it. The
 suite checks both extents and the argument span, part index and syntax before timing.
 
-The GLM 5.2 cases use `ResponseTextParser::process_with` to reuse the buffer of deltas across pushes. The last number in
+The GLM 5.4 cases use `ResponseTextParser::process_with` to reuse the buffer of deltas across pushes. The last number in
 each label is the chunk size in bytes. Compare 1, 4 and 128 bytes per push for a single 4 KiB string, then compare 4 and
 128 numeric arguments at 4 bytes per push to measure the cost of repeated field delimiters. The second row for 128
 arguments uses 128 bytes per push. The suite checks that the deltas match those of a single push before timing.

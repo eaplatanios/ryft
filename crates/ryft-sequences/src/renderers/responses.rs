@@ -48,7 +48,6 @@
 //! failed chunk. A composed processor short-circuits on error and a failed `finish` consumes the parser.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::mem::{replace, take};
 use std::ops::Range;
 
@@ -719,7 +718,7 @@ pub struct ResponseParser<'o> {
 
     /// Function that returns the string of a token if it is special or one of the given markers, and [`None`] for every
     /// other token.
-    marker: Box<dyn FnMut(TokenId, &[&str]) -> Option<&'o str> + Send + 'o>,
+    marker: Box<dyn Fn(TokenId, &[&str]) -> Option<&'o str> + Send + 'o>,
 
     /// Function that decodes the next tokens between two markers. The second argument is whether they are the last ones
     /// before a marker or the end of the response.
@@ -759,19 +758,14 @@ impl<'o> ResponseParser<'o> {
         format: impl ResponseFormat + 'o,
         continued_tokens: &[TokenId],
     ) -> Result<Self, RendererError> {
-        // The default special token check decodes the token. Cache its spelling and classification, but check the
-        // active markers each time because they depend on the state of the format.
-        let mut checked_tokens = HashMap::new();
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
         let mut parser = Self {
             format: Box::new(format),
             writer: ResponseWriter::new(),
             prefix: Vec::new(),
             marker: Box::new(move |token, markers| {
-                let (text, is_special) = *checked_tokens
-                    .entry(token)
-                    .or_insert_with(|| (tokenizer.token(token), tokenizer.is_special_token(token)));
-                text.filter(|text| is_special || markers.contains(text))
+                let (text, is_special) = tokenizer.token_with_special_flag(token)?;
+                (is_special || markers.contains(&text)).then_some(text)
             }),
             continuation: None,
             origins: None,
@@ -2062,7 +2056,7 @@ mod tests {
 
     use crate::renderers::conversations::{Role, ToolCall};
     use crate::renderers::gemma_4::Gemma4ResponseFormat;
-    use crate::renderers::glm_5_2::Glm5_2ResponseFormat;
+    use crate::renderers::glm::GlmResponseFormat;
     use crate::renderers::inkling_2::Inkling2ResponseFormat;
     use crate::renderers::json::JsonValue;
     use crate::renderers::mistral_5::Mistral5ResponseFormat;
@@ -2439,7 +2433,7 @@ mod tests {
         ]);
         let arguments = "<arg_key>code</arg_key><arg_value> 001 </arg_value>";
         let response = format!("<tool_call>f{arguments}</tool_call><tool_call>g</tool_call><tool_call>h");
-        let parser = ResponseParser::new(&tokenizer, Glm5_2ResponseFormat::default(), &[]).unwrap();
+        let parser = ResponseParser::new(&tokenizer, GlmResponseFormat::default(), &[]).unwrap();
         let mut annotations = None;
         let mut stream = parser.with_argument_annotations(&mut annotations).then(MessageBuilder::new());
         for token in tokens(&tokenizer, &response) {
@@ -2563,7 +2557,7 @@ mod tests {
         // The collector sees the open call from the prompt. Only the last three letters of the name come from sampling.
         let tokenizer = TestTokenizer::new(&["<tool_call>", "</tool_call>", "<|user|>"]);
         let response = tokens(&tokenizer, "<tool_call>query</tool_call><|user|>");
-        let parser = ResponseParser::new(&tokenizer, Glm5_2ResponseFormat::default(), &response[..3]).unwrap();
+        let parser = ResponseParser::new(&tokenizer, GlmResponseFormat::default(), &response[..3]).unwrap();
         let builder = parser.message_builder().unwrap();
         let mut origins = None;
         let mut stream = parser.with_alignment(&mut origins).then(builder);
@@ -2583,7 +2577,7 @@ mod tests {
         assert_eq!(origins.sources(&[2..3]), Ok(vec![4..5]));
 
         // The first sampled marker can also commit a name entirely contained in the prompt.
-        let parser = ResponseParser::new(&tokenizer, Glm5_2ResponseFormat::default(), &response[..6]).unwrap();
+        let parser = ResponseParser::new(&tokenizer, GlmResponseFormat::default(), &response[..6]).unwrap();
         let mut origins = None;
         let deltas = parser.with_alignment(&mut origins).finish(&response[6..]).unwrap();
         assert_eq!(deltas[0], ResponseDelta::ToolCall(ToolCallDelta::Name("query".to_string())));
@@ -2592,7 +2586,7 @@ mod tests {
         assert_eq!(origins.has_generated_part(0), Ok(true));
 
         // With no sample at all, even the recovered name has no source in the sampled domain.
-        let parser = ResponseParser::new(&tokenizer, Glm5_2ResponseFormat::default(), &response[..3]).unwrap();
+        let parser = ResponseParser::new(&tokenizer, GlmResponseFormat::default(), &response[..3]).unwrap();
         let mut origins = None;
         let reason = ResponseEnd::Interrupted { tool_name: Some("qu".to_string()) };
         assert_eq!(parser.with_alignment(&mut origins).finish(&[]), Ok(vec![ResponseDelta::End(reason)]));
@@ -2954,7 +2948,7 @@ mod tests {
         let text = "<tool_call>query<arg_key>city</arg_key><arg_value>東京</arg_value></tool_call><|user|>";
         for split in (0..=text.len()).filter(|index| text.is_char_boundary(*index)) {
             let (first, last) = text.split_at(split);
-            let mut plain = ResponseTextParser::new(Glm5_2ResponseFormat::default());
+            let mut plain = ResponseTextParser::new(GlmResponseFormat::default());
             let mut origins = None;
             let mut stream = plain.clone().with_alignment(&mut origins);
             assert_eq!(stream.process(first), plain.process(first));
@@ -3011,7 +3005,7 @@ mod tests {
     #[test]
     fn test_response_text_parser_with_alignment_interruption() {
         let mut origins = None;
-        let mut stream = ResponseTextParser::new(Glm5_2ResponseFormat::default()).with_alignment(&mut origins);
+        let mut stream = ResponseTextParser::new(GlmResponseFormat::default()).with_alignment(&mut origins);
         stream.process("<tool_call>qu").unwrap();
         assert_eq!(stream.process("ery<arg_"), Ok(vec![]));
         let reason = ResponseEnd::Interrupted { tool_name: Some("query".to_string()) };

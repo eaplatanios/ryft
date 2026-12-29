@@ -6,7 +6,7 @@
 //! in which its author wrote them. Tool arguments and parameter schemas are [`JsonValue`]s, which retain the key order
 //! and number types that determine how the template spells JSON.
 //!
-//! Choose a [`Gemma4Renderer`], [`Glm5_2Renderer`], [`Inkling2Renderer`], [`Mistral5Renderer`] or
+//! Choose a [`Gemma4Renderer`], [`GlmRenderer`], [`Inkling2Renderer`], [`Mistral5Renderer`] or
 //! [`MuseGlimmer1_5Renderer`] for the model and supply its [`Tokenizer`]. [`Renderer::render`] produces a
 //! [`RenderedConversation`] with the tokens, a supervision mask marking which tokens the model learns to predict, and
 //! ranges of placeholders to replace with media features.
@@ -31,7 +31,7 @@
 //! | Format           | [Reasoning]            | [Commentary] | [Text]                  | [Tool calls]            |
 //! | ---------------- | ---------------------- | ------------ | ----------------------- | ----------------------- |
 //! | Gemma 4          | only as the first part | no           | written after the calls | written before the text |
-//! | GLM 5.2          | only as the first part | no           | before the tool calls   | after all other parts   |
+//! | GLM 5.2–5.4      | only as the first part | no           | before the tool calls   | after all other parts   |
 //! | Inkling 2        | any order              | no           | any order               | any order               |
 //! | Mistral 5        | before the tool calls  | no           | before the tool calls   | after all other parts   |
 //! | Muse Glimmer 1.5 | any order              | any order    | any order               | any order               |
@@ -44,8 +44,8 @@
 //! Muse Glimmer 1.5 sends text before another part to `commentary`, so parsing returns that text as
 //! [`MessagePart::Commentary`].
 //!
-//! Tool messages hold [`ToolResult`]s. Every format accepts text results. Inkling 2 and Muse Glimmer 1.5 also accept
-//! images, and Gemma 4 also accepts JSON. None of the formats marks failed results.
+//! Tool messages hold [`ToolResult`]s. Every format accepts text results. GLM 5.4 also accepts images and video,
+//! Inkling 2 and Muse Glimmer 1.5 accept images, and Gemma 4 accepts JSON. None of the formats marks failed results.
 //!
 //! # Declaring Tools
 //!
@@ -103,14 +103,15 @@
 //! | Format           | Developer instructions    | Message names      | Tool results                         |
 //! | ---------------- | ------------------------- | ------------------ | ------------------------------------ |
 //! | Gemma 4          | leading system block      | omitted            | names or matching calls              |
-//! | GLM 5.2          | rejected                  | omitted            | names and identifiers omitted        |
+//! | GLM 5.2–5.4      | rejected                  | omitted            | names and identifiers omitted        |
 //! | Inkling 2        | rejected                  | assistant only     | name or all matches by identifier    |
 //! | Mistral 5        | rejected                  | omitted            | names and identifiers omitted        |
 //! | Muse Glimmer 1.5 | system if first, else own | omitted            | name or last match by identifier     |
 //!
 //! A partial history can reference calls outside the conversation. To check a complete history, use
-//! [`Conversation::validate_tool_history`]. For GLM and Mistral, use [`Conversation::validate_tool_result_order`]
-//! before rendering. Supply results in call order because those models cannot recover their order from identifiers.
+//! [`Conversation::validate_tool_history`]. For GLM 5.2 and Mistral 5, use [`Conversation::validate_tool_result_order`]
+//! before rendering. GLM 5.3 and 5.4 restore call order when all results have unambiguous identifiers. Otherwise supply
+//! the results in call order yourself.
 //!
 //! # Media
 //!
@@ -139,8 +140,9 @@
 //! # }
 //! ```
 //!
-//! For Gemma 4, use [`ContentPart::video`] for equally sized frames or supply [`VideoFrame`]s with individual counts.
-//! Each [video span](RenderedConversation::video_spans) covers one frame, excluding timestamps and delimiters.
+//! For Gemma 4 and GLM 5.4, use [`ContentPart::video`] for equally sized frames or supply [`VideoFrame`]s with
+//! individual counts. Each [video span](RenderedConversation::video_spans) covers one frame, excluding timestamps
+//! and delimiters.
 //!
 //! # Sampled Tokens
 //!
@@ -284,14 +286,15 @@
 //! # Release Parity Tests
 //!
 //! The default tests use small synthetic tokenizers. For the release tests, set `RYFT_GEMMA_4_RELEASE_DIRECTORY`,
-//! `RYFT_GLM_5_2_RELEASE_DIRECTORY`, `RYFT_INKLING_2_RELEASE_DIRECTORY` and `RYFT_MUSE_GLIMMER_1_5_RELEASE_DIRECTORY`
-//! to the directories containing `tokenizer.json` for Gemma 4 31B-IT, GLM 5.2, Inkling 2 Mini and Muse Glimmer 1.5 30B,
+//! `RYFT_GLM_5_2_RELEASE_DIRECTORY`, `RYFT_GLM_5_3_RELEASE_DIRECTORY`, `RYFT_GLM_5_4_RELEASE_DIRECTORY`,
+//! `RYFT_INKLING_2_RELEASE_DIRECTORY` and `RYFT_MUSE_GLIMMER_1_5_RELEASE_DIRECTORY` to the directories containing
+//! `tokenizer.json` for Gemma 4 31B-IT, GLM 5.2, GLM 5.3, GLM 5.4, Inkling 2 Mini and Muse Glimmer 1.5 30B,
 //! respectively. Set `RYFT_MISTRAL_5_RELEASE_DIRECTORY` to the directory containing `tekken.json` for Mistral 5 Nano.
 //! Run the release tests with `cargo test -p ryft-sequences --lib -- --ignored renderers::`.
 
 pub mod conversations;
 pub mod gemma_4;
-pub mod glm_5_2;
+pub mod glm;
 pub mod inkling_2;
 pub mod json;
 pub mod mistral_5;
@@ -304,7 +307,7 @@ pub use conversations::{
     Turn, VideoFrame,
 };
 pub use gemma_4::{Gemma4Renderer, Gemma4ResponseFormat, Gemma4Template, Gemma4ToolCall, Gemma4ToolCallPiece};
-pub use glm_5_2::{Glm5_2Renderer, Glm5_2ResponseFormat, Glm5_2ToolCall};
+pub use glm::{GlmRenderer, GlmResponseFormat, GlmTemplate, GlmToolCall};
 pub use inkling_2::{Inkling2Renderer, Inkling2ResponseFormat};
 pub use json::{JsonError, JsonFormat, JsonValue};
 pub use mistral_5::{Mistral5Renderer, Mistral5ResponseFormat};

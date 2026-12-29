@@ -1569,7 +1569,7 @@ impl AnnotatedConversation {
 
 /// Turn in a [`RenderedConversation`]. The format decides which messages form a turn. For example, in Inkling 2 and
 /// Mistral 5, every message has its own turn. Gemma 4 joins consecutive assistant messages and their tool results.
-/// GLM 5.2 joins consecutive tool messages. Muse Glimmer 1.5 joins an assistant message with the next one if the first
+/// GLM joins consecutive tool messages. Muse Glimmer 1.5 joins an assistant message with the next one if the first
 /// ends with `<|eom|>`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Turn {
