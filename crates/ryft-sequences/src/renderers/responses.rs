@@ -1,11 +1,11 @@
 //! Parse one generation from [sampled tokens](ResponseParser) or [decoded text](ResponseTextParser).
 //!
-//! Each call returns the [deltas](ResponseDelta) that are ready. A fragment can finish several parts or leave a
-//! marker or UTF-8 character pending. Use a [`MessageBuilder`] to collect a message or inspect the deltas directly
-//! for speech and tool previews. Only a successfully parsed and validated call is a candidate for execution.
+//! Each call returns the [deltas](ResponseDelta) that are ready. A fragment can finish several parts or leave a marker
+//! or UTF-8 character pending. Use a [`MessageBuilder`] to collect a message or inspect the deltas directly for speech
+//! and tool previews. Only a successfully parsed and validated call is a candidate for execution.
 //!
-//! For example, a GLM 5.2 tool call can follow text without a separator. The closing delimiter of each field
-//! makes the preceding value available. The caller can then use the schema to interpret the literal `123`.
+//! For example, a GLM 5.2 tool call can follow text without a separator. The closing delimiter of each field makes the
+//! preceding value available. The caller can then use the schema to interpret the literal `123`.
 //!
 //! ```text
 //! Input                          New Deltas
@@ -21,9 +21,9 @@
 //! # Collecting a Message
 //!
 //! When a [prompt](crate::RenderedConversation) continues an assistant message, create the collector with
-//! [`ResponseParser::message_builder`] before passing any sampled tokens to the parser. The collector includes
-//! the prompt prefix and the parser emits only the new deltas. For decoded text, feed the prefix through both
-//! stages once. Always use the result of [`StreamingProcessor::process`], which can already contain the message.
+//! [`ResponseParser::message_builder`] before passing any sampled tokens to the parser. The collector includes the
+//! prompt prefix and the parser emits only the new deltas. For decoded text, feed the prefix through both stages once.
+//! Always use the result of [`StreamingProcessor::process`], which can already contain the message.
 //!
 //! ```rust
 //! use ryft_sequences::{Message, MessageBuilder, Mistral5ResponseFormat, ResponseTextParser, Role, StreamingProcessor};
@@ -47,6 +47,7 @@
 //! After an error from `process`, call the parser directly with an empty chunk to drain preceding deltas from the
 //! failed chunk. A composed processor short-circuits on error and a failed `finish` consumes the parser.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem::{replace, take};
 use std::ops::Range;
@@ -58,8 +59,6 @@ use crate::{
     Alignment, AlignmentBuilder, Annotations, Bytes, SpecialTokenDecoding, StreamingProcessor, TokenId, Tokenizer,
     Tokens,
 };
-
-// TODO(eaplatanios): Review this module.
 
 /// Kind of a [`MessagePart`] in the response of a model.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -125,9 +124,9 @@ pub enum ResponseEnd {
     },
 }
 
-/// One field of a tool call or a step in reading an argument. The name can follow the arguments.
-/// A repeated argument object in a JSON envelope starts with [`Self::ResetArguments`] because only the final
-/// object contributes arguments to the call. Wait for a validated part before using its arguments.
+/// One field of a tool call or a step in reading an argument. The name can follow the arguments. A repeated argument
+/// object in a JSON envelope starts with [`Self::ResetArguments`] because only the final object contributes arguments
+/// to the call. Wait for a validated part before using its arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolCallDelta {
     /// Identifier supplied by the model, if any.
@@ -146,9 +145,9 @@ pub enum ToolCallDelta {
     Value(ValueDelta),
 }
 
-/// One step in reading a value. Arrays contain values and objects contain key and value pairs.
-/// A number arrives only when its spelling is complete. A literal holds an entire unquoted field for a consumer
-/// to interpret according to the tool's schema. String content arrives decoded, including across escapes.
+/// One step in reading a value. Arrays contain values and objects contain key and value pairs. A number arrives only
+/// when its spelling is complete. A literal holds an entire unquoted field for a consumer to interpret according to the
+/// tool's schema. String content arrives decoded, including across escapes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ValueDelta {
     /// JSON null.
@@ -187,6 +186,8 @@ pub enum ValueDelta {
     /// Closes the innermost object.
     ObjectEnd,
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Original argument text of one completed call. The order is the order of the calls in the response.
 /// Use [`ToolCall::from_json`] only with the JSON variant.
@@ -583,7 +584,10 @@ impl ResponseWriter {
             // The format can still fail later in the chunk. Preserve its diagnostic in preference to any
             // incomplete value the collector may have seen while processing that chunk.
             if matches!(batch.message, Ok(None)) {
-                batch.message = batch.builder.push(&delta);
+                batch.message = match delta {
+                    ResponseDelta::ToolCall(delta) => batch.builder.push_tool_call(Cow::Owned(delta)).map(|()| None),
+                    _ => batch.builder.push(&delta),
+                };
                 batch.builder.position += 1;
             }
         } else {
@@ -592,6 +596,7 @@ impl ResponseWriter {
     }
 
     /// Delivers one piece and returns the number of bytes the format consumed.
+    #[inline]
     fn process(
         &mut self,
         format: &mut dyn ResponseFormat,
@@ -1036,16 +1041,26 @@ impl<F: ResponseFormat> ResponseTextParser<F> {
         if self.writer.ignored {
             return Ok(());
         }
-        self.scanner.push(text);
-        while !self.writer.ignored && !self.scanner.rest().is_empty() {
-            let rest = self.scanner.rest();
+
+        // Borrow the chunk unless a marker or a field from the previous chunk is still pending.
+        let buffered = !self.scanner.rest().is_empty();
+        let mut rest = if buffered {
+            self.scanner.push(text);
+            self.scanner.rest()
+        } else {
+            text
+        };
+
+        let input_length = rest.len();
+        while !self.writer.ignored && !rest.is_empty() {
             if self.writer.is_ended {
                 return Err(unexpected_text(self.position));
             }
+
             self.writer.partial_marker = false;
             let ready = self.format.text_ready(rest);
             let markers = self.format.markers();
-            let (length, marker) = match ready.then(|| self.scanner.find(markers)).flatten() {
+            let (length, marker) = match ready.then(|| MarkerScanner::find(rest, markers)).flatten() {
                 Some(piece) => piece,
                 None if last => {
                     // At EOF a complete shorter delimiter wins over an unfinished longer one.
@@ -1055,13 +1070,22 @@ impl<F: ResponseFormat> ResponseTextParser<F> {
                 }
                 None => break,
             };
-            let text = &self.scanner.rest()[..length];
+
+            let text = &rest[..length];
             let piece = if marker.is_some() { ResponsePiece::Marker(text) } else { ResponsePiece::Text(text) };
             let range = self.position..self.position + length;
             let consumed = self.writer.process(&mut self.format, piece, range)?;
             self.position += consumed;
-            self.scanner.skip(consumed);
+            rest = &rest[consumed..];
         }
+
+        let consumed = input_length - rest.len();
+        if buffered {
+            self.scanner.skip(consumed);
+        } else if !rest.is_empty() && !self.writer.ignored {
+            self.scanner.push(&text[consumed..]);
+        }
+
         Ok(())
     }
 
@@ -1142,6 +1166,13 @@ impl MessageBuilder {
         Ok(())
     }
 
+    /// Batch parsing can transfer the strings of a call directly. A streaming consumer borrows the caller's deltas.
+    fn push_tool_call(&mut self, delta: Cow<'_, ToolCallDelta>) -> Result<(), RendererError> {
+        let invalid = || malformed(format!("invalid response delta at position {}", self.position));
+        let Some(Part::ToolCall(call)) = &mut self.part else { return Err(invalid()) };
+        call.push(delta).ok_or_else(invalid)
+    }
+
     /// Applies one delta. An invalid transition reports only its position because the payload can be private.
     fn push(&mut self, delta: &ResponseDelta) -> Result<Option<Message>, RendererError> {
         let position = self.position;
@@ -1160,10 +1191,7 @@ impl MessageBuilder {
                 });
             }
             ResponseDelta::Text(text) if !text.is_empty() => self.push_text(text)?,
-            ResponseDelta::ToolCall(delta) => {
-                let Some(Part::ToolCall(call)) = &mut self.part else { return Err(invalid()) };
-                call.push(delta).ok_or_else(invalid)?;
-            }
+            ResponseDelta::ToolCall(delta) => self.push_tool_call(Cow::Borrowed(delta))?,
             ResponseDelta::PartEnd => self.parts.push(self.part.take().and_then(Part::finish).ok_or_else(invalid)?),
             ResponseDelta::Boundary(_) if self.part.is_none() => {}
             ResponseDelta::End(reason) => {
@@ -1285,7 +1313,7 @@ impl MarkerScanner {
     /// Returns the piece that [`Self::next`] would return, but does not consume it. Use this to decide by its first
     /// marker how to read the text that follows.
     pub fn peek<'o>(&'o self, markers: &[&'o str]) -> Option<ResponsePiece<'o>> {
-        let (length, marker) = self.find(markers)?;
+        let (length, marker) = Self::find(self.rest(), markers)?;
         Some(marker.map_or_else(|| ResponsePiece::Text(&self.rest()[..length]), ResponsePiece::Marker))
     }
 
@@ -1300,7 +1328,7 @@ impl MarkerScanner {
     /// because the rest is empty or could be the start of a marker.
     pub fn next<'o>(&'o mut self, markers: &[&'o str]) -> Option<ResponsePiece<'o>> {
         let start = self.position;
-        let (length, marker) = self.find(markers)?;
+        let (length, marker) = Self::find(self.rest(), markers)?;
         self.position += length;
         Some(marker.map_or_else(|| ResponsePiece::Text(&self.text[start..self.position]), ResponsePiece::Marker))
     }
@@ -1318,8 +1346,7 @@ impl MarkerScanner {
 
     /// Returns the length of the next piece and, if it is a marker, that marker. Returns [`None`] if the rest is empty
     /// or could be the start of a marker.
-    fn find<'o>(&self, markers: &[&'o str]) -> Option<(usize, Option<&'o str>)> {
-        let rest = self.rest();
+    fn find<'o>(rest: &str, markers: &[&'o str]) -> Option<(usize, Option<&'o str>)> {
         for (index, _) in rest.char_indices() {
             let candidate = &rest[index..];
             // Most characters cannot start any marker. Only compare the full prefix on a matching first byte.
@@ -1406,19 +1433,20 @@ struct Call {
 
 impl Call {
     /// Consumes one call delta, returning [`None`] for an invalid transition.
-    fn push(&mut self, delta: &ToolCallDelta) -> Option<()> {
-        if let ToolCallDelta::Value(value) = delta {
+    fn push(&mut self, delta: Cow<'_, ToolCallDelta>) -> Option<()> {
+        if let ToolCallDelta::Value(value) = delta.as_ref() {
             return self.push_value(value);
         }
+
         if !self.parents.is_empty() {
             return None;
         }
 
         let Scope::Object(_, key @ None) = &mut self.scope else { return None };
-        match delta {
-            ToolCallDelta::Id(id) if self.id.is_none() => self.id = Some(id.clone()),
-            ToolCallDelta::Name(name) if self.name.is_none() => self.name = Some(name.clone()),
-            ToolCallDelta::Argument(name) => *key = Some(name.clone()),
+        match delta.into_owned() {
+            ToolCallDelta::Id(id) if self.id.is_none() => self.id = Some(id),
+            ToolCallDelta::Name(name) if self.name.is_none() => self.name = Some(name),
+            ToolCallDelta::Argument(name) => *key = Some(name),
             ToolCallDelta::ResetArguments => self.scope = Scope::default(),
             ToolCallDelta::Id(_) | ToolCallDelta::Name(_) | ToolCallDelta::Value(_) => return None,
         }
@@ -2672,6 +2700,21 @@ mod tests {
                 if message == "unexpected text at position 5 after the stop token",
         ));
         assert_eq!(final_message(&parser.process("").unwrap()), Message::text(Role::Assistant, "A"));
+    }
+
+    #[test]
+    fn test_response_text_parser_process_split_markers() {
+        let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        assert_eq!(parser.process("é[TH"), Ok(vec![PartStart(ResponsePartKind::Text), Text("é".to_string())]));
+
+        // The same chunk resolves the first marker and leaves the next one pending.
+        assert_eq!(
+            parser.process("INK]東京[/TH"),
+            Ok(vec![PartEnd, PartStart(ResponsePartKind::Reasoning), Text("東京".to_string())]),
+        );
+        assert_eq!(parser.process("INK]"), Ok(vec![PartEnd]));
+        assert_eq!(parser.process("λ</"), Ok(vec![PartStart(ResponsePartKind::Text), Text("λ".to_string())]));
+        assert_eq!(parser.finish("s>"), Ok(vec![PartEnd, End(ResponseEnd::Stop)]));
     }
 
     #[test]
