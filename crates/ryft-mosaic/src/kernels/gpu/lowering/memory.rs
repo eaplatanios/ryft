@@ -17,9 +17,9 @@
 //!   also prefetch matrix inputs and the tiles of a pipelined loop when a bulk copy does not apply.
 //! - **TMA copies** (`cp.async.bulk.tensor`) replace the copy groups of explicit copies when [`Options::with_tma`]
 //!   selects them. Each copy has its own descriptor, which the host builds, and its own transaction barrier. One join
-//!   at the start of the program publishes all of these barriers, and they retire after its last join. A copy needs
-//!   another join only if an earlier operation uses the same destination. The native transfers of images and gathered
-//!   rows follow the same protocol.
+//!   at the start of the program publishes all of these barriers. An independent block can exit after every thread
+//!   waits. A cluster or a block that reuses the storage retires the barriers after a final join. The native transfers
+//!   of images and gathered rows follow the same protocol.
 //! - **Bulk copies** (`cp.async.bulk`) load the tiles of a pipelined loop. All tiles of one iteration share one
 //!   transaction barrier, and the loop keeps one barrier per pipeline stage. Contiguous tiles need no descriptor. A
 //!   product pipeline can use the same barrier for strided matrices, which it copies with `cp.async.bulk.tensor` and
@@ -1108,7 +1108,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// In a cluster, the block barrier drains them as well.
     ///
     /// Every thread waits for a TMA transaction itself, which makes the tile visible to that thread without a block
-    /// barrier. The caller retires the transaction barrier later with [`Self::retire_copies`].
+    /// barrier. The caller [retires](Self::retire_copies) the transaction barrier before reuse or cluster exit.
     ///
     /// The block barrier publishes the result even if a wait for a later group or a capacity drain already completed
     /// the copy, because those waits only cover the transfers of each waiting thread. Consecutive waits in a pair

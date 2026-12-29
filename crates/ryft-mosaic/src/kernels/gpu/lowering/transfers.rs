@@ -6,7 +6,8 @@
 //! Both forms follow the protocol of explicit [TMA copies](super::memory). Each transfer has its own transaction
 //! barrier, and one join at the start of the program publishes all of them. Every thread waits for a transfer itself,
 //! so the consumers of the array need neither another join nor any knowledge of the transfer or the layout of the
-//! source. The barriers retire after the last join of the program.
+//! source. A block that executes one grid step on its own can exit after the reads. A cluster or a block that
+//! executes several steps also joins the waiters and invalidates the barriers as shown below.
 //!
 //! ```text
 //! Thread 0        initialize   fence   join   issue   wait   read   issue   wait   read   join   invalidate
@@ -341,8 +342,8 @@ impl Plan {
 impl<'c, 't> Lowering<'c, 't> {
     /// Issues the transfer that produces `output`, with all rows against one byte count, and waits for it in every
     /// thread. The caller must have [initialized](Self::initialize_copies) its transaction barrier at the start of the
-    /// program and [retires](Self::retire_copies) it after the last join. `source` is the parameter that the transfer
-    /// reads, and `values` are the lowered values of the entry region.
+    /// program and [retires](Self::retire_copies) it before reuse or cluster exit. `source` is the parameter that
+    /// the transfer reads, and `values` are the lowered values of the entry region.
     pub(super) fn transfer(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -907,6 +908,9 @@ mod tests {
         let schedule = KernelSchedule::new();
         let wide = definition(false, 0.0, [8, 32]);
         let module = Compiler.module(&context, &wide.verify().unwrap(), &target, &options, &schedule).unwrap();
+
+        // The block exits after this grid step. It never reuses the transaction barrier.
+        let [] = named_operations(&module, "nvvm.mbarrier.inval");
 
         // Both groups share one byte count. The second one starts after the four rows of the first one.
         let [charge] = named_operations(&module, "nvvm.mbarrier.arrive.expect_tx");

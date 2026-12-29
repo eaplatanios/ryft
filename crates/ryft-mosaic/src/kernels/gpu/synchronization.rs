@@ -204,7 +204,7 @@ pub enum SynchronizationError {
     },
 
     #[error(
-        "transaction barrier {} in {} initialized at {instruction} exits without invalidation",
+        "transaction barrier {} in {} initialized at {instruction} is still in use at exit",
         barrier.atom(),
         barrier.region(),
     )]
@@ -823,7 +823,8 @@ impl CtaSynchronization {
     ///
     /// A copy group wait completes only the issuing thread's copies. A transaction wait acquires its exact generation
     /// once the recorded arrivals and transfer bytes match. A CTA barrier publishes that completion. The simulator
-    /// reports a deadlock if no thread can progress. Every initialized transaction barrier must be invalidated.
+    /// reports a deadlock if no thread can progress. An independent CTA can exit with a transaction barrier
+    /// once all threads have acquired its last generation. Reuse and cluster exit still require invalidation.
     ///
     /// # Errors
     ///
@@ -838,7 +839,7 @@ impl CtaSynchronization {
                 }));
             }
         }
-        state.finish()
+        state.finish(false)
     }
 
     /// Replays two CTAs with matching participant counts and storage types. Each CTA owns independent local storage and
@@ -918,7 +919,7 @@ impl CtaSynchronization {
                         }
                     }
 
-                    state.finish()?;
+                    state.finish(true)?;
                 }
 
                 return Ok(trace);
@@ -3114,7 +3115,7 @@ impl<'o> CtaState<'o> {
     }
 
     /// Verifies resource lifetimes after the last event and returns the completed trace.
-    fn finish(self) -> Result<Vec<(u32, InstructionId)>, SynchronizationError> {
+    fn finish(self, clustered: bool) -> Result<Vec<(u32, InstructionId)>, SynchronizationError> {
         let Self {
             uncommitted,
             groups,
@@ -3123,6 +3124,7 @@ impl<'o> CtaState<'o> {
             tensor_operations,
             tensor_memory,
             transactions,
+            acquired,
             trace,
             ..
         } = self;
@@ -3172,7 +3174,13 @@ impl<'o> CtaState<'o> {
 
         if let Some((barrier, state)) = transactions
             .iter()
-            .filter(|(_, state)| !state.invalidated)
+            .filter(|(barrier, state)| {
+                !state.invalidated
+                    && (clustered
+                        || acquired
+                            .get(&(**barrier, state.generation))
+                            .is_none_or(|observers| !observers.iter().all(|observed| *observed)))
+            })
             .min_by_key(|(_, state)| state.instruction)
         {
             return Err(SynchronizationError::TransactionExit { instruction: state.instruction, barrier: *barrier });
@@ -5591,6 +5599,11 @@ mod tests {
         unpublished
             .record(0, instruction(4), SynchronizationEvent::WaitBarrier { barrier: value(2), generation: 0 })
             .unwrap();
+        assert_eq!(
+            unpublished.simulate(),
+            Err(SynchronizationError::TransactionExit { instruction: instruction(0), barrier: value(2) }),
+        );
+
         let mut reused = unpublished.clone();
         unpublished
             .record(0, instruction(5), SynchronizationEvent::InvalidateBarrier { barrier: value(2) })
@@ -5621,6 +5634,8 @@ mod tests {
         let invalidation = SynchronizationEvent::InvalidateBarrier { barrier };
         let mut waited = transaction_plan(2);
         collective(&mut waited, 4, SynchronizationEvent::WaitBarrier { barrier, generation: 0 });
+        assert!(waited.simulate().is_ok());
+
         let mut invalidated = waited.clone();
         invalidated.record(0, instruction(5), invalidation.clone()).unwrap();
         assert_eq!(

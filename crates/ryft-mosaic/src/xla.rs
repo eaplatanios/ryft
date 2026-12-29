@@ -79,7 +79,8 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extensi
 
 impl MosaicGpuCustomCallAdapter {
     /// Binds a verified communication protocol to one native Mosaic GPU program per device. The kernel reads
-    /// and writes peer buffers directly. The runtime maps the buffers and rendezvous counters for each invocation.
+    /// and writes peer buffers directly. Only buffers accessed by another device need entries in the address table.
+    /// Transfers of local buffers use the addresses supplied to the kernel.
     ///
     /// Pass the returned [binding](PeerKernelBinding::binding) to the compilation options and
     /// [stage](PeerKernelBinding::stage) the call directly inside a checked manual shard map. Use the protocol's
@@ -122,11 +123,13 @@ impl MosaicGpuCustomCallAdapter {
     }
 
     /// Binds a [peer protocol](PeerProtocol) as in [`Self::bind_peers`], using `multimem` instructions for eligible
-    /// transfers over all devices in the mesh. XLA allocates the corresponding outputs in collective memory. Multicast
+    /// transfers over all devices in the mesh. XLA allocates the corresponding outputs and the private counters in
+    /// collective memory. When all other buffers are local, the runtime can reuse the whole address table. Multicast
     /// stores accept disjoint windows of any element type if their offsets and length are multiples of 16 bytes, and
     /// other windows of 32- or 64-bit integers and floats. Reductions accept 32- or 64-bit integers in outputs, because
-    /// XLA maps only outputs symmetrically. Other steps, including floating-point reductions, retain their order and
-    /// ordinary peer accesses. So do multicasts that several blocks share, because ordinary stores are then faster.
+    /// the adapter leaves ordinary inputs outside collective memory. Other steps, including floating-point reductions,
+    /// retain their order and ordinary peer accesses. So do multicasts shared by several blocks, for which ordinary
+    /// stores are faster.
     ///
     /// This requires PTX 8.1 or later and a CUDA system with multicast memory. The pinned runtime checks the
     /// hardware and establishes the symmetric mappings when preparing the executable. Use [`Self::bind_peers`]
@@ -234,11 +237,16 @@ impl PeerAdapter {
         let counters = u32::try_from(self.0.counter_words()).map_err(|_| KernelCallError::Invalid {
             message: "Mosaic GPU peer counter count exceeds the supported range".into(),
         })?;
-        let plan = self.0.clone();
+        let mut outputs = self.0.symmetric_outputs().to_vec();
+        if !outputs.is_empty() {
+            // The private counter result follows all the ordinary outputs.
+            outputs.push(protocol.kernel().definition().operation().parameter_output_types().count());
+        }
+
         let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
             Compiler,
             target,
-            options.with_peers(plan.clone()),
+            options.with_peers(self.0.clone()),
             schedule,
             self,
             1,
@@ -248,14 +256,14 @@ impl PeerAdapter {
         // instructions. The device barrier of the custom call precedes all kernels, so the first steps can access the
         // buffers of other devices without a signal. The waits of the protocol or a final rendezvous protect every
         // buffer through the last remote access.
-        unsafe { PeerKernelBinding::new(protocol, binding, counters, plan.symmetric_outputs()) }
+        unsafe { PeerKernelBinding::new(protocol, binding, counters, &outputs) }
     }
 }
 
 impl KernelCustomCallAdapter<CompiledKernel, GpuOperation> for PeerAdapter {
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
         let mut key = format!(
-            "Mosaic GPU peer embedding 1; target {MOSAIC_GPU_FFI_TARGET}; source {MOSAIC_GPU_SERDE_VERSION}; \
+            "Mosaic GPU peer embedding 2; target {MOSAIC_GPU_FFI_TARGET}; source {MOSAIC_GPU_SERDE_VERSION}; \
              resources {MOSAIC_GPU_RESOURCE_SCHEMA_VERSION}; inputs then counters then outputs then counters; \
              row-major; ordered local ranks; device barrier"
         );
@@ -276,22 +284,33 @@ impl KernelCustomCallAdapter<CompiledKernel, GpuOperation> for PeerAdapter {
             });
         }
         let ranks = (0..self.0.ranks()).map(|rank| rank.to_string()).collect::<Vec<_>>().join(",");
-        let mut call = checked_call(kernel, compiled, true)?
-            .with_attribute("xla_replica_ids", ranks)
-            .with_attribute("skip_device_barrier", false);
+        let call = checked_call(kernel, compiled, true)?;
+        let buffers = compiled.buffer_types().len();
+        let inputs = buffers - call.output_types().len();
+        let peers = self.0.peer_buffers(compiled.parameter_slots(), buffers);
 
-        // XLA appends an input of zeroed counters and an aliased output. The handler counts both slots
-        // when mapping the flat list of inputs followed by outputs. Only ordinary outputs use multimem.
-        if !self.0.symmetric_outputs().is_empty() {
-            let first = compiled.buffer_types().len() - call.output_types().len() + 1;
-            let mut flags = vec!["0"; compiled.buffer_types().len() + 2];
-            for &index in self.0.symmetric_outputs() {
-                flags[first + index] = "1";
+        // ParameterMemoryMode in mosaic_gpu.proto assigns 1 to local, 2 to peer and 3 to symmetric memory.
+        // XLA inserts a zeroed counter array after the inputs and its alias after the outputs. Other ranks
+        // write these counters even when the body only reads local inputs.
+        let mut modes = vec!["2"; buffers + 2];
+        for (buffer, peer) in peers.into_iter().enumerate() {
+            if !peer {
+                modes[buffer + usize::from(buffer >= inputs)] = "1";
             }
-            call = call.with_attribute("symmetric_memory_parameters", flags.join(","));
         }
 
-        Ok(call)
+        if !self.0.symmetric_outputs().is_empty() {
+            modes[inputs] = "3";
+            modes[buffers + 1] = "3";
+            for &output in self.0.symmetric_outputs() {
+                modes[inputs + 1 + output] = "3";
+            }
+        }
+
+        Ok(call
+            .with_attribute("xla_replica_ids", ranks)
+            .with_attribute("skip_device_barrier", false)
+            .with_attribute("parameter_memory_modes", modes.join(",")))
     }
 }
 
@@ -474,7 +493,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             String::from_utf8(key).unwrap(),
-            "Mosaic GPU embedding 1; target mosaic_gpu_v2; source 9; resources 4; inputs then optional assertion \
+            "Mosaic GPU embedding 1; target mosaic_gpu_v2; source 9; resources 6; inputs then optional assertion \
              token then outputs then optional assertion token; row-major; no collectives; no custom barrier",
         );
     }
@@ -730,6 +749,7 @@ mod tests {
                 ("use_custom_barrier".to_owned(), CustomCallAttribute::Boolean(false)),
                 ("xla_replica_ids".to_owned(), CustomCallAttribute::String("0,1".to_owned())),
                 ("skip_device_barrier".to_owned(), CustomCallAttribute::Boolean(false)),
+                ("parameter_memory_modes".to_owned(), CustomCallAttribute::String("1,2,2,2".to_owned())),
             ],
         );
 
@@ -781,8 +801,8 @@ mod tests {
         let bound =
             MosaicGpuCustomCallAdapter::bind_peers(&protocol, target.clone(), options.clone(), schedule).unwrap();
 
-        // Only the source of the reduction needs a symmetric address. The counters, local input and destination
-        // use ordinary peer mappings. All devices and the adapter must agree on the selected result slots.
+        // The source of the reduction and both occurrences of the counters use symmetric addresses.
+        // The input and the destination stay local, so the runtime needs no peer lookup.
         let symmetric =
             MosaicGpuCustomCallAdapter::bind_multimem_peers(&protocol, target.clone(), options.clone(), schedule)
                 .unwrap();
@@ -793,7 +813,7 @@ mod tests {
         let call = PeerAdapter(plan).custom_call(&verified, &compiled).unwrap();
         assert_eq!(
             call.attributes().last(),
-            Some(&("symmetric_memory_parameters".into(), CustomCallAttribute::String("0,0,1,0,0".into()))),
+            Some(&("parameter_memory_modes".into(), CustomCallAttribute::String("1,3,3,1,3".into()))),
         );
 
         // The native call stages one local input. Collectives have no way to run in the middle of the body.

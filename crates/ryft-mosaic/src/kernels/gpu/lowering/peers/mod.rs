@@ -312,6 +312,34 @@ impl PeerPlan {
         Ok(self)
     }
 
+    /// Marks the ordinary buffers that another rank can access. All ranks share a single address table layout,
+    /// so even a transfer on just one rank determines the mapping on every rank. A direct input names the buffer
+    /// of its source, not the placeholder argument that the body replaces.
+    pub(crate) fn peer_buffers(&self, slots: &[usize], buffers: usize) -> Vec<bool> {
+        let mut peers = vec![false; buffers];
+        for binding in self.bindings.iter() {
+            let parameter = match *binding {
+                PeerBinding::Input { source, .. } => source,
+                PeerBinding::Output { parameter } => parameter,
+                _ => unreachable!("peer bindings checked at plan construction"),
+            };
+            peers[slots[parameter]] = true;
+        }
+
+        for (rank, program) in self.programs.iter().enumerate() {
+            for step in program.phases.iter().flatten() {
+                let Step::Transfer(transfer) = step else { continue };
+                for access in [transfer.source(), transfer.destination()] {
+                    if access.owners() & !(1 << rank) != 0 {
+                        peers[slots[access.parameter()]] = true;
+                    }
+                }
+            }
+        }
+
+        peers
+    }
+
     /// Result slots that need symmetric allocation, before the adapter appends the private counters.
     pub(crate) fn symmetric_outputs(&self) -> &[usize] {
         &self.symmetric_outputs
@@ -409,7 +437,8 @@ impl PeerPlan {
 
     /// Adds the device address table to the kernel arguments in `layout`. XLA passes the zeroed counters after the
     /// inputs and again after the outputs, so the slot of every output grows by one and the table follows the second
-    /// copy. The kernel finds the counters through the table. XLA also appends a host table, which the kernel ignores.
+    /// copy. Only symmetric mappings need the counter argument to compute its offset within the allocation.
+    /// XLA also appends a host table, which the kernel ignores.
     pub(super) fn buffer_layout(&self, mut layout: Vec<(usize, ArrayType)>, inputs: usize) -> Vec<(usize, ArrayType)> {
         for (slot, _) in &mut layout[inputs..] {
             *slot += 1;
@@ -418,6 +447,9 @@ impl PeerPlan {
         let buffers = layout.len() + 2;
         let multicast = usize::from(!self.symmetric_outputs.is_empty());
         let words = HEADER_WORDS + buffers * (self.ranks() + multicast);
+        if multicast != 0 {
+            layout.push((inputs, ArrayType::new_static(DataType::U32, [self.counter_words()])));
+        }
         layout.push((buffers, ArrayType::new_static(DataType::U64, [words])));
         layout
     }
@@ -441,8 +473,18 @@ impl PeerPlan {
     ) -> Result<(), Error> {
         let location = lowering.location;
         let context = lowering.mlir_context;
-        let (&metadata, globals) = globals.split_last().unwrap();
+        let (&metadata, arguments) = globals.split_last().unwrap();
+        let globals = &arguments[..plan.buffer_types.len()];
+        let peers = self.peer_buffers(&plan.buffer_indices, globals.len());
+        let mut local = vec![None; globals.len() + 2];
+        for (buffer, &argument) in globals.iter().enumerate() {
+            if !peers[buffer] {
+                local[buffer + usize::from(buffer >= inputs)] = Some(argument);
+            }
+        }
+
         let mut memory = PeerMemory {
+            local,
             metadata,
             ranks: self.ranks(),
             counters: inputs,
@@ -459,7 +501,7 @@ impl PeerPlan {
         // The binding marks these outputs before the number of blocks is known. The runtime then expects their offsets
         // even if all multicasts are shared and use ordinary addresses, in which case no access needs an alias fence.
         let shared = self.blocks == 1 && blocks > 1;
-        memory.map_outputs(lowering, block, rank, globals, self.symmetric_outputs())?;
+        memory.map_buffers(lowering, block, rank, arguments, self.symmetric_outputs())?;
         memory.multicast = !self.symmetric_outputs().is_empty() && !self.multimem_outputs(shared).is_empty();
 
         // A direct input of rank r reads from r − 1, and a direct output writes to r + 1. Both name the
@@ -490,12 +532,12 @@ impl PeerPlan {
             }
         }
 
-        // All ranks can access the outputs of this rank while the body is paused. Use the addresses of the transfers
-        // in the body as well, so that no compiler pass can assume that only the body accesses an argument.
+        // While the body is paused another rank can access a shared output. Use the same address in the body
+        // and the transfers to preserve aliasing. Local outputs already use the argument in both places.
         if self.programs[0].phases.len() > 2 {
             let owner = append(block, arith::index_castui(rank, context.index_type(), location)?)?;
             for (parameter, &buffer) in plan.buffer_indices.iter().enumerate() {
-                if buffer >= inputs && !self.bindings.contains(&PeerBinding::Output { parameter }) {
+                if buffer >= inputs && peers[buffer] && !self.bindings.contains(&PeerBinding::Output { parameter }) {
                     redirect(lowering, block, parameter, buffer + 1, owner)?;
                 }
             }
@@ -739,6 +781,10 @@ struct PeerMemory<'c, 't> {
     /// Physical buffer count including both occurrences of the aliased counter array.
     buffers: usize,
 
+    /// Original arguments for local buffers, indexed by physical slot. Their address table entries are null,
+    /// including the entry for this rank.
+    local: Vec<Option<KernelValue<'c, 't>>>,
+
     /// Byte offsets of symmetric buffers from the base of their allocations, keyed by physical slot. The address table
     /// contains only the bases, for ordinary addresses as well as for multicast addresses.
     offsets: Vec<(usize, KernelValue<'c, 't>)>,
@@ -783,6 +829,12 @@ impl<'c, 't> PeerMemory<'c, 't> {
         slot: usize,
         rank: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
+        if let Some(argument) = self.local[slot] {
+            let pointer = append(block, memref::extract_aligned_pointer_as_index(argument, lowering.location)?)?;
+            let word = lowering.mlir_context.signless_integer_type(64);
+            return append(block, arith::index_castui(pointer, word, lowering.location)?);
+        }
+
         let index = lowering.index(block, HEADER_WORDS + slot * self.ranks + rank)?;
         let base = self.word(lowering, block, index)?;
         self.parameter_address(lowering, block, slot, base)
@@ -1599,6 +1651,10 @@ mod tests {
             PeerStep::Run,
         ];
         let plan = PeerPlan::new(&kernel.verify_protocol(&mesh(2), [&leader, &follower]).unwrap()).unwrap();
+        // Only the middle output crosses ranks. The leader reads the first output locally, and each rank
+        // writes its own last output.
+        assert_eq!(plan.peer_buffers(&[0, 1, 2, 3], 4), [false, false, true, false]);
+
         let phases = plan.programs.iter().map(|program| {
             let names = program.phases.iter().map(|steps| {
                 let names = steps.iter().map(|step| match step {
@@ -1658,7 +1714,7 @@ mod tests {
                 if reason == "no transfer can use a symmetric memory mapping",
         ));
 
-        // XLA can map an output symmetrically but not an input, so a reduction of inputs reads ordinary addresses.
+        // A reduction of ordinary inputs uses peer addresses even when the caller requests multicast memory.
         let reduce = |parameter| {
             let (source, destination) = (PeerWindow::new(parameter, 0), PeerWindow::new(1, 0));
             PeerStep::LoadReduce { source, destination, elements: 4, reduction: PeerReduction::Sum }
@@ -1666,7 +1722,9 @@ mod tests {
         for (parameter, outputs) in [(0, vec![]), (1, vec![0])] {
             let sender = [EXCHANGE.as_slice(), &[reduce(parameter)]].concat();
             let protocol = kernel.verify_protocol(&mesh, [&sender, &EXCHANGE]).unwrap();
-            assert_eq!(PeerPlan::new(&protocol).unwrap().multimem_outputs(false), outputs);
+            let plan = PeerPlan::new(&protocol).unwrap();
+            assert_eq!(plan.multimem_outputs(false), outputs);
+            assert_eq!(plan.peer_buffers(&[0, 1], 2), [parameter == 0, true]);
         }
 
         // PTX has no multicast store for a single narrow element, so only aligned groups of 16 bytes qualify.
@@ -2154,13 +2212,19 @@ mod tests {
             let schedule = KernelSchedule::default().with_persistent_workers(NonZeroUsize::new(workers).unwrap());
             let module = Compiler.module(&context, &verified, &target, &options, &schedule).unwrap();
             let operations = operations(&module);
-            let mut offsets = Vec::new();
-            let mut remaining = operations.iter();
-            while remaining.any(|other| other.name().as_str() == Ok("memref.extract_aligned_pointer_as_index")) {
-                let offset = remaining.find(|other| other.name().as_str() == Ok("arith.subi")).unwrap();
-                offsets.push(offset.result(0).unwrap().as_ref());
-            }
+            let offsets = operations
+                .iter()
+                .filter(|operation| operation.name().as_str() == Ok("arith.subi"))
+                .filter(|operation| operation.result(0).unwrap().r#type().unwrap() == context.signless_integer_type(64))
+                .map(|operation| operation.result(0).unwrap().as_ref())
+                .collect::<Vec<_>>();
 
+            // The last offset belongs to the counters. Count only uses of the ordinary outputs.
+            assert_eq!(
+                offsets.len(),
+                plan.symmetric_outputs().len() + usize::from(!plan.symmetric_outputs().is_empty())
+            );
+            let offsets = &offsets[..plan.symmetric_outputs().len()];
             let uses = operations
                 .iter()
                 .filter(|operation| operation.operand_values().any(|value| offsets.contains(&value.unwrap())))
@@ -2477,9 +2541,9 @@ mod tests {
         }
         accesses.dedup();
 
-        // Four header words precede one row of three addresses per buffer. Rows two and three belong to the outputs.
+        // Four header words precede one row of three addresses per buffer. The local copy needs no table lookup.
         // Each rank writes the tile of the next rank. After the exchange it reads the tile that it received.
-        let expected = [("store", [11, 12, 10]), ("wait", [0; 3]), ("load", [10, 11, 12]), ("store", [13, 14, 15])];
+        let expected = [("store", [11, 12, 10]), ("wait", [0; 3]), ("load", [10, 11, 12])];
         assert_eq!(accesses, expected);
         assert_serializes(&module);
     }

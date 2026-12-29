@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added `mosaic_gpu.cumulative_reduction` and `CumulativeReductionKind` for inclusive scans in either direction.
+
+### Removed
+
+- Removed `mosaic_gpu.reinterpret_cast` from the Mosaic GPU wrappers following its removal from JAX.
+
 ## [0.0.4] - 2026-12-21
 
 ### Added

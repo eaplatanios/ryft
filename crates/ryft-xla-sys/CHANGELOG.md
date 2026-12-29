@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `XLA_BUILD`, the number of the native build for `XLA_COMMIT`. Native archives are now released as
   `ryft-xla-sys-<XLA_COMMIT>-<XLA_BUILD>`, so a commit can be rebuilt without replacing published archives.
 
+### Changed
+
+- Updated JAX to `0b6c3c1920bbb531972484e135636c0bf6dd0c19` for Mosaic GPU resource version 6. Native build 4 retains
+  the XLA and PJRT versions of build 3. The handler accepts a memory mode for each buffer and can reuse the collective
+  address table across launches.
+
 ### Fixed
 
 - The Triton compiler accepts accelerated CUDA targets such as `9.0a` and `10.3a` and rejects architectures that XLA

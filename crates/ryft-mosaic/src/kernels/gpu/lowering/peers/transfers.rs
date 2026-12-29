@@ -122,7 +122,7 @@ impl<'c, 't> PeerMemory<'c, 't> {
     /// The XLA adapter registers an entire symmetric allocation. Its peer and multicast addresses therefore
     /// point to the start of the allocation, even for a buffer that starts partway through it. Compute the offset
     /// from the original local memref before the body redirects any peer parameters.
-    pub(super) fn map_outputs(
+    pub(super) fn map_buffers(
         &mut self,
         lowering: &Lowering<'c, 't>,
         block: &mut DetachedBlock<'c, 't>,
@@ -136,12 +136,15 @@ impl<'c, 't> PeerMemory<'c, 't> {
 
         let location = lowering.location;
         let owner = append(block, arith::index_castui(rank, lowering.mlir_context.index_type(), location)?)?;
-        for &output in outputs {
-            // The metadata includes the private counter input. The ordinary global memrefs omit it.
+        // The ordinary arguments omit the counter input. Its local memref follows all the ordinary outputs.
+        let counters = (self.counters, *globals.last().unwrap());
+        let buffers = outputs.iter().map(|&output| {
             let buffer = self.counters + output;
-            let slot = buffer + 1;
+            (buffer + 1, globals[buffer])
+        });
+        for (slot, argument) in buffers.chain([counters]) {
             let allocation = self.address_on(lowering, block, slot, owner)?;
-            let pointer = append(block, memref::extract_aligned_pointer_as_index(globals[buffer], location)?)?;
+            let pointer = append(block, memref::extract_aligned_pointer_as_index(argument, location)?)?;
             let word = lowering.mlir_context.signless_integer_type(64);
             let address = append(block, arith::index_castui(pointer, word, location)?)?;
             let offset = append(block, arith::subi(address, allocation, location)?)?;

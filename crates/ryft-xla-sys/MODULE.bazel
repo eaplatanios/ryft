@@ -23,11 +23,11 @@ XLA_SHA256 = "c4c7718897102ca5436bf823fa15746389144d0a5fe9ab5798248b5c27b04456"
 # `ryft-xla-sys-<XLA_COMMIT>-<XLA_BUILD>`. Published crates verify the checksums of their archives,
 # so a build with different contents needs a new number.
 # buildifier: disable=unused-variable
-XLA_BUILD = "3"
+XLA_BUILD = "4"
 
-JAX_COMMIT = "9564ca1d3df0d312cad4346458b8d41ce5204ff7"
+JAX_COMMIT = "0b6c3c1920bbb531972484e135636c0bf6dd0c19"
 
-JAX_SHA256 = "b19d4509c7c07b7e320ec7fca98e55103498b7665b66d2d6814b555b3f7c0031"
+JAX_SHA256 = "985bdaa4e735ec5ae49961ce96d57c9d54f91b00d9228697cd0ad9ccb45370d7"
 
 TRITON_COMMIT = "5155a9a3901a8243f36b6af3377d8260c6e8405a"
 
@@ -55,9 +55,7 @@ archive_override(
     patch_strip = 1,
     patches = [
         "//patches:jax-mosaic-c-api-visibility.patch",
-        "//patches:jax-mosaic-gpu-mbarrier-serde.patch",
         "//patches:jax-mosaic-gpu-runtime-symbols.patch",
-        "//patches:jax-mosaic-xla-target-lowering.patch",
     ],
     sha256 = JAX_SHA256,
     strip_prefix = "jax-{commit}".format(commit = JAX_COMMIT),
@@ -69,6 +67,18 @@ archive_override(
 
 # Module overrides apply only at the root. Use XLA's pinned patches and the source integrity from each BCR release.
 XLA_PATCH_URL = "https://raw.githubusercontent.com/openxla/xla/{}/third_party/".format(XLA_COMMIT)
+
+# JAX declares this module without a version. Only the root module can override its archive.
+archive_override(
+    module_name = "rules_fortran",
+    integrity = "sha256-ygfBIwCt4Kfl//kuuVzCfkYYr5k4Qbkql4TSOcNMdVc=",
+    remote_patch_strip = 1,
+    remote_patches = {
+        "https://raw.githubusercontent.com/jax-ml/jax/{}/third_party/rules_fortran/toolchains.patch".format(JAX_COMMIT): "sha256-49YbzI4oXq1Y0K32QOMUJHI+ibNo50Tm5wbd8jDBIgs=",
+    },
+    strip_prefix = "rules_fortran-f0cac73ebdcbda7bc01b38b8a4ee33869416c220",
+    urls = ["https://github.com/miinso/rules_fortran/archive/f0cac73ebdcbda7bc01b38b8a4ee33869416c220.tar.gz"],
+)
 
 archive_override(
     module_name = "rules_ml_toolchain",

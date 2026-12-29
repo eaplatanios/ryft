@@ -62,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `with_default_f32_dot_precision` now also applies to ragged dots with two `F32` inputs. They previously used the
   backend default, which can round inputs before multiplying them. Tuning records made with a non-default precision are
   measured again.
+- `PeerKernelBinding::new` accepts the private counter result immediately after the ordinary outputs in
+  `collective_outputs`. XLA places both sides of its alias in collective memory.
 
 ### Fixed
 

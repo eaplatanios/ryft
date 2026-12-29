@@ -8,7 +8,7 @@ use crate::bindings::{
 pub const MOSAIC_GPU_SERDE_VERSION: i32 = 9;
 
 /// Version of the serialized `MosaicGpuKernelProto` resource schema consumed by the pinned JAX runtime.
-pub const MOSAIC_GPU_RESOURCE_SCHEMA_VERSION: i32 = 4;
+pub const MOSAIC_GPU_RESOURCE_SCHEMA_VERSION: i32 = 6;
 
 /// XLA FFI target registered by the pinned JAX Mosaic GPU runtime.
 pub const MOSAIC_GPU_FFI_TARGET: &str = "mosaic_gpu_v2";
@@ -23,6 +23,7 @@ pub enum MlirMosaicGpuEnumAttribute {
     RYFT_MLIR_MOSAIC_GPU_ENUM_ATTRIBUTE_MULTIMEM_LOAD_REDUCTION_TYPE = 4,
     RYFT_MLIR_MOSAIC_GPU_ENUM_ATTRIBUTE_ATOMIC_OP_TYPE = 5,
     RYFT_MLIR_MOSAIC_GPU_ENUM_ATTRIBUTE_TMEM_LOAD_REDUCTION = 6,
+    RYFT_MLIR_MOSAIC_GPU_ENUM_ATTRIBUTE_CUMULATIVE_REDUCTION_KIND = 7,
 }
 
 unsafe extern "C" {

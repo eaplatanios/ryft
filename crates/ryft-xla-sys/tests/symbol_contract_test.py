@@ -86,7 +86,7 @@ def check_mosaic_surface(jax_root: Path, ryft_mlir_root: Path) -> None:
     )
     interface_names = sorted(set(re.findall(r'AttrInterface<"([^"]+)"', tablegen)))
 
-    expected_counts = {"attributes": 18, "interfaces": 1, "operations": 46, "types": 3}
+    expected_counts = {"attributes": 19, "interfaces": 1, "operations": 46, "types": 3}
     actual_counts = {
         "attributes": len(attribute_names),
         "interfaces": len(interface_names),
@@ -281,8 +281,8 @@ def check_versions_and_routes(jax_root: Path, ryft_xla_sys_root: Path, ryft_mlir
 
     custom_call_path = MOSAIC_RUNTIME_DIRECTORY / "custom_call.cc"
     custom_call_text = read(jax_root, custom_call_path)
-    resource_match = re.search(r"kernel_proto\.set_version\((\d+)\);", custom_call_text)
-    if resource_match is None:
+    resource_match = re.search(r"constexpr int kKernelProtoVersion\s*=\s*(\d+);", custom_call_text)
+    if resource_match is None or "kernel_proto.set_version(kKernelProtoVersion);" not in custom_call_text:
         raise ContractError(f"failed to extract Mosaic resource version from `{custom_call_path}`")
     targets = sorted(set(re.findall(r'XLA_FFI_REGISTER_HANDLER\([^;]+?"([^"]+)"', custom_call_text, re.DOTALL)))
     if "mosaic_gpu_v2" not in targets:
@@ -565,6 +565,7 @@ OPERATIONS = [
     "async_store_tmem",
     "broadcast_in_dim",
     "broadcasted_iota",
+    "cumulative_reduction",
     "custom_primitive",
     "debug_print",
     "get_cluster_ref",
@@ -575,7 +576,6 @@ OPERATIONS = [
     "optimization_barrier",
     "print_layout",
     "query_cluster_cancel",
-    "reinterpret_cast",
     "return",
     "run_scoped",
     "slice_smem",
@@ -599,6 +599,7 @@ ATTRIBUTES = [
     "AtomicOpType",
     "CopyPartitioned",
     "CopyReplicated",
+    "CumulativeReductionKind",
     "Dimension",
     "MultimemLoadReductionType",
     "OOBFillMode",
@@ -674,7 +675,8 @@ class SourceFixture:
             self.jax,
             "jaxlib/mosaic/gpu/custom_call.cc",
             """
-kernel_proto.set_version(1);
+constexpr int kKernelProtoVersion = 1;
+kernel_proto.set_version(kKernelProtoVersion);
 XLA_FFI_REGISTER_HANDLER(api, "mosaic_gpu_v2", "CUDA", handlers);
 void** MosaicGpuCompile(const char* module, int size);
 void MosaicGpuUnload(void** value);

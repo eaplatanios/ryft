@@ -284,7 +284,7 @@ combined check once per CPU platform and tests the checker with `python -m unitt
 
 The portable archive exposes the Mosaic GPU dialect C API and the `mosaic_gpu-serde` pass. Programs cross the compiler
 boundary as MLIR bytecode. The [Rust constants][mosaic-gpu] specify serde version 9, `MosaicGpuKernelProto` resource
-version 4, and the `mosaic_gpu_v2` XLA FFI target. The private wheel functions `MosaicGpuCompile`, `MosaicGpuUnload`,
+version 6, and the `mosaic_gpu_v2` XLA FFI target. The private wheel functions `MosaicGpuCompile`, `MosaicGpuUnload`,
 and `MosaicGpuClearKernelCache` are outside the supported ABI.
 
 Only the Linux CUDA PJRT plugin links JAX's Mosaic GPU runtime, passes, target support, and custom call registration.

@@ -405,7 +405,8 @@ fn custom_call_token_class(operation: &CustomCallOperation) -> Result<Option<Eff
 /// `has_side_effect = true`, which keeps it alive without ordering it and gives its handler the same ABI without tokens
 /// as a pure call, matching JAX's `has_side_effect=True`. A native peer call with [`PEER_COUNTERS_ATTRIBUTE`] is marked
 /// the same way, and its handler receives a zeroed counter buffer as an additional trailing input that a private output
-/// aliases. [`PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE`] requests collective memory for the listed outputs of such a call.
+/// aliases. [`PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE`] requests collective memory for the listed outputs of such a call
+/// and for the counter input if the private output is among them.
 /// The XLA runtime resolves handlers through the target name at execution time (e.g., handlers registered with
 /// [`Client::register_ffi_handler`](ryft_pjrt::Client::register_ffi_handler)).
 #[allow(clippy::too_many_arguments)]
@@ -519,11 +520,22 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
     let collective_outputs = operation.attributes().iter().find(|(name, _)| name == PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE);
     if let Some((_, CustomCallAttribute::Array(CustomCallArrayAttribute::U64(outputs)))) = collective_outputs {
         let spaces = outputs.iter().map(|output| format!("{output}:7")).collect::<Vec<_>>().join(",");
-        let attribute = mlir_context.named_attribute(
+        let results = mlir_context.named_attribute(
             mlir_context.identifier("results_memory_spaces"),
             mlir_context.string_attribute(format!("{{{spaces}}}").as_str()),
         );
-        call.set_discardable_attribute("mhlo.frontend_attributes", mlir_context.dictionary_attribute(&[attribute]));
+        let mut attributes = vec![results];
+        if let Some((input, output)) = counter_alias
+            && outputs.last() == Some(&(output as u64))
+        {
+            // XLA requires the same memory space on both sides of the counter alias.
+            attributes.push(mlir_context.named_attribute(
+                mlir_context.identifier("operands_memory_spaces"),
+                mlir_context.string_attribute(format!("{{{input}:7}}").as_str()),
+            ));
+        }
+
+        call.set_discardable_attribute("mhlo.frontend_attributes", mlir_context.dictionary_attribute(&attributes));
     }
 
     let lowered = block.append_operation(call)?;
@@ -2423,14 +2435,15 @@ mod tests {
         let matrix = test_matrix_type(2, 3);
         let input = matrix.lower_i64_splat(0, &mut block, location)?;
 
-        // The indices select the first and third results and stay out of the attributes that the handler receives.
+        // The indices select the first and third results and the counter alias. They stay out of the attributes
+        // that the handler receives.
         let operation = CustomCallOperation::new("ryft.test.peers", vec![matrix.clone(); 3])
             .with_attribute("scale", 2i64)
             .with_attribute(PEER_COUNTERS_ATTRIBUTE, 3u32);
         for collective in [false, true] {
             let mut call = operation.clone();
             if collective {
-                call = call.with_attribute(PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE, vec![0u64, 2]);
+                call = call.with_attribute(PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE, vec![0u64, 2, 3]);
             }
             let outputs = lower_custom_call(
                 &call,
@@ -2446,7 +2459,7 @@ mod tests {
             let lowered = block.operations()?.last().unwrap()?.to_string();
             assert!(lowered.contains("backend_config = {scale = 2 : i64}"));
             assert_eq!(
-                lowered.contains(r#"mhlo.frontend_attributes = {results_memory_spaces = "{0:7,2:7}"}"#),
+                lowered.contains(r#"operands_memory_spaces = "{1:7}", results_memory_spaces = "{0:7,2:7,3:7}""#),
                 collective,
             );
         }

@@ -253,6 +253,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The GPU compiler now reuses shared memory across temporaries with disjoint lifetimes and evaluates more single-use
   expressions directly in their consumers. A product sum split across blocks can also save its unnormalized output
   alongside the normalized result.
+- Independent blocks that execute one grid step can exit after waiting for their TMA copies. Repeated steps and clusters
+  still invalidate their transaction barriers.
+- Peer transfers use kernel arguments for buffers accessed only on the local device. With `bind_multimem_peers`, the
+  private counters share the collective memory space of the symmetric outputs. The runtime can reuse the address table
+  when the remaining buffers are local.
 
 ### Fixed
 

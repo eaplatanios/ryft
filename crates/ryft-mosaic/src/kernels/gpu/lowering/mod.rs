@@ -943,6 +943,9 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 global_accesses: RefCell::default(),
                 unjoined_stores: plan.unjoined_stores.clone(),
                 copy_reads: RefCell::default(),
+                retire_copy_barriers: launch.blocks_per_cluster() > 1
+                    || plan.repeats_programs(schedule)
+                    || call.grid().axes().iter().any(|axis| axis.execution() == GridExecution::Sequential),
                 completed_copies: Vec::new(),
                 local_pipeline: false,
                 last_barrier: None,
@@ -1839,8 +1842,10 @@ struct Lowering<'c, 't> {
     /// and the type of the destination. [`Self::record_copy_reads`] turns them into events.
     copy_reads: RefCell<Vec<(InstructionId, ValueId, ArrayType)>>,
 
+    /// Whether another grid step can reuse the transaction barriers or another block can access them.
+    retire_copy_barriers: bool,
+
     /// Transaction barriers of the copies that every thread has waited for, each with its owner.
-    /// [`Self::retire_copies`] invalidates them.
     completed_copies: Vec<(KernelValue<'c, 't>, ValueId)>,
 
     /// Whether the current pipeline only accesses the [local ring and carries](Plan::block_local_pipeline).
@@ -2816,14 +2821,14 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         }
 
-        // The transaction barriers of copies retire after the last join of the program. A pair usually ends with this
-        // join, which also keeps the issuing block alive until the other one has received its copies. A single block
-        // gets a block barrier here.
-        if !self.completed_copies.is_empty() && !self.ends_with_barrier(block)? {
-            self.barrier(block)?;
+        // Every thread has waited for its copies. When the block exits here, their barriers die with shared
+        // memory. Before reuse or a cluster exit, join the waiters before the first thread invalidates a barrier.
+        if self.retire_copy_barriers && !self.completed_copies.is_empty() {
+            if !self.ends_with_barrier(block)? {
+                self.barrier(block)?;
+            }
+            self.retire_copies(block)?;
         }
-
-        self.retire_copies(block)?;
 
         Ok(())
     }
@@ -5338,6 +5343,7 @@ mod tests {
             packed_product: None,
             copy_depth: 1,
             copy_groups: Vec::new(),
+            retire_copy_barriers: true,
             completed_copies: Vec::new(),
             pipeline_barriers: None,
             pipeline_groups: 0,
