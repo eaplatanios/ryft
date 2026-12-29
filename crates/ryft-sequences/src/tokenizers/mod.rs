@@ -14,7 +14,9 @@
 //! [`SpecialTokenDecoding::Skip`] to omit them.
 //!
 //! Use [`Tokenizer::token_bytes`] to inspect a vocabulary entry even when its bytes do not form valid UTF-8.
-//! [`Tokenizer::token_ids_for_bytes`] finds every token whose text representation matches those bytes.
+//! [`Tokenizer::token_ids_for_bytes`] finds every token whose text representation matches those bytes. Use
+//! [`Tokenizer::special_token_id`] to look up a special token by its spelling and [`Tokenizer::is_special_token`]
+//! to check an identifier. An ordinary token and a special token can have the same spelling.
 //!
 //! # Encoding Text as It Arrives
 //!
@@ -201,6 +203,16 @@ pub trait Tokenizer: Send + Sync {
     /// if the vocabulary has no such token.
     fn token_id(&self, token: &str) -> Option<TokenId>;
 
+    /// Returns the identifier of the special token whose vocabulary string is `token`, or [`None`] if no special
+    /// token has that spelling.
+    ///
+    /// The default implementation checks the identifier returned by [`Self::token_id`] with [`Self::is_special_token`].
+    /// Override it if an ordinary token can take precedence over a special token with the same spelling.
+    #[inline]
+    fn special_token_id(&self, token: &str) -> Option<TokenId> {
+        self.token_id(token).filter(|&id| self.is_special_token(id))
+    }
+
     /// Returns every identifier for which [`Self::token_bytes`] returns `Some(bytes)`. Each match appears once, in
     /// no particular order. If no token matches, the iterator is empty. For example, with byte fallback enabled for
     /// [`HuggingFaceTokenizer`], the tokens `A` and `<0x41>` can both represent the byte `0x41`.
@@ -225,6 +237,17 @@ pub trait Tokenizer: Send + Sync {
     #[inline]
     fn token_bytes(&self, id: TokenId) -> Option<&[u8]> {
         self.token(id).map(str::as_bytes)
+    }
+
+    /// Returns whether `id` identifies a special token. Returns `false` for unknown identifiers.
+    ///
+    /// The default implementation decodes `id` alone and checks that [`SpecialTokenDecoding::Skip`] produces no text
+    /// and [`SpecialTokenDecoding::Keep`] produces some text. Tokenizers that store this information in the vocabulary
+    /// can avoid decoding by overriding this function.
+    #[inline]
+    fn is_special_token(&self, id: TokenId) -> bool {
+        let is_empty = |special_tokens| self.decode(&[id], special_tokens).map(|text| text.is_empty());
+        is_empty(SpecialTokenDecoding::Skip) == Ok(true) && is_empty(SpecialTokenDecoding::Keep) == Ok(false)
     }
 
     /// Encodes `text`. With [`SpecialTokenEncoding::Literal`], the result contains no special token identifiers.
@@ -392,6 +415,11 @@ macro_rules! impl_tokenizer_for_pointer {
             }
 
             #[inline]
+            fn special_token_id(&self, token: &str) -> Option<TokenId> {
+                (**self).special_token_id(token)
+            }
+
+            #[inline]
             fn token_ids_for_bytes(&self, bytes: &[u8]) -> impl Iterator<Item = TokenId> {
                 (**self).token_ids_for_bytes(bytes)
             }
@@ -404,6 +432,11 @@ macro_rules! impl_tokenizer_for_pointer {
             #[inline]
             fn token_bytes(&self, id: TokenId) -> Option<&[u8]> {
                 (**self).token_bytes(id)
+            }
+
+            #[inline]
+            fn is_special_token(&self, id: TokenId) -> bool {
+                (**self).is_special_token(id)
             }
 
             #[inline]
@@ -834,8 +867,8 @@ mod tests {
         HuggingFaceTokenizer::from_json(&definition.to_string()).unwrap()
     }
 
-    /// [`Tokenizer`] with only the required functions. It has one token for each ASCII character, whose identifier is
-    /// the value of that character, and aligns its entire input with its entire output.
+    /// [`Tokenizer`] with only the required functions. It encodes each ASCII character as its value and aligns its
+    /// entire input with its entire output. The decoder also recognizes the special token `<s>` and an empty token.
     pub(super) struct CharacterTokenizer;
 
     impl CharacterTokenizer {
@@ -854,11 +887,16 @@ mod tests {
 
     impl Tokenizer for CharacterTokenizer {
         fn vocabulary_size(&self) -> usize {
-            128
+            130
         }
 
-        fn token_id(&self, _token: &str) -> Option<TokenId> {
-            unimplemented!()
+        fn token_id(&self, token: &str) -> Option<TokenId> {
+            match token.as_bytes() {
+                [byte] if byte.is_ascii() => Some(TokenId::from(*byte)),
+                b"<s>" => Some(128),
+                b"" => Some(129),
+                _ => None,
+            }
         }
 
         fn token(&self, _id: TokenId) -> Option<&str> {
@@ -879,12 +917,17 @@ mod tests {
         fn decode_with_alignment(
             &self,
             tokens: &[TokenId],
-            _special_tokens: SpecialTokenDecoding,
+            special_tokens: SpecialTokenDecoding,
         ) -> Result<AlignedOutput<Tokens, Bytes, String>, TokenizerError> {
-            if let Some(id) = tokens.iter().find(|id| **id >= 128) {
-                return Err(TokenizerError::Decoding { message: format!("unknown token identifier {id}") });
+            let mut text = String::new();
+            for &id in tokens {
+                match id {
+                    0..128 => text.push(char::from(id as u8)),
+                    128 if special_tokens == SpecialTokenDecoding::Keep => text.push_str("<s>"),
+                    128 | 129 => {}
+                    _ => return Err(TokenizerError::Decoding { message: format!("unknown token identifier {id}") }),
+                }
             }
-            let text = tokens.iter().map(|id| char::from(*id as u8)).collect::<String>();
             Ok(Self::align(tokens.len(), text.len(), text))
         }
     }
@@ -941,9 +984,11 @@ mod tests {
     fn assert_forwarding(tokenizer: impl Tokenizer) {
         assert_eq!(tokenizer.vocabulary_size(), 4);
         assert_eq!(tokenizer.token_id("<s>"), Some(3));
+        assert_eq!(tokenizer.special_token_id("<s>"), Some(3));
         assert_eq!(tokenizer.token_ids_for_bytes(b"<s>").collect::<Vec<_>>(), vec![3]);
         assert_eq!(tokenizer.token(1), Some("b"));
         assert_eq!(tokenizer.token_bytes(2), Some("Ã".as_bytes()));
+        assert!(tokenizer.is_special_token(3));
 
         assert_eq!(tokenizer.encode("ab<s>", SpecialTokenEncoding::Parse), Ok(vec![0, 1, 3]));
         let encoded = tokenizer.encode_with_alignment("a<s>", SpecialTokenEncoding::Parse).unwrap();
@@ -987,6 +1032,22 @@ mod tests {
     }
 
     #[test]
+    fn test_tokenizer_special_token_id() {
+        assert_eq!(CharacterTokenizer.special_token_id("<s>"), Some(128));
+        assert_eq!(CharacterTokenizer.special_token_id("a"), None);
+        assert_eq!(CharacterTokenizer.special_token_id("<unknown>"), None);
+    }
+
+    #[test]
+    fn test_tokenizer_is_special_token() {
+        assert!(CharacterTokenizer.is_special_token(128));
+        assert!(!CharacterTokenizer.is_special_token(97));
+        // The empty token produces no text even when the decoder keeps special tokens.
+        assert!(!CharacterTokenizer.is_special_token(129));
+        assert!(!CharacterTokenizer.is_special_token(130));
+    }
+
+    #[test]
     fn test_tokenizer_defaults() {
         assert_eq!(CharacterTokenizer.encode("ab", SpecialTokenEncoding::Literal), Ok(vec![97, 98]));
         assert_eq!(CharacterTokenizer.decode(&[97, 98], SpecialTokenDecoding::Keep), Ok("ab".to_string()));
@@ -1007,10 +1068,10 @@ mod tests {
         assert_eq!(decoder.finish(&[99]), Ok("abc".to_string()));
 
         let mut decoder = CharacterTokenizer.decoder(SpecialTokenDecoding::Keep);
-        assert_eq!(decoder.process(&[128]), Ok(String::new()));
+        assert_eq!(decoder.process(&[130]), Ok(String::new()));
         assert_eq!(
             decoder.finish(&[]),
-            Err(TokenizerError::Decoding { message: "unknown token identifier 128".to_string() }),
+            Err(TokenizerError::Decoding { message: "unknown token identifier 130".to_string() }),
         );
     }
 

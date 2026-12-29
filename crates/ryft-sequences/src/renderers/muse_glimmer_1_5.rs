@@ -9,7 +9,6 @@ use std::mem::take;
 use std::ops::Range;
 use std::slice::from_ref;
 
-use crate::macros::impl_render_methods;
 use crate::renderers::conversations::{
     ContentPart, Conversation, MediaKind, Message, MessagePart, ReasoningEffort, Region, RenderedConversation,
     RenderedConversationBuilder, Role, Tool, ToolCall, ToolDeclaration, ToolNamespace, ToolResult,
@@ -20,7 +19,7 @@ use crate::renderers::responses::{
     ArgumentSyntax, MarkerScanner, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter,
     ToolCallDelta, ValueDelta,
 };
-use crate::renderers::{Renderer, RendererError, content_output, special_token, unsupported};
+use crate::renderers::{Renderer, RendererError, impl_render_methods, require_special_token};
 use crate::{TokenId, Tokenizer};
 
 use self::InvocationState::{
@@ -215,15 +214,15 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
     /// Returns [`RendererError::MissingSpecialToken`] if the vocabulary lacks any required special token.
     pub fn new(tokenizer: T) -> Result<Self, RendererError> {
         let special_tokens = MuseGlimmer1_5SpecialTokens {
-            begin_of_text: special_token(&tokenizer, "<|begin_of_text|>")?,
-            end_of_text: special_token(&tokenizer, "<|end_of_text|>")?,
-            start: special_token(&tokenizer, "<|start|>")?,
-            message: special_token(&tokenizer, "<|message|>")?,
-            end_of_message: special_token(&tokenizer, "<|eom|>")?,
-            end_of_turn: special_token(&tokenizer, "<|eot|>")?,
-            image_start: special_token(&tokenizer, "<|image_start|>")?,
-            image_end: special_token(&tokenizer, "<|image_end|>")?,
-            image_placeholder: special_token(&tokenizer, "<|patch|>")?,
+            begin_of_text: require_special_token(&tokenizer, "<|begin_of_text|>")?,
+            end_of_text: require_special_token(&tokenizer, "<|end_of_text|>")?,
+            start: require_special_token(&tokenizer, "<|start|>")?,
+            message: require_special_token(&tokenizer, "<|message|>")?,
+            end_of_message: require_special_token(&tokenizer, "<|eom|>")?,
+            end_of_turn: require_special_token(&tokenizer, "<|eot|>")?,
+            image_start: require_special_token(&tokenizer, "<|image_start|>")?,
+            image_end: require_special_token(&tokenizer, "<|image_end|>")?,
+            image_placeholder: require_special_token(&tokenizer, "<|patch|>")?,
         };
         let stop_tokens = [special_tokens.end_of_text, special_tokens.end_of_turn];
 
@@ -629,7 +628,7 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
         rendering.push_text("<tool_output name=\"", None);
         rendering.push_text(&escape_attribute(name), Some(source));
         rendering.push_text("\">\n", None);
-        for content in content_output(result, "Muse Glimmer 1.5")? {
+        for content in result.require_content("Muse Glimmer 1.5")? {
             self.render_content(rendering, Role::Tool, content, index)?;
         }
         rendering.push_text("\n</tool_output>", None);
@@ -1147,7 +1146,9 @@ fn reasoning_strength(reasoning_effort: Option<&ReasoningEffort>) -> Result<&'st
 /// Returns the error for `content`, which is media that messages with the role `role` cannot have.
 fn unsupported_media(role: Role, content: &ContentPart) -> RendererError {
     if matches!(content, ContentPart::ImageGrid { .. }) {
-        return unsupported("Muse Glimmer 1.5", "image grids");
+        return RendererError::InvalidConversation {
+            message: "the Muse Glimmer 1.5 format has no image grids".to_string(),
+        };
     }
     let message = if matches!(content, ContentPart::Image { .. }) {
         format!("images are unsupported in `{role}` messages")
@@ -2280,10 +2281,11 @@ mod tests {
         ));
 
         let message = Message::new(Role::User).with_content_part(ContentPart::ImageGrid { rows: 2, columns: 3 });
-        assert_eq!(
+        assert!(matches!(
             renderer().render(&Conversation::new(vec![message])),
-            Err(unsupported("Muse Glimmer 1.5", "image grids")),
-        );
+            Err(RendererError::InvalidConversation { message })
+                if message == "the Muse Glimmer 1.5 format has no image grids",
+        ));
 
         // Both the text and image paths reject audio and video.
         let message = Message::new(Role::User).with_content_part(ContentPart::Audio { token_count: 1 });

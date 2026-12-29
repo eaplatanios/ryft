@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use std::mem::take;
 use std::ops::Range;
 
-use crate::macros::impl_render_methods;
 use crate::renderers::conversations::{
     ContentPart, Conversation, Message, MessagePart, ReasoningEffort, Region, RenderedConversation,
     RenderedConversationBuilder, Role, Tool, ToolCall, ToolDeclaration,
@@ -16,7 +15,7 @@ use crate::renderers::responses::{
     ArgumentSyntax, ResponseEnd, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter,
     ToolCallDelta, ValueDelta,
 };
-use crate::renderers::{Renderer, RendererError, content_output, require_text, special_token, unsupported};
+use crate::renderers::{Renderer, RendererError, impl_render_methods, require_special_token};
 use crate::{Annotations, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, Tokens};
 
 use self::Glm5_2ResponseState::{Call, Content, Reasoning};
@@ -203,23 +202,23 @@ impl<T: Tokenizer> Glm5_2Renderer<T> {
     /// `tokenizer`. See [Tokenizer](Self#tokenizer) for how to flag the markers of the release as special.
     pub fn new(tokenizer: T) -> Result<Self, RendererError> {
         let special_tokens = Glm5_2SpecialTokens {
-            mask: special_token(&tokenizer, "[gMASK]")?,
-            sequence_start: special_token(&tokenizer, "<sop>")?,
-            end_of_text: special_token(&tokenizer, "<|endoftext|>")?,
-            system: special_token(&tokenizer, "<|system|>")?,
-            user: special_token(&tokenizer, "<|user|>")?,
-            assistant: special_token(&tokenizer, "<|assistant|>")?,
-            observation: special_token(&tokenizer, "<|observation|>")?,
-            think_start: special_token(&tokenizer, "<think>")?,
-            think_end: special_token(&tokenizer, "</think>")?,
-            tool_call_start: special_token(&tokenizer, "<tool_call>")?,
-            tool_call_end: special_token(&tokenizer, "</tool_call>")?,
-            argument_key_start: special_token(&tokenizer, "<arg_key>")?,
-            argument_key_end: special_token(&tokenizer, "</arg_key>")?,
-            argument_value_start: special_token(&tokenizer, "<arg_value>")?,
-            argument_value_end: special_token(&tokenizer, "</arg_value>")?,
-            tool_response_start: special_token(&tokenizer, "<tool_response>")?,
-            tool_response_end: special_token(&tokenizer, "</tool_response>")?,
+            mask: require_special_token(&tokenizer, "[gMASK]")?,
+            sequence_start: require_special_token(&tokenizer, "<sop>")?,
+            end_of_text: require_special_token(&tokenizer, "<|endoftext|>")?,
+            system: require_special_token(&tokenizer, "<|system|>")?,
+            user: require_special_token(&tokenizer, "<|user|>")?,
+            assistant: require_special_token(&tokenizer, "<|assistant|>")?,
+            observation: require_special_token(&tokenizer, "<|observation|>")?,
+            think_start: require_special_token(&tokenizer, "<think>")?,
+            think_end: require_special_token(&tokenizer, "</think>")?,
+            tool_call_start: require_special_token(&tokenizer, "<tool_call>")?,
+            tool_call_end: require_special_token(&tokenizer, "</tool_call>")?,
+            argument_key_start: require_special_token(&tokenizer, "<arg_key>")?,
+            argument_key_end: require_special_token(&tokenizer, "</arg_key>")?,
+            argument_value_start: require_special_token(&tokenizer, "<arg_value>")?,
+            argument_value_end: require_special_token(&tokenizer, "</arg_value>")?,
+            tool_response_start: require_special_token(&tokenizer, "<tool_response>")?,
+            tool_response_end: require_special_token(&tokenizer, "</tool_response>")?,
         };
         let stop_tokens = [special_tokens.end_of_text, special_tokens.user, special_tokens.observation];
 
@@ -327,7 +326,11 @@ impl<T: Tokenizer> Glm5_2Renderer<T> {
 
             let role = match message.role() {
                 Role::System => special_tokens.system,
-                Role::Developer => return Err(unsupported("GLM 5.2", "developer messages")),
+                Role::Developer => {
+                    return Err(RendererError::InvalidConversation {
+                        message: "the GLM 5.2 format has no developer messages".to_string(),
+                    });
+                }
                 Role::User => special_tokens.user,
                 Role::Assistant => special_tokens.assistant,
                 Role::Tool => special_tokens.observation,
@@ -341,7 +344,7 @@ impl<T: Tokenizer> Glm5_2Renderer<T> {
             state = match message.role() {
                 Role::System | Role::User => {
                     for (part, content) in message.content().enumerate() {
-                        rendering.push_part(require_text(content, "GLM 5.2")?, index, part);
+                        rendering.push_part(content.require_text("GLM 5.2")?, index, part);
                     }
                     TurnState::Closed
                 }
@@ -378,8 +381,8 @@ impl<T: Tokenizer> Glm5_2Renderer<T> {
                     for (part, result) in message.tool_results().enumerate() {
                         rendering.begin_region(Region::Part { message: index, part });
                         rendering.push_tokens(&[special_tokens.tool_response_start])?;
-                        for content in content_output(result, "GLM 5.2")? {
-                            rendering.push_text(require_text(content, "GLM 5.2")?, Some(index));
+                        for content in result.require_content("GLM 5.2")? {
+                            rendering.push_text(content.require_text("GLM 5.2")?, Some(index));
                         }
                         rendering.push_tokens(&[special_tokens.tool_response_end])?;
                         rendering.end_region();
@@ -507,7 +510,7 @@ impl<T: Tokenizer> Glm5_2Renderer<T> {
         for (part_index, part) in message.parts().iter().enumerate() {
             match part {
                 MessagePart::Content(content) => {
-                    let mut text = require_text(content, "GLM 5.2")?;
+                    let mut text = content.require_text("GLM 5.2")?;
                     if first_text.is_none_or(|first| part_index <= first) {
                         text = text.trim_start();
                     }
@@ -1013,13 +1016,21 @@ fn validate_parts(message: &Message, thinking: bool) -> Result<(), RendererError
     for (index, part) in message.parts().iter().enumerate() {
         match part {
             MessagePart::Content(_) if has_calls && is_visible_text(part) => {
-                return Err(unsupported("GLM 5.2", "text after a tool call of the same message"));
+                return Err(RendererError::InvalidConversation {
+                    message: "the GLM 5.2 format has no text after a tool call of the same message".to_string(),
+                });
             }
-            MessagePart::Commentary(_) => return Err(unsupported("GLM 5.2", "commentary")),
+            MessagePart::Commentary(_) => {
+                return Err(RendererError::InvalidConversation {
+                    message: "the GLM 5.2 format has no commentary".to_string(),
+                });
+            }
             // Empty reasoning renders nothing unless the model continues it.
             MessagePart::Reasoning(text) if text.is_empty() && message.open_part() != Some(index) => {}
             MessagePart::Reasoning(_) if index > 0 => {
-                return Err(unsupported("GLM 5.2", "reasoning after another part of the same message"));
+                return Err(RendererError::InvalidConversation {
+                    message: "the GLM 5.2 format has no reasoning after another part of the same message".to_string(),
+                });
             }
             MessagePart::Reasoning(_) if !message.is_complete() && !thinking => {
                 return Err(RendererError::InvalidConversation {
@@ -1634,10 +1645,11 @@ mod tests {
     fn test_glm_5_2_renderer_render_errors() {
         let renderer = renderer();
         let namespace = ToolNamespace::new("files").with_tool(Tool::new("read"));
-        assert_eq!(
+        assert!(matches!(
             renderer.render(&Conversation::default().with_tool(namespace)),
-            Err(unsupported("GLM 5.2", "tool namespaces")),
-        );
+            Err(RendererError::InvalidConversation { message })
+                if message == "the GLM 5.2 format has no tool namespaces",
+        ));
 
         let assistant = Message::new(Role::Assistant);
         let call = ToolCall::new("f", object(vec![])).unwrap();

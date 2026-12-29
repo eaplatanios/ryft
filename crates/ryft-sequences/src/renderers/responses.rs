@@ -54,9 +54,9 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+use crate::renderers::RendererError;
 use crate::renderers::conversations::{ContentPart, Message, MessagePart, Region, ToolCall};
 use crate::renderers::json::{JsonObject, JsonValue, MAXIMUM_DEPTH};
-use crate::renderers::{RendererError, is_special_token};
 use crate::{
     Alignment, AlignmentBuilder, Annotations, Bytes, SpecialTokenDecoding, StreamingProcessor, TokenId, Tokenizer,
     Tokens,
@@ -759,7 +759,8 @@ impl<'o> ResponseParser<'o> {
         format: impl ResponseFormat + 'o,
         continued_tokens: &[TokenId],
     ) -> Result<Self, RendererError> {
-        // The check decodes the token, which is slow, so remember the result for the next time that it occurs.
+        // The default special token check decodes the token. Cache its spelling and classification, but check the
+        // active markers each time because they depend on the state of the format.
         let mut checked_tokens = HashMap::new();
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
         let mut parser = Self {
@@ -769,7 +770,7 @@ impl<'o> ResponseParser<'o> {
             marker: Box::new(move |token, markers| {
                 let (text, is_special) = *checked_tokens
                     .entry(token)
-                    .or_insert_with(|| (tokenizer.token(token), is_special_token(tokenizer, token)));
+                    .or_insert_with(|| (tokenizer.token(token), tokenizer.is_special_token(token)));
                 text.filter(|text| is_special || markers.contains(text))
             }),
             continuation: None,

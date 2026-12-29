@@ -659,6 +659,10 @@ impl Tokenizer for HuggingFaceTokenizer {
         Some(token.as_bytes())
     }
 
+    fn is_special_token(&self, id: TokenId) -> bool {
+        self.entries.get(&id).is_some_and(|entry| entry.special)
+    }
+
     fn encode(&self, text: &str, special_tokens: SpecialTokenEncoding) -> Result<Vec<TokenId>, TokenizerError> {
         Ok(self.encode_text(text, special_tokens, true, None)?.0)
     }
@@ -2475,6 +2479,8 @@ mod tests {
         assert_eq!(tokenizer.decode(&[8, 16, 17, 15], SpecialTokenDecoding::Skip), Ok("abc<c>!<b>".to_string()));
 
         let flagged_tokenizer = tokenizer.clone().with_special_tokens(&["<c>!", "<b>", "<c>"]).unwrap();
+        assert_eq!(tokenizer.special_token_id("<b>"), None);
+        assert_eq!(flagged_tokenizer.special_token_id("<b>"), Some(17));
         assert_eq!(
             encode_with_origins(&flagged_tokenizer, text, SpecialTokenEncoding::Literal),
             &[
@@ -2770,6 +2776,26 @@ mod tests {
         for byte in 0..=u8::MAX {
             assert_eq!(tokenizer.token_bytes(TokenId::from(byte)), Some([byte].as_slice()));
         }
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_is_special_token() {
+        let tokenizer = modified_tokenizer(|definition| definition["added_tokens"][0]["id"] = json!(1000)).unwrap();
+        assert!(tokenizer.is_special_token(1000));
+        assert!(!tokenizer.is_special_token(15));
+        assert!(!tokenizer.is_special_token(17));
+        assert!(!tokenizer.is_special_token(TokenId::MAX));
+
+        // Two spellings of the same byte can decode identically even though only the added token is special.
+        let tokenizer = modified_unicode_tokenizer(|definition| {
+            let special = json!({"id": 261, "content": "<0xff>", "special": true});
+            definition["added_tokens"].as_array_mut().unwrap().push(special);
+        })
+        .unwrap();
+        assert_eq!(tokenizer.decode(&[261], SpecialTokenDecoding::Keep), Ok("\u{fffd}".to_string()));
+        assert_eq!(tokenizer.decode(&[261], SpecialTokenDecoding::Skip), Ok(String::new()));
+        assert!(tokenizer.is_special_token(261));
+        assert!(!tokenizer.is_special_token(0xff));
     }
 
     #[test]

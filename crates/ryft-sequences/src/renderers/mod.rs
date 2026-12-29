@@ -320,10 +320,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::{
-    AlignedOutput, AlignmentError, Annotations, Processor, SpecialTokenDecoding, TokenId, Tokenizer, TokenizerError,
-    Tokens,
-};
+use crate::{AlignedOutput, AlignmentError, Annotations, Processor, TokenId, Tokenizer, TokenizerError, Tokens};
 
 // TODO(eaplatanios): Review this module.
 
@@ -532,20 +529,20 @@ pub trait Renderer {
 
     /// Returns a [`Processor`] that calls [`Self::render_with_alignment`].
     #[inline]
-    fn conversation_processor(&self) -> ConversationProcessor<'_, Self>
+    fn conversation_processor(&self) -> RenderingProcessor<'_, Self>
     where
         Self: Sized,
     {
-        ConversationProcessor { renderer: self, prompt: false }
+        RenderingProcessor { renderer: self, prompt: false }
     }
 
     /// Returns a [`Processor`] that calls [`Self::render_prompt_with_alignment`].
     #[inline]
-    fn prompt_processor(&self) -> ConversationProcessor<'_, Self>
+    fn prompt_processor(&self) -> RenderingProcessor<'_, Self>
     where
         Self: Sized,
     {
-        ConversationProcessor { renderer: self, prompt: true }
+        RenderingProcessor { renderer: self, prompt: true }
     }
 
     /// Returns the token identifiers at which sampling of an assistant turn stops.
@@ -613,7 +610,7 @@ pub trait Renderer {
 /// The renderer only labels the tokens when it also aligns them, so [`Processor::process`] is not faster than
 /// [`Processor::process_with_alignment`].
 #[derive(Clone, Debug)]
-pub struct ConversationProcessor<'o, R> {
+pub struct RenderingProcessor<'o, R> {
     /// Renderer of the conversation.
     renderer: &'o R,
 
@@ -621,7 +618,7 @@ pub struct ConversationProcessor<'o, R> {
     prompt: bool,
 }
 
-impl<R: Renderer> Processor<Conversation> for ConversationProcessor<'_, R> {
+impl<R: Renderer> Processor<Conversation> for RenderingProcessor<'_, R> {
     type Source = Messages;
     type Target = Tokens;
     type Output = AnnotatedConversation;
@@ -644,8 +641,8 @@ impl<R: Renderer> Processor<Conversation> for ConversationProcessor<'_, R> {
 macro_rules! impl_render_methods {
     // Invoke inside a Renderer implementation whose type provides tokenizer and render_turns.
     () => {
-        $crate::macros::impl_render_methods!(@pair render, render_with_alignment, false);
-        $crate::macros::impl_render_methods!(@pair render_prompt, render_prompt_with_alignment, true);
+        $crate::renderers::impl_render_methods!(@pair render, render_with_alignment, false);
+        $crate::renderers::impl_render_methods!(@pair render_prompt, render_prompt_with_alignment, true);
     };
 
     // Both methods render the same turns. Only the prompt pair requests a generation prefix.
@@ -680,7 +677,7 @@ macro_rules! impl_render_methods {
     };
 }
 
-pub(crate) use impl_render_methods;
+use impl_render_methods;
 
 /// Implements [`Renderer`] for a pointer to a renderer `R` by forwarding every function to that renderer.
 macro_rules! impl_renderer_for_pointer {
@@ -750,56 +747,10 @@ impl_renderer_for_pointer!(Rc<R>);
 impl_renderer_for_pointer!(Arc<R>);
 
 /// Finds a reserved token, rejecting ordinary vocabulary entries that merely have the same spelling.
-fn special_token(tokenizer: &impl Tokenizer, token: &str) -> Result<TokenId, RendererError> {
+fn require_special_token(tokenizer: &impl Tokenizer, token: &str) -> Result<TokenId, RendererError> {
     tokenizer
-        .token_id(token)
-        .filter(|id| is_special_token(tokenizer, *id))
+        .special_token_id(token)
         .ok_or_else(|| RendererError::MissingSpecialToken { token: token.to_string() })
-}
-
-/// Returns whether `token` is a special token of `tokenizer`, whose text decoding can therefore skip. Returns `false`
-/// for unknown identifiers.
-fn is_special_token(tokenizer: &impl Tokenizer, token: TokenId) -> bool {
-    let is_empty = |special_tokens| tokenizer.decode(&[token], special_tokens).map(|text| text.is_empty());
-    is_empty(SpecialTokenDecoding::Skip) == Ok(true) && is_empty(SpecialTokenDecoding::Keep) == Ok(false)
-}
-
-/// Returns a description of `token` for error messages.
-fn describe_token(tokenizer: &impl Tokenizer, token: TokenId) -> String {
-    match tokenizer.token(token) {
-        Some(text) => format!("`{text}`"),
-        None => format!("identifier `{token}`"),
-    }
-}
-
-/// Returns the content of `result` for `format`, the name of a format that represents neither failed nor JSON results.
-fn content_output<'o>(result: &'o ToolResult, format: &str) -> Result<&'o [ContentPart], RendererError> {
-    if result.is_error() {
-        return Err(unsupported(format, "failed tool results"));
-    }
-
-    match result.output() {
-        ToolOutput::Content(content) => Ok(content),
-        ToolOutput::Json(_) => Err(unsupported(format, "JSON tool results")),
-    }
-}
-
-/// Returns the text of `content`, or an error if it is media, which `format` cannot represent.
-fn require_text<'c>(content: &'c ContentPart, format: &str) -> Result<&'c str, RendererError> {
-    match content {
-        ContentPart::Text(text) => Ok(text),
-        ContentPart::Image { .. }
-        | ContentPart::ImageGrid { .. }
-        | ContentPart::Audio { .. }
-        | ContentPart::Video { .. } => {
-            Err(RendererError::InvalidConversation { message: format!("the {format} renderer accepts only text") })
-        }
-    }
-}
-
-/// Returns the error for a conversation with `feature` (e.g., `commentary`), which `format` cannot represent.
-fn unsupported(format: &str, feature: &str) -> RendererError {
-    RendererError::InvalidConversation { message: format!("the {format} format has no {feature}") }
 }
 
 #[cfg(test)]
@@ -813,7 +764,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::renderers::conversations::RenderedConversationBuilder;
-    use crate::{AlignmentBuilder, Bytes, SpecialTokenEncoding, StreamingProcessor};
+    use crate::{AlignmentBuilder, Bytes, SpecialTokenDecoding, SpecialTokenEncoding, StreamingProcessor};
 
     use super::*;
 
@@ -841,6 +792,10 @@ mod tests {
 
         fn token_id(&self, token: &str) -> Option<TokenId> {
             self.tokens.iter().position(|candidate| candidate == token)
+        }
+
+        fn special_token_id(&self, token: &str) -> Option<TokenId> {
+            (256..self.tokens.len()).find(|&id| self.tokens[id] == token)
         }
 
         fn token(&self, id: TokenId) -> Option<&str> {
@@ -1495,64 +1450,22 @@ mod tests {
     }
 
     #[test]
-    fn test_special_token() {
-        let tokenizer = TestTokenizer::new(&["<s>", "a"]);
-        assert_eq!(special_token(&tokenizer, "<s>"), Ok(256));
+    fn test_require_special_token() {
+        let tokenizer = TestTokenizer::new(&["<s>", "b"]);
+        assert_eq!(require_special_token(&tokenizer, "<s>"), Ok(256));
 
-        // An ordinary vocabulary entry that has the spelling of a special token is rejected.
+        // A borrowed tokenizer must forward the special lookup even when the ordinary token takes precedence.
+        assert_eq!(tokenizer.token_id("b"), Some(98));
+        assert_eq!(require_special_token(&&tokenizer, "b"), Ok(257));
+
+        // Both an ordinary token and a missing token fail the requirement.
         assert!(matches!(
-            special_token(&tokenizer, "a"),
+            require_special_token(&tokenizer, "a"),
             Err(RendererError::MissingSpecialToken { token }) if token == "a",
         ));
         assert!(matches!(
-            special_token(&tokenizer, "<t>"),
+            require_special_token(&tokenizer, "<t>"),
             Err(RendererError::MissingSpecialToken { token }) if token == "<t>",
-        ));
-    }
-
-    #[test]
-    fn test_is_special_token() {
-        // Token 255 is an incomplete character, and the tokenizer has no token 999.
-        let tokenizer = TestTokenizer::new(&["<s>"]);
-        assert!(is_special_token(&tokenizer, 256));
-        assert!(!is_special_token(&tokenizer, 97));
-        assert!(!is_special_token(&tokenizer, 0xff));
-        assert!(!is_special_token(&tokenizer, 999));
-    }
-
-    #[test]
-    fn test_describe_token() {
-        let tokenizer = TestTokenizer::new(&["</s>"]);
-        assert_eq!(describe_token(&tokenizer, 256), "`</s>`");
-        assert_eq!(describe_token(&tokenizer, 999), "identifier `999`");
-    }
-
-    #[test]
-    fn test_require_text() {
-        assert_eq!(require_text(&ContentPart::Text("A".to_string()), "Test"), Ok("A"));
-        for content in
-            [ContentPart::Image { token_count: 1 }, ContentPart::Audio { token_count: 1 }, ContentPart::video(1, [0])]
-        {
-            assert!(matches!(
-                require_text(&content, "Test"),
-                Err(RendererError::InvalidConversation { message })
-                    if message == "the Test renderer accepts only text",
-            ));
-        }
-    }
-
-    #[test]
-    fn test_content_output() {
-        assert_eq!(content_output(&ToolResult::new("A"), "Test"), Ok([ContentPart::Text("A".to_string())].as_slice()));
-        assert!(matches!(
-            content_output(&ToolResult::new("A").with_is_error(true), "Test"),
-            Err(RendererError::InvalidConversation { message })
-                if message == "the Test format has no failed tool results",
-        ));
-        assert!(matches!(
-            content_output(&ToolResult::new(JsonValue::Null), "Test"),
-            Err(RendererError::InvalidConversation { message })
-                if message == "the Test format has no JSON tool results",
         ));
     }
 }

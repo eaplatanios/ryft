@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use std::mem::take;
 use std::ops::Range;
 
-use crate::macros::impl_render_methods;
 use crate::renderers::conversations::{
     ContentPart, Conversation, MediaKind, Message, MessagePart, ReasoningEffort, Region, RenderedConversation,
     RenderedConversationBuilder, ResponseTokens, Role, ToolOutput, ToolResult,
@@ -14,7 +13,7 @@ use crate::renderers::responses::{
     ArgumentSyntax, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta,
     ValueDelta, push_json_argument,
 };
-use crate::renderers::{Renderer, RendererError, is_special_token, special_token, unsupported};
+use crate::renderers::{Renderer, RendererError, impl_render_methods, require_special_token};
 use crate::{Annotations, TokenId, Tokenizer, Tokens};
 
 use self::Gemma4ResponseState::{Call, ChannelName, Content, Start, Thought};
@@ -179,27 +178,27 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
     /// Returns [`RendererError::MissingSpecialToken`] if the tokenizer lacks a required special token.
     pub fn new(tokenizer: T, template: Gemma4Template) -> Result<Self, RendererError> {
         let special_tokens = Gemma4SpecialTokens {
-            sequence_start: special_token(&tokenizer, "<bos>")?,
-            sequence_end: special_token(&tokenizer, "<eos>")?,
-            turn_start: special_token(&tokenizer, "<|turn>")?,
-            turn_end: special_token(&tokenizer, "<turn|>")?,
-            think: special_token(&tokenizer, "<|think|>")?,
-            channel_start: special_token(&tokenizer, "<|channel>")?,
-            channel_end: special_token(&tokenizer, "<channel|>")?,
-            tool_start: special_token(&tokenizer, "<|tool>")?,
-            tool_end: special_token(&tokenizer, "<tool|>")?,
-            tool_call_start: special_token(&tokenizer, "<|tool_call>")?,
-            tool_call_end: special_token(&tokenizer, "<tool_call|>")?,
-            tool_response_start: special_token(&tokenizer, "<|tool_response>")?,
-            tool_response_end: special_token(&tokenizer, "<tool_response|>")?,
-            quote: special_token(&tokenizer, QUOTE)?,
-            image_start: special_token(&tokenizer, "<|image>")?,
-            image_placeholder: special_token(&tokenizer, "<|image|>")?,
-            image_end: special_token(&tokenizer, "<image|>")?,
-            video_placeholder: special_token(&tokenizer, "<|video|>")?,
-            audio_start: special_token(&tokenizer, "<|audio>")?,
-            audio_placeholder: special_token(&tokenizer, "<|audio|>")?,
-            audio_end: special_token(&tokenizer, "<audio|>")?,
+            sequence_start: require_special_token(&tokenizer, "<bos>")?,
+            sequence_end: require_special_token(&tokenizer, "<eos>")?,
+            turn_start: require_special_token(&tokenizer, "<|turn>")?,
+            turn_end: require_special_token(&tokenizer, "<turn|>")?,
+            think: require_special_token(&tokenizer, "<|think|>")?,
+            channel_start: require_special_token(&tokenizer, "<|channel>")?,
+            channel_end: require_special_token(&tokenizer, "<channel|>")?,
+            tool_start: require_special_token(&tokenizer, "<|tool>")?,
+            tool_end: require_special_token(&tokenizer, "<tool|>")?,
+            tool_call_start: require_special_token(&tokenizer, "<|tool_call>")?,
+            tool_call_end: require_special_token(&tokenizer, "<tool_call|>")?,
+            tool_response_start: require_special_token(&tokenizer, "<|tool_response>")?,
+            tool_response_end: require_special_token(&tokenizer, "<tool_response|>")?,
+            quote: require_special_token(&tokenizer, QUOTE)?,
+            image_start: require_special_token(&tokenizer, "<|image>")?,
+            image_placeholder: require_special_token(&tokenizer, "<|image|>")?,
+            image_end: require_special_token(&tokenizer, "<image|>")?,
+            video_placeholder: require_special_token(&tokenizer, "<|video|>")?,
+            audio_start: require_special_token(&tokenizer, "<|audio>")?,
+            audio_placeholder: require_special_token(&tokenizer, "<|audio|>")?,
+            audio_end: require_special_token(&tokenizer, "<audio|>")?,
         };
         let stop_tokens = [special_tokens.sequence_end, special_tokens.turn_end, special_tokens.tool_response_start];
         Ok(Self { tokenizer, template, preserve_reasoning: false, special_tokens, stop_tokens })
@@ -440,11 +439,18 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
         for (part_index, part) in message.parts().iter().enumerate() {
             match part {
                 MessagePart::Content(_) => has_prior_content = true,
-                MessagePart::Commentary(_) => return Err(unsupported("Gemma 4", "commentary")),
+                MessagePart::Commentary(_) => {
+                    return Err(RendererError::InvalidConversation {
+                        message: "the Gemma 4 format has no commentary".to_string(),
+                    });
+                }
                 // Empty reasoning renders nothing unless the model continues it.
                 MessagePart::Reasoning(text) if text.is_empty() && message.open_part() != Some(part_index) => {}
                 MessagePart::Reasoning(_) if part_index > 0 => {
-                    return Err(unsupported("Gemma 4", "reasoning after another part of the same message"));
+                    return Err(RendererError::InvalidConversation {
+                        message: "the Gemma 4 format has no reasoning after another part of the same message"
+                            .to_string(),
+                    });
                 }
                 MessagePart::Reasoning(_) if !message.is_complete() && !thinking => {
                     return Err(RendererError::InvalidConversation {
@@ -681,7 +687,11 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                     rendering.push_tokens(&[special_tokens.image_end])?;
                     rendering.end_region();
                 }
-                ContentPart::ImageGrid { .. } => return Err(unsupported("Gemma 4", "image grids")),
+                ContentPart::ImageGrid { .. } => {
+                    return Err(RendererError::InvalidConversation {
+                        message: "the Gemma 4 format has no image grids".to_string(),
+                    });
+                }
                 ContentPart::Audio { token_count } => {
                     if matches!(self.template, Gemma4Template::Dense31B | Gemma4Template::Moe26BA4B) {
                         return Err(RendererError::InvalidConversation {
@@ -849,7 +859,9 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
     ) -> Result<(), RendererError> {
         validate_name(name)?;
         if result.is_error() {
-            return Err(unsupported("Gemma 4", "failed tool results"));
+            return Err(RendererError::InvalidConversation {
+                message: "the Gemma 4 format has no failed tool results".to_string(),
+            });
         }
 
         // The text parts of a result form a single string.
@@ -914,7 +926,7 @@ impl<T: Tokenizer> Renderer for Gemma4Renderer<T> {
         // The generation prefix leaves the thought channel open if nothing follows the token that opens it.
         let continued_tokens = prompt.continued_tokens(&self.stop_tokens);
         let prefix = &prompt.tokens()[..prompt.tokens().len() - continued_tokens.len()];
-        let last_marker = prefix.iter().rev().find(|&&token| is_special_token(&self.tokenizer, token));
+        let last_marker = prefix.iter().rev().find(|&&token| self.tokenizer.is_special_token(token));
         let format = Gemma4ResponseFormat::new(last_marker == Some(&self.special_tokens.channel_start));
         ResponseParser::new(&self.tokenizer, format, continued_tokens)
     }
@@ -3028,7 +3040,10 @@ mod tests {
         ));
 
         let message = Message::new(Role::User).with_content_part(ContentPart::ImageGrid { rows: 2, columns: 3 });
-        assert_eq!(renderer.render(&Conversation::new(vec![message])), Err(unsupported("Gemma 4", "image grids")));
+        assert!(matches!(
+            renderer.render(&Conversation::new(vec![message])),
+            Err(RendererError::InvalidConversation { message }) if message == "the Gemma 4 format has no image grids",
+        ));
 
         // Each video needs at least one frame, in presentation order.
         let message = Message::new(Role::User).with_content_part(ContentPart::video(1, []));
@@ -3065,10 +3080,11 @@ mod tests {
         let renderer = renderer(Gemma4Template::Dense31B);
 
         let namespace = ToolNamespace::new("files").with_tool(Tool::new("read"));
-        assert_eq!(
+        assert!(matches!(
             renderer.render(&Conversation::default().with_tool(namespace)),
-            Err(unsupported("Gemma 4", "tool namespaces")),
-        );
+            Err(RendererError::InvalidConversation { message })
+                if message == "the Gemma 4 format has no tool namespaces",
+        ));
 
         // Literal delimiters in a description and punctuation in a bare key would change the grammar.
         let conversation = Conversation::default().with_tool(Tool::new("f").with_description(QUOTE));

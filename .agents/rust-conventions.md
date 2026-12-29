@@ -220,8 +220,11 @@ Keep internal helpers and fields at their narrowest visibility.
 
 ### Macros
 
-- At in-crate declarative macro call sites, import macros from `crate::macros` (grouping related macros where useful)
-  and invoke them unqualified. Reserve `$crate::...` paths for hygienic references inside macro definitions.
+- Import crate-wide declarative macros from `crate::macros`. Keep a macro used only within one
+  module and its descendants in that module. When a child needs it, import it from the owning module (e.g.,
+  `use crate::renderers::impl_render_methods;`). A private `use` in the owner can make the macro available by path
+  to its descendants.
+- Invoke imported macros unqualified. Reserve `$crate::...` paths for hygienic references inside macro definitions.
 - For macros that generate per-type implementations, accept one type per invocation and invoke the macro separately
   for each supported type instead of accepting a list of types.
 

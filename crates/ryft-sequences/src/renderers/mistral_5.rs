@@ -4,7 +4,6 @@ use std::mem::take;
 use std::ops::Range;
 use std::slice::from_ref;
 
-use crate::macros::impl_render_methods;
 use crate::renderers::conversations::{
     ContentPart, Conversation, Message, MessagePart, ReasoningEffort, Region, RenderedConversation,
     RenderedConversationBuilder, Role, Tool,
@@ -15,7 +14,7 @@ use crate::renderers::responses::{
     ArgumentSyntax, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta,
     ValueDelta, push_json_argument,
 };
-use crate::renderers::{Renderer, RendererError, content_output, special_token, unsupported};
+use crate::renderers::{Renderer, RendererError, impl_render_methods, require_special_token};
 use crate::{TokenId, Tokenizer};
 
 use self::Mistral5ResponseState::{Arguments, Content, Reasoning, ToolName};
@@ -116,28 +115,28 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
         // Some text-only vocabularies omit the image tokens. Report the missing token only for a grid.
         let image_tokens = || {
             Ok([
-                special_token(&tokenizer, "[IMG]")?,
-                special_token(&tokenizer, "[IMG_BREAK]")?,
-                special_token(&tokenizer, "[IMG_END]")?,
+                require_special_token(&tokenizer, "[IMG]")?,
+                require_special_token(&tokenizer, "[IMG_BREAK]")?,
+                require_special_token(&tokenizer, "[IMG_END]")?,
             ])
         };
         let special_tokens = Mistral5SpecialTokens {
-            sequence_start: special_token(&tokenizer, "<s>")?,
-            sequence_end: special_token(&tokenizer, "</s>")?,
-            instruction_start: special_token(&tokenizer, "[INST]")?,
-            instruction_end: special_token(&tokenizer, "[/INST]")?,
-            available_tools_start: special_token(&tokenizer, "[AVAILABLE_TOOLS]")?,
-            available_tools_end: special_token(&tokenizer, "[/AVAILABLE_TOOLS]")?,
-            tool_results_start: special_token(&tokenizer, "[TOOL_RESULTS]")?,
-            tool_results_end: special_token(&tokenizer, "[/TOOL_RESULTS]")?,
-            tool_calls: special_token(&tokenizer, "[TOOL_CALLS]")?,
-            arguments: special_token(&tokenizer, "[ARGS]")?,
-            system_prompt_start: special_token(&tokenizer, "[SYSTEM_PROMPT]")?,
-            system_prompt_end: special_token(&tokenizer, "[/SYSTEM_PROMPT]")?,
-            think_start: special_token(&tokenizer, "[THINK]")?,
-            think_end: special_token(&tokenizer, "[/THINK]")?,
-            model_settings_start: special_token(&tokenizer, "[MODEL_SETTINGS]")?,
-            model_settings_end: special_token(&tokenizer, "[/MODEL_SETTINGS]")?,
+            sequence_start: require_special_token(&tokenizer, "<s>")?,
+            sequence_end: require_special_token(&tokenizer, "</s>")?,
+            instruction_start: require_special_token(&tokenizer, "[INST]")?,
+            instruction_end: require_special_token(&tokenizer, "[/INST]")?,
+            available_tools_start: require_special_token(&tokenizer, "[AVAILABLE_TOOLS]")?,
+            available_tools_end: require_special_token(&tokenizer, "[/AVAILABLE_TOOLS]")?,
+            tool_results_start: require_special_token(&tokenizer, "[TOOL_RESULTS]")?,
+            tool_results_end: require_special_token(&tokenizer, "[/TOOL_RESULTS]")?,
+            tool_calls: require_special_token(&tokenizer, "[TOOL_CALLS]")?,
+            arguments: require_special_token(&tokenizer, "[ARGS]")?,
+            system_prompt_start: require_special_token(&tokenizer, "[SYSTEM_PROMPT]")?,
+            system_prompt_end: require_special_token(&tokenizer, "[/SYSTEM_PROMPT]")?,
+            think_start: require_special_token(&tokenizer, "[THINK]")?,
+            think_end: require_special_token(&tokenizer, "[/THINK]")?,
+            model_settings_start: require_special_token(&tokenizer, "[MODEL_SETTINGS]")?,
+            model_settings_end: require_special_token(&tokenizer, "[/MODEL_SETTINGS]")?,
             image: image_tokens(),
         };
 
@@ -230,7 +229,11 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
                         special_tokens.system_prompt_end,
                     )?;
                 }
-                Role::Developer => return Err(unsupported("Mistral 5", "developer messages")),
+                Role::Developer => {
+                    return Err(RendererError::InvalidConversation {
+                        message: "the Mistral 5 format has no developer messages".to_string(),
+                    });
+                }
                 Role::User => {
                     self.render_block(
                         rendering,
@@ -259,9 +262,11 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
                     for (part, result) in message.tool_results().enumerate() {
                         rendering.begin_region(Region::Part { message: index, part });
                         rendering.push_tokens(&[special_tokens.tool_results_start])?;
-                        for content in content_output(result, "Mistral 5")? {
+                        for content in result.require_content("Mistral 5")? {
                             let ContentPart::Text(text) = content else {
-                                return Err(unsupported("Mistral 5", "media in tool results"));
+                                return Err(RendererError::InvalidConversation {
+                                    message: "the Mistral 5 format has no media in tool results".to_string(),
+                                });
                             };
                             rendering.push_text(text, Some(index));
                             rendering.end_fragment()?;
@@ -322,7 +327,9 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
                             message: "Mistral 5 user messages accept only text and image grids".to_string(),
                         });
                     }
-                    return Err(unsupported("Mistral 5", "media in system messages"));
+                    return Err(RendererError::InvalidConversation {
+                        message: "the Mistral 5 format has no media in system messages".to_string(),
+                    });
                 }
             }
         }
@@ -353,7 +360,10 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
         let mut has_calls = false;
         for (part_index, part) in message.parts().iter().enumerate() {
             if has_calls && !matches!(part, MessagePart::ToolCall(_)) {
-                return Err(unsupported("Mistral 5", "text or reasoning after a tool call of the same message"));
+                return Err(RendererError::InvalidConversation {
+                    message: "the Mistral 5 format has no text or reasoning after a tool call of the same message"
+                        .to_string(),
+                });
             }
 
             let is_open = message.open_part() == Some(part_index);
@@ -366,8 +376,16 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
                     rendering.push_part(text, index, part_index);
                     rendering.end_fragment()?;
                 }
-                MessagePart::Content(_) => return Err(unsupported("Mistral 5", "media in assistant messages")),
-                MessagePart::Commentary(_) => return Err(unsupported("Mistral 5", "commentary")),
+                MessagePart::Content(_) => {
+                    return Err(RendererError::InvalidConversation {
+                        message: "the Mistral 5 format has no media in assistant messages".to_string(),
+                    });
+                }
+                MessagePart::Commentary(_) => {
+                    return Err(RendererError::InvalidConversation {
+                        message: "the Mistral 5 format has no commentary".to_string(),
+                    });
+                }
                 MessagePart::Reasoning(reasoning) => {
                     if reasoning.is_empty() && !is_open {
                         continue;

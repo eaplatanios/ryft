@@ -251,6 +251,10 @@ impl Tokenizer for TekkenTokenizer {
         self.tokenizer.token_id(token)
     }
 
+    fn special_token_id(&self, token: &str) -> Option<TokenId> {
+        self.tokenizer.special_token_id(token)
+    }
+
     fn token_ids_for_bytes(&self, bytes: &[u8]) -> impl Iterator<Item = TokenId> {
         self.tokenizer.token_ids_for_bytes(bytes)
     }
@@ -261,6 +265,10 @@ impl Tokenizer for TekkenTokenizer {
 
     fn token_bytes(&self, id: TokenId) -> Option<&[u8]> {
         self.tokenizer.token_bytes(id)
+    }
+
+    fn is_special_token(&self, id: TokenId) -> bool {
+        self.tokenizer.is_special_token(id)
     }
 
     fn encode(&self, text: &str, special_tokens: SpecialTokenEncoding) -> Result<Vec<TokenId>, TokenizerError> {
@@ -697,6 +705,9 @@ mod tests {
     fn test_tekken_tokenizer_forwarding() {
         let tokenizer =
             modified_tokenizer(|definition| definition["special_tokens"][1]["token_str"] = json!("ab")).unwrap();
+        assert_eq!(tokenizer.special_token_id("ab"), Some(1));
+        assert!(tokenizer.is_special_token(1));
+        assert!(!tokenizer.is_special_token(263));
         assert_eq!(tokenizer.token_bytes(201), Some([0xc3].as_slice()));
         let mut ids = tokenizer.token_ids_for_bytes(b"ab").collect::<Vec<_>>();
         ids.sort_unstable();

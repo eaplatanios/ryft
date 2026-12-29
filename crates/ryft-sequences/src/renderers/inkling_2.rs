@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::slice::from_ref;
 
-use crate::macros::impl_render_methods;
 use crate::renderers::conversations::{
     ContentPart, Conversation, EncodedFragment, MediaKind, Message, MessagePart, ReasoningEffort, Region,
     RenderedConversation, RenderedConversationBuilder, Role, Tool, ToolCall, ToolResult,
@@ -15,7 +14,7 @@ use crate::renderers::responses::{
     ArgumentSyntax, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta,
     ValueDelta, push_json_argument,
 };
-use crate::renderers::{Renderer, RendererError, content_output, special_token, unsupported};
+use crate::renderers::{Renderer, RendererError, impl_render_methods, require_special_token};
 use crate::{TokenId, Tokenizer};
 
 use self::Inkling2ResponseState::{Call, Header, Payload};
@@ -117,18 +116,18 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
     /// Returns [`RendererError::MissingSpecialToken`] if a required token is missing or is an ordinary token.
     pub fn new(tokenizer: T) -> Result<Self, RendererError> {
         let special_tokens = Inkling2SpecialTokens {
-            message_user: special_token(&tokenizer, "<|message_user|>")?,
-            message_model: special_token(&tokenizer, "<|message_model|>")?,
-            message_system: special_token(&tokenizer, "<|message_system|>")?,
-            message_tool: special_token(&tokenizer, "<|message_tool|>")?,
-            content_text: special_token(&tokenizer, "<|content_text|>")?,
-            content_image: special_token(&tokenizer, "<|content_image|>")?,
-            content_thinking: special_token(&tokenizer, "<|content_thinking|>")?,
-            content_xml: special_token(&tokenizer, "<|content_xml|>")?,
-            content_invoke_tool_json: special_token(&tokenizer, "<|content_invoke_tool_json|>")?,
-            end_message: special_token(&tokenizer, "<|end_message|>")?,
-            content_model_end_sampling: special_token(&tokenizer, "<|content_model_end_sampling|>")?,
-            image_placeholder: special_token(&tokenizer, "<|unused_200054|>")?,
+            message_user: require_special_token(&tokenizer, "<|message_user|>")?,
+            message_model: require_special_token(&tokenizer, "<|message_model|>")?,
+            message_system: require_special_token(&tokenizer, "<|message_system|>")?,
+            message_tool: require_special_token(&tokenizer, "<|message_tool|>")?,
+            content_text: require_special_token(&tokenizer, "<|content_text|>")?,
+            content_image: require_special_token(&tokenizer, "<|content_image|>")?,
+            content_thinking: require_special_token(&tokenizer, "<|content_thinking|>")?,
+            content_xml: require_special_token(&tokenizer, "<|content_xml|>")?,
+            content_invoke_tool_json: require_special_token(&tokenizer, "<|content_invoke_tool_json|>")?,
+            end_message: require_special_token(&tokenizer, "<|end_message|>")?,
+            content_model_end_sampling: require_special_token(&tokenizer, "<|content_model_end_sampling|>")?,
+            image_placeholder: require_special_token(&tokenizer, "<|unused_200054|>")?,
         };
 
         Ok(Self { tokenizer, special_tokens })
@@ -176,7 +175,9 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
         let tool_authors = tool_authors(messages);
         for (index, message) in messages.iter().enumerate() {
             if message.role() == Role::Developer {
-                return Err(unsupported("Inkling 2", "developer messages"));
+                return Err(RendererError::InvalidConversation {
+                    message: "the Inkling 2 format has no developer messages".to_string(),
+                });
             }
             if !effort_rendered && message.role() != Role::System {
                 self.render_effort(rendering, &effort)?;
@@ -294,7 +295,11 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
             rendering.begin_region(Region::Part { message: index, part: part_index });
             match part {
                 MessagePart::Content(content) => self.render_content(rendering, role, &author, content, index)?,
-                MessagePart::Commentary(_) => return Err(unsupported("Inkling 2", "commentary")),
+                MessagePart::Commentary(_) => {
+                    return Err(RendererError::InvalidConversation {
+                        message: "the Inkling 2 format has no commentary".to_string(),
+                    });
+                }
                 MessagePart::Reasoning(reasoning) => {
                     let role_token = special_tokens.message_model;
                     self.render_header(rendering, role_token, &author, special_tokens.content_thinking)?;
@@ -363,7 +368,9 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
                 self.render_header(rendering, role_token, author, special_tokens.content_image)?;
                 rendering.push_media(MediaKind::Image, special_tokens.image_placeholder, *token_count, index)
             }
-            ContentPart::ImageGrid { .. } => Err(unsupported("Inkling 2", "image grids")),
+            ContentPart::ImageGrid { .. } => Err(RendererError::InvalidConversation {
+                message: "the Inkling 2 format has no image grids".to_string(),
+            }),
             ContentPart::Audio { .. } | ContentPart::Video { .. } => Err(RendererError::InvalidConversation {
                 message: "the Inkling 2 format accepts only text and images".to_string(),
             }),
@@ -430,7 +437,7 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
         }
 
         let author = rendering.encode_fragment()?;
-        for content in content_output(result, "Inkling 2")? {
+        for content in result.require_content("Inkling 2")? {
             self.render_content(rendering, Role::Tool, &author, content, index)?;
             rendering.push_tokens(&[self.special_tokens.end_message])?;
         }
@@ -1422,7 +1429,10 @@ mod tests {
         ));
 
         let message = Message::new(Role::User).with_content_part(ContentPart::ImageGrid { rows: 2, columns: 3 });
-        assert_eq!(renderer().render(&Conversation::new(vec![message])), Err(unsupported("Inkling 2", "image grids")),);
+        assert!(matches!(
+            renderer().render(&Conversation::new(vec![message])),
+            Err(RendererError::InvalidConversation { message }) if message == "the Inkling 2 format has no image grids",
+        ));
 
         // Audio and video are unsupported even for the roles that can send images.
         let message = Message::new(Role::User).with_content_part(ContentPart::Audio { token_count: 1 });

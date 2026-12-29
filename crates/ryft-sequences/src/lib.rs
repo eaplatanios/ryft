@@ -46,15 +46,15 @@ pub use processors::{
     AlignedOutput, ComposedProcessor, ComposedStreamingProcessor, CompositionError, Processor, StreamingProcessor,
 };
 pub use renderers::{
-    AnnotatedConversation, ArgumentSyntax, ContentPart, Conversation, ConversationProcessor, Gemma4Renderer,
-    Gemma4ResponseFormat, Gemma4Template, Gemma4ToolCall, Gemma4ToolCallPiece, Glm5_2Renderer, Glm5_2ResponseFormat,
-    Glm5_2ToolCall, Inkling2Renderer, Inkling2ResponseFormat, JsonError, JsonFormat, JsonValue, MarkerScanner, Message,
-    MessageBuilder, MessagePart, Messages, Mistral5Renderer, Mistral5ResponseFormat, MuseGlimmer1_5Renderer,
+    AnnotatedConversation, ArgumentSyntax, ContentPart, Conversation, Gemma4Renderer, Gemma4ResponseFormat,
+    Gemma4Template, Gemma4ToolCall, Gemma4ToolCallPiece, Glm5_2Renderer, Glm5_2ResponseFormat, Glm5_2ToolCall,
+    Inkling2Renderer, Inkling2ResponseFormat, JsonError, JsonFormat, JsonValue, MarkerScanner, Message, MessageBuilder,
+    MessagePart, Messages, Mistral5Renderer, Mistral5ResponseFormat, MuseGlimmer1_5Renderer,
     MuseGlimmer1_5ResponseFormat, ReasoningEffort, Region, RenderedConversation, Renderer, RendererError,
-    ResponseBoundary, ResponseDelta, ResponseDeltas, ResponseEnd, ResponseFormat, ResponseParser, ResponsePartKind,
-    ResponsePiece, ResponseTextParser, ResponseTokens, ResponseWriter, Role, Tool, ToolCall, ToolCallArguments,
-    ToolCallDelta, ToolDeclaration, ToolNamespace, ToolOutput, ToolResult, TrackedResponseParser, Turn, ValueDelta,
-    VideoFrame,
+    RenderingProcessor, ResponseBoundary, ResponseDelta, ResponseDeltas, ResponseEnd, ResponseFormat, ResponseParser,
+    ResponsePartKind, ResponsePiece, ResponseTextParser, ResponseTokens, ResponseWriter, Role, Tool, ToolCall,
+    ToolCallArguments, ToolCallDelta, ToolDeclaration, ToolNamespace, ToolOutput, ToolResult, TrackedResponseParser,
+    Turn, ValueDelta, VideoFrame,
 };
 pub use trees::{PathNodes, ProcessedTreeNode, Tree, TreeBlock, TreeError, TreeLayout, TreeNode, TreeNodeId};
 

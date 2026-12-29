@@ -15,8 +15,8 @@ use std::slice::from_ref;
 
 use serde::{Deserialize, Serialize};
 
+use crate::renderers::RendererError;
 use crate::renderers::json::{JsonError, JsonValue};
-use crate::renderers::{RendererError, describe_token, unsupported};
 use crate::{
     AlignedOutput, Alignment, AlignmentBuilder, AlignmentError, Annotations, Bytes, Projection, SpecialTokenEncoding,
     TokenId, Tokenizer, Tokens,
@@ -125,6 +125,16 @@ impl ContentPart {
     pub fn video(token_count: usize, timestamps: impl IntoIterator<Item = u64>) -> Self {
         Self::Video {
             frames: timestamps.into_iter().map(|timestamp| VideoFrame::new(timestamp, token_count)).collect(),
+        }
+    }
+
+    /// Returns the text for a format that cannot represent media.
+    pub(super) fn require_text(&self, format: &str) -> Result<&str, RendererError> {
+        match self {
+            Self::Text(text) => Ok(text),
+            Self::Image { .. } | Self::ImageGrid { .. } | Self::Audio { .. } | Self::Video { .. } => {
+                Err(RendererError::InvalidConversation { message: format!("the {format} renderer accepts only text") })
+            }
         }
     }
 }
@@ -332,6 +342,22 @@ impl ToolResult {
     pub fn is_error(&self) -> bool {
         self.is_error
     }
+
+    /// Returns the content for a format that cannot represent failed calls or JSON results.
+    pub(super) fn require_content(&self, format: &str) -> Result<&[ContentPart], RendererError> {
+        if self.is_error {
+            return Err(RendererError::InvalidConversation {
+                message: format!("the {format} format has no failed tool results"),
+            });
+        }
+
+        match &self.output {
+            ToolOutput::Content(content) => Ok(content),
+            ToolOutput::Json(_) => Err(RendererError::InvalidConversation {
+                message: format!("the {format} format has no JSON tool results"),
+            }),
+        }
+    }
 }
 
 /// Function that a [`Conversation`] declares on its own or in a [`ToolNamespace`]. A [`ToolCall`] supplies arguments
@@ -534,7 +560,9 @@ impl ToolDeclaration {
     pub(super) fn function(&self, format: &str) -> Result<&Tool, RendererError> {
         match self {
             Self::Function(tool) => Ok(tool),
-            Self::Namespace(_) => Err(unsupported(format, "tool namespaces")),
+            Self::Namespace(_) => Err(RendererError::InvalidConversation {
+                message: format!("the {format} format has no tool namespaces"),
+            }),
         }
     }
 }
@@ -1923,7 +1951,7 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
                         "the sampled tokens of the `assistant` message at index {} continue after the stop token \
                         {} at position {}",
                         index,
-                        describe_token(self.tokenizer, token),
+                        self.describe_token(token),
                         position,
                     ),
                 });
@@ -1936,7 +1964,7 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
                 message: format!(
                     "the incomplete message at index {} cannot end with the stop token {}",
                     index,
-                    describe_token(self.tokenizer, token),
+                    self.describe_token(token),
                 ),
             });
         }
@@ -1992,6 +2020,14 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
             });
         }
         Ok(())
+    }
+
+    /// Returns the spelling of `token` for error messages, falling back to its identifier.
+    fn describe_token(&self, token: TokenId) -> String {
+        match self.tokenizer.token(token) {
+            Some(text) => format!("`{text}`"),
+            None => format!("identifier `{token}`"),
+        }
     }
 }
 
@@ -2224,6 +2260,22 @@ mod tests {
     }
 
     #[test]
+    fn test_content_part_require_text() {
+        assert_eq!(ContentPart::Text("A".to_string()).require_text("Test"), Ok("A"));
+        for content in [
+            ContentPart::Image { token_count: 1 },
+            ContentPart::ImageGrid { rows: 1, columns: 1 },
+            ContentPart::Audio { token_count: 1 },
+            ContentPart::video(1, [0]),
+        ] {
+            assert!(matches!(
+                content.require_text("Test"),
+                Err(RendererError::InvalidConversation { message }) if message == "the Test renderer accepts only text",
+            ));
+        }
+    }
+
+    #[test]
     fn test_tool_call_new() {
         let tool_call = ToolCall::new("get_weather", object(Vec::new())).unwrap();
         assert_eq!(tool_call.id(), None);
@@ -2366,6 +2418,26 @@ mod tests {
     }
 
     #[test]
+    fn test_tool_result_require_content() {
+        let content = vec![ContentPart::Text("A".to_string()), ContentPart::Image { token_count: 1 }];
+        assert_eq!(ToolResult::new(content.clone()).require_content("Test"), Ok(content.as_slice()));
+        assert!(matches!(
+            ToolResult::new(JsonValue::Null).require_content("Test"),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the Test format has no JSON tool results",
+        ));
+
+        // A failed call takes precedence over the kind of output.
+        for result in [ToolResult::new("A"), ToolResult::new(JsonValue::Null)] {
+            assert!(matches!(
+                result.with_is_error(true).require_content("Test"),
+                Err(RendererError::InvalidConversation { message })
+                    if message == "the Test format has no failed tool results",
+            ));
+        }
+    }
+
+    #[test]
     fn test_tool_new() {
         let tool = Tool::new("search");
         assert_eq!(tool.description(), "");
@@ -2494,10 +2566,10 @@ mod tests {
     fn test_tool_declaration_function() {
         let tool = Tool::new("files").with_type("namespace");
         assert_eq!(ToolDeclaration::from(tool.clone()).function("Test"), Ok(&tool));
-        assert_eq!(
+        assert!(matches!(
             ToolDeclaration::from(ToolNamespace::new("files")).function("Test"),
-            Err(unsupported("Test", "tool namespaces")),
-        );
+            Err(RendererError::InvalidConversation { message }) if message == "the Test format has no tool namespaces",
+        ));
     }
 
     #[test]
@@ -3582,5 +3654,13 @@ mod tests {
         assert_eq!(rendered.tokens(), &[1, 2, 257, 256, 3, 4, 7]);
         assert_eq!(rendered.supervision(), &[false, true, true, true, true, true, false]);
         assert_eq!(rendered.sampled_spans(), &[1..3, 3..4, 4..6]);
+    }
+
+    #[test]
+    fn test_rendered_conversation_builder_describe_token() {
+        let tokenizer = TestTokenizer::new(&["</s>"]);
+        let rendering = RenderedConversationBuilder::new(&tokenizer, 1);
+        assert_eq!(rendering.describe_token(256), "`</s>`");
+        assert_eq!(rendering.describe_token(999), "identifier `999`");
     }
 }

@@ -210,12 +210,16 @@ impl Tokenizer for BytePairEncodingTokenizer {
     }
 
     fn token_id(&self, token: &str) -> Option<TokenId> {
-        self.special_token_ids.get(token).or_else(|| self.model.token_ids.get(token.as_bytes())).copied()
+        self.special_token_id(token).or_else(|| self.model.token_ids.get(token.as_bytes()).copied())
+    }
+
+    fn special_token_id(&self, token: &str) -> Option<TokenId> {
+        self.special_token_ids.get(token).copied()
     }
 
     fn token_ids_for_bytes(&self, bytes: &[u8]) -> impl Iterator<Item = TokenId> {
-        let special = from_utf8(bytes).ok().and_then(|token| self.special_token_ids.get(token));
-        special.into_iter().chain(self.model.token_ids.get(bytes)).copied()
+        let special = from_utf8(bytes).ok().and_then(|token| self.special_token_id(token));
+        special.into_iter().chain(self.model.token_ids.get(bytes).copied())
     }
 
     fn token(&self, id: TokenId) -> Option<&str> {
@@ -230,6 +234,10 @@ impl Tokenizer for BytePairEncodingTokenizer {
             Some(token) => Some(token.as_bytes()),
             None => self.model.tokens.get(id - self.special_tokens.len()).map(Vec::as_slice),
         }
+    }
+
+    fn is_special_token(&self, id: TokenId) -> bool {
+        id < self.special_tokens.len()
     }
 
     fn encode(&self, text: &str, special_tokens: SpecialTokenEncoding) -> Result<Vec<TokenId>, TokenizerError> {
@@ -788,6 +796,14 @@ mod tests {
     }
 
     #[test]
+    fn test_byte_pair_encoding_tokenizer_special_token_id() {
+        let tokenizer = with_pattern(MISTRAL_5_PATTERN);
+        assert_eq!(tokenizer.special_token_id("<unk>"), Some(0));
+        assert_eq!(tokenizer.special_token_id("ab"), None);
+        assert_eq!(tokenizer.special_token_id("zz"), None);
+    }
+
+    #[test]
     fn test_byte_pair_encoding_tokenizer_token_ids_for_bytes() {
         let mut special = special_tokens();
         special[1] = "ab".to_string();
@@ -800,6 +816,8 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(ids, vec![1, 263]);
         assert_eq!(tokenizer.token_id("ab"), Some(1));
+        assert_eq!(tokenizer.special_token_id("ab"), Some(1));
+        assert!(!tokenizer.is_special_token(263));
     }
 
     #[test]
@@ -818,6 +836,15 @@ mod tests {
         assert_eq!(tokenizer.token_bytes(201), Some([0xc3].as_slice()));
         assert_eq!(tokenizer.token_bytes(265), Some("é".as_bytes()));
         assert_eq!(tokenizer.token_bytes(269), None);
+    }
+
+    #[test]
+    fn test_byte_pair_encoding_tokenizer_is_special_token() {
+        let tokenizer = with_pattern(MISTRAL_5_PATTERN);
+        assert!(tokenizer.is_special_token(5));
+        assert!(!tokenizer.is_special_token(6));
+        assert!(!tokenizer.is_special_token(201));
+        assert!(!tokenizer.is_special_token(TokenId::MAX));
     }
 
     #[test]
