@@ -265,6 +265,7 @@ impl Protocol {
 
         let first = compare(block, 0, IntegerComparisonPredicate::Equal)?;
         let writers = compare(block, 128, IntegerComparisonPredicate::UnsignedLessThan)?;
+        let sender = compare(block, 128, IntegerComparisonPredicate::Equal)?;
         let rows = compare(block, ROW_THREADS.end, IntegerComparisonPredicate::UnsignedLessThan)?;
         let reducer = compare(block, REDUCTION_THREADS.start, IntegerComparisonPredicate::Equal)?;
         let lower = compare(block, REDUCTION_THREADS.start, IntegerComparisonPredicate::UnsignedGreaterThanOrEqual)?;
@@ -803,7 +804,9 @@ impl Protocol {
                             this.join_split_product_rows(block, &barriers, Some(space))?;
                         }
                         RowAction::Arrive { signal, exchange: send } => {
-                            this.when(block, first, |block| {
+                            // The first four warps can stage the next iteration's rows while the fifth waits for
+                            // the peer. All eight warps rejoin after staging, before reading the new rows.
+                            this.when(block, if send { sender } else { first }, |block| {
                                 if send {
                                     let bytes = layout.as_ref().unwrap().quadrant(0).len();
                                     let received = barriers.completion(Completion::Received);

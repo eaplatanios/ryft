@@ -86,7 +86,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Joins the row warps. When publishing a result, complete the tensor reads and make the stores visible in the
-    /// indicated shared memory space before thread zero signals the matrix issuer.
+    /// indicated shared memory space before a row thread signals the matrix issuer.
     pub(crate) fn join_split_product_rows(
         &self,
         block: &mut DetachedBlock<'c, 't>,

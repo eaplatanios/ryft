@@ -32,9 +32,10 @@
 //!   | 416 to 447 | 13      | Matrix warp, in which one elected thread of the first block issues every product       |
 //!
 //! Some row threads have additional roles. Threads 0 to 127 clear the sums, copy the tiles with one value per row and
-//! pack block-scaled matrices. Thread 0 initializes the barriers, exchanges transformed rows with the peer and signals
-//! the matrix warp. Thread 256 issues the reductions. The copy warp has no work if all products are block-scaled, and
-//! the matrix warp of the second block never has any.
+//! pack block-scaled matrices. Thread 0 initializes the barriers and signals the matrix warp except after a peer
+//! exchange. Thread 128 handles that exchange and signals its completion so the first four warps can start loading
+//! the next rows. Thread 256 issues the reductions. The copy warp has no work if all products are block-scaled,
+//! and the matrix warp of the second block never has any.
 //!
 //! # Timeline
 //!
@@ -279,10 +280,10 @@ impl Layout {
 ///   | 8, 9   | `projected`   | 1        | Last panel of a projection                           | Row and copy warps |
 ///   | 10, 11 | `updated`     | 1        | Last product of an update                            | Copy warps         |
 ///   | 12     | `transformed` | 2        | Thread 0 of each block after it publishes `Z` early  | Matrix warp        |
-///   | 13     | `ready`       | 2        | Thread 0 of each block after all rows are in place   | Matrix warp        |
+///   | 13     | `ready`       | 2        | Thread 128 after exchange, otherwise thread 0        | Matrix warp        |
 ///   | 14     | `reduced`     | 1        | Product `D`                                          | Reduction warps    |
 ///   | 15     | `released`    | 2        | Thread 256 of each block after the last read of `D`  | Matrix warp        |
-///   | 16     | `received`    | 1        | Quadrant of `W` that the peer sends                  | Thread 0           |
+///   | 16     | `received`    | 1        | Quadrant of `W` that the peer sends                  | Thread 128         |
 ///
 /// The matrix warp waits only on the barriers in the first block. For `load0`, `load1` and `staged`, the copy warp of
 /// that block contributes the arrival together with the byte count of both blocks. Every product that completes a
@@ -720,7 +721,7 @@ pub(crate) enum RowAction {
         early: bool,
     },
 
-    /// Signal the matrix issuer from the first thread of each block.
+    /// Signal the matrix issuer once per block.
     Arrive {
         /// Barrier in the leader block that receives one arrival from each block.
         signal: Completion,

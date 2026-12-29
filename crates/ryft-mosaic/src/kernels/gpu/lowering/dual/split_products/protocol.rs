@@ -1022,7 +1022,7 @@ mod tests {
                                 join(row_join, 256),
                             ]);
                         }
-                        SplitProductStep::Exchange if thread == 0 => {
+                        SplitProductStep::Exchange if thread == 128 => {
                             let layout = layout.as_ref().unwrap();
                             let [source, destination] = [1 - rank, rank].map(|rank| layout.quadrant(rank));
                             let bytes = source.len();
@@ -1039,8 +1039,11 @@ mod tests {
                                 wait(Completion::Received, generation),
                             ]);
                         }
-                        SplitProductStep::Arrive(signal) if thread == 0 => {
-                            sites.push(Site::Arrive { barrier: [0, signal.index()] });
+                        SplitProductStep::Arrive(signal) => {
+                            let sender = if layout.is_some() && signal == Completion::Ready { 128 } else { 0 };
+                            if thread == sender {
+                                sites.push(Site::Arrive { barrier: [0, signal.index()] });
+                            }
                         }
                         _ => {}
                     }

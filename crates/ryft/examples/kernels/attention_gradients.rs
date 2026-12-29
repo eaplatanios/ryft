@@ -48,12 +48,14 @@ use ryft::{
 type Tile<C> = ProjectedValue<ArrayType, Tracer<C>>;
 
 /// Compute the partial softmax sums for one query tile and one range of key tiles.
-/// Each key/value head serves `MEMBERS` consecutive query heads. All heads store their row statistics
-/// contiguously by token, so the backward pass can load them without a transpose.
+///
+/// Each key/value head serves `MEMBERS` consecutive query heads. The outer grid axis groups programs that
+/// read the same keys and values across query tiles. Each head stores its row statistics contiguously by
+/// token so the backward pass can load them without a transpose.
 #[kernel(
     grid(
-        tile = queries.shape()[0] / QUERIES,
         group = keys.shape()[1] / CHANNELS,
+        tile = queries.shape()[0] / QUERIES,
         member = MEMBERS,
         part = PARTS,
     ),
@@ -362,8 +364,8 @@ mod tests {
     #[cfg(feature = "mosaic")]
     #[test]
     fn test_forward_definition() -> Result<(), Box<dyn Error>> {
-        let queries = ArrayType::new_static(DataType::BF16, [1024, 512]);
-        let shared = ArrayType::new_static(DataType::BF16, [1024, 256]);
+        let queries = ArrayType::new_static(DataType::BF16, [1024, 1024]);
+        let shared = ArrayType::new_static(DataType::BF16, [1024, 512]);
         let definition = forward::definition::<128, 64, 256, 2, 2>(&queries, &shared, &shared)?;
 
         // The two ranges must both fit the same three-stage pipeline, including a range with no visible keys.
