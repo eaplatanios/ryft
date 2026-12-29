@@ -725,6 +725,12 @@ impl CtaSynchronization {
         })
     }
 
+    /// Records the logical matrix that an issue reads when packing evaluates a view directly. The pack event
+    /// separately reserves the shared buffer that holds its elements until the product finishes.
+    pub(super) fn describe_matrix_input(&mut self, owner: ValueId, array: &ArrayType) {
+        self.storage.entry(owner).or_insert_with(|| array.clone());
+    }
+
     /// Describes the next logical tile in a reserved scale allocation. Recording checks the copy size against this
     /// tile. Replay tracks the same allocation across tiles so changing the shape cannot hide a pending reader.
     pub(super) fn describe_scale(&mut self, owner: ValueId, array: ArrayType) {

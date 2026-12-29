@@ -539,14 +539,14 @@ impl Plan {
     ///   | [`Self::release_packed_inputs`]  | Extra packed copies of invariant inputs, which each issue packs again |
     ///   | [`Self::split_product`]          | Wide products, which become several narrower ones                     |
     ///   | [`Self::partition_sum`]          | One block per program. Blocks repeat read-only work for their columns |
-    ///   | [Defer warp inputs](Self::defer_warp_inputs) | Shared copies of immutable matrices read by warps       |
-    ///   | [Partition updates](Self::partition_updates) | Columns of a loop sum and its reduction stores          |
+    ///   | [`Self::defer_matrix_inputs`]    | Shared copies of immutable matrix inputs                              |
+    ///   | [`Self::partition_updates`]      | Columns of a loop sum and its reduction stores                        |
     ///   | Replan without narrow rows       | Lookahead for tiles that can only use a bulk transfer                 |
     ///
     /// The first six release optional storage, so they must not cost an extra split. The stores of a product take
     /// precedence over a fourth or later stage, but not over the first three. The later shortening stops at one stage,
     /// or at two for a [`ProductStream`], which cannot run with fewer. A sum is partitioned only after its products
-    /// cannot become any narrower.
+    /// cannot become any narrower. Once partitioned, its smaller buffers can leave room to widen the issues again.
     ///
     /// # Parameters
     ///
@@ -631,6 +631,7 @@ impl Plan {
             grid_extents: logical.grid().static_extents().unwrap(),
             parallel_count: logical.grid().parallel_count().unwrap(),
             channel_groups: None,
+            partitioned_update: None,
             tma_copies: Vec::new(),
             pointwise_stores: None,
             unjoined_stores: HashSet::new(),
@@ -716,7 +717,7 @@ impl Plan {
         plan.storage
             .retain(|(id, _)| !plan.matrix.direct.contains_key(id) && !plan.matrix.slots.contains_key(id));
         plan.share_transports();
-        plan.instruction_scratch.retain(|(id, _)| !plan.matrix.transports.contains_key(id));
+
         if plan.uses_tmem
             && ProductStream::applies(launch)
             && (launch.blocks_per_cluster() == 2 || candidate.stream && !plan.product_rings.is_empty())
@@ -871,8 +872,7 @@ impl Plan {
         // buffers, which stay sorted by region.
         let regions = |plan: &Self| {
             let mut regions = Vec::new();
-            let partitioned = plan.matrix.warp && plan.channel_groups.is_some();
-            if partitioned || reusable.len() > 1 || !plan.pipelines.is_empty() {
+            if plan.partitioned_update.is_some() || reusable.len() > 1 || !plan.pipelines.is_empty() {
                 regions.extend(body.regions().iter().map(|region| RegionStorage {
                     buffers: 0..0,
                     children: region.instructions().iter().flat_map(Instruction::regions).copied().collect(),
@@ -881,9 +881,7 @@ impl Plan {
                 let mut start = 0;
                 for group in plan.storage.chunk_by(|left, right| left.0.region() == right.0.region()) {
                     let region = group[0].0.region();
-                    if reusable.contains(&region)
-                        || partitioned && region == *regions[body.entry().index()].children.last().unwrap()
-                    {
+                    if reusable.contains(&region) || plan.partitioned_update == Some(region) {
                         regions[region.index()].buffers = start..start + group.len();
                     }
                     start += group.len();
@@ -916,7 +914,7 @@ impl Plan {
         // Without two stages there is no stream. Report the missing memory instead of the missing ring.
         let minimum = if plan.stream.is_some() { 2 } else { 1 };
 
-        let warp = plan.matrix.warp
+        let ordinary = (plan.matrix.warp || plan.matrix.placement.has_products())
             && !options.has_peers()
             && matches!(options.loop_schedule(), LoopSchedule::Auto | LoopSchedule::Ordinary)
             && launch.blocks_per_cluster() == 1
@@ -1032,8 +1030,8 @@ impl Plan {
                     None if plan.release_packed_inputs() => continue,
                     None if plan.split_product() => continue,
                     None if plan.partition_sum(kernel).is_some() => continue,
-                    None if warp && plan.defer_warp_inputs(kernel) => continue,
-                    None if warp && plan.partition_updates(kernel).is_some() => continue,
+                    None if ordinary && plan.matrix.warp && plan.defer_matrix_inputs(kernel) => continue,
+                    None if ordinary && plan.partition_updates(kernel).is_some() => continue,
                     None if !launch.shares_tiles()
                         && plan.pipelines.values().any(pipeline::Pipeline::requires_bulk) =>
                     {
@@ -1229,10 +1227,10 @@ impl Plan {
         self.pipelines.values().map(|pipeline| pipeline.stages()).chain(rings).max().unwrap_or(0)
     }
 
-    /// Lets warps read immutable matrices from their parameter windows when their shared snapshots
-    /// would exceed the budget. A loop can borrow a private input as writable storage. Trace that
-    /// ownership back through earlier loops that forward the value, including zero-trip loops.
-    fn defer_warp_inputs<Extension: GpuExtension>(&mut self, kernel: &VerifiedKernel<'_, Extension>) -> bool {
+    /// Reads immutable matrices from their parameter windows when shared snapshots would exceed the budget.
+    /// A loop can borrow a private input as writable storage. Trace that ownership back through earlier loops
+    /// that forward the value, including zero-trip loops.
+    fn defer_matrix_inputs<Extension: GpuExtension>(&mut self, kernel: &VerifiedKernel<'_, Extension>) -> bool {
         let entry = kernel.definition().body().entry_region_ref();
         if entry.instructions_in_closure().any(|(_, instruction)| {
             !matches!(
@@ -1285,7 +1283,7 @@ impl Plan {
     /// transposed before the store, the block computes `X[:, c]ᵀ · Y` instead. The other products and all reductions
     /// still see their full inputs.
     fn partition_updates<Extension: GpuExtension>(&mut self, kernel: &VerifiedKernel<'_, Extension>) -> Option<()> {
-        if !self.bulk_stores.is_empty() || self.parallel_count > i32::MAX as usize / 2 {
+        if self.parallel_count > i32::MAX as usize / 2 {
             return None;
         }
 
@@ -1346,6 +1344,10 @@ impl Plan {
                         let region = entry.with_id(id).ok()?;
                         if id == body.id() || !region.instructions().iter().all(|op| read_only(op.operation())) {
                             return None;
+                        }
+
+                        if !self.matrix.warp {
+                            defer_product_inputs(region, &mut deferred);
                         }
                     }
                 }
@@ -1442,8 +1444,13 @@ impl Plan {
             return None;
         }
 
-        // Tile reductions cannot alias reads in a verified kernel. Keep the full immutable inputs as views so a warp
-        // can load just its fragment, even when a different use contracts that axis.
+        if !self.matrix.warp {
+            self.partition_products(kernel, &axes, width)?;
+            self.defer_matrix_inputs(kernel);
+        }
+
+        // Tile reductions cannot alias reads in a verified kernel. Keep the full immutable inputs as views so
+        // each product can load just its fragment, even when a different use contracts that axis.
         self.storage.retain_mut(|(id, array)| {
             if let Some(&axis) = axes.get(id) {
                 let mut dimensions = shape(array).unwrap();
@@ -1453,8 +1460,11 @@ impl Plan {
             !deferred.contains(id)
         });
 
+        // A full-window bulk copy would also write the columns of other groups.
+        self.bulk_stores.clear();
         self.parallel_count *= 2;
         self.channel_groups = Some((channels / width, width));
+        self.partitioned_update = Some(body.id());
         Some(())
     }
 
@@ -1466,8 +1476,8 @@ impl Plan {
     /// [`Self::storage`] to the index of the buffer whose bytes it can reuse. An empty vector means that every
     /// buffer keeps its own storage.
     ///
-    /// For partitioned warp updates this also separates the lifetimes of the prefix and final loop
-    /// in `regions`, allowing the latter to reuse an entire earlier accumulator.
+    /// For partitioned updates this also separates the lifetimes of the prefix and final loop in `regions`,
+    /// allowing the latter to reuse an entire earlier accumulator.
     ///
     /// An asynchronous copy can start writing before its load appears in the body. Keep the entire copy ring separate
     /// and exclude schedules that move other instructions across these boundaries.
@@ -1591,9 +1601,12 @@ impl Plan {
             //
             //   Prefix      [previous sum | scratch for the preceding loops]
             //   Update      [new sum | scratch for the last loop]
-            if id == body.entry() && self.matrix.warp && self.channel_groups.is_some() {
+            if id == body.entry()
+                && let Some(last_body) = self.partitioned_update
+            {
                 let entry = &mut regions[id.index()];
-                let last_body = entry.children.pop().unwrap();
+                let removed = entry.children.pop();
+                debug_assert_eq!(removed, Some(last_body));
                 let update = instructions.iter().rposition(|op| op.regions().contains(&last_body)).unwrap();
                 if let Some(position) = intervals.iter().position(|&(_, _, _, end)| end < update) {
                     let (_, _, index, end) = intervals.remove(position);
@@ -4931,6 +4944,34 @@ fn defer_reductions<Extension: KernelExtension>(
     }
 }
 
+/// Earlier sums still span all channels when the final loop partitions its updates. Pack their single-use
+/// tiles and conversions directly so a full sum can coexist with the packing buffers.
+fn defer_product_inputs<Extension: KernelExtension>(
+    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    deferred: &mut HashSet<ValueId>,
+) {
+    let counts = atom_use_counts(region);
+    let mut inputs = HashSet::new();
+    for instruction in region.instructions().iter().rev() {
+        match instruction.operation() {
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_))) => {
+                inputs.extend(instruction.inputs().iter().copied());
+            }
+            KernelOperation::TileLoad(_)
+            | KernelOperation::Portable(ArrayIrOperation::Array(
+                ArrayOperation::ConvertElementType(_) | ArrayOperation::Transpose(_),
+            )) => {
+                let value = instruction.outputs()[0];
+                if inputs.contains(&value) && counts[value.index()] == 1 {
+                    deferred.insert(ValueId::new(region.id(), value));
+                    inputs.insert(instruction.inputs()[0]);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Computes the number of deferred operations along each value's longest input path. Zero requires storage.
 ///
 /// A deferred value is an expression that its consumer evaluates one element at a time. The following operations can be
@@ -7319,7 +7360,7 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_defer_warp_inputs() {
+    fn test_plan_defer_matrix_inputs() {
         #[kernel(crate = "ryft_kernels")]
         fn update(
             #[input(data_type = BF16, rank = 2)] x: &Array,
@@ -7352,19 +7393,19 @@ mod tests {
     #[test]
     fn test_plan_partition_updates() {
         #[kernel(crate = "ryft_kernels")]
-        fn normalized(
+        fn normalized<const ROWS: usize, const TILE: usize, const CHANNELS: usize>(
             #[input(data_type = BF16, rank = 2)] queries: &Array,
             #[input(data_type = BF16, rank = 2)] keys: &Array,
             #[input(data_type = BF16, rank = 2)] values: &Array,
-            #[output(data_type = BF16, shape = [16, 128])] output: &mut Array,
-            #[output(data_type = F32, shape = [16, 128])] numerator: &mut Array,
-            #[output(data_type = F32, shape = [16, 1])] denominator: &mut Array,
+            #[output(data_type = BF16, shape = [ROWS, CHANNELS])] output: &mut Array,
+            #[output(data_type = F32, shape = [ROWS, CHANNELS])] numerator: &mut Array,
+            #[output(data_type = F32, shape = [ROWS, 1])] denominator: &mut Array,
         ) {
             let query = queries.load();
-            let key_tiles = keys.tiles([16, 128]).pad(0.0);
-            let value_tiles = values.tiles([16, 128]).pad(0.0);
-            let mut total = zeros::<f32>([16, 128]);
-            let mut scale = zeros::<f32>([16, 1]);
+            let key_tiles = keys.tiles([TILE, CHANNELS]).pad(0.0);
+            let value_tiles = values.tiles([TILE, CHANNELS]).pad(0.0);
+            let mut total = zeros::<f32>([ROWS, CHANNELS]);
+            let mut scale = zeros::<f32>([ROWS, 1]);
             for index in 0..2 {
                 let key = key_tiles.load([index as u32, 0u32]);
                 let value = value_tiles.load([index as u32, 0u32]);
@@ -7377,21 +7418,42 @@ mod tests {
             denominator.store(scale);
         }
 
-        let query = ArrayType::new_static(DataType::BF16, [16, 128]);
+        let small = ArrayType::new_static(DataType::BF16, [16, 128]);
         let table = ArrayType::new_static(DataType::BF16, [32, 128]);
-        let definition = normalized::definition(&query, &table, &table).unwrap();
-        let kernel = definition.verify().unwrap();
-        let target = Target::new(12, 1).unwrap();
-        let options = Options::default().with_mma(Mma::Warp);
+        let full = ArrayType::new_static(DataType::BF16, [128, 256]);
+        let warp = normalized::definition::<16, 16, 128>(&small, &table, &table).unwrap();
+        let tensor = normalized::definition::<128, 64, 256>(&full, &full, &full).unwrap();
+
         let context = MlirContext::new();
-        for saved in [&[][..], &[1, 2][..]] {
-            let pullback = kernel.pullback_with_saved_outputs(&[0, 1, 2], &[0], saved).unwrap();
-            let gradient = pullback.definitions()[0].verify().unwrap();
-            let schedule = KernelSchedule::new().with_maximum_scratch_bytes(32 * 1024);
-            let plan = Plan::new(&gradient, &target, &options, &schedule).unwrap();
-            assert_eq!(plan.channel_groups, Some((2, 64)));
-            let module = Compiler.module(&context, &gradient, &target, &options, &schedule).unwrap();
-            assert_serializes(&module);
+        for (definition, mma, target, budget, groups) in [
+            (&warp, Mma::Warp, Target::new(12, 1).unwrap(), 32, 2),
+            (&tensor, Mma::Tmem, Target::new(10, 0).unwrap(), 227, 4),
+        ] {
+            let kernel = definition.verify().unwrap();
+            let target = target.with_maximum_shared_memory_bytes(budget * 1024).unwrap();
+            let options = Options::default().with_mma(mma);
+            let schedule = KernelSchedule::default();
+
+            for saved in [&[][..], &[1, 2][..]] {
+                let pullback = kernel.pullback_with_saved_outputs(&[0, 1, 2], &[0], saved).unwrap();
+                let gradient = pullback.definitions()[0].verify().unwrap();
+                let plan = Plan::new(&gradient, &target, &options, &schedule).unwrap();
+                assert_eq!(plan.channel_groups, Some((groups, 64)));
+
+                let module = Compiler.module(&context, &gradient, &target, &options, &schedule).unwrap();
+                assert_serializes(&module);
+
+                if mma == Mma::Tmem {
+                    // Only the three gradient products split. The scores, their cotangents and any
+                    // recomputed numerator still need every channel.
+                    let entry = gradient.definition().body().entry_region_ref();
+                    let products =
+                        entry.instructions_in_closure().filter(|(id, _)| plan.matrix.placement.contains(*id));
+                    let split = products.filter(|(id, _)| plan.product_description(*id).contains("across 4 blocks"));
+                    assert_eq!(split.count(), 3);
+                    assert!(module.to_string().contains("tcgen05.mma"));
+                }
+            }
         }
     }
 

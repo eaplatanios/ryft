@@ -181,6 +181,9 @@ struct Product {
     /// Number of output channels in the logical result, which is its full width in columns.
     channels: usize,
 
+    /// Free axis divided between channel groups, in matrix order before any transpose of the result.
+    partition: Option<usize>,
+
     /// Number of output channels that one native issue computes. It starts at 256 or less and planning can halve it.
     width: usize,
 
@@ -203,7 +206,11 @@ struct Product {
 impl Product {
     /// A tensor memory store transfers complete vectors of 32 adjacent elements from each of 128 rows.
     fn can_store_input(&self) -> bool {
-        self.scales.is_none() && self.rows == 128 && self.axes[0] == 1 && self.contraction.is_multiple_of(32)
+        self.scales.is_none()
+            && self.rows == 128
+            && self.partition != Some(0)
+            && self.axes[0] == 1
+            && self.contraction.is_multiple_of(32)
     }
 }
 
@@ -820,6 +827,7 @@ impl Placement {
                 contraction,
                 scales: None,
                 channels,
+                partition: None,
                 width: channels.min(256),
                 tensor_input: false,
                 accumulator: None,
@@ -868,6 +876,7 @@ impl Placement {
                 contraction: left[1],
                 scales: Some(Scales { rows, blocks, invariant: [None; 2], first_column: 0, packed: None }),
                 channels,
+                partition: None,
                 width: channels.min(256),
                 tensor_input: false,
                 accumulator: None,
@@ -1182,8 +1191,8 @@ impl Placement {
     /// value of a carry it reads. A loop with a nested region or a product in its predicate has no resident values.
     /// This function also chooses the invariant scales of each loop.
     ///
-    /// `channel_groups` is the number of blocks that share each sum and the number of columns that each block owns, or
-    /// `None` if every block computes the complete sum.
+    /// `channel_groups` gives the block count and width of a partitioned sum. Earlier loops can still need all
+    /// columns to compute a reduction that every group reads.
     pub(super) fn plan_residency<Extension: KernelExtension>(
         &mut self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -1232,7 +1241,7 @@ impl Placement {
                     continue;
                 }
 
-                let width = channel_groups.map_or(product.channels, |(_, width)| width);
+                let width = if product.partition == Some(1) { channel_groups.unwrap().1 } else { product.channels };
                 let start = products
                     .iter()
                     .filter(|&&(other, _)| other != id)
@@ -1861,7 +1870,7 @@ impl Plan {
         }
 
         if let Some((groups, _)) = self.channel_groups
-            && product.accumulator.is_some()
+            && product.partition.is_some()
         {
             description.push_str(&format!(" across {groups} blocks"));
         }
@@ -1879,7 +1888,7 @@ impl Plan {
     ///
     /// Each managed product waits before returning. Equally shaped buffers can therefore share storage even across
     /// loops. The first instruction stays their physical owner, and [`MatrixPlan::transports`] maps every other product
-    /// to it. The caller must then remove the buffers of the other products from [`Self::instruction_scratch`].
+    /// to it. Only the owner keeps buffers in [`Self::instruction_scratch`].
     ///
     /// The first distinct packed input of a loop body takes the ordinary buffer at index zero. Every further one adds
     /// a buffer just before the right-hand side input. For example, two `MXFP8` products in one loop that share a
@@ -1939,6 +1948,8 @@ impl Plan {
                 buffers.insert(right, buffers[0].clone());
             }
         }
+
+        self.instruction_scratch.retain(|(id, _)| !self.matrix.transports.contains_key(id));
     }
 
     /// Drops the additional buffers of packed inputs before planning narrows a matrix product.
@@ -2018,6 +2029,65 @@ impl Plan {
 
         *buffers = placement.transports(id, false);
         true
+    }
+
+    /// Narrows the free axis of each product that supplies a partitioned update. A transposed update divides
+    /// rows instead of columns and can use the same packing buffers as another product after the split.
+    pub(super) fn partition_products<Extension: GpuExtension>(
+        &mut self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        axes: &HashMap<ValueId, usize>,
+        width: usize,
+    ) -> Option<()> {
+        let placement = &mut self.matrix.placement;
+        if width < 32
+            || !width.is_power_of_two()
+            || !self.matrix.tiles.is_empty()
+            || !self.matrix.transfers.is_empty()
+            || !self.matrix.prefetches.is_empty()
+            || !self.matrix.stores.is_empty()
+            || self.product_rings.values().any(Result::is_ok)
+            || self.instruction_scratch.iter().any(|(id, _)| !placement.contains(*id))
+        {
+            return None;
+        }
+
+        // A resident left input is stored before the loop using all 128 rows. Only a packed input can
+        // select a smaller interval of rows at the issue.
+        let body = kernel.definition().body();
+        let mut narrowed = Vec::new();
+        for (&id, product) in &placement.products {
+            if !matches!(product.data_type, DataType::BF16 | DataType::F16) {
+                return None;
+            }
+            let value = body.instruction(id).unwrap().outputs()[0];
+            if let Some(&axis) = axes.get(&ValueId::new(id.region(), value)) {
+                if axis == 0 && (!matches!(width, 64 | 128) || product.tensor_input) {
+                    return None;
+                }
+                narrowed.push((id, axis));
+            }
+        }
+
+        for (id, axis) in narrowed {
+            let product = placement.products.get_mut(&id).unwrap();
+            product.partition = Some(axis);
+            if axis == 0 {
+                product.rows = width;
+            }
+        }
+
+        // The smaller output tiles can leave room for wider issues. Retry the ordinary width fallback with
+        // the new shapes so it can keep the widest issues that fit in both allocations.
+        for product in placement.products.values_mut() {
+            product.width = product.channels.min(width).min(placement.columns[0]);
+        }
+
+        self.matrix.transports.clear();
+        self.instruction_scratch = placement.products.keys().map(|&id| (id, placement.transports(id, false))).collect();
+        self.instruction_scratch.sort_by_key(|(id, _)| *id);
+        self.share_transports();
+        Some(())
     }
 
     /// Divides the output columns of a sum among twice as many blocks.
@@ -2211,6 +2281,7 @@ impl Plan {
         // for those columns form one contiguous interval of a single physical row.
         for id in products {
             let product = self.matrix.placement.products.get_mut(&id).unwrap();
+            product.partition = Some(1);
             product.width = product.width.min(width);
         }
 
@@ -2377,7 +2448,8 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let array = input.array();
         if let Storage::View(view) = &array.storage
-            && let ScalarView::Array { operation: ArrayOperation::Transpose(_), inputs } = view.as_ref()
+            && let ScalarView::Array { operation: ArrayOperation::Transpose(transpose), inputs } = view.as_ref()
+            && transpose.permutation().normalize(2).unwrap() == [1, 0]
         {
             let mut window = self.reference(block, inputs[0].clone())?;
             window.shape.swap(0, 1);
@@ -2583,6 +2655,16 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         }
 
+        // A transpose after the product turns the channel interval into rows of the left input.
+        if let Some(first) = self.first_channel
+            && product.partition == Some(0)
+        {
+            let stride = self.index(block, left.strides[0])?;
+            let shift = append(block, arith::muli(first, stride, self.location)?)?;
+            left.offset = append(block, arith::addi(left.offset, shift, self.location)?)?;
+            left.shape[0] = product.rows;
+        }
+
         if product.rows <= 128 {
             return self.product_rows(block, matrix, [left, right], scales, output, independent);
         }
@@ -2646,7 +2728,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let mut right = right;
         if let Some(first) = self.first_channel
-            && product.accumulator.is_some()
+            && product.partition == Some(1)
             && tile.is_none()
             && right.shape[1] != channels
         {

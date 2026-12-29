@@ -596,6 +596,9 @@ impl Plan {
         }
 
         let threads = self.launch().threads_per_block() as usize;
+        let workers = target
+            .processors()
+            .map(|count| schedule.persistent_workers().map_or(count, |workers| count.min(workers.get())));
         let [mut stored, mut loaded, mut groups] = [0; 3];
         for (rank, program) in peers.programs.iter().enumerate() {
             let mut work = [0; 3];
@@ -603,7 +606,7 @@ impl Plan {
                 let sources = (transfer.source().owners() & !(1 << rank)).count_ones() as usize;
                 work[0] += transfer.destination().bytes().len();
                 work[1] += sources * transfer.source().bytes().len();
-                work[2] += transfers::groups(transfer, false, threads).1;
+                work[2] += transfers::groups(transfer, false, threads, workers.unwrap_or(1)).1;
             }
 
             stored = stored.max(work[0]);
@@ -618,12 +621,11 @@ impl Plan {
         } else if stored < MINIMUM_STORED_BYTES && loaded < MINIMUM_LOADED_BYTES {
             Err("the transfers are too short to share")
         } else {
-            target.processors().ok_or("the target has an unknown number of processors")
+            workers.ok_or("the target has an unknown number of processors")
         };
 
         let (blocks, reason) = match limit {
             Ok(limit) => {
-                let limit = schedule.persistent_workers().map_or(limit, |workers| limit.min(workers.get()));
                 let blocks = limit.min(groups);
                 let multicast = !peers.symmetric_outputs().is_empty()
                     && peers
@@ -849,7 +851,7 @@ impl<'c, 't> PeerMemory<'c, 't> {
                     let index = append(block, arith::addi(block_id, shift, location)?)?;
                     let index = append(block, arith::remui(index, size, location)?)?;
                     self.transfer(lowering, block, transfer, Some((index, blocks)))?;
-                    assigned += transfers::groups(transfer, false, threads).1;
+                    assigned += transfers::groups(transfer, false, threads, blocks).1;
                 }
 
                 Ok(())
@@ -2118,8 +2120,8 @@ mod tests {
     #[test]
     fn test_peer_plan_emit_leading_multicasts() {
         let elements = 1 << 16;
-        let (kernel, options) = transfer_kernel(2 * elements, &[2 * elements; 2], false);
-        let steps = [0, 1].map(|rank| {
+        let (kernel, options) = transfer_kernel(2 * elements, &[4 * elements; 2], false);
+        let steps = [0, 1, 2, 3].map(|rank| {
             let copy = |index| PeerStep::MulticastStore {
                 source: PeerWindow::new(1, index * elements),
                 destination: PeerWindow::new(2 + index, rank * elements),
@@ -2131,13 +2133,14 @@ mod tests {
                 copy(1),
                 PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]),
                 PeerStep::Run,
-                PeerStep::Wait { semaphore: 0, count: 2 },
+                PeerStep::Wait { semaphore: 0, count: 4 },
                 PeerStep::Run,
             ]
         });
 
-        let mesh = mesh(2);
-        let protocol = kernel.verify_protocol(&mesh, [&steps[0], &steps[1]]).unwrap();
+        let devices = mesh(4);
+        let kernel = PeerKernel::new_with_ranks(kernel.definition().clone(), vec![], 4).unwrap();
+        let protocol = kernel.verify_protocol(&devices, steps.each_ref().map(|steps| steps.as_slice())).unwrap();
         let target = Target::new(10, 0).unwrap();
         let ordinary = PeerPlan::new(&protocol).unwrap();
         let symmetric = ordinary.clone().with_multimem(&target).unwrap();
@@ -2170,15 +2173,21 @@ mod tests {
 
         // The address table contains the base of the allocation of every symmetric output. Each address of an output
         // must therefore include its offset, even if the blocks share all multicasts. Every output has one address for
-        // the body and one or two for the stores of each rank. Shared multicasts need no alias fence.
-        let blocks = "32 blocks to store 524288 and load 0 bytes before the body";
+        // the body and four for the ordinary stores of each rank. Four reads per thread cover sixteen stores.
+        // Shared multicasts need no alias fence.
+        let blocks = "64 blocks to store 524288 and load 0 bytes before the body";
         let reason = "through ordinary instead of multicast addresses";
         assert_eq!(compile(&kernel, &options, &ordinary, 148), ([0, 0, 0], KernelSetting::Applied(blocks.into())));
         assert_eq!(
             compile(&kernel, &options, &symmetric, 148),
-            ([10, 0, 0], KernelSetting::Applied(format!("{blocks}, {reason}")))
+            ([34, 0, 0], KernelSetting::Applied(format!("{blocks}, {reason}")))
         );
-        assert_eq!(compile(&kernel, &options, &symmetric, 1).0, [6, 2, 32]);
+        assert_eq!(compile(&kernel, &options, &symmetric, 1).0, [10, 4, 64]);
+
+        // With sixteen workers every block already has a full group of eight reads per transfer.
+        let first = &protocol.transfers()[0];
+        assert_eq!(transfers::groups(first, false, 128, 16), (8, 16));
+        assert_eq!(transfers::groups(first, false, 128, 32), (4, 32));
 
         // The blocks share a reduction of inputs, which never uses multicast addresses. The later multicast still does,
         // so each rank needs an alias fence before the multicast and another one before the signal.
@@ -2198,6 +2207,7 @@ mod tests {
             ]
         });
 
+        let mesh = mesh(2);
         let protocol = kernel.verify_protocol(&mesh, [&steps[0], &steps[1]]).unwrap();
         let mixed = PeerPlan::new(&protocol).unwrap().with_multimem(&target).unwrap();
         assert_eq!(mixed.symmetric_outputs(), [1]);

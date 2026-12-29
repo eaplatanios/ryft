@@ -457,6 +457,10 @@ pub(super) struct Plan {
     /// group into [`Lowering::first_channel`].
     channel_groups: Option<(usize, usize)>,
 
+    /// Body of the final loop when channel groups split both its sum and its reduction stores.
+    /// Its temporaries can reuse the storage of earlier sums after their last use.
+    partitioned_update: Option<RegionId>,
+
     /// Explicit copies that use TMA, in canonical instruction order. Each one owns a descriptor and a transaction
     /// barrier. The list is empty unless the options select TMA.
     tma_copies: Vec<TmaCopyPlan>,
@@ -3753,7 +3757,6 @@ impl<'c, 't> Lowering<'c, 't> {
             let r#type = if plan.channel_groups.is_some() && validation::store_view(region, instruction) {
                 inputs[0].array().r#type.clone().with_data_type(r#type.data_type())
             } else if plan.channel_groups.is_some()
-                && plan.matrix.warp
                 && let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Transpose(transpose))) =
                     operation
                 && inputs[0].array().r#type.shape() != validation::array_type(region, instruction.inputs()[0]).shape()

@@ -90,19 +90,32 @@ fn moves_words(transfer: &PeerTransfer, native: bool) -> bool {
 /// Each group of reads costs one round trip to a peer, so a short transfer uses the largest group that fits. A thread
 /// holds up to eight accesses of a copy, but only eight elements of a reduction or one access with more elements,
 /// because it needs registers for each element. The last group can be shorter if its threads perform one access each.
-pub(super) fn groups(transfer: &PeerTransfer, native: bool, threads: usize) -> (usize, usize) {
+///
+/// Blocks that share a multicast issue one ordinary store per destination for each read. Halving the reads doubles
+/// the groups and leaves fewer values live. Stop at sixteen stores per thread or when another split would need more
+/// than the available `blocks`. On eight B200s this spread a 256² gather over 64 blocks and cut register use from
+/// 68 to 44 per thread. A 1024² gather already used every processor and took longer with smaller groups.
+pub(super) fn groups(transfer: &PeerTransfer, native: bool, threads: usize, blocks: usize) -> (usize, usize) {
     let source = transfer.source();
     let width = ArrayAddressing::element_byte_width_for_data_type(source.data_type());
     let bytes = if moves_words(transfer, native) { 16 } else { width };
     let count = source.bytes().len() / bytes;
     let limit = if transfer.reduction().is_some() { (8 * width / bytes).max(1) } else { 8 };
-    let rounds = if count.is_multiple_of(threads) {
+    let mut rounds = if count.is_multiple_of(threads) {
         1 << (count / threads).trailing_zeros().min(limit.trailing_zeros())
     } else {
         1
     };
 
-    (rounds, count.div_ceil(rounds * threads))
+    // With more than one round, the group size divides the transfer exactly.
+    let mut groups = count.div_ceil(rounds * threads);
+    let destinations = transfer.destination().owners().count_ones() as usize;
+    while rounds > 1 && rounds * destinations > 16 && groups <= blocks / 2 {
+        rounds /= 2;
+        groups *= 2;
+    }
+
+    (rounds, groups)
 }
 
 impl<'c, 't> PeerMemory<'c, 't> {
@@ -372,7 +385,8 @@ impl<'c, 't> PeerMemory<'c, 't> {
 
         if !source.overlaps(destination) {
             let threads = lowering.synchronization[0].participants().get() as usize;
-            let (rounds, _) = groups(transfer, reduce, threads);
+            let blocks = share.map_or(1, |(_, blocks)| blocks);
+            let (rounds, _) = groups(transfer, reduce, threads, blocks);
             lowering.strided_rounds(block, count, threads, 1, rounds, share, |lowering, body, indices| {
                 emit(lowering, body, indices, None)
             })?;

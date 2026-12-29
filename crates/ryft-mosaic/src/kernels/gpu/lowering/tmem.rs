@@ -3187,7 +3187,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// block with specialized warps needs no window. There the stores sit in a branch that only the computation threads
     /// take and later code computes the row address again, so the same row does not spill.
     fn tmem_store_rows(
-        &self,
+        &mut self,
         block: &mut DetachedBlock<'c, 't>,
         source: &Reference<'c, 't>,
         destination: &Tmem<'c, 't>,
@@ -3199,6 +3199,33 @@ impl<'c, 't> Lowering<'c, 't> {
         let elements_per_column =
             if data_type == destination.accumulation_type { 1 } else { 32 / data_type.bit_width() };
         let element = element_type(self.mlir_context, data_type)?;
+
+        // A deferred input can include a masked load, a row normalization and a conversion. Evaluate one
+        // vector at a time so the code and the number of live values do not grow with the contraction.
+        if matches!(source.buffer.storage, Storage::View(_)) || source.strides[1] != 1 {
+            debug_assert_eq!(elements_per_column, 2);
+            debug_assert!(destination.columns.is_multiple_of(STORE_WIDTH));
+            let first = self.index(block, 0)?;
+            let step = self.index(block, STORE_WIDTH)?;
+            return self.strided(block, first, destination.columns, step, |lowering, body, column| {
+                let stride = lowering.index(body, source.strides[1] * elements_per_column)?;
+                let start = lowering.row_major_index(body, column, stride, row_start)?;
+                let mut elements = Vec::with_capacity(STORE_WIDTH * elements_per_column);
+                for index in 0..STORE_WIDTH * elements_per_column {
+                    let offset = lowering.index(body, index * source.strides[1])?;
+                    let index = append(body, arith::addi(start, offset, lowering.location)?)?;
+                    elements.push(lowering.load(body, &source.buffer, index)?);
+                }
+
+                let source = lowering.register_vector(body, &elements, data_type)?;
+                let arguments = vector::BitCastArguments { source, result_type: lowering.tmem_words(STORE_WIDTH)? };
+                let words = append(body, vector::bit_cast(arguments, lowering.location)?)?;
+                let integer = lowering.mlir_context.signless_integer_type(32);
+                let offset = append(body, arith::index_castui(column, integer, lowering.location)?)?;
+                let address = append(body, arith::addi(base, offset, lowering.location)?)?;
+                lowering.tmem_store_vector(body, address, 0, words)
+            });
+        }
 
         let registers = destination.columns * elements_per_column * data_type.bit_width() / 32;
         let window = if registers > 256 && !self.specialized { STORE_WINDOW } else { 1 };
@@ -3391,7 +3418,7 @@ impl<'c, 't> Lowering<'c, 't> {
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         sum: &Tmem<'c, 't>,
-        write: impl FnOnce(&Self, &mut DetachedBlock<'c, 't>, KernelValue<'c, 't>) -> Result<(), Error>,
+        write: impl FnOnce(&mut Self, &mut DetachedBlock<'c, 't>, KernelValue<'c, 't>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         self.record_uniform_synchronization(SynchronizationEvent::StoreTensorMemory { value: sum.owner })?;
         self.with_participants(block, Participants::Compute, |lowering, body| {
@@ -3639,6 +3666,12 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let element_bytes = window.buffer.r#type.data_type().bit_width() / 8;
         let source = &window.buffer;
+        let deferred = matches!(source.storage, Storage::View(_));
+        if deferred {
+            for plan in &mut self.synchronization {
+                plan.describe_matrix_input(source.owner, &source.r#type);
+            }
+        }
 
         // Either input can be a transposed view. Load along its contiguous axis and scatter the vector into
         // separate packed rows when its elements belong to different output rows or columns.
@@ -3649,7 +3682,9 @@ impl<'c, 't> Lowering<'c, 't> {
 
         // The swizzle preserves each 16-byte sector. Contiguous `MXFP8` rows can move a whole sector at a time. An
         // `NVFP4` block shares one sign across at least half a sector. Whole input windows preserve both alignments.
-        let vector_width = if element_bytes == 1 {
+        let vector_width = if deferred {
+            1
+        } else if element_bytes == 1 {
             let width = if signs.is_some() { 8 } else { 16 };
             if contraction_minor && window.strides[major_axis].is_multiple_of(width) { width } else { 1 }
         } else if contraction_minor {
@@ -3670,7 +3705,8 @@ impl<'c, 't> Lowering<'c, 't> {
         // The limit of four rounds is a register budget of at most 16 live words. Only `F16` and `BF16` inputs form
         // groups because the effect on the vectors and signs of the other types has not been measured.
         let count = local_major * contraction / vector_width;
-        let rounds = if element_bytes == 2 {
+        // A view can expand into several operations and branches per element. Keep its loop body small.
+        let rounds = if element_bytes == 2 && !deferred {
             (2..=4).rev().find(|rounds| count.is_multiple_of(128 * rounds)).unwrap_or(1)
         } else {
             1

@@ -556,11 +556,6 @@ parameter windows. If a loop still needs too much space, it can split a product 
 of output columns. Each block repeats the read-only work and updates only its own columns. The compiler tries
 successively smaller groups by halving the width while the warp fragments still fit.
 
-For example, a derived attention gradient can assign channels `c` to one block. That block computes `dQ[:, c]`,
-`dK[:, c]`, and `dV[:, c]`. It still contracts all channels to compute attention scores and still reduces whole rows for
-normalization. Transposing a product before a store moves the split to the product's rows. The contraction order and the
-points at which the derivative rounds to `BF16` stay the same.
-
 ### Selecting Tensor Memory for Portable Products
 
 Pass `Options::default().with_mma(Mma::Tmem)` to compile a portable `left.dot::<f32>(right)`. With two `BF16` or two
@@ -580,6 +575,16 @@ It can pack the input in shared memory or split the result by output channel. Fo
 and direct input and output windows can use four products of 128 channels with a 227 KiB shared memory limit.
 `Compiler::report` shows the input placement, number of products and channels per product. Splitting reduces input
 storage. A full result used by later operations can still require its own shared array.
+
+Like `Mma::Warp`, an ordinary single-block `Mma::Tmem` kernel can split a loop sum and its tile reductions when the
+full computation exceeds the shared memory budget. Each group must fit the native product shapes. A split along rows
+requires 64 or 128 rows per group and a left input packed in shared memory. The compiler packs immutable inputs
+directly from their windows and tries wider matrix instructions again once the smaller tiles fit.
+
+For example, a derived attention gradient can assign channels `c` to one block. That block computes `dQ[:, c]`,
+`dK[:, c]`, and `dV[:, c]`. It still contracts all channels to compute attention scores and still reduces whole rows for
+normalization. Transposing a product before a store moves the split to the product's rows. The contraction order and the
+points at which the derivative rounds to `BF16` stay the same.
 
 An exclusive `total += left.dot::<f32>(right)` can accumulate directly in tensor memory. When the loop predicate does
 not read the sum, the compiler can keep it there across iterations, even if each update takes several products. It can
