@@ -1234,6 +1234,15 @@ impl Plan {
     /// ownership back through earlier loops that forward the value, including zero-trip loops.
     fn defer_warp_inputs<Extension: GpuExtension>(&mut self, kernel: &VerifiedKernel<'_, Extension>) -> bool {
         let entry = kernel.definition().body().entry_region_ref();
+        if entry.instructions_in_closure().any(|(_, instruction)| {
+            !matches!(
+                instruction.operation(),
+                KernelOperation::Portable(_) | KernelOperation::TileLoad(_) | KernelOperation::TileStore(_)
+            )
+        }) {
+            return false;
+        }
+
         let mut writable = HashSet::new();
         let mut deferred = HashSet::new();
         for instruction in entry.instructions().iter().rev() {
@@ -1360,6 +1369,7 @@ impl Plan {
         }
 
         let counts = atom_use_counts(body);
+        let mut fragments = HashSet::new();
         let mut axes = HashMap::new();
         axes.insert(ValueId::new(entry.id(), initial), 1);
         axes.insert(ValueId::new(entry.id(), result), 1);
@@ -1367,6 +1377,13 @@ impl Plan {
         let mut stores = 0;
         for instruction in body.instructions().iter().rev() {
             let inputs = instruction.inputs();
+            if matches!(
+                instruction.operation(),
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_)))
+            ) {
+                fragments.extend(inputs.iter().copied());
+            }
+
             if let KernelOperation::TileStore(store) = instruction.operation() {
                 if !store.is_reduction() || !matches!(store.block_shape(), [_, n] if *n == channels) {
                     return None;
@@ -1406,13 +1423,15 @@ impl Plan {
                 }
 
                 axes.insert(id, axis);
-            } else if matches!(
-                instruction.operation(),
-                KernelOperation::TileLoad(_)
-                    | KernelOperation::Portable(ArrayIrOperation::Array(
-                        ArrayOperation::Transpose(_) | ArrayOperation::ConvertElementType(_)
+            } else if (matches!(instruction.operation(), KernelOperation::TileLoad(_))
+                || fragments.contains(&value)
+                    && matches!(
+                        instruction.operation(),
+                        KernelOperation::Portable(ArrayIrOperation::Array(
+                            ArrayOperation::Transpose(_) | ArrayOperation::ConvertElementType(_)
+                        ))
                     ))
-            ) && !body.output_ids().contains(&value)
+                && !body.output_ids().contains(&value)
                 && matches!(shape(&array_type(body, value)).ok()?.as_slice(), [m, n] if *n == channels || *m == channels)
             {
                 deferred.insert(id);
@@ -7297,6 +7316,37 @@ mod tests {
             let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
             assert_serializes(&module);
         }
+    }
+
+    #[test]
+    fn test_plan_defer_warp_inputs() {
+        #[kernel(crate = "ryft_kernels")]
+        fn update(
+            #[input(data_type = BF16, rank = 2)] x: &Array,
+            #[input(data_type = F32, rank = 2)] initial: &Array,
+            #[output(data_type = F32, shape = [16, 16])] result: &mut Array,
+        ) {
+            let matrix = x.load();
+            let mut sum = initial.load();
+            for _step in 0..2 {
+                sum += matrix.dot::<f32>(matrix);
+            }
+            result.store(sum);
+        }
+
+        // Only the sum fits. Its initial value must have writable storage even though the source
+        // parameter is immutable. The product can read both fragments from the same parameter.
+        let input = ArrayType::new_static(DataType::BF16, [16, 16]);
+        let initial = input.clone().with_data_type(DataType::F32);
+        let definition = update::definition(&input, &initial).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default().with_mma(Mma::Warp);
+        let schedule = KernelSchedule::new().with_maximum_scratch_bytes(1024);
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        assert_eq!(plan.storage.iter().map(|(_, array)| array).collect::<Vec<_>>(), [&initial]);
+        let context = MlirContext::new();
+        assert_serializes(&Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap());
     }
 
     #[test]
