@@ -1020,8 +1020,8 @@ impl MuseResponseFormat {
                 writer.end_part(range.start)
             }
             MuseResponseState::Body => writer.end_part(range.end),
-            MuseResponseState::Call(invocation) => {
-                if invocation.state != InvocationState::Complete {
+            MuseResponseState::Call(call) => {
+                if call.state != MuseToolCallState::Complete {
                     return Err(RendererError::MalformedResponse {
                         message: format!(
                             "the tool call block at position {} is not valid `<atem:function_calls>` markup",
@@ -1029,9 +1029,9 @@ impl MuseResponseFormat {
                         ),
                     });
                 }
-                let (name, bytes) = invocation.name.take().unwrap();
+                let (name, bytes) = call.name.take().unwrap();
                 writer.push_tool_call_from(ToolCallDelta::Name(name), bytes);
-                writer.annotate_arguments(invocation.start..writer.bytes().start, ArgumentSyntax::Native);
+                writer.annotate_arguments(call.start..writer.bytes().start, ArgumentSyntax::Native);
                 writer.end_part(range.end);
             }
         }
@@ -1103,13 +1103,13 @@ impl ResponseFormat for MuseResponseFormat {
                 writer.start_part(kind, start);
 
                 self.state = if kind == ResponsePartKind::ToolCall {
-                    MuseResponseState::Call(Invocation { start: writer.bytes().end, ..Invocation::default() })
+                    MuseResponseState::Call(MuseToolCall { start: writer.bytes().end, ..MuseToolCall::default() })
                 } else {
                     MuseResponseState::Body
                 };
             }
             (MuseResponseState::Body, ResponsePiece::Text(text)) => writer.push_text(text),
-            (MuseResponseState::Call(invocation), ResponsePiece::Text(text)) => invocation.process(text, writer),
+            (MuseResponseState::Call(call), ResponsePiece::Text(text)) => call.process(text, writer),
             (MuseResponseState::Body | MuseResponseState::Call(_), ResponsePiece::Marker("<|eom|>")) => {
                 self.end_block(range, writer)?;
                 self.state = MuseResponseState::End;
@@ -1131,18 +1131,18 @@ impl ResponseFormat for MuseResponseFormat {
 
     fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
         if writer.is_interrupted()
-            && let MuseResponseState::Call(invocation) = &mut self.state
-            && !matches!(invocation.state, InvocationState::Complete | InvocationState::Invalid)
+            && let MuseResponseState::Call(call) = &mut self.state
+            && !matches!(call.state, MuseToolCallState::Complete | MuseToolCallState::Invalid)
         {
-            if let Some((name, bytes)) = invocation.name.take() {
+            if let Some((name, bytes)) = call.name.take() {
                 writer.interrupt_tool_call(name, bytes);
                 return Ok(());
             }
 
-            if invocation.state == InvocationState::Name && !invocation.field.is_empty() {
+            if call.state == MuseToolCallState::Name && !call.field.is_empty() {
                 let end = writer.bytes().start;
-                let bytes = end - invocation.field.len()..end;
-                writer.interrupt_tool_call(unescape_attribute(take(&mut invocation.field)), bytes);
+                let bytes = end - call.field.len()..end;
+                writer.interrupt_tool_call(unescape_attribute(take(&mut call.field)), bytes);
                 return Ok(());
             }
         }
@@ -1205,7 +1205,7 @@ enum MuseResponseState {
     Body,
 
     /// Tool call in the body of an invocation block.
-    Call(Invocation),
+    Call(MuseToolCall),
 
     /// After the `<|eom|>` of a block.
     End,
@@ -1213,12 +1213,12 @@ enum MuseResponseState {
 
 /// One `<atem:function_calls>` block. Its tags are ordinary text even on the token path.
 #[derive(Clone, Debug, Default)]
-struct Invocation {
+struct MuseToolCall {
     /// First byte after `<|message|>`, including any whitespace before the opening tag.
     start: usize,
 
     /// Next element of the markup.
-    state: InvocationState,
+    state: MuseToolCallState,
 
     /// Scanner for tags and quotes that can span several decoded pieces.
     scanner: MarkerScanner,
@@ -1233,11 +1233,12 @@ struct Invocation {
     keys: HashSet<String>,
 }
 
-impl Invocation {
+impl MuseToolCall {
     /// Emits parameter names at their closing quotes and values at their closing tags. Even valid JSON can become plain
     /// text if more characters follow. The caller checks the markup when the model ends the block.
     fn process(&mut self, text: &str, writer: &mut ResponseWriter) {
-        if self.state == InvocationState::Invalid || (self.state == InvocationState::Name && writer.is_partial_marker())
+        if self.state == MuseToolCallState::Invalid
+            || (self.state == MuseToolCallState::Name && writer.is_partial_marker())
         {
             return;
         }
@@ -1245,15 +1246,15 @@ impl Invocation {
         self.scanner.push(text);
         loop {
             let markers: &[&str] = match self.state {
-                InvocationState::Opening => &["<atem:function_calls>"],
-                InvocationState::Invoke => &["<atem:invoke name=\""],
-                InvocationState::Name | InvocationState::Key => &["\""],
-                InvocationState::AfterName | InvocationState::AfterKey => &[">"],
-                InvocationState::Parameter => &["<atem:parameter name=\"", "</atem:invoke>"],
-                InvocationState::Value => &["</atem:parameter>"],
-                InvocationState::Closing => &["</atem:function_calls>"],
-                InvocationState::Complete => &[],
-                InvocationState::Invalid => return,
+                MuseToolCallState::Opening => &["<atem:function_calls>"],
+                MuseToolCallState::Invoke => &["<atem:invoke name=\""],
+                MuseToolCallState::Name | MuseToolCallState::Key => &["\""],
+                MuseToolCallState::AfterName | MuseToolCallState::AfterKey => &[">"],
+                MuseToolCallState::Parameter => &["<atem:parameter name=\"", "</atem:invoke>"],
+                MuseToolCallState::Value => &["</atem:parameter>"],
+                MuseToolCallState::Closing => &["</atem:function_calls>"],
+                MuseToolCallState::Complete => &[],
+                MuseToolCallState::Invalid => return,
             };
 
             // A tag can start in an earlier piece. Count back from the end of the current one.
@@ -1261,62 +1262,86 @@ impl Invocation {
             let Some(piece) = self.scanner.next(markers) else { return };
             self.state = match (self.state, piece) {
                 (
-                    InvocationState::Opening
-                    | InvocationState::Invoke
-                    | InvocationState::Parameter
-                    | InvocationState::Closing
-                    | InvocationState::Complete,
+                    MuseToolCallState::Opening
+                    | MuseToolCallState::Invoke
+                    | MuseToolCallState::Parameter
+                    | MuseToolCallState::Closing
+                    | MuseToolCallState::Complete,
                     ResponsePiece::Text(text),
                 ) if text.trim().is_empty() => self.state,
-                (InvocationState::Opening, ResponsePiece::Marker(_)) => InvocationState::Invoke,
-                (InvocationState::Invoke, ResponsePiece::Marker(_)) => InvocationState::Name,
-                (InvocationState::Name | InvocationState::Key | InvocationState::Value, ResponsePiece::Text(text)) => {
+                (MuseToolCallState::Opening, ResponsePiece::Marker(_)) => MuseToolCallState::Invoke,
+                (MuseToolCallState::Invoke, ResponsePiece::Marker(_)) => MuseToolCallState::Name,
+                (
+                    MuseToolCallState::Name | MuseToolCallState::Key | MuseToolCallState::Value,
+                    ResponsePiece::Text(text),
+                ) => {
                     self.field.push_str(text);
                     self.state
                 }
-                (InvocationState::Name | InvocationState::Key, ResponsePiece::Marker(_)) => {
+                (MuseToolCallState::Name | MuseToolCallState::Key, ResponsePiece::Marker(_)) => {
                     let bytes = position - self.field.len()..position;
                     let name = unescape_attribute(take(&mut self.field));
-                    if self.state == InvocationState::Name && validate_tool_name(&name).is_ok() {
+                    if self.state == MuseToolCallState::Name && validate_tool_name(&name).is_ok() {
                         self.name = Some((name, bytes));
-                        InvocationState::AfterName
-                    } else if self.state == InvocationState::Key && self.keys.insert(name.clone()) {
+                        MuseToolCallState::AfterName
+                    } else if self.state == MuseToolCallState::Key && self.keys.insert(name.clone()) {
                         writer.push_tool_call_from(ToolCallDelta::Argument(name), bytes);
-                        InvocationState::AfterKey
+                        MuseToolCallState::AfterKey
                     } else {
-                        InvocationState::Invalid
+                        MuseToolCallState::Invalid
                     }
                 }
-                (InvocationState::AfterName, ResponsePiece::Marker(_)) => InvocationState::Parameter,
-                (InvocationState::Parameter, ResponsePiece::Marker("</atem:invoke>")) => InvocationState::Closing,
-                (InvocationState::Parameter, ResponsePiece::Marker(_)) => InvocationState::Key,
-                (InvocationState::AfterKey, ResponsePiece::Marker(_)) => InvocationState::Value,
-                (InvocationState::Value, ResponsePiece::Marker(_)) => {
+                (MuseToolCallState::AfterName, ResponsePiece::Marker(_)) => MuseToolCallState::Parameter,
+                (MuseToolCallState::Parameter, ResponsePiece::Marker("</atem:invoke>")) => MuseToolCallState::Closing,
+                (MuseToolCallState::Parameter, ResponsePiece::Marker(_)) => MuseToolCallState::Key,
+                (MuseToolCallState::AfterKey, ResponsePiece::Marker(_)) => MuseToolCallState::Value,
+                (MuseToolCallState::Value, ResponsePiece::Marker(_)) => {
                     let bytes = position - self.field.len()..position;
                     writer.push_tool_call_from(ToolCallDelta::Value(ValueDelta::Literal(take(&mut self.field))), bytes);
-                    InvocationState::Parameter
+                    MuseToolCallState::Parameter
                 }
-                (InvocationState::Closing, ResponsePiece::Marker(_)) => InvocationState::Complete,
-                _ => InvocationState::Invalid,
+                (MuseToolCallState::Closing, ResponsePiece::Marker(_)) => MuseToolCallState::Complete,
+                _ => MuseToolCallState::Invalid,
             };
         }
     }
 }
 
-/// Delimiter or field expected next in one Muse invocation.
+/// Delimiter or field expected next in a [`MuseToolCall`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-enum InvocationState {
+enum MuseToolCallState {
+    /// Waiting for `<atem:function_calls>` after any leading whitespace.
     #[default]
     Opening,
+
+    /// Waiting for `<atem:invoke name="` inside the function call block.
     Invoke,
+
+    /// Collecting the function name up to the closing quote. The parser holds the name until the block ends.
     Name,
+
+    /// Waiting for `>` immediately after the closing quote of the function name.
     AfterName,
+
+    /// Waiting for the next `<atem:parameter name="` or for `</atem:invoke>` if no more parameters follow.
     Parameter,
+
+    /// Collecting the parameter name up to the closing quote, where the parser checks for duplicate names.
     Key,
+
+    /// Waiting for `>` immediately after the closing quote of the parameter name.
     AfterKey,
+
+    /// Collecting the literal parameter value up to `</atem:parameter>`, preserving whitespace.
     Value,
+
+    /// Waiting for `</atem:function_calls>` after `</atem:invoke>`.
     Closing,
+
+    /// The markup is complete. Only whitespace may follow before the block ends.
     Complete,
+
+    /// The markup is invalid. The parser ignores further text and reports the error when the block ends.
     Invalid,
 }
 
@@ -2937,7 +2962,7 @@ mod tests {
 
     #[allow(clippy::single_range_in_vec_init)]
     #[test]
-    fn test_muse_response_format_invocation() {
+    fn test_muse_response_format_tool_call() {
         let mut origins = None;
         let mut parser = ResponseTextParser::new(MuseResponseFormat::default()).with_alignment(&mut origins);
         assert_eq!(
