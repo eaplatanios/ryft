@@ -980,8 +980,8 @@ pub(crate) mod tests {
 
     use ryft_core::{
         ArrayElement, Assert, AssertionError, Broadcast, Compare, ComparisonDirection, ConvertElementType, Cumulative,
-        DataType, DimensionValue, Dot, DotDimensionNumbers, Exp, FillLike, FlatProgram, Layout, Memory, Mul,
-        MulOperation, Pad, Placeholder, Reduce, ReductionKind, ReferenceRead, ReferenceWrite, Reshape, Slice,
+        DataType, DimensionValue, Dot, DotDimensionNumbers, EagerContext, Exp, FillLike, FlatProgram, Layout, Memory,
+        Mul, MulOperation, Pad, Placeholder, Reduce, ReductionKind, ReferenceRead, ReferenceWrite, Reshape, Slice,
         TiledLayout, Transpose, ValueProjection, bf16, differentiate_at, f16,
     };
     use ryft_macros::kernel;
@@ -3008,6 +3008,12 @@ pub(crate) mod tests {
         // A pullback with no input cotangents still checks the primal input.
         let checks = verified.pullback(&[], &[0]).unwrap();
         let inputs = vec![vector([3., 12.]), vector([1., 10.])];
+
+        // Inlining only the computation over values would discard the check.
+        let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        let arguments = inputs.iter().cloned().map(ArrayIrValue::Array).collect::<Vec<_>>();
+        assert!(matches!(checks.inline(&context, &arguments), Err(ProgramError::UnsupportedOperation { .. })));
+
         for error in [
             pushforward.interpret(inputs.clone(), 1),
             pullback.interpret(inputs.clone(), 1),

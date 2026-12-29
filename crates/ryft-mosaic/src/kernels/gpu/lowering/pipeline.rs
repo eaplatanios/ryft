@@ -2210,9 +2210,10 @@ impl Start {
 
 /// Proves that adding an invariant base to the counter of a reducing loop stays below an exclusive end.
 ///
-/// For a loop limit of `min(max(end, base), extent) - base`, the lower clamp prevents unsigned wraparound and the upper
-/// clamp bounds every executed iteration, even when the input end exceeds the array. Multiplying the limit by a
-/// positive factor permits the same proof for the counter divided by that factor.
+/// A limit of `extent - base` visits the remaining tiles of the array. For a dynamic end, the limit must be
+/// `min(max(end, base), extent) - base`. The lower clamp prevents unsigned wraparound and the upper clamp bounds
+/// every executed iteration. Multiplying either limit by a positive factor permits the same proof for the counter
+/// divided by that factor.
 ///
 /// Returns the loop position of the base, the inclusive maximum of the sum and the factor. If the limit has another
 /// form, the function returns `None` and `plan_copies` does not accept a sum of the counter and an input.
@@ -2247,13 +2248,17 @@ fn counter_base<Extension: KernelExtension>(
         (limit, 1)
     };
     let (ArrayOperation::Sub(_), [end, base]) = producer(limit)? else { return None };
-    let (ArrayOperation::Min(_), [lower, extent]) = producer(*end)? else { return None };
-    let (ArrayOperation::Max(_), inputs) = producer(*lower)? else { return None };
-    let extent = integer_literal(array_literal(definition, ValueId::new(id.region(), *extent))?)?;
-    if !inputs.contains(base)
-        || captures[base.index()]?.maximum > extent
-        || extent.checked_mul(divisor)? > u32::MAX as usize
-    {
+    let extent = if let Some(array) = array_literal(definition, ValueId::new(id.region(), *end)) {
+        integer_literal(array)?
+    } else {
+        let (ArrayOperation::Min(_), [lower, extent]) = producer(*end)? else { return None };
+        let (ArrayOperation::Max(_), inputs) = producer(*lower)? else { return None };
+        if !inputs.contains(base) {
+            return None;
+        }
+        integer_literal(array_literal(definition, ValueId::new(id.region(), *extent))?)?
+    };
+    if captures[base.index()]?.maximum > extent || extent.checked_mul(divisor)? > u32::MAX as usize {
         return None;
     }
 
@@ -3556,7 +3561,7 @@ mod tests {
     fn test_plan_reducing_loop() {
         /// Uses the same tile indices for a load and either an atomic addition or a reduction.
         #[kernel(crate = "ryft_kernels", grid(tile = 2))]
-        fn accumulate<const LIMIT: usize, const STRIDE: usize, const STRICT: usize>(
+        fn accumulate<const LIMIT: usize, const STRIDE: usize, const STRICT: usize, const FIXED: usize>(
             #[input(data_type = F32, rank = 2)] source: &Array,
             #[input(data_type = U32, rank = 0)] end: &Array,
             #[inout(data_type = F32, rank = 2)] destination: &mut Array,
@@ -3564,7 +3569,10 @@ mod tests {
             let rows = source.tiles([1, 256]).pad(0.0);
             let updates = destination.tiles([1, 256]);
             let first = tile as u32;
-            let count = (end.load().maximum(first).minimum(scalar::<u32>(LIMIT)) - first) * 2u32;
+            #[specialize]
+            let stop =
+                if FIXED == 1 { scalar::<u32>(LIMIT) } else { end.load().maximum(first).minimum(scalar::<u32>(LIMIT)) };
+            let count = (stop - first) * 2u32;
             let mut offset = 0u32;
 
             #[bound(4)]
@@ -3584,7 +3592,7 @@ mod tests {
 
         let matrix = ArrayType::new_static(DataType::F32, [2, 512]);
         let end = ArrayType::scalar(DataType::U32);
-        let definition = accumulate::definition::<2, 2, 0>(&matrix, &end, &matrix).unwrap();
+        let definition = accumulate::definition::<2, 2, 0, 0>(&matrix, &end, &matrix).unwrap();
         let kernel = definition.verify().unwrap();
         let plan = plan_reducing_loop(&kernel, loop_id(&definition), 1, &[]).unwrap();
         assert_eq!(plan.loads()[0].starts, plan.stores()[0].starts);
@@ -3593,12 +3601,17 @@ mod tests {
         assert_eq!(column.index, Index::Masked(1, None));
         assert_eq!((row.maximum, column.maximum), (1, 256));
 
+        let fixed = accumulate::definition::<2, 2, 0, 1>(&matrix, &end, &matrix).unwrap();
+        let kernel = fixed.verify().unwrap();
+        let fixed = plan_reducing_loop(&kernel, loop_id(&fixed), 1, &[]).unwrap();
+        assert_eq!(fixed.loads()[0].starts, plan.loads()[0].starts);
+
         // Reject clipped stores, a divisor that disagrees with the limit and ordered atomic additions.
         let source = ArrayType::new_static(DataType::F32, [3, 512]);
         for definition in [
-            accumulate::definition::<3, 2, 0>(&source, &end, &matrix).unwrap(),
-            accumulate::definition::<2, 1, 0>(&matrix, &end, &matrix).unwrap(),
-            accumulate::definition::<2, 2, 1>(&matrix, &end, &matrix).unwrap(),
+            accumulate::definition::<3, 2, 0, 0>(&source, &end, &matrix).unwrap(),
+            accumulate::definition::<2, 1, 0, 0>(&matrix, &end, &matrix).unwrap(),
+            accumulate::definition::<2, 2, 1, 0>(&matrix, &end, &matrix).unwrap(),
         ] {
             let kernel = definition.verify().unwrap();
             assert!(plan_reducing_loop(&kernel, loop_id(&definition), 1, &[]).is_none());

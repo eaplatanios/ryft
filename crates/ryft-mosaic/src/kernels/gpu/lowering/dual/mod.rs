@@ -155,7 +155,7 @@ use ryft_mlir::DetachedBlock;
 use ryft_mlir::dialects::arith;
 
 use crate::kernels::gpu::lowering::dual::scaled::ScaledSources;
-use crate::kernels::gpu::lowering::dual::work::ProductLoop;
+use crate::kernels::gpu::lowering::dual::work::{ProductLoop, projection_input};
 use crate::kernels::gpu::lowering::epilogue::{Epilogue, Initializer};
 use crate::kernels::gpu::lowering::memory::{Reduction, descriptor_capacity};
 use crate::kernels::gpu::lowering::pipeline::{
@@ -163,7 +163,6 @@ use crate::kernels::gpu::lowering::pipeline::{
 };
 use crate::kernels::gpu::lowering::placement::slot;
 use crate::kernels::gpu::lowering::rows::Rows;
-use crate::kernels::gpu::lowering::tiles::transpose_input;
 use crate::kernels::gpu::lowering::validation::read_only;
 use crate::kernels::gpu::lowering::{LoopLoad, Lowered, Lowering, Plan, ScalarView, SharedMemory, Storage, append};
 use crate::kernels::gpu::operations::GpuExtension;
@@ -489,7 +488,8 @@ impl DualProducts {
         let array = |value: AtomId| body.atoms()[value.index()].r#type().as_array_type().ok().cloned();
         let position = |value| body.input_ids().iter().position(|&id| id == value);
         let product = |id: InstructionId| &body.instructions()[id.index()];
-        let [x, y] = work.projections().map(product);
+        let projections = work.projections();
+        let [x, y] = projections.map(product);
         let [a, b] = work.updates();
         let right = |id| product(id).inputs()[1];
         let source = right(work.reduction());
@@ -531,9 +531,9 @@ impl DualProducts {
             let input = |value| ValueId::new(body.id(), value);
             let mut inputs = Vec::with_capacity(4);
             inputs.extend([input(right(a)), input(right(b))]);
-            inputs.push(input(transpose_input(body, y.inputs()[1]).ok_or(unsupported)?));
+            inputs.push(input(projection_input(body, projections[1]).ok_or(unsupported)?));
             if !mixed {
-                inputs.push(input(transpose_input(body, x.inputs()[1]).ok_or(unsupported)?));
+                inputs.push(input(projection_input(body, projections[0]).ok_or(unsupported)?));
             }
 
             let copies = plan_reducing_loop(kernel, id, 2, &inputs).ok_or(unstable)?;
@@ -1109,7 +1109,15 @@ mod tests {
                 let row = start + offset;
                 let a = first_tiles.load([row, index]);
                 let b = second_tiles.load([row, index]);
-                let projection = left_matrix.dot::<f32>(a.transpose([1, 0]));
+
+                // With square inputs the shapes alone cannot distinguish either transpose from an ordinary product.
+                // Exercise both implicit transposes in that case, including the one on the reduction below.
+                #[specialize]
+                let projection = if WIDTH == 128 {
+                    left_matrix.dot::<f32>(a, contracting = ([1], [1]))
+                } else {
+                    left_matrix.dot::<f32>(a.transpose([1, 0]))
+                };
                 let other = right_matrix.dot::<f32>(b.transpose([1, 0]));
                 let weight = (projection * other) as bf16;
                 #[specialize]
@@ -1117,7 +1125,12 @@ mod tests {
 
                 first_sum += weight.dot::<f32>(a);
                 second_sum += second_weight.dot::<f32>(b);
-                let partial = weight.transpose([1, 0]).dot::<f32>(left_matrix);
+                #[specialize]
+                let partial = if WIDTH == 128 {
+                    weight.dot::<f32>(left_matrix, contracting = ([0], [0]))
+                } else {
+                    weight.transpose([1, 0]).dot::<f32>(left_matrix)
+                };
                 updates.reduce_sum([row, index], partial);
                 offset += 1u32;
             }

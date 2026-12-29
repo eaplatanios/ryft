@@ -1382,6 +1382,9 @@ independent calculation after the launch completes.
 - The [paged attention example][paged-decode] uses a [shared kernel][paged-kernels] for four query heads at a time.
   `paged_decode::definition::<0>` uses a fixed range with guarded loads. `paged_decode::definition::<1>` stops at the
   last live page. Compare both with `cargo test -p ryft --no-default-features --example kernels_paged_decode`.
+- The [attention gradients example][attention-gradients] inlines a tile's pullback in a loop over queries. Run
+  `cargo run -p ryft --no-default-features --example kernels_attention_gradients` to see how the forward and
+  backward kernels can divide up the work differently.
 - The [prompt tree attention example][prompt-tree-attention] computes attention and all three input gradients for
   prompts with a shared prefix. Run `cargo run -p ryft --no-default-features --example kernels_prompt_tree_attention`
   to check the kernels against an independent calculation that follows each token's parent chain. Append `-- --mixed`
@@ -1425,6 +1428,7 @@ independent calculation after the launch completes.
 [pages]: https://docs.rs/crate/ryft-kernels/latest/source/src/pages.rs
 [peers]: https://docs.rs/crate/ryft-kernels/latest/source/src/peers.rs
 [pipeline]: https://docs.rs/crate/ryft-kernels/latest/source/src/pipeline.rs
+[attention-gradients]: https://docs.rs/crate/ryft/latest/source/examples/kernels/attention_gradients.rs
 [prompt-tree-attention]: https://docs.rs/crate/ryft/latest/source/examples/kernels/prompt_tree_attention/main.rs
 [readback]: https://docs.rs/crate/ryft-kernels/latest/source/src/readback.rs
 [rules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#kernel-rules

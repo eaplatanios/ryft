@@ -13,11 +13,13 @@
 use std::cell::OnceCell;
 
 use ryft_core::{
-    ArrayIrOperation, ArrayMemberType, ArrayOperation, AtomId, DataType, DotOperation, InstructionId, Typed,
+    Array, ArrayIrOperation, ArrayIrValue, ArrayMemberType, ArrayOperation, AtomId, DataType, InstructionId, RegionRef,
+    Typed,
 };
 use ryft_kernels::{KernelOperation, KernelProducers, VerifiedKernel};
 
 use crate::kernels::gpu::lowering::memory::{Reduction, plan_reduction, plan_split_product_reduction};
+use crate::kernels::gpu::lowering::mma::matrix_axes;
 use crate::kernels::gpu::lowering::tiles::transpose_input;
 use crate::kernels::gpu::lowering::validation::read_only;
 use crate::kernels::gpu::operations::{GpuExtension, GpuOperation};
@@ -104,10 +106,7 @@ impl<'a> ProductLoop<'a> {
             );
             match op.operation() {
                 KernelOperation::TileStore(_) if store.is_none() => store = Some(instruction),
-                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot))) => {
-                    if dot.dimensions() != DotOperation::matmul().dimensions() {
-                        return Err((instruction, "requires ordinary matrix products"));
-                    }
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_))) => {
                     products.push(instruction)
                 }
                 KernelOperation::Extension(extension) if split_products => match extension.operation() {
@@ -166,7 +165,11 @@ impl<'a> ProductLoop<'a> {
         let unsupported = (store, "requires a product of transposed rows as the reduction input");
         let output = *instructions[store.index()].inputs().last().ok_or(unsupported)?;
         let reduction = product(output).ok_or(unsupported)?;
-        let first = transpose_input(body, rows(reduction)?).ok_or(unsupported)?;
+        let first = match product_axes(instructions[reduction.index()].operation()) {
+            Some([1, 0]) => transpose_input(body, rows(reduction)?).ok_or(unsupported)?,
+            Some([0, 0]) => rows(reduction)?,
+            _ => return Err(unsupported),
+        };
         let shape = array(output).and_then(|r#type| r#type.static_dimensions());
         let channels = match (split_products, shape.as_deref()) {
             (_, Some([128, 128])) if scaled != 5 => 128,
@@ -185,7 +188,9 @@ impl<'a> ProductLoop<'a> {
 
             let (_, contribution) = producers.addition(position).ok_or(unsupported)?;
             let product = product(contribution).ok_or(unsupported)?;
-            if !is_matrix(input, [128, channels]) {
+            if product_axes(instructions[product.index()].operation()) != Some([1, 0])
+                || !is_matrix(input, [128, channels])
+            {
                 return Err(unsupported);
             }
 
@@ -227,11 +232,10 @@ impl<'a> ProductLoop<'a> {
                 return Err((b.product, "requires distinct changing tiles for the two updates"));
             }
 
-            let input = |id| transpose_input(body, tile(id));
-            if input(x).ok_or(unsupported)? != tile(a.product) {
+            let inputs = projections.map(|id| projection_input(body, id));
+            if inputs == [Some(tile(b.product)), Some(tile(a.product))] {
                 projections.swap(0, 1);
-            }
-            if input(projections[0]) != Some(tile(a.product)) || input(projections[1]) != Some(tile(b.product)) {
+            } else if inputs != [Some(tile(a.product)), Some(tile(b.product))] {
                 return Err(unsupported);
             }
         }
@@ -287,6 +291,32 @@ impl<'a> ProductLoop<'a> {
     /// Returns the number of products that require block scales.
     pub(super) fn scaled(&self) -> usize {
         self.scaled
+    }
+}
+
+/// Returns the contracting axes of a product identified by the loop recognizer.
+fn product_axes<Extension: GpuExtension>(operation: &KernelOperation<Extension>) -> Option<[usize; 2]> {
+    match operation {
+        KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot))) => matrix_axes(dot),
+        KernelOperation::Extension(extension) if matches!(extension.operation(), GpuOperation::BlockScaledMatmul) => {
+            Some([1, 0])
+        }
+        _ => None,
+    }
+}
+
+/// Returns the changing tile of a projection. A pullback can express the transpose directly through the contracting
+/// axes of the product, in which case the tile already has the layout of the update input.
+pub(super) fn projection_input<Extension: GpuExtension>(
+    body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    projection: InstructionId,
+) -> Option<AtomId> {
+    let instruction = &body.instructions()[projection.index()];
+    let input = instruction.inputs()[1];
+    match product_axes(instruction.operation())? {
+        [1, 0] => transpose_input(body, input),
+        [1, 1] => Some(input),
+        _ => None,
     }
 }
 

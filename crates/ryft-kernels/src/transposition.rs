@@ -1,7 +1,7 @@
 //! Kernels that compute the transpose of a kernel. Refer to
 //! [`differentiation`](crate::differentiation#shared-elements) for how they accumulate cotangents.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ryft_core::macros::check_count;
 use ryft_core::{
@@ -16,7 +16,7 @@ use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelPar
 use crate::differentiation::{differentiable_positions, validate_selection};
 use crate::grids::{Grid, GridExecution};
 use crate::initialization::{KernelInitializationError, WindowQualification};
-use crate::mappings::BlockMapping;
+use crate::mappings::{BlockMapping, BoundaryPolicy};
 use crate::normalization::{
     NormalizedKernel, PortableProgram, parameter_positions, rewrite_region, without_unused_loads,
 };
@@ -75,7 +75,100 @@ impl<Extension: KernelExtension> KernelTranspose<Extension> {
     /// Returns the errors of `call` and of binding an array operation. The kernels check that the `inputs` match the
     /// signature of the transpose. If no selected input has a cotangent, the transpose still runs a kernel for any
     /// runtime checks. If there are neither cotangents nor checks, it ignores the `inputs` and returns an empty vector.
-    pub fn apply<C, F>(&self, context: &C, inputs: &[C::Value], mut call: F) -> Result<Vec<C::Value>, ProgramError>
+    pub fn apply<C, F>(&self, context: &C, inputs: &[C::Value], call: F) -> Result<Vec<C::Value>, ProgramError>
+    where
+        C: Context<Type = ArrayIrType>,
+        C::Constant: ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
+        ArrayOperation<<C::Constant as ValueProjection<ArrayType>>::Projected>: Into<C::Operation>,
+        F: FnMut(&KernelDefinition<Extension>, &[C::Value]) -> Result<Vec<C::Value>, ProgramError>,
+    {
+        self.apply_with(context, inputs, call, false)
+    }
+
+    /// Inlines a tile's pullback in another kernel. Each input and output is the value of one complete tile.
+    /// The enclosing kernel chooses which tiles to visit and how to accumulate their contributions. For instance,
+    /// a forward loop can sum contributions over columns and its pullback can instead sum over rows.
+    ///
+    /// ```text
+    ///     forward, one program per row       pullback, one program per column
+    ///     for column in columns              for row in rows
+    ///         total += f(row, column)            dr, dc = pullback(row, column, seed)
+    ///                                            add_to_tile(row, dr)
+    ///                                            total += dc
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::apply`] and of replaying a body in `context`. Inlining requires a kernel
+    /// without grid axes, prefetched scalars, read-write parameters, partial windows, runtime checks or
+    /// operations specific to a backend.
+    pub fn inline<C, E: KernelExtension>(&self, context: &C, inputs: &[C::Value]) -> Result<Vec<C::Value>, ProgramError>
+    where
+        C: Context<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = KernelOperation<E>>,
+    {
+        self.inline_with(context, inputs, false)
+    }
+
+    /// Like [`Self::inline`], but returns `BF16` and `F16` cotangents in `F32` for accumulation across tiles.
+    /// If a conversion from an `F32` dot product to the cotangent type feeds only the return value, the caller
+    /// receives the product before rounding. This can change the sum across tiles. Intermediate conversions,
+    /// including rounding a product's seed, still take place.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::inline`].
+    pub fn inline_for_accumulation<C, E: KernelExtension>(
+        &self,
+        context: &C,
+        inputs: &[C::Value],
+    ) -> Result<Vec<C::Value>, ProgramError>
+    where
+        C: Context<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = KernelOperation<E>>,
+    {
+        self.inline_with(context, inputs, true)
+    }
+
+    /// Applies this transpose to host arrays with [`KernelDefinition::interpret`].
+    ///
+    /// # Parameters
+    ///
+    ///   - `inputs`: Inputs of the transpose.
+    ///   - `maximum_programs`: Limit for the verification of each kernel call.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::apply`] and [`KernelDefinition::interpret`].
+    pub fn interpret(&self, inputs: Vec<Array>, maximum_programs: usize) -> Result<Vec<Array>, ProgramError>
+    where
+        Extension: InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>,
+        EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>: Context<
+                Type = ArrayIrType,
+                Value = ArrayIrValue<Array>,
+                Constant = ArrayIrValue<Array>,
+                Operation = KernelOperation<Extension>,
+            >,
+    {
+        let context = EagerContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let into_array = |value| match value {
+            ArrayIrValue::Array(array) => array,
+            _ => unreachable!("kernel calls take and return only arrays"),
+        };
+        let inputs = inputs.into_iter().map(ArrayIrValue::Array).collect::<Vec<_>>();
+        let outputs = self.apply(&context, &inputs, |definition, inputs| {
+            let inputs = inputs.iter().cloned().map(into_array).collect();
+            Ok(definition.interpret(inputs, maximum_programs)?.into_iter().map(ArrayIrValue::Array).collect())
+        })?;
+        Ok(outputs.into_iter().map(into_array).collect())
+    }
+
+    /// Defers the final conversion of half-precision cotangents when the caller accumulates more contributions.
+    fn apply_with<C, F>(
+        &self,
+        context: &C,
+        inputs: &[C::Value],
+        mut call: F,
+        accumulate: bool,
+    ) -> Result<Vec<C::Value>, ProgramError>
     where
         C: Context<Type = ArrayIrType>,
         C::Constant: ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
@@ -145,10 +238,15 @@ impl<Extension: KernelExtension> KernelTranspose<Extension> {
             .zip(&self.cotangent_types)
             .map(|(cotangent, target)| {
                 let cotangent = cotangent.unwrap();
-                if matches!(target.data_type(), DataType::BF16 | DataType::F16)
-                    && <&ArrayType>::try_from(cotangent.r#type().as_ref())?.data_type() == DataType::F32
-                {
-                    let convert = ConvertElementTypeOperation::new(target.data_type(), false);
+                let target = target.data_type();
+                if !matches!(target, DataType::BF16 | DataType::F16) {
+                    return Ok(cotangent);
+                }
+
+                let actual = <&ArrayType>::try_from(cotangent.r#type().as_ref())?.data_type();
+                if (accumulate && actual == target) || (!accumulate && actual == DataType::F32) {
+                    let convert =
+                        ConvertElementTypeOperation::new(if accumulate { DataType::F32 } else { target }, false);
                     bind(ArrayOperation::ConvertElementType(convert), &[cotangent])
                 } else {
                     Ok(cotangent)
@@ -157,37 +255,50 @@ impl<Extension: KernelExtension> KernelTranspose<Extension> {
             .collect()
     }
 
-    /// Applies this transpose to host arrays with [`KernelDefinition::interpret`].
-    ///
-    /// # Parameters
-    ///
-    ///   - `inputs`: Inputs of the transpose.
-    ///   - `maximum_programs`: Limit for the verification of each kernel call.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`Self::apply`] and [`KernelDefinition::interpret`].
-    pub fn interpret(&self, inputs: Vec<Array>, maximum_programs: usize) -> Result<Vec<Array>, ProgramError>
+    /// Replays the portable part of each definition after discharging its references.
+    fn inline_with<C, E: KernelExtension>(
+        &self,
+        context: &C,
+        inputs: &[C::Value],
+        accumulate: bool,
+    ) -> Result<Vec<C::Value>, ProgramError>
     where
-        Extension: InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>,
-        EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>: Context<
-                Type = ArrayIrType,
-                Value = ArrayIrValue<Array>,
-                Constant = ArrayIrValue<Array>,
-                Operation = KernelOperation<Extension>,
-            >,
+        C: Context<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = KernelOperation<E>>,
     {
-        let context = EagerContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-        let into_array = |value| match value {
-            ArrayIrValue::Array(array) => array,
-            _ => unreachable!("kernel calls take and return only arrays"),
-        };
-        let inputs = inputs.into_iter().map(ArrayIrValue::Array).collect::<Vec<_>>();
-        let outputs = self.apply(&context, &inputs, |definition, inputs| {
-            let inputs = inputs.iter().cloned().map(into_array).collect();
-            Ok(definition.interpret(inputs, maximum_programs)?.into_iter().map(ArrayIrValue::Array).collect())
-        })?;
-        Ok(outputs.into_iter().map(into_array).collect())
+        for definition in &self.definitions {
+            let call = definition.operation();
+            if !call.grid().axes().is_empty()
+                || !call.prefetch_types().is_empty()
+                || call.parameters().iter().any(|parameter| {
+                    parameter.access() == KernelParameterAccess::ReadWrite
+                        || parameter.mapping().boundary_policy() != BoundaryPolicy::InBounds
+                        || parameter.r#type().static_dimensions().as_deref() != Some(parameter.mapping().block_shape())
+                })
+                || definition.body().entry_region_ref().instructions_in_closure().any(|(_, instruction)| {
+                    !matches!(instruction.operation(), KernelOperation::Portable(_))
+                        || instruction.operation().effects().declares(EffectClass::OrderedAssertion)
+                })
+            {
+                return Err(ProgramError::UnsupportedOperation {
+                    message: "inlining a kernel transpose requires a single pure program over whole arrays".to_owned(),
+                });
+            }
+        }
+
+        self.apply_with(
+            context,
+            inputs,
+            |definition, inputs| {
+                // Discharge all the references. No intermediate array crosses a kernel call boundary.
+                let kernel = NormalizedKernel::new(definition, &[]).map_err(ProgramError::custom)?;
+                let windows = (0..definition.operation().parameter_input_types().count()).collect::<Vec<_>>();
+                let values = kernel.value_program(&windows)?;
+                let values = if accumulate { product_contributions(values)? } else { values };
+                let body = values.map_operations(|operation| Ok(KernelOperation::Portable(operation.clone())))?;
+                body.entry_region_ref().interpret_in_context(context, inputs.to_vec())
+            },
+            accumulate,
+        )
     }
 }
 
@@ -546,6 +657,56 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
 
         Ok(KernelTranspose { definitions, cotangent_indices: positions, cotangent_types })
     }
+}
+
+/// A product often feeds both an update and a reduction. Share its rounded seed, and keep its result wide
+/// when the only use of the conversion is to return a cotangent to the caller.
+fn product_contributions(program: PortableProgram) -> Result<PortableProgram, ProgramError> {
+    let entry = program.entry_region_ref();
+    let producers = entry.region().instruction_by_output();
+    let mut used = vec![false; entry.atoms().len()];
+    for input in entry.instructions().iter().flat_map(|step| step.inputs()) {
+        used[input.index()] = true;
+    }
+
+    let mut rounded = HashMap::new();
+    rewrite_region(entry, entry.input_types(), &mut |builder, id, step, inputs| {
+        let ArrayIrOperation::Array(ArrayOperation::ConvertElementType(convert)) = step.operation() else {
+            return Ok(None);
+        };
+        if id != entry.id() || convert.bitcast() {
+            return Ok(None);
+        }
+
+        let input = step.inputs()[0];
+        let output = step.outputs()[0];
+        let source = <&ArrayType>::try_from(entry.atoms()[input.index()].r#type().as_ref())?.data_type();
+        let target = convert.data_type();
+        if target == DataType::F32 && matches!(source, DataType::BF16 | DataType::F16) {
+            rounded.insert((output, source), inputs[0]);
+        }
+        if source != DataType::F32 || !matches!(target, DataType::BF16 | DataType::F16) {
+            return Ok(None);
+        }
+
+        if !used[output.index()]
+            && entry.output_ids().contains(&output)
+            && let Some(index) = producers[input.index()]
+            && matches!(entry.instructions()[index].operation(), ArrayIrOperation::Array(ArrayOperation::Dot(_)))
+        {
+            return Ok(Some(inputs.to_vec()));
+        }
+
+        if let Some(&value) = rounded.get(&(input, target)) {
+            return Ok(Some(vec![value]));
+        }
+
+        let provenance = Some(step.provenance().clone());
+        let value = builder.add_instruction(step.operation().clone(), vec![], inputs.to_vec(), provenance)?[0];
+        rounded.insert((input, target), value);
+        Ok(Some(vec![value]))
+    })?
+    .into_simplified()
 }
 
 /// Marks sums of tile updates in a transposed loop body.
@@ -1141,6 +1302,58 @@ mod tests {
                     %8:f32[3] = add %6 %7
                 in (%8)"#},
         );
+    }
+
+    #[test]
+    fn test_kernel_transpose_inline() {
+        #[kernel(crate = "crate")]
+        fn square(
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[output(data_type = F32, shape = [x.shape()[0]])] y: &mut Array,
+        ) {
+            let value = x.load();
+            y.store(value * value);
+        }
+
+        let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        let vector = |values: Vec<f32>| ArrayIrValue::Array(Array::vector(values).unwrap());
+        let definition = square::definition(&ArrayType::new_static(DataType::F32, [2])).unwrap();
+        let transpose = definition.verify().unwrap().pullback(&[0], &[0]).unwrap();
+        let inputs = [vector(vec![2., 3.]), vector(vec![5., 7.])];
+        assert_eq!(transpose.inline(&context, &inputs), Ok(vec![vector(vec![20., 42.])]));
+
+        // Even an empty grid would initialize the result instead of evaluating its body once.
+        for count in [0, 2] {
+            let definition = weighted_definition(count);
+            let transpose = definition.verify().unwrap().pullback(&[1], &[0]).unwrap();
+            assert!(matches!(transpose.inline(&context, &[]), Err(ProgramError::UnsupportedOperation { .. })));
+        }
+    }
+
+    #[test]
+    fn test_kernel_transpose_inline_for_accumulation() {
+        #[kernel(crate = "crate")]
+        fn product(
+            #[input(data_type = BF16, rank = 2)] x: &Array,
+            #[input(data_type = BF16, rank = 2)] y: &Array,
+            #[output(data_type = F32, shape = [1, 1])] z: &mut Array,
+        ) {
+            z.store(x.load().dot::<f32>(y.load(), cotangent = bf16));
+        }
+
+        let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        let matrix = |value: f32| Array::matrix(1, 1, vec![value]).unwrap();
+        let half = |value| matrix(value).converted_to(DataType::BF16).unwrap();
+        let x = half(1.);
+        let y = half(1.0078125);
+        let definition = product::definition(&x.r#type(), &y.r#type()).unwrap();
+        let transpose = definition.verify().unwrap().pullback(&[0], &[0]).unwrap();
+
+        // The seed rounds to 1 + 2^-7 in both cases. Only the wide result preserves the 2^-14 term of its square.
+        let inputs = [x, y, matrix(1.008)].map(ArrayIrValue::Array);
+        assert_eq!(transpose.inline(&context, &inputs), Ok(vec![ArrayIrValue::Array(half(1.015625))]));
+        let expected = matrix(1.0078125 * 1.0078125);
+        assert_eq!(transpose.inline_for_accumulation(&context, &inputs), Ok(vec![ArrayIrValue::Array(expected)]));
     }
 
     #[test]

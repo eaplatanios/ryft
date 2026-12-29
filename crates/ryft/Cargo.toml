@@ -149,6 +149,10 @@ path = "examples/datasets/training.rs"
 required-features = ["checkpoints", "datasets"]
 
 [[example]]
+name = "kernels_attention_gradients"
+path = "examples/kernels/attention_gradients.rs"
+
+[[example]]
 name = "kernels_cutile"
 path = "examples/kernels/cutile.rs"
 required-features = ["cutile"]

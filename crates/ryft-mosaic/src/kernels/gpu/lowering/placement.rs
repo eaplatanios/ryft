@@ -809,11 +809,14 @@ impl Placement {
             });
         }
 
-        if (rows != 128 || axes != [1, 0]) && (data_type == DataType::F8E4M3FN || channels == 16 || split_products) {
+        // Split products check the contracting axes separately for each role in the loop.
+        if (rows != 128 && split_products)
+            || ((rows != 128 || axes != [1, 0]) && (data_type == DataType::F8E4M3FN || channels == 16))
+        {
             return Err(Error::Unsupported {
                 operation: operation.name(),
-                reason: "transposed inputs or a result with 64 or 256 rows require an ordinary single-block \
-                         `F16` or `BF16` product with at least 32 output columns"
+                reason: "transposed inputs or a result with 64 or 256 rows require an `F16` or `BF16` product \
+                         with at least 32 output columns. Split products require 128 rows"
                     .to_owned(),
             });
         }
