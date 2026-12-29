@@ -41,13 +41,13 @@ use crate::operations::{
     ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, Rem, RemOperation, RematerializeOperation,
     ReshapeOperation, ReshardOperation, ReverseOperation, RngBitGenerator, RngBitGeneratorOperation, RoundOperation,
     RoundingOperations, RsqrtOperation, SaturatingSub, SaturatingSubOperation, ScaledDotOperation, ScanOperation,
-    ScatterOperation, Select, SelectOperation, SerializedBroadcastOperation, SerializedCastOperation,
-    SerializedDynamicSliceOperation, SerializedGatherOperation, SerializedIotaOperation, SerializedReshapeOperation,
-    SerializedRngBitGeneratorOperation, SerializedScanOperation, SerializedShardMapOperation, SerializedSliceOperation,
-    ShardMapOperation, ShardingOperations, ShiftOperation, SignOperation, SinOperation,
-    SingularValueDecompositionOperation, SliceOperation, Softmax, Sort, SortOperation, SqrtOperation, StopGradient,
-    StopGradientOperation, Sub, SubOperation, Tag, TagOperation, TanOperation, TanhOperation,
-    TransferToMemoryOperation, TransposeOperation, TriangularSolveOperation, TrigonometricOperations,
+    ScatterOperation, Select, SelectOperation, SerializedArrayIrDynamicSliceOperation, SerializedBroadcastOperation,
+    SerializedCastOperation, SerializedDynamicSliceOperation, SerializedGatherOperation, SerializedIotaOperation,
+    SerializedReshapeOperation, SerializedRngBitGeneratorOperation, SerializedScanOperation,
+    SerializedShardMapOperation, SerializedSliceOperation, ShardMapOperation, ShardingOperations, ShiftOperation,
+    SignOperation, SinOperation, SingularValueDecompositionOperation, SliceOperation, Softmax, Sort, SortOperation,
+    SqrtOperation, StopGradient, StopGradientOperation, Sub, SubOperation, Tag, TagOperation, TanOperation,
+    TanhOperation, TransferToMemoryOperation, TransposeOperation, TriangularSolveOperation, TrigonometricOperations,
     UpdateSliceOperation, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation, decode_dimension_arithmetic,
     encode_dimension_arithmetic, encode_dimension_arithmetic_key,
 };
@@ -644,7 +644,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
                 Self::UpdateSlice(operation)
             }
             SerializedArrayOperation::DynamicSlice(wire) => {
-                Self::DynamicSlice(DynamicSliceOperation::decode(wire, decoder)?)
+                Self::DynamicSlice(DynamicSliceOperation::<ArrayType>::decode(wire, decoder)?)
             }
             SerializedArrayOperation::DynamicUpdateSlice(operation) => Self::DynamicUpdateSlice(operation),
             SerializedArrayOperation::ConvertElementType(operation) => Self::ConvertElementType(operation),
@@ -1799,10 +1799,7 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
                 SerializedArrayIrOperation::Pad(inner.clone())
             }
             Self::Concatenate(inner) => SerializedArrayIrOperation::Concatenate(inner.clone()),
-            Self::DynamicSlice(inner) => {
-                encoder.reserve_records(inner.strides().len())?;
-                SerializedArrayIrOperation::DynamicSlice(inner.clone())
-            }
+            Self::DynamicSlice(inner) => SerializedArrayIrOperation::DynamicSlice(inner.encode(encoder)?),
             Self::ShardMap(inner) => SerializedArrayIrOperation::ShardMap(Box::new(inner.encode(encoder)?)),
             Self::Condition(_) => SerializedArrayIrOperation::Condition,
             Self::While(inner) => SerializedArrayIrOperation::While(inner.encode(encoder)),
@@ -1918,10 +1915,8 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
                 Self::Pad(operation)
             }
             SerializedArrayIrOperation::Concatenate(operation) => Self::Concatenate(operation),
-            SerializedArrayIrOperation::DynamicSlice(operation) => {
-                // The sizes of a mixed record are not charged, because type inference rejects a record that has any.
-                decoder.reserve_records(operation.strides().len())?;
-                Self::DynamicSlice(operation)
+            SerializedArrayIrOperation::DynamicSlice(wire) => {
+                Self::DynamicSlice(DynamicSliceOperation::<ArrayIrType>::decode(wire, decoder)?)
             }
             SerializedArrayIrOperation::ShardMap(wire) => Self::ShardMap(ShardMapOperation::decode(*wire, decoder)?),
             SerializedArrayIrOperation::Condition => Self::Condition(ConditionOperation::new()),
@@ -2037,7 +2032,7 @@ pub enum SerializedArrayIrOperation {
     Broadcast(Box<DynamicBroadcastOperation>),
     Pad(PadOperation<ArrayIrType>),
     Concatenate(ConcatenateOperation<ArrayIrType>),
-    DynamicSlice(DynamicSliceOperation<ArrayIrType>),
+    DynamicSlice(SerializedArrayIrDynamicSliceOperation),
     ShardMap(Box<SerializedShardMapOperation>),
     Condition,
     While(WhileOperation<ArrayIrType>),
@@ -3145,10 +3140,8 @@ mod tests {
                 vec![],
                 serde_json::json!({
                     "DynamicSlice": {
-                        "sizes": [],
                         "strides": [1],
                         "bounds": "Checked",
-                        "allow_negative_indices": true,
                         "requires_runtime_assertion": true,
                     },
                 }),
@@ -6278,19 +6271,15 @@ mod tests {
                 slice_inputs,
                 serde_json::json!({
                     "DynamicSlice": {
-                        "sizes": [],
                         "strides": [1],
                         "bounds": "Checked",
-                        "allow_negative_indices": true,
                         "requires_runtime_assertion": false,
                     }
                 }),
                 serde_json::json!({
                     "DynamicSlice": {
-                        "sizes": [],
                         "strides": [1],
                         "bounds": "Checked",
-                        "allow_negative_indices": true,
                         "requires_runtime_assertion": true,
                     }
                 }),
@@ -6393,10 +6382,8 @@ mod tests {
             serde_json::json!({
                 "Wire": {
                     "DynamicSlice": {
-                        "sizes": [],
                         "strides": [1],
                         "bounds": "Checked",
-                        "allow_negative_indices": true,
                         "requires_runtime_assertion": true,
                     },
                 },

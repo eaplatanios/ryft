@@ -86,8 +86,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ScaledDotOperation` now accounts for the placement of block scales even when only a scale carries a mesh.
 - `DynamicSliceOperation::new` now accepts sizes that convert into `Dimension`, and `DynamicSliceOperation::sizes`
   returns `&[Dimension]`. For a scalar slice, use `DynamicSliceOperation::new(Vec::<usize>::new())`.
-- `SerializedArrayOperation::DynamicSlice` now stores a `SerializedDynamicSliceOperation` with a `SerializedDimension`
-  for each size. Programs serialized with the previous scalar-start slice format must be regenerated.
+- `DynamicSliceOperation` no longer implements Serde's `Serialize` and `Deserialize` directly. Array programs store
+  each size as a `SerializedDimension` in `SerializedDynamicSliceOperation`. Mixed array IR programs supply sizes as
+  operands, so `SerializedArrayIrDynamicSliceOperation` stores only strides, bounds and the runtime assertion flag.
+  Regenerate programs serialized with either previous dynamic slice format.
 
 ### Fixed
 
