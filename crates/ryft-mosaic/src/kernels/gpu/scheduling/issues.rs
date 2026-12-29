@@ -66,8 +66,10 @@ impl MatrixOrder {
     /// `F8E4M3FN`, put the encoded projection first if there is one and otherwise keep program order.
     ///
     /// [`Self::new`] lets an author control the waits and the position of each issue instead. Both paths require
-    /// the same operations and use the same verification at admission. The order follows the publication selected by
-    /// `schedule`. Attach it to the same schedule with [`Schedule::with_matrix_order`].
+    /// the same operations and use the same verification at admission. The issue order depends on when the row
+    /// warps publish their results and when the copy warps load the next inputs. Attach any custom copy order
+    /// with [`Schedule::with_split_product_order`] before calling this function. Attach the result to the same
+    /// schedule with [`Schedule::with_matrix_order`].
     ///
     /// # Errors
     ///
@@ -80,11 +82,12 @@ impl MatrixOrder {
         projections: [&WorkProduct<'_>; 2],
         updates: [&WorkProduct<'_>; 2],
     ) -> Result<Self, Error> {
-        let publication = schedule.publication(step)?;
+        let choices = schedule.split_product_settings(step)?;
+        let early = choices.publication() == RowPublication::Early;
         let reduction = step.body().only_reduction()?.product()?;
         let (channels, panels) = split_products::dimensions(step, projections, &reduction)?;
         Self::new(step, |issuer| {
-            for issue in split_products::issues(channels, panels, publication == RowPublication::Early) {
+            for issue in split_products::issues(channels, panels, early, choices.order()) {
                 match issue {
                     Issue::Wait(CopyWait::Current(signal)) => issuer.wait(signal)?,
                     Issue::Wait(CopyWait::Previous(signal)) => issuer.wait_previous(signal)?,

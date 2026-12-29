@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - Fixed linking on Apple Silicon when XNNPACK's Arm SME kernels require Clang runtime support.
-- Preserved pending reductions on Shardy inputs and outputs when importing named XLA shardings.
+- Preserved pending reductions when importing XLA shardings and exporting Shardy conversions at call boundaries.
 - Fixed deserialization of the NVVM barrier phase in Mosaic GPU kernels.
 - The Triton compiler accepts accelerated CUDA targets such as `9.0a` and `10.3a` and rejects architectures that XLA
   would downgrade for the selected PTX version.

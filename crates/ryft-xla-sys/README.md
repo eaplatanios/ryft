@@ -334,12 +334,6 @@ assets, and Rust bindings in sync.
    dependencies in one target family. Mixing ordinary targets with their `Objects` variants can introduce duplicate
    definitions when Cargo links the entire static library.
 
-Ryft uses unreduced mesh axes to represent partial results on different devices. The
-[Shardy patch](patches/xla-shardy-unreduced-axes.patch) pins a revision that accepts these axes at function boundaries
-and preserves the reduction operator when importing named shardings. Check `ryft-xla` placement and reduction tests
-before changing this pin. A successful native build alone cannot detect an importer that aborts on a partially reduced
-input.
-
 ### Build and Publish
 
 The [native workflow][build-workflow] **publishes release assets by default**. Before dispatching either mode, check for

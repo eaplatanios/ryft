@@ -86,8 +86,8 @@ use crate::kernels::gpu::scheduling::placement::{
     Completion, PROJECTION_COLUMNS, REDUCTION_COLUMN, SIGNALS, SUM_COLUMNS, TENSOR_COLUMNS,
 };
 use crate::kernels::gpu::scheduling::split_products::{
-    CopyWait, Issue, Layout, MatrixSource, REDUCTION_THREADS, ROW_THREADS, RowAction, SplitProductProtocol,
-    SplitProductStep,
+    CopyWait, Issue, Layout, MatrixSource, REDUCTION_THREADS, ROW_THREADS, RowAction, SplitProductOrder,
+    SplitProductProtocol, SplitProductStep,
 };
 
 mod barriers;
@@ -171,7 +171,7 @@ pub(super) type Protocol = SplitProductProtocol<MatrixCopy>;
 
 impl Protocol {
     /// Binds the matrix inputs selected by the schedule. Only dense products require tensor maps.
-    pub(super) fn new(products: &DualProducts, early: bool) -> Self {
+    pub(super) fn new(products: &DualProducts, early: bool, order: Option<&SplitProductOrder>) -> Self {
         let inputs = match &products.sources {
             Sources::WholeProducts { .. } => unreachable!(),
             Sources::SplitProducts(inputs) => Some(inputs),
@@ -186,7 +186,7 @@ impl Protocol {
         });
 
         let rows = inputs.map(|inputs| inputs.reduction.data_type());
-        Self::build(products.channels, panels, rows, early, |requested, shape| {
+        Self::build(products.channels, panels, rows, early, order, |requested, shape| {
             let inputs = inputs.unwrap();
             let changing = |i: usize| products.copies.loads()[i].matrix().unwrap();
             let source = match requested {
@@ -931,9 +931,7 @@ mod tests {
     use crate::kernels::gpu::scheduling::split_products::SplitProductStep::{
         Acquire, ClearSums, Copy, InitializeBarriers, Read, Reduce, Release, StageMatrices, StageRows, StoreSum,
     };
-    use crate::kernels::gpu::scheduling::split_products::{
-        ProjectionCopyOrder, SPLIT_PRODUCT_THREADS, SplitProductOrder,
-    };
+    use crate::kernels::gpu::scheduling::split_products::{ProjectionCopyOrder, SPLIT_PRODUCT_THREADS};
     use crate::kernels::gpu::scheduling::work::LoopWork;
     use crate::kernels::gpu::scheduling::{LoopSchedule, MatrixIssuer, MatrixOrder};
     use crate::kernels::gpu::tests::{named_operations, operations};
@@ -1108,6 +1106,32 @@ mod tests {
         assert_eq!(location.instruction(), step.instruction());
         let expected = "split-product loop has a cyclic wait in `Copy(0)` at generation 0";
         assert!(matches!(*source, Error::Invalid { message } if message == expected));
+    }
+
+    #[test]
+    fn test_dual_products_apply_split_product_schedule_reversed_copies() {
+        let definition = project_definition::<128>();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        let projections = [&body.product(0).unwrap(), &body.product(1).unwrap()];
+        let updates = [&body.update(0).unwrap().product(), &body.update(1).unwrap().product()];
+        let order = SplitProductOrder::from_products(&plan, &step, projections, updates).unwrap();
+
+        // Copying the second input first holds up both loads until the second update releases its slot.
+        let mut steps = order.steps().to_vec();
+        let first = steps.iter().position(|step| matches!(step, Copy { .. })).unwrap();
+        steps.swap(first, first + 1);
+        let order = SplitProductOrder::new(&step, &steps).unwrap();
+        let plan = plan.with_split_product_order(order).unwrap();
+        let matrices = MatrixOrder::from_products(&plan, &step, projections, updates).unwrap();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        for plan in [plan.clone(), plan.with_matrix_order(matrices).unwrap()] {
+            let options = cluster_options(SPLIT_PRODUCT_THREADS).with_loop_schedule(LoopSchedule::Explicit(plan));
+            Compiler.admit(&kernel, &target(), &options, &schedule).unwrap();
+        }
     }
 
     #[test]

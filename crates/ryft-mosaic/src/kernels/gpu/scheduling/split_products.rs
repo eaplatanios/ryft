@@ -68,7 +68,8 @@
 //!   - If `Z` depends only on `U`, the row warps publish `Z` before they wait for `V`. The `transformed` barrier then
 //!     lets the matrix warp issue `Q` without waiting for `W`.
 //!   - With early publication and two dense projections of 128 or 256 channels, the matrix warp issues the next `U`
-//!     right after `Q`. The next `V` stays behind the reduction to protect the exchanged rows from reuse.
+//!     right after `Q` if the copy order permits it. The next `V` stays behind the reduction to protect the exchanged
+//!     rows from reuse.
 //!   - With `BF16` rows, `S` and `R` reuse the slots of the projection inputs. The copy warp waits for the projections
 //!     before it starts these copies. With `F8E4M3FN` rows they have dedicated slots, so it waits only for the updates
 //!     of the previous iteration.
@@ -507,7 +508,7 @@ impl SplitProductOrder {
         projections: [&WorkProduct<'_>; 2],
         updates: [&WorkProduct<'_>; 2],
     ) -> Result<Self, Error> {
-        let publication = schedule.publication(step)?;
+        let publication = schedule.split_product_settings(step)?.publication();
         let body = step.body();
         let reduction = body.only_reduction()?.product()?;
         let products = [projections[0], projections[1], updates[0], updates[1], &reduction];
@@ -780,6 +781,7 @@ impl<Matrix> SplitProductProtocol<Matrix> {
         panels: [usize; 2],
         rows: Option<DataType>,
         early: bool,
+        order: Option<&SplitProductOrder>,
         mut bind: impl FnMut(MatrixSource, [usize; 2]) -> (Matrix, usize),
     ) -> Self {
         let split = rows == Some(DataType::BF16) && channels == 256;
@@ -838,7 +840,7 @@ impl<Matrix> SplitProductProtocol<Matrix> {
             copy_order: [ProjectionCopyOrder::default(); 2],
             updates,
             drain,
-            issues: issues(channels, panels, early),
+            issues: issues(channels, panels, early, order),
             steps,
             custom_roles: false,
             packed,
@@ -1309,7 +1311,12 @@ fn transfers(panels: [usize; 2], split: bool, separate: bool, early: bool, mut i
 /// Builds one iteration of the elected issuer. A zero panel count denotes a projection whose data and scales
 /// the row warps supply. Other projections consume one or two panels from the copy warp. With two panels the
 /// first commit releases the shared slot before the second transfer reuses it.
-pub(crate) fn issues(channels: usize, panels: [usize; 2], early: bool) -> Vec<Issue> {
+pub(crate) fn issues(
+    channels: usize,
+    panels: [usize; 2],
+    early: bool,
+    order: Option<&SplitProductOrder>,
+) -> Vec<Issue> {
     let mut issues = Vec::with_capacity(16);
     let mixed = panels[0] == 0 && panels[1] != 0;
 
@@ -1335,9 +1342,18 @@ pub(crate) fn issues(channels: usize, panels: [usize; 2], early: bool) -> Vec<Is
         issues.push(Issue::Wait(CopyWait::Current(Completion::Ready)));
         issues.push(Issue::Encoded { project: false, copied: Completion::Staged(1) });
     } else {
-        // Finish the first projection before the second. The row warps can start on the first result alone, or wait for
-        // the second commit to acquire both results.
-        let advance = early && matches!(channels, 128 | 256) && !mixed;
+        // With 128 channels each update releases a whole input slot. If the copy warp waits for the second
+        // update before loading either input, starting the next projection after the first update would deadlock.
+        let first_copy = order.and_then(|order| {
+            order.steps().iter().find_map(|step| match step {
+                SplitProductStep::Copy { wait, .. } => Some(*wait),
+                _ => None,
+            })
+        });
+        let waits_for_second = first_copy == Some(CopyWait::Previous(Completion::Updated(1)));
+        let advance = early && !mixed && (channels == 256 || channels == 128 && !waits_for_second);
+
+        // The row warps can start on the first result alone or wait for the second commit to acquire both.
         for pass in (0..channels.div_ceil(256)).rev() {
             for (index, &panels) in panels.iter().enumerate().skip(usize::from(mixed)) {
                 if pass < panels && !(advance && index == 0) {

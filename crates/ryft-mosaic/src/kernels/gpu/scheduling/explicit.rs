@@ -30,7 +30,7 @@ use crate::kernels::gpu::{
 pub enum RowPublication {
     /// Publish the second input as soon as the first projection completes. Admission requires that the input can be
     /// computed independently of the second projection. In a dense loop with 128 or 256 channels the default order
-    /// also advances the next iteration's first projection.
+    /// also advances the next iteration's first projection when the copy order permits it.
     Early,
 
     /// Wait for both projections before publishing either input. Block-scaled updates require this order because they
@@ -614,9 +614,8 @@ impl Schedule {
         Ok(self)
     }
 
-    /// Returns the publication order that the library orders of `step` must follow. Reading it from the schedule keeps
-    /// the row, copy and matrix warps on the same timeline.
-    pub(super) fn publication(&self, step: &WorkLoop<'_>) -> Result<RowPublication, Error> {
+    /// Returns the choices that the library orders must follow to keep the row, copy and matrix warps in sync.
+    pub(super) fn split_product_settings(&self, step: &WorkLoop<'_>) -> Result<&SplitProductChoices, Error> {
         let Assignment::SplitProducts(choices) = self.assignment.as_ref() else {
             return Err(step.invalid("the library orders require a split-product schedule"));
         };
@@ -625,7 +624,7 @@ impl Schedule {
             return Err(step.invalid("the split-product schedule belongs to a different loop"));
         }
 
-        Ok(choices.publication)
+        Ok(choices)
     }
 
     /// Returns the resolved request, which the compiler reads through the queries of [`LoopSchedule`].
@@ -3255,18 +3254,18 @@ mod tests {
     }
 
     #[test]
-    fn test_schedule_publication() {
+    fn test_schedule_split_product_settings() {
         let (work, other) = (projection_work(), other_work());
         let step = work.entry().only_loop().unwrap();
         let foreign = other.entry().only_loop().unwrap();
         let schedule =
             Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
-        assert_eq!(schedule.publication(&step).unwrap(), RowPublication::Early);
+        assert_eq!(schedule.split_product_settings(&step).unwrap().publication(), RowPublication::Early);
         for (schedule, step, expected) in [
             (&schedule, &foreign, "the split-product schedule belongs to a different loop"),
             (&Schedule::ordinary(&work), &step, "the library orders require a split-product schedule"),
         ] {
-            let Err(Error::Instruction { location, source }) = schedule.publication(step) else { panic!() };
+            let Err(Error::Instruction { location, source }) = schedule.split_product_settings(step) else { panic!() };
             assert_eq!(location.instruction(), step.instruction());
             assert!(matches!(*source, Error::Invalid { message } if message == expected));
         }

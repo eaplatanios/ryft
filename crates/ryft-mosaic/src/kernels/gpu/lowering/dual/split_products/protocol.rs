@@ -1244,10 +1244,9 @@ mod tests {
     fn test_protocol_validate() {
         // Both widths can start the next projection after the first update. Only the wider tile shares
         // its input panels with the updates one half at a time.
-        for (products, split) in [
-            (split_products(project_definition::<128>()), false),
-            (split_products(project_definition::<256>()), true),
-        ] {
+        for (products, split) in
+            [(split_products(project_definition::<128>()), false), (split_products(project_definition::<256>()), true)]
+        {
             let protocol = products.protocol.as_ref().unwrap();
             assert!(protocol.publishes_early());
             assert_eq!(protocol.split(), split);
@@ -1285,7 +1284,7 @@ mod tests {
             }
 
             // Delaying publication also removes the prologue and the lookahead.
-            let protocol = Protocol::new(&products, false);
+            let protocol = Protocol::new(&products, false, None);
             assert!(!protocol.issues().iter().any(|issue| matches!(issue, Issue::Project { advance: true, .. })));
             protocol.validate(&products, i32::MAX as usize, true).unwrap();
         }
@@ -1345,7 +1344,7 @@ mod tests {
         let early = products.protocol.as_ref().unwrap();
         assert_eq!(early.drain(), [Completion::Updated(0), Completion::Updated(1)]);
 
-        let mut delayed = Protocol::new(&products, false);
+        let mut delayed = Protocol::new(&products, false, None);
         delayed.validate(&products, i32::MAX as usize, true).unwrap();
 
         drain_mut(&mut delayed).retain(|&completion| completion != Completion::Projected(0));

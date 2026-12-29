@@ -710,7 +710,8 @@ impl DualProducts {
         };
 
         if split_products {
-            products.protocol = Some(split_products::Protocol::new(&products, early));
+            let order = choices.and_then(|choices| choices.order());
+            products.protocol = Some(split_products::Protocol::new(&products, early, order));
             if let Some(choices) = choices {
                 products.apply_split_product_schedule(choices, &work)?;
             }
