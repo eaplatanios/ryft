@@ -3887,7 +3887,14 @@ fn plan_matrix_parameters<Extension: GpuExtension>(
         let mut value = load.outputs()[0];
         let float = data_type == DataType::F32;
         let mut operations = Vec::new();
-        while float && let [first, tail @ ..] = remaining {
+
+        // A fused column input uses the row within one native product. A tall matrix reuses these
+        // row numbers for its second group of rows, but can still convert its output directly.
+        let id = InstructionId::new(entry.id(), index);
+        while float
+            && !plan.placement.requires_packing(id)
+            && let [first, tail @ ..] = remaining
+        {
             let (column, operation, rest) =
                 if automatic_rows && first.inputs() == [value, value] && uses[value.index()] == 2 {
                     (None, first, tail)

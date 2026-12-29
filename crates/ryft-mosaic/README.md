@@ -543,21 +543,27 @@ elements.
 
 ### Selecting Warp Matrix Products
 
-Use `Options::default().with_mma(Mma::Warp)` for an ordinary `BF16` matrix product with `F32` accumulation. Choose a
-whole number of warps per block, a positive multiple of 16 for the contraction and a positive multiple of 8 for the
-column count. Each warp reads its inputs into registers without reserving shared packing buffers. For 1 through 15 rows,
-the warp repeats input rows to fill its 16-row fragment and writes only the requested rows. Larger products and explicit
-`WarpMma` operations require complete 16-row fragments. A product consumed only by an adjacent addition can write the
-sum directly after the contraction.
+Use `Options::default().with_mma(Mma::Warp)` for a `BF16` matrix product with `F32` accumulation. Either axis of each
+matrix can contract. The warp reads along that axis using its stride. Choose a whole number of warps per block, a
+positive multiple of 16 for the contraction and a positive multiple of 8 for the column count. Each warp reads its
+inputs into registers without reserving shared packing buffers. For 1 through 15 rows, the warp repeats input rows to
+fill its 16-row fragment and writes only the requested rows. Larger products and explicit `WarpMma` operations require
+complete 16-row fragments. A product consumed only by an adjacent addition can write the sum directly after the
+contraction.
 
 ### Selecting Tensor Memory for Portable Products
 
-For matrices of shapes `[128, K]` and `[K, N]`, pass `Options::default().with_mma(Mma::Tmem)` to compile a portable
-`left.dot::<f32>(right)`. Use default precision and a positive `K` below 16,384. For two `BF16` or two `F16` inputs,
-choose a multiple of 16 for `K`. The schedules below also support `F8E4M3FN` products with `K` a multiple of 32. Choose
-a power of two from 32 through 512 for `N`. Two `BF16` projections feeding the same accumulating product can each use
-`N = 16` if the compiler can pipeline them together. They share a 32-column tensor memory load. Compilation fails if the
-schedule cannot fit.
+Pass `Options::default().with_mma(Mma::Tmem)` to compile a portable `left.dot::<f32>(right)`. With two `BF16` or two
+`F16` inputs, either axis of each matrix can contract. For example, the gradient of the right input of a matrix product
+contracts the first axes of `[K, M]` and `[K, N]` to produce `[M, N]`. The compiler packs the inputs in contraction
+order without storing a separate transpose. One block can compute 64, 128 or 256 output rows. For 256 rows the block
+reuses its accumulator for the second group of 128 rows.
+
+Use default precision, a positive multiple of 16 below 16,384 for `K` and a power of two from 32 through 512 for `N`.
+The specialized schedules below require ordinary `[128, K]` and `[K, N]` matrix order and also support `F8E4M3FN`
+products with `K` a multiple of 32. Two `BF16` projections feeding the same accumulating product can each use `N = 16`
+if the compiler can pipeline them together. They share a 32-column tensor memory load. Compilation fails if the schedule
+cannot fit.
 
 The compiler fits the result and the left-hand side input into 512 tensor memory columns alongside explicit allocations.
 It can pack the input in shared memory or split the result by output channel. For example, a product with `K = N = 512`

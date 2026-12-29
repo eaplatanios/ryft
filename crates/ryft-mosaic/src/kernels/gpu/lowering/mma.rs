@@ -141,13 +141,27 @@ use crate::kernels::gpu::{Error, Launch, Options, wgmma_issue_width};
 /// Largest representable stride in 16-byte units in the 14-bit field of a shared memory matrix descriptor.
 pub(super) const MAX_DESCRIPTOR_STRIDE: usize = (1 << 14) - 1;
 
+/// Returns the contracting axis of each matrix in an unbatched product. The caller checks both input ranks.
+pub(super) fn matrix_axes(operation: &DotOperation) -> Option<[usize; 2]> {
+    let dimensions = operation.dimensions();
+    match (
+        dimensions.lhs_contracting_dimensions(),
+        dimensions.rhs_contracting_dimensions(),
+        dimensions.lhs_batching_dimensions(),
+        dimensions.rhs_batching_dimensions(),
+    ) {
+        ([left], [right], [], []) if *left < 2 && *right < 2 => Some([*left, *right]),
+        _ => None,
+    }
+}
+
 /// Checks that `mma.sync` can compute a portable product, which planning requires before it selects
 /// [`Lowering::warp_matmul`] under [`Mma::Warp`](crate::kernels::gpu::Mma::Warp).
 ///
 /// The block must consist of whole warps, `K` must be a positive multiple of 16 and `N` a positive multiple of 8.
 /// A short matrix can fill a single 16-row fragment. Larger matrices require complete fragments. Both inputs must be
-/// `BF16`, with ordinary matrix multiplication dimensions, default precision and explicit `F32` accumulation. The
-/// threads load their fragments directly from the input arrays, so no shared packing buffers are needed.
+/// `BF16` matrices with default precision and explicit `F32` accumulation. Threads read either contracting axis
+/// directly into registers, so transposed inputs need no shared packing buffers.
 pub(super) fn validate_warp(
     launch: Launch,
     operation: &DotOperation,
@@ -155,15 +169,14 @@ pub(super) fn validate_warp(
     output: &ArrayType,
 ) -> Result<(), Error> {
     if !launch.threads_per_block().is_multiple_of(32)
-        || operation.dimensions() != DotOperation::matmul().dimensions()
         || !operation.precision().is_default()
         || operation.accumulation_type() != Some(DataType::F32)
-        || !supports_warp_mma(&inputs[0], &inputs[1], true)
+        || !matrix_axes(operation).is_some_and(|axes| supports_warp_mma(&inputs[0], &inputs[1], axes, true))
         || operation.infer_output_types(inputs, &[])?.as_slice() != std::slice::from_ref(output)
     {
         return Err(Error::Unsupported {
             operation: operation.name(),
-            reason: "`mma.sync` requires whole warps and ordinary `BF16` matmul with explicit `F32` accumulation \
+            reason: "`mma.sync` requires whole warps and a `BF16` matrix product with explicit `F32` accumulation \
                      and positive M, N and K. M must be at most 16 or divisible by 16, N divisible by 8 and K \
                      divisible by 16"
                 .to_owned(),
@@ -177,9 +190,8 @@ impl<'c, 't> Lowering<'c, 't> {
     /// `F16` accumulator of WGMMA.
     ///
     /// The element at flat index `first` occupies the low half of the register and the element at `first + stride`
-    /// the high half. The two elements of an input must be adjacent along the contracting dimension. The stride is
-    /// therefore one for the left-hand side input and the number of columns for the right-hand side input. An
-    /// accumulator packs adjacent columns.
+    /// the high half. An input packs adjacent elements along the contracting axis, whose stride is either one or
+    /// the number of columns. An accumulator packs adjacent columns.
     fn pack_pair(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -217,6 +229,7 @@ impl<'c, 't> Lowering<'c, 't> {
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         inputs: &[Buffer<'c, 't>],
+        [left_axis, right_axis]: [usize; 2],
         sum: Option<&Buffer<'c, 't>>,
         output: &Buffer<'c, 't>,
     ) -> Result<(), Error> {
@@ -226,8 +239,12 @@ impl<'c, 't> Lowering<'c, 't> {
             [accumulator, lhs, rhs] => (Some(accumulator), lhs, rhs),
             _ => unreachable!(),
         };
+
         let left = shape(&lhs.r#type)?;
-        let columns = shape(&rhs.r#type)?[1];
+        let height = left[1 - left_axis];
+        let columns = shape(&rhs.r#type)?[1 - right_axis];
+        let contraction = left[left_axis];
+
         let width = self.index(block, 32)?;
         let warp = append(block, arith::divui(self.thread, width, location)?)?;
         let warps = append(block, arith::divui(self.threads, width, location)?)?;
@@ -238,7 +255,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let two = self.index(block, 2)?;
         let pair = append(block, arith::muli(pair, two, location)?)?;
 
-        self.strided(block, warp, left[0].div_ceil(16) * (columns / 8), warps, |lowering, body, tile| {
+        self.strided(block, warp, height.div_ceil(16) * (columns / 8), warps, |lowering, body, tile| {
             let tiles = lowering.index(body, columns / 8)?;
             let rows = append(body, arith::divui(tile, tiles, location)?)?;
             let cols = append(body, arith::remui(tile, tiles, location)?)?;
@@ -249,7 +266,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let result_column = lowering.row_major_index(body, cols, eight, pair)?;
             let stride = lowering.index(body, columns)?;
             let lower = lowering.index(body, 0)?;
-            let upper = lowering.index(body, left[1])?;
+            let upper = lowering.index(body, contraction)?;
             let context = lowering.mlir_context;
             let float = context.float32_type();
 
@@ -257,10 +274,10 @@ impl<'c, 't> Lowering<'c, 't> {
             // With eight rows or fewer, both halves can use the same registers.
             let mut top = row;
             let mut bottom = append(body, arith::addi(row, eight, location)?)?;
-            if left[0] < 16 {
-                let height = lowering.index(body, left[0])?;
-                let partial = if left[0] <= 8 { &mut top } else { &mut bottom };
-                *partial = append(body, arith::remui(*partial, height, location)?)?;
+            if height < 16 {
+                let limit = lowering.index(body, height)?;
+                let partial = if height <= 8 { &mut top } else { &mut bottom };
+                *partial = append(body, arith::remui(*partial, limit, location)?)?;
             }
 
             let address = |body: &mut DetachedBlock<'c, 't>, index: usize| {
@@ -290,20 +307,26 @@ impl<'c, 't> Lowering<'c, 't> {
             let one = lowering.index(&mut reduction, 1)?;
             let mut registers = Vec::with_capacity(10);
 
-            // Pack consecutive BF16 values along K in PTX m16n8k16 row.col register order.
-            for offset in [k, high] {
-                let mut pack = |r| {
-                    let start = lowering.row_major_index(&mut reduction, r, upper, offset)?;
-                    lowering.pack_pair(&mut reduction, lhs, start, one)
+            // Pack consecutive values along K in PTX m16n8k16 row.col register order. A transposed input changes
+            // which axis has unit stride in memory but leaves the register order unchanged.
+            let left_stride = if left_axis == 0 { Some(lowering.index(&mut reduction, height)?) } else { None };
+            let right_stride = (right_axis == 0).then_some(stride);
+            let mut pack = |input, row_stride, index, offset| {
+                let (start, step) = if let Some(width) = row_stride {
+                    (lowering.row_major_index(&mut reduction, offset, width, index)?, width)
+                } else {
+                    (lowering.row_major_index(&mut reduction, index, upper, offset)?, one)
                 };
-                let first = pack(top)?;
+                lowering.pack_pair(&mut reduction, input, start, step)
+            };
+            for offset in [k, high] {
+                let first = pack(lhs, left_stride, top, offset)?;
                 registers.push(first);
-                registers.push(if left[0] <= 8 { first } else { pack(bottom)? });
+                registers.push(if height <= 8 { first } else { pack(lhs, left_stride, bottom, offset)? });
             }
 
             for offset in [k, high] {
-                let start = lowering.row_major_index(&mut reduction, offset, stride, column)?;
-                registers.push(lowering.pack_pair(&mut reduction, rhs, start, stride)?);
+                registers.push(pack(rhs, right_stride, column, offset)?);
             }
 
             for index in 1..=4 {
@@ -346,7 +369,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
             // Each lane owns a pair of columns in each half. Ignore the replicated rows, including when
             // reading the addend. Adding after the contraction preserves the rounding of the product.
-            for half in 0..left[0].div_ceil(8).min(2) {
+            for half in 0..height.div_ceil(8).min(2) {
                 let store = |body: &mut DetachedBlock<'c, 't>| {
                     for index in [2 * half, 2 * half + 1] {
                         let address = address(body, index)?;
@@ -360,7 +383,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     Ok(())
                 };
 
-                let rows = left[0] - 8 * half;
+                let rows = height - 8 * half;
                 if rows < 8 {
                     let limit = lowering.index(body, rows)?;
                     let less = arith::IntegerComparisonPredicate::UnsignedLessThan;
@@ -1566,7 +1589,7 @@ mod tests {
             assert!(matches!(
                 validate_warp(launch, &dot, &inputs, &output),
                 Err(Error::Unsupported { operation: "dot", reason })
-                    if reason == "`mma.sync` requires whole warps and ordinary `BF16` matmul with explicit `F32` \
+                    if reason == "`mma.sync` requires whole warps and a `BF16` matrix product with explicit `F32` \
                                   accumulation and positive M, N and K. M must be at most 16 or divisible by 16, N \
                                   divisible by 8 and K divisible by 16",
             ));
@@ -1601,6 +1624,42 @@ mod tests {
             }
         }
         assert_eq!(stores, [50 * 24 + 22, 50 * 24 + 23, 58 * 24 + 22, 58 * 24 + 23]);
+        assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_lowering_warp_matmul_transposed_inputs() {
+        /// A deferred product must retain the contracting axes of both inputs.
+        #[kernel(crate = "ryft_kernels")]
+        fn update(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[inout(data_type = F32, rank = 2)] result: &mut Array,
+        ) {
+            let sum = result.load();
+            result.store(sum + left.load().dot::<f32>(right.load(), contracting = ([0], [1])));
+        }
+
+        let left = ArrayType::new_static(DataType::BF16, [32, 11]);
+        let right = ArrayType::new_static(DataType::BF16, [8, 32]);
+        let sum = ArrayType::new_static(DataType::F32, [11, 8]);
+        let definition = update::definition(&left, &right, &sum).unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_mma(Mma::Warp);
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
+
+        // Lane 11 reads rows 2 and 10 of the logical left matrix and column 2 of the right matrix. Along the
+        // contraction it reads pairs 6–7 and 14–15, with strides of 11 and 1 respectively.
+        let [mma] = named_operations(&module, "llvm.call_intrinsic");
+        let reduction = mma.parent_operation().unwrap();
+        let indices = operations(&module)
+            .into_iter()
+            .filter(|op| op.name().as_str() == Ok("memref.load") && op.parent_operation().unwrap() == reduction)
+            .map(|op| index_at(op.operand_value(1).unwrap(), 0, 11))
+            .collect::<Vec<_>>();
+        assert_eq!(indices, [68, 79, 76, 87, 156, 167, 164, 175, 70, 71, 78, 79]);
         assert_serializes(&module);
     }
 

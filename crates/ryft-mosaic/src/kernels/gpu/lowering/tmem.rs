@@ -472,7 +472,7 @@ pub(super) struct Tmem<'c, 't> {
     /// reservations always accumulate in `F32`. Matrix inputs, scales and metadata ignore this type.
     accumulation_type: DataType,
 
-    /// Whether this view is an explicit accumulator with 64 rows per block instead of 128. A warp pair, or in a single
+    /// Whether this view is an accumulator with 64 rows per block instead of 128. A warp pair, or in a single
     /// block one half of every warp, then holds one half of the output columns in the same tensor memory columns.
     half_rows: bool,
 
@@ -491,6 +491,15 @@ pub(super) struct Tmem<'c, 't> {
 }
 
 impl<'c, 't> Tmem<'c, 't> {
+    /// Divides the output columns of a product with 64 rows per block between two threads per row. Both halves use
+    /// the same tensor memory columns in different rows, so each thread transfers only half the logical width.
+    pub(super) fn with_half_rows(mut self) -> Self {
+        debug_assert!(!self.half_rows && self.columns.is_multiple_of(2));
+        self.half_rows = true;
+        self.columns /= 2;
+        self
+    }
+
     /// Returns the canonical allocation result that identifies this allocation in the lifetime analysis.
     pub(super) fn owner(&self) -> ValueId {
         self.owner
@@ -965,10 +974,11 @@ impl<'c, 't> Lowering<'c, 't> {
         let mut allocation = self.tmem_allocate(block, owner, columns, address_slot)?;
         if let TmemOperation::Allocate { rows, columns: output_columns, data_type } = operation {
             allocation.accumulation_type = data_type;
-
-            // A block with 64 rows holds the two halves of the output columns in different threads.
-            allocation.half_rows = rows == if self.pair_rank.is_some() { 128 } else { 64 };
-            allocation.columns = usize::from(output_columns) / if allocation.half_rows { 2 } else { 1 };
+            allocation.columns = usize::from(output_columns);
+            let rows_per_block = if self.pair_rank.is_some() { rows / 2 } else { rows };
+            if rows_per_block == 64 {
+                allocation = allocation.with_half_rows();
+            }
         } else if let TmemOperation::AllocateInput { columns: elements, data_type, .. } = operation {
             allocation.input_type = Some(data_type);
             allocation.columns = usize::from(elements) * data_type.bit_width() / 32;
@@ -3608,9 +3618,9 @@ impl<'c, 't> Lowering<'c, 't> {
         let element_bytes = window.buffer.r#type.data_type().bit_width() / 8;
         let source = &window.buffer;
 
-        // A transposed tile already stores the contracting dimension contiguously. Pack it like the left-hand side
-        // input.
-        let contraction_minor = major_axis == 0 || window.strides[1] != 1;
+        // Either input can be a transposed view. Load along its contiguous axis and scatter the vector into
+        // separate packed rows when its elements belong to different output rows or columns.
+        let contraction_minor = window.strides[1 - major_axis] == 1;
         let contraction = window.shape[1 - major_axis];
         let local_major = window.shape[major_axis] / if self.pair_rank.is_some() { 2 } else { 1 };
         let local_columns = if contraction_minor { contraction } else { local_major };
@@ -3619,15 +3629,13 @@ impl<'c, 't> Lowering<'c, 't> {
         // `NVFP4` block shares one sign across at least half a sector. Whole input windows preserve both alignments.
         let vector_width = if element_bytes == 1 {
             let width = if signs.is_some() { 8 } else { 16 };
-            if window.strides[1 - major_axis] == 1 && window.strides[major_axis].is_multiple_of(width) {
-                width
-            } else {
-                1
-            }
+            if contraction_minor && window.strides[major_axis].is_multiple_of(width) { width } else { 1 }
         } else if contraction_minor {
             16 / element_bytes
-        } else {
+        } else if window.strides[major_axis] == 1 {
             4
+        } else {
+            1
         };
 
         let alignment = (element_bytes == 1 && vector_width > 1).then(|| {
@@ -8354,19 +8362,33 @@ mod tests {
 
     #[test]
     fn test_lowering_tmem_pack_rounds() {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn transposed_product(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [left.shape()[1], right.shape()[0]])] output: &mut Array,
+        ) {
+            output.store(left.load().dot::<f32>(right.load(), contracting = ([0], [1])));
+        }
+
         let context = Context::new();
         let target = Target::new(10, 0).unwrap();
-        for (threads, depth, columns, expected) in [
-            (128, 16, 32, [(256, 2), (128, 1)]),
-            (128, 32, 96, [(512, 4), (384, 3)]),
-            (128, 48, 64, [(384, 3), (384, 3)]),
-            (192, 48, 64, [(384, 3), (384, 3)]),
+        for (threads, depth, columns, transposed, expected) in [
+            (128, 16, 32, false, [(256, 2), (128, 1)]),
+            (128, 32, 96, false, [(512, 4), (384, 3)]),
+            (128, 48, 64, false, [(384, 3), (384, 3)]),
+            (192, 48, 64, false, [(384, 3), (384, 3)]),
+            (128, 32, 64, true, [(512, 4), (256, 2)]),
         ] {
-            let left = ArrayType::new_static(DataType::BF16, [128, depth]);
-            let right = ArrayType::new_static(DataType::BF16, [depth, columns]);
-            let definition = product::definition::<bf16>(&left, &right).unwrap();
-            let kernel = definition.verify().unwrap();
             let options = Options::default().with_launch(Launch::new(threads).unwrap());
+            let shapes = if transposed { [[depth, 64], [columns, depth]] } else { [[128, depth], [depth, columns]] };
+            let [left, right] = shapes.map(|shape| ArrayType::new_static(DataType::BF16, shape));
+            let (definition, options) = if transposed {
+                (transposed_product::definition(&left, &right).unwrap(), options.with_mma(Mma::Tmem))
+            } else {
+                (product::definition::<bf16>(&left, &right).unwrap(), options)
+            };
+            let kernel = definition.verify().unwrap();
             let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
 
             // An iteration covers several rounds of the 128 computation threads if whole groups fill the matrix.
@@ -8396,10 +8418,10 @@ mod tests {
                 let guard = copy.parent_operation().unwrap().unwrap();
                 assert_eq!(guard.name().as_str() == Ok("scf.if"), threads == 192);
 
-                // Follow every element from the source to its swizzled position. The first loop packs the rows of
-                // the left-hand side input and the second one the columns of the right-hand side input.
-                let is_left = groups.len() == 1;
-                let shape = if is_left { [128, depth] } else { [depth, columns] };
+                // Follow every element from the source to its swizzled position. Transposing both inputs exchanges
+                // which of the two packing loops can move a whole vector along the contraction.
+                let shape = shapes[groups.len() - 1];
+                let contraction_minor = (groups.len() == 1) != transposed;
                 let mut packed = vec![0; shape[0] * shape[1]];
                 let index = block.argument(0).unwrap().as_ref();
                 for store in block.operations().unwrap().map(Result::unwrap) {
@@ -8425,7 +8447,7 @@ mod tests {
                         let target = evaluate(store.operand_value(2).unwrap(), vec![(index, position)]);
                         for (offset, element) in elements.clone().enumerate() {
                             let [row, column] = [(source + element) / shape[1], (source + element) % shape[1]];
-                            let [major, contraction] = if is_left { [row, column] } else { [column, row] };
+                            let [major, contraction] = if contraction_minor { [row, column] } else { [column, row] };
                             let atom = major / 8 * (depth / 16) + contraction / 16;
                             let sector = if major % 8 < 4 { 0 } else { 8 };
                             let expected = 128 * atom + 16 * (major % 8) + ((contraction % 16) ^ sector);

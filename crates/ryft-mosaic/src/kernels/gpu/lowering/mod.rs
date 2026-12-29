@@ -1390,13 +1390,13 @@ impl<'c, 't> Buffer<'c, 't> {
     ///
     /// This lets a warp product accumulate into the other term with one instruction sequence. Returns `None` if neither
     /// input is a deferred dot product. If both are, the left-hand side input is the product.
-    fn accumulated_product(inputs: &[Self]) -> Option<(&[Self], &Self)> {
+    fn accumulated_product(inputs: &[Self]) -> Option<(&[Self], [usize; 2], &Self)> {
         let [left, right] = inputs else { return None };
         for (product, sum) in [(left, right), (right, left)] {
             if let Storage::View(view) = &product.storage
-                && let ScalarView::Array { operation: ArrayOperation::Dot(_), inputs } = view.as_ref()
+                && let ScalarView::Array { operation: ArrayOperation::Dot(operation), inputs } = view.as_ref()
             {
-                return Some((inputs, sum));
+                return Some((inputs, mma::matrix_axes(operation).unwrap(), sum));
             }
         }
         None
@@ -3890,13 +3890,15 @@ impl<'c, 't> Lowering<'c, 't> {
                     let zero = ArrayOperation::Zero(ZeroOperation::new(output.r#type.clone()));
                     self.array(block, &zero, &[], output)?;
                     self.barrier(block)?;
-                } else if plan.matrix.warp && matches!(operation, ArrayOperation::Dot(_)) {
-                    self.warp_matmul(block, &arrays, None, output)?;
+                } else if plan.matrix.warp
+                    && let ArrayOperation::Dot(operation) = operation
+                {
+                    self.warp_matmul(block, &arrays, mma::matrix_axes(operation).unwrap(), None, output)?;
                 } else if plan.matrix.warp
                     && matches!(operation, ArrayOperation::Add(_))
-                    && let Some((product, sum)) = Buffer::accumulated_product(&arrays)
+                    && let Some((product, axes, sum)) = Buffer::accumulated_product(&arrays)
                 {
-                    self.warp_matmul(block, product, Some(sum), output)?;
+                    self.warp_matmul(block, product, axes, Some(sum), output)?;
                 } else if self.instruction_scratch.contains_key(&self.current_instruction.unwrap()) {
                     let scales = if let ArrayOperation::ScaledDot(operation) = operation {
                         [
@@ -4475,7 +4477,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 GpuOperation::WarpMma => {
                     let output = output.unwrap();
                     let arrays = inputs.iter().map(|input| input.array().clone()).collect::<Vec<_>>();
-                    self.warp_matmul(block, &arrays, None, output)?;
+                    self.warp_matmul(block, &arrays, [1, 0], None, output)?;
                     vec![Lowered::Array(output.clone())]
                 }
                 GpuOperation::Wgmma { accumulate } => {

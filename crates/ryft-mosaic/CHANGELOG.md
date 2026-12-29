@@ -243,6 +243,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   compile directly. Use `ExplicitKernel::exchange` to construct an exchange with counts derived from its references.
 - `LoopWork` and the two-block product schedules now use `VerifiedKernel::producers` to identify additions to loop
   carries. This changes the compiler cache key while preserving the kernel's semantic key.
+- Added support for either contracting axis of each matrix in portable `Mma::Warp` and `Mma::Tmem` products.
+  Single-block `F16` and `BF16` tensor memory products can also compute 64 or 256 output rows.
 
 ### Fixed
 

@@ -378,7 +378,9 @@ pub(super) fn plan_tiles<Extension: GpuExtension>(
 
     for (index, instruction) in region.instructions().iter().enumerate() {
         let id = InstructionId::new(region.id(), index);
-        if !matrix.placement.contains(id) && !matches!(tmem_operation(instruction), Some(TmemOperation::Mma { .. })) {
+        if matrix.placement.requires_packing(id)
+            || !matrix.placement.contains(id) && !matches!(tmem_operation(instruction), Some(TmemOperation::Mma { .. }))
+        {
             continue;
         }
 

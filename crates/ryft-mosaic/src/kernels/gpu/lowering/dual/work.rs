@@ -12,7 +12,9 @@
 
 use std::cell::OnceCell;
 
-use ryft_core::{ArrayIrOperation, ArrayMemberType, ArrayOperation, AtomId, DataType, InstructionId, Typed};
+use ryft_core::{
+    ArrayIrOperation, ArrayMemberType, ArrayOperation, AtomId, DataType, DotOperation, InstructionId, Typed,
+};
 use ryft_kernels::{KernelOperation, KernelProducers, VerifiedKernel};
 
 use crate::kernels::gpu::lowering::memory::{Reduction, plan_reduction, plan_split_product_reduction};
@@ -102,7 +104,10 @@ impl<'a> ProductLoop<'a> {
             );
             match op.operation() {
                 KernelOperation::TileStore(_) if store.is_none() => store = Some(instruction),
-                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_))) => {
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot))) => {
+                    if dot.dimensions() != DotOperation::matmul().dimensions() {
+                        return Err((instruction, "requires ordinary matrix products"));
+                    }
                     products.push(instruction)
                 }
                 KernelOperation::Extension(extension) if split_products => match extension.operation() {

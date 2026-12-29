@@ -820,7 +820,8 @@ impl Launch {
 /// Native matrix instructions selected for kernel products.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Mma {
-    /// Warp matrix multiplication of ordinary `BF16` matrices with default precision and explicit `F32` accumulation.
+    /// Warp matrix multiplication of `BF16` matrices with default precision and explicit `F32` accumulation.
+    /// Either axis of each matrix can contract.
     /// Each warp computes 16 rows and 8 columns at a time. The row count can be 1 through 16 or a larger multiple
     /// of 16. The contraction must be a positive multiple of 16, the column count a positive multiple of 8 and the
     /// block a whole number of warps. For an ordinary portable product, [automatic scheduling](LoopSchedule::Auto)
@@ -831,8 +832,9 @@ pub enum Mma {
     /// Hopper warpgroup matrix multiplication with explicit `F32` accumulation.
     Wgmma,
 
-    /// Tensor memory for ordinary `F16` or `BF16` matrix multiplication with default precision and explicit
-    /// `F32` accumulation. Each block computes 128 rows. The contraction must be a positive multiple of 16 below 16,384
+    /// Tensor memory for `F16` or `BF16` matrix multiplication with default precision and explicit `F32` accumulation.
+    /// Either axis of each matrix can contract. A single block computes 64, 128 or 256 output rows.
+    /// The contraction must be a positive multiple of 16 below 16,384
     /// and the output width a power of two from 32 through 512. Two `BF16` projections can each produce 16 columns if
     /// the compiler can pipeline them with a product that updates a resident sum. The compiler can split a wide output
     /// across products or blocks. This setting also enables [`tmem_scaled_matmul`] with its own packing and rounding

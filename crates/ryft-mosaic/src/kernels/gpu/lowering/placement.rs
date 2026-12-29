@@ -140,7 +140,7 @@ use ryft_mlir::dialects::arith;
 
 use crate::kernels::gpu::lowering::allocations::tmem_operation;
 use crate::kernels::gpu::lowering::epilogue::{Epilogue, Initializer};
-use crate::kernels::gpu::lowering::mma::MAX_DESCRIPTOR_STRIDE;
+use crate::kernels::gpu::lowering::mma::{MAX_DESCRIPTOR_STRIDE, matrix_axes};
 use crate::kernels::gpu::lowering::pipeline::swizzle_columns;
 use crate::kernels::gpu::lowering::scaled::ScaleLayout;
 use crate::kernels::gpu::lowering::tmem::{RowOperation, ScaleCopy, Tmem, Transport};
@@ -161,6 +161,13 @@ use crate::kernels::gpu::{Error, Mma, Options};
 /// the issue width, the location of the left-hand side input and the values that stay resident. [`Lowering::product`]
 /// reads the final choices.
 struct Product {
+    /// Contracting axes in the original matrices. Packing reads them as the columns of the left matrix
+    /// and the rows of the right matrix.
+    axes: [usize; 2],
+
+    /// Logical output rows per block. A tall product reuses the same allocation for each 128-row interval.
+    rows: usize,
+
     /// Element type of the left-hand side input. The right-hand side input has the same type, except that a
     /// split-product schedule `F8E4M3FN` product can read an `F8E5M2` input.
     data_type: DataType,
@@ -191,6 +198,13 @@ struct Product {
     /// Position of the invariant left-hand side input in the loop inputs and its first column in the input allocation,
     /// if the input stays in tensor memory across iterations.
     resident_input: Option<(usize, usize)>,
+}
+
+impl Product {
+    /// A tensor memory store transfers complete vectors of 32 adjacent elements from each of 128 rows.
+    fn can_store_input(&self) -> bool {
+        self.scales.is_none() && self.rows == 128 && self.axes[0] == 1 && self.contraction.is_multiple_of(32)
+    }
 }
 
 /// An exclusive loop carry that occupies the second shared allocation for the whole launch.
@@ -611,6 +625,12 @@ impl Placement {
         self.products.contains_key(&id)
     }
 
+    /// Returns whether this product needs strided packing or a different row layout. The direct matrix
+    /// transfers and specialized pipelines require a 128-row product in ordinary matrix order.
+    pub(super) fn requires_packing(&self, id: InstructionId) -> bool {
+        self.products.get(&id).is_some_and(|product| product.axes != [1, 0] || product.rows != 128)
+    }
+
     /// Returns whether the kernel has any compiler-managed tensor memory product.
     pub(super) fn has_products(&self) -> bool {
         !self.products.is_empty()
@@ -689,7 +709,7 @@ impl Placement {
 
         let product = &self.products[&id];
         if !product.tensor_input {
-            buffers.push(ArrayType::new_static(product.data_type, [128 * product.contraction]));
+            buffers.push(ArrayType::new_static(product.data_type, [product.rows.min(128) * product.contraction]));
         }
 
         if let Some(scales) = product.scales {
@@ -716,8 +736,8 @@ impl Placement {
     ///
     /// The final plan checks that an unscaled `F8E4M3FN` product has a matching split-product or paired schedule and
     /// that a product with 16 output channels belongs to a pair of projections (see [`Plan::unsupported_product`]).
-    /// `rows` is the number of logical rows assigned to the product. Only a split-product schedule also accepts an
-    /// `F8E5M2` right-hand side input.
+    /// `launch_rows` counts 128 rows per participating block. The left input determines the actual output height.
+    /// Only a split-product schedule also accepts an `F8E5M2` right-hand side input.
     ///
     /// # Errors
     ///
@@ -727,10 +747,10 @@ impl Placement {
         id: InstructionId,
         operation: &DotOperation,
         inputs: &[ArrayType; 2],
-        rows: usize,
+        launch_rows: usize,
         split_products: bool,
     ) -> Result<(), Error> {
-        if rows != 128 {
+        if launch_rows != 128 {
             return Err(Error::Unsupported {
                 operation: operation.name(),
                 reason: "ordinary `tcgen05` matrix multiplication requires one block per cluster".to_owned(),
@@ -744,14 +764,16 @@ impl Placement {
             DataType::F8E4M3FN => right == data_type || split_products && right == DataType::F8E5M2,
             _ => false,
         };
-        if operation.dimensions() != DotOperation::matmul().dimensions()
+        let axes = matrix_axes(operation);
+        if axes.is_none()
+            || inputs.iter().any(|input| input.rank() != 2)
             || !operation.precision().is_default()
             || operation.accumulation_type() != Some(DataType::F32)
             || !compatible
         {
             return Err(Error::Unsupported {
                 operation: operation.name(),
-                reason: "`tcgen05` requires ordinary matmul with matching `F16`, `BF16`, or `F8E4M3FN` inputs and \
+                reason: "`tcgen05` requires a matrix product with matching `F16`, `BF16`, or `F8E4M3FN` inputs and \
                          explicit `F32` accumulation. `F8E4M3FN` split products accept an `F8E5M2` right input"
                     .to_owned(),
             });
@@ -759,32 +781,46 @@ impl Placement {
 
         let left = shape(&inputs[0])?;
         let right = shape(&inputs[1])?;
+        let axes = axes.unwrap();
+        let rows = left[1 - axes[0]];
+        let contraction = left[axes[0]];
+        let channels = right[1 - axes[1]];
         let step = 32 / (data_type.bit_width() / 8);
-        if !matches!(left.as_slice(), [128, _])
-            || right.len() != 2
-            || left[1] == 0
-            || left[1] > MAX_DESCRIPTOR_STRIDE
-            || !left[1].is_multiple_of(step)
-            || !(16..=512).contains(&right[1])
-            || !right[1].is_power_of_two()
+        if !matches!(rows, 64 | 128 | 256)
+            || contraction == 0
+            || contraction > MAX_DESCRIPTOR_STRIDE
+            || !contraction.is_multiple_of(step)
+            || !(16..=512).contains(&channels)
+            || !channels.is_power_of_two()
         {
             return Err(Error::Unsupported {
                 operation: operation.name(),
                 reason: format!(
-                    "`tcgen05` requires `M = 128`, positive `K` divisible by {step} below 16384, and `N` a power of \
-                     two in [32, 512] or 16 in a pair of `BF16` projections",
+                    "`tcgen05` requires `M` in [64, 128, 256], positive `K` divisible by {step} below 16384, and `N` \
+                     a power of two in [32, 512] or 16 in a pair of `BF16` projections",
                 ),
+            });
+        }
+
+        if (rows != 128 || axes != [1, 0]) && (data_type == DataType::F8E4M3FN || channels == 16 || split_products) {
+            return Err(Error::Unsupported {
+                operation: operation.name(),
+                reason: "transposed inputs or a result with 64 or 256 rows require an ordinary single-block \
+                         `F16` or `BF16` product with at least 32 output columns"
+                    .to_owned(),
             });
         }
 
         self.products.insert(
             id,
             Product {
+                axes,
+                rows,
                 data_type,
-                contraction: left[1],
+                contraction,
                 scales: None,
-                channels: right[1],
-                width: right[1].min(256),
+                channels,
+                width: channels.min(256),
                 tensor_input: false,
                 accumulator: None,
                 resident_sum: None,
@@ -826,6 +862,8 @@ impl Placement {
         self.products.insert(
             id,
             Product {
+                axes: [1, 0],
+                rows: 128,
                 data_type: inputs[0].data_type(),
                 contraction: left[1],
                 scales: Some(Scales { rows, blocks, invariant: [None; 2], first_column: 0, packed: None }),
@@ -937,7 +975,7 @@ impl Placement {
         let input_width = |remaining| {
             self.products
                 .values()
-                .filter(|product| product.scales.is_none() && product.contraction.is_multiple_of(32))
+                .filter(|product| product.can_store_input())
                 .map(|product| (product.contraction / 2).next_power_of_two().max(minimum))
                 .filter(|&width| width <= remaining)
                 .max()
@@ -1056,7 +1094,7 @@ impl Placement {
         let direct = self.direct_sum();
         for (index, pair) in region.instructions().windows(2).enumerate() {
             let id = InstructionId::new(region.id(), index);
-            if direct == Some(id) {
+            if direct == Some(id) || self.requires_packing(id) {
                 continue;
             }
             let Some(product) = self.products.get_mut(&id) else { continue };
@@ -1227,7 +1265,7 @@ impl Placement {
                 let columns = (start + product.contraction / 2).next_power_of_two().max(self.columns[1]);
                 if self.columns[0] + columns <= available {
                     for &(other, input) in &products {
-                        if input == left {
+                        if input == left && self.products[&other].tensor_input {
                             self.products.get_mut(&other).unwrap().resident_input = Some((position, start));
                         }
                     }
@@ -1321,8 +1359,7 @@ impl Placement {
             if Some(id) != direct {
                 product.width = product.width.min(result);
             }
-            product.tensor_input =
-                product.scales.is_none() && product.contraction.is_multiple_of(32) && product.contraction / 2 <= input;
+            product.tensor_input = product.can_store_input() && product.contraction / 2 <= input;
         }
     }
 }
@@ -1368,6 +1405,9 @@ impl MatrixPlan {
             .map(|index| InstructionId::new(body.id(), index))
             .filter(|&id| self.placement.contains(id))
             .collect::<Vec<_>>();
+        if products.iter().any(|&id| self.placement.requires_packing(id)) {
+            return None;
+        }
         let first = *products.first()?;
         let projection = &self.placement.products[&first];
         let scaled = projection.scales.is_some();
@@ -1809,6 +1849,10 @@ impl Plan {
         let count = product.channels / channels;
         let mut description = format!("{instruction}, left in {left} memory, {count} × {channels} output channels");
 
+        if product.rows != 128 {
+            description.push_str(&format!(", {} × {} rows", product.rows.div_ceil(128), product.rows.min(128)));
+        }
+
         if let Some(sum) = self.matrix.placement.scaled_sum().filter(|sum| sum.product == id) {
             description.push_str(", resident sum");
             if sum.factors.is_some() {
@@ -1858,7 +1902,10 @@ impl Plan {
         for (index, (id, buffers)) in self.instruction_scratch.iter().enumerate() {
             let Some(product) = products.get(id) else { continue };
             let width = if self.matrix.tiles.contains_key(id) { 0 } else { product.width };
-            let layout = (product.data_type, product.contraction, product.tensor_input, width);
+            // A narrower accumulator can move a compatible input into tensor memory. Share only when
+            // both products would still need the same packing buffers after that change.
+            let layout =
+                (product.data_type, product.rows.min(128), product.contraction, product.can_store_input(), width);
             let owner = *owners.entry(layout).or_insert(index);
             if index != owner {
                 self.matrix.transports.insert(*id, self.instruction_scratch[owner].0);
@@ -2487,6 +2534,51 @@ impl<'c, 't> Lowering<'c, 't> {
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         matrix: &MatrixPlan,
+        [mut left, mut right]: [Reference<'c, 't>; 2],
+        scales: Option<[Reference<'c, 't>; 2]>,
+        output: ProductOutput<'_, 'c, 't>,
+        mut independent: Option<IndependentArray<'_, 'c, 't>>,
+    ) -> Result<Lowered<'c, 't>, Error> {
+        let product = &matrix.placement.products[&self.current_instruction.unwrap()];
+
+        // The packing loops already honor strides. Present each input in matrix order so they read the
+        // contracting axis without allocating a transposed copy.
+        for (input, transpose) in [(&mut left, product.axes[0] == 0), (&mut right, product.axes[1] == 1)] {
+            if transpose {
+                input.shape.swap(0, 1);
+                input.strides.swap(0, 1);
+                input.valid_extents.swap(0, 1);
+            }
+        }
+
+        if product.rows <= 128 {
+            return self.product_rows(block, matrix, [left, right], scales, output, independent);
+        }
+
+        // Each group reuses the same tensor memory and completion barrier after the preceding load.
+        let ProductOutput::Array(array, operations) = output else { unreachable!() };
+        debug_assert!(operations.is_empty() && scales.is_none());
+        for row in (0..product.rows).step_by(128) {
+            // Keep the full static slices for synchronization. Both issues read the same snapshot and
+            // together write all rows of the destination.
+            let mut rows = left.clone();
+            let mut result = array.clone();
+            for window in [&mut rows, &mut result] {
+                let shift = self.index(block, row * window.strides[0])?;
+                window.offset = append(block, arith::addi(window.offset, shift, self.location)?)?;
+                window.shape[0] = 128;
+            }
+            let destination = ProductOutput::Array(result, Vec::new());
+            self.product_rows(block, matrix, [rows, right.clone()], None, destination, independent.take())?;
+        }
+        Ok(Lowered::Array(array.buffer))
+    }
+
+    /// Computes one group of rows, splitting the output columns across issues when necessary.
+    fn product_rows(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        matrix: &MatrixPlan,
         [left, right]: [Reference<'c, 't>; 2],
         scales: Option<[Reference<'c, 't>; 2]>,
         output: ProductOutput<'_, 'c, 't>,
@@ -2554,6 +2646,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let allocation = self.products.slots[usize::from(direct)].as_ref().unwrap();
             let column = if direct { start } else { product.resident_sum.map_or(0, |(_, first)| first + start) };
             let destination = self.tmem_slice(block, allocation, column, product.width)?;
+            let destination = if product.rows == 64 { destination.with_half_rows() } else { destination };
             if product.accumulator.is_some() && product.resident_sum.is_none() {
                 self.tmem_store(block, &interval.as_ref().unwrap().0, &destination)?;
             }
@@ -2873,6 +2966,31 @@ mod tests {
             Ok(())
         })
         .unwrap()
+    }
+
+    #[test]
+    fn test_placement_add_transposed_input() {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn product(
+            #[input(data_type = F32, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [256, 64])] output: &mut Array,
+        ) {
+            output.store((left.load() as bf16).dot::<f32>(right.load(), contracting = ([0], [0])));
+        }
+
+        // The conversion materializes a shared input. The two issues read adjacent columns of that snapshot
+        // and write adjacent groups of rows in the output.
+        let left = ArrayType::new_static(DataType::F32, [32, 256]);
+        let right = ArrayType::new_static(DataType::BF16, [32, 64]);
+        let definition = product::definition(&left, &right).unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+        let [_, _] = named_operations(&module, "nvvm.tcgen05.commit");
+        assert_serializes(&module);
     }
 
     #[test]

@@ -321,7 +321,7 @@ impl Operation for GpuOperation {
                     return Err(TypeError::invalid("`mosaic_gpu.warp_mma` requires three array inputs"));
                 };
 
-                if !supports_warp_mma(left, right, false) {
+                if !supports_warp_mma(left, right, [1, 0], false) {
                     return Err(TypeError::invalid(
                         "`mosaic_gpu.warp_mma` requires `bf16` matrices [M, K] and [K, N] with positive M, N and K \
                          divisible by 16, 8 and 16 respectively",
@@ -846,11 +846,26 @@ impl AtomicOperation {
 }
 
 /// Checks the matrices of an `mma.sync` product. Only portable dots can fill a short fragment by repeating rows.
-pub(super) fn supports_warp_mma(left: &ArrayType, right: &ArrayType, allow_short_rows: bool) -> bool {
-    let ([m, k], [width, n]) = (left.shape().dimensions(), right.shape().dimensions()) else { return false };
-    left.data_type() == DataType::BF16
-        && right.data_type() == DataType::BF16
-        && k == width
+pub(super) fn supports_warp_mma(
+    left: &ArrayType,
+    right: &ArrayType,
+    [left_axis, right_axis]: [usize; 2],
+    allow_short_rows: bool,
+) -> bool {
+    if left.data_type() != DataType::BF16
+        || right.data_type() != DataType::BF16
+        || left.rank() != 2
+        || right.rank() != 2
+    {
+        return false;
+    }
+
+    let left = left.shape().dimensions();
+    let right = right.shape().dimensions();
+    let m = &left[1 - left_axis];
+    let n = &right[1 - right_axis];
+    let k = &left[left_axis];
+    k == &right[right_axis]
         && m.value().is_some_and(|m| m > 0 && (m.is_multiple_of(16) || allow_short_rows && m < 16))
         && n.value().is_some_and(|n| n > 0 && n.is_multiple_of(8))
         && k.value().is_some_and(|k| k > 0 && k.is_multiple_of(16))
