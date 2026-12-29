@@ -500,10 +500,7 @@ impl ResponseWriter {
         }
 
         if let Some(collector) = &mut self.collector {
-            if matches!(collector.message, Ok(None)) {
-                collector.message = collector.builder.push_text(text).map(|()| None);
-                collector.builder.position += 1;
-            }
+            collector.push_text(text);
         } else {
             self.emit(ResponseDelta::Text(text.to_string()), bytes);
         }
@@ -543,11 +540,7 @@ impl ResponseWriter {
         }
 
         if let Some(collector) = &mut self.collector {
-            let range =
-                self.part_start.saturating_sub(self.continued_length)..end.saturating_sub(self.continued_length);
-            if !range.is_empty() {
-                collector.regions.push((range, Region::Part { message: 0, part: self.parts }));
-            }
+            collector.end_part(self.parts, self.part_start..end, self.continued_length);
         }
 
         self.parts += 1;
@@ -641,17 +634,7 @@ impl ResponseWriter {
         }
 
         if let Some(collector) = &mut self.collector {
-            // The format can still fail later in the chunk. Preserve its diagnostic in preference to any incomplete
-            // value the collector may have seen while processing that chunk.
-            if matches!(collector.message, Ok(None)) {
-                collector.message = match delta {
-                    ResponseDelta::ToolCall(delta) => {
-                        collector.builder.push_tool_call(Cow::Owned(delta)).map(|()| None)
-                    }
-                    _ => collector.builder.push(&delta),
-                };
-                collector.builder.position += 1;
-            }
+            collector.push(delta);
         } else {
             self.deltas.push(delta);
         }
@@ -887,11 +870,7 @@ impl<'o> ResponseParser<'o> {
     /// Returns [`RendererError::MalformedResponse`] for malformed output, tokens after a stop token, or a response
     /// that ends where the format requires more input, and [`RendererError::Tokenizer`] if decoding fails.
     pub fn parse(mut self, tokens: &[TokenId]) -> Result<(Message, Annotations<Tokens, Region>), RendererError> {
-        self.writer.collector = Some(Box::new(ResponseCollector {
-            builder: self.message_builder()?,
-            message: Ok(None),
-            regions: Vec::new(),
-        }));
+        self.writer.collector = Some(Box::new(ResponseCollector::new(self.message_builder()?)));
         self.prefix = Vec::new();
         self.continuation = None;
 
@@ -907,14 +886,7 @@ impl<'o> ResponseParser<'o> {
             }
         }
 
-        let collector = self.writer.collector.unwrap();
-        let message = collector
-            .message?
-            .ok_or_else(|| RendererError::MalformedResponse { message: "missing response end".to_string() })?;
-
-        let regions = Annotations::new(tokens.len(), collector.regions)
-            .map_err(|_| RendererError::MalformedResponse { message: "invalid response region".to_string() })?;
-        Ok((message, regions))
+        self.writer.collector.unwrap().finish(tokens.len())
     }
 
     /// Starts tracking only if the parser has processed at most the prompt continuation.
@@ -1658,6 +1630,54 @@ struct ResponseCollector {
     regions: Vec<(Range<usize>, Region)>,
 }
 
+impl ResponseCollector {
+    /// Starts with a builder that has already processed any prompt continuation.
+    fn new(builder: MessageBuilder) -> Self {
+        Self { builder, message: Ok(None), regions: Vec::new() }
+    }
+
+    /// Appends decoded text directly to the open part without allocating a text delta.
+    fn push_text(&mut self, text: &str) {
+        self.collect(|builder| builder.push_text(text).map(|()| None));
+    }
+
+    /// Transfers owned tool names and argument keys to the builder.
+    fn push(&mut self, delta: ResponseDelta) {
+        match delta {
+            ResponseDelta::ToolCall(delta) => {
+                self.collect(|builder| builder.push_tool_call(Cow::Owned(delta)).map(|()| None));
+            }
+            _ => self.collect(|builder| builder.push(&delta)),
+        }
+    }
+
+    /// Records only the sampled portion of the part. Its index still counts parts completed in the prompt.
+    fn end_part(&mut self, part: usize, range: Range<usize>, continued_length: usize) {
+        let range = range.start.saturating_sub(continued_length)..range.end.saturating_sub(continued_length);
+        if !range.is_empty() {
+            self.regions.push((range, Region::Part { message: 0, part }));
+        }
+    }
+
+    /// Returns the message and its regions over the `length` sampled tokens after the format has finished.
+    fn finish(self, length: usize) -> Result<(Message, Annotations<Tokens, Region>), RendererError> {
+        let message = self
+            .message?
+            .ok_or_else(|| RendererError::MalformedResponse { message: "missing response end".to_string() })?;
+        let regions = Annotations::new(length, self.regions)
+            .map_err(|_| RendererError::MalformedResponse { message: "invalid response region".to_string() })?;
+        Ok((message, regions))
+    }
+
+    /// Retains the first message or error. Let the format finish so its diagnostic takes precedence if it fails.
+    fn collect(&mut self, push: impl FnOnce(&mut MessageBuilder) -> Result<Option<Message>, RendererError>) {
+        if matches!(self.message, Ok(None)) {
+            self.message = push(&mut self.builder);
+            self.builder.position += 1;
+        }
+    }
+}
+
 /// The open part retains only the text or call being assembled.
 #[derive(Clone, Debug)]
 enum Part {
@@ -2226,21 +2246,19 @@ mod tests {
         writer.end_part(0);
         assert!(writer.deltas.is_empty());
 
-        writer.collector = Some(Box::new(ResponseCollector {
-            builder: MessageBuilder::new(),
-            message: Ok(None),
-            regions: Vec::new(),
-        }));
+        writer.collector = Some(Box::new(ResponseCollector::new(MessageBuilder::new())));
         writer.start_part(ResponsePartKind::Commentary, 0);
         writer.end_part(0);
         assert_eq!(writer.open_part(), None);
         assert!(writer.deltas.is_empty());
-        assert_eq!(writer.collector.as_ref().unwrap().builder.parts(), &[MessagePart::Commentary(String::new())]);
 
         // A part without tokens has no region but still counts toward the index of the next part.
         writer.start_part(ResponsePartKind::Reasoning, 0);
         writer.end_part(2);
-        assert_eq!(writer.collector.unwrap().regions, [(0..2, Region::Part { message: 0, part: 1 })]);
+        writer.end_response();
+        let (message, regions) = writer.collector.unwrap().finish(2).unwrap();
+        assert_eq!(message, Message::new(Role::Assistant).with_commentary("").with_reasoning(""));
+        assert_eq!(regions.entries(), &[(0..2, Region::Part { message: 0, part: 1 })]);
     }
 
     #[test]
@@ -2653,6 +2671,56 @@ mod tests {
             parser(&tokenizer).parse(&tokens(&tokenizer, "[THINK]A")),
             Err(RendererError::MalformedResponse { message })
                 if message == "the reasoning at position 0 ends without `[/THINK]`",
+        ));
+    }
+
+    #[test]
+    fn test_response_parser_parse_error_precedence() {
+        /// Emits a call without a name and optionally rejects the response when the input ends.
+        struct UnnamedCall {
+            /// Whether the format also fails after the builder rejects the call.
+            reject: bool,
+        }
+
+        impl ResponseFormat for UnnamedCall {
+            fn markers(&self) -> &[&str] {
+                &[]
+            }
+
+            fn process(
+                &mut self,
+                _: ResponsePiece<'_>,
+                range: Range<usize>,
+                writer: &mut ResponseWriter,
+            ) -> Result<(), RendererError> {
+                writer.start_part(ResponsePartKind::Text, range.start);
+                writer.push_text("A");
+                writer.end_part(range.end);
+                writer.start_part(ResponsePartKind::ToolCall, range.end);
+                writer.end_part(range.end);
+                Ok(())
+            }
+
+            fn finish(&mut self, _: usize, _: &mut ResponseWriter) -> Result<(), RendererError> {
+                if self.reject {
+                    return Err(RendererError::MalformedResponse { message: "missing tool name".to_string() });
+                }
+                Ok(())
+            }
+        }
+
+        let tokenizer = tokenizer();
+        let response = tokens(&tokenizer, "A");
+        let parser = ResponseParser::new(&tokenizer, UnnamedCall { reject: false }, &[]).unwrap();
+        assert!(matches!(
+            parser.parse(&response),
+            Err(RendererError::MalformedResponse { message }) if message == "invalid response delta at position 4",
+        ));
+
+        let parser = ResponseParser::new(&tokenizer, UnnamedCall { reject: true }, &[]).unwrap();
+        assert!(matches!(
+            parser.parse(&response),
+            Err(RendererError::MalformedResponse { message }) if message == "missing tool name",
         ));
     }
 
