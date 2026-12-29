@@ -1,5 +1,3 @@
-//! [`Inkling2Renderer`] implements [`Renderer`] for Inkling 2 with a limit of [`MAXIMUM_SEQUENCE_LENGTH`] tokens.
-
 use std::collections::HashMap;
 use std::ops::Range;
 use std::slice::from_ref;
@@ -17,24 +15,18 @@ use crate::renderers::responses::{
 use crate::renderers::{Renderer, RendererError, impl_render_methods, require_special_token};
 use crate::{TokenId, Tokenizer};
 
-use self::Inkling2ResponseState::{Call, Header, Payload};
-
-// TODO(eaplatanios): Review this module.
-
 /// Maximum number of tokens that an Inkling 2 conversation can contain.
 pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
 
 /// [`Renderer`] for the [Inkling 2 chat template].
 ///
-/// [Inkling 2 chat template]: https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/main/chat_template.jinja
-///
 /// # Format
 ///
 /// A rendered conversation is a sequence of blocks. Each block consists of a role token (e.g., `<|message_user|>`),
-/// optional author name text, a content token (e.g., `<|content_text|>`), payload text, and `<|end_message|>`. Author
-/// names and payloads are encoded separately with
+/// optional author name text, a content token (e.g., `<|content_text|>`), payload text, and `<|end_message|>`.
+/// Author names and payloads are encoded separately with
 /// [`SpecialTokenEncoding::Literal`](crate::SpecialTokenEncoding::Literal), so text that spells a special token cannot
-/// inject that token. A conversation is rendered as follows.
+/// inject that token. A conversation is rendered as follows:
 ///
 ///   - If the conversation declares tools, it starts with the block `<|message_system|>tool_declare<|content_xml|>`
 ///     whose payload is the JSON array of the tool specifications (i.e., objects with the keys `description`, `name`,
@@ -88,8 +80,8 @@ pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
 /// conversation. If sampling ended before the stop token, neither a prompt nor another sampled response can follow
 /// directly. Before a later authored message, the renderer supplies the missing stop token as context, preceded by
 /// `<|end_message|>` if sampling ended inside a block. To continue sampling instead, mark the message as
-/// [incomplete](Message::with_is_complete). The tool calls that [`Renderer::parse`] returns have no identifiers, so
-/// give each tool result after sampled tokens a non-empty [name](ToolResult::with_name).
+/// [incomplete](Message::with_is_complete). The tool calls that [`Renderer::parse`] returns have no identifiers,
+/// so give each tool result after sampled tokens a non-empty [name](ToolResult::with_name).
 ///
 /// # Parsing
 ///
@@ -99,6 +91,8 @@ pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
 /// becomes one part of the message, in order. `<|content_thinking|>` blocks become reasoning, `<|content_text|>`,
 /// `<|content_tool_error|>`, and `<|content_invoke_tool_text|>` blocks become text, and `<|content_invoke_tool_json|>`
 /// blocks become tool calls. The parser ignores author names. See [`Inkling2ResponseFormat`] for the tool call format.
+///
+/// [Inkling 2 chat template]: https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/main/chat_template.jinja
 #[derive(Clone, Debug)]
 pub struct Inkling2Renderer<T: Tokenizer> {
     /// Tokenizer of the model.
@@ -129,7 +123,6 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
             content_model_end_sampling: require_special_token(&tokenizer, "<|content_model_end_sampling|>")?,
             image_placeholder: require_special_token(&tokenizer, "<|unused_200054|>")?,
         };
-
         Ok(Self { tokenizer, special_tokens })
     }
 
@@ -149,7 +142,9 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
     ) -> Result<(), RendererError> {
         let special_tokens = &self.special_tokens;
         let effort = format_thinking_effort(conversation.reasoning_effort())?;
+
         conversation.validate()?;
+
         let messages = conversation.messages();
 
         if !conversation.tools().is_empty() {
@@ -162,10 +157,12 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
                 if tool_index > 0 {
                     rendering.push_text(",", None);
                 }
+
                 rendering.begin_region(Region::ToolDeclaration { tool: tool_index });
                 rendering.push_text(&format_tool(tool)?, None);
                 rendering.end_region();
             }
+
             rendering.push_text("]", None);
             rendering.push_tokens(&[special_tokens.end_message])?;
         }
@@ -179,6 +176,7 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
                     message: "the Inkling 2 format has no developer messages".to_string(),
                 });
             }
+
             if !effort_rendered && message.role() != Role::System {
                 self.render_effort(rendering, &effort)?;
                 effort_rendered = true;
@@ -190,13 +188,14 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
                 return Err(RendererError::InvalidConversation {
                     message: format!(
                         "the response in the `assistant` message at index {index} follows sampled tokens that do not \
-                        end with a stop token",
+                         end with a stop token",
                     ),
                 });
             }
 
             rendering.begin_turn();
             rendering.add_message(index);
+
             match message.response_tokens() {
                 Some(response_tokens) => {
                     // A response that sampling left unfinished gets its end as context before a later message.
@@ -215,6 +214,7 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
                 }
                 None => self.render_message(rendering, message, index, &tool_authors)?,
             }
+
             rendering.end_turn();
         }
 
@@ -261,8 +261,8 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
         rendering.push_tokens(&[content_token])
     }
 
-    /// Appends the blocks of `message`, whose index is `index`, using `tool_authors` to resolve unnamed tool results by
-    /// call identifier.
+    /// Appends the blocks of `message`, whose index is `index`, using `tool_authors` to resolve unnamed tool results
+    /// by call identifier.
     fn render_message(
         &self,
         rendering: &mut RenderedConversationBuilder<'_, T>,
@@ -293,6 +293,7 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
             }
 
             rendering.begin_region(Region::Part { message: index, part: part_index });
+
             match part {
                 MessagePart::Content(content) => self.render_content(rendering, role, &author, content, index)?,
                 MessagePart::Commentary(_) => {
@@ -315,12 +316,14 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
             if !is_open && !matches!(part, MessagePart::ToolResult(_)) {
                 rendering.push_tokens(&[special_tokens.end_message])?;
             }
+
             rendering.end_region();
         }
 
         if role == Role::Assistant && message.is_complete() {
             rendering.push_tokens(&[special_tokens.content_model_end_sampling])?;
         }
+
         rendering.set_supervised(false)
     }
 
@@ -390,7 +393,8 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
         if !name.is_empty() && name != tool_call.name() {
             return Err(RendererError::InvalidConversation {
                 message: format!(
-                    "assistant name `{name}` does not match the function name `{}` of its tool call",
+                    "assistant name `{}` does not match the function name `{}` of its tool call",
+                    name,
                     tool_call.name(),
                 ),
             });
@@ -410,11 +414,13 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
         let author = rendering.encode_fragment()?;
         let content_token = special_tokens.content_invoke_tool_json;
         self.render_header(rendering, special_tokens.message_model, &author, content_token)?;
+
         rendering.push_text(r#"{"name":"#, None);
         rendering.push_text(&quoted_name, Some(index));
         rendering.push_text(r#","args":"#, None);
         rendering.push_text(&payload, Some(index));
         rendering.push_text("}", None);
+
         Ok(())
     }
 
@@ -429,6 +435,7 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
     ) -> Result<(), RendererError> {
         let name = result.name().unwrap_or_default();
         rendering.push_text(name, Some(index));
+
         if name.is_empty() {
             let calls = result.call_id().and_then(|id| tool_authors.get(id));
             for &(name, source) in calls.into_iter().flatten() {
@@ -441,6 +448,7 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
             self.render_content(rendering, Role::Tool, &author, content, index)?;
             rendering.push_tokens(&[self.special_tokens.end_message])?;
         }
+
         Ok(())
     }
 }
@@ -480,16 +488,16 @@ pub struct Inkling2ResponseFormat {
 impl Default for Inkling2ResponseFormat {
     #[inline]
     fn default() -> Self {
-        Self { state: Header(None) }
+        Self { state: Inkling2ResponseState::Header(None) }
     }
 }
 
 impl ResponseFormat for Inkling2ResponseFormat {
     #[inline]
     fn markers(&self) -> &[&str] {
-        // While reading a JSON string, emit marker prefixes as ordinary text. After each quote the reader
-        // determines whether the string ended and the block delimiters apply again.
-        if let Call(call) = &self.state
+        // While reading a JSON string, emit marker prefixes as ordinary text. After each quote the reader determines
+        // whether the string ended and the block delimiters apply again.
+        if let Inkling2ResponseState::Call(call) = &self.state
             && call.in_text_string()
         {
             return &["\""];
@@ -513,15 +521,18 @@ impl ResponseFormat for Inkling2ResponseFormat {
         writer: &mut ResponseWriter,
     ) -> Result<(), RendererError> {
         match (&mut self.state, piece) {
-            (Call(call), Marker("\"")) if call.in_text_string() => call.push("\"", writer),
+            (Inkling2ResponseState::Call(call), Marker("\"")) if call.in_text_string() => call.push("\"", writer),
             (_, Marker("<|content_model_end_sampling|>")) => {
                 self.finish(range.start, writer)?;
                 writer.end_response();
             }
-            (Header(None), Marker("<|message_model|>")) => self.state = Header(Some(range.start)),
-            // A parsed message has no author name.
-            (Header(Some(_)), Text(_)) => {}
-            (Header(start), piece) => {
+            (Inkling2ResponseState::Header(None), Marker("<|message_model|>")) => {
+                self.state = Inkling2ResponseState::Header(Some(range.start));
+            }
+            (Inkling2ResponseState::Header(Some(_)), Text(_)) => {
+                // A parsed message has no author name.
+            }
+            (Inkling2ResponseState::Header(start), piece) => {
                 let kind = match piece {
                     Marker("<|content_thinking|>") => ResponsePartKind::Reasoning,
                     Marker("<|content_text|>" | "<|content_tool_error|>" | "<|content_invoke_tool_text|>") => {
@@ -534,44 +545,52 @@ impl ResponseFormat for Inkling2ResponseFormat {
                         });
                     }
                 };
+
                 writer.start_part(kind, start.unwrap_or(range.start));
+
                 self.state = if kind == ResponsePartKind::ToolCall {
-                    Call(Box::new(Inkling2ToolCall::new(writer.bytes().end, writer.is_text_input())))
+                    Inkling2ResponseState::Call(Box::new(Inkling2ToolCall::new(
+                        writer.bytes().end,
+                        writer.is_text_input(),
+                    )))
                 } else {
-                    Payload
+                    Inkling2ResponseState::Payload
                 };
             }
-            (Payload, Text(text)) => writer.push_text(text),
-            (Call(call), Text(text)) => call.push(text, writer),
-            (state @ (Payload | Call(_)), Marker("<|end_message|>")) => {
-                if let Call(call) = state {
+            (Inkling2ResponseState::Payload, Text(text)) => writer.push_text(text),
+            (Inkling2ResponseState::Call(call), Text(text)) => call.push(text, writer),
+            (state @ (Inkling2ResponseState::Payload | Inkling2ResponseState::Call(_)), Marker("<|end_message|>")) => {
+                if let Inkling2ResponseState::Call(call) = state {
                     call.finish(writer)?;
                 }
+
                 writer.end_part(range.end);
-                self.state = Header(None);
+
+                self.state = Inkling2ResponseState::Header(None);
             }
-            (Payload | Call(_), Marker(_)) => {
+            (Inkling2ResponseState::Payload | Inkling2ResponseState::Call(_), Marker(_)) => {
                 return Err(RendererError::MalformedResponse {
                     message: format!("unexpected control token at position {}", range.start),
                 });
             }
         }
+
         Ok(())
     }
 
     fn finish(&mut self, _position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
         match &mut self.state {
-            Header(None) => Ok(()),
-            Header(Some(start)) => Err(RendererError::MalformedResponse {
+            Inkling2ResponseState::Header(None) => Ok(()),
+            Inkling2ResponseState::Header(Some(start)) => Err(RendererError::MalformedResponse {
                 message: format!("the block at position {start} ends before its content token"),
             }),
-            Call(call) if writer.is_interrupted() => {
+            Inkling2ResponseState::Call(call) if writer.is_interrupted() => {
                 if let Some((name, bytes)) = call.envelope.name.take() {
                     writer.interrupt_tool_call(name, bytes);
                 }
                 Ok(())
             }
-            Payload | Call(_) => {
+            Inkling2ResponseState::Payload | Inkling2ResponseState::Call(_) => {
                 let start = writer.part_start();
                 Err(RendererError::MalformedResponse {
                     message: format!("the block at position {start} ends without `<|end_message|>`"),
@@ -692,8 +711,10 @@ impl Inkling2ToolCall {
                 ),
             });
         };
+
         writer.push_tool_call_from(ToolCallDelta::Name(name), bytes);
         writer.annotate_arguments(arguments, ArgumentSyntax::Json);
+
         Ok(())
     }
 }
@@ -764,6 +785,7 @@ impl Inkling2Envelope {
             }
             _ => {}
         }
+
         if opening {
             self.depth += 1;
         }
@@ -792,6 +814,7 @@ fn tool_authors(messages: &[Message]) -> HashMap<&str, Vec<(&str, usize)>> {
             }
         }
     }
+
     authors
 }
 
@@ -803,6 +826,7 @@ fn format_tool(tool: &Tool) -> Result<String, JsonError> {
     json.push_str(r#","name":"#);
     write_string(tool.name(), &mut json);
     json.push_str(r#","parameters":"#);
+
     if tool.parameters().is_truthy() {
         tool.parameters().write_json(JsonFormat::SortedCompact, &mut json)?;
     } else {
