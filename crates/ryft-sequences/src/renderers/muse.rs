@@ -18,8 +18,6 @@ use crate::renderers::responses::{
 use crate::renderers::{Renderer, RendererError, impl_render_methods, require_special_token};
 use crate::{TokenId, Tokenizer};
 
-// TODO(eaplatanios): Review this module.
-
 /// Chat template of a Muse checkpoint.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MuseTemplate {
@@ -29,8 +27,7 @@ pub enum MuseTemplate {
 
 impl MuseTemplate {
     /// Returns the maximum context length of the template in tokens.
-    #[inline]
-    pub fn maximum_sequence_length(self) -> usize {
+    pub const fn maximum_sequence_length(self) -> usize {
         match self {
             Self::Glimmer1_5 => 1_048_576,
         }
@@ -85,12 +82,12 @@ const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
 ///
 /// # Format
 ///
-/// A conversation starts with `<|begin_of_text|>` and consists of blocks `<|start|>{header}<|message|>{body}{end}`. The
-/// end token is `<|eot|>` at the end of a turn or `<|eom|>` when the assistant continues. The template escapes each
+/// A conversation starts with `<|begin_of_text|>` and consists of blocks `<|start|>{header}<|message|>{body}{end}`.
+/// The end token is `<|eot|>` at the end of a turn or `<|eom|>` when the assistant continues. The template escapes each
 /// part before joining them. It writes `<|` as `< |`, `<image>` as `< image>`, and `<video>` as `< video>`. A sequence
 /// split across parts stays intact. Headers also replace line breaks with spaces. The renderer encodes headers and
-/// bodies with [`SpecialTokenEncoding::Literal`](crate::SpecialTokenEncoding::Literal) so text cannot
-/// produce control tokens.
+/// bodies with [`SpecialTokenEncoding::Literal`](crate::SpecialTokenEncoding::Literal) so text cannot produce control
+/// tokens.
 ///
 ///   - The first block has the header `system`. Blank lines separate its paragraphs. It starts with `You are an open
 ///     source large language model trained by Meta Superintelligence Labs` and `Knowledge cutoff: 2026-02-28.`. If
@@ -98,8 +95,8 @@ const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
 ///     leading system or developer message follows with `reasoning effort` renamed to `reasoning strength` in four
 ///     capitalizations. The block then gives the tool definitions if present, `Reasoning strength: {strength}.` unless
 ///     the leading message states a strength, and the valid recipients.
-///   - The named efforts `low`, `medium`, `high`, and `xhigh` select `8`, `32`, `256`, and `512`, respectively. A
-///     missing or empty name selects `512`. The renderer requires named efforts, even though the template treats
+///   - The named efforts `low`, `medium`, `high`, and `xhigh` select `8`, `32`, `256`, and `512`, respectively.
+///     A missing or empty name selects `512`. The renderer requires named efforts, even though the template treats
 ///     numeric zero as a missing effort. To set a custom strength, state it in the leading instructions.
 ///   - The tool definitions contain one JSON object per tool with its name, description, and parameter schema, spelled
 ///     like Python's `json.dumps` with its default separators `, ` and `: `. A parameter schema without the key
@@ -109,12 +106,12 @@ const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
 ///   - A [`ToolNamespace`] contributes one metadata entry and qualifies the names of its functions with the namespace
 ///     name and a period. Use the full name (e.g., `travel.weather`) in calls and results. The valid recipients include
 ///     one wildcard per namespace and the first standalone function as an example.
-///   - Deferred functions omit their parameter schemas. In a deferred namespace the default template only lists a
-///     function if it explicitly opts out of deferral and at least one other member does not. Use
+///   - Deferred functions omit their parameter schemas. In a deferred namespace the default template only
+///     lists a function if it explicitly opts out of deferral and at least one other member does not. Use
 ///     [`Self::with_deferred_tool_names_only`] to also list the deferred members without their descriptions.
 ///   - Later system, developer and user messages have their role as the header of their block. A tool result is a
-///     block with the header `tool {name}` and the body `<tool_output name="{name}">\n{content}\n</tool_output>`, in
-///     which the name is escaped like an XML attribute. If the name is absent or empty, the renderer looks up the
+///     block with the header `tool {name}` and the body `<tool_output name="{name}">\n{content}\n</tool_output>`,
+///     in which the name is escaped like an XML attribute. If the name is absent or empty, the renderer looks up the
 ///     function name of the last call in the conversation with the same identifier, falling back to the identifier
 ///     itself. The renderer ignores the names of messages.
 ///   - Each image part is `<|image_start|>`, `token_count` `<|patch|>` placeholder tokens, and `<|image_end|>`, which
@@ -142,7 +139,7 @@ const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
 /// The parts of an assistant message can have any order. The recipient of a block depends on its part, and the end
 /// token tells whether the assistant continues:
 ///
-/// | Part of the message          | Recipient     | End token                  |
+/// | Part of the Message          | Recipient     | End Token                  |
 /// | ---------------------------- | ------------- | -------------------------- |
 /// | Reasoning                    | `self`        | `<\|eom\|>`                |
 /// | Commentary                   | `commentary`  | `<\|eom\|>`                |
@@ -157,8 +154,8 @@ const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
 /// another authored assistant message follows it or if the message is incomplete, because the assistant then continues.
 /// A complete message without any non-empty part is an empty block to `user`.
 ///
-/// Commentary is the text that the model sends to `commentary`. Because content before another part goes there too, a
-/// parsed response has [`MessagePart::Commentary`] in its place.
+/// Commentary is the text that the model sends to `commentary`. Because content before another part goes there too,
+/// a parsed response has [`MessagePart::Commentary`] in its place.
 ///
 /// A result consists of text and images. The renderer rejects JSON results and failed results, because the template has
 /// no form for them.
@@ -173,8 +170,8 @@ const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
 /// `<|eot|>`. The renderer supplies the generation prompt `<|start|>assistant` as context. If the preceding assistant
 /// message contains authored tool calls, the last call ends with `<|eot|>` as it would at the end of the prompt.
 ///
-/// No message can follow sampled tokens that end with `<|end_of_text|>`. If sampling stops inside a block, a prompt or
-/// another sampled response cannot follow it directly. The renderer supplies `<|eot|>` as context before a later
+/// No message can follow sampled tokens that end with `<|end_of_text|>`. If sampling stops inside a block, a prompt
+/// or another sampled response cannot follow it directly. The renderer supplies `<|eot|>` as context before a later
 /// authored message. To continue sampling instead, mark the message as [incomplete](Message::with_is_complete). A
 /// response ending in `<|eom|>` already completes a block, so sampling can resume immediately. [`Renderer::parse`]
 /// returns tool calls without identifiers. Give each subsequent tool result a non-empty [name](ToolResult::with_name).
@@ -186,9 +183,9 @@ const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
 /// one part of the message, in order. Blocks to `self` become reasoning, blocks to `commentary` become commentary,
 /// blocks to `user` become text, and blocks to other recipients become tool calls whose function names and arguments
 /// come from their `<atem:invoke>` markup, even if the header names another function. The template parses arguments
-/// as JSON when possible and keeps other values as strings. For example, an argument written as `true`
-/// parses as a boolean even if the caller supplied a string. The parser decodes XML entities in tool and parameter
-/// names, rejects duplicate parameters, and preserves the template's escaping (e.g., `< |`).
+/// as JSON when possible and keeps other values as strings. For example, an argument written as `true` parses as a
+/// boolean even if the caller supplied a string. The parser decodes XML entities in tool and parameter names, rejects
+/// duplicate parameters, and preserves the template's escaping (e.g., `< |`).
 #[derive(Clone, Debug)]
 pub struct MuseRenderer<T: Tokenizer> {
     /// Tokenizer of the model.
@@ -209,6 +206,8 @@ pub struct MuseRenderer<T: Tokenizer> {
     /// End of text and end of turn, in generation configuration order.
     stop_tokens: [TokenId; 2],
 }
+
+// TODO(eaplatanios): Review this module.
 
 impl<T: Tokenizer> MuseRenderer<T> {
     /// Creates a [`MuseRenderer`] for `template` with the given `tokenizer` and no current date.
@@ -965,11 +964,6 @@ impl<T: Tokenizer> MuseRenderer<T> {
 }
 
 impl<T: Tokenizer> Renderer for MuseRenderer<T> {
-    #[inline]
-    fn maximum_sequence_length(&self) -> usize {
-        self.template.maximum_sequence_length()
-    }
-
     impl_render_methods!();
 
     #[inline]

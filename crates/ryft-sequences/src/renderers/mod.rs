@@ -639,11 +639,17 @@ impl<R: Renderer> Processor<Conversation> for RenderingProcessor<'_, R> {
     }
 }
 
-/// Implements the four conversation and prompt methods of [`Renderer`] for a built-in renderer. Each renderer
-/// provides its tokenizer and renders turns in its own format. Only the aligned methods collect origins and regions.
+/// Implements [`Renderer::maximum_sequence_length`] and the four conversation and prompt methods for a built-in
+/// renderer. The template supplies the context length, and the renderer encodes turns in its own format.
+/// Only the aligned methods collect origins and regions.
 macro_rules! impl_render_methods {
-    // Invoke inside a Renderer implementation whose type provides tokenizer and render_turns.
+    // Invoke inside a Renderer implementation whose type provides template, tokenizer and render_turns.
     () => {
+        #[inline]
+        fn maximum_sequence_length(&self) -> usize {
+            self.template().maximum_sequence_length()
+        }
+
         $crate::renderers::impl_render_methods!(@pair render, render_with_alignment, false);
         $crate::renderers::impl_render_methods!(@pair render_prompt, render_prompt_with_alignment, true);
     };

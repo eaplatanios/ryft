@@ -40,8 +40,7 @@ pub enum GemmaTemplate {
 
 impl GemmaTemplate {
     /// Returns the maximum context length of the template in tokens.
-    #[inline]
-    pub fn maximum_sequence_length(self) -> usize {
+    pub const fn maximum_sequence_length(self) -> usize {
         match self {
             Self::V4E2B | Self::V4E4B => 131_072,
             Self::V4_12BUnified | Self::V4_26BA4B | Self::V4_31B => 262_144,
@@ -941,11 +940,6 @@ impl<T: Tokenizer> GemmaRenderer<T> {
 }
 
 impl<T: Tokenizer> Renderer for GemmaRenderer<T> {
-    #[inline]
-    fn maximum_sequence_length(&self) -> usize {
-        self.template.maximum_sequence_length()
-    }
-
     impl_render_methods!();
 
     #[inline]
@@ -3319,7 +3313,7 @@ mod tests {
         // Gemma4Processor in Transformers 5.27.1 truncates each timestamp to whole seconds.
         let frame_rate = 30_000.0 / 1_001.0;
         let timestamps =
-            [0, 299, 1_500, 1_800].map(|index| VideoTimestamp::from_secs_f64(index as f64 / frame_rate).unwrap());
+            [0, 299, 1_500, 1_800].map(|index| VideoTimestamp::from_frame_index(index, frame_rate).unwrap());
         let message = Message::new(Role::User).with_content_part(ContentPart::video(2, timestamps));
         let rendered = renderer.render(&Conversation::new(vec![message])).unwrap();
         assert_eq!(

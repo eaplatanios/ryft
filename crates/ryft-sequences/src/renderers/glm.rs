@@ -34,8 +34,7 @@ pub enum GlmTemplate {
 impl GlmTemplate {
     /// Returns the maximum context length of the template in tokens, given by `max_position_embeddings` in the
     /// text configuration of the release.
-    #[inline]
-    pub fn maximum_sequence_length(self) -> usize {
+    pub const fn maximum_sequence_length(self) -> usize {
         match self {
             Self::V5_2 | Self::V5_3 | Self::V5_4 => 1_048_576,
         }
@@ -144,9 +143,9 @@ const TOOL_CALL_EXAMPLE: &str = concat!(
 /// of a second. The vision encoder supplies the features separately. The model has no audio encoder. Earlier releases
 /// accept only text.
 ///
-/// For parity with the processor, divide the original frame index by the frame rate and pass the result directly
-/// to [`VideoTimestamp::from_secs_f64`](crate::VideoTimestamp::from_secs_f64). Rounding to nanoseconds first can
-/// change the last digit of the rendered timestamp.
+/// For parity with the processor, pass the original frame index and source frame rate to
+/// [`VideoTimestamp::from_frame_index`](crate::VideoTimestamp::from_frame_index). Rounding to nanoseconds first
+/// can change the last digit of the rendered timestamp.
 ///
 /// # Tokenizer
 ///
@@ -823,11 +822,6 @@ impl<T: Tokenizer> GlmRenderer<T> {
 }
 
 impl<T: Tokenizer> Renderer for GlmRenderer<T> {
-    #[inline]
-    fn maximum_sequence_length(&self) -> usize {
-        self.template.maximum_sequence_length()
-    }
-
     impl_render_methods!();
 
     #[inline]
@@ -2610,7 +2604,7 @@ mod tests {
         // Glm5NextProcessor in Transformers 5.27.1 prints frame 1,500 as 50.1 seconds. Rounding the presentation
         // time to nanoseconds before formatting would produce 50.0 seconds.
         let frame_rate = 30_000.0 / 1_001.0;
-        let timestamps = [0, 112, 1_500].map(|index| VideoTimestamp::from_secs_f64(index as f64 / frame_rate).unwrap());
+        let timestamps = [0, 112, 1_500].map(|index| VideoTimestamp::from_frame_index(index, frame_rate).unwrap());
         let user = Message::new(Role::User)
             .with_content_part(ContentPart::Image { token_count: 2 })
             .with_text("Q")

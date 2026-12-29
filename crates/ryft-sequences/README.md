@@ -671,12 +671,15 @@ features.
 
 `image_groups()` gives the placeholder ranges of each image in order. A flat `ContentPart::Image` has one range. A
 Mistral 5 `ContentPart::ImageGrid` has one per row. Use `image_spans()` when you only need the ranges across all images.
+
 Gemma 4 and GLM 5.4 accept flat images and video. Their `video_spans()` gives one range per frame, excluding the
-timestamp and delimiters. Supply times relative to the start of the video. For frame indices from a processor, use
-`VideoTimestamp::from_secs_f64(index as f64 / frame_rate)?` to preserve the original precision. You can also pass
-`std::time::Duration` values directly. Gemma 4 truncates fractional seconds and writes `MM:SS`. GLM 5.4 rounds to one
-decimal place (e.g., `3.8 seconds`). For GLM 5.4, supply the feature count and first timestamp of each temporal group
-after processing. Gemma 4 E2B, E4B and Unified 12B also accept audio, with one range per clip in `audio_spans()`.
+timestamp and delimiters. For constant-rate video, use `VideoTimestamp::from_frame_index(index, frame_rate)?` with
+the original frame index and source frame rate. For variable-rate video, use `VideoTimestamp::from_secs_f64` with
+the presentation time in seconds since the start of the video. You can also pass `std::time::Duration` values directly.
+
+Gemma 4 truncates fractional seconds and writes `MM:SS`. GLM 5.4 rounds to one decimal place (e.g., `3.8 seconds`).
+For GLM 5.4, supply the feature count and first timestamp of each temporal group after processing.
+Gemma 4 E2B, E4B and Unified 12B also accept audio, with one range per clip in `audio_spans()`.
 
 ### Tracing Tokens to Messages
 

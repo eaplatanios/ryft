@@ -58,9 +58,9 @@ impl Display for Role {
 
 /// Presentation time of a [video frame](VideoFrame) in seconds since the start of the video.
 ///
-/// Use [`Self::from_secs_f64`] for timestamps computed from a frame index and a frame rate. Rounding to nanoseconds
-/// first can change the text that a renderer writes at a rounding boundary. For timestamps already expressed as
-/// [`Duration`], pass the duration directly to [`VideoFrame::new`] or [`ContentPart::video`].
+/// Use [`Self::from_frame_index`] for a video with a constant frame rate or [`Self::from_secs_f64`] for explicit
+/// presentation times. If the timestamps are already expressed as [`Duration`]s, pass them directly to
+/// [`VideoFrame::new`] or [`ContentPart::video`].
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct VideoTimestamp {
     /// Finite, non-negative seconds. The only representation of zero is positive zero.
@@ -80,6 +80,26 @@ impl VideoTimestamp {
             });
         }
         Ok(Self { seconds: seconds.abs() })
+    }
+
+    /// Creates a timestamp for the zero-based `frame_index` in the source video at `frames_per_second`.
+    /// When sampling a subset of frames, keep their original indices. For example, sampling every tenth frame
+    /// gives indices `0`, `10`, `20`, and so on.
+    ///
+    /// Use the original frame rate (e.g., `30_000.0 / 1_001.0`). Rounding the rate or the timestamp before
+    /// rendering can change the text that a model sees.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::InvalidConversation`] if `frames_per_second` is non-positive or non-finite, or
+    /// if the resulting timestamp is not finite.
+    pub fn from_frame_index(frame_index: usize, frames_per_second: f64) -> Result<Self, RendererError> {
+        if !frames_per_second.is_finite() || frames_per_second <= 0.0 {
+            return Err(RendererError::InvalidConversation {
+                message: "a video frame rate must be finite and positive".to_string(),
+            });
+        }
+        Self::from_secs_f64(frame_index as f64 / frames_per_second)
     }
 
     /// Returns the presentation time in seconds since the start of the video.
@@ -197,7 +217,7 @@ impl ContentPart {
     /// let video = ContentPart::video(256, [0, 500, 1_000].map(Duration::from_millis));
     ///
     /// let frame_rate = 30_000.0 / 1_001.0;
-    /// let timestamp = VideoTimestamp::from_secs_f64(1_500.0 / frame_rate)?;
+    /// let timestamp = VideoTimestamp::from_frame_index(1_500, frame_rate)?;
     /// let video = ContentPart::video(256, [timestamp]);
     /// # Ok(())
     /// # }
@@ -2336,11 +2356,34 @@ mod tests {
     }
 
     #[test]
-    fn test_video_timestamp_as_secs_f64() {
-        let seconds = 1_500.0 / (30_000.0 / 1_001.0);
-        let timestamp = VideoTimestamp::from_secs_f64(seconds).unwrap();
-        assert_eq!(timestamp.as_secs_f64(), seconds);
+    fn test_video_timestamp_from_frame_index() {
+        let frame_rate = 30_000.0 / 1_001.0;
+        assert_eq!(VideoTimestamp::from_frame_index(0, frame_rate), Ok(VideoTimestamp::from(Duration::ZERO)));
+
+        // The processor rounds this frame to 50.1 seconds in GLM 5.4. Rounding to nanoseconds first gives 50.0.
+        let timestamp = VideoTimestamp::from_frame_index(1_500, frame_rate).unwrap();
+        assert_eq!(timestamp.as_secs_f64(), 50.050_000_000_000_004);
         assert!(timestamp > VideoTimestamp::from(Duration::from_millis(50_050)));
+
+        for frame_rate in [0.0, -0.0, -1.0, f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            assert!(matches!(
+                VideoTimestamp::from_frame_index(0, frame_rate),
+                Err(RendererError::InvalidConversation { message })
+                    if message == "a video frame rate must be finite and positive",
+            ));
+        }
+
+        assert!(matches!(
+            VideoTimestamp::from_frame_index(4, f64::MIN_POSITIVE),
+            Err(RendererError::InvalidConversation { message })
+                if message == "a video timestamp must be finite and non-negative",
+        ));
+    }
+
+    #[test]
+    fn test_video_timestamp_as_secs_f64() {
+        let seconds = 10.0f64.next_down();
+        assert_eq!(VideoTimestamp::from_secs_f64(seconds).unwrap().as_secs_f64(), seconds);
     }
 
     #[test]

@@ -23,8 +23,7 @@ pub enum MistralTemplate {
 
 impl MistralTemplate {
     /// Returns the maximum context length of the template in tokens.
-    #[inline]
-    pub fn maximum_sequence_length(self) -> usize {
+    pub const fn maximum_sequence_length(self) -> usize {
         match self {
             Self::V5 => 1_048_576,
         }
@@ -450,11 +449,6 @@ impl<T: Tokenizer> MistralRenderer<T> {
 }
 
 impl<T: Tokenizer> Renderer for MistralRenderer<T> {
-    #[inline]
-    fn maximum_sequence_length(&self) -> usize {
-        self.template.maximum_sequence_length()
-    }
-
     impl_render_methods!();
 
     #[inline]
