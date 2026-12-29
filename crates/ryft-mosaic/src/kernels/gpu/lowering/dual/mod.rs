@@ -51,7 +51,7 @@
 //!     addition, `A` differs from `B` and `R` differs from `S`.
 //!   - The row computation uses only operations that [`Rows`] supports and never reads the sums. Its other inputs are
 //!     scalars, invariant values with one element per row and tiles that hold one 32-bit value per row.
-//!   - After the loop, each sum is optionally multiplied by a constant, converted and stored. Nothing else follows.
+//!   - After the loop, each sum is stored with an optional constant multiplier and conversion. Nothing else follows.
 //!   - The kernel arguments have room for all tensor maps, including the one of the reduction.
 //!
 //! # Compiler Phases

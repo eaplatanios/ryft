@@ -416,9 +416,10 @@ impl Epilogue {
         Self::from_range(kernel, last + 1..instructions.len(), sum, rows)
     }
 
-    /// Matches two independent conversions and stores after one loop with two `F32` sums, as the two-block schedules
-    /// require. Each sum can have its own constant multiplier. The kernel can store the sums in either order. The
-    /// result follows the order of `sums`, so each epilogue stays paired with the tensor memory columns of its sum.
+    /// Matches the two independent stores of a two-block loop. Each `F32` sum can be stored directly, scaled by
+    /// a constant or converted to half precision after optional scaling. Preserving `F32` lets the caller add
+    /// partial sums from several programs before rounding. The stores may appear in either order. The result
+    /// follows `sums` so each epilogue stays paired with its tensor memory columns.
     ///
     /// Returns `None` if `id` is not the first loop of the entry region, if both stores use the same parameter or any
     /// other instruction follows the loop.
@@ -440,7 +441,10 @@ impl Epilogue {
         let mut start = loop_index + 1;
         for _ in 0..2 {
             let first = instructions.get(start)?;
-            let sum = *first.inputs().first()?;
+            let store = matches!(first.operation(), KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_)));
+
+            // A store takes its destination before the value. Arithmetic takes the sum first.
+            let sum = if store { *first.inputs().get(1)? } else { *first.inputs().first()? };
             let position = sums.iter().position(|&value| value == sum)?;
             if !instructions[loop_index].outputs().contains(&sum)
                 || entry.atoms()[sum.index()].r#type().as_array_type().ok()?.data_type() != DataType::F32
@@ -451,13 +455,12 @@ impl Epilogue {
             let scaled =
                 matches!(first.operation(), KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Mul(_))));
             let conversion = start + usize::from(scaled);
-            let end = conversion + 2;
-            if end > instructions.len()
-                || !matches!(
-                    instructions[conversion].operation(),
-                    KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::ConvertElementType(_)))
-                )
-            {
+            let converted = matches!(
+                instructions.get(conversion)?.operation(),
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::ConvertElementType(_)))
+            );
+            let end = conversion + usize::from(converted) + 1;
+            if end > instructions.len() {
                 return None;
             }
             outputs[position] = Some(Self::from_range(kernel, start..end, Some(sum), &[])?);
@@ -1151,7 +1154,7 @@ mod tests {
         /// Reverse the stores so that a gain must follow its sum, even when both matrices have the same shape.
         #[kernel(crate = "ryft_kernels")]
         fn sums<const COUPLED: usize>(
-            #[output(data_type = BF16, shape = [128, 64])] first: &mut Array,
+            #[output(data_type = F32, shape = [128, 64])] first: &mut Array,
             #[output(data_type = BF16, shape = [128, 64])] second: &mut Array,
         ) {
             let mut left = zeros::<f32>([128, 64]);
@@ -1164,14 +1167,14 @@ mod tests {
             second.store((right * 0.25) as bf16);
             #[specialize]
             let scaled = if COUPLED == 0 { left * 0.5 } else { left * right };
-            first.store(scaled as bf16);
+            first.store(scaled);
         }
 
         let pair = |definition: &KernelDefinition| {
             let kernel = definition.verify().unwrap();
             let entry = definition.body().entry_region();
             let id = loop_id(definition);
-            let [.., right, _, _, left, _, _] = entry.instructions() else { unreachable!() };
+            let [.., right, _, _, left, _] = entry.instructions() else { unreachable!() };
             let sums = [left.inputs()[0], right.inputs()[0]];
             assert!(Epilogue::pair(&kernel, id, [sums[0]; 2]).is_none());
             Epilogue::pair(&kernel, id, sums)
