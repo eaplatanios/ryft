@@ -738,9 +738,10 @@ impl<T: Tokenizer> GemmaRenderer<T> {
                     rendering.begin_region(region);
                     for (position, frame) in frames.iter().enumerate() {
                         let separator = if position == 0 { "" } else { " " };
-                        let seconds = frame.timestamp().as_secs();
-
-                        rendering.push_text(&format!("{separator}{:02}:{:02} ", seconds / 60, seconds % 60), None);
+                        let timestamp = frame.timestamp().as_secs_f64();
+                        let minutes = (timestamp / 60.0).floor();
+                        let seconds = (timestamp % 60.0) as u8;
+                        rendering.push_text(&format!("{separator}{minutes:02.0}:{seconds:02} "), None);
                         rendering.push_tokens(&[special_tokens.image_start])?;
                         rendering.push_media(
                             MediaKind::Video,
@@ -1909,7 +1910,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    use crate::renderers::conversations::{Tool, ToolCall, ToolNamespace, Turn, VideoFrame};
+    use crate::renderers::conversations::{Tool, ToolCall, ToolNamespace, Turn, VideoFrame, VideoTimestamp};
     use crate::renderers::responses::{ResponseDelta, ResponseEnd, ResponseTextParser, ToolCallArguments};
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
@@ -3001,7 +3002,7 @@ mod tests {
         let renderer = renderer(GemmaTemplate::V4_31B);
         let frames = vec![
             VideoFrame::new(Duration::ZERO, 2),
-            VideoFrame::new(Duration::from_millis(9_999), 5),
+            VideoFrame::new(VideoTimestamp::from_secs_f64(10.0f64.next_down()).unwrap(), 5),
             VideoFrame::new(Duration::from_secs(65), 1),
         ];
         let message = Message::text(Role::User, "A")
@@ -3146,7 +3147,7 @@ mod tests {
         ));
 
         // Each video needs at least one frame, in presentation order.
-        let message = Message::new(Role::User).with_content_part(ContentPart::video(1, []));
+        let message = Message::new(Role::User).with_content_part(ContentPart::video::<VideoTimestamp>(1, []));
         assert!(matches!(
             renderer.render(&Conversation::new(vec![message])),
             Err(RendererError::InvalidConversation { message })
@@ -3316,18 +3317,21 @@ mod tests {
         );
 
         // Gemma4Processor in Transformers 5.27.1 truncates each timestamp to whole seconds.
-        let video = ContentPart::video(2, [0, 9_999, 65_500].map(Duration::from_millis));
-        let message = Message::new(Role::User).with_content_part(video);
+        let frame_rate = 30_000.0 / 1_001.0;
+        let timestamps =
+            [0, 299, 1_500, 1_800].map(|index| VideoTimestamp::from_secs_f64(index as f64 / frame_rate).unwrap());
+        let message = Message::new(Role::User).with_content_part(ContentPart::video(2, timestamps));
         let rendered = renderer.render(&Conversation::new(vec![message])).unwrap();
         assert_eq!(
             rendered.tokens(),
             &[
                 2, 105, 2364, 107, 236771, 236771, 236787, 236771, 236771, 236743, 255999, 258884, 258884, 258882,
                 236743, 236771, 236771, 236787, 236771, 236819, 236743, 255999, 258884, 258884, 258882, 236743, 236771,
-                236770, 236787, 236771, 236810, 236743, 255999, 258884, 258884, 258882, 106, 107,
+                236771, 236787, 236810, 236771, 236743, 255999, 258884, 258884, 258882, 236743, 236771, 236770, 236787,
+                236771, 236771, 236743, 255999, 258884, 258884, 258882, 106, 107,
             ],
         );
-        assert_eq!(rendered.video_spans(), &[11..13, 22..24, 33..35]);
+        assert_eq!(rendered.video_spans(), &[11..13, 22..24, 33..35, 44..46]);
     }
 
     #[test]

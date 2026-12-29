@@ -672,10 +672,11 @@ features.
 `image_groups()` gives the placeholder ranges of each image in order. A flat `ContentPart::Image` has one range. A
 Mistral 5 `ContentPart::ImageGrid` has one per row. Use `image_spans()` when you only need the ranges across all images.
 Gemma 4 and GLM 5.4 accept flat images and video. Their `video_spans()` gives one range per frame, excluding the
-timestamp and delimiters. Supply timestamps as `std::time::Duration` values relative to the start of the video.
-Gemma 4 truncates fractional seconds and writes `MM:SS`. GLM 5.4 rounds to one decimal place, e.g., `3.8 seconds`.
-For GLM 5.4, supply the feature count and first timestamp of each temporal group after processing.
-Gemma 4 E2B, E4B and Unified 12B also accept audio, with one range per clip in `audio_spans()`.
+timestamp and delimiters. Supply times relative to the start of the video. For frame indices from a processor, use
+`VideoTimestamp::from_secs_f64(index as f64 / frame_rate)?` to preserve the original precision. You can also pass
+`std::time::Duration` values directly. Gemma 4 truncates fractional seconds and writes `MM:SS`. GLM 5.4 rounds to one
+decimal place (e.g., `3.8 seconds`). For GLM 5.4, supply the feature count and first timestamp of each temporal group
+after processing. Gemma 4 E2B, E4B and Unified 12B also accept audio, with one range per clip in `audio_spans()`.
 
 ### Tracing Tokens to Messages
 
@@ -805,8 +806,9 @@ for example.
   the start. Muse Glimmer 1.5 also accepts later developer instructions and gives them their own block. The other
   renderers reject this role.
 - Replace a uniform video literal with `ContentPart::video(token_count, timestamps)`. For different frame sizes, use
-  `ContentPart::Video { frames }`, where each `VideoFrame::new(timestamp, token_count)` pairs a `Duration` with a
-  feature count. Convert whole seconds with `Duration::from_secs` and keep timestamps in non-decreasing order.
+  `ContentPart::Video { frames }`, where each `VideoFrame::new(timestamp, token_count)` pairs a timestamp with
+  a feature count. Pass `Duration` or `VideoTimestamp` values in non-decreasing order. `VideoFrame::timestamp()`
+  returns a `VideoTimestamp`. Use `as_secs_f64()` to read its value in seconds.
 - `Conversation::tools()` returns `&[ToolDeclaration]`. Match `Function` or `Namespace` and use `ToolNamespace::tools()`
   for the member functions. Existing calls to `with_tool` with a single `Tool` still work.
 

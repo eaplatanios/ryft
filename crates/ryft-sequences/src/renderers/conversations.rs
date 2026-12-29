@@ -6,8 +6,10 @@
 //! [`Renderer::render_with_alignment`](crate::Renderer::render_with_alignment). It returns an [`AnnotatedConversation`]
 //! with [turns](Turn) and [regions](Region) together with the [`Alignment`] from [`Messages`] to [`Tokens`].
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter, Result as FormatResult};
+use std::hash::{Hash, Hasher};
 use std::iter::repeat_n;
 use std::mem::take;
 use std::ops::Range;
@@ -54,11 +56,75 @@ impl Display for Role {
     }
 }
 
+/// Presentation time of a [video frame](VideoFrame) in seconds since the start of the video.
+///
+/// Use [`Self::from_secs_f64`] for timestamps computed from a frame index and a frame rate. Rounding to nanoseconds
+/// first can change the text that a renderer writes at a rounding boundary. For timestamps already expressed as
+/// [`Duration`], pass the duration directly to [`VideoFrame::new`] or [`ContentPart::video`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct VideoTimestamp {
+    /// Finite, non-negative seconds. The only representation of zero is positive zero.
+    seconds: f64,
+}
+
+impl VideoTimestamp {
+    /// Creates a timestamp from `seconds`, preserving the supplied precision and treating negative zero as zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::InvalidConversation`] if `seconds` is negative or non-finite.
+    pub fn from_secs_f64(seconds: f64) -> Result<Self, RendererError> {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err(RendererError::InvalidConversation {
+                message: "a video timestamp must be finite and non-negative".to_string(),
+            });
+        }
+        Ok(Self { seconds: seconds.abs() })
+    }
+
+    /// Returns the presentation time in seconds since the start of the video.
+    #[inline]
+    pub fn as_secs_f64(self) -> f64 {
+        self.seconds
+    }
+}
+
+impl From<Duration> for VideoTimestamp {
+    #[inline]
+    fn from(duration: Duration) -> Self {
+        Self { seconds: duration.as_secs_f64() }
+    }
+}
+
+// With NaN excluded and zero normalized, numerical equality agrees with the total order and the hash of the bits.
+impl Eq for VideoTimestamp {}
+
+impl PartialOrd for VideoTimestamp {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for VideoTimestamp {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.seconds.total_cmp(&other.seconds)
+    }
+}
+
+impl Hash for VideoTimestamp {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.seconds.to_bits().hash(state);
+    }
+}
+
 /// One sampled frame of a [video](ContentPart::Video). The number of features can vary between frames.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VideoFrame {
     /// Time since the start of the video.
-    timestamp: Duration,
+    timestamp: VideoTimestamp,
 
     /// Number of unpadded features of the frame.
     token_count: usize,
@@ -68,13 +134,13 @@ impl VideoFrame {
     /// Creates a frame at `timestamp` relative to the start of the video. Supply the number of feature tokens as
     /// `token_count`, excluding the timestamp and delimiters.
     #[inline]
-    pub fn new(timestamp: Duration, token_count: usize) -> Self {
-        Self { timestamp, token_count }
+    pub fn new(timestamp: impl Into<VideoTimestamp>, token_count: usize) -> Self {
+        Self { timestamp: timestamp.into(), token_count }
     }
 
     /// Returns the presentation time of this frame relative to the start of the video.
     #[inline]
-    pub fn timestamp(&self) -> Duration {
+    pub fn timestamp(&self) -> VideoTimestamp {
         self.timestamp
     }
 
@@ -122,15 +188,22 @@ pub enum ContentPart {
 
 impl ContentPart {
     /// Creates a [video](Self::Video) with `token_count` feature tokens per frame. Supply the `timestamps` relative
-    /// to the start of the video in non-decreasing order. Each renderer formats the timestamps for its model.
+    /// to the start of the video in non-decreasing order as [`VideoTimestamp`]s or [`Duration`]s.
     ///
     /// ```rust
     /// # use std::time::Duration;
-    /// # use ryft_sequences::ContentPart;
+    /// # use ryft_sequences::{ContentPart, RendererError, VideoTimestamp};
+    /// # fn main() -> Result<(), RendererError> {
     /// let video = ContentPart::video(256, [0, 500, 1_000].map(Duration::from_millis));
+    ///
+    /// let frame_rate = 30_000.0 / 1_001.0;
+    /// let timestamp = VideoTimestamp::from_secs_f64(1_500.0 / frame_rate)?;
+    /// let video = ContentPart::video(256, [timestamp]);
+    /// # Ok(())
+    /// # }
     /// ```
     #[inline]
-    pub fn video(token_count: usize, timestamps: impl IntoIterator<Item = Duration>) -> Self {
+    pub fn video<T: Into<VideoTimestamp>>(token_count: usize, timestamps: impl IntoIterator<Item = T>) -> Self {
         Self::Video {
             frames: timestamps.into_iter().map(|timestamp| VideoFrame::new(timestamp, token_count)).collect(),
         }
@@ -2209,6 +2282,7 @@ impl ConversationAlignmentBuilder {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::iter::once;
 
     use pretty_assertions::assert_eq;
@@ -2245,15 +2319,40 @@ mod tests {
     }
 
     #[test]
+    fn test_video_timestamp_from_secs_f64() {
+        let zero = VideoTimestamp::from(Duration::ZERO);
+        let negative_zero = VideoTimestamp::from_secs_f64(-0.0).unwrap();
+        assert_eq!(negative_zero.as_secs_f64().to_bits(), 0);
+        assert_eq!(negative_zero.cmp(&zero), Ordering::Equal);
+        assert_eq!(HashSet::from([zero, negative_zero]).len(), 1);
+
+        for seconds in [-1.0, f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            assert!(matches!(
+                VideoTimestamp::from_secs_f64(seconds),
+                Err(RendererError::InvalidConversation { message })
+                    if message == "a video timestamp must be finite and non-negative",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_video_timestamp_as_secs_f64() {
+        let seconds = 1_500.0 / (30_000.0 / 1_001.0);
+        let timestamp = VideoTimestamp::from_secs_f64(seconds).unwrap();
+        assert_eq!(timestamp.as_secs_f64(), seconds);
+        assert!(timestamp > VideoTimestamp::from(Duration::from_millis(50_050)));
+    }
+
+    #[test]
     fn test_video_frame_new() {
-        let timestamp = Duration::from_millis(950);
+        let timestamp = VideoTimestamp::from_secs_f64(0.95).unwrap();
         assert_eq!(VideoFrame::new(timestamp, 5), VideoFrame { timestamp, token_count: 5 });
     }
 
     #[test]
     fn test_video_frame_timestamp() {
         let timestamp = Duration::from_nanos(123_456_789);
-        assert_eq!(VideoFrame::new(timestamp, 5).timestamp(), timestamp);
+        assert_eq!(VideoFrame::new(timestamp, 5).timestamp().as_secs_f64(), 0.123_456_789);
     }
 
     #[test]

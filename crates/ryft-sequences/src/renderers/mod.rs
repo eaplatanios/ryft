@@ -304,7 +304,7 @@ pub mod responses;
 pub use conversations::{
     AnnotatedConversation, ContentPart, Conversation, Message, MessagePart, Messages, ReasoningEffort, Region,
     RenderedConversation, ResponseTokens, Role, Tool, ToolCall, ToolDeclaration, ToolNamespace, ToolOutput, ToolResult,
-    Turn, VideoFrame,
+    Turn, VideoFrame, VideoTimestamp,
 };
 pub use gemma::{GemmaRenderer, GemmaResponseFormat, GemmaTemplate, GemmaToolCall, GemmaToolCallPiece};
 pub use glm::{GlmRenderer, GlmResponseFormat, GlmTemplate, GlmToolCall};

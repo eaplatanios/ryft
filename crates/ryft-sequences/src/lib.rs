@@ -54,7 +54,7 @@ pub use renderers::{
     RenderingProcessor, ResponseBoundary, ResponseDelta, ResponseDeltas, ResponseEnd, ResponseFormat, ResponseParser,
     ResponsePartKind, ResponsePiece, ResponseTextParser, ResponseTokens, ResponseWriter, Role, Tool, ToolCall,
     ToolCallArguments, ToolCallDelta, ToolDeclaration, ToolNamespace, ToolOutput, ToolResult, TrackedResponseParser,
-    Turn, ValueDelta, VideoFrame,
+    Turn, ValueDelta, VideoFrame, VideoTimestamp,
 };
 pub use trees::{PathNodes, ProcessedTreeNode, Tree, TreeBlock, TreeError, TreeLayout, TreeNode, TreeNodeId};
 

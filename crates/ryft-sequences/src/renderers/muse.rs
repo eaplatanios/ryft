@@ -1,6 +1,3 @@
-//! [`MuseRenderer`] renders conversations with the [chat template](MuseTemplate) of a Muse checkpoint and parses the
-//! assistant blocks that the model samples.
-
 use std::borrow::Cow;
 use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
@@ -11,7 +8,7 @@ use std::slice::from_ref;
 
 use crate::renderers::conversations::{
     ContentPart, Conversation, MediaKind, Message, MessagePart, ReasoningEffort, Region, RenderedConversation,
-    RenderedConversationBuilder, Role, Tool, ToolCall, ToolDeclaration, ToolNamespace, ToolResult,
+    RenderedConversationBuilder, Role, ToolCall, ToolDeclaration, ToolNamespace, ToolResult,
 };
 use crate::renderers::json::{JsonFormat, JsonValue, write_string};
 use crate::renderers::responses::{
@@ -295,7 +292,30 @@ impl<T: Tokenizer> MuseRenderer<T> {
         prompt: bool,
     ) -> Result<(), RendererError> {
         let special_tokens = &self.special_tokens;
-        let strength = reasoning_strength(conversation.reasoning_effort())?;
+        let strength = match conversation.reasoning_effort() {
+            None => "512",
+            Some(ReasoningEffort::Named(name)) => match name.as_str() {
+                "low" => "8",
+                "medium" => "32",
+                "high" => "256",
+                "" | "xhigh" => "512",
+                _ => {
+                    return Err(RendererError::InvalidConversation {
+                        message: format!(
+                            "unknown reasoning effort `{name}`, expected `low`, `medium`, `high`, or `xhigh`"
+                        ),
+                    });
+                }
+            },
+            Some(ReasoningEffort::Value(value)) => {
+                return Err(RendererError::InvalidConversation {
+                    message: format!(
+                        "the Muse Glimmer 1.5 renderer accepts only named reasoning efforts but got `{value}`"
+                    ),
+                });
+            }
+        };
+
         let messages = conversation.messages();
         conversation.validate()?;
 
@@ -464,7 +484,24 @@ impl<T: Tokenizer> MuseRenderer<T> {
         let mut instructions = String::new();
         let mut instruction_ends = Vec::new();
         if let Some(system) = system {
-            (instructions, instruction_ends) = format_instructions(system)?;
+            for part in system.content() {
+                let ContentPart::Text(value) = part else {
+                    return Err(unsupported_media(system.role(), part));
+                };
+
+                // The template renames the phrase in the joined text, so its first bytes can be in earlier parts.
+                let start = (instructions.len() + 1).saturating_sub("reasoning effort".len());
+                let start = instructions.floor_char_boundary(start);
+                instructions.push_str(&escape(value));
+                let renamed = instructions
+                    .split_off(start)
+                    .replace("Reasoning effort", "Reasoning strength")
+                    .replace("Reasoning Effort", "Reasoning Strength")
+                    .replace("reasoning effort", "reasoning strength")
+                    .replace("REASONING EFFORT", "REASONING STRENGTH");
+                instructions.push_str(&renamed);
+                instruction_ends.push(instructions.len());
+            }
         }
 
         rendering.begin_turn();
@@ -493,11 +530,14 @@ impl<T: Tokenizer> MuseRenderer<T> {
             }
         }
 
-        if !tools.is_empty() {
+        let mut recipients = if tools.is_empty() {
+            Vec::new()
+        } else {
             rendering.push_text("\n\n", None);
-            self.render_tools(rendering, tools)?;
+            let recipients = self.render_tools(rendering, tools)?;
             rendering.push_text(TOOL_DEFINITIONS_SUFFIX, None);
-        }
+            recipients
+        };
 
         if !instructions.to_lowercase().contains("reasoning strength:") {
             rendering.push_text("\n\n", None);
@@ -506,34 +546,87 @@ impl<T: Tokenizer> MuseRenderer<T> {
             rendering.end_region();
         }
 
-        rendering.push_text("\n\n", None);
-        rendering.push_text(&format_valid_recipients(tools), None);
+        rendering.push_text(
+            "\n\nUse the appropriate recipient for each message:\n\n\
+             - \"self\": private reasoning and tool planning.\n\
+             - \"commentary\": user-visible intermediate updates while the assistant will continue working, including \
+             messages sent to the user before or between tool calls.\n",
+            None,
+        );
+        if !tools.is_empty() {
+            rendering.push_text("- \"tool\" or \"[tool name]\": the name of the tool to call.\n", None);
+        }
+        rendering.push_text(
+            "- \"user\": messages that end the assistant turn, such as a completed response or clarification question \
+             that waits for the user's reply; do not use for pre-tool updates or partial responses.\n",
+            None,
+        );
+
+        // The template sorts the unescaped names by Unicode code point before escaping them for the header.
+        recipients.sort_unstable();
+        recipients.dedup();
+        rendering.push_text("\n# Valid recipients: \"self\", \"commentary\"", None);
+        for recipient in recipients {
+            rendering.push_text(", \"", None);
+            rendering.push_text(&escape_header(&recipient), None);
+            rendering.push_text("\"", None);
+        }
+        rendering.push_text(", \"user\".", None);
         rendering.push_tokens(&[self.special_tokens.end_of_turn])
     }
 
     /// Writes metadata first, then schemas in declaration order. The shared metadata entry for standalone tools
     /// belongs to the template. A namespace's entry and all its member schemas belong to the same declaration.
+    /// Returns a wildcard per namespace and an example of a standalone function for the list of valid recipients.
     fn render_tools(
         &self,
         rendering: &mut RenderedConversationBuilder<'_, T>,
         tools: &[ToolDeclaration],
-    ) -> Result<(), RendererError> {
+    ) -> Result<Vec<String>, RendererError> {
+        let mut recipients = Vec::new();
+        let mut json = String::new();
+        let names_only = self.deferred_tool_names_only;
+
         rendering.push_text(TOOL_DEFINITIONS_PREFIX, None);
         let mut standalone = false;
         let mut names = None;
         for (index, declaration) in tools.iter().enumerate() {
             match declaration {
-                ToolDeclaration::Function(_) => {
+                ToolDeclaration::Function(tool) => {
                     if !standalone {
+                        recipients.push(format!("[func_name] (e.g., {})", tool.name()));
                         rendering.push_text("\n{\"name\": \"\", \"description\": \"\"}", None);
                         standalone = true;
                     }
                 }
                 ToolDeclaration::Namespace(namespace) => {
                     names.get_or_insert_with(HashSet::new);
+                    recipients.push(format!("{}.*", namespace.name()));
+
+                    // Deferred namespaces advertise the lookup mechanism even when every member is hidden.
+                    json.clear();
+                    json.push_str(r#"{"name": "#);
+                    write_string(&escape(namespace.name()), &mut json);
+                    json.push_str(r#", "description": "#);
+                    let description = escape(namespace.description());
+                    if namespace.defer_loading() {
+                        let description = match (names_only, description.is_empty()) {
+                            (true, _) => "[deferred: use tool_search to load descriptions and schemas]".to_string(),
+                            (false, true) => "[deferred: use tool_search to discover functions]".to_string(),
+                            (false, false) => {
+                                format!("{description} [deferred: use tool_search to discover functions]")
+                            }
+                        };
+                        write_string(&description, &mut json);
+                        json.push_str(r#", "has_deferred_functions": true"#);
+                    } else {
+                        write_string(&description, &mut json);
+                    }
+                    json.push('}');
+
                     rendering.push_text("\n", None);
                     rendering.begin_region(Region::ToolDeclaration { tool: index });
-                    rendering.push_text(&format_namespace(namespace, self.deferred_tool_names_only), None);
+                    rendering.push_text(&json, None);
                     rendering.end_region();
                 }
             }
@@ -579,11 +672,42 @@ impl<T: Tokenizer> MuseRenderer<T> {
                 } else {
                     tool.defer_loading().unwrap_or(false)
                 };
-                if deferred_namespace && deferred && !self.deferred_tool_names_only {
+                if deferred_namespace && deferred && !names_only {
                     continue;
                 }
 
-                let json = format_tool(&name, tool, deferred, self.deferred_tool_names_only)?;
+                json.clear();
+                json.push_str(r#"{"name": "#);
+                write_string(&escape(&name), &mut json);
+                json.push_str(r#", "description": "#);
+                if deferred {
+                    // The space before the annotation is present even for an empty description in the default mode.
+                    let mut description =
+                        if names_only { String::new() } else { format!("{} ", escape(tool.description())) };
+                    description.push_str("[deferred: use tool_search to load full schema]");
+                    write_string(&description, &mut json);
+                    json.push_str(r#", "defer_loading": true"#);
+                } else {
+                    write_string(&escape(tool.description()), &mut json);
+                    json.push_str(r#", "parameters": "#);
+
+                    // The template supplies a schema for empty parameters and closes object schemas by default.
+                    let parameters = tool.parameters();
+                    if parameters.is_truthy() {
+                        let mut schema = parameters.to_json(JsonFormat::Spaced)?;
+                        if matches!(parameters, JsonValue::Object(_))
+                            && parameters.get("additionalProperties").is_none()
+                        {
+                            schema.pop();
+                            schema.push_str(", \"additionalProperties\": false}");
+                        }
+                        json.push_str(&escape(&schema));
+                    } else {
+                        json.push_str(EMPTY_PARAMETERS);
+                    }
+                }
+                json.push('}');
+
                 rendering.push_text("\n", None);
                 rendering.begin_region(Region::ToolDeclaration { tool: index });
                 rendering.push_text(&json, None);
@@ -591,7 +715,7 @@ impl<T: Tokenizer> MuseRenderer<T> {
             }
         }
         rendering.push_text("\n\n", None);
-        Ok(())
+        Ok(recipients)
     }
 
     /// Appends the generation prompt `<|start|>assistant` to `rendering`. The model samples the text after it, so it is
@@ -793,12 +917,32 @@ impl<T: Tokenizer> MuseRenderer<T> {
         index: usize,
     ) -> Result<(), RendererError> {
         validate_tool_name(tool_call.name())?;
-        let arguments = format_arguments(tool_call)?;
+
+        // `ToolCall::new` validates that the arguments form an object.
+        let JsonValue::Object(arguments) = tool_call.arguments() else { unreachable!() };
+        let mut markup = String::new();
+        for (key, value) in arguments {
+            let value = if let JsonValue::String(text) = value {
+                Cow::Borrowed(text.as_str())
+            } else {
+                Cow::Owned(value.to_json(JsonFormat::Spaced)?)
+            };
+
+            // The release has no escape for this delimiter, even in strings inside JSON values.
+            if value.contains("</atem:parameter>") {
+                return Err(RendererError::InvalidConversation {
+                    message: format!("the value of tool argument `{key}` contains the closing tag `</atem:parameter>`"),
+                });
+            }
+            writeln!(markup, "<atem:parameter name=\"{}\">{}</atem:parameter>", escape_attribute(key), escape(&value))
+                .unwrap();
+        }
+
         self.render_assistant_header(rendering, &escape_header(tool_call.name()), Some(index))?;
         rendering.push_text("<atem:function_calls>\n<atem:invoke name=\"", None);
         rendering.push_text(&escape_attribute(tool_call.name()), Some(index));
         rendering.push_text("\">\n", None);
-        rendering.push_text(&arguments, Some(index));
+        rendering.push_text(&markup, Some(index));
         rendering.push_text("</atem:invoke>\n</atem:function_calls>", None);
         Ok(())
     }
@@ -917,20 +1061,34 @@ impl ResponseFormat for MuseResponseFormat {
                 self.state = MuseResponseState::Header { start: range.start, prefix: " to=", text: String::new() };
                 return self.process(piece, range, writer);
             }
-            (MuseResponseState::Header { start, prefix, text }, ResponsePiece::Text(next)) => {
-                text.push_str(next);
-                if !text.starts_with(*prefix) && !prefix.starts_with(text.as_str()) {
-                    return Err(unexpected_header(prefix, *start));
+            (
+                MuseResponseState::Header { start, prefix, text },
+                ResponsePiece::Text(_) | ResponsePiece::Marker("<|message|>"),
+            ) => {
+                if let ResponsePiece::Text(next) = piece {
+                    text.push_str(next);
                 }
-            }
-            (MuseResponseState::Header { start, prefix, text }, ResponsePiece::Marker("<|message|>")) => {
-                let (kind, start) = match text.strip_prefix(*prefix) {
+
+                // A partial prefix can still match until the message marker closes the header.
+                let recipient = text.strip_prefix(*prefix);
+                let partial = matches!(piece, ResponsePiece::Text(_));
+                if partial && (recipient.is_some() || prefix.starts_with(text.as_str())) {
+                    return Ok(());
+                }
+
+                let (kind, start) = match recipient {
                     Some("self") => (ResponsePartKind::Reasoning, *start),
                     Some("commentary") => (ResponsePartKind::Commentary, *start),
                     // The region of content excludes the header, like the region of a rendered content part.
                     Some("user") => (ResponsePartKind::Text, range.end),
                     Some(_) => (ResponsePartKind::ToolCall, *start),
-                    None => return Err(unexpected_header(prefix, *start)),
+                    None => {
+                        return Err(RendererError::MalformedResponse {
+                            message: format!(
+                                "expected the header `{prefix}{{recipient}}` in the block at position {start}"
+                            ),
+                        });
+                    }
                 };
                 writer.start_part(kind, start);
                 self.state = if kind == ResponsePartKind::ToolCall {
@@ -1149,32 +1307,6 @@ enum InvocationState {
     Invalid,
 }
 
-/// Returns the error for the block at `position`, whose header does not start with `prefix`.
-fn unexpected_header(prefix: &str, position: usize) -> RendererError {
-    RendererError::MalformedResponse {
-        message: format!("expected the header `{prefix}{{recipient}}` in the block at position {position}"),
-    }
-}
-
-/// Returns the reasoning strength for `reasoning_effort`, where [`None`] and an empty name select the default strength.
-fn reasoning_strength(reasoning_effort: Option<&ReasoningEffort>) -> Result<&'static str, RendererError> {
-    match reasoning_effort {
-        None => Ok("512"),
-        Some(ReasoningEffort::Named(name)) => match name.as_str() {
-            "low" => Ok("8"),
-            "medium" => Ok("32"),
-            "high" => Ok("256"),
-            "" | "xhigh" => Ok("512"),
-            _ => Err(RendererError::InvalidConversation {
-                message: format!("unknown reasoning effort `{name}`, expected `low`, `medium`, `high`, or `xhigh`"),
-            }),
-        },
-        Some(ReasoningEffort::Value(value)) => Err(RendererError::InvalidConversation {
-            message: format!("the Muse Glimmer 1.5 renderer accepts only named reasoning efforts but got `{value}`"),
-        }),
-    }
-}
-
 /// Returns the error for `content`, which is media that messages with the role `role` cannot have.
 fn unsupported_media(role: Role, content: &ContentPart) -> RendererError {
     if matches!(content, ContentPart::ImageGrid { .. }) {
@@ -1190,31 +1322,6 @@ fn unsupported_media(role: Role, content: &ContentPart) -> RendererError {
     RendererError::InvalidConversation { message }
 }
 
-/// Returns the escaped text of `system`, the leading instructions, and the position at which each of its content
-/// parts ends. Only in this message does the template rename reasoning effort to strength.
-fn format_instructions(system: &Message) -> Result<(String, Vec<usize>), RendererError> {
-    let mut text = String::new();
-    let mut ends = Vec::new();
-    for part in system.content() {
-        let ContentPart::Text(value) = part else {
-            return Err(unsupported_media(system.role(), part));
-        };
-
-        // The template renames the phrase in the joined text, so its first bytes can be in earlier parts.
-        let start = text.floor_char_boundary((text.len() + 1).saturating_sub("reasoning effort".len()));
-        text.push_str(&escape(value));
-        let renamed = text
-            .split_off(start)
-            .replace("Reasoning effort", "Reasoning strength")
-            .replace("Reasoning Effort", "Reasoning Strength")
-            .replace("reasoning effort", "reasoning strength")
-            .replace("REASONING EFFORT", "REASONING STRENGTH");
-        text.push_str(&renamed);
-        ends.push(text.len());
-    }
-    Ok((text, ends))
-}
-
 /// Rejects tool names that the template reserves for reasoning and visible assistant text.
 fn validate_tool_name(name: &str) -> Result<(), RendererError> {
     if matches!(name, "self" | "commentary" | "user") {
@@ -1223,123 +1330,6 @@ fn validate_tool_name(name: &str) -> Result<(), RendererError> {
         });
     }
     Ok(())
-}
-
-/// Returns the metadata line for a namespace. Deferred namespaces advertise the lookup mechanism even if the
-/// template hides every member.
-fn format_namespace(namespace: &ToolNamespace, names_only: bool) -> String {
-    let mut json = String::from(r#"{"name": "#);
-    write_string(&escape(namespace.name()), &mut json);
-    json.push_str(r#", "description": "#);
-    let description = escape(namespace.description());
-    if namespace.defer_loading() {
-        let description = match (names_only, description.is_empty()) {
-            (true, _) => "[deferred: use tool_search to load descriptions and schemas]".to_string(),
-            (false, true) => "[deferred: use tool_search to discover functions]".to_string(),
-            (false, false) => format!("{description} [deferred: use tool_search to discover functions]"),
-        };
-        write_string(&description, &mut json);
-        json.push_str(r#", "has_deferred_functions": true"#);
-    } else {
-        write_string(&description, &mut json);
-    }
-    json.push('}');
-    json
-}
-
-/// Returns the JSON object that defines `tool` under its possibly qualified `name`.
-fn format_tool(name: &str, tool: &Tool, deferred: bool, names_only: bool) -> Result<String, RendererError> {
-    let mut json = String::from(r#"{"name": "#);
-    write_string(&escape(name), &mut json);
-    json.push_str(r#", "description": "#);
-    if deferred {
-        // The space before the annotation is present even for an empty description in the default mode.
-        let mut description = if names_only { String::new() } else { format!("{} ", escape(tool.description())) };
-        description.push_str("[deferred: use tool_search to load full schema]");
-        write_string(&description, &mut json);
-        json.push_str(r#", "defer_loading": true}"#);
-        return Ok(json);
-    }
-    write_string(&escape(tool.description()), &mut json);
-    json.push_str(r#", "parameters": "#);
-
-    // The template supplies a schema for empty parameters and closes non-empty object schemas by default.
-    let parameters = tool.parameters();
-    if parameters.is_truthy() {
-        let mut schema = parameters.to_json(JsonFormat::Spaced)?;
-        if matches!(parameters, JsonValue::Object(_)) && parameters.get("additionalProperties").is_none() {
-            schema.pop();
-            schema.push_str(", \"additionalProperties\": false}");
-        }
-        json.push_str(&escape(&schema));
-    } else {
-        json.push_str(EMPTY_PARAMETERS);
-    }
-    json.push('}');
-    Ok(json)
-}
-
-/// Returns the recipient list with namespace wildcards and an example of a standalone function. The template sorts
-/// the unescaped names by Unicode code point before escaping them for the header.
-fn format_valid_recipients(tools: &[ToolDeclaration]) -> String {
-    let mut text = String::from(concat!(
-        "Use the appropriate recipient for each message:\n\n",
-        "- \"self\": private reasoning and tool planning.\n",
-        "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including ",
-        "messages sent to the user before or between tool calls.\n",
-    ));
-    let mut recipients = "\"self\", \"commentary\"".to_string();
-    if !tools.is_empty() {
-        text.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
-        let mut names = Vec::new();
-        let mut standalone = false;
-        for declaration in tools {
-            match declaration {
-                ToolDeclaration::Function(tool) => {
-                    if !standalone {
-                        names.push(format!("[func_name] (e.g., {})", tool.name()));
-                        standalone = true;
-                    }
-                }
-                ToolDeclaration::Namespace(namespace) => names.push(format!("{}.*", namespace.name())),
-            }
-        }
-        names.sort_unstable();
-        names.dedup();
-        for name in names {
-            write!(recipients, ", \"{}\"", escape_header(&name)).unwrap();
-        }
-    }
-    text.push_str(concat!(
-        "- \"user\": messages that end the assistant turn, such as a completed response or clarification question ",
-        "that waits for the user's reply; do not use for pre-tool updates or partial responses.\n",
-    ));
-    write!(text, "\n# Valid recipients: {recipients}, \"user\".").unwrap();
-    text
-}
-
-/// Returns the `<atem:parameter>` markup of the arguments of `tool_call`.
-fn format_arguments(tool_call: &ToolCall) -> Result<String, RendererError> {
-    // `ToolCall::new` validates that the arguments form an object.
-    let JsonValue::Object(arguments) = tool_call.arguments() else { unreachable!() };
-    let mut markup = String::new();
-    for (key, value) in arguments {
-        let value = if let JsonValue::String(text) = value {
-            Cow::Borrowed(text.as_str())
-        } else {
-            Cow::Owned(value.to_json(JsonFormat::Spaced)?)
-        };
-
-        // The release has no escape for this delimiter, even in strings inside JSON values.
-        if value.contains("</atem:parameter>") {
-            return Err(RendererError::InvalidConversation {
-                message: format!("the value of tool argument `{key}` contains the closing tag `</atem:parameter>`"),
-            });
-        }
-        writeln!(markup, "<atem:parameter name=\"{}\">{}</atem:parameter>", escape_attribute(key), escape(&value))
-            .unwrap();
-    }
-    Ok(markup)
 }
 
 /// Escapes each text part before concatenation, as the template does for control strings and media placeholders.
@@ -1401,7 +1391,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use sha2::{Digest, Sha256};
 
-    use crate::renderers::conversations::{ResponseTokens, Turn};
+    use crate::renderers::conversations::{ResponseTokens, Tool, Turn};
     use crate::renderers::json::JsonError;
     use crate::renderers::responses::{ResponseDelta, ResponseEnd, ResponseTextParser, ToolCallArguments};
     use crate::renderers::tests::{
@@ -2924,14 +2914,16 @@ mod tests {
             ],
         );
 
-        // A wrong header is an error as soon as it arrives.
-        let mut parser = ResponseTextParser::new(MuseResponseFormat::default());
-        assert!(parser.process(" t").is_ok());
-        assert!(matches!(
-            parser.process("q"),
-            Err(RendererError::MalformedResponse { message })
-                if message == "expected the header ` to={recipient}` in the block at position 0",
-        ));
+        // Reject a partial prefix as soon as the next text contradicts it or the marker closes the header.
+        for next in ["q", "<|message|>"] {
+            let mut parser = ResponseTextParser::new(MuseResponseFormat::default());
+            assert_eq!(parser.process(" t"), Ok(Vec::new()));
+            assert!(matches!(
+                parser.process(next),
+                Err(RendererError::MalformedResponse { message })
+                    if message == "expected the header ` to={recipient}` in the block at position 0",
+            ));
+        }
     }
 
     #[allow(clippy::single_range_in_vec_init)]

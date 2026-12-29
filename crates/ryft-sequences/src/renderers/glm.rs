@@ -144,9 +144,9 @@ const TOOL_CALL_EXAMPLE: &str = concat!(
 /// of a second. The vision encoder supplies the features separately. The model has no audio encoder. Earlier releases
 /// accept only text.
 ///
-/// At a rounding boundary, converting a floating-point timestamp to [`Duration`](std::time::Duration) can lose a
-/// fraction of a nanosecond that affects the last digit. To reproduce the processor's text exactly in this case,
-/// format the original seconds with one decimal place before converting the result to a duration.
+/// For parity with the processor, divide the original frame index by the frame rate and pass the result directly
+/// to [`VideoTimestamp::from_secs_f64`](crate::VideoTimestamp::from_secs_f64). Rounding to nanoseconds first can
+/// change the last digit of the rendered timestamp.
 ///
 /// # Tokenizer
 ///
@@ -1379,7 +1379,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    use crate::renderers::conversations::{ResponseTokens, ToolNamespace, Turn, VideoFrame};
+    use crate::renderers::conversations::{ResponseTokens, ToolNamespace, Turn, VideoFrame, VideoTimestamp};
     use crate::renderers::responses::{ResponseDelta, ResponseTextParser};
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
@@ -2165,7 +2165,10 @@ mod tests {
         for (content, expected) in [
             (ContentPart::Audio { token_count: 1 }, "GLM 5.4 does not accept audio"),
             (ContentPart::ImageGrid { rows: 1, columns: 1 }, "the GLM 5.4 format has no image grids"),
-            (ContentPart::video(1, []), "video timestamps must be non-empty and in presentation order"),
+            (
+                ContentPart::video::<VideoTimestamp>(1, []),
+                "video timestamps must be non-empty and in presentation order",
+            ),
             (
                 ContentPart::video(1, [2, 1].map(Duration::from_millis)),
                 "video timestamps must be non-empty and in presentation order",
@@ -2604,18 +2607,21 @@ mod tests {
         let renderer = release_renderer(GlmTemplate::V5_4);
         assert_reasoning_and_tool_order(&renderer);
 
-        // Glm5NextProcessor in Transformers 5.27.1 rounds the first timestamp of each group to one decimal place.
+        // Glm5NextProcessor in Transformers 5.27.1 prints frame 1,500 as 50.1 seconds. Rounding the presentation
+        // time to nanoseconds before formatting would produce 50.0 seconds.
+        let frame_rate = 30_000.0 / 1_001.0;
+        let timestamps = [0, 112, 1_500].map(|index| VideoTimestamp::from_secs_f64(index as f64 / frame_rate).unwrap());
         let user = Message::new(Role::User)
             .with_content_part(ContentPart::Image { token_count: 2 })
             .with_text("Q")
-            .with_content_part(ContentPart::video(2, [0, 3_760, 50_050].map(Duration::from_millis)));
+            .with_content_part(ContentPart::video(2, timestamps));
         let prompt = renderer.render_prompt(&Conversation::new(vec![user])).unwrap();
         assert_eq!(
             prompt.tokens(),
             &[
                 154822, 154824, 154826, 25062, 287, 29905, 371, 25, 7487, 154827, 154830, 154854, 154854, 154831, 48,
-                154832, 154830, 154854, 154854, 154831, 15, 13, 15, 6486, 154830, 154854, 154854, 154831, 18, 13, 23,
-                6486, 154830, 154854, 154854, 154831, 99200, 13, 15, 6486, 154833, 154828, 154841,
+                154832, 154830, 154854, 154854, 154831, 15, 13, 15, 6486, 154830, 154854, 154854, 154831, 18, 13, 22,
+                6486, 154830, 154854, 154854, 154831, 99200, 13, 16, 6486, 154833, 154828, 154841,
             ],
         );
         assert_eq!(prompt.image_spans(), from_ref(&(11..13)));
