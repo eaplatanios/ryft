@@ -32,14 +32,14 @@ were built. Read that list before you conclude that an item does not exist.
 - An item behind a feature that the list does not name has no page. The pages do not mark which feature an item
   needs, so the list and the `[features]` table of the crate are the places to look.
 - The list follows the profile in [`docs/api.toml`](https://github.com/eaplatanios/ryft/blob/main/docs/api.toml),
-  which adds features to the defaults of each crate. The profile enables none of the features that select an
-  accelerator plugin, such as `cuda-13` or `metal`.
+  which adds features to the defaults of each crate. The profile includes the features that select an accelerator
+  plugin, such as `cuda-13` or `metal`, so the items behind them have pages.
 - `ryft-mlir` has no pages on this site, because they are the largest part of the reference and the site would exceed
   the size that GitHub Pages serves. The pages of the other crates still show the items that use it, and a link from
   one of them to a `ryft_mlir` item leads nowhere. The entry page links to the source of `ryft-mlir` at the documented
   commit.
 - `ryft-models` and `ryft-sequences` have no pages on this site either. They are not ready for release, and this guide
-  does not cover them yet.
+  does not cover them yet. The pages of `ryft` therefore leave out its `models` and `sequences` features.
 
 ## The Complete Reference
 

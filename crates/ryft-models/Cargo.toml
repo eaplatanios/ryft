@@ -2,6 +2,7 @@
 name = "ryft-models"
 version = "0.0.1"
 readme = "README.md"
+documentation = "https://docs.rs/ryft-models"
 description = "Model definitions and checkpoint importers for Ryft."
 keywords = ["ryft", "models", "checkpoints", "language-models", "machine-learning"]
 

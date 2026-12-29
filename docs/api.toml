@@ -51,14 +51,21 @@ denied-lints = [
 
 # The facade re-exports whole crates, which rustdoc lists on its index page instead of giving them pages of their own.
 # `cutile` enables `cuda`, so the index must link to `ryft_cuda`.
+#
+# The `models` and `sequences` features are left out, because their crates are not ready for release. Both also depend
+# on `tokenizers`, whose dependencies add blanket implementations to every page of the facade. These take about 70 MB,
+# which exceeds the budget, and contain links that lead nowhere.
 [[packages]]
 name = "ryft"
 features = [
-  "checkpoints", "datasets", "optimizers", "sequences", "cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron",
-  "metal", "mps",
+  "checkpoints", "datasets", "optimizers", "cutile", "mosaic", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal",
+  "mps",
 ]
 pages = true
-gated-texts = [{ page = "ryft/index.html", text = "../ryft_cuda/index.html" }]
+gated-texts = [
+  { page = "ryft/index.html", text = "../ryft_cuda/index.html" },
+  { page = "ryft/index.html", text = "../ryft_mosaic/index.html" },
+]
 
 [[packages]]
 name = "ryft-checkpoints"
@@ -120,6 +127,7 @@ reason = """
 # leaves out their pages as well. Give them pages again when they are released.
 [[packages]]
 name = "ryft-models"
+features = ["mosaic"]
 pages = false
 reason = "It is not ready for release, and the guide does not cover it yet."
 
@@ -156,6 +164,7 @@ gated-pages = ["ryft_rocm/xla/index.html"]
 
 [[packages]]
 name = "ryft-sequences"
+features = ["parallel"]
 pages = false
 reason = "It is not ready for release, and the guide does not cover it yet."
 

@@ -185,10 +185,10 @@ pub use manipulation::{
     RESHAPE_OPERATION_NAME, REVERSE_OPERATION_NAME, ReducePrecision, ReducePrecisionOperation, Reshape,
     ReshapeOperation, Reverse, ReverseOperation, SCATTER_OPERATION_NAME, SLICE_OPERATION_NAME, Scatter,
     ScatterDimensionNumbers, ScatterMode, ScatterOperation, ScatterOptions, ScatterReductionKind,
-    SerializedBroadcastOperation, SerializedCastOperation, SerializedGatherMode, SerializedGatherOperation,
-    SerializedReshapeOperation, SerializedSliceOperation, Slice, SliceOperation, TRANSFER_TO_MEMORY_OPERATION_NAME,
-    TRANSPOSE_OPERATION_NAME, TransferToMemory, TransferToMemoryOperation, Transpose, TransposeOperation,
-    UPDATE_SLICE_OPERATION_NAME, UpdateSlice, UpdateSliceOperation,
+    SerializedBroadcastOperation, SerializedCastOperation, SerializedDynamicSliceOperation, SerializedGatherMode,
+    SerializedGatherOperation, SerializedReshapeOperation, SerializedSliceOperation, Slice, SliceOperation,
+    TRANSFER_TO_MEMORY_OPERATION_NAME, TRANSPOSE_OPERATION_NAME, TransferToMemory, TransferToMemoryOperation,
+    Transpose, TransposeOperation, UPDATE_SLICE_OPERATION_NAME, UpdateSlice, UpdateSliceOperation,
 };
 pub use quantization::{
     BlockDequantize, BlockGlobalScale, BlockQuantize, BlockQuantizedValue, BlockQuantizer, BlockScaleFormat,

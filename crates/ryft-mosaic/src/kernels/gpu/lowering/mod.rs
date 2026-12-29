@@ -248,6 +248,7 @@ use ryft_core::{
 use ryft_kernels::{
     GridExecution, KernelExtension, KernelOperation, KernelParameterAccess, KernelSchedule, VerifiedKernel,
 };
+use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf};
 use ryft_mlir::{
     Attribute, Block, Context, DetachedBlock, DetachedOp, Module, Operation, OperationRef, Type, TypeRef,
@@ -1841,6 +1842,25 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<KernelValue<'c, 't>, Error> {
         let value = self.mlir_context.integer_attribute(self.mlir_context.signless_integer_type(width), bits as i64);
         append(block, arith::constant(value, self.location)?)
+    }
+
+    /// Collects `elements` of the given type in one register vector.
+    fn register_vector(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        elements: &[KernelValue<'c, 't>],
+        data_type: DataType,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let element = element_type(self.mlir_context, data_type)?;
+        let dimensions = [VectorTypeDimension::Fixed(elements.len())];
+        let vector = self.mlir_context.vector_type(element, &dimensions, self.location)?;
+        let mut result = append(block, llvm::undef(vector, self.location)?)?;
+        for (position, &value) in elements.iter().enumerate() {
+            let index = self.integer(block, 32, position as u64)?;
+            result = append(block, llvm::insert_element(result, value, index, vector.as_ref(), self.location)?)?;
+        }
+
+        Ok(result)
     }
 
     /// Emits a native integer result for operations without a round-trippable NVVM wrapper.

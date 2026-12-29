@@ -192,11 +192,15 @@ fn test_mosaic_waits() {
                         pending = operation.integer_attribute(nvgpu::NUM_GROUPS_ATTRIBUTE).unwrap().signless_value();
                         waits.push(pending);
                     }
-                    "arith.addf" => consumers.push(pending),
+                    "arith.addf" => consumers.push((operation.parent_operation().unwrap(), pending)),
                     _ => {}
                 }
                 WalkResult::Advance
             });
+
+            // One iteration of a loop adds several elements of a tile.
+            consumers.dedup();
+            let consumers = consumers.into_iter().map(|(_, pending)| pending).collect::<Vec<_>>();
             let compiled = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
             let shared = compiled.shared_memory_bytes();
             let bytes = compiled.module().len();

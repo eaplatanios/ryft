@@ -46,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Buckets support functions that call portable kernels and inputs split unevenly across several devices.
 - Added support for `UpdateSliceOperation` with updates that span whole dynamic axes. The result keeps the input's
   runtime extents, including when a slice pullback writes a strided window along another axis.
+- Added support for `DynamicSliceOperation` and `DynamicUpdateSliceOperation` with windows spanning whole dynamic
+  axes. Partial windows still clamp their runtime starts against the logical input extents.
 
 ### Changed
 

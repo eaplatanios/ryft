@@ -86,7 +86,8 @@ impl MosaicGpuCustomCallAdapter {
     /// Two to eight devices form a ring in mesh order. A peer input reads from the preceding device and a peer
     /// output writes to the next. Signals, waits and transfers run before the body, at each
     /// [exchange point](crate::kernels::gpu::ExplicitKernel::exchange) and after the body. Use
-    /// [`Self::bind_multimem_peers`] to require symmetric mappings for eligible transfers.
+    /// [`Self::bind_multimem_peers`] to require symmetric mappings for eligible transfers. A transfer between disjoint
+    /// windows is fastest if both windows start at a multiple of 16 bytes and their length is one as well.
     ///
     /// A device can run a grid of several blocks if the kernel has no exchange points and its protocol starts with
     /// [`PeerStep::Run`](ryft_kernels::PeerStep::Run). Each block counts its completion in device memory. The last

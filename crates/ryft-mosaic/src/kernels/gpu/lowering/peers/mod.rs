@@ -593,7 +593,7 @@ impl Plan {
                 let sources = (transfer.source().owners() & !(1 << rank)).count_ones() as usize;
                 work[0] += transfer.destination().bytes().len();
                 work[1] += sources * transfer.source().bytes().len();
-                work[2] += transfers::groups(transfer, threads).1;
+                work[2] += transfers::groups(transfer, false, threads).1;
             }
 
             stored = stored.max(work[0]);
@@ -840,7 +840,7 @@ impl<'c, 't> PeerMemory<'c, 't> {
                     let index = append(block, arith::addi(block_id, shift, location)?)?;
                     let index = append(block, arith::remui(index, size, location)?)?;
                     self.transfer(lowering, block, transfer, Some((index, blocks)))?;
-                    assigned += transfers::groups(transfer, threads).1;
+                    assigned += transfers::groups(transfer, false, threads).1;
                 }
 
                 Ok(())
@@ -2129,8 +2129,8 @@ mod tests {
 
         // Counts the uses of the offsets of symmetric outputs, the alias fences and the multicast stores.
         let context = Context::new();
-        let verified = kernel.definition().verify().unwrap();
-        let compile = |plan: &PeerPlan, workers| {
+        let compile = |kernel: &PeerKernel<GpuOperation>, options: &Options, plan: &PeerPlan, workers| {
+            let verified = kernel.definition().verify().unwrap();
             let options = options.clone().with_peers(plan.clone());
             let schedule = KernelSchedule::default().with_persistent_workers(NonZeroUsize::new(workers).unwrap());
             let module = Compiler.module(&context, &verified, &target, &options, &schedule).unwrap();
@@ -2157,11 +2157,15 @@ mod tests {
         // the body and one or two for the stores of each rank. Shared multicasts need no alias fence.
         let blocks = "32 blocks to store 524288 and load 0 bytes before the body";
         let reason = "through ordinary instead of multicast addresses";
-        assert_eq!(compile(&ordinary, 148), ([0, 0, 0], KernelSetting::Applied(blocks.into())));
-        assert_eq!(compile(&symmetric, 148), ([10, 0, 0], KernelSetting::Applied(format!("{blocks}, {reason}"))));
-        assert_eq!(compile(&symmetric, 1).0, [6, 2, 32]);
+        assert_eq!(compile(&kernel, &options, &ordinary, 148), ([0, 0, 0], KernelSetting::Applied(blocks.into())));
+        assert_eq!(
+            compile(&kernel, &options, &symmetric, 148),
+            ([10, 0, 0], KernelSetting::Applied(format!("{blocks}, {reason}")))
+        );
+        assert_eq!(compile(&kernel, &options, &symmetric, 1).0, [6, 2, 32]);
 
-        // The blocks share a reduction of inputs, which never uses multicast addresses. The later multicast still does.
+        // The blocks share a reduction of inputs, which never uses multicast addresses. The later multicast still does,
+        // so each rank needs an alias fence before the multicast and another one before the signal.
         let elements = 1 << 14;
         let (kernel, options) = transfer_kernel(2 * elements, &[elements, 8], false);
         let steps = [0, 1].map(|rank| {
@@ -2179,11 +2183,12 @@ mod tests {
         });
 
         let protocol = kernel.verify_protocol(&mesh, [&steps[0], &steps[1]]).unwrap();
-        let options = options.with_peers(PeerPlan::new(&protocol).unwrap().with_multimem(&target).unwrap());
-        let verified = kernel.definition().verify().unwrap();
-        let report = Compiler.report(&verified, &target, &options, &KernelSchedule::default());
+        let mixed = PeerPlan::new(&protocol).unwrap().with_multimem(&target).unwrap();
+        assert_eq!(mixed.symmetric_outputs(), [1]);
+
         let blocks = "16 blocks to store 65536 and load 65536 bytes before the body";
-        assert_eq!(report.settings()["peer_transfer_blocks"], KernelSetting::Applied(blocks.into()));
+        let expected = ([3, 4, 2], KernelSetting::Applied(blocks.into()));
+        assert_eq!(compile(&kernel, &options, &mixed, 148), expected);
     }
 
     #[test]
@@ -2777,7 +2782,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires two peer-connected B200 GPUs and PJRT_PLUGIN_CUDA_13_LIB"]
-    fn test_bind_peers_narrow_sum_gpu() {
+    fn test_bind_peers_ordered_sum_gpu() {
         let session = gpu_session();
         let devices = session.client().addressable_devices().unwrap();
         let logical = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
@@ -2785,31 +2790,33 @@ mod tests {
         let mesh = DeviceMesh::new(logical, devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect())
             .unwrap();
 
-        // Both transfers overlap by all but one element, in opposite directions. The final strip contains a single
-        // element. Rank one must observe the complete multicast before it can return.
+        // Rank one must observe the complete multicast before it can return.
         let publish = PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]);
         let ready = PeerStep::Wait { semaphore: 0, count: 2 };
-        let first = PeerWindow::new(1, 0);
-        let second = PeerWindow::new(1, 1);
-        let sender = [
-            PeerStep::Run,
-            publish,
-            ready,
-            PeerStep::LoadReduce { source: first, destination: second, elements: 257, reduction: PeerReduction::Sum },
-            PeerStep::MulticastStore { source: second, destination: first, elements: 257 },
-            PeerStep::Signal(&[PeerSignal::Single { rank: 1, semaphore: 1, count: 1 }]),
-        ];
+        let sender = |second, elements| {
+            let (first, second) = (PeerWindow::new(1, 0), PeerWindow::new(1, second));
+            [
+                PeerStep::Run,
+                publish,
+                ready,
+                PeerStep::LoadReduce { source: first, destination: second, elements, reduction: PeerReduction::Sum },
+                PeerStep::MulticastStore { source: second, destination: first, elements },
+                PeerStep::Signal(&[PeerSignal::Single { rank: 1, semaphore: 1, count: 1 }]),
+            ]
+        };
+
         let receiver = [PeerStep::Run, publish, ready, PeerStep::Wait { semaphore: 1, count: 1 }];
 
         // Exercise signed overflow, ties at the last finite FP8 value and cancellation. Exact host bytes distinguish a
         // saturated result from the required infinity or NaN.
         for (data_type, maximum, increment) in [
-            (DataType::BF16, 256.0f32, 1.0),
+            (DataType::F32, 16_777_216.0f32, 1.0),
+            (DataType::BF16, 256.0, 1.0),
             (DataType::F16, 2048.0, 1.0),
             (DataType::F8E4M3FN, 448.0, 16.0),
             (DataType::F8E5M2, 57344.0, 4096.0),
         ] {
-            let input_type = ArrayType::new_static(data_type, [258]);
+            let input_type = ArrayType::new_static(data_type, [1024]);
             let input = KernelParameter::whole_array(input_type, KernelParameterAccess::ReadOnly).unwrap();
             let output = input.clone().with_access(KernelParameterAccess::WriteOnly);
             let operation = KernelCallOperation::new(Grid::empty(), vec![input, output]).unwrap();
@@ -2817,17 +2824,24 @@ mod tests {
                 KernelDefinition::trace(operation, |(references, _)| references[1].write(&references[0].read()?))
                     .unwrap();
             let kernel = PeerKernel::new(definition, vec![PeerBinding::Output { parameter: 1 }]).unwrap();
-            let protocol = kernel.verify_protocol(&mesh, [&sender, &receiver]).unwrap();
             let inputs = [
                 [maximum, maximum, -maximum, 1.0, -1.0, 0.25, -3.0],
                 [increment, 2.0 * increment, -2.0 * increment, -1.0, 1.0, 0.125, 4.0],
             ]
             .map(|values| {
-                let values = Array::vector(values.into_iter().cycle().take(258).collect()).unwrap();
+                let values = Array::vector(values.into_iter().cycle().take(1024).collect()).unwrap();
                 [values.convert_element_type(data_type).unwrap()]
             });
-            let input_type = ArrayType::new_static(data_type, [516]).with_sharding(sharding.clone()).unwrap();
-            check_native_peer(&session, &protocol, Options::default(), [input_type], &[inputs]);
+
+            let input_type = ArrayType::new_static(data_type, [2048]).with_sharding(sharding.clone()).unwrap();
+
+            // The first windows overlap by all but one element, in opposite directions, and their final strip contains
+            // a single element. The others are disjoint: whole groups of 16 bytes, an odd count and a misaligned start.
+            for (second, elements) in [(1, 257), (512, 512), (512, 511), (513, 511)] {
+                let protocol = kernel.verify_protocol(&mesh, [&sender(second, elements), &receiver]).unwrap();
+                let types = [input_type.clone()];
+                check_native_peer(&session, &protocol, Options::default(), types, std::slice::from_ref(&inputs));
+            }
         }
     }
 
@@ -3377,11 +3391,13 @@ mod tests {
     #[ignore = "requires two peer-connected B200 GPUs and PJRT_PLUGIN_CUDA_13_LIB"]
     fn test_bind_peers_leading_transfers_buffer_offsets_gpu() {
         // Each rank gathers two arrays that only the following addition reads. XLA places both in one allocation, so at
-        // least one of them does not start at the address that the table holds for a symmetric buffer.
+        // least one of them does not start at the address that the table holds for a symmetric buffer. Both also hold a
+        // reduction of the inputs behind the gathered elements.
         fn check<const N: usize>(session: &Session) {
             let elements = 1 << 17;
             let (mesh, sharding) = vector_mesh(session, N);
-            let (kernel, options) = transfer_kernel(2 * elements, &[N * elements; 2], false);
+            let reduced = 1 << 14;
+            let (kernel, options) = transfer_kernel(2 * elements, &[N * elements + reduced; 2], false);
             let kernel = PeerKernel::new_with_ranks(kernel.definition().clone(), vec![], N).unwrap();
             let steps: [_; N] = std::array::from_fn(|rank| {
                 let copy = |index| PeerStep::MulticastStore {
@@ -3389,9 +3405,19 @@ mod tests {
                     destination: PeerWindow::new(2 + index, rank * elements),
                     elements,
                 };
+
+                let reduce = |index| PeerStep::LoadReduce {
+                    source: PeerWindow::new(1, (rank + index) * reduced),
+                    destination: PeerWindow::new(2 + index, N * elements),
+                    elements: reduced,
+                    reduction: PeerReduction::Sum,
+                };
+
                 [
                     copy(0),
                     copy(1),
+                    reduce(0),
+                    reduce(1),
                     PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]),
                     PeerStep::Run,
                     PeerStep::Wait { semaphore: 0, count: N as u32 },

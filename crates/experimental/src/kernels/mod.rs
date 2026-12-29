@@ -1938,17 +1938,20 @@ mod gpu {
             let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
             assert_eq!(module.verify(), Ok(true));
             let mut matrix_instructions = 0;
-            let mut exponentials = 0;
+            let mut exponentials = Vec::new();
             module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
                 match operation.name().as_str().unwrap() {
                     "nvvm.wgmma.mma_async" => matrix_instructions += 1,
-                    "math.exp" => exponentials += 1,
+                    "math.exp" => exponentials.push(operation.parent_operation().unwrap()),
                     _ => {}
                 }
                 WalkResult::Advance
             });
             assert_eq!(matrix_instructions, instructions);
-            assert_eq!(exponentials, 1);
+
+            // A single loop computes all exponentials, several of them in each iteration.
+            exponentials.dedup();
+            assert_eq!(exponentials.len(), 1);
         }
     }
 

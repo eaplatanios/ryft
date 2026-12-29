@@ -659,7 +659,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let data_type = |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().unwrap().data_type();
         let mut pack = |id: AtomId| {
             let row = &values[id.index()];
-            if row.len() == 1 { Ok(row[0]) } else { self.row_vector(block, row, data_type(id)) }
+            if row.len() == 1 { Ok(row[0]) } else { self.register_vector(block, row, data_type(id)) }
         };
         let left = rows.left.map(&mut pack).transpose()?;
         let stores = rows.stores.iter().map(|&id| pack(id)).collect::<Result<_, _>>()?;
@@ -736,7 +736,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     let pointer = self.product_input_pointer(block, base, self.thread, column)?;
                     let pointer =
                         append(block, nvvm::mapa(&[pointer, rank], &[remote.as_ref()], &[], false, location)?)?;
-                    let vector = self.row_vector(block, elements, DataType::BF16)?;
+                    let vector = self.register_vector(block, elements, DataType::BF16)?;
                     block.append_operation(llvm::store(vector, pointer, Some(16), false, location)?)?;
                 }
             }
@@ -899,7 +899,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     }
 
                     let sector_values = &values[id.index()][column..column + elements];
-                    let vector = self.row_vector(block, sector_values, data_type)?;
+                    let vector = self.register_vector(block, sector_values, data_type)?;
                     let address = append(block, arith::addi(base, index, location)?)?;
                     let pointer = self.shared_pointer_at(block, address)?;
                     block.append_operation(llvm::store(vector, pointer, Some(16), false, location)?)?;
@@ -982,7 +982,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let store =
             |block: &mut DetachedBlock<'c, 't>, i: usize, values: &[_], row, column, target| -> Result<(), Error> {
-                let values = self.row_vector(block, values, DataType::F32)?;
+                let values = self.register_vector(block, values, DataType::F32)?;
                 let (codes, scale) = self.quantize_mxfp8_row(block, values, 32)?;
                 let arguments = vector::BitCastArguments { source: codes, result_type: self.tmem_words(8)? };
                 let words = append(block, vector::bit_cast(arguments, location)?)?;
@@ -1085,24 +1085,6 @@ impl<'c, 't> Lowering<'c, 't> {
         let offset = append(block, arith::muli(index, bytes, self.location)?)?;
         let address = append(block, arith::addi(base, offset, self.location)?)?;
         self.shared_pointer_at(block, address)
-    }
-
-    /// Collects the elements of a row in one register vector.
-    fn row_vector(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        row: &[KernelValue<'c, 't>],
-        data_type: DataType,
-    ) -> Result<KernelValue<'c, 't>, Error> {
-        let element = element_type(self.mlir_context, data_type)?;
-        let dimensions = [VectorTypeDimension::Fixed(row.len())];
-        let vector = self.mlir_context.vector_type(element, &dimensions, self.location)?;
-        let mut result = append(block, llvm::undef(vector, self.location)?)?;
-        for (column, &value) in row.iter().enumerate() {
-            let index = self.integer(block, 32, column as u64)?;
-            result = append(block, llvm::insert_element(result, value, index, vector.as_ref(), self.location)?)?;
-        }
-        Ok(result)
     }
 
     /// Loads the elements that row `thread` owns of a staged tile at the shared byte address `address`.

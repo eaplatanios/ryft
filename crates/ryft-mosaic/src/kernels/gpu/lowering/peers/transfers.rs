@@ -2,8 +2,9 @@
 //!
 //! Each thread reads from the sources in mesh order, combines the values in a register and writes the result to
 //! every destination. With symmetric memory, a single `multimem` instruction can replace all the reads of an integer
-//! reduction or all the writes of a multicast. Copies of aligned windows move 16 bytes per thread at a time, regardless
-//! of the element type. Floating-point reductions keep their original order.
+//! reduction or all the writes of a multicast. Except in such a reduction, transfers between disjoint, aligned windows
+//! move 16 bytes per thread at a time, regardless of the element type. Floating-point reductions keep their original
+//! order.
 
 use ryft_core::{ArrayAddressing, DataType, ReductionKind};
 use ryft_kernels::{PeerAccess, PeerBuffer, PeerReduction, PeerTransfer};
@@ -52,7 +53,10 @@ pub(super) fn multimem_access(transfer: &PeerTransfer, ranks: usize) -> Option<&
     let access = match transfer.reduction() {
         // XLA maps only outputs symmetrically.
         Some(_) if integer && matches!(source.buffer(), PeerBuffer::Output(_)) => source,
-        None if integer || matches!(source.data_type(), DataType::F32 | DataType::F64) || copies_words(transfer) => {
+        None if integer
+            || matches!(source.data_type(), DataType::F32 | DataType::F64)
+            || moves_words(transfer, false) =>
+        {
             destination
         }
         _ => return None,
@@ -61,29 +65,42 @@ pub(super) fn multimem_access(transfer: &PeerTransfer, ranks: usize) -> Option<&
     (access.owners().count_ones() as usize == ranks).then_some(access)
 }
 
-/// Checks whether each thread can copy groups of four 32-bit words. A copy without a reduction preserves the bits, so
-/// only the alignment of the disjoint windows matters and not the element type. XLA aligns every buffer to at least 16
-/// bytes, and symmetric mappings preserve the displacement of a buffer within its allocation.
-fn copies_words(transfer: &PeerTransfer) -> bool {
+/// Checks whether each access of a transfer can move four 32-bit words. Such an access can hold elements of any type,
+/// and the threads combine each element of a reduction separately, so only the alignment of the disjoint windows
+/// matters. XLA aligns every buffer to at least 16 bytes, and symmetric mappings preserve the displacement of a buffer
+/// within its allocation. With `native`, a single `multimem.ld_reduce` performs the reduction. It has no vector form
+/// for integers ([PTX ISA 9.5] §9.7.10.15).
+///
+/// [PTX ISA 9.5]: https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-multimem
+fn moves_words(transfer: &PeerTransfer, native: bool) -> bool {
     let source = transfer.source();
     let destination = transfer.destination();
-    transfer.reduction().is_none()
+    !native
         && !source.overlaps(destination)
         && source.bytes().start.is_multiple_of(16)
         && destination.bytes().start.is_multiple_of(16)
         && source.bytes().len().is_multiple_of(16)
 }
 
-/// Divides a transfer without overlap into groups that `threads` threads copy in one iteration. Returns the number of
-/// elements that each thread copies at once and the number of groups.
+/// Divides a transfer without overlap into groups that `threads` threads move in one iteration. `native` has the same
+/// meaning as for [`moves_words`] and is `false` for a transfer that several blocks share. Returns the number of
+/// accesses that each thread performs at once and the number of groups.
 ///
-/// Each group of reads costs one round trip to a peer, so a short copy uses the largest group that fits. The last group
-/// can be shorter if its threads copy one element each.
-pub(super) fn groups(transfer: &PeerTransfer, threads: usize) -> (usize, usize) {
+/// Each group of reads costs one round trip to a peer, so a short transfer uses the largest group that fits. A thread
+/// holds up to eight accesses of a copy, but only eight elements of a reduction or one access with more elements,
+/// because it needs registers for each element. The last group can be shorter if its threads perform one access each.
+pub(super) fn groups(transfer: &PeerTransfer, native: bool, threads: usize) -> (usize, usize) {
     let source = transfer.source();
     let width = ArrayAddressing::element_byte_width_for_data_type(source.data_type());
-    let count = source.bytes().len() / if copies_words(transfer) { 16 } else { width };
-    let rounds = if count.is_multiple_of(threads) { 1 << (count / threads).trailing_zeros().min(3) } else { 1 };
+    let bytes = if moves_words(transfer, native) { 16 } else { width };
+    let count = source.bytes().len() / bytes;
+    let limit = if transfer.reduction().is_some() { (8 * width / bytes).max(1) } else { 8 };
+    let rounds = if count.is_multiple_of(threads) {
+        1 << (count / threads).trailing_zeros().min(limit.trailing_zeros())
+    } else {
+        1
+    };
+
     (rounds, count.div_ceil(rounds * threads))
 }
 
@@ -197,13 +214,23 @@ impl<'c, 't> PeerMemory<'c, 't> {
         let multimem = share.is_none() && self.multicasts(transfer);
         let reduce = multimem && transfer.reduction().is_some();
         let broadcast = multimem && transfer.reduction().is_none();
-        let wide = copies_words(transfer);
-        let (element, bytes) = if wide {
-            (lowering.tmem_words(4)?, 16)
-        } else {
-            let bytes = ArrayAddressing::element_byte_width_for_data_type(data_type);
-            (element_type(lowering.mlir_context, data_type)?, bytes)
+        let wide = moves_words(transfer, reduce);
+        let width = ArrayAddressing::element_byte_width_for_data_type(data_type);
+        let bytes = if wide { 16 } else { width };
+        let columns = bytes / width;
+        let element = element_type(lowering.mlir_context, data_type)?;
+        let access = match transfer.reduction() {
+            _ if !wide => element,
+            Some(_) => {
+                let dimensions = [VectorTypeDimension::Fixed(columns)];
+                lowering.mlir_context.vector_type(element, &dimensions, location)?.as_ref()
+            }
+            None => {
+                // A copy does not need the elements, and a native multicast stores 32-bit words.
+                lowering.tmem_words(4)?
+            }
         };
+
         let alignment = Some(bytes as i64);
         let count = source.bytes().len() / bytes;
 
@@ -251,39 +278,59 @@ impl<'c, 't> PeerMemory<'c, 't> {
                 // the system-scope ordering. Volatile loads and stores alone would not publish a transfer.
                 let read = |body: &mut DetachedBlock<'c, 't>, base| {
                     let pointer = pointer(body, base, offset)?;
-                    let value = append(body, llvm::load(pointer, element, alignment, true, location)?)?;
-                    if transfer.reduction().is_some() {
-                        lowering.peer_reduction_input(body, data_type, value)
-                    } else {
-                        Ok(value)
-                    }
+                    append(body, llvm::load(pointer, access, alignment, true, location)?)
                 };
 
-                let mut value = if reduce {
-                    let pointer = pointer(body, sources[0], offset)?;
-                    lowering.multimem_load(body, pointer, data_type, transfer.reduction().unwrap())?
-                } else {
-                    read(body, sources[0])?
-                };
-                if let Some(reduction) = transfer.reduction().filter(|_| !reduce) {
-                    let accumulator = if data_type.is_floating_point() { DataType::F32 } else { data_type };
-                    for &source in &sources[1..] {
-                        let input = read(body, source)?;
-                        value = match reduction {
-                            PeerReduction::Sum => lowering.add(body, accumulator, value, input)?,
-                            PeerReduction::Min => {
-                                lowering.combine(body, ReductionKind::Min, accumulator, None, value, input)?
-                            }
-                            PeerReduction::Max => {
-                                lowering.combine(body, ReductionKind::Max, accumulator, None, value, input)?
-                            }
-                            PeerReduction::And => append(body, arith::andi(value, input, location)?)?,
-                            PeerReduction::Or => append(body, arith::ori(value, input, location)?)?,
-                            PeerReduction::Xor => append(body, arith::xori(value, input, location)?)?,
-                        };
+                let value = match transfer.reduction() {
+                    None => read(body, sources[0])?,
+                    Some(reduction) if reduce => {
+                        let pointer = pointer(body, sources[0], offset)?;
+                        lowering.multimem_load(body, pointer, data_type, reduction)?
                     }
-                    value = lowering.peer_reduction_result(body, data_type, value)?;
-                }
+                    Some(reduction) => {
+                        // Every element has its own accumulator, which combines the sources in mesh order.
+                        let inputs = |body: &mut DetachedBlock<'c, 't>, base| {
+                            let value = read(body, base)?;
+                            (0..columns)
+                                .map(|column| {
+                                    let input = if wide {
+                                        let position = lowering.integer(body, 32, column as u64)?;
+                                        append(body, llvm::extract_element(value, position, element, location)?)?
+                                    } else {
+                                        value
+                                    };
+
+                                    lowering.peer_reduction_input(body, data_type, input)
+                                })
+                                .collect::<Result<Vec<_>, Error>>()
+                        };
+
+                        let accumulator = if data_type.is_floating_point() { DataType::F32 } else { data_type };
+                        let mut results = inputs(body, sources[0])?;
+                        for &source in &sources[1..] {
+                            for (result, input) in results.iter_mut().zip(inputs(body, source)?) {
+                                *result = match reduction {
+                                    PeerReduction::Sum => lowering.add(body, accumulator, *result, input)?,
+                                    PeerReduction::Min => {
+                                        lowering.combine(body, ReductionKind::Min, accumulator, None, *result, input)?
+                                    }
+                                    PeerReduction::Max => {
+                                        lowering.combine(body, ReductionKind::Max, accumulator, None, *result, input)?
+                                    }
+                                    PeerReduction::And => append(body, arith::andi(*result, input, location)?)?,
+                                    PeerReduction::Or => append(body, arith::ori(*result, input, location)?)?,
+                                    PeerReduction::Xor => append(body, arith::xori(*result, input, location)?)?,
+                                };
+                            }
+                        }
+
+                        for result in &mut results {
+                            *result = lowering.peer_reduction_result(body, data_type, *result)?;
+                        }
+
+                        if wide { lowering.register_vector(body, &results, data_type)? } else { results[0] }
+                    }
+                };
 
                 values.push((offset, value));
             }
@@ -323,7 +370,7 @@ impl<'c, 't> PeerMemory<'c, 't> {
 
         if !source.overlaps(destination) {
             let threads = lowering.synchronization[0].participants().get() as usize;
-            let (rounds, _) = groups(transfer, threads);
+            let (rounds, _) = groups(transfer, reduce, threads);
             lowering.strided_rounds(block, count, threads, 1, rounds, share, |lowering, body, indices| {
                 emit(lowering, body, indices, None)
             })?;
@@ -646,12 +693,14 @@ mod tests {
         let destination = PeerWindow::new(1, 4096);
         let load = |elements| PeerStep::Load { rank: 1, source, destination, elements };
         let broadcast = PeerStep::MulticastStore { source, destination, elements: 1024 };
-        let sum =
-            |destination| PeerStep::LoadReduce { source, destination, elements: 1024, reduction: PeerReduction::Sum };
+        let reduction = PeerReduction::Sum;
+        let sum = |destination, elements| PeerStep::LoadReduce { source, destination, elements, reduction };
 
-        // Each thread of a block of 128 threads performs up to eight reads before its first store. A copy moves four
-        // elements per access, while a reduction moves one. An ordinary reduction reads twice as many values, and an
-        // ordinary broadcast writes twice as many. In place, a reduction still takes one element at a time.
+        // Each thread of a block of 128 threads performs up to eight reads before its first store. Aligned windows move
+        // four elements per access. A thread then holds only two results of a reduction, which have eight elements. The
+        // native reduction and misaligned windows move one element per access. An ordinary reduction reads twice as
+        // many values, and an ordinary broadcast writes twice as many. In place, a reduction still takes one element at
+        // a time.
         for (step, multimem, accesses, reads, writes) in [
             (load(4096), false, 1024, 8, 8),
             (load(1024), false, 256, 2, 2),
@@ -659,9 +708,11 @@ mod tests {
             (load(516), false, 129, 1, 1),
             (broadcast, false, 256, 2, 4),
             (broadcast, true, 256, 2, 2),
-            (sum(destination), false, 1024, 16, 8),
-            (sum(destination), true, 1024, 8, 8),
-            (sum(source), true, 1024, 1, 1),
+            (sum(destination, 1024), false, 256, 4, 2),
+            (sum(destination, 516), false, 129, 2, 1),
+            (sum(PeerWindow::new(1, 4097), 1024), false, 1024, 16, 8),
+            (sum(destination, 1024), true, 1024, 8, 8),
+            (sum(source, 1024), true, 1024, 1, 1),
         ] {
             let module = transfer_module(&context, DataType::U32, &[step], multimem);
             let mut transfers = operations(&module);
@@ -751,6 +802,90 @@ mod tests {
                 assert_eq!(producer(operand).name().as_str(), Ok("llvm.load"));
             }
             assert_serializes(&module);
+        }
+    }
+
+    #[test]
+    fn test_peer_memory_transfer_load_reduce_vectors() {
+        let context = Context::new();
+        for (data_type, columns, operation) in [
+            (DataType::U32, 4, "arith.addi"),
+            (DataType::I64, 2, "arith.addi"),
+            (DataType::F32, 4, "arith.addf"),
+            (DataType::BF16, 8, "arith.addf"),
+            (DataType::F8E4M3FN, 16, "arith.addf"),
+        ] {
+            let reduce = |source, destination, elements| PeerStep::LoadReduce {
+                source: PeerWindow::new(1, source),
+                destination: PeerWindow::new(1, destination),
+                elements,
+                reduction: PeerReduction::Sum,
+            };
+
+            let module = transfer_module(&context, data_type, &[reduce(0, columns, columns)], false);
+            let [store] = stores(&module);
+            assert_eq!(store.integer_attribute("alignment").unwrap().signless_value(), 16);
+
+            // Each element of the stored vector is the sum of the elements at the same position on both ranks. The
+            // chain of insertions starts with the last element.
+            let mut vector = store.operand_value(0).unwrap();
+            let mut sources = Vec::new();
+            for column in (0..columns).rev() {
+                let insert = producer(vector);
+                assert_eq!(insert.name().as_str(), Ok("llvm.insertelement"));
+                assert_eq!(integer_constant(insert.operand_value(2).unwrap()), column as i64);
+                let mut sum = producer(insert.operand_value(1).unwrap());
+                while sum.name().as_str() != Ok(operation) {
+                    // A narrow result has a conversion, which selects the code of the sum for `FP8`.
+                    let operand = if sum.name().as_str() == Ok("arith.select") { 2 } else { 0 };
+                    sum = producer(sum.operand_value(operand).unwrap());
+                }
+
+                let loads = [0, 1].map(|operand| {
+                    let mut input = producer(sum.operand_value(operand).unwrap());
+                    while input.name().as_str() != Ok("llvm.load") {
+                        if input.name().as_str() == Ok("llvm.extractelement")
+                            && producer(input.operand_value(0).unwrap()).name().as_str() == Ok("llvm.load")
+                        {
+                            assert_eq!(integer_constant(input.operand_value(1).unwrap()), column as i64);
+                        }
+
+                        input = producer(input.operand_value(0).unwrap());
+                    }
+
+                    input
+                });
+
+                sources.push(loads);
+                vector = insert.operand_value(0).unwrap();
+            }
+
+            assert_eq!(producer(vector).name().as_str(), Ok("llvm.mlir.undef"));
+            assert!(sources.iter().all(|loads| *loads == sources[0]));
+
+            // The sum starts with the first rank. The address table has two inputs before the output.
+            let words = sources[0].map(|mut address| {
+                while address.name().as_str() != Ok("memref.load") {
+                    address = producer(address.operand_value(0).unwrap());
+                }
+
+                integer_constant(address.operand_value(1).unwrap())
+            });
+
+            assert_eq!(words, [0, 1].map(|rank| (HEADER_WORDS + 2 * 2 + rank) as i64));
+            assert_serializes(&module);
+
+            // A window that starts or ends within a group of 16 bytes moves one element at a time.
+            for step in
+                [reduce(1, 2 * columns, columns), reduce(0, columns + 1, columns), reduce(0, columns, columns - 1)]
+            {
+                let module = transfer_module(&context, data_type, &[step], false);
+                let [store] = stores(&module);
+                assert_eq!(
+                    store.integer_attribute("alignment").unwrap().signless_value(),
+                    data_type.bit_width() as i64 / 8
+                );
+            }
         }
     }
 

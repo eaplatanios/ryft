@@ -26,8 +26,8 @@ license.workspace = true
 
 [package.metadata.docs.rs]
 features = [
-    "checkpoints", "datasets", "models", "optimizers", "sequences", "cutile", "mosaic", "cuda-12", "cuda-13",
-    "rocm-10", "tpu", "neuron", "metal", "mps",
+    "checkpoints", "datasets", "optimizers", "cutile", "mosaic", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron",
+    "metal", "mps",
 ]
 rustdoc-args = ["--cfg", "docsrs"]
 

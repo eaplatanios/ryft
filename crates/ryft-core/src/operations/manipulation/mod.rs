@@ -116,8 +116,8 @@ pub use scattering::{
 pub use slicing::{
     DYNAMIC_SLICE_OPERATION_NAME, DYNAMIC_UPDATE_SLICE_OPERATION_NAME, DynamicSlice, DynamicSliceBounds,
     DynamicSliceOperation, DynamicSliceWithDimensions, DynamicUpdateSlice, DynamicUpdateSliceOperation,
-    SLICE_OPERATION_NAME, SerializedSliceOperation, Slice, SliceOperation, UPDATE_SLICE_OPERATION_NAME, UpdateSlice,
-    UpdateSliceOperation,
+    SLICE_OPERATION_NAME, SerializedDynamicSliceOperation, SerializedSliceOperation, Slice, SliceOperation,
+    UPDATE_SLICE_OPERATION_NAME, UpdateSlice, UpdateSliceOperation,
 };
 pub use transposition::{Permutation, TRANSPOSE_OPERATION_NAME, Transpose, TransposeOperation};
 

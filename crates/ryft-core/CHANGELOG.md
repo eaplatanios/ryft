@@ -63,6 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `BlockQuantizedValue::scaled_dot_output_type`. A declined contraction uses the portable implementation directly.
 - `UpdateSlice` now accepts a dynamic update dimension when it matches the input dimension and starts at zero.
   For example, an update of shape `[n, 2]` can replace two columns across all `n` rows.
+- `DynamicSlice` and `DynamicUpdateSlice` now accept windows that span whole dynamic axes. Starts along those
+  axes always clamp to zero. The single-axis helpers also preserve dynamic dimensions on the other axes.
 
 ### Changed
 
@@ -82,6 +84,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - With linear `f8e4m3fn` block scales, the portable `f32` recipe now uses `f64` division to preserve rounding
   at the global and block scales. Combining both divisors could change the packed elements at a midpoint.
 - `ScaledDotOperation` now accounts for the placement of block scales even when only a scale carries a mesh.
+- `DynamicSliceOperation::new` now accepts sizes that convert into `Dimension`, and `DynamicSliceOperation::sizes`
+  returns `&[Dimension]`. For a scalar slice, use `DynamicSliceOperation::new(Vec::<usize>::new())`.
+- `SerializedArrayOperation::DynamicSlice` now stores a `SerializedDynamicSliceOperation` with a `SerializedDimension`
+  for each size. Programs serialized with the previous scalar-start slice format must be regenerated.
 
 ### Fixed
 

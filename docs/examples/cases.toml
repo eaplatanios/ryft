@@ -2987,6 +2987,15 @@ environment = "Linux with a supported NVIDIA GPU and the CUDA 13 PJRT plugin"
 type-check = false
 
 [[cases]]
+id = "mosaic-exchanging-data-between-devices"
+owner = "ryft-mosaic"
+markdown = { path = "crates/ryft-mosaic/README.md", heading = "Exchanging Data Between Devices", index = 1 }
+dependencies = "mosaic"
+group = "xla-cpu"
+check = "check-only"
+library = true
+
+[[cases]]
 id = "mosaic-staging-gpu-operations"
 owner = "ryft-mosaic"
 markdown = { path = "crates/ryft-mosaic/README.md", heading = "Staging GPU Operations", index = 1 }
