@@ -182,7 +182,7 @@ def discover_required_symbols(
         },
     }
     for tablegen_path, expected_names in pass_definitions.items():
-        pass_names = set(re.findall(r"\bdef\s+([A-Za-z_]\w*)\s*:\s*Pass<", read(llvm_root, tablegen_path)))
+        pass_names = set(re.findall(r"\bdef\s+([A-Za-z_]\w*)\s*:\s*[A-Za-z]*Pass<", read(llvm_root, tablegen_path)))
         missing_names = expected_names - pass_names
         if missing_names:
             raise ContractError(
@@ -733,7 +733,7 @@ llvm::orc::absoluteSymbols(std::move(runtime_symbols));
         self.write(
             self.llvm,
             "mlir/include/mlir/Dialect/Arith/Transforms/Passes.td",
-            'def ArithExpandOpsPass : Pass<"test">;\n',
+            'def ArithExpandOpsPass : ArithPass<"test">;\n',
         )
         self.write(
             self.llvm,

@@ -112,6 +112,25 @@ impl MultiSliceConfig {
         self.handle
     }
 
+    /// Returns whether PJRT holds a single reference to this configuration at the time of the call. Other threads may
+    /// acquire references after this check.
+    pub fn is_unique(&self) -> Result<bool, Error> {
+        use crate::programs::ffi::PJRT_MultiSlice_Config_FunctionTable;
+
+        // Older plugins expose an opaque handle. Check the version before reading even the table pointer.
+        let version = self.extension.api().version();
+        let unavailable = || Error::missing_function("PJRT_MultiSlice_Config_FunctionTable::is_unique", version);
+        if version.minor < 123 {
+            return Err(unavailable());
+        }
+        let table = unsafe { (*self.handle).vtable };
+        if table.is_null() || unsafe { (*table).struct_size } < size_of::<PJRT_MultiSlice_Config_FunctionTable>() {
+            return Err(unavailable());
+        }
+        let is_unique = unsafe { (*table).is_unique }.ok_or_else(unavailable)?;
+        Ok(unsafe { is_unique(self.handle) })
+    }
+
     /// Returns the total number of slices described by this [`MultiSliceConfig`].
     pub fn num_slices(&self) -> Result<i32, Error> {
         use ffi::PJRT_MultiSlice_Config_NumSlices_Args;

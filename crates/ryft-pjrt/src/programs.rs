@@ -561,7 +561,7 @@ impl LoadOptions<'_> {
         ffi::PJRT_LoadOptions::new(
             computation_origin.map(|origin| origin.as_ptr()).unwrap_or(std::ptr::null()),
             computation_origin.map(|origin| origin.len()).unwrap_or(0),
-            self.multi_slice_config.map(|config| unsafe { config.to_c_api() }).unwrap_or(std::ptr::null_mut()),
+            self.multi_slice_config.map_or(std::ptr::null(), |config| unsafe { config.to_c_api() }),
         )
     }
 }
@@ -1057,7 +1057,7 @@ impl<'c> LoadedExecutable<'c> {
             task_ids.as_mut_ptr(),
             incarnation_ids_list.as_mut_ptr(),
             // TODO(eaplatanios): Add support for multi-slice configurations along with the relevant PJRT extension.
-            std::ptr::null_mut(),
+            std::ptr::null(),
             hlo_output_callback_infos.as_mut_ptr(),
             hlo_output_callback_count,
             custom_options.as_ptr(),
@@ -2299,12 +2299,26 @@ pub(crate) mod ffi {
         }
     }
 
-    // We represent opaque C types as structs with a particular structure that is following the convention
-    // suggested in [the Rustonomicon](https://doc.rust-lang.org/nomicon/ffi.html#representing-opaque-structs).
+    #[repr(C)]
+    pub struct PJRT_Executable_FunctionTable {
+        pub struct_size: usize,
+        pub extension_start: *mut PJRT_Extension_Base,
+        pub instance_struct_size: usize,
+        pub inc_ref: Option<unsafe extern "C" fn(*mut PJRT_Executable)>,
+        pub dec_ref: Option<unsafe extern "C" fn(*mut PJRT_Executable)>,
+        pub get_or_create_user_data: Option<
+            unsafe extern "C" fn(
+                *mut PJRT_Executable,
+                *const std::ffi::c_void,
+                Option<unsafe extern "C" fn(*mut PJRT_Executable) -> *mut std::ffi::c_void>,
+                Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+            ) -> *mut std::ffi::c_void,
+        >,
+    }
+
     #[repr(C)]
     pub struct PJRT_Executable {
-        _data: [u8; 0],
-        _marker: PhantomData<(*mut u8, PhantomPinned)>,
+        pub vtable: *const PJRT_Executable_FunctionTable,
     }
 
     #[repr(C)]
@@ -3002,14 +3016,14 @@ pub(crate) mod ffi {
         pub struct_size: usize,
         pub computation_origin: *const i32,
         pub computation_origin_size: usize,
-        pub multi_slice_config: *mut PJRT_MultiSlice_Config,
+        pub multi_slice_config: *const PJRT_MultiSlice_Config,
     }
 
     impl PJRT_LoadOptions {
         pub fn new(
             computation_origin: *const i32,
             computation_origin_size: usize,
-            multi_slice_config: *mut PJRT_MultiSlice_Config,
+            multi_slice_config: *const PJRT_MultiSlice_Config,
         ) -> Self {
             Self { struct_size: size_of::<Self>(), computation_origin, computation_origin_size, multi_slice_config }
         }
@@ -3106,12 +3120,19 @@ pub(crate) mod ffi {
         _marker: PhantomData<(*mut u8, PhantomPinned)>,
     }
 
-    // We represent opaque C types as structs with a particular structure that is following the convention
-    // suggested in [the Rustonomicon](https://doc.rust-lang.org/nomicon/ffi.html#representing-opaque-structs).
+    #[repr(C)]
+    pub struct PJRT_MultiSlice_Config_FunctionTable {
+        pub struct_size: usize,
+        pub extension_start: *mut PJRT_Extension_Base,
+        pub instance_struct_size: usize,
+        pub inc_ref: Option<unsafe extern "C" fn(*const PJRT_MultiSlice_Config)>,
+        pub dec_ref: Option<unsafe extern "C" fn(*const PJRT_MultiSlice_Config)>,
+        pub is_unique: Option<unsafe extern "C" fn(*const PJRT_MultiSlice_Config) -> bool>,
+    }
+
     #[repr(C)]
     pub struct PJRT_MultiSlice_Config {
-        _data: [u8; 0],
-        _marker: PhantomData<(*mut u8, PhantomPinned)>,
+        pub vtable: *const PJRT_MultiSlice_Config_FunctionTable,
     }
 
     #[repr(C)]
@@ -3166,7 +3187,7 @@ pub(crate) mod ffi {
         pub num_tasks: usize,
         pub task_ids: *mut std::ffi::c_int,
         pub incarnation_ids: *mut i64,
-        pub multi_slice_config: *mut PJRT_MultiSlice_Config,
+        pub multi_slice_config: *const PJRT_MultiSlice_Config,
         pub use_major_to_minor_data_layout_for_callbacks: bool,
         pub hlo_output_callbacks: *mut PJRT_HloOutputCallbackInfo,
         pub num_hlo_output_callbacks: usize,
@@ -3189,7 +3210,7 @@ pub(crate) mod ffi {
             num_tasks: usize,
             task_ids: *mut std::ffi::c_int,
             incarnation_ids: *mut i64,
-            multi_slice_config: *mut PJRT_MultiSlice_Config,
+            multi_slice_config: *const PJRT_MultiSlice_Config,
             hlo_output_callbacks: *mut PJRT_HloOutputCallbackInfo,
             num_hlo_output_callbacks: usize,
             custom_options: *const PJRT_NamedValue,
@@ -3855,8 +3876,23 @@ mod tests {
         let extension = unsafe {
             MultiSliceExtension::from_c_api(&mut extension_handle.base as *mut _, test_cpu_plugin().api()).unwrap()
         };
-        let config_handle = std::ptr::NonNull::<ffi::PJRT_MultiSlice_Config>::dangling().as_ptr();
+        unsafe extern "C" fn is_unique(config: *const ffi::PJRT_MultiSlice_Config) -> bool {
+            !config.is_null()
+        }
+
+        let table = ffi::PJRT_MultiSlice_Config_FunctionTable {
+            struct_size: size_of::<ffi::PJRT_MultiSlice_Config_FunctionTable>(),
+            extension_start: std::ptr::null_mut(),
+            instance_struct_size: size_of::<ffi::PJRT_MultiSlice_Config>(),
+            inc_ref: None,
+            dec_ref: None,
+            is_unique: Some(is_unique),
+        };
+        let mut config_handle = ffi::PJRT_MultiSlice_Config { vtable: &table };
+        let config_handle = &raw mut config_handle;
         let config = ManuallyDrop::new(unsafe { MultiSliceConfig::from_c_api(config_handle, extension).unwrap() });
+        assert_eq!(config.is_unique(), Ok(true));
+
         let options = LoadOptions { computation_origin: None, multi_slice_config: Some(&*config) };
         let handle = options.to_c_api();
         assert!(handle.computation_origin.is_null());

@@ -36,10 +36,11 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "xla/backends/gpu/codegen/triton/compilation_pipeline.h"
 #include "xla/backends/gpu/target_lowering/amdgpu_backend.h"
+#include "xla/backends/gpu/target_lowering/target_constants.h"
 #include "xla/debug_options_flags.h"
-#include "xla/service/gpu/target_constants.h"
 #if defined(RYFT_TRITON_CUDA)
 #include "xla/backends/gpu/target_lowering/nvptx_backend.h"
+#include "xla/backends/gpu/target_lowering/nvptx_compilation_target.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/cuda/subprocess_compilation.h"
 #include "xla/stream_executor/semantic_version.h"

@@ -208,9 +208,9 @@
     "https://bcr.bazel.build/modules/boringssl/0.0.0-20240530-2db0eb3/MODULE.bazel": "d0405b762c5e87cd445b7015f2b8da5400ef9a8dbca0bfefa6c1cea79d528a97",
     "https://bcr.bazel.build/modules/boringssl/0.20240913.0/MODULE.bazel": "fcaa7503a5213290831a91ed1eb538551cf11ac0bc3a6ad92d0fef92c5bd25fb",
     "https://bcr.bazel.build/modules/boringssl/0.20241024.0/MODULE.bazel": "b540cff73d948cb79cb0bc108d7cef391d2098a25adabfda5043e4ef548dbc87",
-    "https://bcr.bazel.build/modules/boringssl/0.20250818.0/MODULE.bazel": "f1d47a56473955f97a14701e74c41668e5e12c3a694212c231e237a13a51b2bd",
     "https://bcr.bazel.build/modules/boringssl/0.20260616.0/MODULE.bazel": "ce7110330099b915f8ee2645df8fe456cd5a07948865a85cbd6cc49c97205dcf",
-    "https://bcr.bazel.build/modules/boringssl/0.20260616.0/source.json": "ac651101c24fe33ded00d5a2a94975db77ff53eda09e7b6b6befc83e4881eaea",
+    "https://bcr.bazel.build/modules/boringssl/0.20261105.0/MODULE.bazel": "92702a4277d67308643a228441406745258ba0eb397332bd45ad6b51aa4da580",
+    "https://bcr.bazel.build/modules/boringssl/0.20261105.0/source.json": "5c045394c7b4603acbc9231e649f0d4c399ab3f3e670fbc396d969c9e27cdf79",
     "https://bcr.bazel.build/modules/brotli/1.1.0/MODULE.bazel": "3b5b90488995183419c4b5c9b063a164f6c0bc4d0d6b40550a612a5e860cc0fe",
     "https://bcr.bazel.build/modules/brotli/1.1.0/source.json": "098a4fd315527166e8dfe1fd1537c96a737a83764be38fc43f4da231d600f3d0",
     "https://bcr.bazel.build/modules/buildifier_prebuilt/8.2.0.2/MODULE.bazel": "a9b689711d5b69f9db741649b218c119b9fdf82924ba390415037e09798edd03",
@@ -313,8 +313,9 @@
     "https://bcr.bazel.build/modules/libpfm/4.13.0/source.json": "d77a2fd45f92dcebdd864a3c2a05f28506a4f2f71ce15f85333d9ce5b9e29742",
     "https://bcr.bazel.build/modules/libxml2/2.15.3/MODULE.bazel": "a6bffafd8aa8b0c13eaa4bf25d55be188ec8548549395f03e98c39bab264adaa",
     "https://bcr.bazel.build/modules/libxml2/2.15.3/source.json": "fd7c420cb14981416c9fadd0db555bd1e249355e0e5b63b2ce15b92996b5fbfb",
+    "https://bcr.bazel.build/modules/lz4/1.10.0.bcr.2/MODULE.bazel": "bf2d9ac92dd3b792e514ca412965d78863ba3a05344c77f4109b4daa8dd81dab",
+    "https://bcr.bazel.build/modules/lz4/1.10.0.bcr.2/source.json": "df2bfdef9a81a69eb2fc597ad5e311f6538beee714b51e137d4a8cbaeb6ecbe1",
     "https://bcr.bazel.build/modules/lz4/1.9.4/MODULE.bazel": "e3d307b1d354d70f6c809167eafecf5d622c3f27e3971ab7273410f429c7f83a",
-    "https://bcr.bazel.build/modules/lz4/1.9.4/source.json": "233f0bdfc21f254e3dda14683ddc487ca68c6a3a83b7d5db904c503f85bd089b",
     "https://bcr.bazel.build/modules/mbedtls/3.6.0/MODULE.bazel": "8e380e4698107c5f8766264d4df92e36766248447858db28187151d884995a09",
     "https://bcr.bazel.build/modules/mbedtls/3.6.7/MODULE.bazel": "93022414b1cbf149efc1c904a16d6b18b03a73ee0e01518404cceeb780d22a41",
     "https://bcr.bazel.build/modules/mbedtls/3.6.7/source.json": "6f805859f925f191394ee7a773a7e76c16bf53ebf011f1bbff5e03834dc3e5af",
@@ -413,7 +414,6 @@
     "https://bcr.bazel.build/modules/rules_cc/0.1.2/MODULE.bazel": "557ddc3a96858ec0d465a87c0a931054d7dcfd6583af2c7ed3baf494407fd8d0",
     "https://bcr.bazel.build/modules/rules_cc/0.1.4/MODULE.bazel": "bb03a452a7527ac25a7518fb86a946ef63df860b9657d8323a0c50f8504fb0b9",
     "https://bcr.bazel.build/modules/rules_cc/0.1.5/MODULE.bazel": "88dfc9361e8b5ae1008ac38f7cdfd45ad738e4fa676a3ad67d19204f045a1fd8",
-    "https://bcr.bazel.build/modules/rules_cc/0.2.0/MODULE.bazel": "b5c17f90458caae90d2ccd114c81970062946f49f355610ed89bebf954f5783c",
     "https://bcr.bazel.build/modules/rules_cc/0.2.13/MODULE.bazel": "eecdd666eda6be16a8d9dc15e44b5c75133405e820f620a234acc4b1fdc5aa37",
     "https://bcr.bazel.build/modules/rules_cc/0.2.14/MODULE.bazel": "353c99ed148887ee89c54a17d4100ae7e7e436593d104b668476019023b58df8",
     "https://bcr.bazel.build/modules/rules_cc/0.2.15/MODULE.bazel": "6a0a4a75a57aa6dc888300d848053a58c6b12a29f89d4304e1c41448514ec6e8",
@@ -436,7 +436,6 @@
     "https://bcr.bazel.build/modules/rules_go/0.45.1/MODULE.bazel": "6d7884f0edf890024eba8ab31a621faa98714df0ec9d512389519f0edff0281a",
     "https://bcr.bazel.build/modules/rules_go/0.46.0/MODULE.bazel": "3477df8bdcc49e698b9d25f734c4f3a9f5931ff34ee48a2c662be168f5f2d3fd",
     "https://bcr.bazel.build/modules/rules_go/0.48.0/MODULE.bazel": "d00ebcae0908ee3f5e6d53f68677a303d6d59a77beef879598700049c3980a03",
-    "https://bcr.bazel.build/modules/rules_go/0.49.0/MODULE.bazel": "61cfc1ba17123356d1b12b6c50f6e0162b2cc7fd6f51753c12471e973a0f72a5",
     "https://bcr.bazel.build/modules/rules_go/0.50.1/MODULE.bazel": "b91a308dc5782bb0a8021ad4330c81fea5bda77f96b9e4c117b9b9c8f6665ee0",
     "https://bcr.bazel.build/modules/rules_go/0.53.0/MODULE.bazel": "a4ed760d3ac0dbc0d7b967631a9a3fd9100d28f7d9fcf214b4df87d4bfff5f9a",
     "https://bcr.bazel.build/modules/rules_go/0.58.3/MODULE.bazel": "5582119a4a39558d8d1b1634bcae46043d4f43a31415e861c3551b2860040b5e",
@@ -755,7 +754,7 @@
     },
     "@@rules_ml_toolchain+//extensions:cuda_configure.bzl%cuda_configure_ext": {
       "general": {
-        "bzlTransitiveDigest": "c+t2K5FN/93NmvF6NCvDgEVFchbEE9TbY0KOPJQXeNY=",
+        "bzlTransitiveDigest": "q2NxpeviswCdpqNhL6A40J0WOn++qY3TM7XQ1dA603g=",
         "usagesDigest": "OuQNMbseIj+8ptM4F5khYSiBbA6TgKUl5R8ywM+MFbU=",
         "recordedInputs": [
           "REPO_MAPPING:rules_ml_toolchain+,cuda_cccl xla++cccl_extension+cuda_cccl",
@@ -789,7 +788,7 @@
     },
     "@@rules_ml_toolchain+//extensions:cuda_json.bzl%cuda_json_ext": {
       "general": {
-        "bzlTransitiveDigest": "6bSUxW+F9gtGvJZ33uVEUBcDuY73WYwlE7oUbvhSTOc=",
+        "bzlTransitiveDigest": "332V1hG1fczGxTKJ62eJTfN+kg8eX2SkS3YwffyOuuk=",
         "usagesDigest": "2nlnWWWSezPXGilMGun0TigoZMPSIDIWP0NX3eARBfM=",
         "recordedInputs": [
           "REPO_MAPPING:rules_ml_toolchain+,tar rules_ml_toolchain++toolchain_ext+tar",
@@ -920,6 +919,14 @@
                 "13.4.1": [
                   "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.4.1.json",
                   "e24677584a7161a69f370271fc638b252a0e77e48bdf5fccf1862bae028c08d5"
+                ],
+                "13.5.0": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.5.0.json",
+                  "401529e951b845788177f999c0756c520c4d0db1cd4cd05c0a295e331884b596"
+                ],
+                "13.5.1": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.5.1.json",
+                  "81f1329f2a63653bbc90ca8c4bdbb818490faa2f44073e48085fb72fe8bff443"
                 ]
               },
               "mirrored_tars_json_dict": {
@@ -1432,6 +1439,14 @@
                 "13.4.1": [
                   "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.4.1.json",
                   "e24677584a7161a69f370271fc638b252a0e77e48bdf5fccf1862bae028c08d5"
+                ],
+                "13.5.0": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.5.0.json",
+                  "401529e951b845788177f999c0756c520c4d0db1cd4cd05c0a295e331884b596"
+                ],
+                "13.5.1": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.5.1.json",
+                  "81f1329f2a63653bbc90ca8c4bdbb818490faa2f44073e48085fb72fe8bff443"
                 ]
               },
               "mirrored_tars_json_dict": {
@@ -1533,6 +1548,239 @@
               "use_tar_file_env_var": "USE_CUDA_TAR_ARCHIVE_FILES"
             }
           },
+          "cuda_cublas_redist_json": {
+            "repoRuleId": "@@rules_ml_toolchain+//gpu:nvidia_common_rules.bzl%_redist_json",
+            "attributes": {
+              "toolkit_name": "CUDA_CUBLAS",
+              "json_dict": {
+                "11.8": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_11.8.0.json",
+                  "941a950a4ab3b95311c50df7b3c8bca973e0cdda76fc2f4b456d2d5e4dac0281"
+                ],
+                "12.1.1": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.1.1.json",
+                  "bafea3cb83a4cf5c764eeedcaac0040d0d3c5db3f9a74550da0e7b6ac24d378c"
+                ],
+                "12.2.0": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.2.0.json",
+                  "d883762c6339c8ebb3ffb072facc8f7265cd257d2db16a475fff9a9306ecea89"
+                ],
+                "12.3.1": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.3.1.json",
+                  "b3cc4181d711cf9b6e3718f323b23813c24f9478119911d7b4bceec9b437dbc3"
+                ],
+                "12.3.2": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.3.2.json",
+                  "1b6eacf335dd49803633fed53ef261d62c193e5a56eee5019e7d2f634e39e7ef"
+                ],
+                "12.4.0": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.4.0.json",
+                  "a4f496b8d5299939b34c9ef88dc4274821f8c9451b2d7c9bcee53166932da067"
+                ],
+                "12.4.1": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.4.1.json",
+                  "9cd815f3b71c2e3686ef2219b7794b81044f9dcefaa8e21dacfcb5bc4d931892"
+                ],
+                "12.5.0": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.5.0.json",
+                  "166664b520bfe51f27abcc8c7a934f4cb6ea287f8c399b5f8255f6f4d214569a"
+                ],
+                "12.5.1": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.5.1.json",
+                  "7ab9c76014ae4907fa1b51738af599607a5fd8ca3a5c4bb4c3b31338cc642a93"
+                ],
+                "12.6.0": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.6.0.json",
+                  "87740b01676b3d18982982ab96ec7fa1a626d03a96df070a6b0f258d01ff5fab"
+                ],
+                "12.6.1": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.6.1.json",
+                  "22ddfeb81a6f9cee4a708a2e3b4db1c36c7db0a1daa1f33f9c7f2f12a1e790de"
+                ],
+                "12.6.2": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.6.2.json",
+                  "8056da1f5acca8e613da1349d9b8782b774ad0254e3eddcc95734ded4d33f2df"
+                ],
+                "12.6.3": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.6.3.json",
+                  "9c598598457a6463eb92889080c16b2b9dc04150e501b8bfc1536d403ba70aaf"
+                ],
+                "12.8.0": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.0.json",
+                  "daa0d766b36feaa933592162c27be5fb63b68fc547ca6886c160a35d96ee8891"
+                ],
+                "12.8.1": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.1.json",
+                  "249e28a83008d711d5f72880541c8be6253f6d61608461de4fcb715554a6cf17"
+                ],
+                "12.8.2": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.2.json",
+                  "bbf0798e9aabdd6887b429f0d1ff27412bca2ead081f898a18f0381cd8cb7359"
+                ],
+                "12.9.0": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.9.0.json",
+                  "4e4e17a12adcf8cac40b990e1618406cd7ad52da1817819166af28a9dfe21d4a"
+                ],
+                "12.9.1": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.9.1.json",
+                  "8335301010b0023ee1ff61eb11e2600ca62002d76780de4089011ad77e0c7630"
+                ],
+                "12.9.2": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.9.2.json",
+                  "236b051e6c7915a31ed9da369ea74ddb5b0fbf77eb1dffc10640e7ce6ed10257"
+                ],
+                "13.0.0": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.0.0.json",
+                  "fe6a86b54450d03ae709123a52717870c49046d65d45303ce585c7aa8a83a217"
+                ],
+                "13.0.1": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.0.1.json",
+                  "9c494bc13b34e8fbcad083a6486d185b0906068b821722502edf9d0e3bd14096"
+                ],
+                "13.0.2": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.0.2.json",
+                  "fce66717a81c510ffeb89ecc3e79849ab34af3b80139f750876d9033e31d71c2"
+                ],
+                "13.0.3": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.0.3.json",
+                  "d73344990be5d826cf6eedc5495c858eb5923e5ffe7ede7fd6ebdd7be928ffc9"
+                ],
+                "13.1.0": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.1.0.json",
+                  "55304d9d831bb095d9594aab276f96d2f0e30919f4cc1b3f6ca78cdb5f643e11"
+                ],
+                "13.1.1": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.1.1.json",
+                  "97cf605ccc4751825b1865f4af571c9b50dd29ffd13e9a38b296a9ecb1f0d422"
+                ],
+                "13.1.2": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.1.2.json",
+                  "33001778b29e0ad294d97eed123f2aec99a15403e8505eef43a86cdcdd6ef583"
+                ],
+                "13.2.0": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.2.0.json",
+                  "8ce26ee1cb7ff13286f20dd2c6efbe268776bb13d71108c69cd04453b9d85d2b"
+                ],
+                "13.2.1": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.2.1.json",
+                  "a4cd46534f04a2be56e57a0300012b584276e8783333663ee56c9e8457a02783"
+                ],
+                "13.3.0": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.3.0.json",
+                  "507eddaab1360336bc0fe17b77552e0b7dfe1e74da888671c3a2f5fad7775db1"
+                ],
+                "13.4.1": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.4.1.json",
+                  "e24677584a7161a69f370271fc638b252a0e77e48bdf5fccf1862bae028c08d5"
+                ],
+                "13.5.0": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.5.0.json",
+                  "401529e951b845788177f999c0756c520c4d0db1cd4cd05c0a295e331884b596"
+                ],
+                "13.5.1": [
+                  "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.5.1.json",
+                  "81f1329f2a63653bbc90ca8c4bdbb818490faa2f44073e48085fb72fe8bff443"
+                ]
+              },
+              "mirrored_tars_json_dict": {
+                "11.8": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_11.8.0_tar.json",
+                  "a325b9dfba60c88f71b681e2f58b790b09afd9cb476fe620fabcb50be6f30add"
+                ],
+                "12.1.1": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_12.1.1_tar.json",
+                  "f4c6679ebf3dedbeff329d5ee0c8bfec3f32c4976f5d9cdc238ac9faa0109502"
+                ],
+                "12.2.0": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_12.2.0_tar.json",
+                  "69db566d620fbc5ecb8ee367d60b7e1d23f0ee64a11eca4cad97b037d9850819"
+                ],
+                "12.3.1": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_12.3.1_tar.json",
+                  "d2d6331166117ca6889899245071903b1b01127713e934f8a91850f52862644c"
+                ],
+                "12.3.2": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_12.3.2_tar.json",
+                  "796b019c6d707a656544ef007ad180d2e57dbf5c018683464166e2c512c1ec68"
+                ],
+                "12.4.0": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_12.4.0_tar.json",
+                  "3b5066efdfe8072997ca8f3bbb9bf8c4bb869f25461d22887247be4d16101ba7"
+                ],
+                "12.4.1": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_12.4.1_tar.json",
+                  "ff6cf5d43fd65e65bf1380f295adcc77b1c7598feff5b782912885ee5ac242e8"
+                ],
+                "12.5.0": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_12.5.0_tar.json",
+                  "32a8d4ce1b31d15f02ac6a9cc7c5b060bd329a2a754906b1485752d9c9da59b5"
+                ],
+                "12.5.1": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_12.5.1_tar.json",
+                  "b1d50589900b5b50d01d1f741448802020835b5135fcbb969c6bf7b831372a7f"
+                ],
+                "12.6.0": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_12.6.0_tar.json",
+                  "a5de3ae3f01ab25dec442fa133ca1d3eb0001fab6de14490b2f314b03dd3c0e4"
+                ],
+                "12.6.1": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_12.6.1_tar.json",
+                  "8da05eb613d2d71b4814fde25de0a418b1dc04c0a409209dfce82b5ca8b15dec"
+                ],
+                "12.6.2": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_12.6.2_tar.json",
+                  "cb18f8464212e71c364f6d8c9bf6b70c0908e2e069d75c90fc65e0b07981bb53"
+                ],
+                "12.6.3": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_12.6.3_tar.json",
+                  "e1b558de79fe2da21cac80c498e4175a48087677627eacb915dd78f42833b5b3"
+                ],
+                "12.8.0": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.0_tar.json",
+                  "c9790b289d654844d9dd2ec07f30383220dac1320f7d7d686722e946f9a55e44"
+                ],
+                "12.8.1": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.1_tar.json",
+                  "30a1b8ace0d38237f4ab3ab28d89dbc77ae2c4ebabe27ba08b3c0961cc6cc7fa"
+                ],
+                "12.9.0": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_12.9.0_tar.json",
+                  "c614ee6171763d0a5bb4997f7004409d2b9621833ac6eccfa72ecfc411701f9d"
+                ],
+                "12.9.1": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_12.9.1_tar.json",
+                  "a6b09fa5048ca1ea206ea5a0a287f28f7eaae7cd3e08ab20d2c4d47d53ec39f5"
+                ],
+                "13.0.0": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_13.0.0_tar.json",
+                  "0beef25312491a2c5fff36470be82d68adc870a250f59a647389b7ebcf275722"
+                ],
+                "13.0.1": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_13.0.1_tar.json",
+                  "8d99db1a7c2d3ad35d5b62f3615426f25dd57ff3e812bbf71eb5c311cdf64011"
+                ],
+                "13.0.2": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_13.0.2_tar.json",
+                  "d2e8795f61d900f0ba68699494b0ae58d009d83f0b8eed294d960ed4f635bd89"
+                ],
+                "13.1.0": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_13.1.0_tar.json",
+                  "95319985da926247db85703aef2f39a178e47a8f5d149513af7995a325361c87"
+                ],
+                "13.1.1": [
+                  "https://storage.googleapis.com/mirror.tensorflow.org/developer.download.nvidia.com/compute/cuda/redist/redistrib_13.1.1_tar.json",
+                  "df0f5bf00389b0338d7c67fbe236f1700dbea2f7ea3d2f81f2b1fad759e0a331"
+                ]
+              },
+              "redist_version_env_vars": [
+                "HERMETIC_CUDA_CUBLAS_VERSION",
+                "HERMETIC_CUDA_VERSION",
+                "TF_CUDA_VERSION"
+              ],
+              "local_path_env_var": "LOCAL_CUDA_PATH",
+              "use_tar_file_env_var": "USE_CUDA_TAR_ARCHIVE_FILES"
+            }
+          },
           "cuda_redist_json": {
             "repoRuleId": "@@rules_ml_toolchain+//gpu/cuda:cuda_json_init_repository.bzl%_combined_redist_json",
             "attributes": {}
@@ -1542,12 +1790,13 @@
     },
     "@@rules_ml_toolchain+//extensions:cuda_redist_init.bzl%cuda_redist_init_ext": {
       "general": {
-        "bzlTransitiveDigest": "TNyWwZz8CvYO8rPRE7qsYkfrCJq7oz+3Pnd4Ebi9N/8=",
+        "bzlTransitiveDigest": "U2zJbWdOeJ/7rNnH7JEMieT7xNPwB1mkZ902Sc2sJJ8=",
         "usagesDigest": "AfGQdjNGAQtHdKzyVY9+e4+HWZkDzT7ZpgA8wK4yaQo=",
         "recordedInputs": [
           "REPO_MAPPING:rules_ml_toolchain+,cuda_redist_json rules_ml_toolchain++cuda_json_ext+cuda_redist_json",
           "REPO_MAPPING:rules_ml_toolchain+,tar rules_ml_toolchain++toolchain_ext+tar",
           "REPO_MAPPING:rules_ml_toolchain+,xz rules_ml_toolchain++toolchain_ext+xz",
+          "REPO_MAPPING:rules_ml_toolchain++cuda_json_ext+cuda_redist_json,cuda_cublas_redist_json rules_ml_toolchain++cuda_json_ext+cuda_cublas_redist_json",
           "REPO_MAPPING:rules_ml_toolchain++cuda_json_ext+cuda_redist_json,cuda_umd_redist_json rules_ml_toolchain++cuda_json_ext+cuda_umd_redist_json",
           "REPO_MAPPING:rules_ml_toolchain++cuda_json_ext+cuda_redist_json,cudnn_redist_json rules_ml_toolchain++cuda_json_ext+cudnn_redist_json",
           "REPO_MAPPING:rules_ml_toolchain++cuda_json_ext+cuda_redist_json,standalone_cuda_redist_json rules_ml_toolchain++cuda_json_ext+standalone_cuda_redist_json",
@@ -2246,7 +2495,7 @@
     },
     "@@rules_ml_toolchain+//extensions:sycl_configure.bzl%sycl_configure_ext": {
       "general": {
-        "bzlTransitiveDigest": "3vIo3M1w/XNJzHTQnP5VP81rqxvj8aqPcaNOcUsR/1I=",
+        "bzlTransitiveDigest": "D7EgrpODgAnvKf72mHWLHh8h/ifwl8wPl1UYHs+ZSrk=",
         "usagesDigest": "y4LtEs1rnIZ2IqjwyujFgOr/9H9jED65Oe7ogeSWy3g=",
         "recordedInputs": [
           "REPO_MAPPING:rules_ml_toolchain+,bazel_tools bazel_tools",
@@ -2395,7 +2644,7 @@
     },
     "@@rules_ml_toolchain+//extensions:toolchain.bzl%toolchain_ext": {
       "general": {
-        "bzlTransitiveDigest": "ZKirRCsIOmMy0rwMKBkcctQAeHMxClhtgmAaVTZzfyI=",
+        "bzlTransitiveDigest": "GnHN9LEH/BTeg2ombK3GTSTzufVgf4zq5tokmBTc/ZM=",
         "usagesDigest": "GxxwaHI1ZwCliwB97gj5ao1GxI5q9R3hPe+oSveWNus=",
         "recordedInputs": [
           "REPO_MAPPING:rules_ml_toolchain+,bazel_tools bazel_tools",
@@ -2403,10 +2652,6 @@
           "REPO_MAPPING:rules_ml_toolchain+,xz rules_ml_toolchain++toolchain_ext+xz"
         ],
         "generatedRepoSpecs": {
-          "global_symbol_version_config": {
-            "repoRuleId": "@@rules_ml_toolchain+//cc/rocm/features:global_symbol_version_configure.bzl%global_symbol_version_configure",
-            "attributes": {}
-          },
           "tar": {
             "repoRuleId": "@@rules_ml_toolchain+//common:tar_extraction_utils.bzl%tool_archive",
             "attributes": {
@@ -2564,6 +2809,12 @@
                 "@@rules_ml_toolchain++toolchain_ext+llvm22_linux_x86_64//:all": "22"
               },
               "build_file_tpl": "@@rules_ml_toolchain+//cc/llvms:llvm_linux.BUILD.tpl"
+            }
+          },
+          "local_llvm_linux_x86_64": {
+            "repoRuleId": "@@rules_ml_toolchain+//cc/llvms/local:local_llvm_configure.bzl%local_llvm_configure",
+            "attributes": {
+              "build_file_tpl": "@@rules_ml_toolchain+//cc/llvms/local:local_llvm_linux.BUILD.tpl"
             }
           },
           "llvm18_linux_x86_64": {

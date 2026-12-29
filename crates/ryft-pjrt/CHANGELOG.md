@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added `FfiExecutionContext::logical_device_info` to query the replica and partition of a handler invocation and the
+  number of replicas and partitions in the executable's device assignment.
+- Added `MultiSliceConfig::is_unique` to query whether PJRT holds a single reference to a configuration.
+
+### Changed
+
+- Updated the PJRT C API to 0.123 and the XLA FFI API to 0.6.
+
 ## [0.0.4] - 2026-12-21
 
 ### Added

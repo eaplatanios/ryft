@@ -12,12 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Added `XLA_BUILD`, the number of the native build for `XLA_COMMIT`. Native archives are now released as
   `ryft-xla-sys-<XLA_COMMIT>-<XLA_BUILD>`, so a commit can be rebuilt without replacing published archives.
+- Added Protobuf fields for the GPU compilation target, memory bus width, tiling, collective operations and graph
+  splitting. The compilation target can select CUDA feature extensions independently of the physical device.
 
 ### Changed
 
-- Updated JAX to `0b6c3c1920bbb531972484e135636c0bf6dd0c19` for Mosaic GPU resource version 6. Native build 4 retains
-  the XLA and PJRT versions of build 3. The handler accepts a memory mode for each buffer and can reuse the collective
-  address table across launches.
+- Updated OpenXLA to `4bc010d082a216b3ff04aad7b22fb94312f26b4c` and Triton to
+  `7b35e54aea340b84b74a02c2cbf010e385bea89e`. Both CUDA builds use NCCL 2.32.7.
+- Updated JAX to `0b6c3c1920bbb531972484e135636c0bf6dd0c19` for Mosaic GPU resource version 6. The handler accepts
+  a memory mode for each buffer and can reuse the collective address table across launches.
 
 ### Fixed
 
