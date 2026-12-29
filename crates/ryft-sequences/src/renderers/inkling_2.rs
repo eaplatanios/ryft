@@ -5,20 +5,19 @@ use std::ops::Range;
 use std::slice::from_ref;
 
 use crate::renderers::conversations::{
-    ContentPart, Conversation, Message, MessagePart, ReasoningEffort, Role, Tool, ToolCall, ToolResult,
+    AnnotatedConversation, ContentPart, Conversation, EncodedFragment, MediaKind, Message, MessagePart, Messages,
+    ReasoningEffort, Region, RenderedConversation, RenderedConversationBuilder, Role, Tool, ToolCall, ToolResult,
 };
-use crate::renderers::json::{JsonError, JsonFormat, JsonValue, write_string};
+use crate::renderers::json::{JsonError, JsonFormat, JsonReader, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
-    ResponseBuilder, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, malformed, unexpected_marker,
+    ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta, ValueDelta,
+    malformed, push_json_argument, unexpected_marker,
 };
-use crate::renderers::{
-    AnnotatedConversation, EncodedFragment, MediaKind, Messages, Region, RenderedConversation,
-    RenderedConversationBuilder, Renderer, RendererError, content_output, special_token, unsupported,
-};
+use crate::renderers::{Renderer, RendererError, content_output, special_token, unsupported};
 use crate::{AlignedOutput, TokenId, Tokenizer, Tokens};
 
-use self::Inkling2ResponseState::{Header, Payload};
+use self::Inkling2ResponseState::{Call, Header, Payload};
 
 // TODO(eaplatanios): Review this module.
 
@@ -491,7 +490,9 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
 /// [`ResponseFormat`] of Inkling 2, which starts at the beginning of a response.
 ///
 /// Each part of a response is a block that consists of an optional `<|message_model|>` with an author name, a content
-/// token, a payload and `<|end_message|>`. The payload of a tool call is JSON with the name and the arguments.
+/// token, a payload and `<|end_message|>`. The payload of a tool call is JSON with a string `name` and an object
+/// `args` in either order. Arguments stream as they arrive. A later field can replace an earlier one, so the
+/// [name](ToolCallDelta::Name) is confirmed only at the end of the block.
 #[derive(Clone, Debug)]
 pub struct Inkling2ResponseFormat {
     /// Part of the block that comes next.
@@ -507,7 +508,14 @@ impl Default for Inkling2ResponseFormat {
 
 impl ResponseFormat for Inkling2ResponseFormat {
     #[inline]
-    fn markers(&self) -> &'static [&'static str] {
+    fn markers(&self) -> &[&str] {
+        // While reading a JSON string, emit marker prefixes as ordinary text. After each quote the reader
+        // determines whether the string ended and the block delimiters apply again.
+        if let Call(call) = &self.state
+            && call.in_text_string()
+        {
+            return &["\""];
+        }
         &[
             "<|message_model|>",
             "<|content_thinking|>",
@@ -524,12 +532,13 @@ impl ResponseFormat for Inkling2ResponseFormat {
         &mut self,
         piece: ResponsePiece<'_>,
         range: Range<usize>,
-        builder: &mut ResponseBuilder,
+        writer: &mut ResponseWriter,
     ) -> Result<(), RendererError> {
-        match (&self.state, piece) {
+        match (&mut self.state, piece) {
+            (Call(call), Marker("\"")) if call.in_text_string() => call.push("\"", writer),
             (_, Marker("<|content_model_end_sampling|>")) => {
-                self.finish(range.start, builder)?;
-                builder.end_response();
+                self.finish(range.start, writer)?;
+                writer.end_response();
             }
             (Header(None), Marker("<|message_model|>")) => self.state = Header(Some(range.start)),
             // A parsed message has no author name.
@@ -545,33 +554,41 @@ impl ResponseFormat for Inkling2ResponseFormat {
                         return Err(malformed(format!("expected a content token at position {}", range.start)));
                     }
                 };
-                builder.start_part(kind, start.unwrap_or(range.start));
-                self.state = Payload;
-            }
-            (Payload, Text(text)) => builder.push_text(text),
-            (Payload, Marker("<|end_message|>")) => {
-                if builder.open_part() == Some(ResponsePartKind::ToolCall) {
-                    let call = parse_tool_call(builder.text(), builder.part_start())?;
-                    builder.push_tool_name(call.name());
-                    builder.end_tool_call(call, range.end);
+                writer.start_part(kind, start.unwrap_or(range.start));
+                self.state = if kind == ResponsePartKind::ToolCall {
+                    Call(Box::new(Inkling2ToolCall::new(writer.bytes().end, writer.is_text_input())))
                 } else {
-                    builder.end_part(range.end);
+                    Payload
+                };
+            }
+            (Payload, Text(text)) => writer.push_text(text),
+            (Call(call), Text(text)) => call.push(text, writer),
+            (state @ (Payload | Call(_)), Marker("<|end_message|>")) => {
+                if let Call(call) = state {
+                    call.finish(writer)?;
                 }
+                writer.end_part(range.end);
                 self.state = Header(None);
             }
-            (Payload, Marker(_)) => return Err(unexpected_marker(range.start)),
+            (Payload | Call(_), Marker(_)) => return Err(unexpected_marker(range.start)),
         }
         Ok(())
     }
 
-    fn finish(&mut self, _position: usize, builder: &mut ResponseBuilder) -> Result<(), RendererError> {
-        match self.state {
+    fn finish(&mut self, _position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
+        match &mut self.state {
             Header(None) => Ok(()),
             Header(Some(start)) => {
                 Err(malformed(format!("the block at position {start} ends before its content token")))
             }
-            Payload => {
-                let start = builder.part_start();
+            Call(call) if writer.is_interrupted() => {
+                if let Some((name, bytes)) = call.envelope.name.take() {
+                    writer.interrupt_tool_call(name, bytes);
+                }
+                Ok(())
+            }
+            Payload | Call(_) => {
+                let start = writer.part_start();
                 Err(malformed(format!("the block at position {start} ends without `<|end_message|>`")))
             }
         }
@@ -619,13 +636,148 @@ struct Inkling2SpecialTokens {
 }
 
 /// State of an [`Inkling2ResponseFormat`].
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 enum Inkling2ResponseState {
     /// Before the content token of a block, with the position of its `<|message_model|>` if it has one.
     Header(Option<usize>),
 
-    /// Payload of a block before `<|end_message|>`.
+    /// Text or reasoning before `<|end_message|>`.
     Payload,
+
+    /// JSON tool call before `<|end_message|>`.
+    Call(Box<Inkling2ToolCall>),
+}
+
+/// Reads a tool call incrementally. Only the block delimiter confirms a call or reports its malformed payload.
+#[derive(Clone, Debug)]
+struct Inkling2ToolCall {
+    /// Incremental reader or the first syntax error, awaiting the block delimiter.
+    reader: Result<JsonReader, JsonError>,
+
+    /// Fields observed by the reader.
+    envelope: Inkling2Envelope,
+
+    /// The text parser can encounter the spelling of a control token in an ordinary string.
+    text_input: bool,
+}
+
+impl Inkling2ToolCall {
+    /// Starts the payload at decoded byte `start`.
+    fn new(start: usize, text_input: bool) -> Self {
+        Self {
+            reader: Ok(JsonReader::new(true)),
+            envelope: Inkling2Envelope { start, ..Inkling2Envelope::default() },
+            text_input,
+        }
+    }
+
+    /// Returns whether a marker spelling belongs to a JSON string.
+    fn in_text_string(&self) -> bool {
+        self.text_input && self.reader.as_ref().is_ok_and(JsonReader::in_string)
+    }
+
+    /// Reads a fragment without retaining the payload unless the caller requested its spelling.
+    fn push(&mut self, text: &str, writer: &mut ResponseWriter) {
+        let Ok(reader) = &mut self.reader else { return };
+        writer.capture_arguments(text);
+        if let Err(error) = reader.push(text, |delta, bytes| self.envelope.push(delta, bytes, writer)) {
+            self.reader = Err(error);
+        }
+    }
+
+    /// Checks both required fields before publishing the name and closing the call.
+    fn finish(&mut self, writer: &mut ResponseWriter) -> Result<(), RendererError> {
+        let position = writer.part_start();
+        match &mut self.reader {
+            Ok(reader) => reader.finish(|_, _| {}),
+            Err(error) => Err(error.clone()),
+        }
+        .map_err(|error| {
+            malformed(format!("the payload of the tool call block at position {position} is not valid: {error}"))
+        })?;
+
+        let envelope = &mut self.envelope;
+        let (Some((name, bytes)), Some(arguments), false) =
+            (envelope.name.take(), envelope.arguments.take(), envelope.extra_field)
+        else {
+            return Err(malformed(format!(
+                "the payload of the tool call block at position {position} must be a JSON object with exactly a \
+                string `name` and an object `args`",
+            )));
+        };
+        writer.push_tool_call(ToolCallDelta::Name(name), bytes);
+        writer.finish_envelope_arguments(arguments);
+        Ok(())
+    }
+}
+
+/// The fields of the outer object. Only values inside `args` contribute argument deltas.
+#[derive(Clone, Debug, Default)]
+struct Inkling2Envelope {
+    /// First byte of the document in the response.
+    start: usize,
+
+    /// Number of open containers, including the envelope.
+    depth: usize,
+
+    /// Current top-level key.
+    field: String,
+
+    /// Latest string name and its source bytes in the response, excluding quotes.
+    name: Option<(String, Range<usize>)>,
+
+    /// Span of the latest argument object in the document, including the braces.
+    arguments: Option<Range<usize>>,
+
+    /// Whether an earlier argument object may have emitted deltas.
+    seen_arguments: bool,
+
+    /// Whether the envelope has a field other than `name` or `args`.
+    extra_field: bool,
+}
+
+impl Inkling2Envelope {
+    /// Converts document-relative spans to response positions while keeping nested keys inside their values.
+    fn push(&mut self, delta: ValueDelta, bytes: Range<usize>, writer: &mut ResponseWriter) {
+        let source = self.start + bytes.start..self.start + bytes.end;
+        let opening = matches!(delta, ValueDelta::ArrayStart | ValueDelta::ObjectStart);
+        if matches!(delta, ValueDelta::ArrayEnd | ValueDelta::ObjectEnd) {
+            self.depth -= 1;
+        }
+
+        match (self.depth, self.field.as_str(), delta) {
+            (1, _, ValueDelta::Key(key)) => {
+                // As in JsonValue::parse, the last value for a repeated key wins even if its type changes.
+                match key.as_str() {
+                    "name" => self.name = None,
+                    "args" => self.arguments = None,
+                    _ => self.extra_field = true,
+                }
+                self.field = key;
+            }
+            (1, "name", ValueDelta::StringStart) => self.name = Some((String::new(), source.end..source.end)),
+            (1, "name", ValueDelta::StringContent(text)) => {
+                let (name, span) = self.name.as_mut().unwrap();
+                name.push_str(&text);
+                span.end = source.end;
+            }
+            (1, "args", ValueDelta::ObjectStart) => {
+                if self.seen_arguments {
+                    writer.push_tool_call(ToolCallDelta::ResetArguments, source);
+                }
+                self.seen_arguments = true;
+                self.arguments = Some(bytes);
+            }
+            (1, "args", ValueDelta::ObjectEnd) => self.arguments.as_mut().unwrap().end = bytes.end,
+            (2.., "args", delta) if self.arguments.is_some() => {
+                push_json_argument(writer, delta, source, self.depth - 1);
+            }
+            _ => {}
+        }
+        if opening {
+            self.depth += 1;
+        }
+    }
 }
 
 /// Returns the names of the calls that unnamed tool results refer to, each with the index of its message, by call
@@ -706,35 +858,6 @@ fn format_thinking_effort(reasoning_effort: Option<&ReasoningEffort>) -> Result<
     Ok(format!("Thinking effort level: {value}"))
 }
 
-/// Parses the payload of a `<|content_invoke_tool_json|>` block that starts at token position `position`.
-fn parse_tool_call(payload: &str, position: usize) -> Result<ToolCall, RendererError> {
-    let value = JsonValue::parse_envelope(payload).map_err(|error| {
-        malformed(format!("the payload of the tool call block at position {position} is not valid: {error}"))
-    })?;
-
-    let mut name = None;
-    let mut arguments = None;
-    if let JsonValue::Object(entries) = value
-        && entries.len() == 2
-    {
-        for (key, value) in entries {
-            match key.as_str() {
-                "name" => name = Some(value),
-                "args" => arguments = Some(value),
-                _ => break,
-            }
-        }
-    }
-
-    let (Some(JsonValue::String(name)), Some(arguments @ JsonValue::Object(_))) = (name, arguments) else {
-        return Err(malformed(format!(
-            "the payload of the tool call block at position {position} must be a JSON object with exactly a string \
-            `name` and an object `args`",
-        )));
-    };
-    ToolCall::new(name, arguments)
-}
-
 #[cfg(test)]
 mod tests {
     use std::env::var;
@@ -743,15 +866,14 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use crate::renderers::Turn;
-    use crate::renderers::conversations::ToolNamespace;
-    use crate::renderers::responses::ResponseEvent;
+    use crate::renderers::conversations::{ToolNamespace, Turn};
+    use crate::renderers::responses::{ArgumentSource, ResponseDelta, ResponseEnd, ResponseTextParser};
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
-        assert_response_regions, assert_resumed, assert_sampled_response, assert_streamed, object, rendered,
-        supervised_tokens, tokens,
+        assert_response_regions, assert_resumed, assert_sampled_response, assert_streamed, final_message, object,
+        rendered, supervised_tokens, tokens,
     };
-    use crate::{HuggingFaceTokenizer, TokenizerError};
+    use crate::{HuggingFaceTokenizer, StreamingProcessor, TokenizerError};
 
     use super::*;
 
@@ -2056,12 +2178,98 @@ mod tests {
             <|content_model_end_sampling|>",
             &message,
             &[
-                ResponseEvent::Delta {
-                    kind: ResponsePartKind::ToolCall,
-                    text: "{\"args\":{\"é\":1},\"name\":\"q\"}".to_string(),
-                },
-                ResponseEvent::ToolName { name: "q".to_string() },
+                ToolCallDelta::Argument("é".to_string()),
+                ToolCallDelta::Value(ValueDelta::Number("1".to_string())),
+                ToolCallDelta::Name("q".to_string()),
             ],
         );
+    }
+
+    #[test]
+    fn test_inkling_2_response_format_arguments() {
+        let mut parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
+        assert_eq!(
+            parser.process(r#"<|content_invoke_tool_json|>{"name":"f","args":{"x":"Hi"#).unwrap(),
+            [
+                ResponseDelta::PartStart(ResponsePartKind::ToolCall),
+                ResponseDelta::ToolCall(ToolCallDelta::Argument("x".to_string())),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringStart)),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringContent("Hi".to_string()))),
+            ],
+        );
+        assert_eq!(
+            parser.process("<|end_").unwrap(),
+            [ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringContent("<|end_".to_string())))],
+        );
+        assert_eq!(
+            parser.process(r#"message|>"}}"#).unwrap(),
+            [
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringContent("message|>".to_string()))),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringEnd)),
+            ],
+        );
+        assert_eq!(
+            parser.finish("<|end_message|><|content_model_end_sampling|>").unwrap(),
+            [
+                ResponseDelta::ToolCall(ToolCallDelta::Name("f".to_string())),
+                ResponseDelta::PartEnd,
+                ResponseDelta::End(ResponseEnd::Stop),
+            ],
+        );
+
+        // An actual control token always closes the block, even if the JSON string is incomplete.
+        let renderer = renderer();
+        let response = r#"<|content_invoke_tool_json|>{"name":"f","args":{"x":"Hi<|end_message|>"#;
+        assert!(matches!(
+            renderer.parse(&tokens(renderer.tokenizer(), response)),
+            Err(RendererError::MalformedResponse { message })
+                if message == "the payload of the tool call block at position 0 is not valid: invalid JSON: \
+                unterminated string at byte 27",
+        ));
+    }
+
+    #[test]
+    fn test_inkling_2_response_format_repeated_fields() {
+        let arguments = r#"{ "data": [ {"name":"\u0041"} ], "n": -1.20e2 }"#;
+        let response = format!(
+            r#"<|content_invoke_tool_json|>{{"name":"f","args":{{"discard":1}},"args": {arguments} ,"name":"g"}}"#
+        );
+        let mut sources = Vec::new();
+        let parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
+        let mut stream = parser.with_argument_capture(&mut sources);
+        let mut deltas = stream.process(&response).unwrap();
+        assert_eq!(deltas[3], ResponseDelta::ToolCall(ToolCallDelta::ResetArguments));
+        deltas.extend(stream.finish("<|end_message|><|content_model_end_sampling|>").unwrap());
+        let call = ToolCall::new("g", JsonValue::parse(arguments).unwrap()).unwrap();
+        assert_eq!(final_message(&deltas), Message::new(Role::Assistant).with_tool_call(call));
+        assert_eq!(sources, [ArgumentSource::Json(arguments.to_string())]);
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_inkling_2_response_format_name_origin() {
+        let payload = r#"<|content_invoke_tool_json|>{"name":"a\u0062","args":{}}"#;
+        let start = payload.find(r#"a\u0062"#).unwrap();
+        let mut origins = None;
+        let parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
+        let mut stream = parser.with_alignment(&mut origins);
+        assert_eq!(stream.process(payload).unwrap(), [ResponseDelta::PartStart(ResponsePartKind::ToolCall)]);
+        let deltas = stream.finish("<|end_message|>").unwrap();
+        assert_eq!(deltas[0], ResponseDelta::ToolCall(ToolCallDelta::Name("ab".to_string())));
+        assert_eq!(origins.unwrap().sources(&[1..2]), Ok(vec![start..start + 7]));
+    }
+
+    #[test]
+    fn test_inkling_2_response_format_interrupted() {
+        let parser = ResponseTextParser::new(Inkling2ResponseFormat::default());
+        let deltas = parser.finish(r#"<|content_invoke_tool_json|>{"args":{},"name":"foo"#).unwrap();
+        assert_eq!(
+            deltas,
+            [
+                ResponseDelta::PartStart(ResponsePartKind::ToolCall),
+                ResponseDelta::End(ResponseEnd::Interrupted { tool_name: Some("foo".to_string()) }),
+            ],
+        );
+        assert_eq!(final_message(&deltas), Message::new(Role::Assistant).with_is_complete(false));
     }
 }

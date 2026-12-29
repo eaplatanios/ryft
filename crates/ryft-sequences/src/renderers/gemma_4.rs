@@ -7,21 +7,19 @@ use std::mem::take;
 use std::ops::Range;
 
 use crate::renderers::conversations::{
-    ContentPart, Conversation, Message, MessagePart, ReasoningEffort, ResponseTokens, Role, Tool, ToolCall, ToolOutput,
-    ToolResult,
+    AnnotatedConversation, ContentPart, Conversation, MediaKind, Message, MessagePart, Messages, ReasoningEffort,
+    Region, RenderedConversation, RenderedConversationBuilder, ResponseTokens, Role, Tool, ToolOutput, ToolResult,
 };
-use crate::renderers::json::{JsonFormat, JsonValue, write_string};
+use crate::renderers::json::{JsonError, JsonFormat, JsonReader, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
-    ResponseBuilder, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, malformed, unexpected_marker,
+    ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta, ValueDelta,
+    malformed, push_json_argument, unexpected_marker,
 };
-use crate::renderers::{
-    AnnotatedConversation, MediaKind, Messages, Region, RenderedConversation, RenderedConversationBuilder, Renderer,
-    RendererError, is_special_token, special_token, unsupported,
-};
+use crate::renderers::{Renderer, RendererError, is_special_token, special_token, unsupported};
 use crate::{AlignedOutput, Annotations, TokenId, Tokenizer, Tokens};
 
-use self::Gemma4ResponseState::{Arguments, ChannelName, Content, Start, Thought, ToolName};
+use self::Gemma4ResponseState::{Call, ChannelName, Content, Start, Thought};
 
 // TODO(eaplatanios): Review this module.
 
@@ -120,8 +118,9 @@ impl Gemma4Template {
 /// A result is text or JSON. The template writes text and JSON values other than objects as `{value:…}` and the entries
 /// of a JSON object as `{key:…}` in sorted order. The renderer rejects failed results because the template cannot mark
 /// them, so put the error into the output of a result instead. If the calls have identifiers or there are several of
-/// them, identify each result with [`ToolResult::with_call_id`] matching a unique [`ToolCall::with_id`]. The template
-/// calls the function `unknown` if the only call has another identifier than its result and the result has no name.
+/// them, identify each result with [`ToolResult::with_call_id`] matching a unique [`crate::ToolCall::with_id`]. The
+/// template calls the function `unknown` if the only call has another identifier than its result and the result has no
+/// name.
 ///
 /// An [incomplete message](Message::with_is_complete) starts after the generation prompt for the messages before it,
 /// and its last part stays open if it is text or reasoning. The text is trimmed at both ends, like all other text.
@@ -884,6 +883,176 @@ impl<T: Tokenizer> Renderer for Gemma4Renderer<T> {
     }
 }
 
+/// A lexical piece of the Gemma 4 tool grammar. A consumer can distinguish a constructor such as `Inner{x:1}` from an
+/// object by inspecting the word before the opening brace.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Gemma4ToolCallPiece<'o> {
+    /// The initial `call:`.
+    Prefix,
+
+    /// Function name between `call:` and the first opening brace, before validation.
+    Name(&'o str),
+
+    /// An unquoted word, preserving the spelling of numbers and qualified names.
+    Word(&'o str),
+
+    /// Whitespace outside a quoted string.
+    Whitespace(&'o str),
+
+    /// One of `{`, `}`, `[`, `]`, `:` and `,`.
+    Delimiter(char),
+
+    /// Opening `<|"|>`.
+    StringStart,
+
+    /// Literal content between two quotes. Braces and separators here have no structural meaning.
+    StringContent(&'o str),
+
+    /// Closing `<|"|>`.
+    StringEnd,
+}
+
+/// Reads one Gemma 4 tool call, leaving the interpretation of argument values to the caller.
+///
+/// Use [`Gemma4ResponseFormat`] for ordinary calls. A format that allows additional expressions can feed this reader
+/// the [pieces](ResponsePiece) between `<|tool_call>` and `<tool_call|>`. Recognize `<|"|>` as a marker, including
+/// inside a string. In text, treat other apparent markers inside a string as literal text. Each callback receives its
+/// original byte range starting at the `c` of `call:`. Only an unconfirmed name or word spans multiple pieces.
+#[derive(Clone, Debug, Default)]
+pub struct Gemma4ToolCall {
+    /// Number of bytes consumed, including the prefix and quotes.
+    position: usize,
+
+    /// Whether the opening brace has established the name of the function.
+    arguments: bool,
+
+    /// Whether the last quote opened a string.
+    in_string: bool,
+
+    /// Name or word that can still grow in the next fragment.
+    pending: String,
+}
+
+impl Gemma4ToolCall {
+    /// Creates a reader at the start of `call:`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns whether the reader is inside a quoted string.
+    pub fn in_string(&self) -> bool {
+        self.in_string
+    }
+
+    /// Returns the unfinished function name or word. The partial `call:` prefix is never part of this text.
+    pub fn pending(&self) -> &str {
+        &self.pending
+    }
+
+    /// Reads the next piece of a call and emits each complete word, delimiter and available string fragment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::MalformedResponse`] for a wrong prefix, a quote before the arguments or an unexpected
+    /// control marker. The consumer validates names, nesting and values according to the grammar it supports.
+    pub fn push(
+        &mut self,
+        piece: ResponsePiece<'_>,
+        mut emit: impl FnMut(Gemma4ToolCallPiece<'_>, Range<usize>),
+    ) -> Result<(), RendererError> {
+        const PREFIX: &str = "call:";
+
+        let mut text = match piece {
+            Marker(QUOTE) if self.arguments => {
+                self.end_word(&mut emit);
+                self.in_string = !self.in_string;
+                let quote =
+                    if self.in_string { Gemma4ToolCallPiece::StringStart } else { Gemma4ToolCallPiece::StringEnd };
+                emit(quote, self.position..self.position + QUOTE.len());
+                self.position += QUOTE.len();
+                return Ok(());
+            }
+            Marker(delimiter @ ("{" | "}" | "[" | "]" | ":" | ",")) | Text(delimiter) => delimiter,
+            Marker(_) => return Err(unexpected_marker(self.position)),
+        };
+
+        if self.position < PREFIX.len() {
+            let remaining = &PREFIX[self.position..];
+            let length = remaining.len().min(text.len());
+            if text.as_bytes()[..length] != remaining.as_bytes()[..length] {
+                return Err(malformed("the tool call does not start with `call:`"));
+            }
+            self.position += length;
+            if self.position < PREFIX.len() {
+                return Ok(());
+            }
+            emit(Gemma4ToolCallPiece::Prefix, 0..PREFIX.len());
+            text = &text[length..];
+        }
+
+        if !self.arguments {
+            let length = text.find('{').unwrap_or(text.len());
+            self.pending.push_str(&text[..length]);
+            self.position += length;
+            if length == text.len() {
+                return Ok(());
+            }
+            emit(Gemma4ToolCallPiece::Name(&self.pending), PREFIX.len()..self.position);
+            self.pending.clear();
+            self.arguments = true;
+            text = &text[length..];
+        }
+
+        while !text.is_empty() {
+            let length = if self.in_string {
+                emit(Gemma4ToolCallPiece::StringContent(text), self.position..self.position + text.len());
+                text.len()
+            } else if let byte @ (b'{' | b'}' | b'[' | b']' | b':' | b',') = text.as_bytes()[0] {
+                self.end_word(&mut emit);
+                emit(Gemma4ToolCallPiece::Delimiter(char::from(byte)), self.position..self.position + 1);
+                1
+            } else if matches!(text.as_bytes()[0], b' ' | b'\n' | b'\r' | b'\t') {
+                self.end_word(&mut emit);
+                let length = text.len() - text.trim_start_matches([' ', '\n', '\r', '\t']).len();
+                emit(Gemma4ToolCallPiece::Whitespace(&text[..length]), self.position..self.position + length);
+                length
+            } else {
+                let length = text.find(['{', '}', '[', ']', ':', ',', ' ', '\n', '\r', '\t']).unwrap_or(text.len());
+                self.pending.push_str(&text[..length]);
+                length
+            };
+            text = &text[length..];
+            self.position += length;
+        }
+        Ok(())
+    }
+
+    /// Flushes a final bare word. The consumer checks closing delimiters and the structure of the arguments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::MalformedResponse`] if the call has no opening brace or ends inside a string.
+    pub fn finish(&mut self, mut emit: impl FnMut(Gemma4ToolCallPiece<'_>, Range<usize>)) -> Result<(), RendererError> {
+        if !self.arguments {
+            return Err(malformed("the tool call ends before its arguments"));
+        }
+        if self.in_string {
+            return Err(malformed("the tool call ends inside a string"));
+        }
+        self.end_word(&mut emit);
+        Ok(())
+    }
+
+    /// A delimiter or the end of the call establishes the exact spelling of an unquoted word.
+    fn end_word(&mut self, emit: &mut impl FnMut(Gemma4ToolCallPiece<'_>, Range<usize>)) {
+        if !self.pending.is_empty() {
+            let start = self.position - self.pending.len();
+            emit(Gemma4ToolCallPiece::Word(&self.pending), start..self.position);
+            self.pending.clear();
+        }
+    }
+}
+
 /// [`ResponseFormat`] of Gemma 4.
 ///
 /// A response can start with the thought channel `<|channel>thought\n{reasoning}\n<channel|>`, which the prompt may
@@ -900,14 +1069,16 @@ impl Gemma4ResponseFormat {
     /// thought channel, which it does after tool results if thinking is enabled.
     #[inline]
     pub fn new(in_thought: bool) -> Self {
-        let state = if in_thought { Thought { ends_with_newline: false } } else { Start };
+        let state = if in_thought { Thought { pending_newline: None } } else { Start };
         Self { state }
     }
 }
 
 impl ResponseFormat for Gemma4ResponseFormat {
-    fn markers(&self) -> &'static [&'static str] {
-        if let Arguments { in_string: true, .. } = self.state {
+    fn markers(&self) -> &[&str] {
+        if let Call(call) = &self.state
+            && call.syntax.in_string()
+        {
             return &[QUOTE];
         }
         &["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", QUOTE, "<eos>", "<turn|>", "<|tool_response>"]
@@ -917,20 +1088,20 @@ impl ResponseFormat for Gemma4ResponseFormat {
         &mut self,
         piece: ResponsePiece<'_>,
         range: Range<usize>,
-        builder: &mut ResponseBuilder,
+        writer: &mut ResponseWriter,
     ) -> Result<(), RendererError> {
         match (&mut self.state, piece) {
             (_, Marker("<eos>" | "<turn|>" | "<|tool_response>")) => {
-                self.finish(range.start, builder)?;
-                builder.end_response();
+                self.finish(range.start, writer)?;
+                writer.end_response();
             }
             (Start, Marker("<|channel>")) => self.state = ChannelName { length: 0 },
             (ChannelName { length }, Text(text)) => {
                 let expected = &"thought\n"[*length..];
                 if let Some(thought) = text.strip_prefix(expected) {
-                    self.state = Thought { ends_with_newline: false };
+                    self.state = Thought { pending_newline: None };
                     if !thought.is_empty() {
-                        return self.process(Text(thought), range, builder);
+                        return self.process(Text(thought), range, writer);
                     }
                 } else if expected.starts_with(text) {
                     *length += text.len();
@@ -940,79 +1111,46 @@ impl ResponseFormat for Gemma4ResponseFormat {
                     ));
                 }
             }
-            (Thought { ends_with_newline }, Text(text)) => {
+            (Thought { pending_newline }, Text(text)) => {
                 // The channel can only be at the start of the response. An empty one is not a part.
-                if builder.open_part().is_none() {
-                    builder.start_part(ResponsePartKind::Reasoning, 0);
+                if writer.open_part().is_none() {
+                    writer.start_part(ResponsePartKind::Reasoning, 0);
                 }
 
                 // The last newline before `<channel|>` belongs to the format, so hold it back until more text follows.
-                if *ends_with_newline {
-                    builder.push_text("\n");
+                if let Some(position) = pending_newline.take() {
+                    writer.push_text_at("\n", position..position + 1);
                 }
-                let thought = text.strip_suffix('\n');
-                *ends_with_newline = thought.is_some();
-                builder.push_text(thought.unwrap_or(text));
+
+                // The channel name can end in the same piece as the first words of the thought.
+                let start = writer.bytes().end - text.len();
+                let thought = text.strip_suffix('\n').unwrap_or(text);
+                let end = start + thought.len();
+                *pending_newline = (thought.len() < text.len()).then_some(end);
+                writer.push_text_at(thought, start..end);
             }
             (Thought { .. }, Marker("<channel|>")) => {
-                builder.end_part(range.end);
+                writer.end_part(range.end);
                 self.state = Content;
             }
             (Start | Content, Text(text)) => {
-                if builder.open_part().is_none() {
-                    builder.start_part(ResponsePartKind::Text, range.start);
+                if writer.open_part().is_none() {
+                    writer.start_part(ResponsePartKind::Text, range.start);
                 }
-                builder.push_text(text);
+                writer.push_text(text);
                 self.state = Content;
             }
             (Start | Content, Marker("<|tool_call>")) => {
-                builder.end_part(range.start);
-                builder.start_part(ResponsePartKind::ToolCall, range.start);
-                self.state = ToolName(String::new());
+                writer.end_part(range.start);
+                writer.start_part(ResponsePartKind::ToolCall, range.start);
+                self.state = Call(Box::new(Gemma4Call::new(writer.bytes().end)));
             }
-            (ToolName(prefix), Text(text)) => {
-                let (name, arguments) = text.split_at(text.find('{').unwrap_or(text.len()));
-                prefix.push_str(name);
-                let start = builder.part_start();
-                let Some(name) = prefix.strip_prefix("call:") else {
-                    if arguments.is_empty() && "call:".starts_with(prefix.as_str()) {
-                        return Ok(());
-                    }
-                    return Err(malformed(format!("the tool call at position {start} does not start with `call:`")));
-                };
-                if !arguments.is_empty() {
-                    if validate_name(name).is_err() {
-                        return Err(malformed(format!("invalid function name in the tool call at position {start}")));
-                    }
-                    builder.push_tool_name(name);
-                    let name = name.to_string();
-                    self.state = Arguments { name, json: String::new(), converted_length: 0, in_string: false };
-                    return self.process(Text(arguments), range, builder);
-                }
-            }
-            (Arguments { .. }, Text(text)) => builder.push_text(text),
-            (Arguments { json, converted_length, in_string, .. }, Marker(QUOTE)) => {
-                let text = &builder.text()[*converted_length..];
-                if *in_string {
-                    write_string(text, json);
-                } else {
-                    write_json_syntax(text, builder.part_start(), json)?;
-                }
-                *in_string = !*in_string;
-                builder.push_text(QUOTE);
-                *converted_length = builder.text().len();
-            }
-            (Arguments { in_string: true, .. }, Marker("<tool_call|>")) => {
-                let start = builder.part_start();
-                return Err(malformed(format!("the tool call at position {start} ends inside a string")));
-            }
-            (Arguments { name, json, converted_length, .. }, Marker("<tool_call|>")) => {
-                let start = builder.part_start();
-                write_json_syntax(&builder.text()[*converted_length..], start, json)?;
-                let arguments = JsonValue::parse(json).map_err(|error| {
-                    malformed(format!("the arguments of the tool call at position {start} are not valid: {error}"))
-                })?;
-                builder.end_tool_call(ToolCall::new(take(name), arguments)?, range.end);
+            (Call(call), Text(_)) if !writer.is_partial_marker() => call.push(piece, writer)?,
+            (Call(_), Text(_)) => {}
+            (Call(call), Marker(QUOTE)) if call.syntax.arguments => call.push(piece, writer)?,
+            (Call(call), Marker("<tool_call|>")) if call.syntax.arguments => {
+                call.finish(writer)?;
+                writer.end_part(range.end);
                 self.state = Content;
             }
             (_, Marker(_)) => return Err(unexpected_marker(range.start)),
@@ -1020,18 +1158,24 @@ impl ResponseFormat for Gemma4ResponseFormat {
         Ok(())
     }
 
-    fn finish(&mut self, position: usize, builder: &mut ResponseBuilder) -> Result<(), RendererError> {
-        match self.state {
-            Start | Content => builder.end_part(position),
+    fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
+        match &mut self.state {
+            Start | Content => writer.end_part(position),
             ChannelName { .. } | Thought { .. } => {
                 // Without `<channel|>`, the last newline belongs to the reasoning.
-                if let Thought { ends_with_newline: true } = self.state {
-                    builder.push_text("\n");
+                if let Thought { pending_newline: Some(start) } = self.state {
+                    writer.push_text_at("\n", start..start + 1);
                 }
                 return Err(malformed("the thought channel at position 0 ends without `<channel|>`"));
             }
-            ToolName(_) | Arguments { .. } => {
-                let start = builder.part_start();
+            Call(call) if writer.is_interrupted() && !call.syntax.arguments && !call.syntax.pending().is_empty() => {
+                let end = call.start + call.syntax.position;
+                let name = take(&mut call.syntax.pending);
+                let source = end - name.len()..end;
+                writer.interrupt_tool_call(name, source);
+            }
+            Call(_) => {
+                let start = writer.part_start();
                 return Err(malformed(format!("the tool call at position {start} ends without `<tool_call|>`")));
             }
         }
@@ -1146,30 +1290,236 @@ enum Gemma4ResponseState {
 
     /// Reasoning before `<channel|>`.
     Thought {
-        /// Whether the reasoning so far ends with a newline that is not in the output yet.
-        ends_with_newline: bool,
+        /// Byte position of the trailing newline, if any, that is not in the output yet.
+        pending_newline: Option<usize>,
     },
 
     /// Text, or the start of a tool call, after the thought channel.
     Content,
 
-    /// Tool call before its arguments, with its text so far.
-    ToolName(String),
+    /// Call after its opening marker.
+    Call(Box<Gemma4Call>),
+}
 
-    /// Arguments of a tool call.
-    Arguments {
-        /// Name of the function.
-        name: String,
+/// The native lexical reader and the JSON argument grammar used by the renderer.
+#[derive(Clone, Debug)]
+struct Gemma4Call {
+    /// Reader for the name, separators and quote markers.
+    syntax: Gemma4ToolCall,
 
-        /// JSON for the arguments before the last `<|"|>`.
-        json: String,
+    /// Standard argument object, without native expression extensions.
+    arguments: Gemma4Arguments,
 
-        /// Number of bytes of the arguments that [`Self::Arguments::json`] represents.
-        converted_length: usize,
+    /// First byte of `call:` in the response.
+    start: usize,
+}
 
-        /// Whether the arguments so far end inside a string.
-        in_string: bool,
-    },
+impl Gemma4Call {
+    /// Starts a tool call at byte position `start`, immediately after its opening marker.
+    fn new(start: usize) -> Self {
+        Self { syntax: Gemma4ToolCall::new(), arguments: Gemma4Arguments::new(), start }
+    }
+
+    /// Emits the function name at the opening brace and streams the argument object thereafter.
+    fn push(&mut self, piece: ResponsePiece<'_>, writer: &mut ResponseWriter) -> Result<(), RendererError> {
+        // The scanner already separated quote markers, so each intervening piece is one literal fragment.
+        if let Text(text) = piece
+            && self.syntax.in_string()
+        {
+            self.syntax.position += text.len();
+            writer.capture_arguments(text);
+            if let Ok(reader) = &mut self.arguments.reader
+                && reader.advance_string(text)
+            {
+                writer
+                    .push_tool_call(ToolCallDelta::Value(ValueDelta::StringContent(text.to_string())), writer.bytes());
+            }
+            return Ok(());
+        }
+
+        let position = writer.part_start();
+        let (Text(text) | Marker(text)) = piece;
+        let offset = self.syntax.position;
+        let mut capture = self.syntax.arguments.then_some(0);
+        let mut result = Ok(());
+        self.syntax
+            .push(piece, |piece, bytes| {
+                if result.is_err() {
+                    return;
+                }
+                let source = self.start + bytes.start..self.start + bytes.end;
+                match piece {
+                    Gemma4ToolCallPiece::Prefix => {}
+                    Gemma4ToolCallPiece::Name(name) => {
+                        if validate_name(name).is_err() {
+                            result = Err(malformed(format!(
+                                "invalid function name in the tool call at position {position}"
+                            )));
+                            return;
+                        }
+                        writer.push_tool_call(ToolCallDelta::Name(name.to_string()), source);
+                        capture = Some(bytes.end - offset);
+                    }
+                    piece => result = self.arguments.push(piece, source, writer),
+                }
+            })
+            .map_err(|_| malformed(format!("the tool call at position {position} does not start with `call:`")))?;
+        result?;
+
+        if let Some(start) = capture {
+            writer.capture_arguments(&text[start..]);
+        }
+        Ok(())
+    }
+
+    /// Flushes the final word and checks the argument grammar before closing the call.
+    fn finish(&mut self, writer: &mut ResponseWriter) -> Result<(), RendererError> {
+        let position = writer.part_start();
+        self.syntax
+            .finish(|piece, _| {
+                if let Gemma4ToolCallPiece::Word(word) = piece {
+                    self.arguments.pending.push_str(word);
+                }
+            })
+            .map_err(|_| malformed(format!("the tool call at position {position} ends inside a string")))?;
+        let end = writer.bytes().start;
+        self.arguments.delimiter(None, end..end, writer)?;
+        let result = match &mut self.arguments.reader {
+            Ok(reader) => reader.finish(|_, _| {}),
+            Err(error) => Err(error.clone()),
+        };
+        result.map_err(|error| {
+            malformed(format!("the arguments of the tool call at position {position} are not valid: {error}"))
+        })?;
+        writer.finish_arguments(false);
+        Ok(())
+    }
+}
+
+/// Gemma uses unquoted keys and literal strings. Feed the corresponding JSON syntax to [`JsonReader`] while keeping
+/// each delta's source in the original response. No escaped copy of a string is needed.
+#[derive(Clone, Debug)]
+struct Gemma4Arguments {
+    /// The first JSON error is reported when the call closes, after validating native names and quotes.
+    reader: Result<JsonReader, JsonError>,
+
+    /// Number of enclosing arrays and objects, including the argument object.
+    depth: usize,
+
+    /// Unquoted field before a delimiter, including whitespace. A colon identifies a key.
+    pending: String,
+
+    /// Whether the syntax since the last quote contains a bare double quote.
+    bare_quote: bool,
+
+    /// Whether the syntax since the last quote contains an invalid key.
+    invalid_key: bool,
+}
+
+impl Gemma4Arguments {
+    /// Starts reading the argument object at its opening brace.
+    fn new() -> Self {
+        Self {
+            reader: Ok(JsonReader::new(false)),
+            depth: 0,
+            pending: String::new(),
+            bare_quote: false,
+            invalid_key: false,
+        }
+    }
+
+    /// Processes a lexical piece of the argument object at `source` in the response.
+    fn push(
+        &mut self,
+        piece: Gemma4ToolCallPiece<'_>,
+        source: Range<usize>,
+        writer: &mut ResponseWriter,
+    ) -> Result<(), RendererError> {
+        match piece {
+            Gemma4ToolCallPiece::Prefix | Gemma4ToolCallPiece::Name(_) => unreachable!(),
+            Gemma4ToolCallPiece::Word(text) | Gemma4ToolCallPiece::Whitespace(text) => self.pending.push_str(text),
+            Gemma4ToolCallPiece::Delimiter(delimiter) => self.delimiter(Some(delimiter), source, writer)?,
+            Gemma4ToolCallPiece::StringStart | Gemma4ToolCallPiece::StringEnd => {
+                self.delimiter(Some('"'), source, writer)?;
+            }
+            Gemma4ToolCallPiece::StringContent(_) => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// A colon turns the preceding field into a quoted key. Other delimiters commit the field as a JSON value.
+    /// Keep diagnostics at the format's original validation points, the next quote or the end marker.
+    fn delimiter(
+        &mut self,
+        delimiter: Option<char>,
+        source: Range<usize>,
+        writer: &mut ResponseWriter,
+    ) -> Result<(), RendererError> {
+        let text = self.pending.trim();
+        self.bare_quote |= text.contains('"');
+        let key = delimiter == Some(':');
+        self.invalid_key |= key && validate_name(text).is_err();
+        if matches!(delimiter, None | Some('"')) {
+            let start = writer.part_start();
+            if self.bare_quote {
+                return Err(malformed(format!("the tool call at position {start} has a string without `{QUOTE}`")));
+            }
+            if self.invalid_key {
+                return Err(malformed(format!("invalid argument name in the tool call at position {start}")));
+            }
+        }
+        if self.bare_quote || self.invalid_key || self.reader.is_err() {
+            self.pending.clear();
+            return Ok(());
+        }
+
+        let end = source.start - (self.pending.len() - self.pending.trim_end().len());
+        let field = end - text.len()..end;
+        let mut quoted = String::new();
+        let syntax = if key {
+            write_string(text, &mut quoted);
+            &quoted
+        } else {
+            text
+        };
+
+        let mut emit = |delta, _: Range<usize>| {
+            let bytes = match delta {
+                ValueDelta::ObjectStart | ValueDelta::ArrayStart => {
+                    self.depth += 1;
+                    if self.depth == 1 {
+                        return;
+                    }
+                    source.clone()
+                }
+                ValueDelta::ObjectEnd | ValueDelta::ArrayEnd => {
+                    self.depth -= 1;
+                    if self.depth == 0 {
+                        return;
+                    }
+                    source.clone()
+                }
+                ValueDelta::StringStart | ValueDelta::StringEnd => source.clone(),
+                ValueDelta::Key(_) if !key => return,
+                ValueDelta::Null | ValueDelta::Boolean(_) | ValueDelta::Number(_) | ValueDelta::Key(_) => field.clone(),
+                ValueDelta::Literal(_) | ValueDelta::StringContent(_) => return,
+            };
+            push_json_argument(writer, delta, bytes, self.depth);
+        };
+
+        let reader = self.reader.as_mut().unwrap();
+        let result = reader.push(syntax, &mut emit).and_then(|()| {
+            if let Some(delimiter) = delimiter {
+                reader.push(delimiter.encode_utf8(&mut [0; 4]), emit)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.reader = Err(error);
+        }
+        self.pending.clear();
+        Ok(())
+    }
 }
 
 /// Validates the parts of `message`, which has no sampled tokens, and their order. `thinking` is whether thinking is
@@ -1212,30 +1562,6 @@ fn validate_name(name: &str) -> Result<(), RendererError> {
         });
     }
 
-    Ok(())
-}
-
-/// Appends `syntax`, the text of tool arguments between two strings, to `json` with quotes around its keys. The text
-/// belongs to the call at position `start`. [`JsonValue::parse`] validates everything except the keys.
-fn write_json_syntax(syntax: &str, start: usize, json: &mut String) -> Result<(), RendererError> {
-    if syntax.contains('"') {
-        return Err(malformed(format!("the tool call at position {start} has a string without `{QUOTE}`")));
-    }
-
-    let mut word_start = 0;
-    for (index, delimiter) in syntax.match_indices(['{', '}', '[', ']', ':', ',']).chain([(syntax.len(), "")]) {
-        let word = syntax[word_start..index].trim();
-        if delimiter == ":" {
-            if validate_name(word).is_err() {
-                return Err(malformed(format!("invalid argument name in the tool call at position {start}")));
-            }
-            write_string(word, json);
-        } else {
-            json.push_str(word);
-        }
-        json.push_str(delimiter);
-        word_start = index + delimiter.len();
-    }
     Ok(())
 }
 
@@ -1493,9 +1819,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    use crate::renderers::Turn;
-    use crate::renderers::conversations::{ToolNamespace, VideoFrame};
-    use crate::renderers::responses::{ResponseEvent, ResponseTextParser};
+    use crate::renderers::conversations::{ToolCall, ToolNamespace, Turn, VideoFrame};
+    use crate::renderers::responses::{ArgumentSource, ResponseDelta, ResponseEnd, ResponseTextParser};
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
         assert_response_regions, assert_resumed, assert_sampled_response, assert_streamed, final_message, rendered,
@@ -3458,6 +3783,91 @@ mod tests {
     }
 
     #[test]
+    fn test_gemma_4_tool_call_new() {
+        let mut reader = Gemma4ToolCall::new();
+        assert_eq!(reader.push(Text("cal"), |_, _| panic!("the prefix is incomplete")), Ok(()));
+        assert!(matches!(
+            reader.push(Text("é"), |_, _| panic!("invalid prefix")),
+            Err(RendererError::MalformedResponse { message }) if message == "the tool call does not start with `call:`",
+        ));
+    }
+
+    #[test]
+    fn test_gemma_4_tool_call_in_string() {
+        let mut reader = Gemma4ToolCall::new();
+        reader.push(Text("call:f{x:"), |_, _| {}).unwrap();
+        reader.push(Marker(QUOTE), |_, _| {}).unwrap();
+        assert!(reader.in_string());
+
+        let mut content = String::new();
+        reader
+            .push(Text("{x}"), |piece, bytes| {
+                let Gemma4ToolCallPiece::StringContent(text) = piece else { panic!("expected string content") };
+                assert_eq!(bytes, 14..17);
+                content.push_str(text);
+            })
+            .unwrap();
+        assert_eq!(content, "{x}");
+        reader.push(Marker(QUOTE), |_, _| {}).unwrap();
+        assert!(!reader.in_string());
+    }
+
+    #[test]
+    fn test_gemma_4_tool_call_pending() {
+        let mut reader = Gemma4ToolCall::new();
+        reader.push(Text("call:look"), |_, _| {}).unwrap();
+        assert_eq!(reader.pending(), "look");
+        reader.push(Text("up{x:1e"), |_, _| {}).unwrap();
+        assert_eq!(reader.pending(), "1e");
+        reader.push(Text("-2}"), |_, _| {}).unwrap();
+        assert!(reader.pending().is_empty());
+    }
+
+    #[test]
+    fn test_gemma_4_tool_call_push() {
+        // The constructor starts with the literal `null`. Wait for the opening brace to establish the word.
+        let input = "call:f{x:nullable{y: 1}}";
+        let expected = [
+            (Gemma4ToolCallPiece::Prefix, 0..5),
+            (Gemma4ToolCallPiece::Name("f"), 5..6),
+            (Gemma4ToolCallPiece::Delimiter('{'), 6..7),
+            (Gemma4ToolCallPiece::Word("x"), 7..8),
+            (Gemma4ToolCallPiece::Delimiter(':'), 8..9),
+            (Gemma4ToolCallPiece::Word("nullable"), 9..17),
+            (Gemma4ToolCallPiece::Delimiter('{'), 17..18),
+            (Gemma4ToolCallPiece::Word("y"), 18..19),
+            (Gemma4ToolCallPiece::Delimiter(':'), 19..20),
+            (Gemma4ToolCallPiece::Whitespace(" "), 20..21),
+            (Gemma4ToolCallPiece::Word("1"), 21..22),
+            (Gemma4ToolCallPiece::Delimiter('}'), 22..23),
+            (Gemma4ToolCallPiece::Delimiter('}'), 23..24),
+        ];
+
+        for split in 0..=input.len() {
+            let mut reader = Gemma4ToolCall::new();
+            let mut pieces = expected.iter();
+            for text in [&input[..split], &input[split..]] {
+                reader.push(Text(text), |piece, bytes| assert_eq!(&(piece, bytes), pieces.next().unwrap())).unwrap();
+            }
+            assert_eq!(pieces.next(), None);
+        }
+    }
+
+    #[test]
+    fn test_gemma_4_tool_call_finish() {
+        let mut reader = Gemma4ToolCall::new();
+        reader.push(Text("call:f{x:Color.Red"), |_, _| {}).unwrap();
+        let mut word = None;
+        reader
+            .finish(|piece, bytes| {
+                assert_eq!(piece, Gemma4ToolCallPiece::Word("Color.Red"));
+                word = Some(bytes);
+            })
+            .unwrap();
+        assert_eq!(word, Some(9..18));
+    }
+
+    #[test]
     fn test_gemma_4_response_format() {
         let arguments = "{é:<|\"|>q {q}: \"é\"<|\"|>,q:[1,{q:true}]}";
         let call = JsonValue::parse(r#"{"é": "q {q}: \"é\"", "q": [1, {"q": true}]}"#).unwrap();
@@ -3468,9 +3878,20 @@ mod tests {
             .with_tool_call(call.clone())
             .with_tool_call(call)
             .with_text("é");
-        let call_events = [
-            ResponseEvent::ToolName { name: "q".to_string() },
-            ResponseEvent::Delta { kind: ResponsePartKind::ToolCall, text: arguments.to_string() },
+        let call_deltas = [
+            ToolCallDelta::Name("q".to_string()),
+            ToolCallDelta::Argument("é".to_string()),
+            ToolCallDelta::Value(ValueDelta::StringStart),
+            ToolCallDelta::Value(ValueDelta::StringContent("q {q}: \"é\"".to_string())),
+            ToolCallDelta::Value(ValueDelta::StringEnd),
+            ToolCallDelta::Argument("q".to_string()),
+            ToolCallDelta::Value(ValueDelta::ArrayStart),
+            ToolCallDelta::Value(ValueDelta::Number("1".to_string())),
+            ToolCallDelta::Value(ValueDelta::ObjectStart),
+            ToolCallDelta::Value(ValueDelta::Key("q".to_string())),
+            ToolCallDelta::Value(ValueDelta::Boolean(true)),
+            ToolCallDelta::Value(ValueDelta::ObjectEnd),
+            ToolCallDelta::Value(ValueDelta::ArrayEnd),
         ];
         let rest = format!(
             "\né\n\nq\n\n<channel|>q\n<|tool_call>call:q{arguments}<tool_call|>\
@@ -3480,8 +3901,8 @@ mod tests {
         // Either the response or the prompt opens the thought channel.
         let tokenizer = TestTokenizer::new(&SPECIAL_TOKENS);
         let response = format!("<|channel>thought\n{rest}");
-        assert_streamed(&tokenizer, Gemma4ResponseFormat::default(), &response, &message, &call_events);
-        assert_streamed(&tokenizer, Gemma4ResponseFormat::new(true), &rest, &message, &call_events);
+        assert_streamed(&tokenizer, Gemma4ResponseFormat::default(), &response, &message, &call_deltas);
+        assert_streamed(&tokenizer, Gemma4ResponseFormat::new(true), &rest, &message, &call_deltas);
 
         // In text, only the end of a string is a marker inside that string.
         let response = "<|tool_call>call:q{q:<|\"|><turn|><tool_call|><|\"|>}<tool_call|><turn|>";
@@ -3503,5 +3924,184 @@ mod tests {
             Err(RendererError::MalformedResponse { message })
                 if message == "the tool call at position 0 does not start with `call:`",
         ));
+    }
+
+    #[test]
+    fn test_gemma_4_response_format_process() {
+        let mut parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+        let prefix = r#"<|tool_call>call:write_preamble{language:<|"|>American English<|"|>,text:<|"|>Checking"#;
+        let language = ValueDelta::StringContent("American English".to_string());
+        assert_eq!(
+            parser.process(prefix).unwrap(),
+            [
+                ResponseDelta::PartStart(ResponsePartKind::ToolCall),
+                ResponseDelta::ToolCall(ToolCallDelta::Name("write_preamble".to_string())),
+                ResponseDelta::ToolCall(ToolCallDelta::Argument("language".to_string())),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringStart)),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(language)),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringEnd)),
+                ResponseDelta::ToolCall(ToolCallDelta::Argument("text".to_string())),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringStart)),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringContent("Checking".to_string()))),
+            ],
+        );
+        assert_eq!(
+            parser.process(r#" now.<|"|>}<tool_call|>"#).unwrap(),
+            [
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringContent(" now.".to_string()))),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringEnd)),
+                ResponseDelta::PartEnd,
+            ],
+        );
+        assert_eq!(
+            parser.finish("<|tool_call>call:add{x:40,y:2}<tool_call|><|tool_response>").unwrap(),
+            [
+                ResponseDelta::PartStart(ResponsePartKind::ToolCall),
+                ResponseDelta::ToolCall(ToolCallDelta::Name("add".to_string())),
+                ResponseDelta::ToolCall(ToolCallDelta::Argument("x".to_string())),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::Number("40".to_string()))),
+                ResponseDelta::ToolCall(ToolCallDelta::Argument("y".to_string())),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::Number("2".to_string()))),
+                ResponseDelta::PartEnd,
+                ResponseDelta::End(ResponseEnd::Stop),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_gemma_4_response_format_process_nested_keys() {
+        let mut parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+        assert_eq!(
+            parser.process("<|tool_call>call:f{x:{null").unwrap(),
+            [
+                ResponseDelta::PartStart(ResponsePartKind::ToolCall),
+                ResponseDelta::ToolCall(ToolCallDelta::Name("f".to_string())),
+                ResponseDelta::ToolCall(ToolCallDelta::Argument("x".to_string())),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::ObjectStart)),
+            ],
+        );
+        assert_eq!(
+            parser.process("able:null").unwrap(),
+            [ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::Key("nullable".to_string())))],
+        );
+        assert_eq!(
+            parser.process("}}").unwrap(),
+            [
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::Null)),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::ObjectEnd)),
+            ],
+        );
+        assert_eq!(parser.process("<tool_call|>").unwrap(), [ResponseDelta::PartEnd]);
+    }
+
+    #[test]
+    fn test_gemma_4_response_format_process_quoted_markers() {
+        let tokenizer = TestTokenizer::new(&SPECIAL_TOKENS);
+        let parser = ResponseParser::new(&tokenizer, Gemma4ResponseFormat::default(), &[]).unwrap();
+        let mut response = tokens(&tokenizer, r#"<|tool_call>call:f{x:<|"|>"#);
+
+        // Only an actual special token ends the string. The ordinary bytes of its spelling belong to the value.
+        response.extend(QUOTE.bytes().map(TokenId::from));
+        response.extend(tokens(&tokenizer, r#"<|"|>}<tool_call|><turn|>"#));
+        let arguments = JsonValue::Object(vec![("x".to_string(), JsonValue::String(QUOTE.to_string()))]);
+        let message = Message::new(Role::Assistant).with_tool_call(ToolCall::new("f", arguments).unwrap());
+        assert_eq!(final_message(&parser.finish(&response).unwrap()), message);
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_gemma_4_response_format_process_origins() {
+        let response = r#"<|tool_call>call:lookup{city:<|"|>é<|"|>,zip:123}<tool_call|><|tool_response>"#;
+        for split in (0..=response.len()).filter(|index| response.is_char_boundary(*index)) {
+            let parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+            let mut origins = None;
+            let mut content = None;
+            let mut stream = parser.with_content_alignment(&mut origins, &mut content);
+            stream.process(&response[..split]).unwrap();
+            stream.finish(&response[split..]).unwrap();
+
+            // The colon and closing brace commit the preceding fields without contributing to their values.
+            let origins = origins.unwrap();
+            let ranges = [0..12, 17..23, 24..28, 29..34, 34..36, 36..41, 42..45, 46..49, 50..62, 62..78];
+            assert_eq!(origins.target_extent(), ranges.len());
+            for (delta, range) in ranges.into_iter().enumerate() {
+                assert_eq!(origins.sources(&[delta..delta + 1]), Ok(vec![range]));
+            }
+            assert_eq!(content.unwrap().sources(&[0..2]), Ok(vec![34..36]));
+        }
+    }
+
+    #[test]
+    fn test_gemma_4_response_format_process_capture() {
+        let arguments = r#"{note:<|"|>a\b, "c"<|"|>,x:-1.20e+4}"#;
+        let tokenizer = TestTokenizer::new(&SPECIAL_TOKENS);
+        let response = tokens(&tokenizer, &format!("<|tool_call>call:f{arguments}<tool_call|><|tool_response>"));
+        let parser = ResponseParser::new(&tokenizer, Gemma4ResponseFormat::default(), &[]).unwrap();
+        let mut sources = Vec::new();
+        let mut stream = parser.with_argument_capture(&mut sources);
+        for token in response {
+            stream.process(&[token]).unwrap();
+        }
+        stream.finish(&[]).unwrap();
+        assert_eq!(sources, [ArgumentSource::Native(arguments.to_string())]);
+    }
+
+    #[test]
+    fn test_gemma_4_response_format_process_invalid_quoted_key() {
+        // The malformed key occupies six JSON bytes, including the escaped backslashes and quotes.
+        let mut parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+        assert!(matches!(
+            parser.process(r#"<|tool_call>call:f{<|"|>\\<|"|>,x:1}<tool_call|>"#),
+            Err(RendererError::MalformedResponse { message })
+                if message == "the arguments of the tool call at position 0 are not valid: invalid JSON: unexpected \
+                character at byte 7",
+        ));
+    }
+
+    #[test]
+    fn test_gemma_4_response_format_process_depth() {
+        // The outer argument object consumes one of the 128 available levels.
+        let parse = |depth| {
+            let arguments = format!("{{x:{}0{}}}", "[".repeat(depth), "]".repeat(depth));
+            let parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+            parser.finish(&format!("<|tool_call>call:f{arguments}<tool_call|><turn|>"))
+        };
+        assert!(final_message(&parse(127).unwrap()).is_complete());
+        assert!(matches!(
+            parse(128),
+            Err(RendererError::MalformedResponse { message })
+                if message == "the arguments of the tool call at position 0 are not valid: invalid JSON: nesting exceeds \
+                128 levels at byte 132",
+        ));
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_gemma_4_response_format_finish() {
+        let mut origins = None;
+        let parser = ResponseTextParser::new(Gemma4ResponseFormat::default()).with_alignment(&mut origins);
+        assert_eq!(
+            parser.finish("<|tool_call>call:look<|to").unwrap(),
+            [
+                ResponseDelta::PartStart(ResponsePartKind::ToolCall),
+                ResponseDelta::End(ResponseEnd::Interrupted { tool_name: Some("look".to_string()) }),
+            ],
+        );
+        assert_eq!(origins.unwrap().sources(&[1..2]), Ok(vec![17..21]));
+
+        // A possible closing delimiter is neither content nor permission to execute the call.
+        for end in 0..QUOTE.len() {
+            let response = format!("Hi<|tool_call>call:f{{x:{QUOTE}Checking{}", &QUOTE[..end]);
+            let parser = ResponseTextParser::new(Gemma4ResponseFormat::default());
+            let deltas = parser.finish(&response).unwrap();
+            assert_eq!(
+                deltas[deltas.len() - 2..],
+                [
+                    ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringContent("Checking".to_string()))),
+                    ResponseDelta::End(ResponseEnd::Interrupted { tool_name: None }),
+                ],
+            );
+            assert_eq!(final_message(&deltas), Message::text(Role::Assistant, "Hi").with_is_complete(false));
+        }
     }
 }

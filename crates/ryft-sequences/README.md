@@ -325,11 +325,11 @@ the schema.
 - `Renderer::stop_tokens` returns the tokens that end a response.
 - `Renderer::parse` turns a response into an assistant `Message` with its parts in the order in which the model sampled
   them. `Renderer::parse_with_regions` also labels the sampled tokens of each part.
-- `Renderer::response_parser` returns a `ResponseParser` for the response to a given prompt. It takes tokens as the
-  model samples them and returns `ResponseEvent`s, such as the next piece of text or a finished tool call. The last
-  event has the message. If the prompt continues a message or opens a thought, use `ResponseParser::parse` even when
-  you have the complete response. GLM 5.2 opens a thought by default and Gemma 4 does so after tool results. The
-  [`responses` documentation][responses] describes the events.
+- `Renderer::response_parser` returns a `ResponseParser` for a given prompt. It takes tokens as the model samples them
+  and returns [deltas][responses] for text, [tool calls](#streaming-tool-calls) and their boundaries. A `MessageBuilder`
+  collects the deltas into an assistant message. If the prompt continues a message or opens a thought, use
+  `ResponseParser::parse` even when you have the complete response. GLM 5.2 opens a thought by default and
+  Gemma 4 does so after tool results.
 
 ### Renderer Example
 
@@ -340,8 +340,8 @@ prompt.
 
 ```rust
 use ryft::sequences::{
-    ContentPart, Conversation, HuggingFaceTokenizer, Message, Mistral5Renderer, Renderer, ResponseEvent,
-    ResponseTokens, Role, SpecialTokenDecoding, StreamingProcessor, Tokenizer,
+    ContentPart, Conversation, HuggingFaceTokenizer, Message, Mistral5Renderer, Renderer, ResponseDelta,
+    ResponsePartKind, ResponseTokens, Role, SpecialTokenDecoding, StreamingProcessor, Tokenizer,
 };
 
 const DEFINITION: &str = r#"{
@@ -394,17 +394,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // An application can also show the text while the model is sampling.
     let mut parser = renderer.response_parser(&prompt)?;
+    let mut builder = parser.message_builder()?;
+    let mut part = None;
     let mut text = String::new();
     for token in &sampled {
-        for event in parser.process(&[*token])? {
-            match event {
-                ResponseEvent::Delta { text: delta, .. } => text.push_str(&delta),
-                ResponseEvent::End { message } => assert_eq!(message, response),
+        let deltas = parser.process(&[*token])?;
+        for delta in &deltas {
+            match delta {
+                ResponseDelta::PartStart(kind) => part = Some(*kind),
+                ResponseDelta::Text(fragment) if part == Some(ResponsePartKind::Text) => text.push_str(fragment),
+                ResponseDelta::PartEnd => part = None,
                 _ => {}
             }
         }
+
+        if let Some(message) = builder.process(&deltas)? {
+            assert_eq!(message, response);
+        }
     }
     assert_eq!(text, "hi there");
+    let last = parser.finish(&[])?;
+    assert_eq!(builder.finish(&last)?, None);
 
     // The next prompt starts with the first prompt and the sampled tokens.
     let next_conversation = conversation
@@ -425,7 +435,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Message::text(Role::Assistant, "h").with_is_complete(false);
     let continued = renderer.render_prompt(&conversation.clone().with_message(start))?;
     let suffix = vec![12, 20];
-    let (reply, _) = renderer.response_parser(&continued)?.parse(&suffix)?;
+    let parser = renderer.response_parser(&continued)?;
+    let builder = parser.message_builder()?;
+    let reply = parser.then(builder).finish(&suffix)?.unwrap();
     assert_eq!(reply, Message::text(Role::Assistant, "hi"));
 
     // Replace the incomplete message with the reply, preserving both the prefix and the sample.
@@ -452,28 +464,122 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The first prompt is the 34 tokens of `<s>`, the model settings block and the user message. Mistral 5 has no generation
 prefix, so the model samples its response right after `[/INST]`. The response has nine tokens, which `Renderer::parse`
-reads as the text `hi there` up to the stop token `</s>`. The `ResponseParser` returns one letter or space after each
-token, and the same message after `</s>`. If sampling stops without a stop token, call `finish` to get the message so
-far.
+reads as the text `hi there` up to the stop token `</s>`. In this example each ordinary token produces one letter or
+space. The application displays only the text part because reasoning and commentary also use `ResponseDelta::Text`.
+`MessageBuilder::process` returns the message as soon as it receives `End`, here on the ninth token. The final empty
+flush returns `None`. Always check the result of both `process` and `finish`.
 
 `Message::with_sampled_tokens` keeps those nine tokens with the parsed message. The next prompt then holds them at
-positions 34 to 42, where the first prompt ended, and `RenderedConversation::sampled_spans` reports that range. The user
-message `Hi again` follows them.
+positions 34 to 42, where the first prompt ended, and `RenderedConversation::sampled_spans` reports that range.
+The user message `Hi again` follows them.
 
 Rendering the parsed message without its sampled tokens encodes the text `hi there` again. The tokenizer merges `h`
 and `i` into `hi` with identifier 18. The response now has eight tokens. Remove `["h", "i"]` from the merges and the
 assertion about the eight tokens fails, because the tokenizer then has just one encoding of `hi there`.
 
-When the caller supplies `h`, the prompt grows by one token. `ResponseTokens::from_prompts` saves this extra token and
-its supervision bit alongside the two sampled tokens. The replay contains `h`, `i` and `</s>` at positions 34 through
-36. Only positions 35 and 36 belong to the sampled span. Two replies that read `hi` can have different scores because
-the model assigns probabilities to each token given the preceding ones. Predicting `hi` in one step differs from
-predicting `i` after `h`.
+When the caller supplies `h`, the prompt grows by one token. Before processing the suffix, `parser.message_builder()`
+creates a builder that already has the `h`. The parser emits only new deltas. Joining the two processors with `then`
+lets the application pass in `i` and `</s>` and get the whole message `hi` back.
+
+`ResponseTokens::from_prompts` saves the extra token and its supervision bit alongside the two sampled tokens. The
+replay contains `h`, `i` and `</s>` at positions 34 through 36. Only positions 35 and 36 belong to the sampled span.
+Two replies that read `hi` can have different scores because the model assigns probabilities to each token given the
+preceding ones. Predicting `hi` in one step differs from predicting `i` after `h`.
+
+### Streaming Tool Calls
+
+If a server sends decoded text, use `ResponseTextParser` with the response format of the model. Prefer `ResponseParser`
+when you have the tokens. It can distinguish a special token from ordinary text with the same spelling. Both parsers
+emit the same kinds of deltas.
+
+Here the model says `Checking.` and starts a call to `weather`. The first chunk stops at `wea`. The caller can show the
+completed sentence while the function name is still uncertain.
+
+```rust
+use ryft::sequences::{
+    ArgumentSource, JsonValue, Message, MessageBuilder, Mistral5ResponseFormat, ResponseDelta, ResponseEnd,
+    ResponseTextParser, Role, StreamingProcessor, ToolCallDelta,
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let start = "Checking.[TOOL_CALLS]wea";
+    let arguments = r#"{"city": "Par\u0069s"}"#;
+    let end = format!("ther[ARGS]{arguments}</s>");
+    let parser = || ResponseTextParser::new(Mistral5ResponseFormat::default());
+
+    let mut sources = Vec::new();
+    let mut stream = parser().with_argument_capture(&mut sources);
+    let mut builder = MessageBuilder::new();
+    let first = stream.process(start)?;
+    assert_eq!(builder.process(&first)?, None);
+    assert_eq!(builder.parts(), Message::text(Role::Assistant, "Checking.").parts());
+
+    let last = stream.finish(&end)?;
+    assert_eq!(last[0], ResponseDelta::ToolCall(ToolCallDelta::Name("weather".to_string())));
+    let message = builder.finish(&last)?.unwrap();
+    let call = message.tool_calls().next().unwrap();
+    assert_eq!(call.arguments(), &JsonValue::parse(r#"{"city":"Paris"}"#)?);
+    assert_eq!(sources, [ArgumentSource::Json(arguments.to_string())]);
+
+    // If sampling stops after the first chunk, only the sentence belongs to the message.
+    let partial = parser().finish(start)?;
+    assert_eq!(
+        partial.last(),
+        Some(&ResponseDelta::End(ResponseEnd::Interrupted { tool_name: Some("wea".to_string()) })),
+    );
+    let message = MessageBuilder::new().finish(&partial)?.unwrap();
+    assert_eq!(message, Message::text(Role::Assistant, "Checking.").with_is_complete(false));
+
+    Ok(())
+}
+```
+
+In Mistral 5, `[ARGS]` confirms the name. `ToolCallDelta::Argument` introduces each named argument and
+`ToolCallDelta::Value` carries its `ValueDelta`s. A string can arrive in several decoded fragments. A number waits for
+a delimiter because `1` can still become `12`. Some formats put the name after the arguments. Treat the deltas as a
+preview until the call closes and the application validates the arguments against the tool declaration.
+
+`with_argument_capture` saves the spelling of each completed call's arguments in order on successful `finish`.
+For a call that began in the prompt, the parser may lack the start of the arguments and omits that call. Pass
+`ArgumentSource::Json` text to `ToolCall::from_json` to preserve spaces and escapes. `ArgumentSource::Native` uses
+the model's own syntax. For exact token replay, keep the [sampled tokens](#sampled-tokens).
+
+### Tracing Deltas to Their Sources
+
+Use `with_alignment` to find the input behind each delta or `with_content_alignment` to also locate substrings of the
+decoded text. The content alignment counts the UTF-8 bytes of all `ResponseDelta::Text` and `ValueDelta::StringContent`
+fragments concatenated in emission order. For example, the `i` in `Paris` comes from all six bytes of `\u0069`.
+
+```rust
+use ryft::sequences::{Mistral5ResponseFormat, ResponseTextParser, StreamingProcessor};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let input = r#"[TOOL_CALLS]weather[ARGS]{"city": "Par\u0069s"}</s>"#;
+    let mut origins = None;
+    let mut content = None;
+    let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+    let stream = parser.with_content_alignment(&mut origins, &mut content);
+    stream.finish(input)?;
+
+    // The first delta opens the call. The second gives its name.
+    let name = origins.unwrap().sources(&[1..2])?;
+    assert_eq!(&input[name[0].clone()], "weather");
+    let letter = content.unwrap().sources(&[3..4])?;
+    assert_eq!(&input[letter[0].clone()], r#"\u0069"#);
+
+    Ok(())
+}
+```
+
+Request alignments before the first chunk. A successful `finish` publishes them even on interruption. Source positions
+count bytes for text input and sampled tokens for token input, across all chunks. Prompt contributions count as
+generated. Token sources can cover a whole run when the tokenizer cannot distinguish the origins of individual bytes.
 
 ### Sampled Tokens
 
-A model can sample different tokens for the same text, as in the example, or use different whitespace in the arguments
-of a tool call. Rendering a parsed message can change those tokens in ways that affect both inference and training.
+A model can sample different tokens for the same text, as in the [renderer example](#renderer-example), or use different
+whitespace in the arguments of a tool call. Rendering a parsed message can change those tokens in ways that affect both
+inference and training.
 
 - The next prompt differs from the context that the model sampled its response in. A server cannot reuse the state that
   it cached for the conversation, and the model reads a history that it did not write.

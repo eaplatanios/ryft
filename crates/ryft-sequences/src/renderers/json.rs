@@ -4,12 +4,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Write};
+use std::mem::take;
+use std::ops::Range;
 
 use serde_json::{Value, to_string};
 use thiserror::Error;
 
+use crate::renderers::responses::ValueDelta;
+
 /// Maximum nesting depth of arrays and objects that [`JsonValue::parse`] accepts.
-const MAXIMUM_DEPTH: usize = 128;
+pub(super) const MAXIMUM_DEPTH: usize = 128;
 
 /// Number of keys to search directly before indexing a larger object.
 const LINEAR_SEARCH_LIMIT: usize = 16;
@@ -20,6 +24,13 @@ const LINEAR_SEARCH_LIMIT: usize = 16;
 pub enum JsonError {
     #[error("invalid JSON: {message}")]
     Invalid { message: String },
+}
+
+impl JsonError {
+    /// Describes a syntax error at a byte position without including any source text.
+    fn at(position: usize, description: impl Display) -> Self {
+        Self::Invalid { message: format!("{description} at byte {position}") }
+    }
 }
 
 /// Separators and key order that [`JsonValue::to_json`] applies to every object and array, including nested ones.
@@ -270,10 +281,379 @@ impl TryFrom<Value> for JsonValue {
     }
 }
 
+/// A JSON object under construction. Whole JSON documents and streamed argument values follow the same rule for
+/// repeated keys, keeping the first position and the last value.
+#[derive(Clone, Debug, Default)]
+pub(super) struct JsonObject {
+    /// Entries in insertion order.
+    entries: Vec<(String, JsonValue)>,
+
+    /// Positions of the keys once the object exceeds [`LINEAR_SEARCH_LIMIT`] entries.
+    indices: HashMap<String, usize>,
+}
+
+impl JsonObject {
+    /// Inserts `value` under `key` and returns whether the key was new.
+    pub(super) fn insert(&mut self, key: String, value: JsonValue) -> bool {
+        // Most tool calls have few arguments. Only larger objects need an index to bound the cost of finding repeated
+        // keys. Compare the decoded keys so different escapes of the same key also match.
+        let index = if self.entries.len() < LINEAR_SEARCH_LIMIT {
+            self.entries.iter().position(|(name, _)| name == &key)
+        } else {
+            if self.indices.is_empty() {
+                self.indices.extend(self.entries.iter().enumerate().map(|(index, (key, _))| (key.clone(), index)));
+            }
+            self.indices.get(&key).copied()
+        };
+
+        if let Some(index) = index {
+            self.entries[index].1 = value;
+            false
+        } else {
+            if !self.indices.is_empty() {
+                self.indices.insert(key.clone(), self.entries.len());
+            }
+
+            self.entries.push((key, value));
+            true
+        }
+    }
+
+    /// Returns the completed object, releasing its key index.
+    pub(super) fn into_value(self) -> JsonValue {
+        JsonValue::Object(self.entries)
+    }
+}
+
+/// Reads a single JSON document across fragments and reports each [`ValueDelta`] with the bytes that produced it.
+/// Only the current key, number or incomplete escape needs storage in addition to the open containers. A consumer
+/// collecting objects applies the rule for repeated keys as it receives their values.
+#[derive(Clone, Debug)]
+pub(super) struct JsonReader {
+    /// Next token or partial token.
+    state: JsonState,
+
+    /// Closing delimiter of each open container, outermost first.
+    delimiters: Vec<u8>,
+
+    /// Number of containers allowed, including the envelope when present.
+    maximum_depth: usize,
+
+    /// Absolute byte offset of the next input.
+    position: usize,
+
+    /// First byte of the current key, number or literal.
+    start: usize,
+
+    /// Decoded key or original number spelling, released when emitted.
+    pending: String,
+
+    /// Prefix of an escape split across chunks, at most eleven bytes of a surrogate pair.
+    escape: String,
+}
+
+impl JsonReader {
+    /// Starts a JSON document. An envelope around the arguments allows one extra level of nesting.
+    pub(super) fn new(envelope: bool) -> Self {
+        Self {
+            state: JsonState::Value,
+            delimiters: Vec::new(),
+            maximum_depth: MAXIMUM_DEPTH + usize::from(envelope),
+            position: 0,
+            start: 0,
+            pending: String::new(),
+            escape: String::new(),
+        }
+    }
+
+    /// Returns whether the next bytes belong to a string, including a quoted object key.
+    pub(super) fn in_string(&self) -> bool {
+        matches!(self.state, JsonState::String { .. })
+    }
+
+    /// Consumes the next fragment. Keys include their quotes. Each escape contributes all its bytes to one character.
+    /// Stop feeding the reader on the first error, even when the format reports that error only at the end of a call.
+    pub(super) fn push(&mut self, text: &str, mut emit: impl FnMut(ValueDelta, Range<usize>)) -> Result<(), JsonError> {
+        let offset = self.position;
+        while self.position - offset < text.len() {
+            let remaining = &text[self.position - offset..];
+            let byte = remaining.as_bytes()[0];
+            match self.state {
+                JsonState::String { key } => self.read_string(remaining, key, &mut emit)?,
+                JsonState::Number => {
+                    let length = remaining
+                        .bytes()
+                        .take_while(|byte| matches!(byte, b'0'..=b'9' | b'+' | b'-' | b'e' | b'E' | b'.'))
+                        .count();
+                    self.pending.push_str(&remaining[..length]);
+                    self.position += length;
+                    if length < remaining.len() {
+                        self.end_number(Some(remaining.as_bytes()[length]), &mut emit)?;
+                    }
+                }
+                JsonState::Literal(literal) => {
+                    let suffix = &literal[self.position - self.start..];
+                    let length = suffix.len().min(remaining.len());
+                    if remaining.as_bytes()[..length] != suffix.as_bytes()[..length] {
+                        return Err(JsonError::at(self.start, format!("expected `{literal}`")));
+                    }
+                    self.position += length;
+                    if length == suffix.len() {
+                        let value = match literal {
+                            "null" => ValueDelta::Null,
+                            "true" => ValueDelta::Boolean(true),
+                            "false" => ValueDelta::Boolean(false),
+                            _ => unreachable!(),
+                        };
+                        emit(value, self.start..self.position);
+                        self.state = JsonState::Delimiter;
+                    }
+                }
+                _ if is_whitespace(byte) => self.position += 1,
+                JsonState::FirstKey | JsonState::FirstValue | JsonState::Delimiter
+                    if self.delimiters.last() == Some(&byte) =>
+                {
+                    self.delimiters.pop();
+                    let delta = if byte == b']' { ValueDelta::ArrayEnd } else { ValueDelta::ObjectEnd };
+                    emit(delta, self.position..self.position + 1);
+                    self.position += 1;
+                    self.state = JsonState::Delimiter;
+                }
+                JsonState::FirstValue | JsonState::Value => {
+                    self.start = self.position;
+                    self.state = match byte {
+                        b'n' => JsonState::Literal("null"),
+                        b't' => JsonState::Literal("true"),
+                        b'f' => JsonState::Literal("false"),
+                        b'-' | b'0'..=b'9' => JsonState::Number,
+                        b'"' => {
+                            emit(ValueDelta::StringStart, self.position..self.position + 1);
+                            self.position += 1;
+                            JsonState::String { key: false }
+                        }
+                        b'[' | b'{' => {
+                            if self.delimiters.len() == self.maximum_depth {
+                                return Err(JsonError::at(
+                                    self.position,
+                                    format!("nesting exceeds {} levels", self.maximum_depth),
+                                ));
+                            }
+                            let (end, delta, next) = if byte == b'[' {
+                                (b']', ValueDelta::ArrayStart, JsonState::FirstValue)
+                            } else {
+                                (b'}', ValueDelta::ObjectStart, JsonState::FirstKey)
+                            };
+                            self.delimiters.push(end);
+                            emit(delta, self.position..self.position + 1);
+                            self.position += 1;
+                            next
+                        }
+                        _ => return Err(JsonError::at(self.position, "unexpected character")),
+                    };
+                }
+                JsonState::FirstKey | JsonState::Key if byte == b'"' => {
+                    self.start = self.position;
+                    self.position += 1;
+                    self.state = JsonState::String { key: true };
+                }
+                JsonState::Colon if byte == b':' => {
+                    self.position += 1;
+                    self.state = JsonState::Value;
+                }
+                JsonState::Delimiter if byte == b',' && !self.delimiters.is_empty() => {
+                    self.position += 1;
+                    self.state = if self.delimiters.last() == Some(&b'}') { JsonState::Key } else { JsonState::Value };
+                }
+                JsonState::FirstKey | JsonState::Key | JsonState::Colon | JsonState::Delimiter => {
+                    return Err(JsonError::at(self.position, "unexpected character"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Accounts for literal string content between two quotes supplied through [`Self::push`]. Returns whether to
+    /// emit the content immediately. Keys are held until the closing quote. Count the bytes [`write_string`] would add
+    /// so later errors retain their positions in the equivalent JSON document without allocating an escaped copy.
+    pub(super) fn advance_string(&mut self, text: &str) -> bool {
+        let JsonState::String { key } = self.state else { unreachable!() };
+        if key {
+            self.pending.push_str(text);
+        }
+
+        self.position += text.len();
+        for byte in text.bytes() {
+            self.position += match byte {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 1,
+                0..=31 => 5,
+                _ => 0,
+            };
+        }
+
+        !key
+    }
+
+    /// Commits a trailing number and checks that the document contains exactly one complete value.
+    pub(super) fn finish(&mut self, mut emit: impl FnMut(ValueDelta, Range<usize>)) -> Result<(), JsonError> {
+        match self.state {
+            JsonState::String { .. } => {
+                if !self.escape.is_empty() {
+                    JsonParser::fragment(&self.escape, self.position - self.escape.len()).parse_escape(true)?;
+                }
+                return Err(JsonError::at(self.position, "unterminated string"));
+            }
+            JsonState::Literal(literal) => return Err(JsonError::at(self.start, format!("expected `{literal}`"))),
+            JsonState::Number => self.end_number(None, &mut emit)?,
+            JsonState::FirstKey
+            | JsonState::Key
+            | JsonState::Colon
+            | JsonState::FirstValue
+            | JsonState::Value
+            | JsonState::Delimiter => {}
+        }
+
+        if self.delimiters.is_empty() && self.state == JsonState::Delimiter {
+            Ok(())
+        } else {
+            Err(JsonError::at(self.position, "unexpected end of input"))
+        }
+    }
+
+    /// Validates a number only after finding its end. A fragment such as `1` could still become `1e-2`.
+    fn end_number(
+        &mut self,
+        next: Option<u8>,
+        emit: &mut impl FnMut(ValueDelta, Range<usize>),
+    ) -> Result<(), JsonError> {
+        let mut parser = JsonParser::fragment(&self.pending, self.start);
+
+        parser.parse_number()?;
+        if parser.peek().is_some() {
+            return Err(parser.unexpected_character());
+        }
+
+        if next.is_none() && !self.delimiters.is_empty() {
+            return Err(parser.unexpected_character());
+        }
+
+        if let Some(byte) = next
+            && !is_whitespace(byte)
+            && self.delimiters.last() != Some(&byte)
+            && (byte != b',' || self.delimiters.is_empty())
+        {
+            return Err(parser.error("unexpected character"));
+        }
+
+        emit(ValueDelta::Number(take(&mut self.pending)), self.start..self.position);
+        self.state = JsonState::Delimiter;
+
+        Ok(())
+    }
+
+    /// Emits a maximal run of ordinary characters, one complete escape or the closing quote. Keys become one delta
+    /// regardless of how the input was split.
+    fn read_string(
+        &mut self,
+        text: &str,
+        key: bool,
+        emit: &mut impl FnMut(ValueDelta, Range<usize>),
+    ) -> Result<(), JsonError> {
+        if !self.escape.is_empty() || text.starts_with('\\') {
+            let start = self.position - self.escape.len();
+            let input = if self.escape.is_empty() {
+                text
+            } else {
+                // Only copy enough of the next fragment to finish the longest possible escape, a surrogate pair.
+                let limit = text.ceil_char_boundary((12 - self.escape.len()).min(text.len()));
+                self.escape.push_str(&text[..limit]);
+                &self.escape
+            };
+
+            let mut parser = JsonParser::fragment(input, start);
+            let Some(character) = parser.parse_escape(false)? else {
+                if self.escape.is_empty() {
+                    self.escape.push_str(text);
+                }
+                self.position += text.len();
+                return Ok(());
+            };
+
+            self.position = start + parser.position;
+            self.escape.clear();
+
+            if key {
+                self.pending.push(character);
+            } else {
+                emit(ValueDelta::StringContent(character.to_string()), start..self.position);
+            }
+        } else if text.starts_with('"') {
+            self.position += 1;
+            if key {
+                emit(ValueDelta::Key(take(&mut self.pending)), self.start..self.position);
+                self.state = JsonState::Colon;
+            } else {
+                emit(ValueDelta::StringEnd, self.position - 1..self.position);
+                self.state = JsonState::Delimiter;
+            }
+        } else {
+            let length = string_content_length(text);
+            if length == 0 {
+                return Err(JsonError::at(self.position, "unescaped control character in string"));
+            }
+
+            let content = &text[..length];
+            if key {
+                self.pending.push_str(content);
+            } else {
+                emit(ValueDelta::StringContent(content.to_string()), self.position..self.position + length);
+            }
+
+            self.position += length;
+        }
+
+        Ok(())
+    }
+}
+
+/// Grammar position within the current container. Only the first key or value can be replaced by an immediate close.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum JsonState {
+    /// Expects the first key after `{` or a closing `}` for an empty object.
+    FirstKey,
+
+    /// Requires a quoted key after a comma in an object.
+    Key,
+
+    /// Expects the colon between an object key and its value.
+    Colon,
+
+    /// Expects the first element after `[` or a closing `]` for an empty array.
+    FirstValue,
+
+    /// Requires a value at the start of the document, after an object key's colon or after a comma in an array.
+    Value,
+
+    /// Expects a comma or the matching closing delimiter after a value. At the top level only whitespace may follow.
+    Delimiter,
+
+    /// Reads a quoted string. When `key` is true, the reader collects the entire key before emitting it. Otherwise,
+    /// it emits the decoded content incrementally.
+    String { key: bool },
+
+    /// Collects the spelling of a number until the next character or the end of input establishes its boundary.
+    Number,
+
+    /// Matches the input against the complete spelling of `null`, `true` or `false` across fragments.
+    Literal(&'static str),
+}
+
 /// Recursive descent parser state of [`JsonValue::parse`].
 struct JsonParser<'o> {
     /// Text being parsed.
     json: &'o str,
+
+    /// Start of this fragment within the document, used to report absolute error positions.
+    offset: usize,
 
     /// Byte offset of the next unparsed character of [`Self::json`].
     position: usize,
@@ -286,9 +666,14 @@ struct JsonParser<'o> {
 }
 
 impl<'o> JsonParser<'o> {
+    /// Reads an individual lexeme from a stream, retaining its original offset in diagnostics.
+    fn fragment(json: &'o str, offset: usize) -> Self {
+        Self { json, offset, position: 0, maximum_depth: MAXIMUM_DEPTH, require_unique_keys: false }
+    }
+
     /// Parses one JSON value and checks that the input contains no other values.
     fn parse(json: &'o str, maximum_depth: usize, require_unique_keys: bool) -> Result<JsonValue, JsonError> {
-        let mut parser = Self { json, position: 0, maximum_depth, require_unique_keys };
+        let mut parser = Self { json, offset: 0, position: 0, maximum_depth, require_unique_keys };
         parser.skip_whitespace();
         let value = parser.parse_value(0)?;
         parser.skip_whitespace();
@@ -338,13 +723,12 @@ impl<'o> JsonParser<'o> {
     fn parse_object(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
         self.position += 1;
         self.skip_whitespace();
-        let mut entries = Vec::<(String, JsonValue)>::new();
+        let mut object = JsonObject::default();
         if self.peek() == Some(b'}') {
             self.position += 1;
-            return Ok(JsonValue::Object(entries));
+            return Ok(object.into_value());
         }
 
-        let mut indices = HashMap::new();
         loop {
             if self.peek() != Some(b'"') {
                 return Err(self.unexpected_character());
@@ -361,33 +745,12 @@ impl<'o> JsonParser<'o> {
             self.skip_whitespace();
             let value = self.parse_value(depth)?;
 
-            // Most tool calls have few arguments. Only larger objects need an index to bound the cost of finding
-            // repeated keys. Compare the decoded keys so different escapes of the same key also match.
-            let index = if entries.len() < LINEAR_SEARCH_LIMIT {
-                entries.iter().position(|(name, _)| name == &key)
-            } else {
-                if indices.is_empty() {
-                    indices.extend(entries.iter().enumerate().map(|(index, (key, _))| (key.clone(), index)));
-                }
-                indices.get(&key).copied()
-            };
-
-            if let Some(index) = index {
-                if self.require_unique_keys {
-                    return Err(JsonError::Invalid { message: format!("duplicate object key at byte {key_start}") });
-                }
-
-                entries[index].1 = value;
-            } else {
-                if !indices.is_empty() {
-                    indices.insert(key.clone(), entries.len());
-                }
-
-                entries.push((key, value));
+            if !object.insert(key, value) && self.require_unique_keys {
+                return Err(JsonError::Invalid { message: format!("duplicate object key at byte {key_start}") });
             }
 
             if self.parse_delimiter(b'}')? {
-                return Ok(JsonValue::Object(entries));
+                return Ok(object.into_value());
             }
         }
     }
@@ -461,8 +824,9 @@ impl<'o> JsonParser<'o> {
             self.skip_digits();
         }
 
-        let invalid_number =
-            |description: &str| JsonError::Invalid { message: format!("the number at byte {start} {description}") };
+        let invalid_number = |description: &str| JsonError::Invalid {
+            message: format!("the number at byte {} {description}", self.offset + start),
+        };
 
         let number = &self.json[start..self.position];
         if float {
@@ -486,11 +850,11 @@ impl<'o> JsonParser<'o> {
         let mut value = String::new();
         loop {
             let remaining = &self.json[self.position..];
-            let Some(offset) = remaining.find(|character: char| matches!(character, '"' | '\\' | '\0'..='\u{1f}'))
-            else {
+            let offset = string_content_length(remaining);
+            if offset == remaining.len() {
                 self.position = self.json.len();
                 return Err(self.error("unterminated string"));
-            };
+            }
             value.push_str(&remaining[..offset]);
             self.position += offset;
             match self.json.as_bytes()[self.position] {
@@ -498,37 +862,48 @@ impl<'o> JsonParser<'o> {
                     self.position += 1;
                     return Ok(value);
                 }
-                b'\\' => {
-                    self.position += 1;
-                    let escaped = match self.peek() {
-                        Some(b'"') => '"',
-                        Some(b'\\') => '\\',
-                        Some(b'/') => '/',
-                        Some(b'b') => '\u{8}',
-                        Some(b'f') => '\u{c}',
-                        Some(b'n') => '\n',
-                        Some(b'r') => '\r',
-                        Some(b't') => '\t',
-                        Some(b'u') => {
-                            self.position += 1;
-                            value.push(self.parse_unicode_escape()?);
-                            continue;
-                        }
-                        _ => return Err(self.error("invalid escape sequence")),
-                    };
-                    value.push(escaped);
-                    self.position += 1;
-                }
+                b'\\' => value.push(self.parse_escape(true)?.unwrap()),
                 _ => return Err(self.error("unescaped control character in string")),
             }
         }
     }
 
+    /// Reads one escape, including a surrogate pair if necessary. An incomplete escape in a non-final fragment
+    /// returns [`None`] so the reader can supply the missing bytes.
+    fn parse_escape(&mut self, is_last: bool) -> Result<Option<char>, JsonError> {
+        self.position += 1;
+        let escaped = match self.peek() {
+            Some(b'"') => '"',
+            Some(b'\\') => '\\',
+            Some(b'/') => '/',
+            Some(b'b') => '\u{8}',
+            Some(b'f') => '\u{c}',
+            Some(b'n') => '\n',
+            Some(b'r') => '\r',
+            Some(b't') => '\t',
+            Some(b'u') => {
+                self.position += 1;
+                return self.parse_unicode_escape(is_last);
+            }
+            None if !is_last => return Ok(None),
+            _ => return Err(self.error("invalid escape sequence")),
+        };
+        self.position += 1;
+        Ok(Some(escaped))
+    }
+
     /// Parses a Unicode escape after its `\u` prefix, consuming a second escape for a surrogate pair.
-    fn parse_unicode_escape(&mut self) -> Result<char, JsonError> {
+    fn parse_unicode_escape(&mut self, is_last: bool) -> Result<Option<char>, JsonError> {
+        if !is_last && self.json.len() < self.position + 4 {
+            return Ok(None);
+        }
         let high = self.parse_hexadecimal_code_unit()?;
+        let remaining = &self.json[self.position..];
         let code_point = match high {
-            0xd800..=0xdbff if self.json[self.position..].starts_with("\\u") => {
+            0xd800..=0xdbff if remaining.starts_with("\\u") => {
+                if !is_last && remaining.len() < 6 {
+                    return Ok(None);
+                }
                 self.position += 2;
                 let low = self.parse_hexadecimal_code_unit()?;
                 if !(0xdc00..=0xdfff).contains(&low) {
@@ -536,10 +911,11 @@ impl<'o> JsonParser<'o> {
                 }
                 0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)
             }
+            0xd800..=0xdbff if !is_last && "\\u".starts_with(remaining) => return Ok(None),
             0xd800..=0xdfff => return Err(self.error("unpaired surrogate escape")),
             _ => high,
         };
-        Ok(char::from_u32(code_point).unwrap())
+        Ok(char::from_u32(code_point))
     }
 
     /// Parses the four hexadecimal digits of a `\u` escape at the current position.
@@ -562,7 +938,7 @@ impl<'o> JsonParser<'o> {
     /// Advances past the JSON whitespace (i.e., spaces, tabs, line feeds, and carriage returns) at the current
     /// position.
     fn skip_whitespace(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        while self.peek().is_some_and(is_whitespace) {
             self.position += 1;
         }
     }
@@ -582,8 +958,18 @@ impl<'o> JsonParser<'o> {
 
     /// Returns a [`JsonError::Invalid`] error with `description` at the current position.
     fn error(&self, description: impl Display) -> JsonError {
-        JsonError::Invalid { message: format!("{} at byte {}", description, self.position) }
+        JsonError::at(self.offset + self.position, description)
     }
+}
+
+/// Returns the number of ordinary UTF-8 bytes before an escape, quote or control character in a JSON string.
+fn string_content_length(text: &str) -> usize {
+    text.bytes().position(|byte| matches!(byte, b'"' | b'\\' | 0..=0x1f)).unwrap_or(text.len())
+}
+
+/// Returns whether `byte` is one of the four whitespace characters allowed by JSON.
+fn is_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
 }
 
 /// Returns the first key encountered twice in a single object.
@@ -646,6 +1032,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn read_json(json: &str, envelope: bool) -> Result<(), JsonError> {
+        let mut reader = JsonReader::new(envelope);
+        for (position, character) in json.char_indices() {
+            reader.push(&json[position..position + character.len_utf8()], |_, _| {})?;
+        }
+        reader.finish(|_, _| {})
+    }
 
     #[test]
     fn test_json_value_parse() {
@@ -930,5 +1324,159 @@ mod tests {
             JsonValue::try_from(json!([u64::MAX])),
             Err(JsonError::Invalid { message }) if message == "number `18446744073709551615` does not fit in an `i64`",
         ));
+    }
+
+    #[test]
+    fn test_json_reader_new() {
+        for depth in 127..=130 {
+            let json = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+            assert_eq!(read_json(&json, false), JsonValue::parse(&json).map(|_| ()));
+            assert_eq!(read_json(&json, true), JsonValue::parse_envelope(&json).map(|_| ()));
+        }
+    }
+
+    #[test]
+    fn test_json_reader_in_string() {
+        let mut reader = JsonReader::new(false);
+        reader.push(r#"{"k\""#, |_, _| {}).unwrap();
+        assert!(reader.in_string());
+        reader.push(r#"" : "#, |_, _| {}).unwrap();
+        assert!(!reader.in_string());
+        reader.push(r#""</s>\u"#, |_, _| {}).unwrap();
+        assert!(reader.in_string());
+        reader.push(r#"0041"}"#, |_, _| {}).unwrap();
+        assert!(!reader.in_string());
+    }
+
+    #[test]
+    fn test_json_reader_push() {
+        let json = r#"{"": ["\u0041\uD83D\uDE00\\\"é", -2.3e+4,true,null,{}]}"#;
+        let expected = [
+            (ValueDelta::ObjectStart, 0..1),
+            (ValueDelta::Key(String::new()), 1..3),
+            (ValueDelta::ArrayStart, 5..6),
+            (ValueDelta::StringStart, 6..7),
+            (ValueDelta::StringContent("A".to_string()), 7..13),
+            (ValueDelta::StringContent("😀".to_string()), 13..25),
+            (ValueDelta::StringContent("\\".to_string()), 25..27),
+            (ValueDelta::StringContent("\"".to_string()), 27..29),
+            (ValueDelta::StringContent("é".to_string()), 29..31),
+            (ValueDelta::StringEnd, 31..32),
+            (ValueDelta::Number("-2.3e+4".to_string()), 34..41),
+            (ValueDelta::Boolean(true), 42..46),
+            (ValueDelta::Null, 47..51),
+            (ValueDelta::ObjectStart, 52..53),
+            (ValueDelta::ObjectEnd, 53..54),
+            (ValueDelta::ArrayEnd, 54..55),
+            (ValueDelta::ObjectEnd, 55..56),
+        ];
+        for position in (0..=json.len()).filter(|position| json.is_char_boundary(*position)) {
+            let mut reader = JsonReader::new(false);
+            let mut deltas = Vec::new();
+            reader.push(&json[..position], |delta, bytes| deltas.push((delta, bytes))).unwrap();
+            let committed = expected
+                .iter()
+                .take_while(|(delta, bytes)| {
+                    bytes.end + usize::from(matches!(delta, ValueDelta::Number(_))) <= position
+                })
+                .count();
+            assert_eq!(deltas, expected[..committed], "first {position} bytes");
+
+            reader.push(&json[position..], |delta, bytes| deltas.push((delta, bytes))).unwrap();
+            reader.finish(|_, _| panic!("the document is complete")).unwrap();
+            assert_eq!(deltas, expected, "split at byte {position}");
+        }
+    }
+
+    #[test]
+    fn test_json_reader_push_repeated_keys() {
+        let mut reader = JsonReader::new(false);
+        let mut keys = Vec::new();
+        for chunk in [r#"{"x":{"x":0,"\u0"#, r#"078":1},"x":""}"#] {
+            reader
+                .push(chunk, |delta, _| {
+                    if let ValueDelta::Key(key) = delta {
+                        keys.push(key);
+                    }
+                })
+                .unwrap();
+        }
+
+        // Leave duplicate resolution to the consumer, which sees all keys in source order.
+        assert_eq!(keys, ["x", "x", "x", "x"]);
+    }
+
+    #[test]
+    fn test_json_reader_push_long_string() {
+        let mut reader = JsonReader::new(false);
+        reader.push("\"", |_, _| {}).unwrap();
+        let text = "a".repeat(4096);
+        for _ in 0..256 {
+            reader.push(&text, |_, _| {}).unwrap();
+        }
+        assert_eq!(reader.pending.capacity(), 0);
+        assert_eq!(reader.escape.capacity(), 0);
+    }
+
+    #[test]
+    fn test_json_reader_advance_string() {
+        let text = "\"\\\n\r\t\x08\x0c\x01é";
+        let mut quoted = String::new();
+        write_string(text, &mut quoted);
+
+        let mut reader = JsonReader::new(false);
+        reader.push("\"", |_, _| {}).unwrap();
+        assert!(reader.advance_string(text));
+        let mut end = 0;
+        reader.push("\"", |_, bytes| end = bytes.end).unwrap();
+        assert_eq!(end, quoted.len());
+    }
+
+    #[test]
+    fn test_json_reader_finish() {
+        let mut reader = JsonReader::new(false);
+        for chunk in [" ", "-", "1", "e", "+", "3"] {
+            reader.push(chunk, |_, _| panic!("the number has no delimiter")).unwrap();
+        }
+        let mut deltas = Vec::new();
+        assert_eq!(reader.finish(|delta, bytes| deltas.push((delta, bytes))), Ok(()));
+        assert_eq!(deltas, [(ValueDelta::Number("-1e+3".to_string()), 1..6)]);
+
+        // An unfinished container cannot commit the number at the interruption point.
+        let mut reader = JsonReader::new(false);
+        reader.push("[1", |_, _| {}).unwrap();
+        assert!(matches!(
+            reader.finish(|_, _| panic!("missing array delimiter")),
+            Err(JsonError::Invalid { message }) if message == "unexpected end of input at byte 2",
+        ));
+    }
+
+    #[test]
+    fn test_json_reader_finish_errors() {
+        // Fragmentation and truncation must preserve the complete parser's first error and its document offset.
+        for json in [
+            r#"{"private":["\uD800\uDC00",false,null,0.12E-2,""]}"#,
+            r#"["\uD800\u0041"]"#,
+            r#"["\uDC00"]"#,
+            r#"["\uD800\x"]"#,
+            r#"["\u00é"]"#,
+            r#"{"a":"\x"}"#,
+            "{\"a\":\"b\nc\"}",
+            r#"[1e400]"#,
+            r#"[9223372036854775808]"#,
+            r#"{"x": -1e+}"#,
+            r#"[01]"#,
+            r#"[1 2]"#,
+            r#"[0,]"#,
+            r#"{"x":0,}"#,
+            r#"{"x":false}{}"#,
+            r#"true false"#,
+            r#"{"x":0]"#,
+        ] {
+            for end in (0..=json.len()).filter(|end| json.is_char_boundary(*end)) {
+                let prefix = &json[..end];
+                assert_eq!(read_json(prefix, false), JsonValue::parse(prefix).map(|_| ()), "{prefix:?}");
+            }
+        }
     }
 }

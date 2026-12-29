@@ -9,7 +9,29 @@ cargo bench --locked -p ryft-sequences --bench sequences
 cargo bench --locked -p ryft-sequences --bench sequences --features benchmark-allocations
 ```
 
-## Select a Workload
+## Compare Response Parsers
+
+The commands above print one row per case. The Inkling 2 cases use one long multilingual answer, 2,000 tool calls or
+2,000 calls with nested JSON, escapes and a surrogate pair. Compare rows for the same input.
+
+- `parse` parses the complete token sequence into a message.
+- `streamed` gives the parser one token at a time and releases each group of deltas as it arrives.
+- `collected` sends those deltas to a `MessageBuilder`. The suite checks the message against the complete parse before
+  timing.
+
+The Gemma 4 cases feed four ASCII characters at a time into a text parser. The size is the payload of one string
+argument, excluding the enclosing call. The suite checks the first four characters as soon as they arrive and the
+complete message at the end. Compare repeated time per KiB and peak bytes as the string grows. At 64 KiB, `aligned`
+also returns the byte origins of the deltas and `captured` retains the original spelling of the argument object.
+The suite checks the alignment extent and the captured string before timing.
+
+Each stream includes parser construction and the final flush with the chunk that completes the stop marker. Preparing
+tokens and splitting text into chunks happen outside the measurement. For Inkling, the cold trials use fresh renderers
+and the repeated trials share a renderer. The Gemma text parser needs no renderer or tokenizer, so both columns measure
+independent streams. The timing build reports median milliseconds per response. The allocation build includes the final
+result in the peak and counts its storage in `result_bytes`.
+
+## Select a Tokenizer Workload
 
 Pass positional arguments after `--` to run one case. For example, compare encoding 64 distinct documents against
 encoding the same documents after a warmup pass. Capture the JSON record on standard output. The brief summary goes to

@@ -1,83 +1,63 @@
-//! Parse the response of a chat model while the model samples it, from tokens or from text.
+//! Parse one generation from [sampled tokens](ResponseParser) or [decoded text](ResponseTextParser).
 //!
-//! [`Renderer::response_parser`](crate::Renderer::response_parser) returns a [`ResponseParser`] for the response to a
-//! prompt. It is a [`StreamingProcessor`] that takes the sampled tokens in chunks of any size and returns a
-//! [`ResponseEvent`] for everything that they add to the message. Use it whenever you have the tokens. If you only have
-//! their text (e.g., from a server that decodes them), use a [`ResponseTextParser`], which does the same for text. It
-//! cannot distinguish a marker from an answer that spells the same characters.
+//! Each call returns the [deltas](ResponseDelta) that are ready. A fragment can finish several parts or leave a
+//! marker or UTF-8 character pending. Use a [`MessageBuilder`] to collect a message or inspect the deltas directly
+//! for speech and tool previews. Only a successfully parsed and validated call is a candidate for execution.
 //!
-//! Both parsers split their input into [`ResponsePiece`]s, which are the markers of the format and the text between
-//! them. The [`ResponseFormat`] of a model is a state machine that turns these pieces into events. This is how a
-//! Mistral 5 response becomes a message:
+//! For example, a GLM 5.2 tool call can follow text without a separator. The closing delimiter of each field
+//! makes the preceding value available. The caller can then use the schema to interpret the literal `123`.
 //!
 //! ```text
-//! Tokens             Pieces                   Events
-//! ─────────────────  ───────────────────────  ─────────────────────────────────────
-//! [THINK]            Marker("[THINK]")        PartStart(Reasoning)
-//! Add                Text("Add")              Delta(Reasoning, "Add")
-//!  them              Text(" them")            Delta(Reasoning, " them")
-//! [/THINK]           Marker("[/THINK]")       PartEnd(Reasoning("Add them"))
-//! [TOOL_CALLS]       Marker("[TOOL_CALLS]")   PartStart(ToolCall)
-//! add                Text("add")
-//! [ARGS]             Marker("[ARGS]")         ToolName("add")
-//! {"x":              Text("{\"x\":")          Delta(ToolCall, "{\"x\":")
-//! 1}                 Text("1}")               Delta(ToolCall, "1}")
-//! </s>               Marker("</s>")           PartEnd(ToolCall(add({"x": 1}))), End(message)
+//! Input                          New Deltas
+//! ─────────────────────────────  ─────────────────────────────────────
+//! Checking                       PartStart(Text), Text("Checking")
+//! <tool_call>lookup              PartEnd, PartStart(ToolCall)
+//! <arg_key>code</arg_key>        Name("lookup"), Argument("code")
+//! <arg_value>12
+//! 3</arg_value>                  Value(Literal("123"))
+//! </tool_call><|observation|>    PartEnd, End(Stop)
 //! ```
 //!
-//! The chunks determine only how the text is divided into [`ResponseEvent::Delta`]s. Everything else is the same for
-//! any chunks, including the message, which equals the result of [`ResponseParser::parse`] for a response with a stop
-//! token.
+//! # Collecting a Message
 //!
-//! # Example
-//!
-//! This example speaks the answer of a Mistral 5 model as soon as each piece of it arrives:
+//! When a [prompt](crate::RenderedConversation) continues an assistant message, create the collector with
+//! [`ResponseParser::message_builder`] before passing any sampled tokens to the parser. The collector includes
+//! the prompt prefix and the parser emits only the new deltas. For decoded text, feed the prefix through both
+//! stages once. Always use the result of [`StreamingProcessor::process`], which can already contain the message.
 //!
 //! ```rust
-//! use ryft_sequences::{
-//!     Message, Mistral5ResponseFormat, ResponseEvent, ResponsePartKind, ResponseTextParser, Role, StreamingProcessor,
-//! };
+//! use ryft_sequences::{Message, MessageBuilder, Mistral5ResponseFormat, ResponseTextParser, Role, StreamingProcessor};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
-//! let mut spoken = Vec::new();
-//! let mut response = None;
-//! for chunk in ["[THI", "NK]Greet.[/THINK]Hel", "lo [", "you]</s>"] {
-//!     for event in parser.process(chunk)? {
-//!         match event {
-//!             ResponseEvent::Delta { kind: ResponsePartKind::Text, text } => spoken.push(text),
-//!             ResponseEvent::End { message } => response = Some(message),
-//!             _ => {}
-//!         }
-//!     }
-//! }
-//!
-//! // The parser holds back `[` until the next chunk shows that it does not start a marker.
-//! assert_eq!(spoken, ["Hel", "lo ", "[you]"]);
-//! assert_eq!(response, Some(Message::new(Role::Assistant).with_reasoning("Greet.").with_text("Hello [you]")));
+//! let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+//! let mut replies = parser.then(MessageBuilder::new());
+//! assert_eq!(replies.process("[THINK]Greet.[/THINK]Hel")?, None);
+//! let message = Message::new(Role::Assistant).with_reasoning("Greet.").with_text("Hello");
+//! assert_eq!(replies.process("lo</s>")?, Some(message));
+//! assert_eq!(replies.finish("")?, None);
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! # Responses That Stop Early
+//! # Interruption and Errors
 //!
-//! A response without a stop token is not an error for a stream. [`StreamingProcessor::finish`] then ends the open part
-//! and returns [`ResponseEvent::End`] with an [incomplete](Message::is_complete) message. A tool call is part of that
-//! message only if its arguments are complete. Syntax that no further input could correct is an error.
-//!
-//! Input after a stop token is also an error, so stop when the parser returns [`ResponseEvent::End`]. After an error,
-//! call [`StreamingProcessor::process`] once more with an empty chunk to get the events before that error.
-//!
-//! An error describes the problem and its position in the response, which counts tokens or, for text, bytes. It never
-//! contains what the model wrote, because that can be private.
+//! With no stop, [`StreamingProcessor::finish`] returns [`ResponseEnd::Interrupted`]. The collector keeps recoverable
+//! text and omits unfinished calls. [`ResponseParser::parse`] instead accepts an omitted stop at a legal endpoint.
+//! A format error identifies an input position without quoting the response. Positions count tokens or UTF-8 bytes.
+//! After an error from `process`, call the parser directly with an empty chunk to drain preceding deltas from the
+//! failed chunk. A composed processor short-circuits on error and a failed `finish` consumes the parser.
 
 use std::collections::HashMap;
 use std::mem::{replace, take};
 use std::ops::Range;
 
-use crate::renderers::conversations::{ContentPart, Message, MessagePart, ToolCall};
-use crate::renderers::{Region, RendererError, is_special_token};
-use crate::{Annotations, SpecialTokenDecoding, StreamingProcessor, TokenId, Tokenizer, TokenizerError, Tokens};
+use crate::renderers::conversations::{ContentPart, Message, MessagePart, Region, ToolCall};
+use crate::renderers::json::{JsonObject, JsonValue, MAXIMUM_DEPTH};
+use crate::renderers::{RendererError, is_special_token};
+use crate::{
+    Alignment, AlignmentBuilder, Annotations, Bytes, SpecialTokenDecoding, StreamingProcessor, TokenId, Tokenizer,
+    Tokens,
+};
 
 // TODO(eaplatanios): Review this module.
 
@@ -97,49 +77,126 @@ pub enum ResponsePartKind {
     ToolCall,
 }
 
-/// Something that the next piece of a response adds to its [`Message`]. A response has one part at a time, so the
-/// events between a [`Self::PartStart`] and the next [`Self::PartEnd`] belong to the same part.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ResponseEvent {
-    /// A part starts.
-    PartStart {
-        /// Kind of the part.
-        kind: ResponsePartKind,
-    },
+/// One addition to a response. Parts never overlap. Pass all deltas to a [`MessageBuilder`] to collect the message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResponseDelta {
+    /// Opens a part.
+    PartStart(ResponsePartKind),
 
-    /// The open part continues with more text, which is never empty.
-    ///
-    /// The text of a tool call is its payload in the spelling of the model. In Gemma 4, GLM 5.2 and Mistral 5 the
-    /// payload consists of the arguments. In Inkling 2 and Muse Glimmer 1.5 it also contains the name of the function.
-    Delta {
-        /// Kind of the open part.
-        kind: ResponsePartKind,
+    /// Appends to the current text, reasoning or commentary.
+    Text(String),
 
-        /// Text that continues the part.
-        text: String,
-    },
+    /// Extends the current tool call.
+    ToolCall(ToolCallDelta),
 
-    /// The name of the function that the open tool call calls is known. Every finished tool call has one such event.
-    ///
-    /// In Gemma 4, GLM 5.2 and Mistral 5 it precedes the arguments. In Inkling 2 and Muse Glimmer 1.5 the name
-    /// is in the payload, so this event comes after the entire payload and right before [`Self::PartEnd`].
-    ToolName {
-        /// Name of the function.
-        name: String,
-    },
+    /// Closes the current part.
+    PartEnd,
 
-    /// The open part ends. A tool call that the response leaves unfinished has no such event.
-    PartEnd {
-        /// The entire part, including the parsed arguments of a tool call.
-        part: MessagePart,
-    },
+    /// Separates actions in one generation.
+    Boundary(ResponseBoundary),
 
-    /// The response ends. No other event follows.
-    End {
-        /// Message with all parts of the response. It is [incomplete](Message::is_complete) if the response has no stop
-        /// token.
-        message: Message,
+    /// Ends the generation. No further deltas can follow.
+    End(ResponseEnd),
+}
+
+/// A separator after which the same generation can continue.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ResponseBoundary {
+    /// Ends an action within the turn.
+    Action,
+
+    /// Ends a turn before another turn in the same generation.
+    Turn,
+}
+
+/// Reason why a response ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResponseEnd {
+    /// The format reached a stop marker or the complete input ended at a legal stopping point.
+    Stop,
+
+    /// The model handed control to a tool or another participant.
+    Handoff,
+
+    /// Input ended before a stop. An unfinished call cannot be executed.
+    Interrupted {
+        /// Unconfirmed name of the interrupted tool, if the format could recover it.
+        tool_name: Option<String>,
     },
+}
+
+/// One field of a tool call or a step in reading an argument. The name can follow the arguments.
+/// A repeated argument object in a JSON envelope starts with [`Self::ResetArguments`] because only the final
+/// object contributes arguments to the call. Wait for a validated part before using its arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolCallDelta {
+    /// Identifier supplied by the model, if any.
+    Id(String),
+
+    /// Confirmed function name. A name in a JSON envelope can follow its arguments.
+    Name(String),
+
+    /// Starts one named argument. Its value follows.
+    Argument(String),
+
+    /// Starts a replacement argument object when the envelope repeats this field.
+    ResetArguments,
+
+    /// Contributes to the current argument.
+    Value(ValueDelta),
+}
+
+/// One step in reading a value. Arrays contain values and objects contain key and value pairs.
+/// A number arrives only when its spelling is complete. A literal holds an entire unquoted field for a consumer
+/// to interpret according to the tool's schema. String content arrives decoded, including across escapes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValueDelta {
+    /// JSON null.
+    Null,
+
+    /// Boolean literal.
+    Boolean(bool),
+
+    /// Complete number in its original spelling, including any exponent.
+    Number(String),
+
+    /// Complete field whose interpretation depends on the tool schema.
+    Literal(String),
+
+    /// Opens a string. An empty string has no intervening content.
+    StringStart,
+
+    /// Nonempty decoded string fragment. A single escape can span multiple pushes.
+    StringContent(String),
+
+    /// Closes the current string.
+    StringEnd,
+
+    /// Opens an array.
+    ArrayStart,
+
+    /// Closes the innermost array.
+    ArrayEnd,
+
+    /// Opens an object nested in an argument.
+    ObjectStart,
+
+    /// Decoded key in the innermost object. Its value follows.
+    Key(String),
+
+    /// Closes the innermost object.
+    ObjectEnd,
+}
+
+/// Original argument text of one completed call. The order is the order of the calls in the response.
+/// Use [`ToolCall::from_json`] only with the JSON variant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArgumentSource {
+    /// A JSON object, including its original whitespace, key order, escapes and number spelling.
+    Json(String),
+
+    /// Native model syntax, which need not be JSON.
+    Native(String),
 }
 
 /// Piece of the input of a [`ResponseFormat`].
@@ -156,24 +213,88 @@ pub enum ResponsePiece<'o> {
 ///
 /// Implement this trait to support another format. A [`ResponseParser`] or a [`ResponseTextParser`] supplies the pieces
 /// of the response, so that the state machine does not depend on whether its input is tokens or text.
+///
+/// This format ends a single text part at a caller-supplied delimiter.
+///
+/// ```rust
+/// use std::ops::Range;
+///
+/// use ryft_sequences::{
+///     Message, MessageBuilder, RendererError, ResponseFormat, ResponsePartKind, ResponsePiece, ResponseTextParser,
+///     ResponseWriter, Role, StreamingProcessor,
+/// };
+///
+/// struct Answer<'a>([&'a str; 1]);
+///
+/// impl ResponseFormat for Answer<'_> {
+///     fn markers(&self) -> &[&str] {
+///         &self.0
+///     }
+///
+///     fn process(
+///         &mut self,
+///         piece: ResponsePiece<'_>,
+///         range: Range<usize>,
+///         writer: &mut ResponseWriter,
+///     ) -> Result<(), RendererError> {
+///         match piece {
+///             ResponsePiece::Marker(_) => {
+///                 self.finish(range.start, writer)?;
+///                 writer.end_response();
+///             }
+///             ResponsePiece::Text(text) => {
+///                 if writer.open_part().is_none() {
+///                     writer.start_part(ResponsePartKind::Text, range.start);
+///                 }
+///                 writer.push_text(text);
+///             }
+///         }
+///         Ok(())
+///     }
+///
+///     fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
+///         writer.end_part(position);
+///         Ok(())
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut answers = ResponseTextParser::new(Answer(["<end>"])).then(MessageBuilder::new());
+/// assert_eq!(answers.process("Hi<en")?, None);
+/// assert_eq!(answers.process("d>")?, Some(Message::text(Role::Assistant, "Hi")));
+/// assert_eq!(answers.finish("")?, None);
+/// # Ok(())
+/// # }
+/// ```
 pub trait ResponseFormat: Send {
     /// Returns the markers that have a meaning in the current state (e.g., only the closing quote inside a string). If
     /// several of them match, the first one wins. Everything else is text, except that a [`ResponseParser`] also treats
     /// every special token of the vocabulary as a marker.
     ///
-    /// A piece of text can remove markers from the result, but only a marker can add some. The parsers search a chunk
-    /// for the next marker before they pass on the text in front of it, so they would miss a marker that this text
-    /// adds.
-    fn markers(&self) -> &'static [&'static str];
+    /// Both parsers search ahead before passing a piece to the format. Only a marker can introduce new markers
+    /// on the token path. On the text path [`ResponseWriter::consume_prefix`] can also request a new search over
+    /// the remainder of a piece after the format changes state.
+    fn markers(&self) -> &[&str];
 
-    /// Processes the next piece of the response and adds the result to `builder`. A stop marker ends the response with
-    /// [`Self::finish`] and [`ResponseBuilder::end_response`].
+    /// Selects the grammar for the start of unconsumed text before [`ResponseTextParser`] scans for markers.
+    /// For example, a format can wait for a separator before deciding whether a language name is ordinary text.
+    ///
+    /// Return `false` to wait for more input. The next call includes the same prefix, so remember the offset already
+    /// examined for a long field. At the end of input the parser delivers any unresolved prefix as a single
+    /// [partial](ResponseWriter::is_partial_marker) text piece. The token parser uses token identity instead.
+    fn text_ready(&mut self, rest: &str) -> bool {
+        let _ = rest;
+        true
+    }
+
+    /// Processes the next piece of the response and adds the result to `writer`. A stop marker ends the response with
+    /// [`Self::finish`] and [`ResponseWriter::end_response`].
     ///
     /// # Parameters
     ///
     ///   - `piece`: Next piece of the response.
     ///   - `range`: Range of the tokens, or the bytes of text, that the piece consists of.
-    ///   - `builder`: Builder of the message and its events.
+    ///   - `writer`: Writer for the current chunk.
     ///
     /// # Errors
     ///
@@ -183,7 +304,7 @@ pub trait ResponseFormat: Send {
         &mut self,
         piece: ResponsePiece<'_>,
         range: Range<usize>,
-        builder: &mut ResponseBuilder,
+        writer: &mut ResponseWriter,
     ) -> Result<(), RendererError>;
 
     /// Ends the open part of the response, if any, at `position`, where a stop marker or the end of the input is.
@@ -191,51 +312,90 @@ pub trait ResponseFormat: Send {
     /// # Errors
     ///
     /// Returns [`RendererError::MalformedResponse`] if the open part requires more input. The part then stays open.
-    fn finish(&mut self, position: usize, builder: &mut ResponseBuilder) -> Result<(), RendererError>;
+    fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError>;
 }
 
-/// Message that a [`ResponseFormat`] builds and the [`ResponseEvent`]s that describe its progress. At most one part is
-/// open at a time.
-#[derive(Clone, Debug)]
-pub struct ResponseBuilder {
-    /// Events that the parser has not returned yet.
-    events: Vec<ResponseEvent>,
+/// Output of a [`ResponseFormat`] for the current chunk. Positions in part boundaries count input tokens or text
+/// bytes. Ranges for individual deltas always count decoded UTF-8 bytes.
+#[derive(Clone, Debug, Default)]
+pub struct ResponseWriter {
+    /// Deltas waiting to be drained, including the valid prefix of a failed push.
+    deltas: Vec<ResponseDelta>,
 
-    /// Finished parts in the order in which the model produced them.
-    parts: Vec<MessagePart>,
+    /// Optional byte origins across all pushes, independent of the part regions collected in batch mode.
+    origins: Option<Box<DeltaOrigins>>,
 
-    /// Ranges of the finished parts, which exclude the start of the response that comes from the prompt.
-    regions: Vec<(Range<usize>, Region)>,
+    /// Direct collector used only when the caller requests a complete message.
+    batch: Option<Box<BatchResponse>>,
 
-    /// Number of tokens at the start of the response that the prompt already contains.
+    /// Number of prompt tokens before the first sampled token.
     continued_length: usize,
 
-    /// Kind of the open part, or [`None`] if no part is open.
+    /// Number of completed parts, including those entirely inside the prompt.
+    parts: usize,
+
+    /// Kind of the part being parsed, if any.
     open_part: Option<ResponsePartKind>,
 
-    /// Position at which the open part starts.
+    /// First token or byte of the current part, including any opening delimiter.
     part_start: usize,
 
-    /// Text of the open part.
-    text: String,
+    /// Absolute decoded byte range of the piece being processed, including the prompt.
+    bytes: Range<usize>,
 
-    /// Whether the response has ended.
+    /// Length of the prefix accepted by the format when it returns early.
+    consumed: Option<usize>,
+
+    /// Whether the current piece is a marker, which can supply the origin of a structural delta.
+    is_marker: bool,
+
+    /// Whether the final piece was a possible prefix of a longer marker.
+    partial_marker: bool,
+
+    /// Whether the driver recognizes markers in decoded text.
+    text_input: bool,
+
+    /// Original spelling of tool arguments when requested by the caller.
+    capture: Option<Box<ArgumentCapture>>,
+
+    /// Whether the format is flushing after the input ended without a stop.
+    interrupted: bool,
+
+    /// Whether the writer has emitted a terminal delta.
     is_ended: bool,
+
+    /// Whether the format has explicitly discarded the remaining input.
+    ignored: bool,
 }
 
-impl ResponseBuilder {
-    /// Creates a [`ResponseBuilder`] for an empty response.
+impl ResponseWriter {
+    /// Starts before the first input piece.
     fn new() -> Self {
-        Self {
-            events: Vec::new(),
-            parts: Vec::new(),
-            regions: Vec::new(),
-            continued_length: 0,
-            open_part: None,
-            part_start: 0,
-            text: String::new(),
-            is_ended: false,
-        }
+        Self::default()
+    }
+
+    /// Returns whether markers were recognized in decoded text. A marker spelling inside a quoted string can
+    /// be literal on this path even when a special token with that spelling would be invalid.
+    pub fn is_text_input(&self) -> bool {
+        self.text_input
+    }
+
+    /// Returns whether the last piece was held back for a possible longer marker. It can be a shorter marker or
+    /// text that could have become a marker with more input.
+    /// A format can withhold such a suffix when publishing it would turn markup into speech.
+    pub fn is_partial_marker(&self) -> bool {
+        self.partial_marker
+    }
+
+    /// Returns whether [`ResponseFormat::finish`] is recovering a stream that ran out of input before a stop.
+    /// This is false for a complete response, even when the sampler omitted the stop marker.
+    pub fn is_interrupted(&self) -> bool {
+        self.interrupted
+    }
+
+    /// Returns the decoded bytes of this piece, counting the prompt continuation and all markers.
+    pub fn bytes(&self) -> Range<usize> {
+        self.bytes.clone()
     }
 
     /// Returns the kind of the open part, or [`None`] if no part is open.
@@ -250,12 +410,6 @@ impl ResponseBuilder {
         self.part_start
     }
 
-    /// Returns the text of the open part so far.
-    #[inline]
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
     /// Starts a part of `kind` at the position `start`, which is that of its first marker or text.
     ///
     /// # Panics
@@ -266,98 +420,219 @@ impl ResponseBuilder {
         assert!(self.open_part.is_none(), "the previous part should end before the next one starts");
         self.open_part = Some(kind);
         self.part_start = start;
-        self.events.push(ResponseEvent::PartStart { kind });
+        self.emit(ResponseDelta::PartStart(kind), self.syntax());
     }
 
-    /// Appends `text` to the open part.
+    /// Appends `text` from the current piece to the open part.
     ///
     /// # Panics
     ///
-    /// Panics if no part is open.
+    /// Panics outside an open text, reasoning or commentary part.
     pub fn push_text(&mut self, text: &str) {
+        self.push_text_at(text, self.bytes());
+    }
+
+    /// Appends text from `bytes`, for example when the format held back a newline in a previous piece.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside an open text, reasoning or commentary part.
+    pub fn push_text_at(&mut self, text: &str, bytes: Range<usize>) {
         let kind = self.open_part.expect("text should belong to an open part");
-        if !text.is_empty() {
-            self.text.push_str(text);
-            self.events.push(ResponseEvent::Delta { kind, text: text.to_string() });
+        assert_ne!(kind, ResponsePartKind::ToolCall);
+        if text.is_empty() {
+            return;
+        }
+        if let Some(batch) = &mut self.batch {
+            if matches!(batch.message, Ok(None)) {
+                batch.message = batch.builder.push_text(text).map(|()| None);
+                batch.builder.position += 1;
+            }
+        } else {
+            self.emit(ResponseDelta::Text(text.to_string()), bytes);
         }
     }
 
-    /// Reports `name` as the name of the function of the open tool call.
+    /// Adds a field or argument value from `bytes` to the current call.
     ///
     /// # Panics
     ///
-    /// Panics if the open part is not a tool call.
-    pub fn push_tool_name(&mut self, name: impl Into<String>) {
-        assert_eq!(self.open_part, Some(ResponsePartKind::ToolCall), "a tool name should belong to an open tool call");
-        self.events.push(ResponseEvent::ToolName { name: name.into() });
+    /// Panics outside a tool call.
+    pub fn push_tool_call(&mut self, delta: ToolCallDelta, bytes: Range<usize>) {
+        assert_eq!(self.open_part, Some(ResponsePartKind::ToolCall), "a tool field should belong to an open tool call");
+        self.emit(ResponseDelta::ToolCall(delta), bytes);
     }
 
-    /// Ends the open text, commentary or reasoning at the position `end`. Does nothing if no part is open.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the open part is a tool call, which [`Self::end_tool_call`] ends.
+    /// Adds verbatim argument text when the caller requested argument capture.
+    pub fn capture_arguments(&mut self, text: &str) {
+        if let Some(capture) = &mut self.capture {
+            capture.text.push_str(text);
+        }
+    }
+
+    /// Commits the current argument source. Set `json` only for a complete JSON object.
+    pub fn finish_arguments(&mut self, json: bool) {
+        if let Some(capture) = &mut self.capture {
+            let text = take(&mut capture.text);
+            if take(&mut capture.continued) {
+                return;
+            }
+            capture.sources.push(if json { ArgumentSource::Json(text) } else { ArgumentSource::Native(text) });
+        }
+    }
+
+    /// Keeps just the original argument object of a JSON envelope.
+    pub(super) fn finish_envelope_arguments(&mut self, bytes: Range<usize>) {
+        if let Some(capture) = &mut self.capture {
+            let text = take(&mut capture.text);
+            if take(&mut capture.continued) {
+                return;
+            }
+            capture.sources.push(ArgumentSource::Json(text[bytes].to_string()));
+        }
+    }
+
+    /// Closes the open part at the exclusive input position `end`. Does nothing if no part is open.
     pub fn end_part(&mut self, end: usize) {
-        let text = take(&mut self.text);
-        let part = match self.open_part {
-            None => return,
-            Some(ResponsePartKind::Text) => MessagePart::Content(ContentPart::Text(text)),
-            Some(ResponsePartKind::Commentary) => MessagePart::Commentary(text),
-            Some(ResponsePartKind::Reasoning) => MessagePart::Reasoning(text),
-            Some(ResponsePartKind::ToolCall) => panic!("a tool call should end with its parsed value"),
-        };
-        self.push_part(part, end);
+        if self.open_part.take().is_none() {
+            return;
+        }
+        if let Some(batch) = &mut self.batch {
+            let range =
+                self.part_start.saturating_sub(self.continued_length)..end.saturating_sub(self.continued_length);
+            if !range.is_empty() {
+                batch.regions.push((range, Region::Part { message: 0, part: self.parts }));
+            }
+        }
+        self.parts += 1;
+        self.emit(ResponseDelta::PartEnd, self.syntax());
     }
 
-    /// Ends the open tool call, whose value is `call`, at the position `end`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the open part is not a tool call.
-    pub fn end_tool_call(&mut self, call: ToolCall, end: usize) {
-        assert_eq!(self.open_part, Some(ResponsePartKind::ToolCall), "only a tool call should end with its value");
-        self.text.clear();
-        self.push_part(MessagePart::ToolCall(call), end);
+    /// Reports a separator that allows another action.
+    pub fn boundary(&mut self, boundary: ResponseBoundary) {
+        self.boundary_at(boundary, self.syntax());
+    }
+
+    /// Reports a separator whose spelling in `bytes` was held back until later input or a final flush.
+    pub fn boundary_at(&mut self, boundary: ResponseBoundary, bytes: Range<usize>) {
+        self.emit(ResponseDelta::Boundary(boundary), bytes);
     }
 
     /// Ends the response at a stop marker.
     ///
     /// # Panics
     ///
-    /// Panics if a part is open or the response has already ended.
+    /// Panics if the response has ended or a part is still open.
     pub fn end_response(&mut self) {
+        self.end(ResponseEnd::Stop);
+    }
+
+    /// Ends the response with the supplied `reason`.
+    ///
+    /// # Panics
+    ///
+    /// Panics after a previous end or if a part stays open without an interruption.
+    pub fn end(&mut self, reason: ResponseEnd) {
         assert!(!self.is_ended, "a response should end only once");
-        assert!(self.open_part.is_none(), "the last part should end before the response ends");
-        self.end(true);
-    }
-
-    /// Adds `part`, which ends at the position `end`, to the message.
-    fn push_part(&mut self, part: MessagePart, end: usize) {
-        let region = Region::Part { message: 0, part: self.parts.len() };
-        let range = self.part_start.saturating_sub(self.continued_length)..end.saturating_sub(self.continued_length);
-        if !range.is_empty() {
-            self.regions.push((range, region));
-        }
-        self.open_part = None;
-        self.parts.push(part.clone());
-        self.events.push(ResponseEvent::PartEnd { part });
-    }
-
-    /// Ends the response with a message that is complete if `is_complete` is `true`.
-    fn end(&mut self, is_complete: bool) {
+        assert!(
+            self.open_part.is_none() || matches!(reason, ResponseEnd::Interrupted { .. }),
+            "the last part should end before the response ends"
+        );
         self.is_ended = true;
-        let message = Message::from_parsed_parts(take(&mut self.parts), is_complete);
-        self.events.push(ResponseEvent::End { message });
+        self.emit(ResponseDelta::End(reason), self.syntax());
     }
 
-    /// Ends a response whose input ends at `position`, unless a stop marker already ended it. The message keeps the
-    /// text of a part that `format` requires more input for.
-    fn end_input(&mut self, format: &mut (impl ResponseFormat + ?Sized), position: usize) {
+    /// Ends an unfinished tool call with its unconfirmed name and the bytes spelling it. The end itself
+    /// is generated by the interruption.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the response has already ended.
+    pub fn interrupt_tool_call(&mut self, name: String, bytes: Range<usize>) {
+        if let Some(origins) = &mut self.origins
+            && !bytes.is_empty()
+        {
+            origins.builder.add_shared(bytes, origins.count..origins.count + 1);
+        }
+        self.end(ResponseEnd::Interrupted { tool_name: Some(name) });
+    }
+
+    /// Ignores the rest of this chunk and all future input. The parser still flushes the format at the end.
+    pub fn ignore_rest(&mut self) {
+        self.ignored = true;
+    }
+
+    /// Consumes only the first `length` bytes of this text piece. The text parser searches the remainder for the
+    /// markers of the new state. The token parser keeps ordinary text separate from marker tokens.
+    /// The parser rejects an empty prefix, a split character or a length outside the piece.
+    pub fn consume_prefix(&mut self, length: usize) {
+        self.consumed = Some(length);
+    }
+
+    /// Returns the marker responsible for a transition or an empty range for an implicit transition.
+    fn syntax(&self) -> Range<usize> {
+        if self.is_marker { self.bytes() } else { self.bytes.start..self.bytes.start }
+    }
+
+    /// Adds a delta and its contributing bytes to this chunk.
+    fn emit(&mut self, delta: ResponseDelta, bytes: Range<usize>) {
+        if let Some(origins) = &mut self.origins {
+            origins.push(&delta, bytes);
+        }
+        if let Some(batch) = &mut self.batch {
+            // The format can still fail later in the chunk. Preserve its diagnostic in preference to any
+            // incomplete value the collector may have seen while processing that chunk.
+            if matches!(batch.message, Ok(None)) {
+                batch.message = batch.builder.push(&delta);
+                batch.builder.position += 1;
+            }
+        } else {
+            self.deltas.push(delta);
+        }
+    }
+
+    /// Delivers one piece and returns the number of bytes the format consumed.
+    fn process(
+        &mut self,
+        format: &mut dyn ResponseFormat,
+        piece: ResponsePiece<'_>,
+        range: Range<usize>,
+    ) -> Result<usize, RendererError> {
+        let (ResponsePiece::Text(text) | ResponsePiece::Marker(text)) = piece;
+        self.is_marker = matches!(piece, ResponsePiece::Marker(_));
+        self.bytes = self.bytes.end..self.bytes.end + text.len();
+        let start = range.start;
+        if self.is_ended {
+            return Err(unexpected_text(start));
+        }
+        // A partial marker at interruption can be invalid as text and still be a valid response prefix.
+        if let Err(error) = format.process(piece, range, self)
+            && (self.is_marker || !self.partial_marker)
+        {
+            return Err(error);
+        }
+        let length = self.consumed.take().unwrap_or(text.len());
+        if length == 0 || !text.is_char_boundary(length) || (self.is_marker && length != text.len()) {
+            return Err(malformed(format!("invalid piece length at position {start}")));
+        }
+        self.bytes.end = self.bytes.start + length;
+        Ok(length)
+    }
+
+    /// Flushes an interrupted part without inventing a completed call.
+    fn end_input(&mut self, format: &mut dyn ResponseFormat, position: usize) {
         if !self.is_ended {
+            self.is_marker = false;
+            if !self.partial_marker {
+                self.bytes.start = self.bytes.end;
+            }
+            self.interrupted = true;
             if format.finish(position, self).is_err() && self.open_part != Some(ResponsePartKind::ToolCall) {
                 self.end_part(position);
             }
-            self.end(false);
+            if !self.is_ended {
+                self.end(ResponseEnd::Interrupted { tool_name: None });
+            }
         }
     }
 }
@@ -374,8 +649,11 @@ pub struct ResponseParser<'o> {
     /// State machine of the format.
     format: Box<dyn ResponseFormat + 'o>,
 
-    /// Message and events of the response.
-    builder: ResponseBuilder,
+    /// Deltas of the current chunk.
+    writer: ResponseWriter,
+
+    /// Deltas from the prompt that prime a new message builder.
+    prefix: Vec<ResponseDelta>,
 
     /// Function that returns the string of a token if it is special or one of the given markers, and [`None`] for every
     /// other token.
@@ -383,7 +661,13 @@ pub struct ResponseParser<'o> {
 
     /// Function that decodes the next tokens between two markers. The second argument is whether they are the last ones
     /// before a marker or the end of the response.
-    decode: Box<dyn FnMut(&[TokenId], bool) -> Result<String, TokenizerError> + Send + 'o>,
+    decode: Box<dyn FnMut(&[TokenId], bool, Option<&mut TokenOrigins>) -> Result<String, RendererError> + Send + 'o>,
+
+    /// Unfinished decoding run in the prompt. Released on the first plain push or transferred to the tracker.
+    continuation: Option<Box<DecodingRun>>,
+
+    /// Present only when the caller requests a final alignment.
+    origins: Option<Box<TokenOrigins>>,
 
     /// Number of tokens that the parser has processed.
     position: usize,
@@ -394,7 +678,7 @@ pub struct ResponseParser<'o> {
 }
 
 impl<'o> ResponseParser<'o> {
-    /// Creates a [`ResponseParser`] that has already processed `continued_tokens`. It returns no events for them, but
+    /// Creates a [`ResponseParser`] that has already processed `continued_tokens`. It returns no deltas for them, but
     /// the final message contains their parts.
     ///
     /// # Parameters
@@ -418,32 +702,89 @@ impl<'o> ResponseParser<'o> {
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
         let mut parser = Self {
             format: Box::new(format),
-            builder: ResponseBuilder::new(),
+            writer: ResponseWriter::new(),
+            prefix: Vec::new(),
             marker: Box::new(move |token, markers| {
                 let (text, is_special) = *checked_tokens
                     .entry(token)
                     .or_insert_with(|| (tokenizer.token(token), is_special_token(tokenizer, token)));
                 text.filter(|text| is_special || markers.contains(text))
             }),
-            decode: Box::new(move |tokens, is_last| {
-                if is_last {
+            continuation: None,
+            origins: None,
+            decode: Box::new(move |tokens, is_last, origins| {
+                let text = if is_last {
                     replace(&mut decoder, tokenizer.decoder(SpecialTokenDecoding::Keep)).finish(tokens)
                 } else {
                     decoder.process(tokens)
+                }?;
+                if let Some(origins) = origins {
+                    origins.decode(tokenizer, tokens, &text, is_last)?;
                 }
+                Ok(text)
             }),
             position: 0,
             text_start: None,
         };
+        parser.writer.continued_length = continued_tokens.len();
         parser.process_tokens(continued_tokens)?;
-        if parser.builder.is_ended {
+        if parser.writer.is_ended {
             return Err(malformed(format!("unexpected stop token at position {}", parser.position - 1)));
         }
 
-        parser.builder.continued_length = continued_tokens.len();
-        parser.builder.events.clear();
-        parser.builder.regions.clear();
+        parser.prefix = take(&mut parser.writer.deltas);
         Ok(parser)
+    }
+
+    /// Captures the original argument spelling of every complete call started in this stream. Call this before
+    /// processing any input. A successful flush replaces `destination` with the sources in order. A call already
+    /// open in the prompt is omitted because its source can start outside the stream.
+    pub fn with_argument_capture(
+        mut self,
+        destination: &mut Vec<ArgumentSource>,
+    ) -> impl StreamingProcessor<[TokenId], Output = Vec<ResponseDelta>, Error = RendererError> {
+        destination.clear();
+        self.writer.capture = Some(Box::new(ArgumentCapture {
+            continued: self.writer.open_part == Some(ResponsePartKind::ToolCall),
+            ..ArgumentCapture::default()
+        }));
+        CapturingResponse { parser: self, destination }
+    }
+
+    /// Tracks the sampled tokens contributing to each delta. Call this before the first push. The parser clears
+    /// `destination` now and writes it only on successful [`StreamingProcessor::finish`], including interruption.
+    /// Contributions from the prompt are marked generated. The parser retains ordinary tokens until the decoder
+    /// flushes, then uses [`Tokenizer::decode_with_alignment`] once to recover their byte origins. A tokenizer can
+    /// conservatively relate an entire run to every byte in it.
+    pub fn with_alignment(
+        self,
+        destination: &mut Option<Alignment<Tokens, ResponseDeltas>>,
+    ) -> impl StreamingProcessor<[TokenId], Output = Vec<ResponseDelta>, Error = RendererError> {
+        self.track(destination, None)
+    }
+
+    /// Also aligns concatenated UTF-8 bytes of [`ResponseDelta::Text`] and [`ValueDelta::StringContent`], in
+    /// emission order. This lets a consumer locate a substring within a delta. Escapes share their entire spelling
+    /// and the precision of a token source depends on the tokenizer. Both results are published together.
+    pub fn with_content_alignment<'a>(
+        self,
+        destination: &'a mut Option<Alignment<Tokens, ResponseDeltas>>,
+        content: &'a mut Option<Alignment<Tokens, Bytes>>,
+    ) -> impl StreamingProcessor<[TokenId], Output = Vec<ResponseDelta>, Error = RendererError> {
+        *content = None;
+        self.track(destination, Some(content))
+    }
+
+    /// Creates a collector that already includes the prompt continuation. Call this before the first input chunk,
+    /// then pass the collector to [`StreamingProcessor::then`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::MalformedResponse`] if the format emitted an invalid prefix.
+    pub fn message_builder(&self) -> Result<MessageBuilder, RendererError> {
+        let mut builder = MessageBuilder::new();
+        builder.process(&self.prefix)?;
+        Ok(builder)
     }
 
     /// Parses `tokens`, the entire response to the prompt of this parser, at once. The result is the same as that of
@@ -459,26 +800,61 @@ impl<'o> ResponseParser<'o> {
     /// Returns [`RendererError::MalformedResponse`] for malformed output, tokens after a stop token, or a response that
     /// ends where the format requires more input, and [`RendererError::Tokenizer`] if decoding fails.
     pub fn parse(mut self, tokens: &[TokenId]) -> Result<(Message, Annotations<Tokens, Region>), RendererError> {
+        self.writer.batch =
+            Some(Box::new(BatchResponse { builder: self.message_builder()?, message: Ok(None), regions: Vec::new() }));
+        self.prefix = Vec::new();
+        self.continuation = None;
         self.process_tokens(tokens)?;
         self.process_text(&[], true)?;
-        if !self.builder.is_ended {
-            self.format.finish(self.position, &mut self.builder)?;
-            self.builder.end_response();
+        if !self.writer.is_ended {
+            self.writer.is_marker = false;
+            self.writer.bytes.start = self.writer.bytes.end;
+            self.format.finish(self.position, &mut self.writer)?;
+            if !self.writer.is_ended {
+                self.writer.end_response();
+            }
         }
-        let Some(ResponseEvent::End { message }) = self.builder.events.pop() else { unreachable!() };
-        Ok((message, Annotations::new(tokens.len(), self.builder.regions).unwrap()))
+        let batch = self.writer.batch.unwrap();
+        let message = batch.message?.ok_or_else(|| malformed("missing response end"))?;
+        Ok((message, Annotations::new(tokens.len(), batch.regions).map_err(|_| malformed("invalid response region"))?))
+    }
+
+    /// Starts a relation over deltas and optionally one over just their decoded content.
+    fn track<'a>(
+        mut self,
+        destination: &'a mut Option<Alignment<Tokens, ResponseDeltas>>,
+        content: Option<&'a mut Option<Alignment<Tokens, Bytes>>>,
+    ) -> TrackedResponse<'a, Self, Tokens> {
+        *destination = None;
+        let run = self.continuation.take().map(|run| *run).unwrap_or_default();
+        let bytes = self.writer.bytes.end - run.text.len();
+        let tokens = self.position - run.tokens.len();
+        let mut builder = AlignmentBuilder::new();
+        if bytes != 0 {
+            builder.add_generated(0..bytes);
+        }
+        self.origins = Some(Box::new(TokenOrigins { run, tokens, bytes, builder }));
+        self.writer.origins = Some(Box::new(DeltaOrigins {
+            content: content.is_some().then(AlignmentBuilder::new),
+            ..DeltaOrigins::default()
+        }));
+        let failed = self.position != self.writer.continued_length;
+        TrackedResponse { parser: self, destination, content, extent: 0, failed }
     }
 
     /// Splits `tokens` into pieces and passes them to the format.
     fn process_tokens(&mut self, mut tokens: &[TokenId]) -> Result<(), RendererError> {
-        while !tokens.is_empty() {
-            if self.builder.is_ended {
+        while !tokens.is_empty() && !self.writer.ignored {
+            if self.writer.is_ended {
                 return Err(malformed(format!("unexpected token at position {} after the stop token", self.position)));
             }
 
             let markers = self.format.markers();
             let text_end = tokens.iter().position(|token| (self.marker)(*token, markers).is_some());
             self.process_text(&tokens[..text_end.unwrap_or(tokens.len())], text_end.is_some())?;
+            if self.writer.ignored {
+                return Ok(());
+            }
             let Some(text_end) = text_end else { return Ok(()) };
             tokens = &tokens[text_end..];
 
@@ -486,7 +862,10 @@ impl<'o> ResponseParser<'o> {
             if let Some(marker) = (self.marker)(tokens[0], self.format.markers()) {
                 let range = self.position..self.position + 1;
                 self.position += 1;
-                self.format.process(ResponsePiece::Marker(marker), range, &mut self.builder)?;
+                if let Some(origins) = &mut self.origins {
+                    origins.marker(marker);
+                }
+                self.writer.process(&mut *self.format, ResponsePiece::Marker(marker), range)?;
                 tokens = &tokens[1..];
             }
         }
@@ -501,30 +880,44 @@ impl<'o> ResponseParser<'o> {
         }
 
         let start = self.text_start.unwrap_or(self.position);
-        let text = (self.decode)(tokens, is_last)?;
+        let text = (self.decode)(tokens, is_last, self.origins.as_deref_mut())?;
         self.position += tokens.len();
         self.text_start = (!is_last).then_some(if text.is_empty() { start } else { self.position });
-        if !text.is_empty() {
-            self.format.process(ResponsePiece::Text(&text), start..self.position, &mut self.builder)?;
+
+        let mut rest = text.as_str();
+        while !rest.is_empty() && !self.writer.ignored {
+            let length = self.writer.process(&mut *self.format, ResponsePiece::Text(rest), start..self.position)?;
+            rest = &rest[length..];
         }
+        if !is_last && self.position <= self.writer.continued_length && !tokens.is_empty() {
+            self.continuation = Some(Box::new(DecodingRun { tokens: tokens.to_vec(), text }));
+        }
+        Ok(())
+    }
+
+    /// Flushes the decoder before asking the format to recover an interrupted response.
+    fn finish_tokens(&mut self, tokens: &[TokenId]) -> Result<(), RendererError> {
+        self.process_tokens(tokens)?;
+        self.process_text(&[], true)?;
+        self.writer.end_input(&mut *self.format, self.position);
         Ok(())
     }
 }
 
 impl StreamingProcessor<[TokenId]> for ResponseParser<'_> {
-    type Output = Vec<ResponseEvent>;
+    type Output = Vec<ResponseDelta>;
     type Error = RendererError;
 
-    fn process(&mut self, tokens: &[TokenId]) -> Result<Vec<ResponseEvent>, RendererError> {
+    fn process(&mut self, tokens: &[TokenId]) -> Result<Vec<ResponseDelta>, RendererError> {
+        self.continuation = None;
+        self.prefix = Vec::new();
         self.process_tokens(tokens)?;
-        Ok(take(&mut self.builder.events))
+        Ok(take(&mut self.writer.deltas))
     }
 
-    fn finish(mut self, tokens: &[TokenId]) -> Result<Vec<ResponseEvent>, RendererError> {
-        self.process_tokens(tokens)?;
-        self.process_text(&[], true)?;
-        self.builder.end_input(&mut *self.format, self.position);
-        Ok(self.builder.events)
+    fn finish(mut self, tokens: &[TokenId]) -> Result<Vec<ResponseDelta>, RendererError> {
+        self.finish_tokens(tokens)?;
+        Ok(self.writer.deltas)
     }
 }
 
@@ -534,14 +927,14 @@ impl StreamingProcessor<[TokenId]> for ResponseParser<'_> {
 /// The parser returns text immediately, except for an ending that could be the start of a marker. Text cannot
 /// distinguish a marker from the same characters in an answer, so use a [`ResponseParser`] if the tokens are available.
 ///
-/// To continue a message, process its text first and ignore the events for it.
+/// To continue a message, process its prefix through both the parser and the collector before new text arrives.
 #[derive(Clone, Debug)]
 pub struct ResponseTextParser<F> {
     /// State machine of the format.
     format: F,
 
-    /// Message and events of the response.
-    builder: ResponseBuilder,
+    /// Deltas of the current chunk.
+    writer: ResponseWriter,
 
     /// Scanner that finds the markers of the format.
     scanner: MarkerScanner,
@@ -554,53 +947,273 @@ impl<F: ResponseFormat> ResponseTextParser<F> {
     /// Creates a [`ResponseTextParser`] for `format`, a state machine in its state after the generation prefix.
     #[inline]
     pub fn new(format: F) -> Self {
-        Self { format, builder: ResponseBuilder::new(), scanner: MarkerScanner::default(), position: 0 }
+        Self {
+            format,
+            writer: ResponseWriter { text_input: true, ..ResponseWriter::new() },
+            scanner: MarkerScanner::default(),
+            position: 0,
+        }
+    }
+
+    /// Captures the original argument spelling of every complete call started in this stream. Call this before
+    /// processing any input. A successful flush replaces `destination` with the sources in order. A call already
+    /// open in the prompt is omitted because its source can start outside the stream.
+    pub fn with_argument_capture(
+        mut self,
+        destination: &mut Vec<ArgumentSource>,
+    ) -> impl StreamingProcessor<str, Output = Vec<ResponseDelta>, Error = RendererError> {
+        destination.clear();
+        self.writer.capture = Some(Box::new(ArgumentCapture {
+            continued: self.writer.open_part == Some(ResponsePartKind::ToolCall),
+            ..ArgumentCapture::default()
+        }));
+        CapturingResponse { parser: self, destination }
+    }
+
+    /// Tracks the UTF-8 bytes contributing to each delta across all chunks. Call this before the first push.
+    /// Clears `destination` immediately and writes it only after a successful [`StreamingProcessor::finish`].
+    /// A delta is one unit. If it contains a language and speech, both share the entire range after composition.
+    pub fn with_alignment(
+        self,
+        destination: &mut Option<Alignment<Bytes, ResponseDeltas>>,
+    ) -> impl StreamingProcessor<str, Output = Vec<ResponseDelta>, Error = RendererError> {
+        self.track(destination, None)
+    }
+
+    /// Also aligns concatenated UTF-8 bytes of [`ResponseDelta::Text`] and [`ValueDelta::StringContent`], in
+    /// emission order. This lets a consumer locate a substring within a delta. Escapes share their entire spelling
+    /// and the precision of a token source depends on the tokenizer. Both results are published together.
+    pub fn with_content_alignment<'a>(
+        self,
+        destination: &'a mut Option<Alignment<Bytes, ResponseDeltas>>,
+        content: &'a mut Option<Alignment<Bytes, Bytes>>,
+    ) -> impl StreamingProcessor<str, Output = Vec<ResponseDelta>, Error = RendererError> {
+        *content = None;
+        self.track(destination, Some(content))
+    }
+
+    /// Passes this chunk's deltas to `consume` and returns its result. Like [`StreamingProcessor::process`], this
+    /// can produce an empty batch. A caller that handles each batch immediately can borrow the deltas here so that
+    /// the parser reuses the allocation on the next push. Call [`StreamingProcessor::finish`] for the final batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::MalformedResponse`] if the format rejects the input. The callback is skipped.
+    /// Pass an empty chunk to drain any deltas that preceded the error.
+    pub fn process_with<R>(
+        &mut self,
+        text: &str,
+        consume: impl FnOnce(&[ResponseDelta]) -> R,
+    ) -> Result<R, RendererError> {
+        self.push(text)?;
+        let result = consume(&self.writer.deltas);
+        self.writer.deltas.clear();
+        Ok(result)
+    }
+
+    /// Starts a relation over deltas and optionally one over just their decoded content.
+    fn track<'a>(
+        mut self,
+        destination: &'a mut Option<Alignment<Bytes, ResponseDeltas>>,
+        content: Option<&'a mut Option<Alignment<Bytes, Bytes>>>,
+    ) -> TrackedResponse<'a, Self, Bytes> {
+        *destination = None;
+        self.writer.origins = Some(Box::new(DeltaOrigins {
+            content: content.is_some().then(AlignmentBuilder::new),
+            ..DeltaOrigins::default()
+        }));
+        let failed = self.position != 0 || !self.scanner.rest().is_empty();
+        TrackedResponse { parser: self, destination, content, extent: 0, failed }
+    }
+
+    /// Discards the unconsumed input on error so the caller can still drain the preceding deltas.
+    fn push(&mut self, text: &str) -> Result<(), RendererError> {
+        self.process_text(text, false).inspect_err(|_| self.scanner = MarkerScanner::default())
     }
 
     /// Splits `text` into pieces and passes them to the format.
-    fn process_text(&mut self, text: &str) -> Result<(), RendererError> {
+    fn process_text(&mut self, text: &str, last: bool) -> Result<(), RendererError> {
+        if self.writer.ignored {
+            return Ok(());
+        }
         self.scanner.push(text);
-        while let Some(piece) = self.scanner.next(self.format.markers()) {
-            if self.builder.is_ended {
+        while !self.writer.ignored && !self.scanner.rest().is_empty() {
+            let rest = self.scanner.rest();
+            if self.writer.is_ended {
                 return Err(unexpected_text(self.position));
             }
-
-            let start = self.position;
-            let (ResponsePiece::Marker(text) | ResponsePiece::Text(text)) = piece;
-            self.position += text.len();
-            self.format.process(piece, start..self.position, &mut self.builder)?;
+            self.writer.partial_marker = false;
+            let ready = self.format.text_ready(rest);
+            let markers = self.format.markers();
+            let (length, marker) = match ready.then(|| self.scanner.find(markers)).flatten() {
+                Some(piece) => piece,
+                None if last => {
+                    // At EOF a complete shorter delimiter wins over an unfinished longer one.
+                    let marker = markers.iter().copied().find(|marker| ready && rest.starts_with(marker));
+                    self.writer.partial_marker = true;
+                    (marker.map_or(rest.len(), str::len), marker)
+                }
+                None => break,
+            };
+            let text = &self.scanner.rest()[..length];
+            let piece = if marker.is_some() { ResponsePiece::Marker(text) } else { ResponsePiece::Text(text) };
+            let range = self.position..self.position + length;
+            let consumed = self.writer.process(&mut self.format, piece, range)?;
+            self.position += consumed;
+            self.scanner.skip(consumed);
         }
+        Ok(())
+    }
+
+    /// Resolves pending markers before the final format transition.
+    fn finish_text(&mut self, text: &str) -> Result<(), RendererError> {
+        self.process_text(text, true)?;
+        self.writer.end_input(&mut self.format, self.position);
         Ok(())
     }
 }
 
 impl<F: ResponseFormat> StreamingProcessor<str> for ResponseTextParser<F> {
-    type Output = Vec<ResponseEvent>;
+    type Output = Vec<ResponseDelta>;
     type Error = RendererError;
 
-    fn process(&mut self, text: &str) -> Result<Vec<ResponseEvent>, RendererError> {
-        // Drop the text after an error, so that the next call can return the events before it.
-        self.process_text(text).inspect_err(|_| self.scanner = MarkerScanner::default())?;
-        Ok(take(&mut self.builder.events))
+    fn process(&mut self, text: &str) -> Result<Vec<ResponseDelta>, RendererError> {
+        self.push(text)?;
+        Ok(take(&mut self.writer.deltas))
     }
 
-    fn finish(mut self, text: &str) -> Result<Vec<ResponseEvent>, RendererError> {
-        self.process_text(text)?;
+    fn finish(mut self, text: &str) -> Result<Vec<ResponseDelta>, RendererError> {
+        self.finish_text(text)?;
+        Ok(self.writer.deltas)
+    }
+}
 
-        let rest = self.scanner.rest();
-        if !rest.is_empty() {
-            if self.builder.is_ended {
-                return Err(unexpected_text(self.position));
+/// Collects one assistant [message](Message) from a stream of [response deltas](ResponseDelta).
+///
+/// The call to [`process`](StreamingProcessor::process) or [`finish`](StreamingProcessor::finish) that receives
+/// [`ResponseDelta::End`] returns the message. Consume the result of each call because an empty flush after the end
+/// returns [`None`]. An interrupted message keeps unfinished text but omits an open tool call.
+///
+/// A tool call needs one name, at most one identifier and one value per argument. The name and identifier may follow
+/// the arguments. For repeated keys, the first position and the last value are retained as in [`JsonValue::parse`]. A
+/// format can reject repeated keys before closing the call. An argument can contain up to 128 nested objects and
+/// arrays. [`ValueDelta::Literal`] supplies a whole argument and is interpreted as JSON if possible or as a string
+/// otherwise.
+///
+/// # Errors
+///
+/// Returns [`RendererError::MalformedResponse`] if deltas are out of order, a value is malformed, or the stream
+/// finishes without [`ResponseDelta::End`]. Positions count deltas across chunks, starting at zero.
+#[derive(Clone, Debug, Default)]
+pub struct MessageBuilder {
+    /// Completed parts awaiting the end of the response.
+    parts: Vec<MessagePart>,
+
+    /// Part being assembled, if any.
+    part: Option<Part>,
+
+    /// Position of the next delta.
+    position: usize,
+
+    /// Whether a previous call returned the message.
+    ended: bool,
+}
+
+impl MessageBuilder {
+    /// Creates an empty builder. To collect a continued response with its prefix, use
+    /// [`ResponseParser::message_builder`](crate::ResponseParser::message_builder).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the completed parts in order. When the response ends, these parts move into the returned [`Message`].
+    pub fn parts(&self) -> &[MessagePart] {
+        &self.parts
+    }
+
+    /// Appends ordinary text directly from the decoder when parsing a complete response.
+    fn push_text(&mut self, text: &str) -> Result<(), RendererError> {
+        match self.part.as_mut() {
+            Some(Part::Text(value) | Part::Commentary(value) | Part::Reasoning(value)) => value.push_str(text),
+            None | Some(Part::ToolCall(_)) => {
+                return Err(malformed(format!("invalid response delta at position {}", self.position)));
             }
+        }
+        Ok(())
+    }
 
-            // The response can stop inside a marker, so the rest is not malformed if the format rejects it as text.
-            let start = self.position;
-            self.position += rest.len();
-            self.format.process(ResponsePiece::Text(rest), start..self.position, &mut self.builder).ok();
+    /// Applies one delta. An invalid transition reports only its position because the payload can be private.
+    fn push(&mut self, delta: &ResponseDelta) -> Result<Option<Message>, RendererError> {
+        let position = self.position;
+        let invalid = || malformed(format!("invalid response delta at position {position}"));
+        if self.ended {
+            return Err(invalid());
         }
 
-        self.builder.end_input(&mut self.format, self.position);
-        Ok(self.builder.events)
+        match delta {
+            ResponseDelta::PartStart(kind) if self.part.is_none() => {
+                self.part = Some(match kind {
+                    ResponsePartKind::Text => Part::Text(String::new()),
+                    ResponsePartKind::Commentary => Part::Commentary(String::new()),
+                    ResponsePartKind::Reasoning => Part::Reasoning(String::new()),
+                    ResponsePartKind::ToolCall => Part::ToolCall(Call::default()),
+                });
+            }
+            ResponseDelta::Text(text) if !text.is_empty() => self.push_text(text)?,
+            ResponseDelta::ToolCall(delta) => {
+                let Some(Part::ToolCall(call)) = &mut self.part else { return Err(invalid()) };
+                call.push(delta).ok_or_else(invalid)?;
+            }
+            ResponseDelta::PartEnd => self.parts.push(self.part.take().and_then(Part::finish).ok_or_else(invalid)?),
+            ResponseDelta::Boundary(_) if self.part.is_none() => {}
+            ResponseDelta::End(reason) => {
+                let complete = match reason {
+                    ResponseEnd::Stop | ResponseEnd::Handoff if self.part.is_none() => true,
+                    ResponseEnd::Stop | ResponseEnd::Handoff => return Err(invalid()),
+                    ResponseEnd::Interrupted { tool_name } => {
+                        if tool_name.is_some()
+                            && !matches!(&self.part, Some(Part::ToolCall(call)) if call.name.is_none())
+                        {
+                            return Err(invalid());
+                        }
+
+                        if let Some(part) = self.part.take()
+                            && !matches!(part, Part::ToolCall(_))
+                        {
+                            self.parts.push(part.finish().unwrap());
+                        }
+                        false
+                    }
+                };
+
+                self.ended = true;
+                return Ok(Some(Message::from_parsed_parts(take(&mut self.parts), complete)));
+            }
+            ResponseDelta::PartStart(_) | ResponseDelta::Text(_) | ResponseDelta::Boundary(_) => return Err(invalid()),
+        }
+        Ok(None)
+    }
+}
+
+impl StreamingProcessor<[ResponseDelta]> for MessageBuilder {
+    type Output = Option<Message>;
+    type Error = RendererError;
+
+    fn process(&mut self, chunk: &[ResponseDelta]) -> Result<Self::Output, Self::Error> {
+        let mut message = None;
+        for delta in chunk {
+            message = self.push(delta)?;
+            self.position += 1;
+        }
+        Ok(message)
+    }
+
+    fn finish(mut self, chunk: &[ResponseDelta]) -> Result<Self::Output, Self::Error> {
+        let message = self.process(chunk)?;
+        if !self.ended {
+            return Err(malformed(format!("expected the end of the response at position {}", self.position)));
+        }
+        Ok(message)
     }
 }
 
@@ -709,7 +1322,11 @@ impl MarkerScanner {
         let rest = self.rest();
         for (index, _) in rest.char_indices() {
             let candidate = &rest[index..];
-            let marker = markers.iter().find(|marker| candidate.starts_with(**marker) || marker.starts_with(candidate));
+            // Most characters cannot start any marker. Only compare the full prefix on a matching first byte.
+            let marker = markers.iter().find(|marker| {
+                marker.as_bytes().first().is_none_or(|first| *first == candidate.as_bytes()[0])
+                    && (candidate.starts_with(**marker) || marker.starts_with(candidate))
+            });
             if let Some(marker) = marker {
                 return if index > 0 {
                     Some((index, None))
@@ -720,6 +1337,442 @@ impl MarkerScanner {
         }
         (!rest.is_empty()).then_some((rest.len(), None))
     }
+}
+
+/// Position unit counting individual [`ResponseDelta`]s across all output chunks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ResponseDeltas;
+
+/// Complete parsing consumes each delta as the format produces it. Even a single input chunk can contain
+/// thousands of calls, so only the final message and its regions need to grow with the number of parts.
+#[derive(Clone, Debug)]
+struct BatchResponse {
+    builder: MessageBuilder,
+    message: Result<Option<Message>, RendererError>,
+    regions: Vec<(Range<usize>, Region)>,
+}
+
+/// The open part retains only the text or call being assembled.
+#[derive(Clone, Debug)]
+enum Part {
+    Text(String),
+    Commentary(String),
+    Reasoning(String),
+    ToolCall(Call),
+}
+
+impl Part {
+    /// Returns the completed part, or [`None`] for a call missing its name or the end of a value.
+    fn finish(self) -> Option<MessagePart> {
+        Some(match self {
+            Self::Text(text) => MessagePart::Content(ContentPart::Text(text)),
+            Self::Commentary(text) => MessagePart::Commentary(text),
+            Self::Reasoning(text) => MessagePart::Reasoning(text),
+            Self::ToolCall(call) => {
+                let Scope::Object(arguments, None) = call.scope else { return None };
+                if !call.parents.is_empty() {
+                    return None;
+                }
+                let mut result = ToolCall::new(call.name?, arguments.into_value()).ok()?;
+                if let Some(id) = call.id {
+                    result = result.with_id(id);
+                }
+                MessagePart::ToolCall(result)
+            }
+        })
+    }
+}
+
+/// A tool call starts in the implicit object of its named arguments. Each nested value suspends its parent until the
+/// matching end delta supplies the finished value.
+#[derive(Clone, Debug, Default)]
+struct Call {
+    /// Optional identifier supplied by the model.
+    id: Option<String>,
+
+    /// Function name, which can follow the arguments.
+    name: Option<String>,
+
+    /// String being assembled. Keep it outside the container stack so calls with only scalar arguments do not need
+    /// to allocate the stack.
+    string: Option<String>,
+
+    /// Innermost unfinished array or object, starting with the argument object.
+    scope: Scope,
+
+    /// Outer containers in the order they opened.
+    parents: Vec<Scope>,
+}
+
+impl Call {
+    /// Consumes one call delta, returning [`None`] for an invalid transition.
+    fn push(&mut self, delta: &ToolCallDelta) -> Option<()> {
+        if let ToolCallDelta::Value(value) = delta {
+            return self.push_value(value);
+        }
+        if !self.parents.is_empty() {
+            return None;
+        }
+
+        let Scope::Object(_, key @ None) = &mut self.scope else { return None };
+        match delta {
+            ToolCallDelta::Id(id) if self.id.is_none() => self.id = Some(id.clone()),
+            ToolCallDelta::Name(name) if self.name.is_none() => self.name = Some(name.clone()),
+            ToolCallDelta::Argument(name) => *key = Some(name.clone()),
+            ToolCallDelta::ResetArguments => self.scope = Scope::default(),
+            ToolCallDelta::Id(_) | ToolCallDelta::Name(_) | ToolCallDelta::Value(_) => return None,
+        }
+        Some(())
+    }
+
+    /// Opens a new value, adds content to a string or object, or commits one completed value to its parent.
+    fn push_value(&mut self, delta: &ValueDelta) -> Option<()> {
+        if self.string.is_some() && !matches!(delta, ValueDelta::StringContent(_) | ValueDelta::StringEnd) {
+            return None;
+        }
+
+        let value = match delta {
+            ValueDelta::Null => JsonValue::Null,
+            ValueDelta::Boolean(value) => JsonValue::Boolean(*value),
+            ValueDelta::Number(text) => match JsonValue::parse(text).ok()? {
+                value @ (JsonValue::Integer(_) | JsonValue::Float(_)) if text.trim() == text => value,
+                _ => return None,
+            },
+            ValueDelta::Literal(text) => {
+                if !self.parents.is_empty() {
+                    return None;
+                }
+                JsonValue::parse(text).unwrap_or_else(|_| JsonValue::String(text.clone()))
+            }
+            ValueDelta::StringStart => {
+                if matches!(self.scope, Scope::Object(_, None)) {
+                    return None;
+                }
+                self.string = Some(String::new());
+                return Some(());
+            }
+            ValueDelta::StringContent(text) => {
+                if text.is_empty() {
+                    return None;
+                }
+                self.string.as_mut()?.push_str(text);
+                return Some(());
+            }
+            ValueDelta::StringEnd => JsonValue::String(self.string.take()?),
+            ValueDelta::ArrayStart => return self.open(Scope::Array(Vec::new())),
+            ValueDelta::ArrayEnd => {
+                let Scope::Array(values) = replace(&mut self.scope, self.parents.pop()?) else { return None };
+                JsonValue::Array(values)
+            }
+            ValueDelta::ObjectStart => return self.open(Scope::default()),
+            ValueDelta::Key(name) => {
+                if self.parents.is_empty() {
+                    return None;
+                }
+                let Scope::Object(_, key @ None) = &mut self.scope else { return None };
+                *key = Some(name.clone());
+                return Some(());
+            }
+            ValueDelta::ObjectEnd => {
+                let Scope::Object(object, None) = replace(&mut self.scope, self.parents.pop()?) else { return None };
+                object.into_value()
+            }
+        };
+
+        match &mut self.scope {
+            Scope::Array(values) => values.push(value),
+            Scope::Object(object, key) => {
+                object.insert(key.take()?, value);
+            }
+        }
+        Some(())
+    }
+
+    /// Starts a nested value only where an array element or the value of a named entry can occur.
+    fn open(&mut self, scope: Scope) -> Option<()> {
+        if matches!(self.scope, Scope::Object(_, None)) || self.parents.len() == MAXIMUM_DEPTH {
+            return None;
+        }
+
+        self.parents.push(replace(&mut self.scope, scope));
+        Some(())
+    }
+}
+
+/// An unfinished container. An object's pending key belongs to that object even while its value is open.
+#[derive(Clone, Debug)]
+enum Scope {
+    Array(Vec<JsonValue>),
+    Object(JsonObject, Option<String>),
+}
+
+impl Default for Scope {
+    fn default() -> Self {
+        Self::Object(JsonObject::default(), None)
+    }
+}
+
+/// Alignment of decoded pieces to the deltas already emitted, including those from earlier chunks.
+#[derive(Clone, Debug, Default)]
+struct DeltaOrigins {
+    /// Origins count decoded bytes even on the token path. The decoder supplies the other half at the end of a run.
+    builder: AlignmentBuilder,
+
+    /// Number of emitted deltas, excluding any hidden prefix.
+    count: usize,
+
+    /// Marker shared by adjacent deltas. Only its outer boundaries are exact.
+    previous: Option<Range<usize>>,
+
+    /// Optional origins of concatenated text and string contents.
+    content: Option<AlignmentBuilder>,
+
+    /// Number of bytes of content emitted so far.
+    length: usize,
+}
+
+impl DeltaOrigins {
+    /// Records one range. Implicit events have no source, even at an exact input position.
+    fn push(&mut self, delta: &ResponseDelta, bytes: Range<usize>) {
+        if let Some(content) = &mut self.content
+            && let ResponseDelta::Text(text)
+            | ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringContent(text))) = delta
+        {
+            let target = self.length..self.length + text.len();
+            self.length = target.end;
+            if bytes.is_empty() {
+                content.add_generated(target);
+            } else if bytes.len() == text.len() {
+                content.add_consecutive(bytes.start, target);
+            } else {
+                content.add_boundary(bytes.start, target.start);
+                content.add_boundary(bytes.end, target.end);
+                content.add_shared(bytes.clone(), target);
+            }
+        }
+        if self.previous.as_ref() != Some(&bytes) {
+            if let Some(previous) = self.previous.take() {
+                self.builder.add_boundary(previous.end, self.count);
+            }
+            if !bytes.is_empty() {
+                self.builder.add_boundary(bytes.start, self.count);
+                self.previous = Some(bytes.clone());
+            }
+        }
+        if bytes.is_empty() {
+            self.builder.add_generated(self.count..self.count + 1);
+        } else {
+            self.builder.add_shared(bytes, self.count..self.count + 1);
+        }
+        self.count += 1;
+    }
+
+    /// Completes the relation after the final flush.
+    fn finish(
+        mut self,
+        extent: usize,
+    ) -> Result<(Alignment<Bytes, ResponseDeltas>, Option<Alignment<Bytes, Bytes>>), RendererError> {
+        if let Some(previous) = self.previous {
+            self.builder.add_boundary(previous.end, self.count);
+        }
+        let content = self.content.map(|builder| builder.build(extent, self.length)).transpose()?;
+        Ok((self.builder.build(extent, self.count)?, content))
+    }
+}
+
+/// One ordinary decoding run between markers. A partially decoded prompt can continue in the first sampled chunk.
+#[derive(Default)]
+struct DecodingRun {
+    /// Tokens since the last marker.
+    tokens: Vec<TokenId>,
+
+    /// Text the streaming decoder returned for those tokens.
+    text: String,
+}
+
+/// Alignment from tokens to the concatenated spellings of markers and ordinary text.
+#[derive(Default)]
+struct TokenOrigins {
+    /// Current run of ordinary tokens.
+    run: DecodingRun,
+
+    /// Number of tokens, including markers, before the run.
+    tokens: usize,
+
+    /// Number of decoded bytes before the run.
+    bytes: usize,
+
+    /// Origins for completed runs and marker tokens.
+    builder: AlignmentBuilder,
+}
+
+impl TokenOrigins {
+    /// Accounts for a marker without decoding it as ordinary input.
+    fn marker(&mut self, marker: &str) {
+        self.builder.add_boundary(self.tokens, self.bytes);
+        if !marker.is_empty() {
+            self.builder.add_shared(self.tokens..self.tokens + 1, self.bytes..self.bytes + marker.len());
+        }
+        self.tokens += 1;
+        self.bytes += marker.len();
+        self.builder.add_boundary(self.tokens, self.bytes);
+    }
+
+    /// Reconciles an entire run once. The decoder can hold a partial character across any number of pushes.
+    fn decode(
+        &mut self,
+        tokenizer: &impl Tokenizer,
+        tokens: &[TokenId],
+        text: &str,
+        last: bool,
+    ) -> Result<(), RendererError> {
+        self.run.tokens.extend_from_slice(tokens);
+        self.run.text.push_str(text);
+        if last {
+            let result = tokenizer.decode_with_alignment(&self.run.tokens, SpecialTokenDecoding::Keep)?;
+            if result.output() != &self.run.text {
+                return Err(malformed(format!("inconsistent decoding at token position {}", self.tokens)));
+            }
+            self.builder.add_alignment(result.alignment(), self.tokens, self.bytes);
+            self.tokens += self.run.tokens.len();
+            self.bytes += self.run.text.len();
+            self.run.tokens.clear();
+            self.run.text.clear();
+        }
+        Ok(())
+    }
+
+    /// Clips all sources to sampled tokens. A delta can come from both the hidden prefix and the sample.
+    fn finish(self, prefix: usize, sampled: usize) -> Result<Alignment<Tokens, Bytes>, RendererError> {
+        let alignment = self.builder.build::<Tokens, Bytes>(prefix + sampled, self.bytes)?;
+        if prefix == 0 {
+            return Ok(alignment);
+        }
+
+        let mut inputs = AlignmentBuilder::new();
+        inputs.add_generated(0..prefix);
+        inputs.add_consecutive(0, prefix..prefix + sampled);
+        Ok(inputs.build(sampled, prefix + sampled)?.then(&alignment)?)
+    }
+}
+
+/// Verbatim text of calls requested explicitly by a consumer.
+#[derive(Clone, Debug, Default)]
+struct ArgumentCapture {
+    /// The first call started before the stream.
+    continued: bool,
+
+    /// Source of the current call, before removing any envelope.
+    text: String,
+
+    /// Calls for which the format has confirmed the entire argument list.
+    sources: Vec<ArgumentSource>,
+}
+
+/// Publishes the captured arguments after a successful flush without adding payloads to the delta stream.
+struct CapturingResponse<'a, P> {
+    parser: P,
+    destination: &'a mut Vec<ArgumentSource>,
+}
+
+impl StreamingProcessor<[TokenId]> for CapturingResponse<'_, ResponseParser<'_>> {
+    type Output = Vec<ResponseDelta>;
+    type Error = RendererError;
+
+    fn process(&mut self, chunk: &[TokenId]) -> Result<Self::Output, RendererError> {
+        self.parser.process(chunk).inspect_err(|_| self.parser.writer.capture = None)
+    }
+
+    fn finish(mut self, chunk: &[TokenId]) -> Result<Self::Output, RendererError> {
+        self.parser.finish_tokens(chunk)?;
+        if let Some(capture) = self.parser.writer.capture {
+            *self.destination = capture.sources;
+        }
+        Ok(self.parser.writer.deltas)
+    }
+}
+
+impl<F: ResponseFormat> StreamingProcessor<str> for CapturingResponse<'_, ResponseTextParser<F>> {
+    type Output = Vec<ResponseDelta>;
+    type Error = RendererError;
+
+    fn process(&mut self, chunk: &str) -> Result<Self::Output, RendererError> {
+        self.parser.process(chunk).inspect_err(|_| self.parser.writer.capture = None)
+    }
+
+    fn finish(mut self, chunk: &str) -> Result<Self::Output, RendererError> {
+        self.parser.finish_text(chunk)?;
+        if let Some(capture) = self.parser.writer.capture {
+            *self.destination = capture.sources;
+        }
+        Ok(self.parser.writer.deltas)
+    }
+}
+
+/// Holds the destination until the parser flushes successfully. A failed push invalidates the relation even if
+/// the consumer drains earlier deltas afterwards.
+struct TrackedResponse<'a, P, U> {
+    parser: P,
+    destination: &'a mut Option<Alignment<U, ResponseDeltas>>,
+    content: Option<&'a mut Option<Alignment<U, Bytes>>>,
+    extent: usize,
+    failed: bool,
+}
+
+impl<F: ResponseFormat> StreamingProcessor<str> for TrackedResponse<'_, ResponseTextParser<F>, Bytes> {
+    type Output = Vec<ResponseDelta>;
+    type Error = RendererError;
+
+    fn process(&mut self, text: &str) -> Result<Self::Output, RendererError> {
+        self.extent += text.len();
+        self.parser.process(text).inspect_err(|_| self.failed = true)
+    }
+
+    fn finish(mut self, text: &str) -> Result<Self::Output, RendererError> {
+        self.parser.finish_text(text)?;
+        if !self.failed {
+            let (deltas, content) = self.parser.writer.origins.unwrap().finish(self.extent + text.len())?;
+            if let Some(destination) = self.content {
+                *destination = content;
+            }
+            *self.destination = Some(deltas);
+        }
+        Ok(self.parser.writer.deltas)
+    }
+}
+
+impl StreamingProcessor<[TokenId]> for TrackedResponse<'_, ResponseParser<'_>, Tokens> {
+    type Output = Vec<ResponseDelta>;
+    type Error = RendererError;
+
+    fn process(&mut self, tokens: &[TokenId]) -> Result<Self::Output, RendererError> {
+        self.extent += tokens.len();
+        self.parser.process(tokens).inspect_err(|_| self.failed = true)
+    }
+
+    fn finish(mut self, tokens: &[TokenId]) -> Result<Self::Output, RendererError> {
+        self.parser.finish_tokens(tokens)?;
+        let writer = self.parser.writer;
+        if !self.failed {
+            let decoded = self.parser.origins.unwrap().finish(writer.continued_length, self.extent + tokens.len())?;
+            let (deltas, content) = writer.origins.unwrap().finish(decoded.target_extent())?;
+            let alignment = decoded.then(&deltas)?;
+            if let Some(destination) = self.content {
+                *destination = content.map(|alignment| decoded.then(&alignment)).transpose()?;
+            }
+            *self.destination = Some(alignment);
+        }
+        Ok(writer.deltas)
+    }
+}
+
+/// Appends one delta inside the argument object. Only its own keys at depth one become argument names.
+pub(super) fn push_json_argument(writer: &mut ResponseWriter, delta: ValueDelta, bytes: Range<usize>, depth: usize) {
+    let delta = match delta {
+        ValueDelta::Key(name) if depth == 1 => ToolCallDelta::Argument(name),
+        value => ToolCallDelta::Value(value),
+    };
+    writer.push_tool_call(delta, bytes);
 }
 
 /// Returns the error for a malformed response with `message`, which cannot quote the response.
@@ -741,13 +1794,59 @@ pub(super) fn unexpected_marker(position: usize) -> RendererError {
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use crate::renderers::conversations::Role;
+    use crate::renderers::conversations::{Role, ToolCall};
+    use crate::renderers::gemma_4::Gemma4ResponseFormat;
+    use crate::renderers::glm_5_2::Glm5_2ResponseFormat;
     use crate::renderers::json::JsonValue;
     use crate::renderers::mistral_5::Mistral5ResponseFormat;
+    use crate::renderers::responses::ResponseDelta::{End, PartEnd, PartStart, Text, ToolCall as CallDelta};
+    use crate::renderers::responses::ToolCallDelta::{Argument, Id, Name, Value};
+
     use crate::renderers::tests::{TestTokenizer, final_message, parse_chunks, tokens};
-    use crate::{HuggingFaceTokenizer, SpecialTokenEncoding};
+    use crate::{HuggingFaceTokenizer, Projection, SpecialTokenEncoding};
 
     use super::*;
+
+    /// A colon opens the body. Its two possible terminators share a prefix.
+    struct BodyFormat<'o> {
+        terminators: [&'o str; 2],
+        in_body: bool,
+    }
+
+    impl ResponseFormat for BodyFormat<'_> {
+        fn markers(&self) -> &[&str] {
+            if self.in_body { &self.terminators } else { &[] }
+        }
+
+        fn process(
+            &mut self,
+            piece: ResponsePiece<'_>,
+            range: Range<usize>,
+            writer: &mut ResponseWriter,
+        ) -> Result<(), RendererError> {
+            match piece {
+                ResponsePiece::Marker(marker) => {
+                    self.finish(range.start, writer)?;
+                    writer.end(if marker == self.terminators[0] { ResponseEnd::Handoff } else { ResponseEnd::Stop });
+                    writer.ignore_rest();
+                }
+                ResponsePiece::Text(text) if self.in_body => writer.push_text(text),
+                ResponsePiece::Text(text) => {
+                    if let Some(index) = text.find(':') {
+                        self.in_body = true;
+                        writer.consume_prefix(index + 1);
+                        writer.start_part(ResponsePartKind::Text, range.start + index + 1);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
+            writer.end_part(position);
+            Ok(())
+        }
+    }
 
     /// Returns a [`TestTokenizer`] with the special tokens of a Mistral 5 response.
     fn tokenizer() -> TestTokenizer {
@@ -759,174 +1858,226 @@ mod tests {
         ResponseParser::new(tokenizer, Mistral5ResponseFormat::default(), &[]).unwrap()
     }
 
-    /// Returns the event for `text` that continues a part of `kind`.
-    fn delta(kind: ResponsePartKind, text: &str) -> ResponseEvent {
-        ResponseEvent::Delta { kind, text: text.to_string() }
+    #[test]
+    fn test_response_writer_bytes() {
+        // A marker and a multibyte character can each occupy one token.
+        let mut format = Mistral5ResponseFormat::default();
+        let mut writer = ResponseWriter::new();
+        assert_eq!(writer.process(&mut format, ResponsePiece::Marker("[THINK]"), 0..1), Ok(7));
+        assert_eq!(writer.bytes(), 0..7);
+        assert_eq!(writer.process(&mut format, ResponsePiece::Text("é"), 1..2), Ok(2));
+        assert_eq!(writer.bytes(), 7..9);
     }
 
     #[test]
-    fn test_response_builder_open_part() {
-        let mut builder = ResponseBuilder::new();
-        assert_eq!(builder.open_part(), None);
-        builder.start_part(ResponsePartKind::Commentary, 0);
-        assert_eq!(builder.open_part(), Some(ResponsePartKind::Commentary));
+    fn test_response_writer_open_part() {
+        let mut writer = ResponseWriter::new();
+        assert_eq!(writer.open_part(), None);
+        writer.start_part(ResponsePartKind::Commentary, 0);
+        assert_eq!(writer.open_part(), Some(ResponsePartKind::Commentary));
     }
 
     #[test]
-    fn test_response_builder_part_start() {
-        let mut builder = ResponseBuilder::new();
-        builder.start_part(ResponsePartKind::Text, 2);
-        assert_eq!(builder.part_start(), 2);
+    fn test_response_writer_part_start() {
+        let mut writer = ResponseWriter::new();
+        writer.start_part(ResponsePartKind::Text, 2);
+        assert_eq!(writer.part_start(), 2);
     }
 
     #[test]
-    fn test_response_builder_text() {
-        let mut builder = ResponseBuilder::new();
-        assert_eq!(builder.text(), "");
-        builder.start_part(ResponsePartKind::Text, 0);
-        builder.push_text("A");
-        builder.push_text("B");
-        assert_eq!(builder.text(), "AB");
-    }
-
-    #[test]
-    fn test_response_builder_start_part() {
-        let mut builder = ResponseBuilder::new();
-        builder.start_part(ResponsePartKind::Reasoning, 0);
-        assert_eq!(builder.events, [ResponseEvent::PartStart { kind: ResponsePartKind::Reasoning }]);
+    fn test_response_writer_start_part() {
+        let mut writer = ResponseWriter::new();
+        writer.start_part(ResponsePartKind::Reasoning, 0);
+        assert_eq!(writer.deltas, [ResponseDelta::PartStart(ResponsePartKind::Reasoning)]);
     }
 
     #[test]
     #[should_panic(expected = "the previous part should end before the next one starts")]
-    fn test_response_builder_start_part_open() {
-        let mut builder = ResponseBuilder::new();
-        builder.start_part(ResponsePartKind::Text, 0);
-        builder.start_part(ResponsePartKind::Text, 0);
+    fn test_response_writer_start_part_open() {
+        let mut writer = ResponseWriter::new();
+        writer.start_part(ResponsePartKind::Text, 0);
+        writer.start_part(ResponsePartKind::Text, 0);
     }
 
     #[test]
     #[should_panic(expected = "a part should start before the response ends")]
-    fn test_response_builder_start_part_ended() {
-        let mut builder = ResponseBuilder::new();
-        builder.end_response();
-        builder.start_part(ResponsePartKind::Text, 0);
+    fn test_response_writer_start_part_ended() {
+        let mut writer = ResponseWriter::new();
+        writer.end_response();
+        writer.start_part(ResponsePartKind::Text, 0);
     }
 
     #[test]
-    fn test_response_builder_push_text() {
-        // Empty text is not an event.
-        let mut builder = ResponseBuilder::new();
-        builder.start_part(ResponsePartKind::Text, 0);
-        builder.push_text("");
-        builder.push_text("A");
-        assert_eq!(builder.events[1..], [delta(ResponsePartKind::Text, "A")]);
+    fn test_response_writer_push_text() {
+        // Empty text produces no delta.
+        let mut writer = ResponseWriter::new();
+        writer.start_part(ResponsePartKind::Text, 0);
+        writer.push_text("");
+        writer.push_text("A");
+        assert_eq!(writer.deltas[1..], [ResponseDelta::Text("A".to_string())]);
     }
 
     #[test]
     #[should_panic(expected = "text should belong to an open part")]
-    fn test_response_builder_push_text_closed() {
-        ResponseBuilder::new().push_text("A");
+    fn test_response_writer_push_text_closed() {
+        ResponseWriter::new().push_text("A");
     }
 
     #[test]
-    fn test_response_builder_push_tool_name() {
-        // The name is not a part of the text.
-        let mut builder = ResponseBuilder::new();
-        builder.start_part(ResponsePartKind::ToolCall, 0);
-        builder.push_tool_name("f");
-        assert_eq!(builder.events[1..], [ResponseEvent::ToolName { name: "f".to_string() }]);
-        assert_eq!(builder.text(), "");
+    fn test_response_writer_push_text_at() {
+        let mut writer = ResponseWriter::new();
+        writer.start_part(ResponsePartKind::Reasoning, 0);
+        writer.push_text_at("\n", 0..1);
+        assert_eq!(writer.deltas[1..], [ResponseDelta::Text("\n".to_string())]);
     }
 
     #[test]
-    #[should_panic(expected = "a tool name should belong to an open tool call")]
-    fn test_response_builder_push_tool_name_text() {
-        let mut builder = ResponseBuilder::new();
-        builder.start_part(ResponsePartKind::Text, 0);
-        builder.push_tool_name("f");
+    fn test_response_writer_push_tool_call() {
+        let mut writer = ResponseWriter::new();
+        writer.start_part(ResponsePartKind::ToolCall, 0);
+        writer.push_tool_call(ToolCallDelta::Name("f".to_string()), 1..2);
+        assert_eq!(writer.deltas[1..], [ResponseDelta::ToolCall(ToolCallDelta::Name("f".to_string()))]);
     }
 
     #[test]
-    fn test_response_builder_end_part() {
-        // Without an open part there is nothing to end.
-        let mut builder = ResponseBuilder::new();
-        builder.end_part(1);
-        assert!(builder.events.is_empty());
-
-        // The next part starts without the text of the previous one. A part without tokens has no region.
-        for (kind, end, part) in [
-            (ResponsePartKind::Text, 1, MessagePart::Content(ContentPart::Text("A".to_string()))),
-            (ResponsePartKind::Commentary, 3, MessagePart::Commentary("A".to_string())),
-            (ResponsePartKind::Reasoning, 4, MessagePart::Reasoning("A".to_string())),
-        ] {
-            builder.start_part(kind, 1);
-            builder.push_text("A");
-            builder.end_part(end);
-            assert_eq!(builder.open_part(), None);
-            assert_eq!(builder.events.last(), Some(&ResponseEvent::PartEnd { part }));
-        }
-        let regions = [(1..3, Region::Part { message: 0, part: 1 }), (1..4, Region::Part { message: 0, part: 2 })];
-        assert_eq!(builder.regions, regions);
+    #[should_panic(expected = "a tool field should belong to an open tool call")]
+    fn test_response_writer_push_tool_call_text() {
+        let mut writer = ResponseWriter::new();
+        writer.start_part(ResponsePartKind::Text, 0);
+        writer.push_tool_call(ToolCallDelta::Name("f".to_string()), 0..1);
     }
 
     #[test]
-    #[should_panic(expected = "a tool call should end with its parsed value")]
-    fn test_response_builder_end_part_tool_call() {
-        let mut builder = ResponseBuilder::new();
-        builder.start_part(ResponsePartKind::ToolCall, 0);
-        builder.end_part(1);
+    fn test_response_writer_end_part() {
+        let mut writer = ResponseWriter::new();
+        writer.end_part(0);
+        assert!(writer.deltas.is_empty());
+
+        writer.batch =
+            Some(Box::new(BatchResponse { builder: MessageBuilder::new(), message: Ok(None), regions: Vec::new() }));
+        writer.start_part(ResponsePartKind::Commentary, 0);
+        writer.end_part(0);
+        assert_eq!(writer.open_part(), None);
+        assert!(writer.deltas.is_empty());
+        assert_eq!(writer.batch.as_ref().unwrap().builder.parts(), &[MessagePart::Commentary(String::new())]);
+
+        // A part without tokens has no region but still counts toward the index of the next part.
+        writer.start_part(ResponsePartKind::Reasoning, 0);
+        writer.end_part(2);
+        assert_eq!(writer.batch.unwrap().regions, [(0..2, Region::Part { message: 0, part: 1 })]);
     }
 
     #[test]
-    fn test_response_builder_end_tool_call() {
-        let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
-        let mut builder = ResponseBuilder::new();
-        builder.start_part(ResponsePartKind::ToolCall, 1);
-        builder.push_text("{}");
-        builder.end_tool_call(call.clone(), 4);
-        assert_eq!(builder.open_part(), None);
-        assert_eq!(builder.text(), "");
-        assert_eq!(builder.regions, [(1..4, Region::Part { message: 0, part: 0 })]);
-        assert_eq!(builder.events.last(), Some(&ResponseEvent::PartEnd { part: MessagePart::ToolCall(call) }));
+    fn test_response_writer_boundary() {
+        let mut writer = ResponseWriter::new();
+        writer.boundary(ResponseBoundary::Turn);
+        writer.start_part(ResponsePartKind::Text, 0);
+        assert_eq!(
+            writer.deltas,
+            [ResponseDelta::Boundary(ResponseBoundary::Turn), ResponseDelta::PartStart(ResponsePartKind::Text)],
+        );
     }
 
     #[test]
-    #[should_panic(expected = "only a tool call should end with its value")]
-    fn test_response_builder_end_tool_call_closed() {
-        let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
-        ResponseBuilder::new().end_tool_call(call, 1);
-    }
-
-    #[test]
-    fn test_response_builder_end_response() {
-        let mut builder = ResponseBuilder::new();
-        builder.start_part(ResponsePartKind::Text, 0);
-        builder.push_text("A");
-        builder.end_part(1);
-
-        // The final message keeps the parts whose events the parser has already returned.
-        builder.events.clear();
-        builder.start_part(ResponsePartKind::Text, 1);
-        builder.push_text("B");
-        builder.end_part(2);
-        builder.end_response();
-        assert_eq!(final_message(&builder.events), Message::text(Role::Assistant, "A").with_text("B"));
+    fn test_response_writer_end_response() {
+        let mut writer = ResponseWriter::new();
+        writer.end_response();
+        assert_eq!(writer.deltas, [ResponseDelta::End(ResponseEnd::Stop)]);
     }
 
     #[test]
     #[should_panic(expected = "the last part should end before the response ends")]
-    fn test_response_builder_end_response_open() {
-        let mut builder = ResponseBuilder::new();
-        builder.start_part(ResponsePartKind::Text, 0);
-        builder.end_response();
+    fn test_response_writer_end_response_open() {
+        let mut writer = ResponseWriter::new();
+        writer.start_part(ResponsePartKind::Text, 0);
+        writer.end_response();
     }
 
     #[test]
     #[should_panic(expected = "a response should end only once")]
-    fn test_response_builder_end_response_ended() {
-        let mut builder = ResponseBuilder::new();
-        builder.end_response();
-        builder.end_response();
+    fn test_response_writer_end_response_ended() {
+        let mut writer = ResponseWriter::new();
+        writer.end_response();
+        writer.end_response();
+    }
+
+    #[test]
+    fn test_response_writer_end() {
+        let mut writer = ResponseWriter::new();
+        writer.start_part(ResponsePartKind::ToolCall, 0);
+        let reason = ResponseEnd::Interrupted { tool_name: Some("partial".to_string()) };
+        writer.end(reason.clone());
+        assert_eq!(writer.deltas, [ResponseDelta::PartStart(ResponsePartKind::ToolCall), ResponseDelta::End(reason)]);
+    }
+
+    #[test]
+    fn test_response_writer_ignore_rest() {
+        // The parser discards the remainder of this chunk and all subsequent chunks.
+        let format = BodyFormat { terminators: ["<end><next>", "<end>"], in_body: false };
+        let tokenizer = TestTokenizer::new(&format.terminators);
+        let mut parser = ResponseParser::new(&tokenizer, format, &[]).unwrap();
+        let response = tokens(&tokenizer, "name:é<end>ignored");
+        assert_eq!(final_message(&parser.process(&response).unwrap()), Message::text(Role::Assistant, "é"));
+        assert_eq!(parser.finish(&response), Ok(vec![]));
+    }
+
+    #[test]
+    fn test_response_writer_consume_prefix() {
+        // The colon and the end of the body occur in the same piece under the initial grammar.
+        let terminator = String::from("<end>");
+        let handoff = format!("{terminator}<next>");
+        let format = BodyFormat { terminators: [&handoff, &terminator], in_body: false };
+        let mut parser = ResponseTextParser::new(format);
+        assert_eq!(
+            parser.process("name:é<end>"),
+            Ok(vec![ResponseDelta::PartStart(ResponsePartKind::Text), ResponseDelta::Text("é".to_string())]),
+        );
+        assert_eq!(
+            parser.process("<next>ignored"),
+            Ok(vec![ResponseDelta::PartEnd, ResponseDelta::End(ResponseEnd::Handoff)]),
+        );
+        assert_eq!(parser.finish("ignored"), Ok(vec![]));
+
+        let format = BodyFormat { terminators: [&handoff, &terminator], in_body: false };
+        let parser = ResponseTextParser::new(format);
+        assert_eq!(
+            parser.then(MessageBuilder::new()).finish("name:é<end>").unwrap(),
+            Some(Message::text(Role::Assistant, "é"))
+        );
+    }
+
+    #[test]
+    fn test_response_writer_consume_prefix_errors() {
+        /// Requests a prefix that is empty, ends inside a character or exceeds the piece.
+        struct InvalidPrefix(usize);
+
+        impl ResponseFormat for InvalidPrefix {
+            fn markers(&self) -> &[&str] {
+                &[]
+            }
+
+            fn process(
+                &mut self,
+                _: ResponsePiece<'_>,
+                _: Range<usize>,
+                writer: &mut ResponseWriter,
+            ) -> Result<(), RendererError> {
+                writer.consume_prefix(self.0);
+                Ok(())
+            }
+
+            fn finish(&mut self, _: usize, _: &mut ResponseWriter) -> Result<(), RendererError> {
+                Ok(())
+            }
+        }
+
+        for length in [0, 1, 3] {
+            let mut parser = ResponseTextParser::new(InvalidPrefix(length));
+            assert!(matches!(
+                parser.process("é"),
+                Err(RendererError::MalformedResponse { message }) if message == "invalid piece length at position 0",
+            ));
+        }
     }
 
     #[test]
@@ -936,9 +2087,12 @@ mod tests {
         let response = tokens(&tokenizer, "[THINK]A[/THINK]Bé</s>");
         let format = Mistral5ResponseFormat::default();
         let mut parser = ResponseParser::new(&tokenizer, format.clone(), &response[..5]).unwrap();
-        assert_eq!(parser.process(&response[5..6]), Ok(vec![delta(ResponsePartKind::Text, "é")]));
+        let mut builder = parser.message_builder().unwrap();
+        let deltas = parser.process(&response[5..6]).unwrap();
+        assert_eq!(deltas, [ResponseDelta::Text("é".to_string())]);
+        assert_eq!(builder.process(&deltas), Ok(None));
         let message = Message::new(Role::Assistant).with_reasoning("A").with_text("Bé");
-        assert_eq!(final_message(&parser.finish(&response[6..]).unwrap()), message);
+        assert_eq!(builder.finish(&parser.finish(&response[6..]).unwrap()), Ok(Some(message.clone())));
 
         // The regions cover only the new tokens.
         let parser = ResponseParser::new(&tokenizer, format.clone(), &response[..5]).unwrap();
@@ -955,6 +2109,168 @@ mod tests {
             ResponseParser::new(&tokenizer, format, &tokens(&tokenizer, "A</s>")),
             Err(RendererError::MalformedResponse { message }) if message == "unexpected stop token at position 1",
         ));
+    }
+
+    #[test]
+    fn test_response_parser_with_argument_capture() {
+        let tokenizer = TestTokenizer::new(&[
+            "<tool_call>",
+            "</tool_call>",
+            "<arg_key>",
+            "</arg_key>",
+            "<arg_value>",
+            "</arg_value>",
+        ]);
+        let arguments = "<arg_key>code</arg_key><arg_value> 001 </arg_value>";
+        let response = format!("<tool_call>f{arguments}</tool_call><tool_call>g</tool_call><tool_call>h");
+        let parser = ResponseParser::new(&tokenizer, Glm5_2ResponseFormat::default(), &[]).unwrap();
+        let mut sources = Vec::new();
+        let mut stream = parser.with_argument_capture(&mut sources).then(MessageBuilder::new());
+        for token in tokens(&tokenizer, &response) {
+            assert_eq!(stream.process(&[token]), Ok(None));
+        }
+        assert_eq!(stream.finish(&[]).unwrap().unwrap().parts().len(), 2);
+        assert_eq!(sources, [ArgumentSource::Native(arguments.to_string()), ArgumentSource::Native(String::new())]);
+    }
+
+    #[test]
+    fn test_response_parser_with_argument_capture_error() {
+        let tokenizer = TestTokenizer::new(&["[TOOL_CALLS]", "[ARGS]", "[THINK]"]);
+        let parser = ResponseParser::new(&tokenizer, Mistral5ResponseFormat::default(), &[]).unwrap();
+        let mut sources = Vec::new();
+        let mut stream = parser.with_argument_capture(&mut sources);
+        assert!(stream.process(&tokens(&tokenizer, "[TOOL_CALLS]f[ARGS]{}[THINK]")).is_err());
+        assert!(!stream.process(&[]).unwrap().is_empty());
+        stream.finish(&[]).unwrap();
+        assert!(sources.is_empty());
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_response_parser_with_alignment() {
+        // Both bytes of a character contribute to its text delta, even if the first push returns nothing.
+        let tokenizer = tokenizer();
+        let response = tokens(&tokenizer, "é</s>");
+        let mut origins = None;
+        let mut stream = parser(&tokenizer).with_alignment(&mut origins);
+        assert_eq!(stream.process(&response[..1]), Ok(vec![]));
+        assert_eq!(stream.process(&[]), Ok(vec![]));
+        assert_eq!(
+            stream.process(&response[1..2]),
+            Ok(vec![ResponseDelta::PartStart(ResponsePartKind::Text), ResponseDelta::Text("é".to_string())]),
+        );
+        assert_eq!(
+            stream.finish(&response[2..]),
+            Ok(vec![ResponseDelta::PartEnd, ResponseDelta::End(ResponseEnd::Stop)]),
+        );
+
+        let origins = origins.unwrap();
+        assert_eq!(origins.source_extent(), 3);
+        assert_eq!(origins.target_extent(), 4);
+        assert_eq!(origins.has_generated_part(0), Ok(true));
+        assert_eq!(origins.sources(&[0..1]), Ok(vec![]));
+        assert_eq!(origins.sources(&[1..2]), Ok(vec![0..2]));
+        assert_eq!(origins.targets(&[0..1], Projection::Overlapping), Ok(vec![1..2]));
+        assert_eq!(origins.targets(&[0..1], Projection::Contained), Ok(vec![]));
+        assert_eq!(origins.target_boundaries(1), Ok(vec![]));
+
+        // One stop token closes both the text and the response.
+        assert_eq!(origins.targets(&[2..3], Projection::Contained), Ok(vec![2..4]));
+        assert_eq!(origins.source_boundaries(3), Ok(vec![]));
+        assert_eq!(origins.target_boundaries(3), Ok(vec![4]));
+        assert_eq!(origins.source_boundaries(4), Ok(vec![3]));
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_response_parser_with_alignment_continuation() {
+        // The collector sees the open call from the prompt. Only the last three letters of the name come from sampling.
+        let tokenizer = TestTokenizer::new(&["<tool_call>", "</tool_call>", "<|user|>"]);
+        let response = tokens(&tokenizer, "<tool_call>query</tool_call><|user|>");
+        let parser = ResponseParser::new(&tokenizer, Glm5_2ResponseFormat::default(), &response[..3]).unwrap();
+        let builder = parser.message_builder().unwrap();
+        let mut origins = None;
+        let mut stream = parser.with_alignment(&mut origins).then(builder);
+        assert_eq!(stream.process(&response[3..6]), Ok(None));
+        let call = ToolCall::new("query", JsonValue::Object(vec![])).unwrap();
+        let message = Message::new(Role::Assistant).with_tool_call(call);
+        assert_eq!(stream.finish(&response[6..]), Ok(Some(message)));
+        let origins = origins.unwrap();
+        assert_eq!(origins.source_extent(), 5);
+        assert_eq!(origins.target_extent(), 3);
+        assert_eq!(origins.sources(&[0..1]), Ok(vec![0..3]));
+        assert_eq!(origins.has_generated_part(0), Ok(true));
+        assert_eq!(origins.targets(&[0..3], Projection::Contained), Ok(vec![]));
+        assert_eq!(origins.targets(&[0..3], Projection::Overlapping), Ok(vec![0..1]));
+        assert_eq!(origins.sources(&[1..2]), Ok(vec![3..4]));
+        assert_eq!(origins.has_generated_part(1), Ok(false));
+        assert_eq!(origins.sources(&[2..3]), Ok(vec![4..5]));
+
+        // The first sampled marker can also commit a name entirely contained in the prompt.
+        let parser = ResponseParser::new(&tokenizer, Glm5_2ResponseFormat::default(), &response[..6]).unwrap();
+        let mut origins = None;
+        let deltas = parser.with_alignment(&mut origins).finish(&response[6..]).unwrap();
+        assert_eq!(deltas[0], ResponseDelta::ToolCall(ToolCallDelta::Name("query".to_string())));
+        let origins = origins.unwrap();
+        assert_eq!(origins.sources(&[0..1]), Ok(vec![]));
+        assert_eq!(origins.has_generated_part(0), Ok(true));
+
+        // With no sample at all, even the recovered name has no source in the sampled domain.
+        let parser = ResponseParser::new(&tokenizer, Glm5_2ResponseFormat::default(), &response[..3]).unwrap();
+        let mut origins = None;
+        let reason = ResponseEnd::Interrupted { tool_name: Some("qu".to_string()) };
+        assert_eq!(parser.with_alignment(&mut origins).finish(&[]), Ok(vec![ResponseDelta::End(reason)]));
+        let origins = origins.unwrap();
+        assert_eq!(origins.source_extent(), 0);
+        assert_eq!(origins.has_generated_part(0), Ok(true));
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_response_parser_with_alignment_conservative_decoder() {
+        // TestTokenizer aligns each decoded byte with the whole run, including tokens in later chunks.
+        let tokenizer = tokenizer();
+        let mut origins = None;
+        let mut stream = parser(&tokenizer).with_alignment(&mut origins);
+        stream.process(&tokens(&tokenizer, "a")).unwrap();
+        stream.process(&tokens(&tokenizer, "b")).unwrap();
+        assert_eq!(
+            stream.finish(&[]),
+            Ok(vec![ResponseDelta::PartEnd, ResponseDelta::End(ResponseEnd::Interrupted { tool_name: None })]),
+        );
+        let origins = origins.unwrap();
+        assert_eq!(origins.sources(&[1..2]), Ok(vec![0..2]));
+        assert_eq!(origins.sources(&[2..3]), Ok(vec![0..2]));
+        assert_eq!(origins.target_boundaries(1), Ok(vec![]));
+        assert_eq!(origins.has_generated_part(3), Ok(true));
+        assert_eq!(origins.has_generated_part(4), Ok(true));
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_response_parser_with_content_alignment() {
+        let tokenizer = tokenizer();
+        let mut deltas = None;
+        let mut content = None;
+        let stream = parser(&tokenizer).with_content_alignment(&mut deltas, &mut content);
+        stream.finish(&tokens(&tokenizer, "[THINK]Hi[/THINK]en: Go</s>")).unwrap();
+        // The test tokenizer only knows which run produced the text.
+        assert_eq!(deltas.unwrap().sources(&[4..5]), Ok(vec![4..10]));
+        assert_eq!(content.unwrap().sources(&[6..8]), Ok(vec![4..10]));
+    }
+
+    #[test]
+    fn test_response_parser_message_builder() {
+        // The prompt contains the beginning of the thought. Only the new tokens reach the streaming processor.
+        let tokenizer = tokenizer();
+        let response = tokens(&tokenizer, "[THINK]AB[/THINK]C</s>");
+        let parser = ResponseParser::new(&tokenizer, Mistral5ResponseFormat::default(), &response[..2]).unwrap();
+        let builder = parser.message_builder().unwrap();
+        let mut stream = parser.then(builder);
+        assert_eq!(stream.process(&response[2..4]), Ok(None));
+        let message = Message::new(Role::Assistant).with_reasoning("AB").with_text("C");
+        assert_eq!(stream.process(&response[4..]), Ok(Some(message)));
+        assert_eq!(stream.finish(&[]), Ok(None));
     }
 
     #[test]
@@ -989,18 +2305,74 @@ mod tests {
         let mut parser = parser(&tokenizer);
         let kind = ResponsePartKind::Text;
         assert_eq!(parser.process(&[]), Ok(vec![]));
-        let events = parser.process(&tokens(&tokenizer, "A"));
-        assert_eq!(events, Ok(vec![ResponseEvent::PartStart { kind }, delta(kind, "A")]));
-        let events = parser.process(&tokens(&tokenizer, "B</s>"));
-        let end = ResponseEvent::PartEnd { part: MessagePart::Content(ContentPart::Text("AB".to_string())) };
-        let message = Message::text(Role::Assistant, "AB");
-        assert_eq!(events, Ok(vec![delta(kind, "B"), end, ResponseEvent::End { message }]));
+        let deltas = parser.process(&tokens(&tokenizer, "A"));
+        assert_eq!(deltas, Ok(vec![ResponseDelta::PartStart(kind), ResponseDelta::Text("A".to_string())]));
+        let deltas = parser.process(&tokens(&tokenizer, "B</s>"));
+        assert_eq!(
+            deltas,
+            Ok(vec![
+                ResponseDelta::Text("B".to_string()),
+                ResponseDelta::PartEnd,
+                ResponseDelta::End(ResponseEnd::Stop)
+            ]),
+        );
         assert_eq!(parser.process(&[]), Ok(vec![]));
         assert!(matches!(
             parser.process(&tokens(&tokenizer, "C")),
             Err(RendererError::MalformedResponse { message })
                 if message == "unexpected token at position 3 after the stop token",
         ));
+    }
+
+    #[test]
+    fn test_response_parser_process_error() {
+        let tokenizer = tokenizer();
+        let mut parser = parser(&tokenizer);
+        assert!(matches!(
+            parser.process(&tokens(&tokenizer, "A</s>B")),
+            Err(RendererError::MalformedResponse { message })
+                if message == "unexpected token at position 2 after the stop token",
+        ));
+        assert_eq!(final_message(&parser.process(&[]).unwrap()), Message::text(Role::Assistant, "A"));
+        assert_eq!(parser.process(&[]), Ok(vec![]));
+    }
+
+    #[test]
+    fn test_response_parser_process_after_text_stop() {
+        // A format can end at punctuation even if the driver already found another marker later in the chunk.
+        struct Stop;
+
+        impl ResponseFormat for Stop {
+            fn markers(&self) -> &[&str] {
+                &["</s>"]
+            }
+
+            fn process(
+                &mut self,
+                piece: ResponsePiece<'_>,
+                _: Range<usize>,
+                writer: &mut ResponseWriter,
+            ) -> Result<(), RendererError> {
+                assert!(matches!(piece, ResponsePiece::Text(_)));
+                writer.consume_prefix(1);
+                writer.end_response();
+                Ok(())
+            }
+
+            fn finish(&mut self, _: usize, _: &mut ResponseWriter) -> Result<(), RendererError> {
+                Ok(())
+            }
+        }
+
+        let tokenizer = tokenizer();
+        for response in [".next", ".</s>"] {
+            let mut parser = ResponseParser::new(&tokenizer, Stop, &[]).unwrap();
+            assert!(matches!(
+                parser.process(&tokens(&tokenizer, response)),
+                Err(RendererError::MalformedResponse { .. }),
+            ));
+            assert_eq!(parser.process(&[]), Ok(vec![ResponseDelta::End(ResponseEnd::Stop)]));
+        }
     }
 
     #[test]
@@ -1013,7 +2385,7 @@ mod tests {
         }
 
         impl ResponseFormat for TestFormat {
-            fn markers(&self) -> &'static [&'static str] {
+            fn markers(&self) -> &[&str] {
                 if self.has_text { &["</s>"] } else { &["[THINK]", "</s>"] }
             }
 
@@ -1021,27 +2393,27 @@ mod tests {
                 &mut self,
                 piece: ResponsePiece<'_>,
                 range: Range<usize>,
-                builder: &mut ResponseBuilder,
+                writer: &mut ResponseWriter,
             ) -> Result<(), RendererError> {
                 match piece {
                     ResponsePiece::Marker("</s>") => {
-                        self.finish(range.start, builder)?;
-                        builder.end_response();
+                        self.finish(range.start, writer)?;
+                        writer.end_response();
                     }
                     ResponsePiece::Marker(_) => {}
                     ResponsePiece::Text(text) => {
                         if !self.has_text {
-                            builder.start_part(ResponsePartKind::Text, range.start);
+                            writer.start_part(ResponsePartKind::Text, range.start);
                         }
-                        builder.push_text(text);
+                        writer.push_text(text);
                         self.has_text = true;
                     }
                 }
                 Ok(())
             }
 
-            fn finish(&mut self, position: usize, builder: &mut ResponseBuilder) -> Result<(), RendererError> {
-                builder.end_part(position);
+            fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
+                writer.end_part(position);
                 Ok(())
             }
         }
@@ -1050,19 +2422,19 @@ mod tests {
         // as separate tokens are always text.
         let tokenizer = HuggingFaceTokenizer::from_json(
             r#"{
-                "added_tokens": [
-                    {"id": 8, "content": "[THINK]", "special": false},
-                    {"id": 9, "content": "[/THINK]", "special": false},
-                    {"id": 10, "content": "</s>", "special": true}
-                ],
-                "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
-                "decoder": {"type": "ByteLevel"},
-                "model": {
-                    "type": "BPE",
-                    "vocab": {"[": 0, "T": 1, "H": 2, "I": 3, "N": 4, "K": 5, "]": 6, "A": 7},
-                    "merges": []
-                }
-            }"#,
+            "added_tokens": [
+                {"id": 8, "content": "[THINK]", "special": false},
+                {"id": 9, "content": "[/THINK]", "special": false},
+                {"id": 10, "content": "</s>", "special": true}
+            ],
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+            "decoder": {"type": "ByteLevel"},
+            "model": {
+                "type": "BPE",
+                "vocab": {"[": 0, "T": 1, "H": 2, "I": 3, "N": 4, "K": 5, "]": 6, "A": 7},
+                "merges": []
+            }
+        }"#,
         )
         .unwrap();
         let parser = ResponseParser::new(&tokenizer, Mistral5ResponseFormat::default(), &[]).unwrap();
@@ -1073,8 +2445,8 @@ mod tests {
         let message = Message::text(Role::Assistant, "A[THINK]");
         for chunk_length in 1..=4 {
             let parser = ResponseParser::new(&tokenizer, TestFormat::default(), &[]).unwrap();
-            let events = parse_chunks(parser, &[8, 7, 8, 10].chunks(chunk_length).collect::<Vec<_>>()).unwrap();
-            assert_eq!(final_message(&events), message);
+            let deltas = parse_chunks(parser, &[8, 7, 8, 10].chunks(chunk_length).collect::<Vec<_>>()).unwrap();
+            assert_eq!(final_message(&deltas), message);
         }
         let parser = ResponseTextParser::new(TestFormat::default());
         assert_eq!(final_message(&parser.finish("[THINK]A[THINK]</s>").unwrap()), message);
@@ -1084,9 +2456,9 @@ mod tests {
     fn test_response_parser_finish() {
         // The message keeps the text of an open part, including a character that is incomplete.
         let tokenizer = tokenizer();
-        let events = parser(&tokenizer).finish(&tokens(&tokenizer, "[THINK]Aé")[..3]).unwrap();
+        let deltas = parser(&tokenizer).finish(&tokens(&tokenizer, "[THINK]Aé")[..3]).unwrap();
         let message = Message::new(Role::Assistant).with_reasoning("A\u{fffd}").with_is_complete(false);
-        assert_eq!(final_message(&events), message);
+        assert_eq!(final_message(&deltas), message);
 
         // A tool call needs all of its arguments, but not a stop token.
         let response = tokens(&tokenizer, "A[TOOL_CALLS]f[ARGS]{}");
@@ -1108,24 +2480,211 @@ mod tests {
     }
 
     #[test]
+    fn test_response_text_parser_with_argument_capture() {
+        let arguments = r#" { "z" : "\u0041", "x" : -1.234500e+12 }  "#;
+        let response = format!("[TOOL_CALLS]f[ARGS]{arguments}</s>");
+        let mut sources = Vec::new();
+        for split in 0..=response.len() {
+            let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+            let mut stream = parser.with_argument_capture(&mut sources);
+            stream.process(&response[..split]).unwrap();
+            stream.finish(&response[split..]).unwrap();
+            assert_eq!(sources, [ArgumentSource::Json(arguments.to_string())]);
+        }
+    }
+
+    #[test]
+    fn test_response_text_parser_with_argument_capture_error() {
+        let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let mut sources = Vec::new();
+        let mut stream = parser.with_argument_capture(&mut sources);
+        assert!(stream.process("[TOOL_CALLS]f[ARGS]{}[THINK]").is_err());
+        assert!(!stream.process("").unwrap().is_empty());
+        stream.finish("").unwrap();
+        assert!(sources.is_empty());
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_response_text_parser_with_alignment() {
+        /// Position unit for a downstream consumer that combines each key and value into a single argument.
+        struct Arguments;
+
+        let mut builder = AlignmentBuilder::new();
+        builder.add_shared(2..4, 0..1);
+        let arguments = builder.build::<ResponseDeltas, Arguments>(6, 1).unwrap();
+
+        let text = "<tool_call>query<arg_key>city</arg_key><arg_value>東京</arg_value></tool_call><|user|>";
+        for split in (0..=text.len()).filter(|index| text.is_char_boundary(*index)) {
+            let (first, last) = text.split_at(split);
+            let mut plain = ResponseTextParser::new(Glm5_2ResponseFormat::default());
+            let mut origins = None;
+            let mut stream = plain.clone().with_alignment(&mut origins);
+            assert_eq!(stream.process(first), plain.process(first));
+            assert_eq!(stream.finish(last), plain.finish(last));
+
+            // Each marker commits the preceding field but contributes no bytes to its value.
+            let origins = origins.unwrap();
+            assert_eq!(origins.source_extent(), text.len());
+            assert_eq!(origins.target_extent(), 6);
+            let ranges = [0..11, 11..16, 25..29, 50..56, 68..80, 80..88];
+            for (delta, range) in ranges.into_iter().enumerate() {
+                assert_eq!(origins.sources(&[delta..delta + 1]), Ok(vec![range]));
+                assert_eq!(origins.has_generated_part(delta), Ok(false));
+            }
+            assert_eq!(origins.source_boundaries(2), Ok(vec![16, 25]));
+            assert_eq!(origins.target_boundaries(50), Ok(vec![3]));
+            assert_eq!(origins.target_boundaries(51), Ok(vec![]));
+            assert_eq!(origins.targets(&[50..53], Projection::Contained), Ok(vec![]));
+            assert_eq!(origins.targets(&[50..53], Projection::Overlapping), Ok(vec![3..4]));
+
+            let joined = origins.then(&arguments).unwrap();
+            assert_eq!(joined.sources(&[0..1]), Ok(vec![25..29, 50..56]));
+            assert_eq!(joined.targets(&[25..29], Projection::Contained), Ok(vec![]));
+            assert_eq!(joined.targets(&[25..29, 50..56], Projection::Contained), Ok(vec![0..1]));
+        }
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_response_text_parser_with_alignment_delayed_newline() {
+        let mut origins = None;
+        let mut stream = ResponseTextParser::new(Gemma4ResponseFormat::default()).with_alignment(&mut origins);
+        assert_eq!(
+            stream.process("<|channel>thought\né\n"),
+            Ok(vec![ResponseDelta::PartStart(ResponsePartKind::Reasoning), ResponseDelta::Text("é".to_string())]),
+        );
+        assert_eq!(stream.process(""), Ok(vec![]));
+        assert_eq!(
+            stream.process("B\n"),
+            Ok(vec![ResponseDelta::Text("\n".to_string()), ResponseDelta::Text("B".to_string())]),
+        );
+        stream.finish("<channel|><turn|>").unwrap();
+
+        // The first newline belongs to the earlier chunk. The second belongs to the template.
+        let origins = origins.unwrap();
+        assert_eq!(origins.sources(&[1..2]), Ok(vec![18..20]));
+        assert_eq!(origins.sources(&[2..3]), Ok(vec![20..21]));
+        assert_eq!(origins.sources(&[3..4]), Ok(vec![21..22]));
+        assert_eq!(origins.targets(&[22..23], Projection::Overlapping), Ok(vec![]));
+        assert_eq!(origins.sources(&[4..5]), Ok(vec![23..33]));
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_response_text_parser_with_alignment_interruption() {
+        let mut origins = None;
+        let mut stream = ResponseTextParser::new(Glm5_2ResponseFormat::default()).with_alignment(&mut origins);
+        stream.process("<tool_call>qu").unwrap();
+        assert_eq!(stream.process("ery<arg_"), Ok(vec![]));
+        let reason = ResponseEnd::Interrupted { tool_name: Some("query".to_string()) };
+        assert_eq!(stream.finish(""), Ok(vec![ResponseDelta::End(reason)]));
+        let origins = origins.unwrap();
+        assert_eq!(origins.sources(&[1..2]), Ok(vec![11..16]));
+        assert_eq!(origins.has_generated_part(1), Ok(true));
+    }
+
+    #[test]
+    fn test_response_text_parser_with_alignment_publication() {
+        let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let mut origins = None;
+        let reason = ResponseEnd::Interrupted { tool_name: None };
+        assert_eq!(parser.clone().with_alignment(&mut origins).finish(""), Ok(vec![ResponseDelta::End(reason)]));
+        let empty = origins.as_ref().unwrap();
+        assert_eq!(empty.source_extent(), 0);
+        assert_eq!(empty.target_extent(), 1);
+        assert_eq!(empty.has_generated_part(0), Ok(true));
+
+        // Even a terminal delta does not publish a relation before a successful flush.
+        {
+            let mut stream = parser.clone().with_alignment(&mut origins);
+            stream.process("a</s>").unwrap();
+        }
+        assert!(origins.is_none());
+
+        let mut stream = parser.clone().with_alignment(&mut origins);
+        assert!(matches!(
+            stream.process("a</s>b"),
+            Err(RendererError::MalformedResponse { message })
+                if message == "unexpected text at position 5 after the stop token",
+        ));
+        assert_eq!(final_message(&stream.process("").unwrap()), Message::text(Role::Assistant, "a"));
+        assert_eq!(stream.finish(""), Ok(vec![]));
+        assert!(origins.is_none());
+
+        assert!(matches!(
+            parser.with_alignment(&mut origins).finish("a</s>b"),
+            Err(RendererError::MalformedResponse { message })
+                if message == "unexpected text at position 5 after the stop token",
+        ));
+        assert!(origins.is_none());
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_response_text_parser_with_content_alignment() {
+        let mut deltas = None;
+        let mut content = None;
+        let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let stream = parser.with_content_alignment(&mut deltas, &mut content);
+        let output = stream.finish("[THINK]Hi[/THINK]en: Go</s>").unwrap();
+        assert_eq!(output[4], ResponseDelta::Text("en: Go".to_string()));
+        assert_eq!(deltas.unwrap().sources(&[4..5]), Ok(vec![17..23]));
+        let content = content.unwrap();
+        assert_eq!(content.target_extent(), 8);
+        assert_eq!(content.sources(&[6..8]), Ok(vec![21..23]));
+        assert_eq!(content.target_boundaries(21), Ok(vec![6]));
+    }
+
+    #[test]
+    fn test_response_text_parser_process_with() {
+        let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let mut builder = MessageBuilder::new();
+        assert_eq!(parser.process_with("Hi</", |deltas| builder.process(deltas)), Ok(Ok(None)));
+        assert_eq!(parser.process_with("", <[_]>::len), Ok(0));
+        assert!(parser.process_with("s>extra", |_| panic!("failed chunk")).is_err());
+
+        let message = parser.process_with("", |deltas| builder.process(deltas)).unwrap().unwrap();
+        assert_eq!(message, Some(Message::text(Role::Assistant, "Hi")));
+        assert_eq!(parser.finish(""), Ok(vec![]));
+    }
+
+    #[test]
     fn test_response_text_parser_process() {
         let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
         let kind = ResponsePartKind::Text;
-        let events = parser.process("A [T");
-        assert_eq!(events, Ok(vec![ResponseEvent::PartStart { kind }, delta(kind, "A ")]));
+        let deltas = parser.process("A [T");
+        assert_eq!(deltas, Ok(vec![ResponseDelta::PartStart(kind), ResponseDelta::Text("A ".to_string())]));
         assert_eq!(parser.process("H"), Ok(vec![]));
-        assert_eq!(parser.process("E"), Ok(vec![delta(kind, "[THE")]));
-        assert_eq!(final_message(&parser.process("</s>").unwrap()), Message::text(Role::Assistant, "A [THE"));
+        assert_eq!(parser.process("E"), Ok(vec![ResponseDelta::Text("[THE".to_string())]));
+        assert_eq!(parser.process("</s>"), Ok(vec![ResponseDelta::PartEnd, ResponseDelta::End(ResponseEnd::Stop)]));
         assert!(matches!(
             parser.process("B"),
             Err(RendererError::MalformedResponse { message })
                 if message == "unexpected text at position 10 after the stop token",
         ));
 
-        // The events before an error are still available, no matter how much text follows it.
+        // The deltas before an error are still available, no matter how much text follows it.
         let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
-        assert!(parser.process("A</s>B</s>C").is_err());
+        assert!(matches!(
+            parser.process("A</s>B</s>C"),
+            Err(RendererError::MalformedResponse { message })
+                if message == "unexpected text at position 5 after the stop token",
+        ));
         assert_eq!(final_message(&parser.process("").unwrap()), Message::text(Role::Assistant, "A"));
+    }
+
+    #[test]
+    fn test_response_text_parser_process_continuation() {
+        // Prime both stages before joining them. A partial marker yields an empty input for the collector.
+        let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let mut builder = MessageBuilder::new();
+        assert_eq!(builder.process(&parser.process("A").unwrap()), Ok(None));
+        let mut stream = parser.then(builder);
+        assert_eq!(stream.process("[TH"), Ok(None));
+        assert_eq!(stream.process("INK]B[/THINK]"), Ok(None));
+        let message = Message::text(Role::Assistant, "A").with_reasoning("B");
+        assert_eq!(stream.finish("C</s>"), Ok(Some(message.with_text("C"))));
     }
 
     #[test]
@@ -1147,6 +2706,193 @@ mod tests {
     fn test_response_text_parser_send() {
         fn assert_send(_: impl Send) {}
         assert_send(ResponseTextParser::new(Mistral5ResponseFormat::default()));
+    }
+
+    #[test]
+    fn test_message_builder_new() {
+        fn assert_send(_: impl Send) {}
+        assert_send(MessageBuilder::new());
+        assert!(MessageBuilder::new().parts().is_empty());
+    }
+
+    #[test]
+    fn test_message_builder_parts() {
+        let mut builder = MessageBuilder::new();
+        let reasoning = [PartStart(ResponsePartKind::Reasoning), Text("Check".to_string()), PartEnd];
+        assert_eq!(builder.process(&reasoning), Ok(None));
+        assert_eq!(builder.process(&[PartStart(ResponsePartKind::Commentary)]), Ok(None));
+        assert_eq!(builder.parts(), &[MessagePart::Reasoning("Check".to_string())]);
+
+        let message = Message::new(Role::Assistant).with_reasoning("Check").with_commentary("");
+        assert_eq!(builder.process(&[PartEnd, End(ResponseEnd::Stop)]), Ok(Some(message)));
+        assert!(builder.parts().is_empty());
+    }
+
+    #[test]
+    fn test_message_builder_process() {
+        let mut builder = MessageBuilder::new();
+        assert_eq!(builder.process(&[PartStart(ResponsePartKind::Text), Text("Hel".to_string())]), Ok(None));
+        assert_eq!(builder.process(&[]), Ok(None));
+
+        let message = Message::text(Role::Assistant, "Hello");
+        assert_eq!(builder.process(&[Text("lo".to_string()), PartEnd, End(ResponseEnd::Stop)]), Ok(Some(message)));
+        assert_eq!(builder.finish(&[]), Ok(None));
+    }
+
+    #[test]
+    fn test_message_builder_process_tool_call() {
+        let deltas = [
+            PartStart(ResponsePartKind::ToolCall),
+            CallDelta(Argument("x".to_string())),
+            CallDelta(Value(ValueDelta::Null)),
+            CallDelta(Argument("y".to_string())),
+            CallDelta(Value(ValueDelta::ArrayStart)),
+            CallDelta(Value(ValueDelta::Boolean(true))),
+            CallDelta(Value(ValueDelta::ObjectStart)),
+            CallDelta(Value(ValueDelta::Key("k".to_string()))),
+            CallDelta(Value(ValueDelta::Number("-1".to_string()))),
+            CallDelta(Value(ValueDelta::Key("k".to_string()))),
+            CallDelta(Value(ValueDelta::StringStart)),
+            CallDelta(Value(ValueDelta::StringContent("a".to_string()))),
+            CallDelta(Value(ValueDelta::StringContent("b".to_string()))),
+            CallDelta(Value(ValueDelta::StringEnd)),
+            CallDelta(Value(ValueDelta::ObjectEnd)),
+            CallDelta(Value(ValueDelta::ArrayEnd)),
+            CallDelta(Argument("x".to_string())),
+            CallDelta(Value(ValueDelta::Number("3e2".to_string()))),
+            CallDelta(Name("f".to_string())),
+            CallDelta(Id("id".to_string())),
+            PartEnd,
+            End(ResponseEnd::Handoff),
+        ];
+        let arguments = JsonValue::parse(r#"{"x":300.0,"y":[true,{"k":"ab"}]}"#).unwrap();
+        let call = ToolCall::new("f", arguments).unwrap().with_id("id");
+        let message = Message::new(Role::Assistant).with_tool_call(call);
+        for split in 0..deltas.len() {
+            let mut builder = MessageBuilder::new();
+            assert_eq!(builder.process(&deltas[..split]), Ok(None));
+            assert_eq!(builder.finish(&deltas[split..]), Ok(Some(message.clone())));
+        }
+    }
+
+    #[test]
+    fn test_message_builder_process_literals() {
+        let deltas = [
+            PartStart(ResponsePartKind::ToolCall),
+            CallDelta(Name("f".to_string())),
+            CallDelta(Argument("a".to_string())),
+            CallDelta(Value(ValueDelta::Literal("123".to_string()))),
+            CallDelta(Argument("b".to_string())),
+            CallDelta(Value(ValueDelta::Literal("001".to_string()))),
+            PartEnd,
+            End(ResponseEnd::Stop),
+        ];
+        let arguments = JsonValue::parse(r#"{"a":123,"b":"001"}"#).unwrap();
+        let message = Message::new(Role::Assistant).with_tool_call(ToolCall::new("f", arguments).unwrap());
+        assert_eq!(MessageBuilder::new().finish(&deltas), Ok(Some(message)));
+    }
+
+    #[test]
+    fn test_message_builder_process_invalid_order() {
+        let mut builder = MessageBuilder::new();
+        assert!(matches!(
+            builder.process(&[Text("private".to_string())]),
+            Err(RendererError::MalformedResponse { message }) if message == "invalid response delta at position 0",
+        ));
+
+        let mut builder = MessageBuilder::new();
+        assert_eq!(builder.process(&[PartStart(ResponsePartKind::Text)]), Ok(None));
+        assert!(matches!(
+            builder.process(&[End(ResponseEnd::Stop)]),
+            Err(RendererError::MalformedResponse { message }) if message == "invalid response delta at position 1",
+        ));
+
+        let mut builder = MessageBuilder::new();
+        assert_eq!(builder.process(&[End(ResponseEnd::Stop)]), Ok(Some(Message::new(Role::Assistant))));
+        assert!(matches!(
+            builder.finish(&[End(ResponseEnd::Stop)]),
+            Err(RendererError::MalformedResponse { message }) if message == "invalid response delta at position 1",
+        ));
+    }
+
+    #[test]
+    fn test_message_builder_process_invalid_call() {
+        let mut builder = MessageBuilder::new();
+        assert_eq!(builder.process(&[PartStart(ResponsePartKind::ToolCall)]), Ok(None));
+        assert!(matches!(
+            builder.clone().process(&[PartEnd]),
+            Err(RendererError::MalformedResponse { message }) if message == "invalid response delta at position 1",
+        ));
+
+        assert_eq!(builder.process(&[CallDelta(Name("f".to_string()))]), Ok(None));
+        assert!(matches!(
+            builder.clone().process(&[CallDelta(Name("g".to_string()))]),
+            Err(RendererError::MalformedResponse { message }) if message == "invalid response delta at position 2",
+        ));
+
+        assert_eq!(builder.process(&[CallDelta(Argument("x".to_string()))]), Ok(None));
+        for invalid in [
+            PartEnd,
+            CallDelta(Argument("y".to_string())),
+            CallDelta(Value(ValueDelta::Number("private".to_string()))),
+            CallDelta(Value(ValueDelta::Number("1e400".to_string()))),
+            CallDelta(Value(ValueDelta::ObjectEnd)),
+            CallDelta(Value(ValueDelta::StringContent("a".to_string()))),
+        ] {
+            assert!(matches!(
+                builder.clone().process(&[invalid]),
+                Err(RendererError::MalformedResponse { message }) if message == "invalid response delta at position 3",
+            ));
+        }
+
+        let mut string = builder.clone();
+        assert_eq!(string.process(&[CallDelta(Value(ValueDelta::StringStart))]), Ok(None));
+        assert!(matches!(
+            string.process(&[CallDelta(Value(ValueDelta::Null))]),
+            Err(RendererError::MalformedResponse { message }) if message == "invalid response delta at position 4",
+        ));
+
+        assert_eq!(builder.process(&[CallDelta(Value(ValueDelta::ObjectStart))]), Ok(None));
+        assert_eq!(builder.process(&[CallDelta(Value(ValueDelta::Key("k".to_string())))]), Ok(None));
+        assert!(matches!(
+            builder.process(&[CallDelta(Value(ValueDelta::ObjectEnd))]),
+            Err(RendererError::MalformedResponse { message }) if message == "invalid response delta at position 5",
+        ));
+    }
+
+    #[test]
+    fn test_message_builder_process_depth_limit() {
+        let mut builder = MessageBuilder::new();
+        let start = [PartStart(ResponsePartKind::ToolCall), CallDelta(Argument("x".to_string()))];
+        assert_eq!(builder.process(&start), Ok(None));
+        assert_eq!(builder.process(&vec![CallDelta(Value(ValueDelta::ArrayStart)); 128]), Ok(None));
+        assert!(matches!(
+            builder.process(&[CallDelta(Value(ValueDelta::ObjectStart))]),
+            Err(RendererError::MalformedResponse { message }) if message == "invalid response delta at position 130",
+        ));
+    }
+
+    #[test]
+    fn test_message_builder_finish() {
+        let mut builder = MessageBuilder::new();
+        assert_eq!(builder.process(&[PartStart(ResponsePartKind::Text), Text("A".to_string())]), Ok(None));
+        let message = Message::text(Role::Assistant, "A").with_is_complete(false);
+        let end = End(ResponseEnd::Interrupted { tool_name: None });
+        assert_eq!(builder.clone().finish(&[end]), Ok(Some(message.clone())));
+
+        let deltas = [PartEnd, PartStart(ResponsePartKind::ToolCall)];
+        assert_eq!(builder.process(&deltas), Ok(None));
+        let end = End(ResponseEnd::Interrupted { tool_name: Some("part".to_string()) });
+        assert_eq!(builder.finish(&[end]), Ok(Some(message)));
+    }
+
+    #[test]
+    fn test_message_builder_finish_missing_end() {
+        assert!(matches!(
+            MessageBuilder::new().finish(&[PartStart(ResponsePartKind::Reasoning), PartEnd]),
+            Err(RendererError::MalformedResponse { message })
+                if message == "expected the end of the response at position 2",
+        ));
     }
 
     #[test]
@@ -1221,5 +2967,18 @@ mod tests {
         let mut scanner = MarkerScanner::default();
         scanner.push("é");
         scanner.skip(1);
+    }
+
+    #[test]
+    fn test_token_origins_decode() {
+        // The stream and the complete decoder must agree before assigning origins to the buffered text.
+        let tokenizer = tokenizer();
+        let mut origins = TokenOrigins::default();
+        origins.marker("[THINK]");
+        assert_eq!(origins.decode(&tokenizer, &tokens(&tokenizer, "A"), "B", false), Ok(()));
+        assert!(matches!(
+            origins.decode(&tokenizer, &[], "", true),
+            Err(RendererError::MalformedResponse { message }) if message == "inconsistent decoding at token position 1",
+        ));
     }
 }

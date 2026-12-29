@@ -11,20 +11,21 @@ mod allocations;
 
 use std::collections::BTreeMap;
 use std::env::args;
+use std::fmt::Debug;
+use std::hint::black_box;
 use std::ops::Range;
 use std::slice::from_ref;
 
-#[cfg(not(feature = "benchmark-allocations"))]
-use std::hint::black_box;
 #[cfg(not(feature = "benchmark-allocations"))]
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use ryft_sequences::{
-    AlignmentBuilder, Annotations, Bytes, ContentPart, Conversation, HuggingFaceTokenizer, Inkling2Renderer, JsonValue,
-    Message, Projection, RenderedConversation, Renderer, ResponseTokens, Role, SpecialTokenDecoding,
-    SpecialTokenEncoding, StreamingProcessor, Tokenizer, Tokens, Tool, ToolCall, ToolResult,
+    AlignmentBuilder, Annotations, ArgumentSource, Bytes, ContentPart, Conversation, Gemma4ResponseFormat,
+    HuggingFaceTokenizer, Inkling2Renderer, JsonValue, Message, MessageBuilder, Projection, RenderedConversation,
+    Renderer, ResponseDelta, ResponseTextParser, ResponseTokens, Role, SpecialTokenDecoding, SpecialTokenEncoding,
+    StreamingProcessor, Tokenizer, Tokens, Tool, ToolCall, ToolCallDelta, ToolResult, ValueDelta,
 };
 
 /// Special tokens that [`Inkling2Renderer`] needs.
@@ -209,15 +210,81 @@ fn conversations() -> Vec<(&'static str, Conversation)> {
     ]
 }
 
-/// Returns a named response with one long part and one with many short parts.
-fn responses() -> [(&'static str, String); 2] {
+/// Returns Inkling responses with one long part, many short parts and nested arguments with JSON escapes.
+fn responses() -> [(&'static str, String); 3] {
     let call = r#"{"name":"get_forecast","args":{"city":"Paris","days":[1,2,3]}}"#;
-    let call = format!("<|message_model|><|content_invoke_tool_json|>{call}<|end_message|>");
+    let nested = r#"{"name":"lookup","args":{"items":[{"city":"Z\u00fcrich","note":"a\n\uD83D\uDE00"},null]}}"#;
+    let calls = |payload| {
+        let block = format!("<|message_model|><|content_invoke_tool_json|>{payload}<|end_message|>");
+        format!("{}<|content_model_end_sampling|>", block.repeat(2_000))
+    };
     let text = MULTILINGUAL_TEXT.repeat(2_000);
     [
         ("text", format!("<|content_text|>{text}<|end_message|><|content_model_end_sampling|>")),
-        ("tool calls", format!("{}<|content_model_end_sampling|>", call.repeat(2_000))),
+        ("tool calls", calls(call)),
+        ("nested JSON", calls(nested)),
     ]
+}
+
+/// Consumes each result as it arrives. The last chunk completes the stop marker, so the flush returns the final
+/// deltas or the collected message. Keeping only that result separates parser memory from a consumer's history.
+fn stream_response<'a, Chunk: ?Sized + 'a, P: StreamingProcessor<Chunk>>(
+    mut parser: P,
+    mut chunks: impl DoubleEndedIterator<Item = &'a Chunk>,
+) -> P::Output
+where
+    P::Error: Debug,
+{
+    let last = chunks.next_back().unwrap();
+    for chunk in chunks {
+        black_box(parser.process(chunk).unwrap());
+    }
+    parser.finish(last).unwrap()
+}
+
+/// Measures a growing string in a single Gemma call. Four ASCII characters per chunk split both quote markers.
+fn measure_gemma() {
+    let parser = || ResponseTextParser::new(Gemma4ResponseFormat::default());
+    for size in [1, 4, 16, 64, 256, 1_024] {
+        let text = "x".repeat(size * 1_024);
+        let arguments = format!(r#"{{text:<|"|>{text}<|"|>}}"#);
+        let response = format!("<|tool_call>call:echo{arguments}<tool_call|><|tool_response>");
+        let inputs = response.as_bytes().chunks(4).map(|bytes| str::from_utf8(bytes).unwrap()).collect::<Vec<_>>();
+        let chunks = || inputs.iter().copied();
+        let name = format!("parse / Gemma / {size} KiB");
+
+        // The opening quote ends at a chunk boundary. Check that the parser releases the very next chunk.
+        let mut stream = parser();
+        for chunk in chunks().take_while(|&chunk| chunk != "xxxx") {
+            stream.process(chunk).unwrap();
+        }
+        assert_eq!(
+            stream.process("xxxx").unwrap(),
+            [ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringContent("xxxx".to_string())))],
+        );
+        let value = JsonValue::Object(vec![("text".to_string(), JsonValue::String(text))]);
+        let call = ToolCall::new("echo", value).unwrap();
+        let message = stream_response(parser().then(MessageBuilder::new()), chunks());
+        assert_eq!(message, Some(Message::new(Role::Assistant).with_tool_call(call)));
+
+        measure(&name, || (), |_| stream_response(parser(), chunks()));
+        if size == 64 {
+            let aligned = |_: &()| {
+                let mut origins = None;
+                let deltas = stream_response(parser().with_alignment(&mut origins), chunks());
+                (deltas, origins.unwrap())
+            };
+            let captured = |_: &()| {
+                let mut sources = Vec::new();
+                let deltas = stream_response(parser().with_argument_capture(&mut sources), chunks());
+                (deltas, sources)
+            };
+            assert_eq!(aligned(&()).1.source_extent(), response.len());
+            assert_eq!(captured(&()).1, [ArgumentSource::Native(arguments)]);
+            measure(&format!("{name} / aligned"), || (), aligned);
+            measure(&format!("{name} / captured"), || (), captured);
+        }
+    }
 }
 
 /// Returns the range of every single position in a sequence with `extent` positions.
@@ -268,14 +335,21 @@ fn main() {
         });
     }
 
+    let prompt = RenderedConversation::default();
     for (name, response) in responses() {
         let tokens = tokenizer().encode(&response, SpecialTokenEncoding::Parse).unwrap();
+        let collect = |renderer: &Inkling2Renderer<_>| {
+            let parser = renderer.response_parser(&prompt).unwrap();
+            stream_response(parser.then(MessageBuilder::new()), tokens.chunks(1)).unwrap()
+        };
+        assert_eq!(collect(&renderer()), renderer().parse(&tokens).unwrap());
         measure(&format!("parse / {name}"), renderer, |renderer| renderer.parse(&tokens).unwrap());
         measure(&format!("parse / {name} / streamed"), renderer, |renderer| {
-            let mut parser = renderer.response_parser(&RenderedConversation::default()).unwrap();
-            tokens.chunks(1).map(|token| parser.process(token).unwrap().len()).sum::<usize>()
+            stream_response(renderer.response_parser(&prompt).unwrap(), tokens.chunks(1))
         });
+        measure(&format!("parse / {name} / collected"), renderer, collect);
     }
+    measure_gemma();
 
     // Build an alignment with the index that its first lookup by source creates, and look up every position.
     let encoded = tokenizer().encode_with_alignment(&text, SpecialTokenEncoding::Literal).unwrap();

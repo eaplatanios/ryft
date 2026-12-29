@@ -5,17 +5,16 @@ use std::ops::Range;
 use std::slice::from_ref;
 
 use crate::renderers::conversations::{
-    ContentPart, Conversation, Message, MessagePart, ReasoningEffort, Role, Tool, ToolCall,
+    AnnotatedConversation, ContentPart, Conversation, Message, MessagePart, Messages, ReasoningEffort, Region,
+    RenderedConversation, RenderedConversationBuilder, Role, Tool,
 };
-use crate::renderers::json::{JsonError, JsonFormat, JsonValue, write_string};
+use crate::renderers::json::{JsonError, JsonFormat, JsonReader, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
-    ResponseBuilder, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, malformed, unexpected_marker,
+    ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta, ValueDelta,
+    malformed, push_json_argument, unexpected_marker,
 };
-use crate::renderers::{
-    AnnotatedConversation, Messages, Region, RenderedConversation, RenderedConversationBuilder, Renderer,
-    RendererError, content_output, special_token, unsupported,
-};
+use crate::renderers::{Renderer, RendererError, content_output, special_token, unsupported};
 use crate::{AlignedOutput, TokenId, Tokenizer, Tokens};
 
 use self::Mistral5ResponseState::{Arguments, Content, Reasoning, ToolName};
@@ -455,7 +454,9 @@ impl<T: Tokenizer> Renderer for Mistral5Renderer<T> {
 /// [`ResponseFormat`] of Mistral 5, which starts at the beginning of a response.
 ///
 /// A response has text and `[THINK]` reasoning `[/THINK]` in any order, followed by `[TOOL_CALLS]` name `[ARGS]`
-/// arguments for each tool call. The next `[TOOL_CALLS]` or the end of the response ends the arguments.
+/// and one JSON object per call. The parser emits argument names and values as it reads the object. The next
+/// `[TOOL_CALLS]` or the end of the response closes the call. A marker spelled inside a JSON string is literal text.
+/// An actual special token still controls the token parser.
 #[derive(Clone, Debug, Default)]
 pub struct Mistral5ResponseFormat {
     /// Part of the response that comes next.
@@ -464,7 +465,14 @@ pub struct Mistral5ResponseFormat {
 
 impl ResponseFormat for Mistral5ResponseFormat {
     #[inline]
-    fn markers(&self) -> &'static [&'static str] {
+    fn markers(&self) -> &[&str] {
+        // In a string the next quote can restore the outer grammar, even in the middle of the current chunk.
+        // The JSON reader decides whether the quote was escaped.
+        if let Arguments(arguments) = &self.state
+            && arguments.in_text_string()
+        {
+            return &["\""];
+        }
         &["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>"]
     }
 
@@ -472,63 +480,80 @@ impl ResponseFormat for Mistral5ResponseFormat {
         &mut self,
         piece: ResponsePiece<'_>,
         range: Range<usize>,
-        builder: &mut ResponseBuilder,
+        writer: &mut ResponseWriter,
     ) -> Result<(), RendererError> {
         match (&mut self.state, piece) {
             (_, Marker("</s>")) => {
-                self.finish(range.start, builder)?;
-                builder.end_response();
+                self.finish(range.start, writer)?;
+                writer.end_response();
             }
             (Content, Text(text)) => {
-                if builder.open_part().is_none() {
-                    builder.start_part(ResponsePartKind::Text, range.start);
+                if writer.open_part().is_none() {
+                    writer.start_part(ResponsePartKind::Text, range.start);
                 }
-                builder.push_text(text);
+                writer.push_text(text);
             }
             (Content, Marker("[THINK]")) => {
-                builder.end_part(range.start);
-                builder.start_part(ResponsePartKind::Reasoning, range.start);
+                writer.end_part(range.start);
+                writer.start_part(ResponsePartKind::Reasoning, range.start);
                 self.state = Reasoning;
             }
-            (Reasoning, Text(text)) => builder.push_text(text),
+            (Reasoning, Text(text)) => writer.push_text(text),
             (Reasoning, Marker("[/THINK]")) => {
-                builder.end_part(range.end);
+                writer.end_part(range.end);
                 self.state = Content;
             }
             (Content | Arguments(_), Marker("[TOOL_CALLS]")) => {
-                self.finish(range.start, builder)?;
-                builder.start_part(ResponsePartKind::ToolCall, range.start);
+                self.finish(range.start, writer)?;
+                writer.start_part(ResponsePartKind::ToolCall, range.start);
                 self.state = ToolName(String::new());
             }
-            (ToolName(name), Text(text)) => name.push_str(text),
-            (ToolName(name), Marker("[ARGS]")) => {
-                builder.push_tool_name(name.as_str());
-                self.state = Arguments(take(name));
+            (ToolName(name), Text(text)) => {
+                if !writer.is_partial_marker() {
+                    name.push_str(text);
+                }
             }
-            (Arguments(_), Text(text)) => builder.push_text(text),
+            (ToolName(name), Marker("[ARGS]")) => {
+                let bytes = writer.bytes();
+                let start = bytes.start.saturating_sub(name.len());
+                writer.push_tool_call(ToolCallDelta::Name(take(name)), start..bytes.start);
+                self.state = Arguments(Mistral5Arguments::new(bytes.end, writer.is_text_input()));
+            }
+            (Arguments(arguments), Text(text)) => arguments.push(text, writer),
+            (Arguments(arguments), Marker("\"")) if arguments.in_text_string() => {
+                arguments.push("\"", writer);
+            }
             (_, Marker(_)) => return Err(unexpected_marker(range.start)),
         }
         Ok(())
     }
 
-    fn finish(&mut self, position: usize, builder: &mut ResponseBuilder) -> Result<(), RendererError> {
-        let start = builder.part_start();
-        match &self.state {
-            Content => builder.end_part(position),
+    fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
+        let start = writer.part_start();
+        match &mut self.state {
+            Content => writer.end_part(position),
             Reasoning => {
                 return Err(malformed(format!("the reasoning at position {start} ends without `[/THINK]`")));
+            }
+            ToolName(name) if writer.is_interrupted() && !name.is_empty() => {
+                let end = writer.bytes().start;
+                let bytes = end.saturating_sub(name.len())..end;
+                writer.interrupt_tool_call(take(name), bytes);
             }
             ToolName(_) => {
                 return Err(malformed(format!("the tool call at position {start} ends without `[ARGS]`")));
             }
-            Arguments(name) => {
-                let arguments = JsonValue::parse(builder.text()).map_err(|error| {
+            Arguments(arguments) => {
+                arguments.finish().map_err(|error| {
                     malformed(format!("the arguments of the tool call at position {start} are not valid: {error}"))
                 })?;
-                let call = ToolCall::new(name, arguments).map_err(|_| {
-                    malformed(format!("the arguments of the tool call at position {start} must be a JSON object"))
-                })?;
-                builder.end_tool_call(call, position);
+                if !arguments.object {
+                    return Err(malformed(format!(
+                        "the arguments of the tool call at position {start} must be a JSON object"
+                    )));
+                }
+                writer.finish_arguments(true);
+                writer.end_part(position);
             }
         }
         Ok(())
@@ -603,8 +628,76 @@ enum Mistral5ResponseState {
     /// Function name of a tool call before `[ARGS]`, with the name so far.
     ToolName(String),
 
-    /// Arguments of a tool call, with the name of its function.
-    Arguments(String),
+    /// JSON argument object after `[ARGS]`.
+    Arguments(Mistral5Arguments),
+}
+
+/// Reads one argument object. The format reports malformed arguments only at the end of the call, so that a
+/// truncated stream can still return the preceding parts.
+#[derive(Clone, Debug)]
+struct Mistral5Arguments {
+    /// Byte position immediately after `[ARGS]`, before any leading whitespace.
+    start: usize,
+
+    /// Whether the input consists of text fragments without token identities.
+    text_input: bool,
+
+    /// Incremental reader or the first syntax error, awaiting the call boundary.
+    reader: Result<JsonReader, JsonError>,
+
+    /// Whether the root value is an object.
+    object: bool,
+
+    /// Open arrays and objects, including the outer argument object.
+    depth: usize,
+}
+
+impl Mistral5Arguments {
+    /// Starts a JSON document at byte position `start` in the decoded response.
+    fn new(start: usize, text_input: bool) -> Self {
+        Self { start, text_input, reader: Ok(JsonReader::new(false)), object: false, depth: 0 }
+    }
+
+    /// Returns whether marker spellings in the text belong to a quoted key or string.
+    fn in_text_string(&self) -> bool {
+        self.text_input && self.reader.as_ref().is_ok_and(JsonReader::in_string)
+    }
+
+    /// Streams members of the root object. Other root values must first pass JSON syntax validation before
+    /// the format rejects their shape.
+    fn push(&mut self, text: &str, writer: &mut ResponseWriter) {
+        let Ok(reader) = &mut self.reader else { return };
+        writer.capture_arguments(text);
+        let result = reader.push(text, |delta, bytes| {
+            if self.depth == 0 {
+                self.object = matches!(delta, ValueDelta::ObjectStart);
+            }
+
+            // Count the containers around this delta, excluding the one that it opens or closes.
+            let opening = matches!(delta, ValueDelta::ArrayStart | ValueDelta::ObjectStart);
+            if matches!(delta, ValueDelta::ArrayEnd | ValueDelta::ObjectEnd) {
+                self.depth -= 1;
+            }
+            if self.object && self.depth > 0 {
+                push_json_argument(writer, delta, self.start + bytes.start..self.start + bytes.end, self.depth);
+            }
+            if opening {
+                self.depth += 1;
+            }
+        });
+        if let Err(error) = result {
+            self.reader = Err(error);
+        }
+    }
+
+    /// Checks for unfinished syntax. Only a number at the root can still produce a delta at the end of valid
+    /// input, and that cannot be an argument object.
+    fn finish(&mut self) -> Result<(), JsonError> {
+        match &mut self.reader {
+            Ok(reader) => reader.finish(|_, _| {}),
+            Err(error) => Err(error.clone()),
+        }
+    }
 }
 
 /// Formats the declaration of `tool` in the order of the V15 tool schema, preserving the key order in the parameter
@@ -630,15 +723,15 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    use crate::renderers::Turn;
-    use crate::renderers::conversations::{ToolNamespace, ToolResult};
-    use crate::renderers::responses::ResponseEvent;
+    use crate::renderers::conversations::{ToolCall, ToolNamespace, ToolResult, Turn};
+    use crate::renderers::json::JsonValue;
+    use crate::renderers::responses::{ResponseDelta, ResponseEnd, ResponseTextParser};
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
         assert_response_regions, assert_resumed, assert_sampled_response, assert_streamed, object, rendered,
         supervised_tokens, tokens,
     };
-    use crate::{HuggingFaceTokenizer, TekkenTokenizer, TokenizerError};
+    use crate::{HuggingFaceTokenizer, Projection, StreamingProcessor, TekkenTokenizer, TokenizerError};
 
     use super::*;
 
@@ -1554,8 +1647,127 @@ mod tests {
             [TOOL_CALLS]q[ARGS]{\"é\": \"q\"}</s>",
             &message,
             &[
-                ResponseEvent::ToolName { name: "q".to_string() },
-                ResponseEvent::Delta { kind: ResponsePartKind::ToolCall, text: "{\"é\": \"q\"}".to_string() },
+                ToolCallDelta::Name("q".to_string()),
+                ToolCallDelta::Argument("é".to_string()),
+                ToolCallDelta::Value(ValueDelta::StringStart),
+                ToolCallDelta::Value(ValueDelta::StringContent("q".to_string())),
+                ToolCallDelta::Value(ValueDelta::StringEnd),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_mistral_5_response_format_process() {
+        let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let start = ResponseDelta::PartStart(ResponsePartKind::ToolCall);
+        assert_eq!(parser.process("[TOOL_CALLS]look").unwrap(), [start]);
+        assert_eq!(
+            parser.process(r#"up[ARGS] {"k":[-1.20e"#).unwrap(),
+            [
+                ResponseDelta::ToolCall(ToolCallDelta::Name("lookup".to_string())),
+                ResponseDelta::ToolCall(ToolCallDelta::Argument("k".to_string())),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::ArrayStart)),
+            ],
+        );
+        assert!(parser.process("3").unwrap().is_empty());
+        assert_eq!(
+            parser.process(r#","A"#).unwrap(),
+            [
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::Number("-1.20e3".to_string()))),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringStart)),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringContent("A".to_string()))),
+            ],
+        );
+        assert_eq!(
+            parser.process(r#""]}"#).unwrap(),
+            [
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringEnd)),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::ArrayEnd)),
+            ],
+        );
+
+        // Even when the object has closed, the call can still be followed by invalid input.
+        assert_eq!(
+            parser.finish("").unwrap(),
+            [ResponseDelta::PartEnd, ResponseDelta::End(ResponseEnd::Interrupted { tool_name: None })],
+        );
+    }
+
+    #[test]
+    fn test_mistral_5_response_format_process_quoted_markers() {
+        let response = r#"[TOOL_CALLS]f[ARGS]{"note":"[ARGS]\"</s>"}</s>"#;
+        let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let (prefix, rest) = response.split_at(response.find("</s>").unwrap() + 3);
+        let deltas = parser.process(prefix).unwrap();
+        assert_eq!(
+            deltas.last(),
+            Some(&ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringContent("</s".to_string())))),
+        );
+        assert_eq!(
+            parser.finish(rest).unwrap(),
+            [
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringContent(">".to_string()))),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringEnd)),
+                ResponseDelta::PartEnd,
+                ResponseDelta::End(ResponseEnd::Stop),
+            ],
+        );
+
+        let renderer = renderer();
+        let response = tokens(renderer.tokenizer(), response);
+        assert!(matches!(
+            renderer.parse(&response),
+            Err(RendererError::MalformedResponse { message }) if message == "unexpected control token at position 12",
+        ));
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_mistral_5_response_format_process_escaped_origins() {
+        let response = r#"[TOOL_CALLS]f[ARGS]{"k":"\u0041\uD834\uDD1E!"}</s>"#;
+        for split in 0..=response.len() {
+            let mut origins = None;
+            let mut content = None;
+            let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+            let mut stream = parser.with_content_alignment(&mut origins, &mut content);
+            let mut deltas = stream.process(&response[..split]).unwrap();
+            deltas.extend(stream.finish(&response[split..]).unwrap());
+            assert_eq!(
+                deltas[4..6],
+                [
+                    ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringContent("A".to_string()))),
+                    ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::StringContent("𝄞".to_string()))),
+                ],
+            );
+
+            let origins = origins.unwrap();
+            assert_eq!(origins.sources(&[1..2]), Ok(vec![12..13]));
+            assert_eq!(origins.sources(&[2..3]), Ok(vec![20..23]));
+            assert_eq!(origins.sources(&[4..5]), Ok(vec![25..31]));
+            assert_eq!(origins.sources(&[5..6]), Ok(vec![31..43]));
+            assert_eq!(origins.targets(&[25..30], Projection::Contained), Ok(vec![]));
+            assert_eq!(origins.targets(&[25..30], Projection::Overlapping), Ok(vec![4..5]));
+            assert_eq!(origins.has_generated_part(4), Ok(false));
+            assert_eq!(origins.target_boundaries(25), Ok(vec![4]));
+            assert_eq!(origins.target_boundaries(26), Ok(vec![]));
+            assert_eq!(origins.source_boundaries(5), Ok(vec![31]));
+
+            // The four bytes of a supplementary character share the complete pair of surrogate escapes.
+            let content = content.unwrap();
+            assert_eq!(content.sources(&[2..3]), Ok(vec![31..43]));
+            assert_eq!(content.source_boundaries(2), Ok(vec![]));
+            assert_eq!(content.target_boundaries(37), Ok(vec![]));
+        }
+    }
+
+    #[test]
+    fn test_mistral_5_response_format_finish() {
+        let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        assert_eq!(
+            parser.finish("[TOOL_CALLS]look[AR").unwrap(),
+            [
+                ResponseDelta::PartStart(ResponsePartKind::ToolCall),
+                ResponseDelta::End(ResponseEnd::Interrupted { tool_name: Some("look".to_string()) }),
             ],
         );
     }

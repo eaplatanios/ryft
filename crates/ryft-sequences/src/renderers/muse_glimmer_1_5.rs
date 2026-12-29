@@ -5,25 +5,28 @@ use std::borrow::Cow;
 use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::mem::take;
 use std::ops::Range;
 use std::slice::from_ref;
 
 use crate::renderers::conversations::{
-    ContentPart, Conversation, Message, MessagePart, ReasoningEffort, Role, Tool, ToolCall, ToolDeclaration,
-    ToolNamespace, ToolResult,
+    AnnotatedConversation, ContentPart, Conversation, MediaKind, Message, MessagePart, Messages, ReasoningEffort,
+    Region, RenderedConversation, RenderedConversationBuilder, Role, Tool, ToolCall, ToolDeclaration, ToolNamespace,
+    ToolResult,
 };
 use crate::renderers::json::{JsonFormat, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
-    ResponseBuilder, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, malformed, unexpected_marker,
+    MarkerScanner, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta,
+    ValueDelta, malformed, unexpected_marker,
 };
-use crate::renderers::{
-    AnnotatedConversation, MediaKind, Messages, Region, RenderedConversation, RenderedConversationBuilder, Renderer,
-    RendererError, content_output, special_token, unsupported,
-};
+use crate::renderers::{Renderer, RendererError, content_output, special_token, unsupported};
 use crate::{AlignedOutput, TokenId, Tokenizer, Tokens};
 
-use self::MuseGlimmer1_5ResponseState::{Body, End, Header, Start};
+use self::InvocationState::{
+    AfterKey, AfterName, Closing, Complete, Invalid, Invoke, Key, Name, Opening, Parameter, Value,
+};
+use self::MuseGlimmer1_5ResponseState::{Body, Call, End, Header, Start};
 
 // TODO(eaplatanios): Review this module.
 
@@ -851,7 +854,10 @@ impl<T: Tokenizer> Renderer for MuseGlimmer1_5Renderer<T> {
 ///
 /// Each part of a response is a block `<|start|>assistant to={recipient}<|message|>{body}<|eom|>`, where the first
 /// block can lack the `<|start|>assistant` from the prompt and the last one can end with `<|eot|>`. The recipient
-/// determines the kind of the part.
+/// determines the kind of the part. Each parameter produces a [`ValueDelta::Literal`] at its closing tag. The
+/// [`MessageBuilder`](crate::MessageBuilder) parses it as JSON if possible and otherwise keeps the exact text. The
+/// invocation determines the function name, which can differ from the recipient. The parser publishes that name after
+/// the arguments, once it has validated the entire block.
 #[derive(Clone, Debug, Default)]
 pub struct MuseGlimmer1_5ResponseFormat {
     /// Part of the block that comes next.
@@ -860,24 +866,26 @@ pub struct MuseGlimmer1_5ResponseFormat {
 
 impl MuseGlimmer1_5ResponseFormat {
     /// Ends the open block, if any, at the marker in `range`, which is empty if the block has no end marker.
-    fn end_block(&self, range: Range<usize>, builder: &mut ResponseBuilder) -> Result<(), RendererError> {
-        if let Header { start, .. } = &self.state {
-            return Err(malformed(format!("the block at position {start} ends before `<|message|>`")));
-        }
-
-        match builder.open_part() {
+    fn end_block(&mut self, range: Range<usize>, writer: &mut ResponseWriter) -> Result<(), RendererError> {
+        match &mut self.state {
+            Start | End => {}
+            Header { start, .. } => {
+                return Err(malformed(format!("the block at position {start} ends before `<|message|>`")));
+            }
             // The region of content excludes the end marker, like the region of a rendered content part.
-            Some(ResponsePartKind::Text) => builder.end_part(range.start),
-            None | Some(ResponsePartKind::Commentary | ResponsePartKind::Reasoning) => builder.end_part(range.end),
-            Some(ResponsePartKind::ToolCall) => {
-                let call = parse_tool_call(builder.text()).ok_or_else(|| {
-                    malformed(format!(
+            Body if writer.open_part() == Some(ResponsePartKind::Text) => writer.end_part(range.start),
+            Body => writer.end_part(range.end),
+            Call(invocation) => {
+                if invocation.state != Complete {
+                    return Err(malformed(format!(
                         "the tool call block at position {} is not valid `<atem:function_calls>` markup",
-                        builder.part_start(),
-                    ))
-                })?;
-                builder.push_tool_name(call.name());
-                builder.end_tool_call(call, range.end);
+                        writer.part_start(),
+                    )));
+                }
+                let (name, bytes) = invocation.name.take().unwrap();
+                writer.push_tool_call(ToolCallDelta::Name(name), bytes);
+                writer.finish_arguments(false);
+                writer.end_part(range.end);
             }
         }
         Ok(())
@@ -886,7 +894,7 @@ impl MuseGlimmer1_5ResponseFormat {
 
 impl ResponseFormat for MuseGlimmer1_5ResponseFormat {
     #[inline]
-    fn markers(&self) -> &'static [&'static str] {
+    fn markers(&self) -> &[&str] {
         &["<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"]
     }
 
@@ -894,23 +902,23 @@ impl ResponseFormat for MuseGlimmer1_5ResponseFormat {
         &mut self,
         piece: ResponsePiece<'_>,
         range: Range<usize>,
-        builder: &mut ResponseBuilder,
+        writer: &mut ResponseWriter,
     ) -> Result<(), RendererError> {
         match (&mut self.state, piece) {
             (_, Marker("<|eot|>")) => {
-                self.end_block(range, builder)?;
-                builder.end_response();
+                self.end_block(range, writer)?;
+                writer.end_response();
             }
             (_, Marker("<|end_of_text|>")) => {
-                self.finish(range.start, builder)?;
-                builder.end_response();
+                self.finish(range.start, writer)?;
+                writer.end_response();
             }
             (Start | End, Marker("<|start|>")) => {
                 self.state = Header { start: range.start, prefix: "assistant to=", text: String::new() };
             }
             (Start, Text(_)) => {
                 self.state = Header { start: range.start, prefix: " to=", text: String::new() };
-                return self.process(piece, range, builder);
+                return self.process(piece, range, writer);
             }
             (Header { start, prefix, text }, Text(next)) => {
                 text.push_str(next);
@@ -927,12 +935,13 @@ impl ResponseFormat for MuseGlimmer1_5ResponseFormat {
                     Some(_) => (ResponsePartKind::ToolCall, *start),
                     None => return Err(unexpected_header(prefix, *start)),
                 };
-                builder.start_part(kind, start);
-                self.state = Body;
+                writer.start_part(kind, start);
+                self.state = if kind == ResponsePartKind::ToolCall { Call(Invocation::default()) } else { Body };
             }
-            (Body, Text(text)) => builder.push_text(text),
-            (Body, Marker("<|eom|>")) => {
-                self.end_block(range, builder)?;
+            (Body, Text(text)) => writer.push_text(text),
+            (Call(invocation), Text(text)) => invocation.process(text, writer),
+            (Body | Call(_), Marker("<|eom|>")) => {
+                self.end_block(range, writer)?;
                 self.state = End;
             }
             (End, Text(_)) => return Err(malformed(format!("expected `<|start|>` at position {}", range.start))),
@@ -941,9 +950,24 @@ impl ResponseFormat for MuseGlimmer1_5ResponseFormat {
         Ok(())
     }
 
-    #[inline]
-    fn finish(&mut self, position: usize, builder: &mut ResponseBuilder) -> Result<(), RendererError> {
-        self.end_block(position..position, builder)
+    fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
+        if writer.is_interrupted()
+            && let Call(invocation) = &mut self.state
+            && !matches!(invocation.state, Complete | Invalid)
+        {
+            if let Some((name, bytes)) = invocation.name.take() {
+                writer.interrupt_tool_call(name, bytes);
+                return Ok(());
+            }
+            if invocation.state == Name && !invocation.field.is_empty() {
+                let end = writer.bytes().start;
+                let bytes = end - invocation.field.len()..end;
+                writer.interrupt_tool_call(unescape_attribute(take(&mut invocation.field)), bytes);
+                return Ok(());
+            }
+        }
+
+        self.end_block(position..position, writer)
     }
 }
 
@@ -997,11 +1021,113 @@ enum MuseGlimmer1_5ResponseState {
         text: String,
     },
 
-    /// Body of a block.
+    /// Body of a text, reasoning or commentary block.
     Body,
+
+    /// Tool call in the body of an invocation block.
+    Call(Invocation),
 
     /// After the `<|eom|>` of a block.
     End,
+}
+
+/// One `<atem:function_calls>` block. Its tags are ordinary text even on the token path.
+#[derive(Clone, Debug, Default)]
+struct Invocation {
+    /// Next element of the markup.
+    state: InvocationState,
+
+    /// Scanner for tags and quotes that can span several decoded pieces.
+    scanner: MarkerScanner,
+
+    /// Attribute or parameter value before its closing delimiter.
+    field: String,
+
+    /// Function name and the bytes that spell it, held until the block closes.
+    name: Option<(String, Range<usize>)>,
+
+    /// Decoded names of the parameters already seen in this call.
+    keys: HashSet<String>,
+}
+
+impl Invocation {
+    /// Emits parameter names at their closing quotes and values at their closing tags. Even valid JSON can become plain
+    /// text if more characters follow. The caller checks the markup when the model ends the block.
+    fn process(&mut self, text: &str, writer: &mut ResponseWriter) {
+        writer.capture_arguments(text);
+        if self.state == Invalid || (self.state == Name && writer.is_partial_marker()) {
+            return;
+        }
+
+        self.scanner.push(text);
+        loop {
+            let markers: &[&str] = match self.state {
+                Opening => &["<atem:function_calls>"],
+                Invoke => &["<atem:invoke name=\""],
+                Name | Key => &["\""],
+                AfterName | AfterKey => &[">"],
+                Parameter => &["<atem:parameter name=\"", "</atem:invoke>"],
+                Value => &["</atem:parameter>"],
+                Closing => &["</atem:function_calls>"],
+                Complete => &[],
+                Invalid => return,
+            };
+
+            // A tag can start in an earlier piece. Count back from the end of the current one.
+            let position = writer.bytes().end - self.scanner.rest().len();
+            let Some(piece) = self.scanner.next(markers) else { return };
+            self.state = match (self.state, piece) {
+                (Opening | Invoke | Parameter | Closing | Complete, Text(text)) if text.trim().is_empty() => self.state,
+                (Opening, Marker(_)) => Invoke,
+                (Invoke, Marker(_)) => Name,
+                (Name | Key | Value, Text(text)) => {
+                    self.field.push_str(text);
+                    self.state
+                }
+                (Name | Key, Marker(_)) => {
+                    let bytes = position - self.field.len()..position;
+                    let name = unescape_attribute(take(&mut self.field));
+                    if self.state == Name && validate_tool_name(&name).is_ok() {
+                        self.name = Some((name, bytes));
+                        AfterName
+                    } else if self.state == Key && self.keys.insert(name.clone()) {
+                        writer.push_tool_call(ToolCallDelta::Argument(name), bytes);
+                        AfterKey
+                    } else {
+                        Invalid
+                    }
+                }
+                (AfterName, Marker(_)) => Parameter,
+                (Parameter, Marker("</atem:invoke>")) => Closing,
+                (Parameter, Marker(_)) => Key,
+                (AfterKey, Marker(_)) => Value,
+                (Value, Marker(_)) => {
+                    let bytes = position - self.field.len()..position;
+                    writer.push_tool_call(ToolCallDelta::Value(ValueDelta::Literal(take(&mut self.field))), bytes);
+                    Parameter
+                }
+                (Closing, Marker(_)) => Complete,
+                _ => Invalid,
+            };
+        }
+    }
+}
+
+/// Delimiter or field expected next in one Muse invocation.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum InvocationState {
+    #[default]
+    Opening,
+    Invoke,
+    Name,
+    AfterName,
+    Parameter,
+    Key,
+    AfterKey,
+    Value,
+    Closing,
+    Complete,
+    Invalid,
 }
 
 /// Returns the error for the block at `position`, whose header does not start with `prefix`.
@@ -1229,38 +1355,10 @@ fn escape_attribute(text: &str) -> Cow<'_, str> {
     )
 }
 
-/// Parses one `<atem:function_calls>` block, returning [`None`] for malformed markup or ambiguous arguments. Values
-/// that are valid JSON become the corresponding values and other values become strings.
-fn parse_tool_call(markup: &str) -> Option<ToolCall> {
-    let invocation = markup.trim().strip_prefix("<atem:function_calls>")?.strip_suffix("</atem:function_calls>")?;
-    let (name, parameters) = invocation
-        .trim()
-        .strip_prefix("<atem:invoke name=\"")?
-        .strip_suffix("</atem:invoke>")?
-        .split_once('"')?;
-    let name = unescape_attribute(name);
-    validate_tool_name(&name).ok()?;
-
-    let mut arguments = Vec::new();
-    let mut parameters = parameters.strip_prefix('>')?.trim_start();
-    while let Some(parameter) = parameters.strip_prefix("<atem:parameter name=\"") {
-        let (key, rest) = parameter.split_once('"')?;
-        let (value, rest) = rest.strip_prefix('>')?.split_once("</atem:parameter>")?;
-        let value = JsonValue::parse(value).unwrap_or_else(|_| JsonValue::String(value.to_string()));
-        arguments.push((unescape_attribute(key), value));
-        parameters = rest.trim_start();
-    }
-    if !parameters.is_empty() {
-        return None;
-    }
-
-    ToolCall::new(name, JsonValue::Object(arguments)).ok()
-}
-
 /// Reverts the XML entities of [`escape_attribute`] in `text`.
-fn unescape_attribute(text: &str) -> String {
+fn unescape_attribute(text: String) -> String {
     if !text.contains('&') {
-        return text.to_string();
+        return text;
     }
 
     text.replace("&lt;", "<")
@@ -1279,10 +1377,9 @@ mod tests {
     use pretty_assertions::assert_eq;
     use sha2::{Digest, Sha256};
 
-    use crate::renderers::Turn;
-    use crate::renderers::conversations::ResponseTokens;
+    use crate::renderers::conversations::{ResponseTokens, Turn};
     use crate::renderers::json::JsonError;
-    use crate::renderers::responses::{ResponseEvent, ResponseTextParser};
+    use crate::renderers::responses::{ArgumentSource, ResponseDelta, ResponseEnd, ResponseTextParser};
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
         assert_response_regions, assert_resumed, assert_sampled_response, assert_streamed, object, rendered,
@@ -2786,8 +2883,9 @@ mod tests {
             ),
             &message,
             &[
-                ResponseEvent::Delta { kind: ResponsePartKind::ToolCall, text: markup.to_string() },
-                ResponseEvent::ToolName { name: "q".to_string() },
+                ToolCallDelta::Argument("é".to_string()),
+                ToolCallDelta::Value(ValueDelta::Literal("q".to_string())),
+                ToolCallDelta::Name("q".to_string()),
             ],
         );
 
@@ -2799,5 +2897,76 @@ mod tests {
             Err(RendererError::MalformedResponse { message })
                 if message == "expected the header ` to={recipient}` in the block at position 0",
         ));
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_muse_glimmer_1_5_response_format_invocation() {
+        let mut origins = None;
+        let mut parser = ResponseTextParser::new(MuseGlimmer1_5ResponseFormat::default()).with_alignment(&mut origins);
+        assert_eq!(
+            parser.process(" to=tool<|message|>\n<atem:function_calls> <atem:invoke name=\"a&amp").unwrap(),
+            [ResponseDelta::PartStart(ResponsePartKind::ToolCall)],
+        );
+        assert!(parser.process(";b.f\"><atem:parameter name=\"k&qu").unwrap().is_empty());
+
+        // The prefix `12` can still be a number. Even after the space it can be followed by a unit.
+        assert_eq!(
+            parser.process("ot;\">12 ").unwrap(),
+            [ResponseDelta::ToolCall(ToolCallDelta::Argument("k\"".to_string()))],
+        );
+        assert!(parser.process("kg</atem:param").unwrap().is_empty());
+        assert_eq!(
+            parser.process("eter>").unwrap(),
+            [ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::Literal("12 kg".to_string())))],
+        );
+        assert!(parser.process("</atem:invoke>\n</atem:function_calls> ").unwrap().is_empty());
+        assert_eq!(
+            parser.finish("<|eot|>").unwrap(),
+            [
+                ResponseDelta::ToolCall(ToolCallDelta::Name("a&b.f".to_string())),
+                ResponseDelta::PartEnd,
+                ResponseDelta::End(ResponseEnd::Stop),
+            ],
+        );
+
+        let origins = origins.unwrap();
+        assert_eq!(origins.sources(&[1..2]), Ok(vec![94..101]));
+        assert_eq!(origins.sources(&[2..3]), Ok(vec![103..108]));
+        assert_eq!(origins.sources(&[3..4]), Ok(vec![61..70]));
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_response_format_argument_capture() {
+        let first = "\n<atem:function_calls><atem:invoke name=\"a&amp;b\"><atem:parameter name=\"x\">";
+        let last = " { \"y\": 1e1 } </atem:parameter></atem:invoke></atem:function_calls>\n";
+        let mut sources = Vec::new();
+        let mut parser =
+            ResponseTextParser::new(MuseGlimmer1_5ResponseFormat::default()).with_argument_capture(&mut sources);
+        parser.process(" to=tool<|message|>").unwrap();
+        parser.process(first).unwrap();
+        parser.process(last).unwrap();
+        parser.finish("<|eot|>").unwrap();
+        assert_eq!(sources, [ArgumentSource::Native([first, last].concat())]);
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_response_format_interrupted_name() {
+        let parser = ResponseTextParser::new(MuseGlimmer1_5ResponseFormat::default());
+        assert_eq!(
+            parser.finish(" to=tool<|message|><atem:function_calls><atem:invoke name=\"a&amp;b.f<|eo").unwrap(),
+            [
+                ResponseDelta::PartStart(ResponsePartKind::ToolCall),
+                ResponseDelta::End(ResponseEnd::Interrupted { tool_name: Some("a&b.f".to_string()) }),
+            ],
+        );
+
+        // A complete attribute still belongs to an unfinished invocation.
+        let mut parser = ResponseTextParser::new(MuseGlimmer1_5ResponseFormat::default());
+        parser.process(" to=tool<|message|><atem:function_calls><atem:invoke name=\"a&amp;b.f\">").unwrap();
+        assert_eq!(
+            parser.finish("<atem:parameter").unwrap(),
+            [ResponseDelta::End(ResponseEnd::Interrupted { tool_name: Some("a&b.f".to_string()) })],
+        );
     }
 }

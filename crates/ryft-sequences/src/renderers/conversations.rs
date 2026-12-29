@@ -1623,7 +1623,7 @@ pub(super) struct EncodedFragment {
     /// Tokens of the text.
     tokens: Vec<TokenId>,
 
-    /// Relation between the messages and the tokens, or [`None`] if the text is empty or the builder does not record.
+    /// Relation between messages and tokens, or [`None`] for empty text or a rendering without an alignment.
     alignment: Option<Alignment<Messages, Tokens>>,
 }
 
@@ -1650,7 +1650,7 @@ pub(super) struct RenderedConversationBuilder<'o, T> {
     capacity: usize,
 
     /// Origins and labels of the tokens, or [`None`] if the caller only needs the conversation.
-    recording: Option<ConversationRecording>,
+    alignment: Option<ConversationAlignmentBuilder>,
 }
 
 impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
@@ -1662,25 +1662,14 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
             fragment: String::new(),
             supervised: false,
             capacity,
-            recording: None,
+            alignment: None,
         }
     }
 
-    /// Starts a new rendering of `conversation` like [`Self::new`] that also records the origins and labels of its
-    /// tokens. Finish it with [`Self::finish_with_alignment`].
+    /// Starts rendering `conversation` with token origins and labels. Finish it with [`Self::finish_with_alignment`].
     pub(super) fn with_alignment(tokenizer: &'o T, capacity: usize, conversation: &Conversation) -> Self {
-        let recording = ConversationRecording {
-            message_count: conversation.messages().len(),
-            origins: AlignmentBuilder::new(),
-            fragment_origins: AlignmentBuilder::new(),
-            turns: Vec::new(),
-            turn_spans: Vec::new(),
-            open_turn: None,
-            regions: Vec::new(),
-            closed_regions: Vec::new(),
-            open_region: None,
-        };
-        Self { recording: Some(recording), ..Self::new(tokenizer, capacity) }
+        let alignment = ConversationAlignmentBuilder::new(conversation);
+        Self { alignment: Some(alignment), ..Self::new(tokenizer, capacity) }
     }
 
     /// Sets whether the text and the tokens appended next are supervised. A change first ends the open fragment, whose
@@ -1695,55 +1684,46 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
 
     /// Starts a turn at the next token and ends the previous one, if it is still open.
     pub(super) fn begin_turn(&mut self) {
-        self.end_turn();
-        if let Some(recording) = &mut self.recording {
-            recording.turns.push(Vec::new());
-            recording.open_turn = Some(self.output.tokens.len());
+        debug_assert!(self.fragment.is_empty(), "a turn cannot start or end inside a fragment");
+        if let Some(alignment) = &mut self.alignment {
+            alignment.begin_turn(self.output.tokens.len());
         }
     }
 
     /// Continues the last turn at the next token if it ended.
     pub(super) fn resume_turn(&mut self) {
-        if let Some(recording) = &mut self.recording {
-            recording.open_turn.get_or_insert(self.output.tokens.len());
+        if let Some(alignment) = &mut self.alignment {
+            alignment.resume_turn(self.output.tokens.len());
         }
     }
 
     /// Adds the message at index `message` to the last turn.
     pub(super) fn add_message(&mut self, message: usize) {
-        if let Some(turn) = self.recording.as_mut().and_then(|recording| recording.turns.last_mut()) {
-            turn.push(message);
+        if let Some(alignment) = &mut self.alignment {
+            alignment.add_message(message);
         }
     }
 
     /// Ends the open turn after the last token.
     pub(super) fn end_turn(&mut self) {
         debug_assert!(self.fragment.is_empty(), "a turn cannot start or end inside a fragment");
-        if let Some(recording) = &mut self.recording
-            && let Some(start) = recording.open_turn.take()
-        {
-            recording.turn_spans.push((start..self.output.tokens.len(), recording.turns.len() - 1));
+        if let Some(alignment) = &mut self.alignment {
+            alignment.end_turn(self.output.tokens.len());
         }
     }
 
     /// Starts `region` at the current position, which can be inside the open fragment. The previous region must have
     /// ended.
     pub(super) fn begin_region(&mut self, region: Region) {
-        if let Some(recording) = &mut self.recording {
-            debug_assert!(recording.open_region.is_none(), "a region cannot start inside another one");
-            recording.open_region = Some((self.output.tokens.len() + self.fragment.len(), region));
+        if let Some(alignment) = &mut self.alignment {
+            alignment.begin_region(region, self.output.tokens.len(), self.fragment.len());
         }
     }
 
     /// Ends the open region at the current position, which can be inside the open fragment.
     pub(super) fn end_region(&mut self) {
-        if let Some(recording) = &mut self.recording
-            && let Some((start, region)) = recording.open_region.take()
-        {
-            let end = self.output.tokens.len() + self.fragment.len();
-            if start < end {
-                recording.closed_regions.push((start..end, region));
-            }
+        if let Some(alignment) = &mut self.alignment {
+            alignment.end_region(self.output.tokens.len(), self.fragment.len());
         }
     }
 
@@ -1752,13 +1732,13 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
     pub(super) fn push_text(&mut self, text: &str, message: Option<usize>) {
         let start = self.fragment.len();
         self.fragment.push_str(text);
-        if let Some(recording) = &mut self.recording
+        if let Some(alignment) = &mut self.alignment
             && !text.is_empty()
         {
             let bytes = start..self.fragment.len();
             match message {
-                Some(message) => recording.fragment_origins.add_shared(message..message + 1, bytes),
-                None => recording.fragment_origins.add_generated(bytes),
+                Some(message) => alignment.fragment_origins.add_shared(message..message + 1, bytes),
+                None => alignment.fragment_origins.add_generated(bytes),
             }
         }
     }
@@ -1781,8 +1761,8 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
         if self.fragment.is_empty() {
             return Ok(EncodedFragment::default());
         }
-        let fragment = match &mut self.recording {
-            Some(recording) => recording.encode_fragment(self.tokenizer, &self.fragment, self.output.tokens.len()),
+        let fragment = match &mut self.alignment {
+            Some(alignment) => alignment.encode_fragment(self.tokenizer, &self.fragment, self.output.tokens.len()),
             None => self
                 .tokenizer
                 .encode(&self.fragment, SpecialTokenEncoding::Literal)
@@ -1797,10 +1777,10 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
     pub(super) fn push_fragment(&mut self, fragment: &EncodedFragment) -> Result<(), RendererError> {
         let start = self.output.tokens.len();
         self.append_tokens(&fragment.tokens)?;
-        if let Some(recording) = &mut self.recording
-            && let Some(alignment) = &fragment.alignment
+        if let Some(alignment) = &mut self.alignment
+            && let Some(fragment_alignment) = &fragment.alignment
         {
-            recording.origins.add_alignment(alignment, 0, start);
+            alignment.origins.add_alignment(fragment_alignment, 0, start);
         }
         Ok(())
     }
@@ -1810,8 +1790,8 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
         self.end_fragment()?;
         let start = self.output.tokens.len();
         self.append_tokens(tokens)?;
-        if let Some(recording) = &mut self.recording {
-            recording.origins.add_generated(start..self.output.tokens.len());
+        if let Some(alignment) = &mut self.alignment {
+            alignment.origins.add_generated(start..self.output.tokens.len());
         }
         Ok(())
     }
@@ -1878,8 +1858,8 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
             let position = self.output.tokens.len();
             self.output.tokens.push(if row + 1 == rows { terminator } else { separator });
             self.output.supervision.push(false);
-            if let Some(recording) = &mut self.recording {
-                recording.origins.add_generated(position..position + 1);
+            if let Some(alignment) = &mut self.alignment {
+                alignment.origins.add_generated(position..position + 1);
             }
         }
 
@@ -1894,8 +1874,8 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
         let end = start + count;
         self.output.tokens.resize(end, placeholder);
         self.output.supervision.resize(end, false);
-        if let Some(recording) = &mut self.recording {
-            recording.origins.add_shared(message..message + 1, start..end);
+        if let Some(alignment) = &mut self.alignment {
+            alignment.origins.add_shared(message..message + 1, start..end);
         }
         start..end
     }
@@ -1969,24 +1949,8 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
         let end = self.output.tokens.len();
         self.output.sampled_spans.push(sample_start..end);
 
-        if let Some(recording) = &mut self.recording {
-            // A template can reopen the assistant block between an authored call and the sample. Retain these
-            // generated tokens as context without attributing them to the model.
-            let mut position = start;
-            let supervision = &self.output.supervision[start..sample_start];
-            for run in supervision.chunk_by(|left, right| left == right) {
-                let range = position..position + run.len();
-                if run[0] {
-                    recording.origins.add_shared(index..index + 1, range);
-                } else {
-                    recording.origins.add_generated(range.clone());
-                    recording.closed_regions.push((range, Region::GenerationPrefix));
-                }
-
-                position += run.len();
-            }
-
-            recording.origins.add_shared(index..index + 1, position..end);
+        if let Some(alignment) = &mut self.alignment {
+            alignment.add_response_tokens(index, start..end, &self.output.supervision[start..sample_start]);
         }
 
         Ok(stop_token)
@@ -1998,22 +1962,14 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
         Ok(self.output)
     }
 
-    /// Returns the completed conversation with everything that [`Self::with_alignment`] recorded.
+    /// Returns the completed conversation with the alignment and annotations requested by [`Self::with_alignment`].
     pub(super) fn finish_with_alignment(
         mut self,
     ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
         self.end_fragment()?;
         self.end_turn();
-        let recording = self.recording.expect("the builder should have been created with an alignment");
-        let extent = self.output.tokens.len();
-        let alignment = recording.origins.build(recording.message_count, extent)?;
-        let spans = recording.turn_spans.into_iter().filter(|(span, _)| !span.is_empty());
-        let turns = spans.map(|(span, index)| (span, Turn::new(index, recording.turns[index].clone())));
-        let turns = Annotations::new(extent, turns).unwrap();
-        let regions = recording.regions.into_iter().chain(recording.closed_regions);
-        let regions = Annotations::new(extent, regions).unwrap();
-        let conversation = AnnotatedConversation::new(self.output, turns, regions)?;
-        Ok(AlignedOutput::new(recording.message_count, extent, conversation, alignment)?)
+        let alignment = self.alignment.expect("the builder should have been created with an alignment");
+        alignment.build(self.output)
     }
 
     /// Appends `tokens` with the current supervision if they fit in the remaining context.
@@ -2039,13 +1995,12 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
     }
 }
 
-// TODO(eaplatanios): Is this appropriately named?
-/// Origins and labels that a [`RenderedConversationBuilder`] records for
+/// Builds the alignment from messages to tokens and the turn and region annotations for
 /// [`Renderer::render_with_alignment`](crate::Renderer::render_with_alignment).
 ///
 /// Regions can start and end inside the open fragment, whose tokens are unknown until it ends. Until then, a position
 /// inside it is the number of tokens before the fragment plus the number of bytes before the position.
-struct ConversationRecording {
+struct ConversationAlignmentBuilder {
     /// Number of messages in the conversation.
     message_count: usize,
 
@@ -2074,7 +2029,64 @@ struct ConversationRecording {
     open_region: Option<(usize, Region)>,
 }
 
-impl ConversationRecording {
+impl ConversationAlignmentBuilder {
+    /// Starts tracking token origins and annotations for `conversation`.
+    fn new(conversation: &Conversation) -> Self {
+        Self {
+            message_count: conversation.messages().len(),
+            origins: AlignmentBuilder::new(),
+            fragment_origins: AlignmentBuilder::new(),
+            turns: Vec::new(),
+            turn_spans: Vec::new(),
+            open_turn: None,
+            regions: Vec::new(),
+            closed_regions: Vec::new(),
+            open_region: None,
+        }
+    }
+
+    /// Closes the previous turn and starts a new one at token `position`.
+    fn begin_turn(&mut self, position: usize) {
+        self.end_turn(position);
+        self.turns.push(Vec::new());
+        self.open_turn = Some(position);
+    }
+
+    /// Starts another span of the last turn at `position` unless that turn is still open.
+    fn resume_turn(&mut self, position: usize) {
+        self.open_turn.get_or_insert(position);
+    }
+
+    /// Associates `message` with every span of the last turn.
+    fn add_message(&mut self, message: usize) {
+        if let Some(turn) = self.turns.last_mut() {
+            turn.push(message);
+        }
+    }
+
+    /// Saves the open span with its turn index so later messages can still join the turn.
+    fn end_turn(&mut self, position: usize) {
+        if let Some(start) = self.open_turn.take() {
+            self.turn_spans.push((start..position, self.turns.len() - 1));
+        }
+    }
+
+    /// Starts `region` after the encoded tokens and the text in the open fragment.
+    fn begin_region(&mut self, region: Region, token_count: usize, fragment_length: usize) {
+        debug_assert!(self.open_region.is_none(), "a region cannot start inside another one");
+        self.open_region = Some((token_count + fragment_length, region));
+    }
+
+    /// Saves a non-empty region for [`Self::encode_fragment`] to project onto tokens or [`Self::build`] to collect.
+    fn end_region(&mut self, token_count: usize, fragment_length: usize) {
+        if let Some((start, region)) = self.open_region.take() {
+            let end = token_count + fragment_length;
+            if start < end {
+                self.closed_regions.push((start..end, region));
+            }
+        }
+    }
+
     /// Encodes the open fragment `text`, whose first token will be at position `offset`, and moves the regions that
     /// start or end inside it to its tokens. A token at the edge of a region belongs to the region.
     fn encode_fragment(
@@ -2112,6 +2124,42 @@ impl ConversationRecording {
         }
 
         Ok(EncodedFragment { tokens, alignment: Some(origins) })
+    }
+
+    /// Attributes the supervised parts of the prefix and the sampled suffix of `tokens` to `message`.
+    fn add_response_tokens(&mut self, message: usize, tokens: Range<usize>, prefix_supervision: &[bool]) {
+        // A template can reopen the assistant block between an authored call and the sample. Retain these
+        // generated tokens as context without attributing them to the model.
+        let mut position = tokens.start;
+        for run in prefix_supervision.chunk_by(|left, right| left == right) {
+            let range = position..position + run.len();
+            if run[0] {
+                self.origins.add_shared(message..message + 1, range);
+            } else {
+                self.origins.add_generated(range.clone());
+                self.closed_regions.push((range, Region::GenerationPrefix));
+            }
+
+            position += run.len();
+        }
+
+        self.origins.add_shared(message..message + 1, position..tokens.end);
+    }
+
+    /// Relates the tokens of `output` to their messages and labels them with their turns and regions.
+    fn build(
+        self,
+        output: RenderedConversation,
+    ) -> Result<AlignedOutput<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        let extent = output.tokens.len();
+        let alignment = self.origins.build(self.message_count, extent)?;
+        let spans = self.turn_spans.into_iter().filter(|(span, _)| !span.is_empty());
+        let turns = spans.map(|(span, index)| (span, Turn::new(index, self.turns[index].clone())));
+        let turns = Annotations::new(extent, turns).unwrap();
+        let regions = self.regions.into_iter().chain(self.closed_regions);
+        let regions = Annotations::new(extent, regions).unwrap();
+        let conversation = AnnotatedConversation::new(output, turns, regions)?;
+        Ok(AlignedOutput::new(self.message_count, extent, conversation, alignment)?)
     }
 }
 

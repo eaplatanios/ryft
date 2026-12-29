@@ -1,24 +1,25 @@
 //! [`Glm5_2Renderer`] implements [`Renderer`] for GLM 5.2 with a limit of [`MAXIMUM_SEQUENCE_LENGTH`] tokens.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::mem::take;
 use std::ops::Range;
 
 use crate::renderers::conversations::{
-    ContentPart, Conversation, Message, MessagePart, ReasoningEffort, Role, Tool, ToolCall, ToolDeclaration,
+    AnnotatedConversation, ContentPart, Conversation, Message, MessagePart, Messages, ReasoningEffort, Region,
+    RenderedConversation, RenderedConversationBuilder, Role, Tool, ToolCall, ToolDeclaration,
 };
 use crate::renderers::json::{JsonError, JsonFormat, JsonValue, write_string};
 use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
-    ResponseBuilder, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, malformed, unexpected_marker,
+    ResponseEnd, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta,
+    ValueDelta, malformed, unexpected_marker,
 };
-use crate::renderers::{
-    AnnotatedConversation, Messages, Region, RenderedConversation, RenderedConversationBuilder, Renderer,
-    RendererError, content_output, require_text, special_token, unsupported,
-};
+use crate::renderers::{Renderer, RendererError, content_output, require_text, special_token, unsupported};
 use crate::{AlignedOutput, Annotations, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, Tokens};
 
-use self::Glm5_2ResponseState::{Arguments, Content, Reasoning, ToolName};
+use self::Glm5_2ResponseState::{Call, Content, Reasoning};
+use self::Glm5_2ToolCallState::{BeforeKey, BeforeValue, Complete, Key, Name, Value};
 
 // TODO(eaplatanios): Review this module.
 
@@ -646,13 +647,188 @@ impl Glm5_2ResponseFormat {
 }
 
 impl ResponseFormat for Glm5_2ResponseFormat {
-    fn markers(&self) -> &'static [&'static str] {
+    fn markers(&self) -> &[&str] {
         // Text and arguments can mention every marker except for the one that ends them.
         match &self.state {
             Reasoning => &["</think>", "<|endoftext|>", "<|user|>", "<|observation|>"],
             Content => &["<tool_call>", "<|endoftext|>", "<|user|>", "<|observation|>"],
-            Arguments { next: "</arg_value>", .. } => &["</arg_value>"],
-            ToolName(_) | Arguments { .. } => &[
+            Call(call) => call.markers(),
+        }
+    }
+
+    fn process(
+        &mut self,
+        piece: ResponsePiece<'_>,
+        range: Range<usize>,
+        writer: &mut ResponseWriter,
+    ) -> Result<(), RendererError> {
+        match (&mut self.state, piece) {
+            (_, Marker("<|endoftext|>" | "<|user|>" | "<|observation|>")) => {
+                self.finish(range.start, writer)?;
+                writer.end_response();
+            }
+            (Reasoning, Text(text)) => {
+                if writer.open_part().is_none() {
+                    writer.start_part(ResponsePartKind::Reasoning, range.start);
+                }
+                writer.push_text(text);
+            }
+            (Reasoning, Marker("</think>")) => {
+                writer.end_part(range.end);
+                self.state = Content;
+            }
+            (Content, Text(text)) => {
+                if writer.open_part().is_none() {
+                    writer.start_part(ResponsePartKind::Text, range.start);
+                }
+                writer.push_text(text);
+            }
+            (Content, Marker("<tool_call>")) => {
+                writer.end_part(range.start);
+                writer.start_part(ResponsePartKind::ToolCall, range.start);
+                self.state = Call(Glm5_2ToolCall::strict());
+            }
+            (Call(call), Text(_)) if writer.is_partial_marker() && call.state == Name => {}
+            (Call(call), piece) => {
+                call.process_piece(piece, range, writer, &self.tools)?;
+                if call.is_complete() {
+                    self.state = Content;
+                }
+            }
+            (_, Marker(_)) => return Err(unexpected_marker(range.start)),
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
+        match &mut self.state {
+            Reasoning => return Err(malformed("the reasoning at position 0 ends without `</think>`")),
+            Content => writer.end_part(position),
+            Call(call) => return call.finish(position, writer),
+        }
+        Ok(())
+    }
+}
+
+/// Reads one GLM 5.2 call after `<tool_call>` in a custom [response format](ResponseFormat).
+///
+/// Start a [tool call part](ResponsePartKind::ToolCall) on the opener and delegate marker selection and each following
+/// piece to this parser until [`Self::is_complete`]. The parser emits the name at `<arg_key>` or `</tool_call>`,
+/// each key at `</arg_key>` and each [literal](ValueDelta::Literal) at `</arg_value>`. The consumer interprets these
+/// unmodified fields using its own naming and typing rules. The closing marker ends the part.
+///
+/// This parser ignores text between arguments and accepts a closing marker after an unpaired key. On interruption,
+/// [`ResponseFormat::finish`] reports any unfinished name without closing the part. Use [`Glm5_2ResponseFormat`] for
+/// strict syntax, unique arguments and the string types declared by the prompt.
+#[derive(Clone, Debug, Default)]
+pub struct Glm5_2ToolCall {
+    /// Field or delimiter that comes next.
+    state: Glm5_2ToolCallState,
+
+    /// Contents of the open field, excluding its delimiters.
+    text: String,
+
+    /// Checks for ordinary GLM responses. A custom format can leave these decisions to its consumer.
+    validation: Option<Glm5_2CallValidation>,
+}
+
+impl Glm5_2ToolCall {
+    /// Starts at the first byte of the function name.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts a call whose arguments must match the grammar of [`Glm5_2ResponseFormat`].
+    fn strict() -> Self {
+        Self { validation: Some(Glm5_2CallValidation::default()), ..Self::default() }
+    }
+
+    /// Returns whether the parser has consumed `</tool_call>`.
+    pub fn is_complete(&self) -> bool {
+        matches!(self.state, Glm5_2ToolCallState::Complete)
+    }
+
+    /// Processes one field or delimiter. Each closing marker commits the preceding field and supplies its end offset.
+    fn process_piece(
+        &mut self,
+        piece: ResponsePiece<'_>,
+        range: Range<usize>,
+        writer: &mut ResponseWriter,
+        tools: &[Tool],
+    ) -> Result<(), RendererError> {
+        if self.state != Name && !matches!(piece, Marker("</tool_call>")) {
+            let (Text(text) | Marker(text)) = piece;
+            writer.capture_arguments(text);
+        }
+        let end = writer.bytes().start;
+        let bytes = end.saturating_sub(self.text.len())..end;
+        match (self.state, piece) {
+            (Name | Key | Value, Text(text)) => self.text.push_str(text),
+            (Name, Marker("<arg_key>" | "</tool_call>")) => {
+                if let Some(validation) = &mut self.validation {
+                    validation.tool = tools.iter().position(|tool| tool.name() == self.text);
+                }
+                writer.push_tool_call(ToolCallDelta::Name(take(&mut self.text)), bytes);
+                self.state = BeforeKey;
+                return self.process_piece(piece, range, writer, tools);
+            }
+            (BeforeKey, Marker("<arg_key>")) => self.state = Key,
+            (Key, Marker("</arg_key>")) => {
+                if let Some(validation) = &mut self.validation {
+                    validation.key.clone_from(&self.text);
+                }
+                writer.push_tool_call(ToolCallDelta::Argument(take(&mut self.text)), bytes);
+                self.state = BeforeValue;
+            }
+            (BeforeValue, Marker("<arg_value>")) => self.state = Value,
+            (Value, Marker("</arg_value>")) => {
+                let text = take(&mut self.text);
+                let string =
+                    self.validation.as_mut().is_some_and(|validation| validation.commit_argument(tools, &text));
+                if string {
+                    writer.push_tool_call(ToolCallDelta::Value(ValueDelta::StringStart), bytes.start..bytes.start);
+                    if !text.is_empty() {
+                        writer.push_tool_call(ToolCallDelta::Value(ValueDelta::StringContent(text)), bytes);
+                    }
+                    writer.push_tool_call(ToolCallDelta::Value(ValueDelta::StringEnd), end..end);
+                } else {
+                    writer.push_tool_call(ToolCallDelta::Value(ValueDelta::Literal(text)), bytes);
+                }
+                self.state = BeforeKey;
+            }
+            (BeforeKey | BeforeValue, Marker("</tool_call>")) => {
+                if let Some(validation) = &self.validation {
+                    if self.state == BeforeValue {
+                        return Err(unexpected_marker(range.start));
+                    }
+                    // Delay this error until the closing marker, when the complete parser validates the call.
+                    if validation.repeated {
+                        let start = writer.part_start();
+                        return Err(malformed(format!("the tool call at position {start} has a repeated key")));
+                    }
+                }
+                writer.finish_arguments(false);
+                writer.end_part(range.end);
+                self.state = Complete;
+            }
+            (BeforeKey | BeforeValue, Text(_)) => {
+                if self.validation.is_some() {
+                    let next = if self.state == BeforeKey { "<arg_key>" } else { "<arg_value>" };
+                    return Err(malformed(format!("expected `{next}` at position {}", range.start)));
+                }
+            }
+            (Complete, Text(_)) => return Err(malformed(format!("unexpected text at position {}", range.start))),
+            (_, Marker(_)) => return Err(unexpected_marker(range.start)),
+        }
+        Ok(())
+    }
+}
+
+impl ResponseFormat for Glm5_2ToolCall {
+    fn markers(&self) -> &[&str] {
+        match self.state {
+            Value => &["</arg_value>"],
+            _ if self.validation.is_some() => &[
                 "<tool_call>",
                 "</tool_call>",
                 "<arg_key>",
@@ -663,6 +839,10 @@ impl ResponseFormat for Glm5_2ResponseFormat {
                 "<|user|>",
                 "<|observation|>",
             ],
+            Name | BeforeKey => &["<arg_key>", "</tool_call>"],
+            Key => &["</arg_key>"],
+            BeforeValue => &["<arg_value>", "</tool_call>"],
+            Complete => &[],
         }
     }
 
@@ -670,82 +850,32 @@ impl ResponseFormat for Glm5_2ResponseFormat {
         &mut self,
         piece: ResponsePiece<'_>,
         range: Range<usize>,
-        builder: &mut ResponseBuilder,
+        writer: &mut ResponseWriter,
     ) -> Result<(), RendererError> {
-        match (&mut self.state, piece) {
-            (_, Marker("<|endoftext|>" | "<|user|>" | "<|observation|>")) => {
-                self.finish(range.start, builder)?;
-                builder.end_response();
-            }
-            (Reasoning, Text(text)) => {
-                if builder.open_part().is_none() {
-                    builder.start_part(ResponsePartKind::Reasoning, range.start);
-                }
-                builder.push_text(text);
-            }
-            (Reasoning, Marker("</think>")) => {
-                builder.end_part(range.end);
-                self.state = Content;
-            }
-            (Content, Text(text)) => {
-                if builder.open_part().is_none() {
-                    builder.start_part(ResponsePartKind::Text, range.start);
-                }
-                builder.push_text(text);
-            }
-            (Content, Marker("<tool_call>")) => {
-                builder.end_part(range.start);
-                builder.start_part(ResponsePartKind::ToolCall, range.start);
-                self.state = ToolName(String::new());
-            }
-            (ToolName(name), Text(text)) => name.push_str(text),
-            (ToolName(name), Marker("<arg_key>" | "</tool_call>")) => {
-                builder.push_tool_name(name.as_str());
-                self.state = Arguments { name: take(name), arguments: Vec::new(), next: "<arg_key>", start: 0 };
-                return self.process(piece, range, builder);
-            }
-            (Arguments { next: "</arg_key>" | "</arg_value>", .. }, Text(text)) => builder.push_text(text),
-            (Arguments { next, .. }, Text(_)) => {
-                return Err(malformed(format!("expected `{next}` at position {}", range.start)));
-            }
-            (Arguments { name, arguments, next, start }, Marker(marker)) if marker == *next => {
-                let text = &builder.text()[*start..];
-                *next = match marker {
-                    "<arg_key>" => "</arg_key>",
-                    "</arg_key>" => {
-                        arguments.push((text.to_string(), JsonValue::Null));
-                        "<arg_value>"
-                    }
-                    "<arg_value>" => "</arg_value>",
-                    _ => {
-                        let (key, value) = arguments.last_mut().unwrap();
-                        *value = parse_argument(&self.tools, name, key, text);
-                        "<arg_key>"
-                    }
-                };
-                builder.push_text(marker);
-                *start = builder.text().len();
-            }
-            (Arguments { name, arguments, next: "<arg_key>", .. }, Marker("</tool_call>")) => {
-                let call = ToolCall::new(take(name), JsonValue::Object(take(arguments))).map_err(|_| {
-                    malformed(format!("the tool call at position {} has a repeated key", builder.part_start()))
-                })?;
-                builder.end_tool_call(call, range.end);
-                self.state = Content;
-            }
-            (_, Marker(_)) => return Err(unexpected_marker(range.start)),
+        if writer.is_partial_marker() {
+            return Ok(());
         }
-        Ok(())
+        if writer.open_part().is_none() && self.state == Name {
+            writer.start_part(ResponsePartKind::ToolCall, range.start);
+        }
+        self.process_piece(piece, range, writer, &[])
     }
 
-    fn finish(&mut self, position: usize, builder: &mut ResponseBuilder) -> Result<(), RendererError> {
-        match self.state {
-            Reasoning => return Err(malformed("the reasoning at position 0 ends without `</think>`")),
-            Content => builder.end_part(position),
-            ToolName(_) | Arguments { .. } => {
-                let start = builder.part_start();
-                return Err(malformed(format!("the tool call at position {start} ends without `</tool_call>`")));
-            }
+    fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
+        let _ = position;
+        if self.is_complete() {
+            return Ok(());
+        }
+        if self.validation.is_some() && !writer.is_interrupted() {
+            let start = writer.part_start();
+            return Err(malformed(format!("the tool call at position {start} ends without `</tool_call>`")));
+        }
+        if self.state == Name && !self.text.is_empty() {
+            let end = writer.bytes().start;
+            let bytes = end.saturating_sub(self.text.len())..end;
+            writer.interrupt_tool_call(take(&mut self.text), bytes);
+        } else {
+            writer.end(ResponseEnd::Interrupted { tool_name: None });
         }
         Ok(())
     }
@@ -835,23 +965,50 @@ enum Glm5_2ResponseState {
     #[default]
     Content,
 
-    /// Name of the function of a tool call, with the name so far.
-    ToolName(String),
+    /// Name and arguments after `<tool_call>`.
+    Call(Glm5_2ToolCall),
+}
 
-    /// Arguments of a tool call.
-    Arguments {
-        /// Name of the function.
-        name: String,
+/// Field being collected or marker expected by a [`Glm5_2ToolCall`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum Glm5_2ToolCallState {
+    #[default]
+    Name,
+    BeforeKey,
+    Key,
+    BeforeValue,
+    Value,
+    Complete,
+}
 
-        /// Arguments so far. The value of the last one is [`JsonValue::Null`] until it ends.
-        arguments: Vec<(String, JsonValue)>,
+/// State needed for unique keys and schema lookup in a strict call. The parser never retains previous values.
+#[derive(Clone, Debug, Default)]
+struct Glm5_2CallValidation {
+    /// Position of the function in the declared tools.
+    tool: Option<usize>,
 
-        /// Marker that comes next. Instead of another `<arg_key>`, the call can also end.
-        next: &'static str,
+    /// Key of the current argument.
+    key: String,
 
-        /// Number of bytes of the arguments up to the last marker.
-        start: usize,
-    },
+    /// Names of the preceding arguments.
+    keys: HashSet<String>,
+
+    /// Whether the call has repeated a key.
+    repeated: bool,
+}
+
+impl Glm5_2CallValidation {
+    /// Commits the key and returns whether its schema requires preserving `text` as a string.
+    fn commit_argument(&mut self, tools: &[Tool], text: &str) -> bool {
+        let key = take(&mut self.key);
+        let schema = self.tool.and_then(|index| tools[index].parameters().get("properties")?.get(&key));
+        self.repeated |= !self.keys.insert(key);
+        schema.is_some_and(|schema| {
+            accepts_type(schema, "string")
+                && !JsonValue::parse(text)
+                    .is_ok_and(|value| json_types(&value).iter().any(|name| accepts_type(schema, name)))
+        })
+    }
 }
 
 /// Validates the parts of `message`, an assistant message without sampled tokens, and their order. `thinking` is
@@ -902,18 +1059,6 @@ fn format_tool(tool: &Tool) -> Result<String, JsonError> {
     Ok(json)
 }
 
-/// Parses `text`, the value of the argument `key` in a call of the function `name`. The value is a string if `text` is
-/// not valid JSON or if the schema of the argument in `tools` accepts a string but not the type of the JSON value.
-fn parse_argument(tools: &[Tool], name: &str, key: &str, text: &str) -> JsonValue {
-    let tool = tools.iter().find(|tool| tool.name() == name);
-    let schema = tool.and_then(|tool| tool.parameters().get("properties")?.get(key));
-    let accepts = |r#type| schema.is_some_and(|schema| accepts_type(schema, r#type));
-    match JsonValue::parse(text) {
-        Ok(value) if !accepts("string") || json_types(&value).iter().any(|r#type| accepts(r#type)) => value,
-        _ => JsonValue::String(text.to_string()),
-    }
-}
-
 /// Returns whether `schema` accepts `type`. Besides a JSON schema, `schema` can be the value of its `type` or `anyOf`,
 /// which is the name of a type or a list.
 fn accepts_type(schema: &JsonValue, r#type: &str) -> bool {
@@ -949,9 +1094,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    use crate::renderers::Turn;
-    use crate::renderers::conversations::{ResponseTokens, ToolNamespace, ToolResult};
-    use crate::renderers::responses::{ResponseEvent, ResponseTextParser};
+    use crate::renderers::conversations::{ResponseTokens, ToolNamespace, ToolResult, Turn};
+    use crate::renderers::responses::{ResponseDelta, ResponseTextParser};
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
         assert_response_regions, assert_resumed, assert_sampled_response, assert_streamed, final_message, object,
@@ -2086,18 +2230,21 @@ mod tests {
             .with_tool_call(call.clone())
             .with_tool_call(call.clone())
             .with_text("é");
-        let call_events = [
-            ResponseEvent::ToolName { name: "q".to_string() },
-            ResponseEvent::Delta { kind: ResponsePartKind::ToolCall, text: arguments.to_string() },
+        let call_deltas = [
+            ToolCallDelta::Name("q".to_string()),
+            ToolCallDelta::Argument("é".to_string()),
+            ToolCallDelta::Value(ValueDelta::Literal("q {\"".to_string())),
+            ToolCallDelta::Argument("q".to_string()),
+            ToolCallDelta::Value(ValueDelta::Literal(r#"[1, {"q": true}]"#.to_string())),
         ];
         let rest = format!("q\n<tool_call>q{arguments}</tool_call><tool_call>q{arguments}</tool_call>é<|user|>");
 
         let format = Glm5_2ResponseFormat::default();
-        assert_streamed(&TestTokenizer::new(&FORMAT_TOKENS), format, &rest, &message, &call_events);
+        assert_streamed(&TestTokenizer::new(&FORMAT_TOKENS), format, &rest, &message, &call_deltas);
         let message = Message::new(Role::Assistant).with_reasoning("\nq é").with_text("q").with_tool_call(call);
         let response = format!("\nq é</think>q<tool_call>q{arguments}</tool_call><|observation|>");
         let format = Glm5_2ResponseFormat::new(true);
-        assert_streamed(&TestTokenizer::new(&FORMAT_TOKENS), format, &response, &message, &call_events);
+        assert_streamed(&TestTokenizer::new(&FORMAT_TOKENS), format, &response, &message, &call_deltas);
 
         // In text, reasoning, content and values can mention the markers that cannot end them.
         let response = "<tool_call></think></think><tool_call>q<arg_key>q</arg_key>\
@@ -2160,5 +2307,89 @@ mod tests {
                 Message::new(Role::Assistant).with_tool_call(call),
             );
         }
+    }
+
+    #[test]
+    fn test_glm_5_2_response_format_process() {
+        let mut parser = ResponseTextParser::new(Glm5_2ResponseFormat::default());
+        assert_eq!(
+            parser.process("I will check.").unwrap(),
+            [ResponseDelta::PartStart(ResponsePartKind::Text), ResponseDelta::Text("I will check.".to_string())],
+        );
+        assert_eq!(
+            parser.process("<tool_call>get_weather").unwrap(),
+            [ResponseDelta::PartEnd, ResponseDelta::PartStart(ResponsePartKind::ToolCall)],
+        );
+        assert_eq!(
+            parser.process("<arg_key>city</arg_key>").unwrap(),
+            [
+                ResponseDelta::ToolCall(ToolCallDelta::Name("get_weather".to_string())),
+                ResponseDelta::ToolCall(ToolCallDelta::Argument("city".to_string())),
+            ],
+        );
+        assert!(parser.process("<arg_value>Lon").unwrap().is_empty());
+        assert_eq!(
+            parser.process("don</arg_value>").unwrap(),
+            [ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::Literal("London".to_string())))],
+        );
+        assert_eq!(parser.process("</tool_call>").unwrap(), [ResponseDelta::PartEnd]);
+        assert_eq!(parser.finish("<|observation|>").unwrap(), [ResponseDelta::End(ResponseEnd::Stop)]);
+    }
+
+    #[test]
+    fn test_glm_5_2_response_format_finish_partial_name() {
+        let mut parser = ResponseTextParser::new(Glm5_2ResponseFormat::default());
+        parser.process("<tool_call>get_wea").unwrap();
+        assert_eq!(
+            parser.finish("<arg_ke").unwrap(),
+            [ResponseDelta::End(ResponseEnd::Interrupted { tool_name: Some("get_wea".to_string()) })],
+        );
+
+        let parser = ResponseTextParser::new(Glm5_2ResponseFormat::default());
+        assert!(matches!(parser.finish("<tool_call>get_wea<|user|>"), Err(RendererError::MalformedResponse { .. })));
+    }
+
+    #[test]
+    fn test_glm_5_2_tool_call_new() {
+        let mut parser = ResponseTextParser::new(Glm5_2ToolCall::new());
+        assert_eq!(
+            parser.process("f(x)<arg_key>k</arg_key> between <arg_value>123</arg_value>").unwrap(),
+            [
+                ResponseDelta::PartStart(ResponsePartKind::ToolCall),
+                ResponseDelta::ToolCall(ToolCallDelta::Name("f(x)".to_string())),
+                ResponseDelta::ToolCall(ToolCallDelta::Argument("k".to_string())),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::Literal("123".to_string()))),
+            ],
+        );
+        assert_eq!(
+            parser.process(" ignored <arg_key>k</arg_key><arg_value></arg_value></tool_call>").unwrap(),
+            [
+                ResponseDelta::ToolCall(ToolCallDelta::Argument("k".to_string())),
+                ResponseDelta::ToolCall(ToolCallDelta::Value(ValueDelta::Literal(String::new()))),
+                ResponseDelta::PartEnd,
+            ],
+        );
+    }
+
+    #[test]
+    fn test_glm_5_2_tool_call_is_complete() {
+        let mut call = Glm5_2ToolCall::new();
+        let mut writer = ResponseWriter::default();
+        call.process(Text("f"), 0..1, &mut writer).unwrap();
+        assert!(!call.is_complete());
+        call.process(Marker("</tool_call>"), 1..13, &mut writer).unwrap();
+        assert!(call.is_complete());
+    }
+
+    #[test]
+    fn test_glm_5_2_tool_call_finish() {
+        let parser = ResponseTextParser::new(Glm5_2ToolCall::new());
+        assert_eq!(
+            parser.finish("get_wea<arg_ke").unwrap(),
+            [
+                ResponseDelta::PartStart(ResponsePartKind::ToolCall),
+                ResponseDelta::End(ResponseEnd::Interrupted { tool_name: Some("get_wea".to_string()) }),
+            ],
+        );
     }
 }
