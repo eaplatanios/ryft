@@ -24,9 +24,10 @@ use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::transforms::KernelTransformError;
 use crate::validation::KernelParameterAccess;
 
-/// Transpose of a kernel, which [`VerifiedKernel::transpose`](crate::VerifiedKernel::transpose) and
-/// [`VerifiedKernel::pullback`](crate::VerifiedKernel::pullback) return. It maps the inputs that these functions
-/// describe to the cotangents of the selected inputs of the original kernel.
+/// Transpose of a kernel, returned by [`VerifiedKernel::transpose`](crate::VerifiedKernel::transpose),
+/// [`VerifiedKernel::pullback`](crate::VerifiedKernel::pullback) and
+/// [`VerifiedKernel::pullback_with_saved_outputs`](crate::VerifiedKernel::pullback_with_saved_outputs).
+/// It maps the inputs that these functions describe to the cotangents of the selected inputs of the original kernel.
 ///
 /// Grid points that read the same element of an input all contribute to its cotangent. The transpose can therefore
 /// consist of several [kernels](Self::definitions) and of array operations that combine their outputs. Refer to

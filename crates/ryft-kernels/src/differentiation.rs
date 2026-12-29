@@ -32,6 +32,10 @@
 //! └──────────┘               └─────┘                   └─────────────┘           └──────────┘
 //! ```
 //!
+//! By default, the pullback computes the primal values it needs. If the forward kernel already stores some of them,
+//! [`VerifiedKernel::pullback_with_saved_outputs`] can take them as additional inputs. The substitution happens after
+//! the JVP so the tangent computation still accounts for how those values depend on the inputs.
+//!
 //! # Bodies as Programs over Values
 //!
 //! A kernel body stores its results through references, whereas a derivative rule needs to know which values its
@@ -249,7 +253,10 @@ use crate::compilation::VerifiedKernel;
 use crate::contracts::KernelEffects;
 use crate::grids::GridExecution;
 use crate::initialization::{RegionRefKernelForwardingExtension, WindowQualification};
-use crate::normalization::{NormalizedKernel, ValueProgram, parameter_positions, rewrite_region, stage};
+use crate::mappings::BoundaryPolicy;
+use crate::normalization::{
+    NormalizedKernel, ValueProgram, parameter_positions, rewrite_region, stage, with_saved_outputs,
+};
 use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::transforms::KernelTransformError;
 use crate::transposition::KernelTranspose;
@@ -380,7 +387,18 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
     /// [`KernelTransformError::Differentiation`] if an operation has no forward rule. Returns
     /// [`KernelTransformError::Kernel`] if the body applies an unsupported operation, which the error names,
     /// or if a step of a [carry axis](self#carry-axes) does not only add to its output window.
+    #[inline]
     pub fn pushforward(&self, input_indices: &[usize]) -> Result<KernelDefinition<Extension>, KernelTransformError> {
+        self.pushforward_with_saved_outputs(input_indices, &[])
+    }
+
+    /// Supplies selected primal results as known inputs of the linear program. Only the tangent inputs that follow them
+    /// participate in transposition.
+    fn pushforward_with_saved_outputs(
+        &self,
+        input_indices: &[usize],
+        saved_outputs: &[usize],
+    ) -> Result<KernelDefinition<Extension>, KernelTransformError> {
         self.validate_output_windows()?;
 
         let call = self.definition().operation();
@@ -389,15 +407,35 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
         let selected = differentiable_positions(input_indices.iter().copied(), call, &inputs)?;
         let output_positions = differentiable_positions(0..outputs.len(), call, &outputs)?;
 
-        // The new kernel takes all primal inputs and the tangents of the selected inputs. A tangent has the windows of
-        // its primal.
+        // A saved block has to contain the entire value computed at this grid point. A masked store can
+        // discard elements and a carry holds the sum of several grid points instead.
+        validate_selection("saved output", saved_outputs, outputs.len())?;
+        for &index in saved_outputs {
+            let output = &call.parameters()[outputs[index]];
+            let windows = WindowQualification::new(call.grid(), output, true);
+            if output.mapping().boundary_policy() != BoundaryPolicy::InBounds
+                || windows.carry_axis(output.access()).is_some()
+            {
+                return Err(KernelTransformError::Unsupported {
+                    message: format!(
+                        "saving kernel output {index} requires an in-bounds window that no other grid point updates",
+                    ),
+                });
+            }
+        }
+
+        // A saved value and a tangent both use the windows of their primals.
         let kernel = NormalizedKernel::new(self.definition(), &selected)?;
         let primal_type = |index: usize| call.parameters()[index].r#type();
         let primals = inputs.iter().map(|&index| Ok(kernel.input(index, primal_type(index).into_owned())?));
+        let saved = saved_outputs.iter().map(|&output| {
+            let index = outputs[output];
+            Ok(kernel.input(index, primal_type(index).into_owned())?)
+        });
         let tangents = selected
             .iter()
             .map(|&input| Ok(kernel.input(inputs[input], primal_type(inputs[input]).tangent()?)?));
-        let new_inputs = primals.chain(tangents).collect::<Result<Vec<_>, KernelTransformError>>()?;
+        let new_inputs = primals.chain(saved).chain(tangents).collect::<Result<Vec<_>, KernelTransformError>>()?;
         let (windows, output_windows) = parameter_positions(kernel.call());
         let new_outputs = output_positions
             .iter()
@@ -416,9 +454,15 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
         let values = kernel.value_program(&[]).map_err(KernelError::from)?;
         let jvp = fused_jvp(&values, |values| values.jvp_with_respect_to(&selected_windows))?;
 
-        // The core JVP takes the tangents last, while a kernel takes all arrays before its grid coordinates.
-        let mut boundary = (0..jvp.input_count()).collect::<Vec<_>>();
-        boundary[windows.len()..].rotate_right(selected_windows.len());
+        // Move the saved values and then the tangents in front of the grid coordinates and separate loads.
+        let jvp = with_saved_outputs(jvp, saved_outputs).map_err(KernelError::from)?;
+        let saved_start = jvp.input_count() - saved_outputs.len();
+        let tangent_start = saved_start - selected_windows.len();
+        let boundary = (0..windows.len())
+            .chain(saved_start..jvp.input_count())
+            .chain(tangent_start..saved_start)
+            .chain(windows.len()..tangent_start)
+            .collect::<Vec<_>>();
         let tangents = (values.output_count()..jvp.output_count()).collect::<Vec<_>>();
         let values = jvp.with_boundary(&boundary, &tangents).map_err(KernelError::from)?;
 
@@ -471,6 +515,7 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
     /// Both errors name the operation. Also returns [`KernelTransformError::Kernel`] if a step of a
     /// [carry axis](self#carry-axes) does not only add to its output window, and other errors of
     /// [`KernelDefinition::verify_with_limit`] for the new kernels.
+    #[inline]
     pub fn transpose(
         &self,
         input_indices: &[usize],
@@ -490,8 +535,8 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
     /// inputs selected by `input_indices`, in selection order. An output that is not selected has a zero cotangent.
     /// Arrays with zero differential space (e.g., integers) have no cotangent slot on either side, even if selected.
     ///
-    /// The kernels recompute the primal values that the cotangents depend on. The body must satisfy the requirements
-    /// of both steps.
+    /// The kernels recompute the primal values that the cotangents depend on. Use [`Self::pullback_with_saved_outputs`]
+    /// to reuse results from the forward call. The body must satisfy the requirements of both steps.
     ///
     /// # Parameters
     ///
@@ -501,18 +546,55 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
     /// # Errors
     ///
     /// Returns the errors of [`Self::pushforward`] and [`Self::transpose`].
+    #[inline]
     pub fn pullback(
         &self,
         input_indices: &[usize],
         output_indices: &[usize],
     ) -> Result<KernelTranspose<Extension>, KernelTransformError> {
+        self.pullback_with_saved_outputs(input_indices, output_indices, &[])
+    }
+
+    /// Returns a [pullback](Self::pullback) that reuses selected outputs of the forward call.
+    ///
+    /// Supply the primal inputs, then the saved outputs in selection order, then the output cotangents. The saved
+    /// values must come from the same forward call. Saving an output replaces uses of its value in the derivative.
+    /// Its tangent still depends on the original inputs, so a saved output can also receive a cotangent. Only direct
+    /// uses of the saved value are replaced. A derivative rule that computes a similar expression at a different
+    /// precision still computes that expression.
+    ///
+    /// For example, a kernel that computes `y = numerator / denominator` can also return both sums. Saving them avoids
+    /// summing the inputs again. Only the quotient receives a cotangent here.
+    ///
+    /// ```text
+    /// forward(x)                              ──▶ (y, numerator, denominator)
+    /// pullback_with_saved_outputs(&[0], &[0], &[1, 2])
+    ///     (x, numerator, denominator, dy)     ──▶ (dx)
+    /// ```
+    ///
+    /// # Parameters
+    ///
+    ///   - `input_indices`: Distinct input positions whose cotangents to return.
+    ///   - `output_indices`: Distinct output positions whose cotangents to accept.
+    ///   - `saved_outputs`: Distinct output positions whose values to reuse. An empty slice gives [`Self::pullback`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::pullback`]. Also returns [`KernelTransformError::Unsupported`] if a saved output
+    /// index is invalid or repeated, or if the output uses masked windows or a carry axis.
+    pub fn pullback_with_saved_outputs(
+        &self,
+        input_indices: &[usize],
+        output_indices: &[usize],
+        saved_outputs: &[usize],
+    ) -> Result<KernelTranspose<Extension>, KernelTransformError> {
         let call = self.definition().operation();
         let (inputs, outputs) = parameter_positions(call);
         validate_selection("output", output_indices, outputs.len())?;
 
-        // The pushforward takes the tangents after all primal inputs and returns only the outputs that have a tangent.
-        let pushforward = self.pushforward(input_indices)?;
-        let input_count = call.parameter_input_types().count();
+        // The pushforward returns only the outputs that have a tangent.
+        let pushforward = self.pushforward_with_saved_outputs(input_indices, saved_outputs)?;
+        let input_count = inputs.len() + saved_outputs.len();
         let tangents = (input_count..pushforward.operation().parameter_input_types().count()).collect::<Vec<_>>();
         let output_positions = differentiable_positions(0..outputs.len(), call, &outputs)?;
         let selected_outputs = output_indices
@@ -909,7 +991,6 @@ pub(crate) mod tests {
     use crate::grids::GridExecution::{Parallel, Sequential};
     use crate::grids::{Grid, GridAxis};
     use crate::indexing::TileLoadOperation;
-    use crate::mappings::BoundaryPolicy;
     use crate::memory::MaskedLoadOperation;
     use crate::operations::tests::TestExtension;
     use crate::transforms::tests::{
@@ -3436,5 +3517,90 @@ pub(crate) mod tests {
                     () = reference_write %3 %6
                 in ()"},
         );
+    }
+
+    #[test]
+    fn test_verified_kernel_pullback_with_saved_outputs() {
+        #[kernel(crate = "crate")]
+        fn normalized(
+            #[input(data_type = F32, rank = 0)] x: &Array,
+            #[output(data_type = F32, shape = [])] result: &mut Array,
+            #[output(data_type = F32, shape = [])] total: &mut Array,
+            #[output(data_type = F32, shape = [])] normalizer: &mut Array,
+        ) {
+            let value = x.load();
+            let mut numerator = 0.0f32;
+            let mut denominator = 1.0f32;
+            for step in 0..3 {
+                numerator += value * value;
+                denominator += value;
+            }
+            result.store(numerator / denominator);
+            total.store(numerator);
+            normalizer.store(denominator);
+        }
+
+        let definition = normalized::definition(&ArrayType::scalar(DataType::F32)).unwrap();
+        let verified = definition.verify().unwrap();
+        let x = Array::scalar(1f32).unwrap();
+        let outputs = definition.interpret(vec![x.clone()], 1).unwrap();
+        let result = Array::scalar(16f32).unwrap();
+        let normalizer = Array::scalar(1f32).unwrap();
+
+        // At x = 1 the derivative of 3x² / (1 + 3x) is 15/16. The saved denominator also receives its own
+        // cotangent, so the input cotangent is 16 * 15/16 + 1 * 3.
+        let expected = vec![Array::scalar(18f32).unwrap()];
+        let ordinary = verified.pullback(&[0], &[0, 2]).unwrap();
+        let saved = verified.pullback_with_saved_outputs(&[0], &[0, 2], &[2, 1]).unwrap();
+        let inputs = vec![x.clone(), result.clone(), normalizer.clone()];
+        assert_eq!(ordinary.interpret(inputs, 1), Ok(expected.clone()));
+        let inputs = vec![x, outputs[2].clone(), outputs[1].clone(), result, normalizer];
+        assert_eq!(saved.interpret(inputs, 1), Ok(expected));
+
+        for (pullback, count) in [(ordinary, 2), (saved, 1)] {
+            let [kernel] = pullback.definitions() else { panic!("expected a single kernel") };
+            let loops = kernel.body().instructions().iter().filter(|instruction| {
+                matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
+            });
+            assert_eq!(loops.count(), count, "{}", kernel.body());
+        }
+    }
+
+    #[test]
+    fn test_verified_kernel_pullback_with_saved_outputs_invalid() {
+        #[kernel(crate = "crate", grid(i = sequential(2)))]
+        fn accumulated(
+            #[input(data_type = F32, rank = 1, block = [2], index = [i])] x: &Array,
+            #[output(data_type = F32, shape = [2])] total: &mut Array,
+            #[output(data_type = F32, shape = [3], block = [2], index = [i], boundary = masked)] y: &mut Array,
+        ) {
+            let value = x.load();
+            if i == 0 {
+                total.store(zeros::<f32>([2]));
+            }
+            total.accumulate(value);
+            y.store_where(value, y.window_mask());
+        }
+
+        let definition = accumulated::definition(&ArrayType::new_static(DataType::F32, [4])).unwrap();
+        let verified = definition.verify().unwrap();
+        assert_eq!(
+            verified.pullback_with_saved_outputs(&[0], &[0], &[2]).unwrap_err(),
+            KernelTransformError::Unsupported {
+                message: "invalid or repeated kernel differentiation saved output 2".to_owned(),
+            },
+        );
+
+        // The final arrays contain neither the first step's contribution to the total nor the masked element.
+        for index in [0, 1] {
+            assert_eq!(
+                verified.pullback_with_saved_outputs(&[0], &[0], &[index]).unwrap_err(),
+                KernelTransformError::Unsupported {
+                    message: format!(
+                        "saving kernel output {index} requires an in-bounds window that no other grid point updates"
+                    ),
+                },
+            );
+        }
     }
 }

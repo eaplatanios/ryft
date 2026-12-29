@@ -262,6 +262,28 @@ Matrix products of `F32` arrays in ordinary XLA programs may use `TensorFloat-32
 If you compare the gradient of a kernel with such a program, request the `Highest`
 [precision](../operations/dot-products-and-einsum.md#varying-the-precision) there.
 
+### Reusing Forward Outputs
+
+A pullback normally recomputes the values it needs. If the forward kernel stores some of them, use
+[`pullback_with_saved_outputs`](../api/ryft_kernels/compilation/struct.VerifiedKernel.html#method.pullback_with_saved_outputs).
+The third list selects the outputs to reuse. For example, an attention kernel can return its result followed by the row
+maxima, the sums of the weights and the weighted sums before division.
+
+```text
+forward(inputs)                         ──▶ (result, maxima, sums, weighted)
+pullback_with_saved_outputs(&[0, 1, 2], &[0], &[1, 2, 3])
+    (inputs, maxima, sums, weighted, dy) ──▶ (dq, dk, dv)
+```
+
+Supply the selected arrays from the same forward call in selection order. Each must have in-bounds windows that
+different grid points write independently. Saving a value preserves its contribution to the derivative. The second list
+still determines which outputs receive cotangents.
+
+Here the backward kernel can visit the keys once. It needs the numerator and denominator to differentiate the division,
+so saving just the rounded result will not remove the sum over the keys. Keeping the `F32` numerator also costs one
+extra array of the result's shape. Compare the cost of writing and reading these arrays with the work they replace,
+including the forward call in the comparison.
+
 ### Inputs That Several Grid Points Read
 
 Grid points can read the same element of an input in parallel, but they cannot all write its gradient. In an outer

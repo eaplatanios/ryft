@@ -1524,8 +1524,12 @@ fn sliced_tile_loads<Extension: KernelExtension>(
     is_known: &[bool],
     tile_accesses: &mut BTreeMap<usize, TileLoadOperation>,
 ) -> Result<ValueProgram<KernelOperation<Extension>>, ProgramError> {
+    /// Source of the padding value shared by all tile loads from the same loop input.
     enum Padding {
+        /// Scalar constant copied from the loop body to pad the input before the loop.
         Constant(Array),
+
+        /// Atom in the enclosing region for a known input that the loop carries unchanged.
         Invariant(AtomId),
     }
 
@@ -2449,6 +2453,43 @@ where
 
     let output_count = outputs.len();
     builder.into_inner().build(outputs, vec![Placeholder; input_count], vec![Placeholder; output_count])
+}
+
+/// Appends the saved primal outputs to the inputs of the JVP and redirects their consumers.
+///
+/// A loop can produce both a saved value and a live tangent. Give the saved input a fresh identity so the
+/// loop keeps its complete signature and any ordered checks. Selecting the tangent outputs later removes
+/// computations that only supplied the saved values.
+pub(crate) fn with_saved_outputs(
+    program: PortableProgram,
+    saved_outputs: &[usize],
+) -> Result<PortableProgram, ProgramError> {
+    if saved_outputs.is_empty() {
+        return Ok(program);
+    }
+
+    let mut inputs = program.input_ids().to_vec();
+    let mut atoms = program.atoms().to_vec();
+    let mut saved = BTreeMap::new();
+    for &index in saved_outputs {
+        let input = AtomId::new(atoms.len());
+        atoms.push(Atom::Variable(program.output_types()[index].clone()));
+        inputs.push(input);
+        saved.insert(program.output_ids()[index], input);
+    }
+
+    let instructions = program.instructions().iter().cloned().map(|instruction| {
+        let (operation, mut inputs, outputs, regions, provenance) = instruction.into_parts();
+        for input in &mut inputs {
+            if let Some(&replacement) = saved.get(input) {
+                *input = replacement;
+            }
+        }
+        Instruction::new(operation, inputs, outputs, regions).with_provenance(provenance)
+    });
+
+    let entry = Region::new(atoms, inputs, program.output_ids().to_vec(), instructions.collect());
+    with_entry_region(&program, entry)
 }
 
 /// Returns `program` with `entry` as its entry region and without the regions that this leaves unused.

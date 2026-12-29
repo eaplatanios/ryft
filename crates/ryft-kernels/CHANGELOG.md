@@ -62,6 +62,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   and interpretation use that range to check initialization and conflicts with pending accesses.
 - Added pullbacks of additive loops and tile loads at positions read from a table. Overlapping contributions use atomic
   `F32` additions. The order of additions can vary between runs.
+- Added `VerifiedKernel::pullback_with_saved_outputs` to reuse selected results of a forward call when computing
+  gradients.
 
 ### Changed
 
