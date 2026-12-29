@@ -8,7 +8,6 @@ use crate::renderers::conversations::{
     RenderedConversationBuilder, Role, Tool, ToolCall, ToolDeclaration, ToolResult,
 };
 use crate::renderers::json::{JsonError, JsonFormat, JsonValue, write_string};
-use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
     ArgumentSyntax, ResponseEnd, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter,
     ToolCallDelta, ValueDelta,
@@ -16,10 +15,8 @@ use crate::renderers::responses::{
 use crate::renderers::{Renderer, RendererError, impl_render_methods, require_special_token};
 use crate::{Annotations, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, Tokens};
 
-use self::GlmResponseState::{Call, Content, Reasoning};
-use self::GlmToolCallState::{BeforeKey, BeforeValue, Complete, Key, Name, Value};
-
-// TODO(eaplatanios): Review this module.
+/// Context length in tokens, given by `max_position_embeddings` in the text configuration of each release.
+pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
 
 /// Chat template of a GLM checkpoint. The variants share the response syntax and a context of
 /// [`MAXIMUM_SEQUENCE_LENGTH`] tokens.
@@ -73,9 +70,6 @@ impl GlmTemplate {
     }
 }
 
-/// Context length in tokens, given by `max_position_embeddings` in the text configuration of each release.
-pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
-
 /// Text of the tool declarations before the first tool.
 const TOOLS_START: &str = concat!(
     "\n# Tools\n\n",
@@ -96,7 +90,7 @@ const TOOL_CALL_EXAMPLE: &str = concat!(
     "<arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>",
 );
 
-/// [`Renderer`] for GLM 5.2, 5.3 and 5.4. Select the checkpoint with [`GlmTemplate`].
+/// [`Renderer`] for GLM 5.2, 5.3, and 5.4. Select the checkpoint with [`GlmTemplate`].
 ///
 /// # Format
 ///
@@ -107,7 +101,7 @@ const TOOL_CALL_EXAMPLE: &str = concat!(
 /// Conversation                      Tokens
 /// ────────────────────────────      ──────────────────────────────────────────────────────────────────
 ///                                   [gMASK]<sop>
-/// Reasoning effort                  <|system|>Reasoning Effort: Max
+/// Reasoning Effort                  <|system|>Reasoning Effort: Max
 /// Tools                             <|system|>\n# Tools\n\n…
 /// User       Text("Paris?")         <|user|>Paris?
 /// Assistant  Reasoning("Hm")        <|assistant|><think>Hm</think>
@@ -131,7 +125,7 @@ const TOOL_CALL_EXAMPLE: &str = concat!(
 ///     written as it is, and every other value is written as JSON with [`JsonFormat::Spaced`].
 ///   - Consecutive tool messages share one turn. GLM 5.3 and 5.4 render results in the order of the preceding
 ///     assistant's calls if the identifiers on each side are non-empty and unique and each result matches a call.
-///     Otherwise they keep the supplied order, as GLM 5.2 always does. The output omits names and identifiers.
+///     Otherwise, they keep the supplied order, as GLM 5.2 always does. The output omits names and identifiers.
 ///
 /// Use [`Self::with_preserve_reasoning`] to control whether authored reasoning before the last user message appears.
 /// GLM 5.2 drops it by default. GLM 5.3 and 5.4 keep it.
@@ -139,11 +133,14 @@ const TOOL_CALL_EXAMPLE: &str = concat!(
 /// # Media
 ///
 /// GLM 5.4 accepts images and video in messages and tool results. Supply feature counts after spatial merging and one
-/// [`VideoFrame`](crate::VideoFrame) per temporal group, with the timestamp of its first frame in whole seconds. The
-/// renderer follows the [release processor] and writes each frame as an image followed by its timestamp. The vision
-/// encoder supplies the features separately. The model has no audio encoder. Earlier releases accept only text.
+/// [`VideoFrame`](crate::VideoFrame) per temporal group, with the timestamp of its first frame. The renderer follows
+/// the [release processor] and writes each frame as an image followed by its timestamp rounded to the nearest tenth
+/// of a second. The vision encoder supplies the features separately. The model has no audio encoder. Earlier releases
+/// accept only text.
 ///
-/// [release processor]: https://huggingface.co/zai-org/GLM-5.4/blob/main/processor_config.json
+/// At a rounding boundary, converting a floating-point timestamp to [`Duration`](std::time::Duration) can lose a
+/// fraction of a nanosecond that affects the last digit. To reproduce the processor's text exactly in this case,
+/// format the original seconds with one decimal place before converting the result to a duration.
 ///
 /// # Tokenizer
 ///
@@ -152,8 +149,7 @@ const TOOL_CALL_EXAMPLE: &str = concat!(
 /// [markers](GlmTemplate::special_tokens) such as `<think>` and `<tool_call>`, so flag them after loading it.
 ///
 /// ```rust,no_run
-/// use ryft_sequences::{GlmRenderer, GlmTemplate, HuggingFaceTokenizer};
-///
+/// # use ryft_sequences::{GlmRenderer, GlmTemplate, HuggingFaceTokenizer};
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let template = GlmTemplate::V5_4;
 /// let tokenizer = HuggingFaceTokenizer::from_file("tokenizer.json")?.with_special_tokens(template.special_tokens())?;
@@ -214,13 +210,14 @@ const TOOL_CALL_EXAMPLE: &str = concat!(
 ///
 /// The renderer rejects text after a tool call, so keep the sampled tokens of such a response.
 ///
-/// [response template]: https://huggingface.co/zai-org/GLM-5.4/blob/main/tokenizer_config.json
-///
 /// The format does not distinguish the string `"3"` from the number `3` in the arguments of a tool call. An argument is
 /// a string if it is not valid JSON or if its schema accepts a string but not the type of the JSON value. For example,
 /// `3` is a string and `null` is not if the schema accepts strings and `null`. Every other argument becomes the
 /// corresponding JSON value. [`Renderer::response_parser`] reads the schemas from the tool declarations in the prompt,
 /// while [`Renderer::parse`] has none. See [`GlmResponseFormat::with_tools`] for the schemas that accept a string.
+///
+/// [release processor]: https://huggingface.co/zai-org/GLM-5.4/blob/main/processor_config.json
+/// [response template]: https://huggingface.co/zai-org/GLM-5.4/blob/main/tokenizer_config.json
 #[derive(Clone, Debug)]
 pub struct GlmRenderer<T: Tokenizer> {
     /// Tokenizer of the model.
@@ -282,13 +279,13 @@ impl<T: Tokenizer> GlmRenderer<T> {
             },
         };
         let stop_tokens = [special_tokens.end_of_text, special_tokens.user, special_tokens.observation];
-
         let preserve_reasoning = template != GlmTemplate::V5_2;
         Ok(Self { tokenizer, template, preserve_reasoning, special_tokens, stop_tokens })
     }
 
     /// Sets whether to keep reasoning before the last user message. Passing `true` corresponds to setting
     /// `clear_thinking` to `false` in the chat template.
+    #[inline]
     pub fn with_preserve_reasoning(mut self, preserve_reasoning: bool) -> Self {
         self.preserve_reasoning = preserve_reasoning;
         self
@@ -356,12 +353,14 @@ impl<T: Tokenizer> GlmRenderer<T> {
                 });
             }
         };
+
         let thinking = effort.is_some();
 
         conversation.validate()?;
         let messages = conversation.messages();
 
         rendering.push_tokens(&[special_tokens.mask, special_tokens.sequence_start])?;
+
         if let Some(effort) = effort {
             rendering.begin_turn();
             rendering.begin_region(Region::Setting);
@@ -370,6 +369,7 @@ impl<T: Tokenizer> GlmRenderer<T> {
             rendering.push_text(effort, None);
             rendering.end_region();
         }
+
         if !conversation.tools().is_empty() {
             self.render_role(rendering, TurnState::Closed, special_tokens.system)?;
             self.render_tools(rendering, conversation.tools())?;
@@ -381,12 +381,14 @@ impl<T: Tokenizer> GlmRenderer<T> {
             if state == TurnState::Stopped(special_tokens.end_of_text) {
                 return Err(RendererError::InvalidConversation {
                     message: format!(
-                        "the `{}` message at index {index} follows sampled tokens that end the conversation with \
-                        `<|endoftext|>`",
+                        "the `{}` message at index {} follows sampled tokens \
+                         that end the conversation with `<|endoftext|>`",
                         message.role(),
+                        index,
                     ),
                 });
             }
+
             if message.is_response() && state == TurnState::Unfinished {
                 return Err(RendererError::InvalidConversation {
                     message: format!(
@@ -407,10 +409,12 @@ impl<T: Tokenizer> GlmRenderer<T> {
                 Role::Assistant => special_tokens.assistant,
                 Role::Tool => special_tokens.observation,
             };
+
             // The first tool message renders the complete observation in the order chosen by the template.
             if message.role() == Role::Tool && index > 0 && messages[index - 1].role() == Role::Tool {
                 continue;
             }
+
             self.render_role(rendering, state, role)?;
             if message.role() != Role::Tool {
                 rendering.add_message(index);
@@ -445,6 +449,7 @@ impl<T: Tokenizer> GlmRenderer<T> {
                         if in_thought && stop_token.is_none() && index + 1 < messages.len() {
                             rendering.push_tokens(&[special_tokens.think_end])?;
                         }
+
                         match stop_token {
                             Some(token) => TurnState::Stopped(token),
                             None if message.is_complete() => TurnState::Unfinished,
@@ -617,11 +622,12 @@ impl<T: Tokenizer> GlmRenderer<T> {
                     rendering.push_tokens(&[media.image_start])?;
                     rendering.push_media(MediaKind::Video, media.image, frame.token_count(), index)?;
                     rendering.push_tokens(&[media.image_end])?;
-                    rendering.push_text(&format!("{}.0 seconds", frame.timestamp()), None);
+                    rendering.push_text(&format!("{:.1} seconds", frame.timestamp().as_secs_f64()), None);
                 }
                 rendering.push_tokens(&[media.video_end])?;
             }
         }
+
         Ok(())
     }
 
@@ -643,6 +649,7 @@ impl<T: Tokenizer> GlmRenderer<T> {
             rendering.end_region();
             rendering.push_text("\n", None);
         }
+
         rendering.push_text(TOOLS_END, None);
         rendering.push_tokens(&self.tokenizer.encode(TOOL_CALL_EXAMPLE, SpecialTokenEncoding::Parse)?)
     }
@@ -710,6 +717,7 @@ impl<T: Tokenizer> GlmRenderer<T> {
                 MessagePart::Commentary(_) | MessagePart::Reasoning(_) | MessagePart::ToolResult(_) => {}
             }
         }
+
         rendering.set_supervised(false)
     }
 
@@ -792,17 +800,18 @@ impl GlmResponseFormat {
     /// Creates the response format for `template`. Set `in_thought` if the prompt opens a thought.
     /// Use [`Renderer::response_parser`] when the rendered prompt is available so the parser can also recover tool
     /// schemas and any response that the prompt continues.
+    #[inline]
     pub fn new(template: GlmTemplate, in_thought: bool) -> Self {
         Self {
             tools: Vec::new(),
-            state: if in_thought { Reasoning } else { Content },
+            state: if in_thought { GlmResponseState::Reasoning } else { GlmResponseState::Content },
             allows_implicit_think_end: template == GlmTemplate::V5_4,
         }
     }
 
     /// Returns this format with `tools`. An argument is a string if it is not valid JSON or if its schema accepts a
-    /// string but not the type of the JSON value. The accepted types are those in `type` or, without it, in `anyOf`. A
-    /// schema with neither of them (e.g., one that uses `$ref`, `oneOf` or `enum`) does not count as accepting a
+    /// string but not the type of the JSON value. The accepted types are those in `type` or, without it, in `anyOf`.
+    /// A schema with neither of them (e.g., one that uses `$ref`, `oneOf` or `enum`) does not count as accepting a
     /// string.
     #[inline]
     pub fn with_tools(mut self, tools: Vec<Tool>) -> Self {
@@ -814,12 +823,12 @@ impl GlmResponseFormat {
 impl ResponseFormat for GlmResponseFormat {
     fn markers(&self) -> &[&str] {
         match &self.state {
-            Reasoning if self.allows_implicit_think_end => {
+            GlmResponseState::Reasoning if self.allows_implicit_think_end => {
                 &["</think>", "<tool_call>", "<|endoftext|>", "<|user|>", "<|observation|>"]
             }
-            Reasoning => &["</think>", "<|endoftext|>", "<|user|>", "<|observation|>"],
-            Content => &["<tool_call>", "<|endoftext|>", "<|user|>", "<|observation|>"],
-            Call(call) => call.markers(),
+            GlmResponseState::Reasoning => &["</think>", "<|endoftext|>", "<|user|>", "<|observation|>"],
+            GlmResponseState::Content => &["<tool_call>", "<|endoftext|>", "<|user|>", "<|observation|>"],
+            GlmResponseState::Call(call) => call.markers(),
         }
     }
 
@@ -830,41 +839,43 @@ impl ResponseFormat for GlmResponseFormat {
         writer: &mut ResponseWriter,
     ) -> Result<(), RendererError> {
         match (&mut self.state, piece) {
-            (_, Marker("<|endoftext|>" | "<|user|>" | "<|observation|>")) => {
+            (_, ResponsePiece::Marker("<|endoftext|>" | "<|user|>" | "<|observation|>")) => {
                 self.finish(range.start, writer)?;
                 writer.end_response();
             }
-            (Reasoning, Text(text)) => {
+            (GlmResponseState::Reasoning, ResponsePiece::Text(text)) => {
                 if writer.open_part().is_none() {
                     writer.start_part(ResponsePartKind::Reasoning, range.start);
                 }
                 writer.push_text(text);
             }
-            (Reasoning, Marker("</think>")) => {
+            (GlmResponseState::Reasoning, ResponsePiece::Marker("</think>")) => {
                 writer.end_part(range.end);
-                self.state = Content;
+                self.state = GlmResponseState::Content;
             }
-            (Content, Text(text)) => {
+            (GlmResponseState::Content, ResponsePiece::Text(text)) => {
                 if writer.open_part().is_none() {
                     writer.start_part(ResponsePartKind::Text, range.start);
                 }
                 writer.push_text(text);
             }
-            (state @ (Reasoning | Content), Marker("<tool_call>"))
-                if self.allows_implicit_think_end || matches!(state, Content) =>
-            {
+            (
+                state @ (GlmResponseState::Reasoning | GlmResponseState::Content),
+                ResponsePiece::Marker("<tool_call>"),
+            ) if self.allows_implicit_think_end || matches!(state, GlmResponseState::Content) => {
                 writer.end_part(range.start);
                 writer.start_part(ResponsePartKind::ToolCall, range.start);
-                self.state = Call(GlmToolCall::strict());
+                self.state = GlmResponseState::Call(GlmToolCall::strict());
             }
-            (Call(call), Text(_)) if writer.is_partial_marker() && call.state == Name => {}
-            (Call(call), piece) => {
+            (GlmResponseState::Call(call), ResponsePiece::Text(_))
+                if writer.is_partial_marker() && call.state == GlmToolCallState::Name => {}
+            (GlmResponseState::Call(call), piece) => {
                 call.process_piece(piece, range, writer, &self.tools)?;
                 if call.is_complete() {
-                    self.state = Content;
+                    self.state = GlmResponseState::Content;
                 }
             }
-            (_, Marker(_)) => {
+            (_, ResponsePiece::Marker(_)) => {
                 return Err(RendererError::MalformedResponse {
                     message: format!("unexpected control token at position {}", range.start),
                 });
@@ -875,13 +886,13 @@ impl ResponseFormat for GlmResponseFormat {
 
     fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
         match &mut self.state {
-            Reasoning => {
+            GlmResponseState::Reasoning => {
                 return Err(RendererError::MalformedResponse {
                     message: "the reasoning at position 0 ends without `</think>`".to_string(),
                 });
             }
-            Content => writer.end_part(position),
-            Call(call) => return call.finish(position, writer),
+            GlmResponseState::Content => writer.end_part(position),
+            GlmResponseState::Call(call) => return call.finish(position, writer),
         }
         Ok(())
     }
@@ -890,8 +901,8 @@ impl ResponseFormat for GlmResponseFormat {
 /// Reads one GLM call after `<tool_call>` in a custom [response format](ResponseFormat).
 ///
 /// Start a [tool call part](ResponsePartKind::ToolCall) on the opener and delegate marker selection and each following
-/// piece to this parser until [`Self::is_complete`]. The parser emits the name at `<arg_key>` or `</tool_call>`,
-/// each key at `</arg_key>` and each [literal](ValueDelta::Literal) at `</arg_value>`. The consumer interprets these
+/// piece to this parser until [`Self::is_complete`]. The parser emits the name at `<arg_key>` or `</tool_call>`, each
+/// key at `</arg_key>` and each [literal](ValueDelta::Literal) at `</arg_value>`. The consumer interprets these
 /// unmodified fields using its own naming and typing rules. The closing marker ends the part.
 ///
 /// This parser ignores text between arguments and accepts a closing marker after an unpaired key. On interruption,
@@ -914,6 +925,7 @@ pub struct GlmToolCall {
 
 impl GlmToolCall {
     /// Starts at the first byte of the function name.
+    #[inline]
     pub fn new() -> Self {
         Self::default()
     }
@@ -924,6 +936,7 @@ impl GlmToolCall {
     }
 
     /// Returns whether the parser has consumed `</tool_call>`.
+    #[inline]
     pub fn is_complete(&self) -> bool {
         matches!(self.state, GlmToolCallState::Complete)
     }
@@ -939,26 +952,30 @@ impl GlmToolCall {
         let end = writer.bytes().start;
         let bytes = end.saturating_sub(self.text.len())..end;
         match (self.state, piece) {
-            (Name | Key | Value, Text(text)) => self.text.push_str(text),
-            (Name, Marker("<arg_key>" | "</tool_call>")) => {
+            (GlmToolCallState::Name | GlmToolCallState::Key | GlmToolCallState::Value, ResponsePiece::Text(text)) => {
+                self.text.push_str(text)
+            }
+            (GlmToolCallState::Name, ResponsePiece::Marker("<arg_key>" | "</tool_call>")) => {
                 if let Some(validation) = &mut self.validation {
                     validation.tool = tools.iter().position(|tool| tool.name() == self.text);
                 }
                 writer.push_tool_call_from(ToolCallDelta::Name(take(&mut self.text)), bytes);
                 self.arguments_start = end;
-                self.state = BeforeKey;
+                self.state = GlmToolCallState::BeforeKey;
                 return self.process_piece(piece, range, writer, tools);
             }
-            (BeforeKey, Marker("<arg_key>")) => self.state = Key,
-            (Key, Marker("</arg_key>")) => {
+            (GlmToolCallState::BeforeKey, ResponsePiece::Marker("<arg_key>")) => self.state = GlmToolCallState::Key,
+            (GlmToolCallState::Key, ResponsePiece::Marker("</arg_key>")) => {
                 if let Some(validation) = &mut self.validation {
                     validation.key.clone_from(&self.text);
                 }
                 writer.push_tool_call_from(ToolCallDelta::Argument(take(&mut self.text)), bytes);
-                self.state = BeforeValue;
+                self.state = GlmToolCallState::BeforeValue;
             }
-            (BeforeValue, Marker("<arg_value>")) => self.state = Value,
-            (Value, Marker("</arg_value>")) => {
+            (GlmToolCallState::BeforeValue, ResponsePiece::Marker("<arg_value>")) => {
+                self.state = GlmToolCallState::Value
+            }
+            (GlmToolCallState::Value, ResponsePiece::Marker("</arg_value>")) => {
                 let text = take(&mut self.text);
                 let string =
                     self.validation.as_mut().is_some_and(|validation| validation.commit_argument(tools, &text));
@@ -971,11 +988,11 @@ impl GlmToolCall {
                 } else {
                     writer.push_tool_call_from(ToolCallDelta::Value(ValueDelta::Literal(text)), bytes);
                 }
-                self.state = BeforeKey;
+                self.state = GlmToolCallState::BeforeKey;
             }
-            (BeforeKey | BeforeValue, Marker("</tool_call>")) => {
+            (GlmToolCallState::BeforeKey | GlmToolCallState::BeforeValue, ResponsePiece::Marker("</tool_call>")) => {
                 if let Some(validation) = &self.validation {
-                    if self.state == BeforeValue {
+                    if self.state == GlmToolCallState::BeforeValue {
                         return Err(RendererError::MalformedResponse {
                             message: format!("unexpected control token at position {}", range.start),
                         });
@@ -990,22 +1007,22 @@ impl GlmToolCall {
                 }
                 writer.annotate_arguments(self.arguments_start..end, ArgumentSyntax::Native);
                 writer.end_part(range.end);
-                self.state = Complete;
+                self.state = GlmToolCallState::Complete;
             }
-            (BeforeKey | BeforeValue, Text(_)) => {
+            (GlmToolCallState::BeforeKey | GlmToolCallState::BeforeValue, ResponsePiece::Text(_)) => {
                 if self.validation.is_some() {
-                    let next = if self.state == BeforeKey { "<arg_key>" } else { "<arg_value>" };
+                    let next = if self.state == GlmToolCallState::BeforeKey { "<arg_key>" } else { "<arg_value>" };
                     return Err(RendererError::MalformedResponse {
                         message: format!("expected `{next}` at position {}", range.start),
                     });
                 }
             }
-            (Complete, Text(_)) => {
+            (GlmToolCallState::Complete, ResponsePiece::Text(_)) => {
                 return Err(RendererError::MalformedResponse {
                     message: format!("unexpected text at position {}", range.start),
                 });
             }
-            (_, Marker(_)) => {
+            (_, ResponsePiece::Marker(_)) => {
                 return Err(RendererError::MalformedResponse {
                     message: format!("unexpected control token at position {}", range.start),
                 });
@@ -1018,7 +1035,7 @@ impl GlmToolCall {
 impl ResponseFormat for GlmToolCall {
     fn markers(&self) -> &[&str] {
         match self.state {
-            Value => &["</arg_value>"],
+            GlmToolCallState::Value => &["</arg_value>"],
             _ if self.validation.is_some() => &[
                 "<tool_call>",
                 "</tool_call>",
@@ -1030,10 +1047,10 @@ impl ResponseFormat for GlmToolCall {
                 "<|user|>",
                 "<|observation|>",
             ],
-            Name | BeforeKey => &["<arg_key>", "</tool_call>"],
-            Key => &["</arg_key>"],
-            BeforeValue => &["<arg_value>", "</tool_call>"],
-            Complete => &[],
+            GlmToolCallState::Name | GlmToolCallState::BeforeKey => &["<arg_key>", "</tool_call>"],
+            GlmToolCallState::Key => &["</arg_key>"],
+            GlmToolCallState::BeforeValue => &["<arg_value>", "</tool_call>"],
+            GlmToolCallState::Complete => &[],
         }
     }
 
@@ -1046,9 +1063,11 @@ impl ResponseFormat for GlmToolCall {
         if writer.is_partial_marker() {
             return Ok(());
         }
-        if writer.open_part().is_none() && self.state == Name {
+
+        if writer.open_part().is_none() && self.state == GlmToolCallState::Name {
             writer.start_part(ResponsePartKind::ToolCall, range.start);
         }
+
         self.process_piece(piece, range, writer, &[])
     }
 
@@ -1057,19 +1076,22 @@ impl ResponseFormat for GlmToolCall {
         if self.is_complete() {
             return Ok(());
         }
+
         if self.validation.is_some() && !writer.is_interrupted() {
             let start = writer.part_start();
             return Err(RendererError::MalformedResponse {
                 message: format!("the tool call at position {start} ends without `</tool_call>`"),
             });
         }
-        if self.state == Name && !self.text.is_empty() {
+
+        if self.state == GlmToolCallState::Name && !self.text.is_empty() {
             let end = writer.bytes().start;
             let bytes = end.saturating_sub(self.text.len())..end;
             writer.interrupt_tool_call(take(&mut self.text), bytes);
         } else {
             writer.end(ResponseEnd::Interrupted { tool_name: None });
         }
+
         Ok(())
     }
 }
@@ -1226,8 +1248,8 @@ impl GlmCallValidation {
     }
 }
 
-/// Returns the results in call order if their identifiers determine that order unambiguously. A partial set of
-/// results is valid. A missing, empty, duplicate or unknown identifier preserves the order of the entire input.
+/// Returns the results in call order if their identifiers determine that order unambiguously. A partial set of results
+/// is valid. A missing, empty, duplicate or unknown identifier preserves the order of the entire input.
 fn order_results<'a>(
     assistant: &Message,
     messages: impl Iterator<Item = (usize, &'a Message)>,
@@ -1251,6 +1273,7 @@ fn order_results<'a>(
             ordered[position] = Some((index, part, result));
         }
     }
+
     Some(ordered.into_iter().flatten())
 }
 
@@ -1273,8 +1296,9 @@ fn validate_parts(message: &Message, thinking: bool, template: GlmTemplate) -> R
                     message: format!("the {} format has no commentary", template.name()),
                 });
             }
-            // Empty reasoning renders nothing unless the model continues it.
-            MessagePart::Reasoning(text) if text.is_empty() && message.open_part() != Some(index) => {}
+            MessagePart::Reasoning(text) if text.is_empty() && message.open_part() != Some(index) => {
+                // Empty reasoning renders nothing unless the model continues it.
+            }
             MessagePart::Reasoning(_) if index > 0 => {
                 return Err(RendererError::InvalidConversation {
                     message: format!(
@@ -1355,6 +1379,7 @@ mod tests {
     use std::env::var;
     use std::path::Path;
     use std::slice::from_ref;
+    use std::time::Duration;
 
     use pretty_assertions::assert_eq;
     use serde_json::json;
@@ -2089,7 +2114,10 @@ mod tests {
         let conversation = Conversation::new(vec![
             Message::new(Role::User).with_content_part(ContentPart::Image { token_count: 2 }),
             Message::new(Role::Tool).with_tool_result(ToolResult::new(vec![ContentPart::Video {
-                frames: vec![VideoFrame::new(0, 1), VideoFrame::new(3, 2)],
+                frames: vec![
+                    VideoFrame::new(Duration::from_millis(1_250), 1),
+                    VideoFrame::new(Duration::from_millis(1_750), 2),
+                ],
             }])),
         ]);
         let aligned = renderer.render_with_alignment(&conversation).unwrap();
@@ -2099,7 +2127,7 @@ mod tests {
         let start = tokens(renderer.tokenizer(), START).len();
         assert_eq!(rendered.image_spans(), from_ref(&(start + 2..start + 4)));
         let first = start + 9;
-        let second = first + 3 + "0.0 seconds".len();
+        let second = first + 3 + "1.2 seconds".len();
         assert_eq!(rendered.video_spans(), &[first..first + 1, second..second + 2]);
         assert_eq!(rendered.supervision(), vec![false; rendered.tokens().len()]);
         assert_labels(
@@ -2111,8 +2139,8 @@ mod tests {
                 ("<|begin_of_image|><|image|><|image|><|end_of_image|>", Region::Part { message: 0, part: 0 }),
                 (
                     concat!(
-                        "<tool_response><|begin_of_video|><|begin_of_image|><|image|><|end_of_image|>0.0 seconds",
-                        "<|begin_of_image|><|image|><|image|><|end_of_image|>3.0 seconds",
+                        "<tool_response><|begin_of_video|><|begin_of_image|><|image|><|end_of_image|>1.2 seconds",
+                        "<|begin_of_image|><|image|><|image|><|end_of_image|>1.8 seconds",
                         "<|end_of_video|></tool_response>",
                     ),
                     Region::Part { message: 1, part: 0 },
@@ -2124,7 +2152,10 @@ mod tests {
             (ContentPart::Audio { token_count: 1 }, "GLM 5.4 does not accept audio"),
             (ContentPart::ImageGrid { rows: 1, columns: 1 }, "the GLM 5.4 format has no image grids"),
             (ContentPart::video(1, []), "video timestamps must be non-empty and in presentation order"),
-            (ContentPart::video(1, [2, 1]), "video timestamps must be non-empty and in presentation order"),
+            (
+                ContentPart::video(1, [2, 1].map(Duration::from_millis)),
+                "video timestamps must be non-empty and in presentation order",
+            ),
         ] {
             let conversation = Conversation::new(vec![Message::new(Role::User).with_content_part(content)]);
             assert!(matches!(
@@ -2163,7 +2194,8 @@ mod tests {
                 "the GLM 5.2 renderer accepts only text",
             ),
             (
-                Message::new(Role::Tool).with_tool_result(ToolResult::new(vec![ContentPart::video(1, [0])])),
+                Message::new(Role::Tool)
+                    .with_tool_result(ToolResult::new(vec![ContentPart::video(1, [Duration::ZERO])])),
                 "the GLM 5.2 renderer accepts only text",
             ),
             (Message::text(Role::User, "A").with_reasoning("B"), "the `user` message at index 0 cannot have reasoning"),
@@ -2558,22 +2590,22 @@ mod tests {
         let renderer = release_renderer(GlmTemplate::V5_4);
         assert_reasoning_and_tool_order(&renderer);
 
-        // Glm5NextProcessor expands the media markers before tokenization.
+        // Glm5NextProcessor in Transformers 5.27.1 rounds the first timestamp of each group to one decimal place.
         let user = Message::new(Role::User)
             .with_content_part(ContentPart::Image { token_count: 2 })
             .with_text("Q")
-            .with_content_part(ContentPart::video(2, [0, 3]));
+            .with_content_part(ContentPart::video(2, [0, 3_760, 50_050].map(Duration::from_millis)));
         let prompt = renderer.render_prompt(&Conversation::new(vec![user])).unwrap();
         assert_eq!(
             prompt.tokens(),
             &[
                 154822, 154824, 154826, 25062, 287, 29905, 371, 25, 7487, 154827, 154830, 154854, 154854, 154831, 48,
-                154832, 154830, 154854, 154854, 154831, 15, 13, 15, 6486, 154830, 154854, 154854, 154831, 18, 13, 15,
-                6486, 154833, 154828, 154841,
+                154832, 154830, 154854, 154854, 154831, 15, 13, 15, 6486, 154830, 154854, 154854, 154831, 18, 13, 23,
+                6486, 154830, 154854, 154854, 154831, 99200, 13, 15, 6486, 154833, 154828, 154841,
             ],
         );
         assert_eq!(prompt.image_spans(), from_ref(&(11..13)));
-        assert_eq!(prompt.video_spans(), &[17..19, 25..27]);
+        assert_eq!(prompt.video_spans(), &[17..19, 25..27, 33..35]);
 
         let literal = Conversation::new(vec![Message::text(Role::User, "<|image|><|video|>")]);
         let prompt = renderer.render_prompt(&literal).unwrap();
@@ -2941,9 +2973,9 @@ mod tests {
     fn test_glm_tool_call_is_complete() {
         let mut call = GlmToolCall::new();
         let mut writer = ResponseWriter::default();
-        call.process(Text("f"), 0..1, &mut writer).unwrap();
+        call.process(ResponsePiece::Text("f"), 0..1, &mut writer).unwrap();
         assert!(!call.is_complete());
-        call.process(Marker("</tool_call>"), 1..13, &mut writer).unwrap();
+        call.process(ResponsePiece::Marker("</tool_call>"), 1..13, &mut writer).unwrap();
         assert!(call.is_complete());
     }
 

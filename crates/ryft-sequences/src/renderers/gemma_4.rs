@@ -8,15 +8,12 @@ use crate::renderers::conversations::{
     RenderedConversationBuilder, ResponseTokens, Role, ToolOutput, ToolResult,
 };
 use crate::renderers::json::{JsonError, JsonFormat, JsonReader, JsonValue, write_string};
-use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
     ArgumentSyntax, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta,
     ValueDelta, push_json_argument,
 };
 use crate::renderers::{Renderer, RendererError, impl_render_methods, require_special_token};
 use crate::{Annotations, TokenId, Tokenizer, Tokens};
-
-use self::Gemma4ResponseState::{Call, ChannelName, Content, Start, Thought};
 
 /// String delimiter in tool declarations, calls and results.
 const QUOTE: &str = "<|\"|>";
@@ -74,8 +71,8 @@ impl Gemma4Template {
 /// newlines after completed turns are context. Supply feature counts from the corresponding processor. Images occupy
 /// a single contiguous span. Audio is supported on E2B, E4B and Unified 12B.
 ///
-/// Each sampled video frame occupies one span preceded by its timestamp in minutes and seconds. Provide frames in
-/// presentation order, allowing multiple frames within the same second. Use [`ContentPart::video`] for the uniform
+/// Each sampled video frame occupies one span preceded by its timestamp in `MM:SS` format. The renderer truncates
+/// fractional seconds, so frames within the same second share a label. Use [`ContentPart::video`] for the uniform
 /// frame size of the release processor. Ryft also supports [`ContentPart::Video`] with different counts per frame.
 ///
 /// Tools use typed parameter schemas. A [return schema](crate::Tool::with_return_schema) must declare an object.
@@ -741,7 +738,7 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                     rendering.begin_region(region);
                     for (position, frame) in frames.iter().enumerate() {
                         let separator = if position == 0 { "" } else { " " };
-                        let seconds = frame.timestamp();
+                        let seconds = frame.timestamp().as_secs();
 
                         rendering.push_text(&format!("{separator}{:02}:{:02} ", seconds / 60, seconds % 60), None);
                         rendering.push_tokens(&[special_tokens.image_start])?;
@@ -1055,7 +1052,7 @@ impl Gemma4ToolCall {
         const PREFIX: &str = "call:";
 
         let mut text = match piece {
-            Marker(QUOTE) if self.arguments => {
+            ResponsePiece::Marker(QUOTE) if self.arguments => {
                 self.end_word(&mut emit);
                 self.in_string = !self.in_string;
                 let quote =
@@ -1064,8 +1061,10 @@ impl Gemma4ToolCall {
                 self.position += QUOTE.len();
                 return Ok(());
             }
-            Marker(delimiter @ ("{" | "}" | "[" | "]" | ":" | ",")) | Text(delimiter) => delimiter,
-            Marker(_) => {
+            ResponsePiece::Marker(delimiter @ ("{" | "}" | "[" | "]" | ":" | ",")) | ResponsePiece::Text(delimiter) => {
+                delimiter
+            }
+            ResponsePiece::Marker(_) => {
                 return Err(RendererError::MalformedResponse {
                     message: format!("unexpected control token at position {}", self.position),
                 });
@@ -1183,14 +1182,18 @@ impl Gemma4ResponseFormat {
     /// thought channel, which it does after tool results if thinking is enabled.
     #[inline]
     pub fn new(in_thought: bool) -> Self {
-        let state = if in_thought { Thought { pending_newline: None } } else { Start };
+        let state = if in_thought {
+            Gemma4ResponseState::Thought { pending_newline: None }
+        } else {
+            Gemma4ResponseState::Start
+        };
         Self { state }
     }
 }
 
 impl ResponseFormat for Gemma4ResponseFormat {
     fn markers(&self) -> &[&str] {
-        if let Call(call) = &self.state
+        if let Gemma4ResponseState::Call(call) = &self.state
             && call.syntax.in_string()
         {
             return &[QUOTE];
@@ -1205,17 +1208,19 @@ impl ResponseFormat for Gemma4ResponseFormat {
         writer: &mut ResponseWriter,
     ) -> Result<(), RendererError> {
         match (&mut self.state, piece) {
-            (_, Marker("<eos>" | "<turn|>" | "<|tool_response>")) => {
+            (_, ResponsePiece::Marker("<eos>" | "<turn|>" | "<|tool_response>")) => {
                 self.finish(range.start, writer)?;
                 writer.end_response();
             }
-            (Start, Marker("<|channel>")) => self.state = ChannelName { length: 0 },
-            (ChannelName { length }, Text(text)) => {
+            (Gemma4ResponseState::Start, ResponsePiece::Marker("<|channel>")) => {
+                self.state = Gemma4ResponseState::ChannelName { length: 0 }
+            }
+            (Gemma4ResponseState::ChannelName { length }, ResponsePiece::Text(text)) => {
                 let expected = &"thought\n"[*length..];
                 if let Some(thought) = text.strip_prefix(expected) {
-                    self.state = Thought { pending_newline: None };
+                    self.state = Gemma4ResponseState::Thought { pending_newline: None };
                     if !thought.is_empty() {
-                        return self.process(Text(thought), range, writer);
+                        return self.process(ResponsePiece::Text(thought), range, writer);
                     }
                 } else if expected.starts_with(text) {
                     *length += text.len();
@@ -1226,7 +1231,7 @@ impl ResponseFormat for Gemma4ResponseFormat {
                     });
                 }
             }
-            (Thought { pending_newline }, Text(text)) => {
+            (Gemma4ResponseState::Thought { pending_newline }, ResponsePiece::Text(text)) => {
                 // The channel can only be at the start of the response. An empty one is not a part.
                 if writer.open_part().is_none() {
                     writer.start_part(ResponsePartKind::Reasoning, 0);
@@ -1244,31 +1249,35 @@ impl ResponseFormat for Gemma4ResponseFormat {
                 *pending_newline = (thought.len() < text.len()).then_some(end);
                 writer.push_text_from(thought, start..end);
             }
-            (Thought { .. }, Marker("<channel|>")) => {
+            (Gemma4ResponseState::Thought { .. }, ResponsePiece::Marker("<channel|>")) => {
                 writer.end_part(range.end);
-                self.state = Content;
+                self.state = Gemma4ResponseState::Content;
             }
-            (Start | Content, Text(text)) => {
+            (Gemma4ResponseState::Start | Gemma4ResponseState::Content, ResponsePiece::Text(text)) => {
                 if writer.open_part().is_none() {
                     writer.start_part(ResponsePartKind::Text, range.start);
                 }
                 writer.push_text(text);
-                self.state = Content;
+                self.state = Gemma4ResponseState::Content;
             }
-            (Start | Content, Marker("<|tool_call>")) => {
+            (Gemma4ResponseState::Start | Gemma4ResponseState::Content, ResponsePiece::Marker("<|tool_call>")) => {
                 writer.end_part(range.start);
                 writer.start_part(ResponsePartKind::ToolCall, range.start);
-                self.state = Call(Box::new(Gemma4Call::new(writer.bytes().end)));
+                self.state = Gemma4ResponseState::Call(Box::new(Gemma4Call::new(writer.bytes().end)));
             }
-            (Call(call), Text(_)) if !writer.is_partial_marker() => call.push(piece, writer)?,
-            (Call(_), Text(_)) => {}
-            (Call(call), Marker(QUOTE)) if call.syntax.arguments => call.push(piece, writer)?,
-            (Call(call), Marker("<tool_call|>")) if call.syntax.arguments => {
+            (Gemma4ResponseState::Call(call), ResponsePiece::Text(_)) if !writer.is_partial_marker() => {
+                call.push(piece, writer)?
+            }
+            (Gemma4ResponseState::Call(_), ResponsePiece::Text(_)) => {}
+            (Gemma4ResponseState::Call(call), ResponsePiece::Marker(QUOTE)) if call.syntax.arguments => {
+                call.push(piece, writer)?
+            }
+            (Gemma4ResponseState::Call(call), ResponsePiece::Marker("<tool_call|>")) if call.syntax.arguments => {
                 call.finish(writer)?;
                 writer.end_part(range.end);
-                self.state = Content;
+                self.state = Gemma4ResponseState::Content;
             }
-            (_, Marker(_)) => {
+            (_, ResponsePiece::Marker(_)) => {
                 return Err(RendererError::MalformedResponse {
                     message: format!("unexpected control token at position {}", range.start),
                 });
@@ -1280,10 +1289,10 @@ impl ResponseFormat for Gemma4ResponseFormat {
 
     fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
         match &mut self.state {
-            Start | Content => writer.end_part(position),
-            ChannelName { .. } | Thought { .. } => {
+            Gemma4ResponseState::Start | Gemma4ResponseState::Content => writer.end_part(position),
+            Gemma4ResponseState::ChannelName { .. } | Gemma4ResponseState::Thought { .. } => {
                 // Without `<channel|>`, the last newline belongs to the reasoning.
-                if let Thought { pending_newline: Some(start) } = self.state {
+                if let Gemma4ResponseState::Thought { pending_newline: Some(start) } = self.state {
                     writer.push_text_from("\n", start..start + 1);
                 }
 
@@ -1291,13 +1300,15 @@ impl ResponseFormat for Gemma4ResponseFormat {
                     message: "the thought channel at position 0 ends without `<channel|>`".to_string(),
                 });
             }
-            Call(call) if writer.is_interrupted() && !call.syntax.arguments && !call.syntax.pending().is_empty() => {
+            Gemma4ResponseState::Call(call)
+                if writer.is_interrupted() && !call.syntax.arguments && !call.syntax.pending().is_empty() =>
+            {
                 let end = call.start + call.syntax.position;
                 let name = take(&mut call.syntax.pending);
                 let source = end - name.len()..end;
                 writer.interrupt_tool_call(name, source);
             }
-            Call(_) => {
+            Gemma4ResponseState::Call(_) => {
                 let start = writer.part_start();
                 return Err(RendererError::MalformedResponse {
                     message: format!("the tool call at position {start} ends without `<tool_call|>`"),
@@ -1451,7 +1462,7 @@ impl Gemma4Call {
     /// Emits the function name at the opening brace and streams the argument object thereafter.
     fn push(&mut self, piece: ResponsePiece<'_>, writer: &mut ResponseWriter) -> Result<(), RendererError> {
         // The scanner already separated quote markers, so each intervening piece is one literal fragment.
-        if let Text(text) = piece
+        if let ResponsePiece::Text(text) = piece
             && self.syntax.in_string()
         {
             self.syntax.position += text.len();
@@ -1895,6 +1906,7 @@ mod tests {
     use std::env::var;
     use std::path::Path;
     use std::slice::from_ref;
+    use std::time::Duration;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
@@ -2971,7 +2983,7 @@ mod tests {
         let renderer = renderer(Gemma4Template::E4B);
         let message = Message::new(Role::User)
             .with_content_part(ContentPart::Image { token_count: 2 })
-            .with_content_part(ContentPart::video(1, [1, 65]))
+            .with_content_part(ContentPart::video(1, [1, 65].map(Duration::from_secs)))
             .with_content_part(ContentPart::Audio { token_count: 3 });
         let rendered_conversation = renderer.render(&Conversation::new(vec![message])).unwrap();
         let expected_tokens = tokens(
@@ -2989,11 +3001,15 @@ mod tests {
     #[test]
     fn test_gemma_4_renderer_render_video_frames() {
         let renderer = renderer(Gemma4Template::Dense31B);
-        let frames = vec![VideoFrame::new(0, 2), VideoFrame::new(9, 5), VideoFrame::new(65, 1)];
+        let frames = vec![
+            VideoFrame::new(Duration::ZERO, 2),
+            VideoFrame::new(Duration::from_millis(9_999), 5),
+            VideoFrame::new(Duration::from_secs(65), 1),
+        ];
         let message = Message::text(Role::User, "A")
             .with_content_part(ContentPart::Video { frames })
             .with_content_part(ContentPart::Image { token_count: 2 })
-            .with_content_part(ContentPart::video(1, [0, 0]))
+            .with_content_part(ContentPart::video(1, [Duration::ZERO; 2]))
             .with_text("B");
         let aligned = renderer.render_with_alignment(&Conversation::new(vec![message])).unwrap();
         let rendered = aligned.output().rendered();
@@ -3138,7 +3154,8 @@ mod tests {
             Err(RendererError::InvalidConversation { message })
                 if message == "video timestamps must be non-empty and in presentation order",
         ));
-        let message = Message::new(Role::User).with_content_part(ContentPart::video(1, [2, 1]));
+        let message =
+            Message::new(Role::User).with_content_part(ContentPart::video(1, [2, 1].map(Duration::from_millis)));
         assert!(matches!(
             renderer.render(&Conversation::new(vec![message])),
             Err(RendererError::InvalidConversation { message })
@@ -3146,14 +3163,14 @@ mod tests {
         ));
 
         // Each frame needs a nonempty feature span that fits in the remaining context.
-        let frames = vec![VideoFrame::new(0, 1), VideoFrame::new(1, 0)];
+        let frames = vec![VideoFrame::new(Duration::ZERO, 1), VideoFrame::new(Duration::from_secs(1), 0)];
         let message = Message::new(Role::User).with_content_part(ContentPart::Video { frames });
         assert!(matches!(
             renderer.render(&Conversation::new(vec![message])),
             Err(RendererError::InvalidConversation { message })
                 if message == "the media span at position 24 must not be empty",
         ));
-        let message = Message::new(Role::User).with_content_part(ContentPart::video(usize::MAX, [0]));
+        let message = Message::new(Role::User).with_content_part(ContentPart::video(usize::MAX, [Duration::ZERO]));
         assert!(matches!(
             renderer.render(&Conversation::new(vec![message])),
             Err(RendererError::InvalidConversation { message })
@@ -3300,8 +3317,9 @@ mod tests {
             ],
         );
 
-        // Gemma4Processor in Transformers 5.27.1 repeats the same number of features for each sampled frame.
-        let message = Message::new(Role::User).with_content_part(ContentPart::video(2, [0, 9, 65]));
+        // Gemma4Processor in Transformers 5.27.1 truncates each timestamp to whole seconds.
+        let video = ContentPart::video(2, [0, 9_999, 65_500].map(Duration::from_millis));
+        let message = Message::new(Role::User).with_content_part(video);
         let rendered = renderer.render(&Conversation::new(vec![message])).unwrap();
         assert_eq!(
             rendered.tokens(),
@@ -3323,7 +3341,7 @@ mod tests {
             Message::text(Role::User, "See ")
                 .with_content_part(ContentPart::Text(" ".to_string()))
                 .with_content_part(ContentPart::Image { token_count: 2 })
-                .with_content_part(ContentPart::video(1, [1, 65])),
+                .with_content_part(ContentPart::video(1, [1, 65].map(Duration::from_secs))),
             Message::new(Role::Assistant)
                 .with_reasoning("Hm")
                 .with_text("Done")
@@ -3870,9 +3888,9 @@ mod tests {
     #[test]
     fn test_gemma_4_tool_call_new() {
         let mut reader = Gemma4ToolCall::new();
-        assert_eq!(reader.push(Text("cal"), |_, _| panic!("the prefix is incomplete")), Ok(()));
+        assert_eq!(reader.push(ResponsePiece::Text("cal"), |_, _| panic!("the prefix is incomplete")), Ok(()));
         assert!(matches!(
-            reader.push(Text("é"), |_, _| panic!("invalid prefix")),
+            reader.push(ResponsePiece::Text("é"), |_, _| panic!("invalid prefix")),
             Err(RendererError::MalformedResponse { message }) if message == "the tool call does not start with `call:`",
         ));
     }
@@ -3880,31 +3898,31 @@ mod tests {
     #[test]
     fn test_gemma_4_tool_call_in_string() {
         let mut reader = Gemma4ToolCall::new();
-        reader.push(Text("call:f{x:"), |_, _| {}).unwrap();
-        reader.push(Marker(QUOTE), |_, _| {}).unwrap();
+        reader.push(ResponsePiece::Text("call:f{x:"), |_, _| {}).unwrap();
+        reader.push(ResponsePiece::Marker(QUOTE), |_, _| {}).unwrap();
         assert!(reader.in_string());
 
         let mut content = String::new();
         reader
-            .push(Text("{x}"), |piece, bytes| {
+            .push(ResponsePiece::Text("{x}"), |piece, bytes| {
                 let Gemma4ToolCallPiece::StringContent(text) = piece else { panic!("expected string content") };
                 assert_eq!(bytes, 14..17);
                 content.push_str(text);
             })
             .unwrap();
         assert_eq!(content, "{x}");
-        reader.push(Marker(QUOTE), |_, _| {}).unwrap();
+        reader.push(ResponsePiece::Marker(QUOTE), |_, _| {}).unwrap();
         assert!(!reader.in_string());
     }
 
     #[test]
     fn test_gemma_4_tool_call_pending() {
         let mut reader = Gemma4ToolCall::new();
-        reader.push(Text("call:look"), |_, _| {}).unwrap();
+        reader.push(ResponsePiece::Text("call:look"), |_, _| {}).unwrap();
         assert_eq!(reader.pending(), "look");
-        reader.push(Text("up{x:1e"), |_, _| {}).unwrap();
+        reader.push(ResponsePiece::Text("up{x:1e"), |_, _| {}).unwrap();
         assert_eq!(reader.pending(), "1e");
-        reader.push(Text("-2}"), |_, _| {}).unwrap();
+        reader.push(ResponsePiece::Text("-2}"), |_, _| {}).unwrap();
         assert!(reader.pending().is_empty());
     }
 
@@ -3932,7 +3950,9 @@ mod tests {
             let mut reader = Gemma4ToolCall::new();
             let mut pieces = expected.iter();
             for text in [&input[..split], &input[split..]] {
-                reader.push(Text(text), |piece, bytes| assert_eq!(&(piece, bytes), pieces.next().unwrap())).unwrap();
+                reader
+                    .push(ResponsePiece::Text(text), |piece, bytes| assert_eq!(&(piece, bytes), pieces.next().unwrap()))
+                    .unwrap();
             }
             assert_eq!(pieces.next(), None);
         }
@@ -3941,7 +3961,7 @@ mod tests {
     #[test]
     fn test_gemma_4_tool_call_finish() {
         let mut reader = Gemma4ToolCall::new();
-        reader.push(Text("call:f{x:Color.Red"), |_, _| {}).unwrap();
+        reader.push(ResponsePiece::Text("call:f{x:Color.Red"), |_, _| {}).unwrap();
         let mut word = None;
         reader
             .finish(|piece, bytes| {

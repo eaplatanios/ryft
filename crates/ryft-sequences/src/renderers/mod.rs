@@ -6,8 +6,8 @@
 //! in which its author wrote them. Tool arguments and parameter schemas are [`JsonValue`]s, which retain the key order
 //! and number types that determine how the template spells JSON.
 //!
-//! Choose a [`Gemma4Renderer`], [`GlmRenderer`], [`Inkling2Renderer`], [`Mistral5Renderer`] or
-//! [`MuseGlimmer1_5Renderer`] for the model and supply its [`Tokenizer`]. [`Renderer::render`] produces a
+//! Choose a [`Gemma4Renderer`], [`GlmRenderer`], [`Inkling2Renderer`], [`MistralRenderer`] or
+//! [`MuseRenderer`] for the model and supply its [`Tokenizer`]. [`Renderer::render`] produces a
 //! [`RenderedConversation`] with the tokens, a supervision mask marking which tokens the model learns to predict, and
 //! ranges of placeholders to replace with media features.
 //!
@@ -186,7 +186,7 @@
 //!
 //! ```rust
 //! use ryft_sequences::{
-//!     Conversation, HuggingFaceTokenizer, Message, Mistral5Renderer, Renderer, ResponseTokens, Role,
+//!     Conversation, HuggingFaceTokenizer, Message, MistralRenderer, MistralTemplate, Renderer, ResponseTokens, Role,
 //!     SpecialTokenDecoding, Tokenizer,
 //! };
 //!
@@ -222,7 +222,7 @@
 //! }"#;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let renderer = Mistral5Renderer::new(HuggingFaceTokenizer::from_json(DEFINITION)?)?;
+//! let renderer = MistralRenderer::new(HuggingFaceTokenizer::from_json(DEFINITION)?, MistralTemplate::V5)?;
 //! let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
 //! let prompt = renderer.render_prompt(&conversation)?;
 //! assert_eq!(
@@ -297,8 +297,8 @@ pub mod gemma_4;
 pub mod glm;
 pub mod inkling_2;
 pub mod json;
-pub mod mistral_5;
-pub mod muse_glimmer_1_5;
+pub mod mistral;
+pub mod muse;
 pub mod responses;
 
 pub use conversations::{
@@ -310,8 +310,8 @@ pub use gemma_4::{Gemma4Renderer, Gemma4ResponseFormat, Gemma4Template, Gemma4To
 pub use glm::{GlmRenderer, GlmResponseFormat, GlmTemplate, GlmToolCall};
 pub use inkling_2::{Inkling2Renderer, Inkling2ResponseFormat};
 pub use json::{JsonError, JsonFormat, JsonValue};
-pub use mistral_5::{Mistral5Renderer, Mistral5ResponseFormat};
-pub use muse_glimmer_1_5::{MuseGlimmer1_5Renderer, MuseGlimmer1_5ResponseFormat};
+pub use mistral::{MistralRenderer, MistralResponseFormat, MistralTemplate};
+pub use muse::{MuseRenderer, MuseResponseFormat, MuseTemplate};
 pub use responses::{
     ArgumentSyntax, MarkerScanner, MessageBuilder, ResponseBoundary, ResponseDelta, ResponseDeltas, ResponseEnd,
     ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseTextParser, ResponseWriter,
@@ -1420,7 +1420,7 @@ mod tests {
 
             fn response_parser(&self, prompt: &RenderedConversation) -> Result<ResponseParser<'_>, RendererError> {
                 static TOKENIZER: LazyLock<TestTokenizer> = LazyLock::new(|| TestTokenizer::new(&["</s>"]));
-                ResponseParser::new(&*TOKENIZER, Mistral5ResponseFormat::default(), prompt.tokens())
+                ResponseParser::new(&*TOKENIZER, MistralResponseFormat::default(), prompt.tokens())
             }
         }
 

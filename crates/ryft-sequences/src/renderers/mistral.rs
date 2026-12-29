@@ -1,4 +1,5 @@
-//! [`Mistral5Renderer`] implements [`Renderer`] for Mistral 5 with a limit of [`MAXIMUM_SEQUENCE_LENGTH`] tokens.
+//! [`MistralRenderer`] renders conversations using a [`MistralTemplate`]. [`MistralResponseFormat`] parses the
+//! responses that the model samples.
 
 use std::mem::take;
 use std::ops::Range;
@@ -9,7 +10,6 @@ use crate::renderers::conversations::{
     RenderedConversationBuilder, Role, Tool,
 };
 use crate::renderers::json::{JsonError, JsonFormat, JsonReader, write_string};
-use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
     ArgumentSyntax, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta,
     ValueDelta, push_json_argument,
@@ -17,12 +17,24 @@ use crate::renderers::responses::{
 use crate::renderers::{Renderer, RendererError, impl_render_methods, require_special_token};
 use crate::{TokenId, Tokenizer};
 
-use self::Mistral5ResponseState::{Arguments, Content, Reasoning, ToolName};
-
 // TODO(eaplatanios): Review this module.
 
-/// Context length of Mistral 5 Nano in tokens, which bounds the conversations that a [`Mistral5Renderer`] renders.
-pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
+/// Chat template of a Mistral checkpoint.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MistralTemplate {
+    /// Mistral 5 Nano, which uses the V15 instruct encoding of `mistral-common`.
+    V5,
+}
+
+impl MistralTemplate {
+    /// Returns the maximum context length of the template in tokens.
+    #[inline]
+    pub fn maximum_sequence_length(self) -> usize {
+        match self {
+            Self::V5 => 1_048_576,
+        }
+    }
+}
 
 /// [`Renderer`] for Mistral 5 models that use the [V15 instruct encoding] of `mistral-common`.
 ///
@@ -96,22 +108,25 @@ pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
 /// must be a JSON object. A lone `</s>` parses as an empty assistant message. Use [`Message::with_sampled_tokens`] to
 /// retain that response for the next prompt.
 #[derive(Clone, Debug)]
-pub struct Mistral5Renderer<T: Tokenizer> {
+pub struct MistralRenderer<T: Tokenizer> {
     /// Tokenizer of the model.
     tokenizer: T,
 
+    /// Chat template of the checkpoint.
+    template: MistralTemplate,
+
     /// Identifiers of the special tokens of the format.
-    special_tokens: Mistral5SpecialTokens,
+    special_tokens: MistralSpecialTokens,
 }
 
-impl<T: Tokenizer> Mistral5Renderer<T> {
-    /// Creates a [`Mistral5Renderer`] that uses `tokenizer`.
+impl<T: Tokenizer> MistralRenderer<T> {
+    /// Creates a [`MistralRenderer`] that uses `tokenizer` and `template`.
     ///
     /// # Errors
     ///
     /// Returns [`RendererError::MissingSpecialToken`] if `tokenizer` lacks a special token of the text format.
     /// The renderer only requires the three image tokens when rendering an [image grid](ContentPart::ImageGrid).
-    pub fn new(tokenizer: T) -> Result<Self, RendererError> {
+    pub fn new(tokenizer: T, template: MistralTemplate) -> Result<Self, RendererError> {
         // Some text-only vocabularies omit the image tokens. Report the missing token only for a grid.
         let image_tokens = || {
             Ok([
@@ -120,7 +135,7 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
                 require_special_token(&tokenizer, "[IMG_END]")?,
             ])
         };
-        let special_tokens = Mistral5SpecialTokens {
+        let special_tokens = MistralSpecialTokens {
             sequence_start: require_special_token(&tokenizer, "<s>")?,
             sequence_end: require_special_token(&tokenizer, "</s>")?,
             instruction_start: require_special_token(&tokenizer, "[INST]")?,
@@ -140,13 +155,19 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
             image: image_tokens(),
         };
 
-        Ok(Self { tokenizer, special_tokens })
+        Ok(Self { tokenizer, template, special_tokens })
     }
 
     /// Returns the tokenizer of this renderer.
     #[inline]
     pub fn tokenizer(&self) -> &T {
         &self.tokenizer
+    }
+
+    /// Returns the chat template of this renderer.
+    #[inline]
+    pub fn template(&self) -> MistralTemplate {
+        self.template
     }
 
     /// Appends the blocks of `conversation` to `rendering`. The format has no generation prefix, so a prompt only
@@ -420,10 +441,10 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
     }
 }
 
-impl<T: Tokenizer> Renderer for Mistral5Renderer<T> {
+impl<T: Tokenizer> Renderer for MistralRenderer<T> {
     #[inline]
     fn maximum_sequence_length(&self) -> usize {
-        MAXIMUM_SEQUENCE_LENGTH
+        self.template.maximum_sequence_length()
     }
 
     impl_render_methods!();
@@ -436,7 +457,7 @@ impl<T: Tokenizer> Renderer for Mistral5Renderer<T> {
     #[inline]
     fn response_parser(&self, prompt: &RenderedConversation) -> Result<ResponseParser<'_>, RendererError> {
         let continued_tokens = prompt.continued_tokens(self.stop_tokens());
-        ResponseParser::new(&self.tokenizer, Mistral5ResponseFormat::default(), continued_tokens)
+        ResponseParser::new(&self.tokenizer, MistralResponseFormat::default(), continued_tokens)
     }
 }
 
@@ -447,17 +468,17 @@ impl<T: Tokenizer> Renderer for Mistral5Renderer<T> {
 /// `[TOOL_CALLS]` or the end of the response closes the call. A marker spelled inside a JSON string is literal text.
 /// An actual special token still controls the token parser.
 #[derive(Clone, Debug, Default)]
-pub struct Mistral5ResponseFormat {
+pub struct MistralResponseFormat {
     /// Part of the response that comes next.
-    state: Mistral5ResponseState,
+    state: MistralResponseState,
 }
 
-impl ResponseFormat for Mistral5ResponseFormat {
+impl ResponseFormat for MistralResponseFormat {
     #[inline]
     fn markers(&self) -> &[&str] {
         // In a string the next quote can restore the outer grammar, even in the middle of the current chunk.
         // The JSON reader decides whether the quote was escaped.
-        if let Arguments(arguments) = &self.state
+        if let MistralResponseState::Arguments(arguments) = &self.state
             && arguments.in_text_string()
         {
             return &["\""];
@@ -472,47 +493,50 @@ impl ResponseFormat for Mistral5ResponseFormat {
         writer: &mut ResponseWriter,
     ) -> Result<(), RendererError> {
         match (&mut self.state, piece) {
-            (_, Marker("</s>")) => {
+            (_, ResponsePiece::Marker("</s>")) => {
                 self.finish(range.start, writer)?;
                 writer.end_response();
             }
-            (Content, Text(text)) => {
+            (MistralResponseState::Content, ResponsePiece::Text(text)) => {
                 if writer.open_part().is_none() {
                     writer.start_part(ResponsePartKind::Text, range.start);
                 }
                 writer.push_text(text);
             }
-            (Content, Marker("[THINK]")) => {
+            (MistralResponseState::Content, ResponsePiece::Marker("[THINK]")) => {
                 writer.end_part(range.start);
                 writer.start_part(ResponsePartKind::Reasoning, range.start);
-                self.state = Reasoning;
+                self.state = MistralResponseState::Reasoning;
             }
-            (Reasoning, Text(text)) => writer.push_text(text),
-            (Reasoning, Marker("[/THINK]")) => {
+            (MistralResponseState::Reasoning, ResponsePiece::Text(text)) => writer.push_text(text),
+            (MistralResponseState::Reasoning, ResponsePiece::Marker("[/THINK]")) => {
                 writer.end_part(range.end);
-                self.state = Content;
+                self.state = MistralResponseState::Content;
             }
-            (Content | Arguments(_), Marker("[TOOL_CALLS]")) => {
+            (
+                MistralResponseState::Content | MistralResponseState::Arguments(_),
+                ResponsePiece::Marker("[TOOL_CALLS]"),
+            ) => {
                 self.finish(range.start, writer)?;
                 writer.start_part(ResponsePartKind::ToolCall, range.start);
-                self.state = ToolName(String::new());
+                self.state = MistralResponseState::ToolName(String::new());
             }
-            (ToolName(name), Text(text)) => {
+            (MistralResponseState::ToolName(name), ResponsePiece::Text(text)) => {
                 if !writer.is_partial_marker() {
                     name.push_str(text);
                 }
             }
-            (ToolName(name), Marker("[ARGS]")) => {
+            (MistralResponseState::ToolName(name), ResponsePiece::Marker("[ARGS]")) => {
                 let bytes = writer.bytes();
                 let start = bytes.start.saturating_sub(name.len());
                 writer.push_tool_call_from(ToolCallDelta::Name(take(name)), start..bytes.start);
-                self.state = Arguments(Mistral5Arguments::new(bytes.end, writer.is_text_input()));
+                self.state = MistralResponseState::Arguments(MistralArguments::new(bytes.end, writer.is_text_input()));
             }
-            (Arguments(arguments), Text(text)) => arguments.push(text, writer),
-            (Arguments(arguments), Marker("\"")) if arguments.in_text_string() => {
+            (MistralResponseState::Arguments(arguments), ResponsePiece::Text(text)) => arguments.push(text, writer),
+            (MistralResponseState::Arguments(arguments), ResponsePiece::Marker("\"")) if arguments.in_text_string() => {
                 arguments.push("\"", writer);
             }
-            (_, Marker(_)) => {
+            (_, ResponsePiece::Marker(_)) => {
                 return Err(RendererError::MalformedResponse {
                     message: format!("unexpected control token at position {}", range.start),
                 });
@@ -524,23 +548,23 @@ impl ResponseFormat for Mistral5ResponseFormat {
     fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
         let start = writer.part_start();
         match &mut self.state {
-            Content => writer.end_part(position),
-            Reasoning => {
+            MistralResponseState::Content => writer.end_part(position),
+            MistralResponseState::Reasoning => {
                 return Err(RendererError::MalformedResponse {
                     message: format!("the reasoning at position {start} ends without `[/THINK]`"),
                 });
             }
-            ToolName(name) if writer.is_interrupted() && !name.is_empty() => {
+            MistralResponseState::ToolName(name) if writer.is_interrupted() && !name.is_empty() => {
                 let end = writer.bytes().start;
                 let bytes = end.saturating_sub(name.len())..end;
                 writer.interrupt_tool_call(take(name), bytes);
             }
-            ToolName(_) => {
+            MistralResponseState::ToolName(_) => {
                 return Err(RendererError::MalformedResponse {
                     message: format!("the tool call at position {start} ends without `[ARGS]`"),
                 });
             }
-            Arguments(arguments) => {
+            MistralResponseState::Arguments(arguments) => {
                 arguments.finish().map_err(|error| RendererError::MalformedResponse {
                     message: format!("the arguments of the tool call at position {start} are not valid: {error}"),
                 })?;
@@ -559,7 +583,7 @@ impl ResponseFormat for Mistral5ResponseFormat {
 
 /// Identifiers of the special tokens of the Mistral 5 format.
 #[derive(Clone, Debug)]
-struct Mistral5SpecialTokens {
+struct MistralSpecialTokens {
     /// Token that starts every conversation, `<s>`.
     sequence_start: TokenId,
 
@@ -612,9 +636,9 @@ struct Mistral5SpecialTokens {
     image: Result<[TokenId; 3], RendererError>,
 }
 
-/// State of a [`Mistral5ResponseFormat`].
+/// State of a [`MistralResponseFormat`].
 #[derive(Clone, Debug, Default)]
-enum Mistral5ResponseState {
+enum MistralResponseState {
     /// Text, or the start of another part, before the tool calls.
     #[default]
     Content,
@@ -626,13 +650,13 @@ enum Mistral5ResponseState {
     ToolName(String),
 
     /// JSON argument object after `[ARGS]`.
-    Arguments(Mistral5Arguments),
+    Arguments(MistralArguments),
 }
 
 /// Reads one argument object. The format reports malformed arguments only at the end of the call, so that a
 /// truncated stream can still return the preceding parts.
 #[derive(Clone, Debug)]
-struct Mistral5Arguments {
+struct MistralArguments {
     /// Byte position immediately after `[ARGS]`, before any leading whitespace.
     start: usize,
 
@@ -649,7 +673,7 @@ struct Mistral5Arguments {
     depth: usize,
 }
 
-impl Mistral5Arguments {
+impl MistralArguments {
     /// Starts a JSON document at byte position `start` in the decoded response.
     fn new(start: usize, text_input: bool) -> Self {
         Self { start, text_input, reader: Ok(JsonReader::new(false)), object: false, depth: 0 }
@@ -715,6 +739,7 @@ fn format_tool(tool: &Tool) -> Result<String, JsonError> {
 mod tests {
     use std::env::var;
     use std::path::Path;
+    use std::time::Duration;
 
     use pretty_assertions::assert_eq;
     use serde_json::json;
@@ -754,34 +779,44 @@ mod tests {
     /// Model settings block for the default effort.
     const DEFAULT_SETTINGS: &str = "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]";
 
-    /// Returns a [`Mistral5Renderer`] that uses a [`TestTokenizer`] with [`SPECIAL_TOKENS`].
-    fn renderer() -> CheckedRenderer<Mistral5Renderer<TestTokenizer>> {
-        CheckedRenderer(Mistral5Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS)).unwrap())
+    /// Returns a [`MistralRenderer`] that uses a [`TestTokenizer`] with [`SPECIAL_TOKENS`].
+    fn renderer() -> CheckedRenderer<MistralRenderer<TestTokenizer>> {
+        CheckedRenderer(MistralRenderer::new(TestTokenizer::new(&SPECIAL_TOKENS), MistralTemplate::V5).unwrap())
     }
 
     #[test]
-    fn test_mistral_5_renderer_new() {
-        Mistral5Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS)).unwrap();
+    fn test_mistral_template_maximum_sequence_length() {
+        assert_eq!(MistralTemplate::V5.maximum_sequence_length(), 1_048_576);
+    }
+
+    #[test]
+    fn test_mistral_renderer_new() {
+        MistralRenderer::new(TestTokenizer::new(&SPECIAL_TOKENS), MistralTemplate::V5).unwrap();
 
         let special_tokens = SPECIAL_TOKENS.iter().copied().filter(|token| *token != "[ARGS]").collect::<Vec<_>>();
         assert!(matches!(
-            Mistral5Renderer::new(TestTokenizer::new(&special_tokens)),
+            MistralRenderer::new(TestTokenizer::new(&special_tokens), MistralTemplate::V5),
             Err(RendererError::MissingSpecialToken { token }) if token == "[ARGS]",
         ));
     }
 
     #[test]
-    fn test_mistral_5_renderer_tokenizer() {
+    fn test_mistral_renderer_tokenizer() {
         assert_eq!(renderer().tokenizer().vocabulary_size(), 272);
     }
 
     #[test]
-    fn test_mistral_5_renderer_maximum_sequence_length() {
-        assert_eq!(renderer().maximum_sequence_length(), 1_048_576);
+    fn test_mistral_renderer_template() {
+        assert_eq!(renderer().template(), MistralTemplate::V5);
     }
 
     #[test]
-    fn test_mistral_5_renderer_render() {
+    fn test_mistral_renderer_maximum_sequence_length() {
+        assert_eq!(renderer().maximum_sequence_length(), MistralTemplate::V5.maximum_sequence_length());
+    }
+
+    #[test]
+    fn test_mistral_renderer_render() {
         // The `chat-v15-default-high` fixture of `mistral-common` at `c248fdd7` supplies the expected text.
         let renderer = renderer();
         let empty = JsonValue::Object(Vec::new());
@@ -818,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_message_order() {
+    fn test_mistral_renderer_render_message_order() {
         // The V15 chat API merges the users and orders the results before encoding. The renderer accepts the
         // caller's order and boundaries, like the instruct encoder when given the same messages directly.
         let renderer = renderer();
@@ -847,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_text_parts() {
+    fn test_mistral_renderer_render_text_parts() {
         // Keep just the Mistral 5 Nano tokens needed to see the merge of `h` and `i` within a single part.
         let special_tokens = SPECIAL_TOKENS
             .iter()
@@ -861,7 +896,7 @@ mod tests {
             "model": {"type": "BPE", "vocab": {"h": 1104, "i": 1105, "hi": 4420}, "merges": [["h", "i"]]},
         });
         let tokenizer = HuggingFaceTokenizer::from_json(&definition.to_string()).unwrap();
-        let renderer = Mistral5Renderer::new(tokenizer).unwrap();
+        let renderer = MistralRenderer::new(tokenizer, MistralTemplate::V5).unwrap();
 
         let conversation = Conversation::new(vec![
             Message::text(Role::System, "h").with_content_part(ContentPart::Text("i".to_string())),
@@ -881,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_tools() {
+    fn test_mistral_renderer_render_tools() {
         let renderer = renderer();
         let parameters = object(vec![
             ("type", JsonValue::String("object".to_string())),
@@ -942,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_reasoning_effort() {
+    fn test_mistral_renderer_render_reasoning_effort() {
         let renderer = renderer();
 
         // Without user messages, the conversation has no settings.
@@ -977,7 +1012,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_assistant_messages() {
+    fn test_mistral_renderer_render_assistant_messages() {
         let renderer = renderer();
         let tool_call = ToolCall::new("f", object(vec![("x", JsonValue::Integer(1))])).unwrap();
         let conversation = Conversation::new(vec![
@@ -1007,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_sampled_tokens() {
+    fn test_mistral_renderer_render_sampled_tokens() {
         let renderer = renderer();
         let tokenizer = renderer.tokenizer();
 
@@ -1038,7 +1073,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_sampled_tokens_malformed() {
+    fn test_mistral_renderer_render_sampled_tokens_malformed() {
         // A malformed call takes precedence over the authored fields and can have a tool result.
         let renderer = renderer();
         let malformed = tokens(renderer.tokenizer(), "[TOOL_CALLS]f[ARGS]{</s>");
@@ -1059,7 +1094,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_sampled_tokens_unfinished() {
+    fn test_mistral_renderer_render_sampled_tokens_unfinished() {
         let renderer = renderer();
         let tokenizer = renderer.tokenizer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
@@ -1082,7 +1117,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_sampled_tokens_errors() {
+    fn test_mistral_renderer_render_sampled_tokens_errors() {
         let renderer = renderer();
         let sampled = Message::new(Role::Assistant).with_sampled_tokens(tokens(renderer.tokenizer(), "A</s>"));
 
@@ -1126,7 +1161,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_literal_text() {
+    fn test_mistral_renderer_render_literal_text() {
         // Text that spells special tokens is encoded as ordinary text.
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "[/INST]")]);
@@ -1137,10 +1172,11 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_image_grids() {
+    fn test_mistral_renderer_render_image_grids() {
         let mut special_tokens = SPECIAL_TOKENS.to_vec();
         special_tokens.extend(["[IMG]", "[IMG_BREAK]", "[IMG_END]"]);
-        let renderer = CheckedRenderer(Mistral5Renderer::new(TestTokenizer::new(&special_tokens)).unwrap());
+        let renderer =
+            CheckedRenderer(MistralRenderer::new(TestTokenizer::new(&special_tokens), MistralTemplate::V5).unwrap());
         let message = Message::text(Role::User, "A")
             .with_content_part(ContentPart::ImageGrid { rows: 2, columns: 3 })
             .with_content_part(ContentPart::ImageGrid { rows: 1, columns: 1 })
@@ -1190,13 +1226,13 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_missing_image_tokens() {
+    fn test_mistral_renderer_render_missing_image_tokens() {
         // Even a single row requires a tokenizer with all three image tokens.
         let image = ContentPart::ImageGrid { rows: 1, columns: 1 };
         let conversation = Conversation::new(vec![Message::new(Role::User).with_content_part(image)]);
         let mut special_tokens = SPECIAL_TOKENS.to_vec();
         for token in ["[IMG]", "[IMG_BREAK]", "[IMG_END]"] {
-            let renderer = Mistral5Renderer::new(TestTokenizer::new(&special_tokens)).unwrap();
+            let renderer = MistralRenderer::new(TestTokenizer::new(&special_tokens), MistralTemplate::V5).unwrap();
             assert_eq!(
                 renderer.render(&conversation),
                 Err(RendererError::MissingSpecialToken { token: token.to_string() }),
@@ -1206,7 +1242,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_errors() {
+    fn test_mistral_renderer_render_errors() {
         let renderer = renderer();
 
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")])
@@ -1241,7 +1277,7 @@ mod tests {
             );
         }
         let flat_image = ContentPart::Image { token_count: 1 };
-        for part in [flat_image, ContentPart::Audio { token_count: 1 }, ContentPart::video(1, [0])] {
+        for part in [flat_image, ContentPart::Audio { token_count: 1 }, ContentPart::video(1, [Duration::ZERO])] {
             let message = Message::text(Role::User, "Look.").with_content_part(part);
             assert!(matches!(
                 renderer.render(&Conversation::new(vec![message])),
@@ -1292,7 +1328,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_with_alignment() {
+    fn test_mistral_renderer_render_with_alignment() {
         let renderer = renderer();
         let call = ToolCall::new("f", object(vec![("k", JsonValue::Integer(1))])).unwrap();
         let conversation = Conversation::new(vec![
@@ -1374,7 +1410,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_prompt() {
+    fn test_mistral_renderer_render_prompt() {
         // The model samples its response right after the last user or tool message.
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
@@ -1391,10 +1427,10 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Mistral 5 Nano tokenizer in `RYFT_MISTRAL_5_RELEASE_DIRECTORY`"]
-    fn test_mistral_5_renderer_render_prompt_release_parity() {
+    fn test_mistral_renderer_render_prompt_release_parity() {
         let directory = var("RYFT_MISTRAL_5_RELEASE_DIRECTORY").unwrap();
         let tokenizer = TekkenTokenizer::from_file(Path::new(&directory).join("tekken.json")).unwrap();
-        let renderer = CheckedRenderer(Mistral5Renderer::new(tokenizer).unwrap());
+        let renderer = CheckedRenderer(MistralRenderer::new(tokenizer, MistralTemplate::V5).unwrap());
 
         // V15 prompts from `mistral-common` 1.13.1 with the release at `001e8a39c5a0` and high reasoning effort.
         let prefix = &[1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3][..];
@@ -1419,7 +1455,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_prompt_incomplete_sampled_tokens() {
+    fn test_mistral_renderer_render_prompt_incomplete_sampled_tokens() {
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
         let response = "[THINK]Hm[/THINK]A[TOOL_CALLS]f[ARGS]{}</s>";
@@ -1427,7 +1463,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_prompt_incomplete_message() {
+    fn test_mistral_renderer_render_prompt_incomplete_message() {
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
         let assistant = Message::new(Role::Assistant);
@@ -1447,7 +1483,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_prompt_errors() {
+    fn test_mistral_renderer_render_prompt_errors() {
         let renderer = renderer();
 
         // A valid conversation can end somewhere the model cannot start sampling.
@@ -1486,7 +1522,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_render_prompt_with_alignment() {
+    fn test_mistral_renderer_render_prompt_with_alignment() {
         // The format has no generation prefix, so a valid prompt has the same tokens and labels as the conversation.
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
@@ -1507,13 +1543,13 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_stop_tokens() {
+    fn test_mistral_renderer_stop_tokens() {
         let renderer = renderer();
         assert_eq!(renderer.stop_tokens(), &[renderer.tokenizer().token_id("</s>").unwrap()]);
     }
 
     #[test]
-    fn test_mistral_5_renderer_parse() {
+    fn test_mistral_renderer_parse() {
         let renderer = renderer();
 
         // Rendering and then parsing an assistant message round trips, with or without the stop token.
@@ -1543,7 +1579,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_parse_errors() {
+    fn test_mistral_renderer_parse_errors() {
         let renderer = renderer();
 
         // The sequence end token must be last.
@@ -1606,7 +1642,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_renderer_parse_with_regions() {
+    fn test_mistral_renderer_parse_with_regions() {
         let call = ToolCall::new("f", object(vec![("x", JsonValue::Integer(1))])).unwrap();
         let message = Message::new(Role::Assistant)
             .with_reasoning("Hm.")
@@ -1628,7 +1664,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_response_format() {
+    fn test_mistral_response_format() {
         let call = ToolCall::new("q", object(vec![("é", JsonValue::String("q".to_string()))])).unwrap();
         let message = Message::text(Role::Assistant, "qé")
             .with_reasoning("é q")
@@ -1638,7 +1674,7 @@ mod tests {
             .with_tool_call(call);
         assert_streamed(
             renderer().tokenizer(),
-            Mistral5ResponseFormat::default(),
+            MistralResponseFormat::default(),
             "qé[THINK]é q[/THINK][THINK][/THINK]q[TOOL_CALLS]q[ARGS]{\"é\": \"q\"}\
             [TOOL_CALLS]q[ARGS]{\"é\": \"q\"}</s>",
             &message,
@@ -1653,8 +1689,8 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_response_format_process() {
-        let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+    fn test_mistral_response_format_process() {
+        let mut parser = ResponseTextParser::new(MistralResponseFormat::default());
         let start = ResponseDelta::PartStart(ResponsePartKind::ToolCall);
         assert_eq!(parser.process("[TOOL_CALLS]look").unwrap(), [start]);
         assert_eq!(
@@ -1690,9 +1726,9 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_response_format_process_quoted_markers() {
+    fn test_mistral_response_format_process_quoted_markers() {
         let response = r#"[TOOL_CALLS]f[ARGS]{"note":"[ARGS]\"</s>"}</s>"#;
-        let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let mut parser = ResponseTextParser::new(MistralResponseFormat::default());
         let (prefix, rest) = response.split_at(response.find("</s>").unwrap() + 3);
         let deltas = parser.process(prefix).unwrap();
         assert_eq!(
@@ -1719,12 +1755,12 @@ mod tests {
 
     #[allow(clippy::single_range_in_vec_init)]
     #[test]
-    fn test_mistral_5_response_format_process_escaped_origins() {
+    fn test_mistral_response_format_process_escaped_origins() {
         let response = r#"[TOOL_CALLS]f[ARGS]{"k":"\u0041\uD834\uDD1E!"}</s>"#;
         for split in 0..=response.len() {
             let mut origins = None;
             let mut content = None;
-            let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+            let parser = ResponseTextParser::new(MistralResponseFormat::default());
             let mut stream = parser.with_content_alignment(&mut origins, &mut content);
             let mut deltas = stream.process(&response[..split]).unwrap();
             deltas.extend(stream.finish(&response[split..]).unwrap());
@@ -1757,8 +1793,8 @@ mod tests {
     }
 
     #[test]
-    fn test_mistral_5_response_format_finish() {
-        let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+    fn test_mistral_response_format_finish() {
+        let parser = ResponseTextParser::new(MistralResponseFormat::default());
         assert_eq!(
             parser.finish("[TOOL_CALLS]look[AR").unwrap(),
             [

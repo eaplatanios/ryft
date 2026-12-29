@@ -12,6 +12,7 @@ use std::iter::repeat_n;
 use std::mem::take;
 use std::ops::Range;
 use std::slice::from_ref;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -56,23 +57,24 @@ impl Display for Role {
 /// One sampled frame of a [video](ContentPart::Video). The number of features can vary between frames.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VideoFrame {
-    /// Presentation time in whole seconds.
-    timestamp: u64,
+    /// Time since the start of the video.
+    timestamp: Duration,
 
     /// Number of unpadded features of the frame.
     token_count: usize,
 }
 
 impl VideoFrame {
-    /// Creates a frame at `timestamp` seconds with `token_count` feature tokens, excluding timestamps and delimiters.
+    /// Creates a frame at `timestamp` relative to the start of the video. Supply the number of feature tokens as
+    /// `token_count`, excluding the timestamp and delimiters.
     #[inline]
-    pub fn new(timestamp: u64, token_count: usize) -> Self {
+    pub fn new(timestamp: Duration, token_count: usize) -> Self {
         Self { timestamp, token_count }
     }
 
-    /// Returns the presentation time of this frame in whole seconds.
+    /// Returns the presentation time of this frame relative to the start of the video.
     #[inline]
-    pub fn timestamp(&self) -> u64 {
+    pub fn timestamp(&self) -> Duration {
         self.timestamp
     }
 
@@ -119,10 +121,16 @@ pub enum ContentPart {
 }
 
 impl ContentPart {
-    /// Creates a [video](Self::Video) with `token_count` feature tokens per frame. Supply the `timestamps` in whole
-    /// seconds in presentation order.
+    /// Creates a [video](Self::Video) with `token_count` feature tokens per frame. Supply the `timestamps` relative
+    /// to the start of the video in non-decreasing order. Each renderer formats the timestamps for its model.
+    ///
+    /// ```rust
+    /// # use std::time::Duration;
+    /// # use ryft_sequences::ContentPart;
+    /// let video = ContentPart::video(256, [0, 500, 1_000].map(Duration::from_millis));
+    /// ```
     #[inline]
-    pub fn video(token_count: usize, timestamps: impl IntoIterator<Item = u64>) -> Self {
+    pub fn video(token_count: usize, timestamps: impl IntoIterator<Item = Duration>) -> Self {
         Self::Video {
             frames: timestamps.into_iter().map(|timestamp| VideoFrame::new(timestamp, token_count)).collect(),
         }
@@ -2238,25 +2246,27 @@ mod tests {
 
     #[test]
     fn test_video_frame_new() {
-        assert_eq!(VideoFrame::new(9, 5), VideoFrame { timestamp: 9, token_count: 5 });
+        let timestamp = Duration::from_millis(950);
+        assert_eq!(VideoFrame::new(timestamp, 5), VideoFrame { timestamp, token_count: 5 });
     }
 
     #[test]
     fn test_video_frame_timestamp() {
-        assert_eq!(VideoFrame::new(9, 5).timestamp(), 9);
+        let timestamp = Duration::from_nanos(123_456_789);
+        assert_eq!(VideoFrame::new(timestamp, 5).timestamp(), timestamp);
     }
 
     #[test]
     fn test_video_frame_token_count() {
-        assert_eq!(VideoFrame::new(9, 5).token_count(), 5);
+        assert_eq!(VideoFrame::new(Duration::ZERO, 5).token_count(), 5);
     }
 
     #[test]
     fn test_content_part_video() {
-        assert_eq!(
-            ContentPart::video(2, [0, 9, 9]),
-            ContentPart::Video { frames: vec![VideoFrame::new(0, 2), VideoFrame::new(9, 2), VideoFrame::new(9, 2)] },
-        );
+        let timestamp = Duration::from_millis(500);
+        let frames =
+            vec![VideoFrame::new(Duration::ZERO, 2), VideoFrame::new(timestamp, 2), VideoFrame::new(timestamp, 2)];
+        assert_eq!(ContentPart::video(2, [Duration::ZERO, timestamp, timestamp]), ContentPart::Video { frames });
     }
 
     #[test]
@@ -2266,7 +2276,7 @@ mod tests {
             ContentPart::Image { token_count: 1 },
             ContentPart::ImageGrid { rows: 1, columns: 1 },
             ContentPart::Audio { token_count: 1 },
-            ContentPart::video(1, [0]),
+            ContentPart::video(1, [Duration::ZERO]),
         ] {
             assert!(matches!(
                 content.require_text("Test"),

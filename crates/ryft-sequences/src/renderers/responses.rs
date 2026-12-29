@@ -26,10 +26,11 @@
 //! Always use the result of [`StreamingProcessor::process`], which can already contain the message.
 //!
 //! ```rust
-//! use ryft_sequences::{Message, MessageBuilder, Mistral5ResponseFormat, ResponseTextParser, Role, StreamingProcessor};
-//!
+//! # use ryft_sequences::{
+//! #   Message, MessageBuilder, MistralResponseFormat, ResponseTextParser, Role, StreamingProcessor,
+//! # };
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+//! let parser = ResponseTextParser::new(MistralResponseFormat::default());
 //! let mut replies = parser.then(MessageBuilder::new());
 //! assert_eq!(replies.process("[THINK]Greet.[/THINK]Hel")?, None);
 //! let message = Message::new(Role::Assistant).with_reasoning("Greet.").with_text("Hello");
@@ -2059,7 +2060,7 @@ mod tests {
     use crate::renderers::glm::GlmResponseFormat;
     use crate::renderers::inkling_2::Inkling2ResponseFormat;
     use crate::renderers::json::JsonValue;
-    use crate::renderers::mistral_5::Mistral5ResponseFormat;
+    use crate::renderers::mistral::MistralResponseFormat;
     use crate::renderers::responses::ResponseDelta::{End, PartEnd, PartStart, Text, ToolCall as CallDelta};
     use crate::renderers::responses::ToolCallDelta::{Argument, Id, Name, Value};
 
@@ -2114,12 +2115,12 @@ mod tests {
 
     /// Returns a [`TestTokenizer`] with the special tokens of a Mistral 5 response.
     fn tokenizer() -> TestTokenizer {
-        TestTokenizer::new(Mistral5ResponseFormat::default().markers())
+        TestTokenizer::new(MistralResponseFormat::default().markers())
     }
 
     /// Returns a [`ResponseParser`] for the Mistral 5 format.
     fn parser(tokenizer: &TestTokenizer) -> ResponseParser<'_> {
-        ResponseParser::new(tokenizer, Mistral5ResponseFormat::default(), &[]).unwrap()
+        ResponseParser::new(tokenizer, MistralResponseFormat::default(), &[]).unwrap()
     }
 
     #[test]
@@ -2132,7 +2133,7 @@ mod tests {
     #[test]
     fn test_response_writer_bytes() {
         // A marker and a multibyte character can each occupy one token.
-        let mut format = Mistral5ResponseFormat::default();
+        let mut format = MistralResponseFormat::default();
         let mut writer = ResponseWriter::new();
         assert_eq!(writer.process(&mut format, ResponsePiece::Marker("[THINK]"), 0..1), Ok(7));
         assert_eq!(writer.bytes(), 0..7);
@@ -2395,7 +2396,7 @@ mod tests {
         // The two bytes of `é` are separate tokens, and the prompt ends between them.
         let tokenizer = tokenizer();
         let response = tokens(&tokenizer, "[THINK]A[/THINK]Bé</s>");
-        let format = Mistral5ResponseFormat::default();
+        let format = MistralResponseFormat::default();
         let mut parser = ResponseParser::new(&tokenizer, format.clone(), &response[..5]).unwrap();
         let mut builder = parser.message_builder().unwrap();
         let deltas = parser.process(&response[5..6]).unwrap();
@@ -2489,7 +2490,7 @@ mod tests {
         let prefix = "é[TOOL_CALLS]f";
         let sample = "[ARGS]{}[TOOL_CALLS]g[ARGS]";
         let parser =
-            ResponseParser::new(&tokenizer, Mistral5ResponseFormat::default(), &tokens(&tokenizer, prefix)).unwrap();
+            ResponseParser::new(&tokenizer, MistralResponseFormat::default(), &tokens(&tokenizer, prefix)).unwrap();
         let builder = parser.message_builder().unwrap();
         let mut annotations = None;
         let mut stream = parser.with_argument_annotations(&mut annotations).then(builder);
@@ -2506,7 +2507,7 @@ mod tests {
     #[test]
     fn test_response_parser_with_argument_annotations_error() {
         let tokenizer = TestTokenizer::new(&["[TOOL_CALLS]", "[ARGS]", "[THINK]"]);
-        let parser = ResponseParser::new(&tokenizer, Mistral5ResponseFormat::default(), &[]).unwrap();
+        let parser = ResponseParser::new(&tokenizer, MistralResponseFormat::default(), &[]).unwrap();
         let mut annotations = None;
         let mut stream = parser.with_argument_annotations(&mut annotations);
         assert!(stream.process(&tokens(&tokenizer, "[TOOL_CALLS]f[ARGS]{}[THINK]")).is_err());
@@ -2634,7 +2635,7 @@ mod tests {
         // The prompt contains the beginning of the thought. Only the new tokens reach the streaming processor.
         let tokenizer = tokenizer();
         let response = tokens(&tokenizer, "[THINK]AB[/THINK]C</s>");
-        let parser = ResponseParser::new(&tokenizer, Mistral5ResponseFormat::default(), &response[..2]).unwrap();
+        let parser = ResponseParser::new(&tokenizer, MistralResponseFormat::default(), &response[..2]).unwrap();
         let builder = parser.message_builder().unwrap();
         let mut stream = parser.then(builder);
         assert_eq!(stream.process(&response[2..4]), Ok(None));
@@ -2857,7 +2858,7 @@ mod tests {
         }"#,
         )
         .unwrap();
-        let parser = ResponseParser::new(&tokenizer, Mistral5ResponseFormat::default(), &[]).unwrap();
+        let parser = ResponseParser::new(&tokenizer, MistralResponseFormat::default(), &[]).unwrap();
         let message = Message::new(Role::Assistant).with_text("[THINK]").with_reasoning("A");
         assert_eq!(final_message(&parser.finish(&[0, 1, 2, 3, 4, 5, 6, 8, 7, 9, 10]).unwrap()), message);
 
@@ -2905,7 +2906,7 @@ mod tests {
         let response = format!("[TOOL_CALLS]f[ARGS]{arguments}</s>");
         let mut annotations = None;
         for split in 0..=response.len() {
-            let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+            let parser = ResponseTextParser::new(MistralResponseFormat::default());
             let mut stream = parser.with_argument_annotations(&mut annotations);
             stream.process(&response[..split]).unwrap();
             stream.finish(&response[split..]).unwrap();
@@ -2921,7 +2922,7 @@ mod tests {
 
     #[test]
     fn test_response_text_parser_with_argument_annotations_error() {
-        let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let parser = ResponseTextParser::new(MistralResponseFormat::default());
         let mut annotations = Some(Annotations::new(0, []).unwrap());
         let mut deltas = None;
         let mut content = None;
@@ -3017,7 +3018,7 @@ mod tests {
 
     #[test]
     fn test_response_text_parser_with_alignment_publication() {
-        let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let parser = ResponseTextParser::new(MistralResponseFormat::default());
         let mut origins = None;
         let reason = ResponseEnd::Interrupted { tool_name: None };
         assert_eq!(parser.clone().with_alignment(&mut origins).finish(""), Ok(vec![ResponseDelta::End(reason)]));
@@ -3056,7 +3057,7 @@ mod tests {
     fn test_response_text_parser_with_content_alignment() {
         let mut deltas = None;
         let mut content = None;
-        let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let parser = ResponseTextParser::new(MistralResponseFormat::default());
         let stream = parser.with_content_alignment(&mut deltas, &mut content);
         let output = stream.finish("[THINK]Hi[/THINK]en: Go</s>").unwrap();
         assert_eq!(output[4], ResponseDelta::Text("en: Go".to_string()));
@@ -3069,7 +3070,7 @@ mod tests {
 
     #[test]
     fn test_response_text_parser_process_with() {
-        let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let mut parser = ResponseTextParser::new(MistralResponseFormat::default());
         let mut builder = MessageBuilder::new();
         assert_eq!(parser.process_with("Hi</", |deltas| builder.process(deltas)), Ok(Ok(None)));
         assert_eq!(parser.process_with("", <[_]>::len), Ok(0));
@@ -3082,7 +3083,7 @@ mod tests {
 
     #[test]
     fn test_response_text_parser_process() {
-        let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let mut parser = ResponseTextParser::new(MistralResponseFormat::default());
         let kind = ResponsePartKind::Text;
         let deltas = parser.process("A [T");
         assert_eq!(deltas, Ok(vec![ResponseDelta::PartStart(kind), ResponseDelta::Text("A ".to_string())]));
@@ -3096,7 +3097,7 @@ mod tests {
         ));
 
         // The deltas before an error are still available, no matter how much text follows it.
-        let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let mut parser = ResponseTextParser::new(MistralResponseFormat::default());
         assert!(matches!(
             parser.process("A</s>B</s>C"),
             Err(RendererError::MalformedResponse { message })
@@ -3107,7 +3108,7 @@ mod tests {
 
     #[test]
     fn test_response_text_parser_process_split_markers() {
-        let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let mut parser = ResponseTextParser::new(MistralResponseFormat::default());
         assert_eq!(parser.process("é[TH"), Ok(vec![PartStart(ResponsePartKind::Text), Text("é".to_string())]));
 
         // The same chunk resolves the first marker and leaves the next one pending.
@@ -3123,7 +3124,7 @@ mod tests {
     #[test]
     fn test_response_text_parser_process_continuation() {
         // Prime both stages before joining them. A partial marker yields an empty input for the collector.
-        let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let mut parser = ResponseTextParser::new(MistralResponseFormat::default());
         let mut builder = MessageBuilder::new();
         assert_eq!(builder.process(&parser.process("A").unwrap()), Ok(None));
         let mut stream = parser.then(builder);
@@ -3136,13 +3137,13 @@ mod tests {
     #[test]
     fn test_response_text_parser_finish() {
         // The start of a marker is text if the response stops there.
-        let parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let parser = ResponseTextParser::new(MistralResponseFormat::default());
         let message = Message::text(Role::Assistant, "A [TH").with_is_complete(false);
         assert_eq!(final_message(&parser.finish("A [TH").unwrap()), message);
 
         // After a stop token, it is malformed like any other text.
         assert!(matches!(
-            ResponseTextParser::new(Mistral5ResponseFormat::default()).finish("A</s>["),
+            ResponseTextParser::new(MistralResponseFormat::default()).finish("A</s>["),
             Err(RendererError::MalformedResponse { message })
                 if message == "unexpected text at position 5 after the stop token",
         ));
@@ -3151,7 +3152,7 @@ mod tests {
     #[test]
     fn test_response_text_parser_send() {
         fn assert_send(_: impl Send) {}
-        assert_send(ResponseTextParser::new(Mistral5ResponseFormat::default()));
+        assert_send(ResponseTextParser::new(MistralResponseFormat::default()));
     }
 
     #[test]
@@ -3161,7 +3162,7 @@ mod tests {
         let mut alignment = None;
         let mut previous = Some(Annotations::new(0, []).unwrap());
         let mut arguments = None;
-        let parser = ResponseTextParser::new(Mistral5ResponseFormat::default())
+        let parser = ResponseTextParser::new(MistralResponseFormat::default())
             .with_alignment(&mut alignment)
             .with_argument_annotations(&mut previous)
             .with_argument_annotations(&mut arguments);
@@ -3181,7 +3182,7 @@ mod tests {
         let mut alignment = None;
         let mut content = None;
         let mut arguments = None;
-        let parser = ResponseTextParser::new(Mistral5ResponseFormat::default())
+        let parser = ResponseTextParser::new(MistralResponseFormat::default())
             .with_content_alignment(&mut previous, &mut content)
             .with_argument_annotations(&mut arguments)
             .with_alignment(&mut alignment);
@@ -3200,7 +3201,7 @@ mod tests {
         let tokenizer = tokenizer();
         let prefix = "é[TOOL_CALLS]f[ARGS]";
         let input = tokens(&tokenizer, &format!("{prefix}{{}}</s>"));
-        let parser = ResponseParser::new(&tokenizer, Mistral5ResponseFormat::default(), &input[..1]).unwrap();
+        let parser = ResponseParser::new(&tokenizer, MistralResponseFormat::default(), &input[..1]).unwrap();
         let builder = parser.message_builder().unwrap();
         let mut alignment = None;
         let mut content = None;
@@ -3225,7 +3226,7 @@ mod tests {
     fn test_tracked_response_parser_late_configuration() {
         let mut alignment = None;
         let mut arguments = None;
-        let mut parser = ResponseTextParser::new(Mistral5ResponseFormat::default());
+        let mut parser = ResponseTextParser::new(MistralResponseFormat::default());
         assert!(matches!(
             parser.process_with("[ARGS]", |_| ()),
             Err(RendererError::MalformedResponse { message }) if message == "unexpected control token at position 0",
@@ -3234,7 +3235,7 @@ mod tests {
         assert!(alignment.is_none());
 
         let tokenizer = tokenizer();
-        let mut parser = ResponseParser::new(&tokenizer, Mistral5ResponseFormat::default(), &[])
+        let mut parser = ResponseParser::new(&tokenizer, MistralResponseFormat::default(), &[])
             .unwrap()
             .with_argument_annotations(&mut arguments);
         assert_eq!(parser.process(&[]), Ok(vec![]));

@@ -1,5 +1,5 @@
-//! [`MuseGlimmer1_5Renderer`] renders Muse Glimmer 1.5 conversations of up to [`MAXIMUM_SEQUENCE_LENGTH`] tokens and
-//! parses the assistant blocks that the model samples.
+//! [`MuseRenderer`] renders conversations with the [chat template](MuseTemplate) of a Muse checkpoint and parses the
+//! assistant blocks that the model samples.
 
 use std::borrow::Cow;
 use std::cell::LazyCell;
@@ -14,7 +14,6 @@ use crate::renderers::conversations::{
     RenderedConversationBuilder, Role, Tool, ToolCall, ToolDeclaration, ToolNamespace, ToolResult,
 };
 use crate::renderers::json::{JsonFormat, JsonValue, write_string};
-use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
     ArgumentSyntax, MarkerScanner, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter,
     ToolCallDelta, ValueDelta,
@@ -22,16 +21,24 @@ use crate::renderers::responses::{
 use crate::renderers::{Renderer, RendererError, impl_render_methods, require_special_token};
 use crate::{TokenId, Tokenizer};
 
-use self::InvocationState::{
-    AfterKey, AfterName, Closing, Complete, Invalid, Invoke, Key, Name, Opening, Parameter, Value,
-};
-use self::MuseGlimmer1_5ResponseState::{Body, Call, End, Header, Start};
-
 // TODO(eaplatanios): Review this module.
 
-/// Context length of the Muse Glimmer 1.5 release in tokens, which bounds the conversations that a
-/// [`MuseGlimmer1_5Renderer`] renders.
-pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
+/// Chat template of a Muse checkpoint.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MuseTemplate {
+    /// [Muse Glimmer 1.5](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/chat_template.jinja).
+    Glimmer1_5,
+}
+
+impl MuseTemplate {
+    /// Returns the maximum context length of the template in tokens.
+    #[inline]
+    pub fn maximum_sequence_length(self) -> usize {
+        match self {
+            Self::Glimmer1_5 => 1_048_576,
+        }
+    }
+}
 
 /// First paragraph of the system block.
 const IDENTITY: &str = "You are an open source large language model trained by Meta Superintelligence Labs";
@@ -77,9 +84,7 @@ const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
     "separate messages in the same assistant turn, one per message.",
 );
 
-/// This [`Renderer`] implements the [chat template] of the Muse Glimmer 1.5 release.
-///
-/// [chat template]: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/chat_template.jinja
+/// [`Renderer`] for Muse models that implements the [chat template](MuseTemplate::Glimmer1_5) of Muse Glimmer 1.5.
 ///
 /// # Format
 ///
@@ -188,9 +193,12 @@ const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
 /// parses as a boolean even if the caller supplied a string. The parser decodes XML entities in tool and parameter
 /// names, rejects duplicate parameters, and preserves the template's escaping (e.g., `< |`).
 #[derive(Clone, Debug)]
-pub struct MuseGlimmer1_5Renderer<T: Tokenizer> {
+pub struct MuseRenderer<T: Tokenizer> {
     /// Tokenizer of the model.
     tokenizer: T,
+
+    /// Chat template of the checkpoint.
+    template: MuseTemplate,
 
     /// Optional current date that the system block states, where [`None`] omits it.
     current_date: Option<String>,
@@ -199,21 +207,21 @@ pub struct MuseGlimmer1_5Renderer<T: Tokenizer> {
     deferred_tool_names_only: bool,
 
     /// Identifiers of the special tokens of the format.
-    special_tokens: MuseGlimmer1_5SpecialTokens,
+    special_tokens: MuseSpecialTokens,
 
     /// End of text and end of turn, in generation configuration order.
     stop_tokens: [TokenId; 2],
 }
 
-impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
-    /// Creates a [`MuseGlimmer1_5Renderer`] without a current date that uses `tokenizer`, which must have all the
-    /// special tokens of the format.
+impl<T: Tokenizer> MuseRenderer<T> {
+    /// Creates a [`MuseRenderer`] for `template` with the given `tokenizer` and no current date.
     ///
     /// # Errors
     ///
-    /// Returns [`RendererError::MissingSpecialToken`] if the vocabulary lacks any required special token.
-    pub fn new(tokenizer: T) -> Result<Self, RendererError> {
-        let special_tokens = MuseGlimmer1_5SpecialTokens {
+    /// Returns [`RendererError::MissingSpecialToken`] if a token of the format is missing or is an ordinary token of
+    /// `tokenizer`.
+    pub fn new(tokenizer: T, template: MuseTemplate) -> Result<Self, RendererError> {
+        let special_tokens = MuseSpecialTokens {
             begin_of_text: require_special_token(&tokenizer, "<|begin_of_text|>")?,
             end_of_text: require_special_token(&tokenizer, "<|end_of_text|>")?,
             start: require_special_token(&tokenizer, "<|start|>")?,
@@ -226,7 +234,14 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
         };
         let stop_tokens = [special_tokens.end_of_text, special_tokens.end_of_turn];
 
-        Ok(Self { tokenizer, current_date: None, deferred_tool_names_only: false, special_tokens, stop_tokens })
+        Ok(Self {
+            tokenizer,
+            template,
+            current_date: None,
+            deferred_tool_names_only: false,
+            special_tokens,
+            stop_tokens,
+        })
     }
 
     /// Returns this renderer with the current date `current_date` (e.g., `2026-12-19`), which the system block states
@@ -251,6 +266,12 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
     #[inline]
     pub fn tokenizer(&self) -> &T {
         &self.tokenizer
+    }
+
+    /// Returns the chat template of this renderer.
+    #[inline]
+    pub fn template(&self) -> MuseTemplate {
+        self.template
     }
 
     /// Returns the date included in the system block, or [`None`] if the renderer omits the date.
@@ -799,10 +820,10 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
     }
 }
 
-impl<T: Tokenizer> Renderer for MuseGlimmer1_5Renderer<T> {
+impl<T: Tokenizer> Renderer for MuseRenderer<T> {
     #[inline]
     fn maximum_sequence_length(&self) -> usize {
-        MAXIMUM_SEQUENCE_LENGTH
+        self.template.maximum_sequence_length()
     }
 
     impl_render_methods!();
@@ -815,7 +836,7 @@ impl<T: Tokenizer> Renderer for MuseGlimmer1_5Renderer<T> {
     #[inline]
     fn response_parser(&self, prompt: &RenderedConversation) -> Result<ResponseParser<'_>, RendererError> {
         let continued_tokens = prompt.continued_tokens(self.stop_tokens());
-        ResponseParser::new(&self.tokenizer, MuseGlimmer1_5ResponseFormat::default(), continued_tokens)
+        ResponseParser::new(&self.tokenizer, MuseResponseFormat::default(), continued_tokens)
     }
 }
 
@@ -828,26 +849,28 @@ impl<T: Tokenizer> Renderer for MuseGlimmer1_5Renderer<T> {
 /// invocation determines the function name, which can differ from the recipient. The parser publishes that name after
 /// the arguments, once it has validated the entire block.
 #[derive(Clone, Debug, Default)]
-pub struct MuseGlimmer1_5ResponseFormat {
+pub struct MuseResponseFormat {
     /// Part of the block that comes next.
-    state: MuseGlimmer1_5ResponseState,
+    state: MuseResponseState,
 }
 
-impl MuseGlimmer1_5ResponseFormat {
+impl MuseResponseFormat {
     /// Ends the open block, if any, at the marker in `range`, which is empty if the block has no end marker.
     fn end_block(&mut self, range: Range<usize>, writer: &mut ResponseWriter) -> Result<(), RendererError> {
         match &mut self.state {
-            Start | End => {}
-            Header { start, .. } => {
+            MuseResponseState::Start | MuseResponseState::End => {}
+            MuseResponseState::Header { start, .. } => {
                 return Err(RendererError::MalformedResponse {
                     message: format!("the block at position {start} ends before `<|message|>`"),
                 });
             }
             // The region of content excludes the end marker, like the region of a rendered content part.
-            Body if writer.open_part() == Some(ResponsePartKind::Text) => writer.end_part(range.start),
-            Body => writer.end_part(range.end),
-            Call(invocation) => {
-                if invocation.state != Complete {
+            MuseResponseState::Body if writer.open_part() == Some(ResponsePartKind::Text) => {
+                writer.end_part(range.start)
+            }
+            MuseResponseState::Body => writer.end_part(range.end),
+            MuseResponseState::Call(invocation) => {
+                if invocation.state != InvocationState::Complete {
                     return Err(RendererError::MalformedResponse {
                         message: format!(
                             "the tool call block at position {} is not valid `<atem:function_calls>` markup",
@@ -865,7 +888,7 @@ impl MuseGlimmer1_5ResponseFormat {
     }
 }
 
-impl ResponseFormat for MuseGlimmer1_5ResponseFormat {
+impl ResponseFormat for MuseResponseFormat {
     #[inline]
     fn markers(&self) -> &[&str] {
         &["<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"]
@@ -878,28 +901,29 @@ impl ResponseFormat for MuseGlimmer1_5ResponseFormat {
         writer: &mut ResponseWriter,
     ) -> Result<(), RendererError> {
         match (&mut self.state, piece) {
-            (_, Marker("<|eot|>")) => {
+            (_, ResponsePiece::Marker("<|eot|>")) => {
                 self.end_block(range, writer)?;
                 writer.end_response();
             }
-            (_, Marker("<|end_of_text|>")) => {
+            (_, ResponsePiece::Marker("<|end_of_text|>")) => {
                 self.finish(range.start, writer)?;
                 writer.end_response();
             }
-            (Start | End, Marker("<|start|>")) => {
-                self.state = Header { start: range.start, prefix: "assistant to=", text: String::new() };
+            (MuseResponseState::Start | MuseResponseState::End, ResponsePiece::Marker("<|start|>")) => {
+                self.state =
+                    MuseResponseState::Header { start: range.start, prefix: "assistant to=", text: String::new() };
             }
-            (Start, Text(_)) => {
-                self.state = Header { start: range.start, prefix: " to=", text: String::new() };
+            (MuseResponseState::Start, ResponsePiece::Text(_)) => {
+                self.state = MuseResponseState::Header { start: range.start, prefix: " to=", text: String::new() };
                 return self.process(piece, range, writer);
             }
-            (Header { start, prefix, text }, Text(next)) => {
+            (MuseResponseState::Header { start, prefix, text }, ResponsePiece::Text(next)) => {
                 text.push_str(next);
                 if !text.starts_with(*prefix) && !prefix.starts_with(text.as_str()) {
                     return Err(unexpected_header(prefix, *start));
                 }
             }
-            (Header { start, prefix, text }, Marker("<|message|>")) => {
+            (MuseResponseState::Header { start, prefix, text }, ResponsePiece::Marker("<|message|>")) => {
                 let (kind, start) = match text.strip_prefix(*prefix) {
                     Some("self") => (ResponsePartKind::Reasoning, *start),
                     Some("commentary") => (ResponsePartKind::Commentary, *start),
@@ -910,23 +934,23 @@ impl ResponseFormat for MuseGlimmer1_5ResponseFormat {
                 };
                 writer.start_part(kind, start);
                 self.state = if kind == ResponsePartKind::ToolCall {
-                    Call(Invocation { start: writer.bytes().end, ..Invocation::default() })
+                    MuseResponseState::Call(Invocation { start: writer.bytes().end, ..Invocation::default() })
                 } else {
-                    Body
+                    MuseResponseState::Body
                 };
             }
-            (Body, Text(text)) => writer.push_text(text),
-            (Call(invocation), Text(text)) => invocation.process(text, writer),
-            (Body | Call(_), Marker("<|eom|>")) => {
+            (MuseResponseState::Body, ResponsePiece::Text(text)) => writer.push_text(text),
+            (MuseResponseState::Call(invocation), ResponsePiece::Text(text)) => invocation.process(text, writer),
+            (MuseResponseState::Body | MuseResponseState::Call(_), ResponsePiece::Marker("<|eom|>")) => {
                 self.end_block(range, writer)?;
-                self.state = End;
+                self.state = MuseResponseState::End;
             }
-            (End, Text(_)) => {
+            (MuseResponseState::End, ResponsePiece::Text(_)) => {
                 return Err(RendererError::MalformedResponse {
                     message: format!("expected `<|start|>` at position {}", range.start),
                 });
             }
-            (_, Marker(_)) => {
+            (_, ResponsePiece::Marker(_)) => {
                 return Err(RendererError::MalformedResponse {
                     message: format!("unexpected control token at position {}", range.start),
                 });
@@ -937,14 +961,14 @@ impl ResponseFormat for MuseGlimmer1_5ResponseFormat {
 
     fn finish(&mut self, position: usize, writer: &mut ResponseWriter) -> Result<(), RendererError> {
         if writer.is_interrupted()
-            && let Call(invocation) = &mut self.state
-            && !matches!(invocation.state, Complete | Invalid)
+            && let MuseResponseState::Call(invocation) = &mut self.state
+            && !matches!(invocation.state, InvocationState::Complete | InvocationState::Invalid)
         {
             if let Some((name, bytes)) = invocation.name.take() {
                 writer.interrupt_tool_call(name, bytes);
                 return Ok(());
             }
-            if invocation.state == Name && !invocation.field.is_empty() {
+            if invocation.state == InvocationState::Name && !invocation.field.is_empty() {
                 let end = writer.bytes().start;
                 let bytes = end - invocation.field.len()..end;
                 writer.interrupt_tool_call(unescape_attribute(take(&mut invocation.field)), bytes);
@@ -958,7 +982,7 @@ impl ResponseFormat for MuseGlimmer1_5ResponseFormat {
 
 /// Identifiers of the special tokens of the Muse Glimmer 1.5 format.
 #[derive(Copy, Clone, Debug)]
-struct MuseGlimmer1_5SpecialTokens {
+struct MuseSpecialTokens {
     /// Start of the conversation, `<|begin_of_text|>`.
     begin_of_text: TokenId,
 
@@ -987,9 +1011,9 @@ struct MuseGlimmer1_5SpecialTokens {
     image_placeholder: TokenId,
 }
 
-/// State of a [`MuseGlimmer1_5ResponseFormat`].
+/// State of a [`MuseResponseFormat`].
 #[derive(Clone, Debug, Default)]
-enum MuseGlimmer1_5ResponseState {
+enum MuseResponseState {
     /// Start of the response, where the header can continue the `<|start|>assistant` of the prompt.
     #[default]
     Start,
@@ -1042,59 +1066,67 @@ impl Invocation {
     /// Emits parameter names at their closing quotes and values at their closing tags. Even valid JSON can become plain
     /// text if more characters follow. The caller checks the markup when the model ends the block.
     fn process(&mut self, text: &str, writer: &mut ResponseWriter) {
-        if self.state == Invalid || (self.state == Name && writer.is_partial_marker()) {
+        if self.state == InvocationState::Invalid || (self.state == InvocationState::Name && writer.is_partial_marker())
+        {
             return;
         }
 
         self.scanner.push(text);
         loop {
             let markers: &[&str] = match self.state {
-                Opening => &["<atem:function_calls>"],
-                Invoke => &["<atem:invoke name=\""],
-                Name | Key => &["\""],
-                AfterName | AfterKey => &[">"],
-                Parameter => &["<atem:parameter name=\"", "</atem:invoke>"],
-                Value => &["</atem:parameter>"],
-                Closing => &["</atem:function_calls>"],
-                Complete => &[],
-                Invalid => return,
+                InvocationState::Opening => &["<atem:function_calls>"],
+                InvocationState::Invoke => &["<atem:invoke name=\""],
+                InvocationState::Name | InvocationState::Key => &["\""],
+                InvocationState::AfterName | InvocationState::AfterKey => &[">"],
+                InvocationState::Parameter => &["<atem:parameter name=\"", "</atem:invoke>"],
+                InvocationState::Value => &["</atem:parameter>"],
+                InvocationState::Closing => &["</atem:function_calls>"],
+                InvocationState::Complete => &[],
+                InvocationState::Invalid => return,
             };
 
             // A tag can start in an earlier piece. Count back from the end of the current one.
             let position = writer.bytes().end - self.scanner.rest().len();
             let Some(piece) = self.scanner.next(markers) else { return };
             self.state = match (self.state, piece) {
-                (Opening | Invoke | Parameter | Closing | Complete, Text(text)) if text.trim().is_empty() => self.state,
-                (Opening, Marker(_)) => Invoke,
-                (Invoke, Marker(_)) => Name,
-                (Name | Key | Value, Text(text)) => {
+                (
+                    InvocationState::Opening
+                    | InvocationState::Invoke
+                    | InvocationState::Parameter
+                    | InvocationState::Closing
+                    | InvocationState::Complete,
+                    ResponsePiece::Text(text),
+                ) if text.trim().is_empty() => self.state,
+                (InvocationState::Opening, ResponsePiece::Marker(_)) => InvocationState::Invoke,
+                (InvocationState::Invoke, ResponsePiece::Marker(_)) => InvocationState::Name,
+                (InvocationState::Name | InvocationState::Key | InvocationState::Value, ResponsePiece::Text(text)) => {
                     self.field.push_str(text);
                     self.state
                 }
-                (Name | Key, Marker(_)) => {
+                (InvocationState::Name | InvocationState::Key, ResponsePiece::Marker(_)) => {
                     let bytes = position - self.field.len()..position;
                     let name = unescape_attribute(take(&mut self.field));
-                    if self.state == Name && validate_tool_name(&name).is_ok() {
+                    if self.state == InvocationState::Name && validate_tool_name(&name).is_ok() {
                         self.name = Some((name, bytes));
-                        AfterName
-                    } else if self.state == Key && self.keys.insert(name.clone()) {
+                        InvocationState::AfterName
+                    } else if self.state == InvocationState::Key && self.keys.insert(name.clone()) {
                         writer.push_tool_call_from(ToolCallDelta::Argument(name), bytes);
-                        AfterKey
+                        InvocationState::AfterKey
                     } else {
-                        Invalid
+                        InvocationState::Invalid
                     }
                 }
-                (AfterName, Marker(_)) => Parameter,
-                (Parameter, Marker("</atem:invoke>")) => Closing,
-                (Parameter, Marker(_)) => Key,
-                (AfterKey, Marker(_)) => Value,
-                (Value, Marker(_)) => {
+                (InvocationState::AfterName, ResponsePiece::Marker(_)) => InvocationState::Parameter,
+                (InvocationState::Parameter, ResponsePiece::Marker("</atem:invoke>")) => InvocationState::Closing,
+                (InvocationState::Parameter, ResponsePiece::Marker(_)) => InvocationState::Key,
+                (InvocationState::AfterKey, ResponsePiece::Marker(_)) => InvocationState::Value,
+                (InvocationState::Value, ResponsePiece::Marker(_)) => {
                     let bytes = position - self.field.len()..position;
                     writer.push_tool_call_from(ToolCallDelta::Value(ValueDelta::Literal(take(&mut self.field))), bytes);
-                    Parameter
+                    InvocationState::Parameter
                 }
-                (Closing, Marker(_)) => Complete,
-                _ => Invalid,
+                (InvocationState::Closing, ResponsePiece::Marker(_)) => InvocationState::Complete,
+                _ => InvocationState::Invalid,
             };
         }
     }
@@ -1363,6 +1395,7 @@ fn unescape_attribute(text: String) -> String {
 mod tests {
     use std::env::var;
     use std::path::Path;
+    use std::time::Duration;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
@@ -1524,9 +1557,9 @@ mod tests {
         (" to=user<|message|>Sunny.<|eot|>", true),
     ];
 
-    /// Returns a [`MuseGlimmer1_5Renderer`] that uses a [`TestTokenizer`] with [`SPECIAL_TOKENS`].
-    fn renderer() -> CheckedRenderer<MuseGlimmer1_5Renderer<TestTokenizer>> {
-        CheckedRenderer(MuseGlimmer1_5Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS)).unwrap())
+    /// Returns a [`MuseRenderer`] that uses a [`TestTokenizer`] with [`SPECIAL_TOKENS`].
+    fn renderer() -> CheckedRenderer<MuseRenderer<TestTokenizer>> {
+        CheckedRenderer(MuseRenderer::new(TestTokenizer::new(&SPECIAL_TOKENS), MuseTemplate::Glimmer1_5).unwrap())
     }
 
     /// Returns the system block of a conversation without tools whose paragraphs after the knowledge cutoff and before
@@ -1558,18 +1591,23 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_new() {
-        MuseGlimmer1_5Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS)).unwrap();
+    fn test_muse_template_maximum_sequence_length() {
+        assert_eq!(MuseTemplate::Glimmer1_5.maximum_sequence_length(), 1_048_576);
+    }
+
+    #[test]
+    fn test_muse_renderer_new() {
+        MuseRenderer::new(TestTokenizer::new(&SPECIAL_TOKENS), MuseTemplate::Glimmer1_5).unwrap();
 
         let special_tokens = SPECIAL_TOKENS.iter().copied().filter(|token| *token != "<|eom|>").collect::<Vec<_>>();
         assert!(matches!(
-            MuseGlimmer1_5Renderer::new(TestTokenizer::new(&special_tokens)),
+            MuseRenderer::new(TestTokenizer::new(&special_tokens), MuseTemplate::Glimmer1_5),
             Err(RendererError::MissingSpecialToken { token }) if token == "<|eom|>",
         ));
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_with_current_date() {
+    fn test_muse_renderer_with_current_date() {
         let conversation = Conversation::default();
         assert_eq!(
             CheckedRenderer(renderer().0.with_current_date("2026-12-19")).render(&conversation),
@@ -1590,7 +1628,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_with_deferred_tool_names_only() {
+    fn test_muse_renderer_with_deferred_tool_names_only() {
         let files = ToolNamespace::new("files")
             .with_description("Files")
             .with_defer_loading(true)
@@ -1626,29 +1664,34 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_tokenizer() {
+    fn test_muse_renderer_tokenizer() {
         assert_eq!(renderer().tokenizer().vocabulary_size(), 265);
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_current_date() {
+    fn test_muse_renderer_template() {
+        assert_eq!(renderer().template(), MuseTemplate::Glimmer1_5);
+    }
+
+    #[test]
+    fn test_muse_renderer_current_date() {
         assert_eq!(renderer().current_date(), None);
         assert_eq!(renderer().0.with_current_date("2026-12-19").current_date(), Some("2026-12-19"));
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_deferred_tool_names_only() {
+    fn test_muse_renderer_deferred_tool_names_only() {
         assert!(!renderer().deferred_tool_names_only());
         assert!(renderer().0.with_deferred_tool_names_only(true).deferred_tool_names_only());
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_maximum_sequence_length() {
-        assert_eq!(renderer().maximum_sequence_length(), 1_048_576);
+    fn test_muse_renderer_maximum_sequence_length() {
+        assert_eq!(renderer().maximum_sequence_length(), MuseTemplate::Glimmer1_5.maximum_sequence_length());
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render() {
+    fn test_muse_renderer_render() {
         let conversation = Conversation::new(vec![
             Message::text(Role::System, "Be brief. Reasoning effort matters."),
             Message::text(Role::User, "Hi"),
@@ -1675,7 +1718,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_developer() {
+    fn test_muse_renderer_render_developer() {
         let conversation = Conversation::new(vec![
             Message::text(Role::Developer, "Reasoning effort: 7."),
             Message::text(Role::Developer, "Reasoning effort: 8."),
@@ -1694,7 +1737,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_reasoning_strength() {
+    fn test_muse_renderer_render_reasoning_strength() {
         let cases = [
             (ReasoningEffort::Named("low".to_string()), "8"),
             (ReasoningEffort::Named("medium".to_string()), "32"),
@@ -1738,7 +1781,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_tools() {
+    fn test_muse_renderer_render_tools() {
         // Schemas gain `additionalProperties` unless they already have it. The first tool names the example recipient.
         assert_eq!(
             CheckedRenderer(renderer().0.with_current_date("2026-12-19")).render(&tool_conversation()),
@@ -1747,7 +1790,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_namespaces() {
+    fn test_muse_renderer_render_namespaces() {
         let renderer = renderer();
         let conversation = Conversation::default()
             .with_tool(ToolNamespace::new("z").with_tool(Tool::new("find").with_defer_loading(true)))
@@ -1798,7 +1841,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_qualified_call() {
+    fn test_muse_renderer_render_qualified_call() {
         let renderer = renderer();
         let call = ToolCall::new("a&b.search", object(vec![])).unwrap();
         let conversation = Conversation::default()
@@ -1822,7 +1865,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_tool_messages() {
+    fn test_muse_renderer_render_tool_messages() {
         let first = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap().with_id("call");
         let second = ToolCall::new("g", JsonValue::Object(Vec::new())).unwrap().with_id("call");
         let conversation = Conversation::new(vec![
@@ -1866,7 +1909,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_assistant_messages() {
+    fn test_muse_renderer_render_assistant_messages() {
         let conversation = Conversation::new(vec![
             Message::text(Role::User, "Hi"),
             Message::new(Role::Assistant).with_reasoning("Think."),
@@ -1892,7 +1935,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_part_order() {
+    fn test_muse_renderer_render_part_order() {
         let message = Message::text(Role::Assistant, "A")
             .with_text("B")
             .with_reasoning("C")
@@ -1918,7 +1961,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_sampled_tokens() {
+    fn test_muse_renderer_render_sampled_tokens() {
         let renderer = renderer();
         let tokenizer = renderer.tokenizer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Paris?")]);
@@ -1956,7 +1999,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_sampled_tokens_after_tool_call() {
+    fn test_muse_renderer_render_sampled_tokens_after_tool_call() {
         let renderer = renderer();
         let tokenizer = renderer.tokenizer();
         let tool_call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
@@ -1977,7 +2020,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_response_tokens_after_tool_call() {
+    fn test_muse_renderer_render_response_tokens_after_tool_call() {
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
         let base = renderer.render_prompt(&conversation).unwrap();
@@ -2019,7 +2062,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_sampled_tokens_malformed() {
+    fn test_muse_renderer_render_sampled_tokens_malformed() {
         let renderer = renderer();
         let tokenizer = renderer.tokenizer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Paris?")]);
@@ -2045,7 +2088,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_sampled_tokens_unfinished() {
+    fn test_muse_renderer_render_sampled_tokens_unfinished() {
         let renderer = renderer();
         let tokenizer = renderer.tokenizer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
@@ -2072,7 +2115,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_sampled_tokens_end_of_message() {
+    fn test_muse_renderer_render_sampled_tokens_end_of_message() {
         let renderer = renderer();
         let tokenizer = renderer.tokenizer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
@@ -2101,7 +2144,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_sampled_tokens_errors() {
+    fn test_muse_renderer_render_sampled_tokens_errors() {
         let renderer = renderer();
         let tokenizer = renderer.tokenizer();
 
@@ -2141,7 +2184,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_images() {
+    fn test_muse_renderer_render_images() {
         let conversation = Conversation::new(vec![
             Message::text(Role::User, "Look.")
                 .with_content_part(ContentPart::Image { token_count: 2 })
@@ -2173,7 +2216,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_escaping() {
+    fn test_muse_renderer_render_escaping() {
         let arguments = JsonValue::parse(r#"{"a\"b":"<|eot|>","list":["<|x"]}"#).unwrap();
         let conversation = Conversation::new(vec![
             Message::text(Role::User, "<|eot|> <image> <video> <im")
@@ -2220,7 +2263,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_tool_errors() {
+    fn test_muse_renderer_render_tool_errors() {
         // A reserved recipient would route a tool call into visible content or reasoning.
         let conversation = Conversation::default().with_tool(Tool::new("self"));
         assert!(matches!(
@@ -2265,7 +2308,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_errors() {
+    fn test_muse_renderer_render_errors() {
         // Only user and tool messages accept images.
         let message = Message::new(Role::Assistant).with_content_part(ContentPart::Image { token_count: 1 });
         assert!(matches!(
@@ -2294,7 +2337,7 @@ mod tests {
             Err(RendererError::InvalidConversation { message })
                 if message == "the Muse Glimmer 1.5 renderer accepts only text and images",
         ));
-        let message = Message::new(Role::Assistant).with_content_part(ContentPart::video(1, [0]));
+        let message = Message::new(Role::Assistant).with_content_part(ContentPart::video(1, [Duration::ZERO]));
         assert!(matches!(
             renderer().render(&Conversation::new(vec![message])),
             Err(RendererError::InvalidConversation { message })
@@ -2323,7 +2366,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_with_alignment() {
+    fn test_muse_renderer_render_with_alignment() {
         let renderer = CheckedRenderer(renderer().0.with_current_date("2026-12-19"));
         let arguments = JsonValue::parse(r#"{"k":"<v>"}"#).unwrap();
         let conversation = Conversation::new(vec![
@@ -2447,7 +2490,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_prompt() {
+    fn test_muse_renderer_render_prompt() {
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
         assert_eq!(
             renderer().render_prompt(&conversation),
@@ -2463,7 +2506,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_prompt_incomplete_sampled_tokens() {
+    fn test_muse_renderer_render_prompt_incomplete_sampled_tokens() {
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
 
@@ -2473,7 +2516,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_prompt_incomplete_message() {
+    fn test_muse_renderer_render_prompt_incomplete_message() {
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
         let assistant = Message::new(Role::Assistant);
@@ -2532,10 +2575,10 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Muse Glimmer 1.5 tokenizer in `RYFT_MUSE_GLIMMER_1_5_RELEASE_DIRECTORY`"]
-    fn test_muse_glimmer_1_5_renderer_render_prompt_release_parity() {
+    fn test_muse_renderer_render_prompt_release_parity() {
         let directory = var("RYFT_MUSE_GLIMMER_1_5_RELEASE_DIRECTORY").unwrap();
         let tokenizer = HuggingFaceTokenizer::from_file(Path::new(&directory).join("tokenizer.json")).unwrap();
-        let renderer = MuseGlimmer1_5Renderer::new(&tokenizer).unwrap().with_current_date("2026-12-19");
+        let renderer = MuseRenderer::new(&tokenizer, MuseTemplate::Glimmer1_5).unwrap().with_current_date("2026-12-19");
         let renderer = CheckedRenderer(renderer);
 
         // At `4bc2b4050e6e`, a developer message after the initial instructions keeps its own header.
@@ -2612,7 +2655,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_prompt_with_alignment() {
+    fn test_muse_renderer_render_prompt_with_alignment() {
         let renderer = renderer();
         let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
         let aligned = renderer.render_prompt_with_alignment(&conversation).unwrap();
@@ -2671,12 +2714,12 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_stop_tokens() {
+    fn test_muse_renderer_stop_tokens() {
         assert_eq!(renderer().stop_tokens(), &[257, 261]);
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_parse() {
+    fn test_muse_renderer_parse() {
         let renderer = renderer();
 
         // Tool and parameter names round trip through XML entities. The final stop token is optional.
@@ -2730,7 +2773,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_parse_tool_errors() {
+    fn test_muse_renderer_parse_tool_errors() {
         let renderer = renderer();
         let invalid = [
             // A block needs the outer tags, one invocation and only parameter elements in its body.
@@ -2771,7 +2814,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_parse_errors() {
+    fn test_muse_renderer_parse_errors() {
         let renderer = renderer();
 
         assert!(matches!(
@@ -2817,7 +2860,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_parse_with_regions() {
+    fn test_muse_renderer_parse_with_regions() {
         let call = ToolCall::new("f", JsonValue::parse(r#"{"x":1}"#).unwrap()).unwrap();
         let message = Message::new(Role::Assistant)
             .with_reasoning("Hm.")
@@ -2857,7 +2900,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_response_format() {
+    fn test_muse_response_format() {
         let markup = "<atem:function_calls><atem:invoke name=\"q\">\
             <atem:parameter name=\"é\">q</atem:parameter></atem:invoke></atem:function_calls>";
         let call = ToolCall::new("q", object(vec![("é", JsonValue::String("q".to_string()))])).unwrap();
@@ -2868,7 +2911,7 @@ mod tests {
             .with_text("q");
         assert_streamed(
             renderer().tokenizer(),
-            MuseGlimmer1_5ResponseFormat::default(),
+            MuseResponseFormat::default(),
             &format!(
                 " to=self<|message|>é q<|eom|><|start|>assistant to=commentary<|message|>qé<|eom|>\
                 <|start|>assistant to=q<|message|>{markup}<|eom|><|start|>assistant to=user<|message|>q<|eot|>",
@@ -2882,7 +2925,7 @@ mod tests {
         );
 
         // A wrong header is an error as soon as it arrives.
-        let mut parser = ResponseTextParser::new(MuseGlimmer1_5ResponseFormat::default());
+        let mut parser = ResponseTextParser::new(MuseResponseFormat::default());
         assert!(parser.process(" t").is_ok());
         assert!(matches!(
             parser.process("q"),
@@ -2893,9 +2936,9 @@ mod tests {
 
     #[allow(clippy::single_range_in_vec_init)]
     #[test]
-    fn test_muse_glimmer_1_5_response_format_invocation() {
+    fn test_muse_response_format_invocation() {
         let mut origins = None;
-        let mut parser = ResponseTextParser::new(MuseGlimmer1_5ResponseFormat::default()).with_alignment(&mut origins);
+        let mut parser = ResponseTextParser::new(MuseResponseFormat::default()).with_alignment(&mut origins);
         assert_eq!(
             parser.process(" to=tool<|message|>\n<atem:function_calls> <atem:invoke name=\"a&amp").unwrap(),
             [ResponseDelta::PartStart(ResponsePartKind::ToolCall)],
@@ -2929,7 +2972,7 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_response_format_argument_annotations() {
+    fn test_muse_response_format_argument_annotations() {
         let header = " to=tool<|message|>";
         let first = "\n<atem:function_calls><atem:invoke name=\"a&amp;b\"><atem:parameter name=\"x\">";
         let last = " { \"y\": 1e1 } </atem:parameter></atem:invoke></atem:function_calls>\n";
@@ -2938,7 +2981,7 @@ mod tests {
         // A complete invocation can also end at the end of input if the sampler omits the stop marker.
         for stop in ["<|eot|>", ""] {
             let mut annotations = None;
-            let parser = ResponseTextParser::new(MuseGlimmer1_5ResponseFormat::default());
+            let parser = ResponseTextParser::new(MuseResponseFormat::default());
             let mut stream = parser.with_argument_annotations(&mut annotations);
             stream.process(header).unwrap();
             stream.process(first).unwrap();
@@ -2951,8 +2994,8 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_response_format_interrupted_name() {
-        let parser = ResponseTextParser::new(MuseGlimmer1_5ResponseFormat::default());
+    fn test_muse_response_format_interrupted_name() {
+        let parser = ResponseTextParser::new(MuseResponseFormat::default());
         assert_eq!(
             parser.finish(" to=tool<|message|><atem:function_calls><atem:invoke name=\"a&amp;b.f<|eo").unwrap(),
             [
@@ -2962,7 +3005,7 @@ mod tests {
         );
 
         // A complete attribute still belongs to an unfinished invocation.
-        let mut parser = ResponseTextParser::new(MuseGlimmer1_5ResponseFormat::default());
+        let mut parser = ResponseTextParser::new(MuseResponseFormat::default());
         parser.process(" to=tool<|message|><atem:function_calls><atem:invoke name=\"a&amp;b.f\">").unwrap();
         assert_eq!(
             parser.finish("<atem:parameter").unwrap(),

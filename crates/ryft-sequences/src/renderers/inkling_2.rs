@@ -4,10 +4,9 @@ use std::slice::from_ref;
 
 use crate::renderers::conversations::{
     ContentPart, Conversation, EncodedFragment, MediaKind, Message, MessagePart, ReasoningEffort, Region,
-    RenderedConversation, RenderedConversationBuilder, Role, Tool, ToolCall, ToolResult,
+    RenderedConversation, RenderedConversationBuilder, Role, ToolCall, ToolResult,
 };
 use crate::renderers::json::{JsonError, JsonFormat, JsonReader, JsonValue, write_string};
-use crate::renderers::responses::ResponsePiece::{Marker, Text};
 use crate::renderers::responses::{
     ArgumentSyntax, ResponseFormat, ResponseParser, ResponsePartKind, ResponsePiece, ResponseWriter, ToolCallDelta,
     ValueDelta, push_json_argument,
@@ -141,7 +140,41 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
         prompt: bool,
     ) -> Result<(), RendererError> {
         let special_tokens = &self.special_tokens;
-        let effort = format_thinking_effort(conversation.reasoning_effort())?;
+
+        let value = match conversation.reasoning_effort() {
+            None => 0.9,
+            Some(ReasoningEffort::Named(name)) => match name.trim() {
+                "none" => 0.0,
+                "minimal" => 0.1,
+                "low" => 0.2,
+                "medium" => 0.7,
+                "high" => 0.9,
+                "xhigh" | "max" => 0.99,
+                _ => {
+                    return Err(RendererError::InvalidConversation {
+                        message: format!(
+                            "unknown reasoning effort `{name}`, expected `none`, `minimal`, `low`, `medium`, `high`, \
+                            `xhigh`, or `max`",
+                        ),
+                    });
+                }
+            },
+            Some(ReasoningEffort::Value(value)) => *value,
+        };
+
+        if !(0.0..=0.99).contains(&value) {
+            return Err(RendererError::InvalidConversation {
+                message: format!("reasoning effort `{value}` is outside `[0.0, 0.99]`"),
+            });
+        }
+
+        // The template spells zero as an integer, including when the caller supplies negative zero.
+        let mut effort = String::from("Thinking effort level: ");
+        if value == 0.0 {
+            effort.push('0');
+        } else {
+            JsonValue::Float(value).write_json(JsonFormat::Compact, &mut effort)?;
+        }
 
         conversation.validate()?;
 
@@ -158,8 +191,25 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
                     rendering.push_text(",", None);
                 }
 
+                // The template sorts the keys of the declaration and every object in the parameter schema.
+                let mut json = String::from(r#"{"description":"#);
+                write_string(tool.description(), &mut json);
+                json.push_str(r#","name":"#);
+                write_string(tool.name(), &mut json);
+                json.push_str(r#","parameters":"#);
+
+                if tool.parameters().is_truthy() {
+                    tool.parameters().write_json(JsonFormat::SortedCompact, &mut json)?;
+                } else {
+                    json.push_str("{}");
+                }
+
+                json.push_str(r#","type":"#);
+                write_string(if tool.r#type().is_empty() { "function" } else { tool.r#type() }, &mut json);
+                json.push('}');
+
                 rendering.begin_region(Region::ToolDeclaration { tool: tool_index });
-                rendering.push_text(&format_tool(tool)?, None);
+                rendering.push_text(&json, None);
                 rendering.end_region();
             }
 
@@ -167,9 +217,29 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
             rendering.push_tokens(&[special_tokens.end_message])?;
         }
 
+        // An unnamed result takes its author from every call with the same identifier, including later calls.
+        // Keep the message indices so each name can be attributed to its own message.
+        let mut tool_authors = HashMap::new();
+        for result in messages.iter().flat_map(Message::tool_results) {
+            if result.name().is_none_or(str::is_empty)
+                && let Some(id) = result.call_id().filter(|id| !id.is_empty())
+            {
+                tool_authors.insert(id, Vec::new());
+            }
+        }
+
+        if !tool_authors.is_empty() {
+            for (index, message) in messages.iter().enumerate() {
+                for call in message.tool_calls() {
+                    if let Some(author) = call.id().and_then(|id| tool_authors.get_mut(id)) {
+                        author.push((call.name(), index));
+                    }
+                }
+            }
+        }
+
         let mut effort_rendered = false;
         let stop_token = special_tokens.content_model_end_sampling;
-        let tool_authors = tool_authors(messages);
         for (index, message) in messages.iter().enumerate() {
             if message.role() == Role::Developer {
                 return Err(RendererError::InvalidConversation {
@@ -521,25 +591,27 @@ impl ResponseFormat for Inkling2ResponseFormat {
         writer: &mut ResponseWriter,
     ) -> Result<(), RendererError> {
         match (&mut self.state, piece) {
-            (Inkling2ResponseState::Call(call), Marker("\"")) if call.in_text_string() => call.push("\"", writer),
-            (_, Marker("<|content_model_end_sampling|>")) => {
+            (Inkling2ResponseState::Call(call), ResponsePiece::Marker("\"")) if call.in_text_string() => {
+                call.push("\"", writer)
+            }
+            (_, ResponsePiece::Marker("<|content_model_end_sampling|>")) => {
                 self.finish(range.start, writer)?;
                 writer.end_response();
             }
-            (Inkling2ResponseState::Header(None), Marker("<|message_model|>")) => {
+            (Inkling2ResponseState::Header(None), ResponsePiece::Marker("<|message_model|>")) => {
                 self.state = Inkling2ResponseState::Header(Some(range.start));
             }
-            (Inkling2ResponseState::Header(Some(_)), Text(_)) => {
+            (Inkling2ResponseState::Header(Some(_)), ResponsePiece::Text(_)) => {
                 // A parsed message has no author name.
             }
             (Inkling2ResponseState::Header(start), piece) => {
                 let kind = match piece {
-                    Marker("<|content_thinking|>") => ResponsePartKind::Reasoning,
-                    Marker("<|content_text|>" | "<|content_tool_error|>" | "<|content_invoke_tool_text|>") => {
-                        ResponsePartKind::Text
-                    }
-                    Marker("<|content_invoke_tool_json|>") => ResponsePartKind::ToolCall,
-                    Marker(_) | Text(_) => {
+                    ResponsePiece::Marker("<|content_thinking|>") => ResponsePartKind::Reasoning,
+                    ResponsePiece::Marker(
+                        "<|content_text|>" | "<|content_tool_error|>" | "<|content_invoke_tool_text|>",
+                    ) => ResponsePartKind::Text,
+                    ResponsePiece::Marker("<|content_invoke_tool_json|>") => ResponsePartKind::ToolCall,
+                    ResponsePiece::Marker(_) | ResponsePiece::Text(_) => {
                         return Err(RendererError::MalformedResponse {
                             message: format!("expected a content token at position {}", range.start),
                         });
@@ -557,9 +629,12 @@ impl ResponseFormat for Inkling2ResponseFormat {
                     Inkling2ResponseState::Payload
                 };
             }
-            (Inkling2ResponseState::Payload, Text(text)) => writer.push_text(text),
-            (Inkling2ResponseState::Call(call), Text(text)) => call.push(text, writer),
-            (state @ (Inkling2ResponseState::Payload | Inkling2ResponseState::Call(_)), Marker("<|end_message|>")) => {
+            (Inkling2ResponseState::Payload, ResponsePiece::Text(text)) => writer.push_text(text),
+            (Inkling2ResponseState::Call(call), ResponsePiece::Text(text)) => call.push(text, writer),
+            (
+                state @ (Inkling2ResponseState::Payload | Inkling2ResponseState::Call(_)),
+                ResponsePiece::Marker("<|end_message|>"),
+            ) => {
                 if let Inkling2ResponseState::Call(call) = state {
                     call.finish(writer)?;
                 }
@@ -568,7 +643,7 @@ impl ResponseFormat for Inkling2ResponseFormat {
 
                 self.state = Inkling2ResponseState::Header(None);
             }
-            (Inkling2ResponseState::Payload | Inkling2ResponseState::Call(_), Marker(_)) => {
+            (Inkling2ResponseState::Payload | Inkling2ResponseState::Call(_), ResponsePiece::Marker(_)) => {
                 return Err(RendererError::MalformedResponse {
                     message: format!("unexpected control token at position {}", range.start),
                 });
@@ -792,95 +867,16 @@ impl Inkling2Envelope {
     }
 }
 
-/// Returns the names of the calls that unnamed tool results refer to, each with the index of its message, by call
-/// identifier. The template concatenates matching names from the entire conversation, so a later call with the same
-/// identifier also contributes to the author of an earlier result.
-fn tool_authors(messages: &[Message]) -> HashMap<&str, Vec<(&str, usize)>> {
-    let mut authors = HashMap::new();
-    for result in messages.iter().flat_map(Message::tool_results) {
-        if result.name().is_none_or(str::is_empty)
-            && let Some(id) = result.call_id().filter(|id| !id.is_empty())
-        {
-            authors.insert(id, Vec::new());
-        }
-    }
-
-    if !authors.is_empty() {
-        for (index, message) in messages.iter().enumerate() {
-            for call in message.tool_calls() {
-                if let Some(author) = call.id().and_then(|id| authors.get_mut(id)) {
-                    author.push((call.name(), index));
-                }
-            }
-        }
-    }
-
-    authors
-}
-
-/// Formats the declaration of `tool` as a compact JSON object with all keys in sorted order, including nested schema
-/// keys.
-fn format_tool(tool: &Tool) -> Result<String, JsonError> {
-    let mut json = String::from(r#"{"description":"#);
-    write_string(tool.description(), &mut json);
-    json.push_str(r#","name":"#);
-    write_string(tool.name(), &mut json);
-    json.push_str(r#","parameters":"#);
-
-    if tool.parameters().is_truthy() {
-        tool.parameters().write_json(JsonFormat::SortedCompact, &mut json)?;
-    } else {
-        json.push_str("{}");
-    }
-
-    json.push_str(r#","type":"#);
-    write_string(if tool.r#type().is_empty() { "function" } else { tool.r#type() }, &mut json);
-    json.push('}');
-    Ok(json)
-}
-
-/// Returns the text of the thinking effort block for `reasoning_effort`, where [`None`] selects the default effort.
-fn format_thinking_effort(reasoning_effort: Option<&ReasoningEffort>) -> Result<String, RendererError> {
-    let value = match reasoning_effort {
-        None => 0.9,
-        Some(ReasoningEffort::Named(name)) => match name.trim() {
-            "none" => 0.0,
-            "minimal" => 0.1,
-            "low" => 0.2,
-            "medium" => 0.7,
-            "high" => 0.9,
-            "xhigh" | "max" => 0.99,
-            _ => {
-                return Err(RendererError::InvalidConversation {
-                    message: format!(
-                        "unknown reasoning effort `{name}`, expected `none`, `minimal`, `low`, `medium`, `high`, \
-                        `xhigh`, or `max`",
-                    ),
-                });
-            }
-        },
-        Some(ReasoningEffort::Value(value)) => *value,
-    };
-
-    if !(0.0..=0.99).contains(&value) {
-        return Err(RendererError::InvalidConversation {
-            message: format!("reasoning effort `{value}` is outside `[0.0, 0.99]`"),
-        });
-    }
-
-    let value = if value == 0.0 { "0".to_string() } else { JsonValue::Float(value).to_json(JsonFormat::Compact)? };
-    Ok(format!("Thinking effort level: {value}"))
-}
-
 #[cfg(test)]
 mod tests {
     use std::env::var;
     use std::path::Path;
+    use std::time::Duration;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use crate::renderers::conversations::{ToolNamespace, Turn};
+    use crate::renderers::conversations::{Tool, ToolNamespace, Turn};
     use crate::renderers::responses::{ResponseDelta, ResponseEnd, ResponseTextParser, ToolCallArguments};
     use crate::renderers::tests::{
         CheckedRenderer, TestTokenizer, assert_continued, assert_labels, assert_origins, assert_parsed_regions,
@@ -1465,7 +1461,7 @@ mod tests {
             Err(RendererError::InvalidConversation { message })
                 if message == "the Inkling 2 format accepts only text and images",
         ));
-        let video = ContentPart::video(1, [0]);
+        let video = ContentPart::video(1, [Duration::ZERO]);
         let message = Message::new(Role::Tool).with_tool_result(ToolResult::new(vec![video]));
         assert!(matches!(
             renderer().render(&Conversation::new(vec![message])),

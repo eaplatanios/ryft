@@ -226,13 +226,13 @@ tokens.
 In the `renderers` module, a `Conversation` holds messages, tool declarations and an optional `ReasoningEffort`. A
 `Renderer` implements the format of one model family for those types, using a `Tokenizer` for the text in the format.
 
-| Renderer                 | Format                                                              |
-| ------------------------ | ------------------------------------------------------------------- |
-| `Gemma4Renderer`         | Instruction-tuned Gemma 4, with a `Gemma4Template` for each release |
-| `GlmRenderer`            | GLM 5.2, 5.3, and 5.4, selected with `GlmTemplate`                  |
-| `Inkling2Renderer`       | Inkling 2                                                           |
-| `Mistral5Renderer`       | Mistral 5                                                           |
-| `MuseGlimmer1_5Renderer` | Muse Glimmer 1.5                                                    |
+| Renderer           | Format                                                              |
+| ------------------ | ------------------------------------------------------------------- |
+| `Gemma4Renderer`   | Instruction-tuned Gemma 4, with a `Gemma4Template` for each release |
+| `GlmRenderer`      | GLM 5.2, 5.3, and 5.4, selected with `GlmTemplate`                  |
+| `Inkling2Renderer` | Inkling 2                                                           |
+| `MistralRenderer`  | Mistral 5 with `MistralTemplate::V5`                                |
+| `MuseRenderer`     | Muse Glimmer 1.5 with `MuseTemplate::Glimmer1_5`                    |
 
 A `Message` is a list of `MessagePart`s, which are text or media, commentary, reasoning, tool calls and tool results.
 `Message::text` creates a message with a single text, and functions such as `Message::with_reasoning` and
@@ -341,7 +341,7 @@ prompt.
 
 ```rust
 use ryft::sequences::{
-    ContentPart, Conversation, HuggingFaceTokenizer, Message, Mistral5Renderer, Renderer, ResponseDelta,
+    ContentPart, Conversation, HuggingFaceTokenizer, Message, MistralRenderer, MistralTemplate, Renderer, ResponseDelta,
     ResponsePartKind, ResponseTokens, Role, SpecialTokenDecoding, StreamingProcessor, Tokenizer,
 };
 
@@ -380,7 +380,7 @@ const DEFINITION: &str = r#"{
 }"#;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let renderer = Mistral5Renderer::new(HuggingFaceTokenizer::from_json(DEFINITION)?)?;
+    let renderer = MistralRenderer::new(HuggingFaceTokenizer::from_json(DEFINITION)?, MistralTemplate::V5)?;
     let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
     let prompt = renderer.render_prompt(&conversation)?;
     assert_eq!(
@@ -511,7 +511,7 @@ completed sentence while the function name is still uncertain.
 
 ```rust
 use ryft::sequences::{
-    ArgumentSyntax, JsonValue, Message, MessageBuilder, Mistral5ResponseFormat, ResponseDelta, ResponseEnd,
+    ArgumentSyntax, JsonValue, Message, MessageBuilder, MistralResponseFormat, ResponseDelta, ResponseEnd,
     ResponseTextParser, Role, StreamingProcessor, ToolCallDelta,
 };
 
@@ -519,7 +519,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = "Checking.[TOOL_CALLS]wea";
     let arguments = r#"{"city": "Par\u0069s"}"#;
     let end = format!("ther[ARGS]{arguments}</s>");
-    let parser = || ResponseTextParser::new(Mistral5ResponseFormat::default());
+    let parser = || ResponseTextParser::new(MistralResponseFormat::default());
 
     let mut annotations = None;
     let mut stream = parser().with_argument_annotations(&mut annotations);
@@ -586,14 +586,14 @@ decoded text. The content alignment counts the UTF-8 bytes of all `ResponseDelta
 fragments concatenated in emission order. For example, the `i` in `Paris` comes from all six bytes of `\u0069`.
 
 ```rust
-use ryft::sequences::{Mistral5ResponseFormat, ResponseTextParser, StreamingProcessor};
+use ryft::sequences::{MistralResponseFormat, ResponseTextParser, StreamingProcessor};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let input = r#"[TOOL_CALLS]weather[ARGS]{"city": "Par\u0069s"}</s>"#;
     let mut annotations = None;
     let mut deltas = None;
     let mut content = None;
-    let stream = ResponseTextParser::new(Mistral5ResponseFormat::default())
+    let stream = ResponseTextParser::new(MistralResponseFormat::default())
         .with_argument_annotations(&mut annotations)
         .with_content_alignment(&mut deltas, &mut content);
     stream.finish(input)?;
@@ -672,8 +672,10 @@ features.
 `image_groups()` gives the placeholder ranges of each image in order. A flat `ContentPart::Image` has one range. A
 Mistral 5 `ContentPart::ImageGrid` has one per row. Use `image_spans()` when you only need the ranges across all images.
 Gemma 4 and GLM 5.4 accept flat images and video. Their `video_spans()` gives one range per frame, excluding the
-timestamp and delimiters. For GLM 5.4, supply the feature count and first timestamp of each temporal group after
-processing. Gemma 4 E2B, E4B and Unified 12B also accept audio, with one range per clip in `audio_spans()`.
+timestamp and delimiters. Supply timestamps as `std::time::Duration` values relative to the start of the video.
+Gemma 4 truncates fractional seconds and writes `MM:SS`. GLM 5.4 rounds to one decimal place, e.g., `3.8 seconds`.
+For GLM 5.4, supply the feature count and first timestamp of each temporal group after processing.
+Gemma 4 E2B, E4B and Unified 12B also accept audio, with one range per clip in `audio_spans()`.
 
 ### Tracing Tokens to Messages
 
@@ -792,12 +794,15 @@ for example.
 - Select the template when loading a GLM tokenizer and pass it to `GlmRenderer::new(tokenizer, template)`. Use
   `GlmTemplate::V5_2` for existing GLM 5.2 conversations. Versions 5.3 and 5.4 keep earlier reasoning by default and
   accept `low` reasoning effort in place of `none`.
+- Use `MistralRenderer::new(tokenizer, MistralTemplate::V5)` for Mistral 5 and
+  `MuseRenderer::new(tokenizer, MuseTemplate::Glimmer1_5)` for Muse Glimmer 1.5. For standalone parsing, use
+  `MistralResponseFormat::default()` and `MuseResponseFormat::default()`, respectively.
 - Handle `Role::Developer` and `ContentPart::ImageGrid` in exhaustive matches. Gemma 4 accepts developer instructions at
   the start. Muse Glimmer 1.5 also accepts later developer instructions and gives them their own block. The other
   renderers reject this role.
 - Replace a uniform video literal with `ContentPart::video(token_count, timestamps)`. For different frame sizes, use
-  `ContentPart::Video { frames }`, where each `VideoFrame::new(timestamp, token_count)` pairs a time in whole seconds
-  with a feature count. Keep timestamps in non-decreasing order.
+  `ContentPart::Video { frames }`, where each `VideoFrame::new(timestamp, token_count)` pairs a `Duration` with a
+  feature count. Convert whole seconds with `Duration::from_secs` and keep timestamps in non-decreasing order.
 - `Conversation::tools()` returns `&[ToolDeclaration]`. Match `Function` or `Namespace` and use `ToolNamespace::tools()`
   for the member functions. Existing calls to `with_tool` with a single `Tool` still work.
 
