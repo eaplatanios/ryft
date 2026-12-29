@@ -46,15 +46,15 @@ pub use processors::{
     AlignedOutput, ComposedProcessor, ComposedStreamingProcessor, CompositionError, Processor, StreamingProcessor,
 };
 pub use renderers::{
-    AnnotatedConversation, ArgumentSyntax, ContentPart, Conversation, Gemma4Renderer, Gemma4ResponseFormat,
-    Gemma4Template, Gemma4ToolCall, Gemma4ToolCallPiece, GlmRenderer, GlmResponseFormat, GlmTemplate, GlmToolCall,
-    Inkling2Renderer, Inkling2ResponseFormat, JsonError, JsonFormat, JsonValue, MarkerScanner, Message, MessageBuilder,
-    MessagePart, Messages, MistralRenderer, MistralResponseFormat, MistralTemplate, MuseRenderer, MuseResponseFormat,
-    MuseTemplate, ReasoningEffort, Region, RenderedConversation, Renderer, RendererError, RenderingProcessor,
-    ResponseBoundary, ResponseDelta, ResponseDeltas, ResponseEnd, ResponseFormat, ResponseParser, ResponsePartKind,
-    ResponsePiece, ResponseTextParser, ResponseTokens, ResponseWriter, Role, Tool, ToolCall, ToolCallArguments,
-    ToolCallDelta, ToolDeclaration, ToolNamespace, ToolOutput, ToolResult, TrackedResponseParser, Turn, ValueDelta,
-    VideoFrame,
+    AnnotatedConversation, ArgumentSyntax, ContentPart, Conversation, GemmaRenderer, GemmaResponseFormat,
+    GemmaTemplate, GemmaToolCall, GemmaToolCallPiece, GlmRenderer, GlmResponseFormat, GlmTemplate, GlmToolCall,
+    InklingRenderer, InklingResponseFormat, InklingTemplate, JsonError, JsonFormat, JsonValue, MarkerScanner, Message,
+    MessageBuilder, MessagePart, Messages, MistralRenderer, MistralResponseFormat, MistralTemplate, MuseRenderer,
+    MuseResponseFormat, MuseTemplate, ReasoningEffort, Region, RenderedConversation, Renderer, RendererError,
+    RenderingProcessor, ResponseBoundary, ResponseDelta, ResponseDeltas, ResponseEnd, ResponseFormat, ResponseParser,
+    ResponsePartKind, ResponsePiece, ResponseTextParser, ResponseTokens, ResponseWriter, Role, Tool, ToolCall,
+    ToolCallArguments, ToolCallDelta, ToolDeclaration, ToolNamespace, ToolOutput, ToolResult, TrackedResponseParser,
+    Turn, ValueDelta, VideoFrame,
 };
 pub use trees::{PathNodes, ProcessedTreeNode, Tree, TreeBlock, TreeError, TreeLayout, TreeNode, TreeNodeId};
 

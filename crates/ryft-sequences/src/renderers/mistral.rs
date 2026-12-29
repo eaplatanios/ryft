@@ -1,13 +1,10 @@
-//! [`MistralRenderer`] renders conversations using a [`MistralTemplate`]. [`MistralResponseFormat`] parses the
-//! responses that the model samples.
-
 use std::mem::take;
 use std::ops::Range;
 use std::slice::from_ref;
 
 use crate::renderers::conversations::{
     ContentPart, Conversation, Message, MessagePart, ReasoningEffort, Region, RenderedConversation,
-    RenderedConversationBuilder, Role, Tool,
+    RenderedConversationBuilder, Role,
 };
 use crate::renderers::json::{JsonError, JsonFormat, JsonReader, write_string};
 use crate::renderers::responses::{
@@ -16,8 +13,6 @@ use crate::renderers::responses::{
 };
 use crate::renderers::{Renderer, RendererError, impl_render_methods, require_special_token};
 use crate::{TokenId, Tokenizer};
-
-// TODO(eaplatanios): Review this module.
 
 /// Chat template of a Mistral checkpoint.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -37,9 +32,6 @@ impl MistralTemplate {
 }
 
 /// [`Renderer`] for Mistral 5 models that use the [V15 instruct encoding] of `mistral-common`.
-///
-/// [V15 instruct encoding]:
-///   https://github.com/mistralai/mistral-common/blob/c248fdd7/src/mistral_common/tokens/tokenizers/instruct.py#L1372
 ///
 /// # Format
 ///
@@ -64,9 +56,8 @@ impl MistralTemplate {
 ///
 /// The format omits author names and tool call identifiers. The renderer accepts calls without identifiers and
 /// preserves the order and boundaries of messages. Apply any `mistral-common` normalization (e.g., merging consecutive
-/// messages of the same role or reordering tool results) before rendering.
-/// [`JsonFormat::Spaced`] preserves the insertion order of keys and uses the default separators of Python's
-/// `json.dumps` with `ensure_ascii=False`.
+/// messages of the same role or reordering tool results) before rendering. [`JsonFormat::Spaced`] preserves the
+/// insertion order of keys and uses the default separators of Python's `json.dumps` with `ensure_ascii=False`.
 ///
 /// The supervision mask is `true` for exactly the tokens of assistant messages, through `</s>`. The model samples its
 /// response right after the last message, so [`Renderer::render_prompt`] requires a conversation that ends with a user
@@ -107,6 +98,9 @@ impl MistralTemplate {
 /// the text before, between and after the spans becomes text parts, and each block becomes a tool call whose arguments
 /// must be a JSON object. A lone `</s>` parses as an empty assistant message. Use [`Message::with_sampled_tokens`] to
 /// retain that response for the next prompt.
+///
+/// [V15 instruct encoding]:
+///   https://github.com/mistralai/mistral-common/blob/c248fdd7/src/mistral_common/tokens/tokenizers/instruct.py#L1372
 #[derive(Clone, Debug)]
 pub struct MistralRenderer<T: Tokenizer> {
     /// Tokenizer of the model.
@@ -154,7 +148,6 @@ impl<T: Tokenizer> MistralRenderer<T> {
             model_settings_end: require_special_token(&tokenizer, "[/MODEL_SETTINGS]")?,
             image: image_tokens(),
         };
-
         Ok(Self { tokenizer, template, special_tokens })
     }
 
@@ -211,10 +204,23 @@ impl<T: Tokenizer> MistralRenderer<T> {
                         if tool_index > 0 {
                             rendering.push_text(", ", None);
                         }
+
+                        // Follow the V15 field order and preserve the key order of the parameter schema.
+                        let mut json = String::from(r#"{"type": "#);
+                        write_string(tool.r#type(), &mut json);
+                        json.push_str(r#", "function": {"name": "#);
+                        write_string(tool.name(), &mut json);
+                        json.push_str(r#", "description": "#);
+                        write_string(tool.description(), &mut json);
+                        json.push_str(r#", "parameters": "#);
+                        tool.parameters().write_json(JsonFormat::Spaced, &mut json)?;
+                        json.push_str("}}");
+
                         rendering.begin_region(Region::ToolDeclaration { tool: tool_index });
-                        rendering.push_text(&format_tool(tool)?, None);
+                        rendering.push_text(&json, None);
                         rendering.end_region();
                     }
+
                     rendering.push_text("]", None);
                     rendering.push_tokens(&[special_tokens.available_tools_end])?;
                 }
@@ -233,7 +239,7 @@ impl<T: Tokenizer> MistralRenderer<T> {
                 return Err(RendererError::InvalidConversation {
                     message: format!(
                         "the response in the `assistant` message at index {index} must follow a `user` or `tool` \
-                        message",
+                         message",
                     ),
                 });
             }
@@ -297,6 +303,7 @@ impl<T: Tokenizer> MistralRenderer<T> {
                     }
                 }
             }
+
             rendering.end_turn();
         }
 
@@ -313,6 +320,7 @@ impl<T: Tokenizer> MistralRenderer<T> {
                 message: "a prompt must end with a `user` or `tool` message or an incomplete message".to_string(),
             });
         }
+
         Ok(())
     }
 
@@ -653,8 +661,8 @@ enum MistralResponseState {
     Arguments(MistralArguments),
 }
 
-/// Reads one argument object. The format reports malformed arguments only at the end of the call, so that a
-/// truncated stream can still return the preceding parts.
+/// Reads one argument object. The format reports malformed arguments only at the end of the call, so that a truncated
+/// stream can still return the preceding parts.
 #[derive(Clone, Debug)]
 struct MistralArguments {
     /// Byte position immediately after `[ARGS]`, before any leading whitespace.
@@ -698,13 +706,16 @@ impl MistralArguments {
             if matches!(delta, ValueDelta::ArrayEnd | ValueDelta::ObjectEnd) {
                 self.depth -= 1;
             }
+
             if self.object && self.depth > 0 {
                 push_json_argument(writer, delta, self.start + bytes.start..self.start + bytes.end, self.depth);
             }
+
             if opening {
                 self.depth += 1;
             }
         });
+
         if let Err(error) = result {
             self.reader = Err(error);
         }
@@ -720,21 +731,6 @@ impl MistralArguments {
     }
 }
 
-/// Formats the declaration of `tool` in the order of the V15 tool schema, preserving the key order in the parameter
-/// schema.
-fn format_tool(tool: &Tool) -> Result<String, JsonError> {
-    let mut json = String::from(r#"{"type": "#);
-    write_string(tool.r#type(), &mut json);
-    json.push_str(r#", "function": {"name": "#);
-    write_string(tool.name(), &mut json);
-    json.push_str(r#", "description": "#);
-    write_string(tool.description(), &mut json);
-    json.push_str(r#", "parameters": "#);
-    tool.parameters().write_json(JsonFormat::Spaced, &mut json)?;
-    json.push_str("}}");
-    Ok(json)
-}
-
 #[cfg(test)]
 mod tests {
     use std::env::var;
@@ -744,7 +740,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    use crate::renderers::conversations::{ToolCall, ToolNamespace, ToolResult, Turn};
+    use crate::renderers::conversations::{Tool, ToolCall, ToolNamespace, ToolResult, Turn};
     use crate::renderers::json::JsonValue;
     use crate::renderers::responses::{ResponseDelta, ResponseEnd, ResponseTextParser};
     use crate::renderers::tests::{

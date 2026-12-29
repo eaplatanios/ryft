@@ -22,14 +22,14 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use ryft_sequences::{
-    AlignmentBuilder, Annotations, ArgumentSyntax, Bytes, ContentPart, Conversation, Gemma4ResponseFormat,
-    GlmResponseFormat, GlmTemplate, HuggingFaceTokenizer, Inkling2Renderer, JsonValue, Message, MessageBuilder,
-    Projection, RenderedConversation, Renderer, ResponseDelta, ResponseTextParser, ResponseTokens, Role,
-    SpecialTokenDecoding, SpecialTokenEncoding, StreamingProcessor, Tokenizer, Tokens, Tool, ToolCall,
+    AlignmentBuilder, Annotations, ArgumentSyntax, Bytes, ContentPart, Conversation, GemmaResponseFormat,
+    GlmResponseFormat, GlmTemplate, HuggingFaceTokenizer, InklingRenderer, InklingTemplate, JsonValue, Message,
+    MessageBuilder, Projection, RenderedConversation, Renderer, ResponseDelta, ResponseTextParser, ResponseTokens,
+    Role, SpecialTokenDecoding, SpecialTokenEncoding, StreamingProcessor, Tokenizer, Tokens, Tool, ToolCall,
     ToolCallArguments, ToolCallDelta, ToolResult, ValueDelta,
 };
 
-/// Special tokens that [`Inkling2Renderer`] needs.
+/// Special tokens that [`InklingRenderer`] needs.
 const SPECIAL_TOKENS: [&str; 14] = [
     "<|message_user|>",
     "<|message_model|>",
@@ -150,8 +150,8 @@ fn tokenizer() -> HuggingFaceTokenizer {
 }
 
 /// Returns a renderer with a new [`tokenizer`].
-fn renderer() -> Inkling2Renderer<HuggingFaceTokenizer> {
-    Inkling2Renderer::new(tokenizer()).unwrap()
+fn renderer() -> InklingRenderer<HuggingFaceTokenizer> {
+    InklingRenderer::new(tokenizer(), InklingTemplate::V2).unwrap()
 }
 
 /// Returns a named conversation for each kind of input that a renderer handles in its own way.
@@ -250,7 +250,7 @@ where
 
 /// Measures a growing string in a single Gemma call. Four ASCII characters per chunk split both quote markers.
 fn measure_gemma() {
-    let parser = || ResponseTextParser::new(Gemma4ResponseFormat::default());
+    let parser = || ResponseTextParser::new(GemmaResponseFormat::default());
     for size in [1, 4, 16, 64, 256, 1_024] {
         let text = "x".repeat(size * 1_024);
         let arguments = format!(r#"{{text:<|"|>{text}<|"|>}}"#);
@@ -404,7 +404,7 @@ fn main() {
     let prompt = RenderedConversation::default();
     for (name, response) in responses() {
         let tokens = tokenizer().encode(&response, SpecialTokenEncoding::Parse).unwrap();
-        let collect = |renderer: &Inkling2Renderer<_>, width| {
+        let collect = |renderer: &InklingRenderer<_>, width| {
             let parser = renderer.response_parser(&prompt).unwrap();
             stream_response(parser.then(MessageBuilder::new()), tokens.chunks(width)).unwrap()
         };

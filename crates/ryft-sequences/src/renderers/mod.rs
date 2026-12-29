@@ -6,7 +6,7 @@
 //! in which its author wrote them. Tool arguments and parameter schemas are [`JsonValue`]s, which retain the key order
 //! and number types that determine how the template spells JSON.
 //!
-//! Choose a [`Gemma4Renderer`], [`GlmRenderer`], [`Inkling2Renderer`], [`MistralRenderer`] or
+//! Choose a [`GemmaRenderer`], [`GlmRenderer`], [`InklingRenderer`], [`MistralRenderer`] or
 //! [`MuseRenderer`] for the model and supply its [`Tokenizer`]. [`Renderer::render`] produces a
 //! [`RenderedConversation`] with the tokens, a supervision mask marking which tokens the model learns to predict, and
 //! ranges of placeholders to replace with media features.
@@ -293,9 +293,9 @@
 //! Run the release tests with `cargo test -p ryft-sequences --lib -- --ignored renderers::`.
 
 pub mod conversations;
-pub mod gemma_4;
+pub mod gemma;
 pub mod glm;
-pub mod inkling_2;
+pub mod inkling;
 pub mod json;
 pub mod mistral;
 pub mod muse;
@@ -306,9 +306,9 @@ pub use conversations::{
     RenderedConversation, ResponseTokens, Role, Tool, ToolCall, ToolDeclaration, ToolNamespace, ToolOutput, ToolResult,
     Turn, VideoFrame,
 };
-pub use gemma_4::{Gemma4Renderer, Gemma4ResponseFormat, Gemma4Template, Gemma4ToolCall, Gemma4ToolCallPiece};
+pub use gemma::{GemmaRenderer, GemmaResponseFormat, GemmaTemplate, GemmaToolCall, GemmaToolCallPiece};
 pub use glm::{GlmRenderer, GlmResponseFormat, GlmTemplate, GlmToolCall};
-pub use inkling_2::{Inkling2Renderer, Inkling2ResponseFormat};
+pub use inkling::{InklingRenderer, InklingResponseFormat, InklingTemplate};
 pub use json::{JsonError, JsonFormat, JsonValue};
 pub use mistral::{MistralRenderer, MistralResponseFormat, MistralTemplate};
 pub use muse::{MuseRenderer, MuseResponseFormat, MuseTemplate};
@@ -378,7 +378,7 @@ pub enum RendererError {
 ///
 /// ```rust
 /// # use ryft_sequences::{
-/// #     Conversation, Gemma4Renderer, Gemma4Template, HuggingFaceTokenizer, Message, Projection, Renderer, Role,
+/// #     Conversation, GemmaRenderer, GemmaTemplate, HuggingFaceTokenizer, Message, Projection, Renderer, Role,
 /// # };
 /// #
 /// # const DEFINITION: &str = r#"{
@@ -419,7 +419,7 @@ pub enum RendererError {
 /// #
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let tokenizer = HuggingFaceTokenizer::from_json(DEFINITION)?;
-/// let renderer = Gemma4Renderer::new(tokenizer, Gemma4Template::Unified12B)?;
+/// let renderer = GemmaRenderer::new(tokenizer, GemmaTemplate::V4_12BUnified)?;
 /// let conversation = Conversation::new(vec![
 ///     Message::text(Role::User, "Hi"),
 ///     Message::text(Role::Assistant, "A"),

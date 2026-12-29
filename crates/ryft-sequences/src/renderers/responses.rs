@@ -2056,9 +2056,9 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::renderers::conversations::{Role, ToolCall};
-    use crate::renderers::gemma_4::Gemma4ResponseFormat;
+    use crate::renderers::gemma::GemmaResponseFormat;
     use crate::renderers::glm::GlmResponseFormat;
-    use crate::renderers::inkling_2::Inkling2ResponseFormat;
+    use crate::renderers::inkling::InklingResponseFormat;
     use crate::renderers::json::JsonValue;
     use crate::renderers::mistral::MistralResponseFormat;
     use crate::renderers::responses::ResponseDelta::{End, PartEnd, PartStart, Text, ToolCall as CallDelta};
@@ -2473,7 +2473,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let parser = ResponseParser::new(&tokenizer, Inkling2ResponseFormat::default(), &[]).unwrap();
+        let parser = ResponseParser::new(&tokenizer, InklingResponseFormat::default(), &[]).unwrap();
         let mut annotations = None;
         parser.with_argument_annotations(&mut annotations).finish(&[0, 1, 2]).unwrap();
         let start = r#"<|content_invoke_tool_json|>{"name":"f","args":"#.len();
@@ -2981,7 +2981,7 @@ mod tests {
     #[test]
     fn test_response_text_parser_with_alignment_delayed_newline() {
         let mut origins = None;
-        let mut stream = ResponseTextParser::new(Gemma4ResponseFormat::default()).with_alignment(&mut origins);
+        let mut stream = ResponseTextParser::new(GemmaResponseFormat::default()).with_alignment(&mut origins);
         assert_eq!(
             stream.process("<|channel>thought\né\n"),
             Ok(vec![ResponseDelta::PartStart(ResponsePartKind::Reasoning), ResponseDelta::Text("é".to_string())]),

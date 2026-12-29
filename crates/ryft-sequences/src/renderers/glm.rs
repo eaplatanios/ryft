@@ -457,7 +457,6 @@ impl<T: Tokenizer> GlmRenderer<T> {
                         }
                     }
                     None => {
-                        validate_parts(message, thinking, self.template)?;
                         let keeps_reasoning = self.preserve_reasoning || last_user.is_none_or(|last| index > last);
                         self.render_assistant_message(rendering, message, index, thinking, keeps_reasoning)?;
                         if message.is_complete() { TurnState::Answered } else { TurnState::Incomplete }
@@ -538,14 +537,40 @@ impl<T: Tokenizer> GlmRenderer<T> {
     ) -> Result<(), RendererError> {
         let messages_in_turn =
             messages.iter().enumerate().skip(start).take_while(|(_, message)| message.role() == Role::Tool);
-        if self.template != GlmTemplate::V5_2
-            && start > 0
-            && messages[start - 1].role() == Role::Assistant
-            && let Some(ordered) = order_results(&messages[start - 1], messages_in_turn.clone())
-        {
+
+        // Reorder even a partial set of results if their identifiers determine the call order unambiguously.
+        // A missing, empty, duplicate or unknown identifier preserves the order of the entire observation.
+        let ordered = messages[..start].last().and_then(|assistant| {
+            if self.template == GlmTemplate::V5_2 || assistant.role() != Role::Assistant {
+                return None;
+            }
+
+            let mut calls = assistant.tool_calls();
+            let first = calls.next()?;
+            let second = calls.next()?;
+            let mut positions = HashMap::new();
+            for (position, call) in [first, second].into_iter().chain(calls).enumerate() {
+                let id = call.id()?;
+                if id.is_empty() || positions.insert(id, position).is_some() {
+                    return None;
+                }
+            }
+
+            let mut ordered = vec![None; positions.len()];
+            for (index, message) in messages_in_turn.clone() {
+                for (part, result) in message.tool_results().enumerate() {
+                    // Removing the entry makes duplicate identifiers fail just like unknown ones.
+                    let position = positions.remove(result.call_id()?)?;
+                    ordered[position] = Some((index, part, result));
+                }
+            }
+            Some(ordered)
+        });
+
+        if let Some(ordered) = ordered {
             // Several results can belong to one message, even if another result now separates them.
             let mut seen = HashSet::new();
-            for (index, part, result) in ordered {
+            for (index, part, result) in ordered.into_iter().flatten() {
                 if seen.insert(index) {
                     rendering.add_message(index);
                 }
@@ -666,15 +691,60 @@ impl<T: Tokenizer> GlmRenderer<T> {
     ) -> Result<(), RendererError> {
         let special_tokens = &self.special_tokens;
 
-        // Only the first part can be non-empty or open reasoning.
-        let is_open = message.open_part() == Some(0);
-        let reasoning = message.reasoning().next().filter(|text| is_open || !text.is_empty());
+        // The template trims the entire message, including media markers. Find the first and last visible parts while
+        // validating the message so that whitespace between them survives.
+        let template = self.template.name();
+        let open_part = message.open_part();
+        let mut reasoning = None;
+        let mut first_content = None;
+        let mut last_content = None;
+        let mut has_calls = false;
+        for (part_index, part) in message.parts().iter().enumerate() {
+            match part {
+                MessagePart::Content(ContentPart::Text(text)) if text.trim().is_empty() => {}
+                MessagePart::Content(_) if has_calls => {
+                    return Err(RendererError::InvalidConversation {
+                        message: format!("the {template} format has no text after a tool call of the same message"),
+                    });
+                }
+                MessagePart::Content(_) => {
+                    first_content.get_or_insert(part_index);
+                    last_content = Some(part_index);
+                }
+                MessagePart::Commentary(_) => {
+                    return Err(RendererError::InvalidConversation {
+                        message: format!("the {template} format has no commentary"),
+                    });
+                }
+                MessagePart::Reasoning(text) if text.is_empty() && open_part != Some(part_index) => {
+                    // Empty reasoning renders nothing unless the model continues it.
+                }
+                MessagePart::Reasoning(_) if part_index > 0 => {
+                    return Err(RendererError::InvalidConversation {
+                        message: format!(
+                            "the {template} format has no reasoning after another part of the same message"
+                        ),
+                    });
+                }
+                MessagePart::Reasoning(_) if !message.is_complete() && !thinking => {
+                    return Err(RendererError::InvalidConversation {
+                        message: format!(
+                            "reasoning in an incomplete {template} message requires that thinking is enabled"
+                        ),
+                    });
+                }
+                MessagePart::Reasoning(text) => reasoning = Some(text.as_str()),
+                MessagePart::ToolCall(_) => has_calls = true,
+                MessagePart::ToolResult(_) => {}
+            }
+        }
+
         if let Some(reasoning) = reasoning.filter(|_| keeps_reasoning) {
             rendering.begin_region(Region::Part { message: index, part: 0 });
             rendering.push_tokens(&[special_tokens.think_start])?;
             rendering.set_supervised(true)?;
             rendering.push_text(reasoning, Some(index));
-            if !is_open {
+            if open_part != Some(0) {
                 rendering.push_tokens(&[special_tokens.think_end])?;
             }
             rendering.end_region();
@@ -686,9 +756,6 @@ impl<T: Tokenizer> GlmRenderer<T> {
             rendering.set_supervised(true)?;
         }
 
-        // The template trims the text of all parts together.
-        let first_content = message.parts().iter().position(is_visible_content);
-        let last_content = message.parts().iter().rposition(is_visible_content);
         for (part_index, part) in message.parts().iter().enumerate() {
             match part {
                 MessagePart::Content(ContentPart::Text(text)) => {
@@ -1209,12 +1276,23 @@ enum GlmResponseState {
 /// Field being collected or marker expected by a [`GlmToolCall`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 enum GlmToolCallState {
+    /// Collecting the function name up to the first `<arg_key>` or `</tool_call>`.
     #[default]
     Name,
+
+    /// Waiting for `<arg_key>` or `</tool_call>` after the name or a complete argument.
     BeforeKey,
+
+    /// Collecting the argument name between `<arg_key>` and `</arg_key>`.
     Key,
+
+    /// Waiting for `<arg_value>` after the key. Only the permissive parser accepts `</tool_call>` here.
     BeforeValue,
+
+    /// Collecting the literal argument value up to `</arg_value>`. Other markers are part of the value.
     Value,
+
+    /// The parser has consumed `</tool_call>` and ended the tool call part.
     Complete,
 }
 
@@ -1240,94 +1318,19 @@ impl GlmCallValidation {
         let key = take(&mut self.key);
         let schema = self.tool.and_then(|index| tools[index].parameters().get("properties")?.get(&key));
         self.repeated |= !self.keys.insert(key);
-        schema.is_some_and(|schema| {
-            accepts_type(schema, "string")
-                && !JsonValue::parse(text)
-                    .is_ok_and(|value| json_types(&value).iter().any(|name| accepts_type(schema, name)))
-        })
-    }
-}
 
-/// Returns the results in call order if their identifiers determine that order unambiguously. A partial set of results
-/// is valid. A missing, empty, duplicate or unknown identifier preserves the order of the entire input.
-fn order_results<'a>(
-    assistant: &Message,
-    messages: impl Iterator<Item = (usize, &'a Message)>,
-) -> Option<impl Iterator<Item = (usize, usize, &'a ToolResult)>> {
-    let mut calls = assistant.tool_calls();
-    let first = calls.next()?;
-    let second = calls.next()?;
-    let mut positions = HashMap::new();
-    for (position, call) in [first, second].into_iter().chain(calls).enumerate() {
-        let id = call.id()?;
-        if id.is_empty() || positions.insert(id, position).is_some() {
-            return None;
-        }
-    }
-
-    let mut ordered = vec![None; positions.len()];
-    for (index, message) in messages {
-        for (part, result) in message.tool_results().enumerate() {
-            // Removing the entry makes duplicate identifiers fail just like unknown ones.
-            let position = positions.remove(result.call_id()?)?;
-            ordered[position] = Some((index, part, result));
-        }
-    }
-
-    Some(ordered.into_iter().flatten())
-}
-
-/// Validates the parts of `message`, an assistant message without sampled tokens, and their order. `thinking` is
-/// whether thinking is enabled.
-fn validate_parts(message: &Message, thinking: bool, template: GlmTemplate) -> Result<(), RendererError> {
-    let mut has_calls = false;
-    for (index, part) in message.parts().iter().enumerate() {
-        match part {
-            MessagePart::Content(_) if has_calls && is_visible_content(part) => {
-                return Err(RendererError::InvalidConversation {
-                    message: format!(
-                        "the {} format has no text after a tool call of the same message",
-                        template.name()
-                    ),
-                });
-            }
-            MessagePart::Commentary(_) => {
-                return Err(RendererError::InvalidConversation {
-                    message: format!("the {} format has no commentary", template.name()),
-                });
-            }
-            MessagePart::Reasoning(text) if text.is_empty() && message.open_part() != Some(index) => {
-                // Empty reasoning renders nothing unless the model continues it.
-            }
-            MessagePart::Reasoning(_) if index > 0 => {
-                return Err(RendererError::InvalidConversation {
-                    message: format!(
-                        "the {} format has no reasoning after another part of the same message",
-                        template.name()
-                    ),
-                });
-            }
-            MessagePart::Reasoning(_) if !message.is_complete() && !thinking => {
-                return Err(RendererError::InvalidConversation {
-                    message: "reasoning in an incomplete GLM 5.2 message requires that thinking is enabled".to_string(),
-                });
-            }
-            MessagePart::ToolCall(_) => has_calls = true,
-            MessagePart::Content(_) | MessagePart::Reasoning(_) | MessagePart::ToolResult(_) => {}
-        }
-    }
-    Ok(())
-}
-
-/// Returns whether `part` survives trimming. A media marker counts as visible content on either side of text.
-fn is_visible_content(part: &MessagePart) -> bool {
-    match part {
-        MessagePart::Content(ContentPart::Text(text)) => !text.trim().is_empty(),
-        MessagePart::Content(_) => true,
-        MessagePart::Commentary(_)
-        | MessagePart::Reasoning(_)
-        | MessagePart::ToolCall(_)
-        | MessagePart::ToolResult(_) => false,
+        // GLM writes strings without quotes. Keep the original text unless the schema accepts its non-string value.
+        let Some(schema) = schema.filter(|schema| accepts_type(schema, "string")) else { return false };
+        let types: &[&str] = match JsonValue::parse(text) {
+            Ok(JsonValue::Null) => &["null"],
+            Ok(JsonValue::Boolean(_)) => &["boolean"],
+            Ok(JsonValue::Integer(_)) => &["integer", "number"],
+            Ok(JsonValue::Float(_)) => &["number"],
+            Ok(JsonValue::Array(_)) => &["array"],
+            Ok(JsonValue::Object(_)) => &["object"],
+            Ok(JsonValue::String(_)) | Err(_) => return true,
+        };
+        !types.iter().any(|name| accepts_type(schema, name))
     }
 }
 
@@ -1357,20 +1360,6 @@ fn accepts_type(schema: &JsonValue, r#type: &str) -> bool {
             .get("type")
             .or_else(|| schema.get("anyOf"))
             .is_some_and(|schema| accepts_type(schema, r#type)),
-    }
-}
-
-/// Returns the names in a JSON schema of the types of `value`. A string has none, because the format writes strings
-/// without quotes.
-fn json_types(value: &JsonValue) -> &'static [&'static str] {
-    match value {
-        JsonValue::Null => &["null"],
-        JsonValue::Boolean(_) => &["boolean"],
-        JsonValue::Integer(_) => &["integer", "number"],
-        JsonValue::Float(_) => &["number"],
-        JsonValue::String(_) => &[],
-        JsonValue::Array(_) => &["array"],
-        JsonValue::Object(_) => &["object"],
     }
 }
 
@@ -2147,6 +2136,16 @@ mod tests {
                 ),
             ],
         );
+
+        // Whitespace between two images is internal to the assistant message.
+        let assistant = Message::new(Role::Assistant)
+            .with_content_part(ContentPart::Image { token_count: 1 })
+            .with_text(" A ")
+            .with_content_part(ContentPart::Image { token_count: 1 });
+        let image = "<|begin_of_image|><|image|><|end_of_image|>";
+        let expected = format!("{START}<|assistant|><think></think>{image} A {image}<|user|>");
+        let rendered = renderer.render(&Conversation::new(vec![assistant])).unwrap();
+        assert_eq!(rendered.tokens(), tokens(renderer.tokenizer(), &expected));
 
         for (content, expected) in [
             (ContentPart::Audio { token_count: 1 }, "GLM 5.4 does not accept audio"),

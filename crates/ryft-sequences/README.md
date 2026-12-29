@@ -228,9 +228,9 @@ In the `renderers` module, a `Conversation` holds messages, tool declarations an
 
 | Renderer           | Format                                                              |
 | ------------------ | ------------------------------------------------------------------- |
-| `Gemma4Renderer`   | Instruction-tuned Gemma 4, with a `Gemma4Template` for each release |
+| `GemmaRenderer`    | Instruction-tuned Gemma 4, with a `GemmaTemplate` for each release  |
 | `GlmRenderer`      | GLM 5.2, 5.3, and 5.4, selected with `GlmTemplate`                  |
-| `Inkling2Renderer` | Inkling 2                                                           |
+| `InklingRenderer`  | Inkling 2 Mini and Small with `InklingTemplate::V2`                 |
 | `MistralRenderer`  | Mistral 5 with `MistralTemplate::V5`                                |
 | `MuseRenderer`     | Muse Glimmer 1.5 with `MuseTemplate::Glimmer1_5`                    |
 
@@ -698,7 +698,7 @@ each character that the example uses. `Ċ` is the byte level line break.
 
 ```rust
 use ryft::sequences::{
-    Conversation, Gemma4Renderer, Gemma4Template, HuggingFaceTokenizer, Message, Projection, Renderer, Role,
+    Conversation, GemmaRenderer, GemmaTemplate, HuggingFaceTokenizer, Message, Projection, Renderer, Role,
 };
 
 const DEFINITION: &str = r#"{
@@ -739,7 +739,7 @@ const DEFINITION: &str = r#"{
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tokenizer = HuggingFaceTokenizer::from_json(DEFINITION)?;
-    let renderer = Gemma4Renderer::new(tokenizer, Gemma4Template::Unified12B)?;
+    let renderer = GemmaRenderer::new(tokenizer, GemmaTemplate::V4_12BUnified)?;
     let conversation = Conversation::new(vec![
         Message::text(Role::User, "Hi"),
         Message::text(Role::Assistant, "A"),
@@ -791,6 +791,10 @@ for example.
 
 ### Migrating Existing Conversations
 
+- Use `GemmaRenderer::new(tokenizer, template)` for Gemma 4. Choose the checkpoint with `GemmaTemplate::V4E2B`,
+  `V4E4B`, `V4_12BUnified`, `V4_26BA4B` or `V4_31B`. For Inkling 2 Mini and Small, use
+  `InklingRenderer::new(tokenizer, InklingTemplate::V2)`. Standalone parsers use `GemmaResponseFormat` and
+  `InklingResponseFormat`. Custom parsers can read Gemma tool calls with `GemmaToolCall` and `GemmaToolCallPiece`.
 - Select the template when loading a GLM tokenizer and pass it to `GlmRenderer::new(tokenizer, template)`. Use
   `GlmTemplate::V5_2` for existing GLM 5.2 conversations. Versions 5.3 and 5.4 keep earlier reasoning by default and
   accept `low` reasoning effort in place of `none`.
