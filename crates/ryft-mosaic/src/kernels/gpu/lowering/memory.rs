@@ -42,8 +42,8 @@
 //!
 //! The element sizes for copy groups describe explicit copies. A pipelined loop can also move 1-byte elements in
 //! transfers of 4 bytes or more. The copy issuer is thread zero, or the first thread of the last warp when the block
-//! dedicates that warp to copies. In an ordinary loop the issuer waits and a block barrier publishes the tiles. In a
-//! product pipeline the consuming threads wait on the transaction barrier themselves.
+//! dedicates that warp to copies. The consuming threads of a bulk copy wait on the transaction barrier themselves, so
+//! that no block barrier has to publish the tiles.
 //!
 //! # Copy Group Timeline
 //!
@@ -276,9 +276,10 @@ impl Plan {
 ///
 /// Explicit copies use [`copy_source`](Self::copy_source), [`issue_copy`](Self::issue_copy) and [`wait`](Self::wait).
 /// A copy pipeline calls [`begin_pipeline`](Self::begin_pipeline) once, then [`issue_pipeline`](Self::issue_pipeline),
-/// [`wait_pipeline`](Self::wait_pipeline) and [`pipeline_inputs`](Self::pipeline_inputs) in every iteration. Stores to
-/// global memory use [`bulk_store`](Self::bulk_store), [`store_product`](Self::store_product),
-/// [`reduce_product`](Self::reduce_product) or [`reduce_split_product`](Self::reduce_split_product).
+/// [`wait_pipeline`](Self::wait_pipeline) and [`pipeline_inputs`](Self::pipeline_inputs) in every iteration and
+/// [`end_pipeline`](Self::end_pipeline) after the loop. Stores to global memory use [`bulk_store`](Self::bulk_store),
+/// [`store_product`](Self::store_product), [`reduce_product`](Self::reduce_product) or
+/// [`reduce_split_product`](Self::reduce_split_product).
 impl<'c, 't> Lowering<'c, 't> {
     /// Records the read of a reference for the synchronization replay if its storage is the destination of an explicit
     /// copy. The function does nothing for other storage. It emits no operations.
@@ -672,12 +673,13 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Records the first refill of a slot after the loop body, so that the replay covers it.
+    /// Records the first refill of a slot by bulk copies after the loop body, so that the replay covers it.
     ///
     /// The recorded iteration reads slot zero and fills the last slot for the first time. The next refill of slot zero
-    /// repeats exactly the events of that issue, including any joins, which `issue` selects from the record. The
-    /// replay therefore fails if [`Self::issue_pipeline`] does not wait for the readers of both blocks.
-    pub(super) fn record_refill(&mut self, pipeline: &Pipeline, issue: Range<usize>) -> Result<(), Error> {
+    /// repeats exactly the events of that issue, including any joins, which `issue` selects from the record. The replay
+    /// therefore fails if the loop body does not retire the readers of the slot and the threads that wait on its
+    /// transaction barrier, or if [`Self::issue_pipeline`] does not wait for the readers of both blocks.
+    fn record_refill(&mut self, pipeline: &Pipeline, issue: Range<usize>) -> Result<(), Error> {
         for synchronization in &mut self.synchronization {
             synchronization.repeat(issue.clone(), |event| match event {
                 SynchronizationEvent::ArriveExpectTransaction { barrier, .. } => *barrier = pipeline.barrier(0),
@@ -748,9 +750,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.copy_issuer(),
                 SynchronizationEvent::ArriveExpectTransaction { barrier, bytes },
             )?;
-            let stages = self.index(&mut issue, pipeline.stages())?;
-            let pointer = self.pipeline_barrier(&mut issue, pipeline, barriers, future, stages)?;
-            Some(pointer)
+            Some(self.pipeline_barrier(&mut issue, pipeline, barriers, future)?)
         } else {
             None
         };
@@ -761,7 +761,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let parent = self.current_instruction.replace(load.instruction());
             let source = carries[load.source()].reference();
             let dimensions = shape(load.tile())?;
-            let tile = self.pipeline_slot(&mut issue, load, pipeline.stages(), future)?;
+            let tile = self.pipeline_slot(&mut issue, pipeline, load, future)?;
             let mut destination = self.reference(&mut issue, tile)?;
 
             // The source is immutable, so tile zero represents every verified address. Simulate one full ring with the
@@ -835,24 +835,52 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Waits for the current iteration's tiles and publishes them to all consumers.
-    /// The pair `(start, current)` counts barrier rotations from the actual first iteration.
+    /// Waits for the tiles of the current iteration and makes them visible to every thread of the block.
     ///
-    /// The caller passes [`None`] once after the loop. With copy groups this final wait drains the loop's remaining
-    /// groups. With bulk copies every issued transfer has already been waited for by the iteration that consumed it, so
-    /// the final call only invalidates the transaction barriers and releases their storage.
+    /// With copy groups, a block barrier publishes the tiles. With bulk copies, every thread waits on the transaction
+    /// barrier itself and needs no block barrier. The barriers in the loop body retire these waits before the copy
+    /// issuer reuses the transaction barrier.
+    ///
+    /// Each completed transaction flips the phase of its barrier, so the expected phase is the parity of the number of
+    /// earlier uses of the slot. One phase covers a full rotation of the ring, including when the loop starts at a
+    /// non-zero index, because the rotation counts iterations relative to the start of the range.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Body of the loop.
+    ///   - `pipeline`: Pipeline of the loop.
+    ///   - `start`: Induction value of the first iteration.
+    ///   - `index`: Induction value of the current iteration.
     pub(super) fn wait_pipeline(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         pipeline: &Pipeline,
-        current: Option<(KernelValue<'c, 't>, KernelValue<'c, 't>)>,
+        start: KernelValue<'c, 't>,
+        index: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
-        if let Some((barriers, _)) = self.bulk_transfer(pipeline) {
-            return self.wait_bulk(block, pipeline, barriers, current);
+        let Some((barriers, _)) = self.bulk_transfer(pipeline) else {
+            return self.wait_pipeline_groups(block, pipeline.stages() - 1);
+        };
+
+        let event = SynchronizationEvent::WaitBarrier { barrier: pipeline.barrier(0), generation: 0 };
+        self.record_uniform_synchronization(event)?;
+        let barrier = self.pipeline_barrier(block, pipeline, barriers, index)?;
+        let relative = append(block, arith::subi(index, start, self.location)?)?;
+        let (relative, stages) = self.ring_index(block, pipeline, relative)?;
+        let rotation = append(block, arith::divui(relative, stages, self.location)?)?;
+        let one = self.integer(block, pipeline.index_width(), 1)?;
+        let mut phase = append(block, arith::andi(rotation, one, self.location)?)?;
+        if pipeline.index_width() != 32 {
+            let word = self.mlir_context.signless_integer_type(32);
+            phase = append(block, arith::trunci(phase, word, self.location)?)?;
         }
 
-        let remaining = if current.is_some() { pipeline.stages() - 1 } else { 0 };
-        self.wait_pipeline_groups(block, remaining)
+        if pipeline.shares_tiles() {
+            // The other block's half completes this phase from another block. Acquire it at cluster scope.
+            self.wait_cluster_barrier(block, barrier, phase)
+        } else {
+            self.await_transfer(block, barrier, phase)
+        }
     }
 
     /// Waits until at most `remaining` groups are pending in the copy queue of each thread, then publishes the
@@ -870,72 +898,68 @@ impl<'c, 't> Lowering<'c, 't> {
         self.barrier(block)
     }
 
-    /// Implements [`wait_pipeline`](Self::wait_pipeline) for bulk copies. Only the copy issuer waits on the transaction
-    /// barrier, and the block barrier that follows publishes the tiles.
+    /// Ends a pipeline after its loop. With copy groups, this drains the remaining groups. With bulk copies, the
+    /// iteration that consumed a tile has already waited for its transfer, so this only invalidates the transaction
+    /// barriers. In both cases, a barrier then releases the storage of the pipeline.
     ///
-    /// Each completed transaction flips the phase of its barrier, so the expected phase is the parity of the number of
-    /// earlier uses of the slot. One phase covers a full rotation of the ring, including when the loop starts at a
-    /// non-zero index, because the rotation counts iterations relative to the start of the range.
-    fn wait_bulk(
+    /// # Parameters
+    ///
+    ///   - `block`: Block that contains the loop.
+    ///   - `pipeline`: Pipeline of the loop.
+    ///   - `issue`: Records of [`Self::issue_pipeline`] in the loop body.
+    pub(super) fn end_pipeline(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         pipeline: &Pipeline,
-        barriers: KernelValue<'c, 't>,
-        current: Option<(KernelValue<'c, 't>, KernelValue<'c, 't>)>,
+        issue: Range<usize>,
     ) -> Result<(), Error> {
-        // Replay includes one full ring but only the first consumer. Retire the other simulated slots at loop exit,
+        let Some((barriers, _)) = self.bulk_transfer(pipeline) else { return self.wait_pipeline_groups(block, 0) };
+        if pipeline.refills_slots() {
+            self.record_refill(pipeline, issue)?;
+        }
+
+        // The replay includes one full ring but only the first consumer. Complete the other simulated slots here,
         // including the refill of the first one that [`Self::record_refill`] adds. On the device each iteration waits
         // for its own transfers.
-        let first = usize::from(!pipeline.joins_before_refill());
-        for stage in if current.is_some() { 0..1 } else { first..pipeline.stages() } {
-            let barrier = pipeline.barrier(stage);
-            let generation = u64::from(current.is_none() && stage == 0);
-            self.record_synchronization(
-                None,
-                self.copy_issuer(),
-                SynchronizationEvent::WaitBarrier { barrier, generation },
-            )?;
+        for stage in usize::from(!pipeline.refills_slots())..pipeline.stages() {
+            let generation = u64::from(stage == 0);
+            let event = SynchronizationEvent::WaitBarrier { barrier: pipeline.barrier(stage), generation };
+            self.record_synchronization(None, self.copy_issuer(), event)?;
         }
 
-        if let Some((start, index)) = current {
-            self.with_participants(block, Participants::CopyIssuer, |lowering, body| {
-                let stages = lowering.index(body, pipeline.stages())?;
-                let barrier = lowering.pipeline_barrier(body, pipeline, barriers, index, stages)?;
-                let relative = append(body, arith::subi(index, start, lowering.location)?)?;
-                let rotation = append(body, arith::divui(relative, stages, lowering.location)?)?;
-                let one = lowering.index(body, 1)?;
-                let phase = append(body, arith::andi(rotation, one, lowering.location)?)?;
-                let phase = append(
-                    body,
-                    arith::index_castui(phase, lowering.mlir_context.signless_integer_type(32), lowering.location)?,
+        // The issuer retires its own block's barriers. The join below orders storage reuse across blocks.
+        self.block_barrier(block)?;
+        self.with_participants(block, Participants::CopyIssuer, |lowering, body| {
+            for stage in 0..pipeline.stages() {
+                let barrier = pipeline.barrier(stage);
+                lowering.record_synchronization(
+                    None,
+                    lowering.copy_issuer(),
+                    SynchronizationEvent::InvalidateBarrier { barrier },
                 )?;
-                if pipeline.shares_tiles() {
-                    // The other block's half completes this phase from another block. Acquire it at cluster scope.
-                    lowering.wait_cluster_barrier(body, barrier, phase)
-                } else {
-                    lowering.await_transfer(body, barrier, phase)
-                }
-            })?;
-        } else {
-            // The issuer retires its own block's barriers. The join below orders storage reuse across blocks.
-            self.block_barrier(block)?;
-            self.with_participants(block, Participants::CopyIssuer, |lowering, body| {
-                for stage in 0..pipeline.stages() {
-                    let barrier = pipeline.barrier(stage);
-                    lowering.record_synchronization(
-                        None,
-                        lowering.copy_issuer(),
-                        SynchronizationEvent::InvalidateBarrier { barrier },
-                    )?;
-                    let index = lowering.index(body, pipeline.barrier_offset() + stage)?;
-                    let pointer = lowering.element_pointer(body, barriers, index, 8, 3)?;
-                    body.append_operation(nvvm::mbarrier_inval(&[pointer], &[], &[], false, lowering.location)?)?;
-                }
-                Ok(())
-            })?;
-        }
+                let index = lowering.index(body, pipeline.barrier_offset() + stage)?;
+                let pointer = lowering.element_pointer(body, barriers, index, 8, 3)?;
+                body.append_operation(nvvm::mbarrier_inval(&[pointer], &[], &[], false, lowering.location)?)?;
+            }
+
+            Ok(())
+        })?;
 
         self.barrier(block)
+    }
+
+    /// Returns `index`, which must lie within the range of the loop, and the number of slots of the ring as integers of
+    /// [`Pipeline::index_width`] bits. Their remainder is the slot of the iteration.
+    fn ring_index(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        pipeline: &Pipeline,
+        index: KernelValue<'c, 't>,
+    ) -> Result<(KernelValue<'c, 't>, KernelValue<'c, 't>), Error> {
+        let width = pipeline.index_width();
+        let word = self.mlir_context.signless_integer_type(width);
+        let index = append(block, arith::index_castui(index, word, self.location)?)?;
+        Ok((index, self.integer(block, width, pipeline.stages() as u64)?))
     }
 
     /// Returns the pointer to the transaction barrier for iteration `index`. The function rotates within this loop's
@@ -946,9 +970,10 @@ impl<'c, 't> Lowering<'c, 't> {
         pipeline: &Pipeline,
         barriers: KernelValue<'c, 't>,
         index: KernelValue<'c, 't>,
-        stages: KernelValue<'c, 't>,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        let mut slot = append(block, arith::remui(index, stages, self.location)?)?;
+        let (index, stages) = self.ring_index(block, pipeline, index)?;
+        let slot = append(block, arith::remui(index, stages, self.location)?)?;
+        let mut slot = append(block, arith::index_castui(slot, self.mlir_context.index_type(), self.location)?)?;
         if pipeline.barrier_offset() != 0 {
             let offset = self.index(block, pipeline.barrier_offset())?;
             slot = append(block, arith::addi(slot, offset, self.location)?)?;
@@ -956,30 +981,31 @@ impl<'c, 't> Lowering<'c, 't> {
         self.element_pointer(block, barriers, slot, 8, 3)
     }
 
-    /// Returns a typed view of the tile for iteration `index` in the shared byte buffer reserved for this load. The
-    /// buffer is a ring of `stages` slots, and the iteration uses slot `index % stages`.
+    /// Returns a typed view of the tile for iteration `index` in the shared byte buffer reserved for this load.
+    /// The buffer is a ring with one slot per stage of the pipeline, and the iteration uses slot `index % stages`.
     fn pipeline_slot(
         &self,
         block: &mut DetachedBlock<'c, 't>,
+        pipeline: &Pipeline,
         load: &PipelineLoad,
-        stages: usize,
         index: KernelValue<'c, 't>,
     ) -> Result<Buffer<'c, 't>, Error> {
         let owner = load.output();
         let ring = self.storage[&owner].memref();
-        let count = self.index(block, stages)?;
-        let slot = append(block, arith::remui(index, count, self.location)?)?;
-        let bytes = self.index(block, load.bytes())?;
+        let (index, stages) = self.ring_index(block, pipeline, index)?;
+        let slot = append(block, arith::remui(index, stages, self.location)?)?;
+        let bytes = self.integer(block, pipeline.index_width(), load.bytes() as u64)?;
         let offset = append(block, arith::muli(slot, bytes, self.location)?)?;
+        let offset = append(block, arith::index_castui(offset, self.mlir_context.index_type(), self.location)?)?;
         let (tile, _) = memref_type(self.mlir_context, load.tile(), true)?;
         let view = append(block, memref::view(ring, offset, &[], tile, self.location)?)?;
         Ok(Buffer { owner, storage: Storage::Shared(view), r#type: load.tile().clone() })
     }
 
-    /// Binds the output of each prefetched load to its tile for iteration `index`, which must already be published, and
-    /// records the reads of that tile. The binding replaces the full ring in `storage`, so all future copies must have
-    /// taken their addresses from the rings first. Each planned body has a single caller, so no other region needs
-    /// those bindings.
+    /// Binds the output of each prefetched load to its tile for iteration `index`, which every thread must already have
+    /// waited for, and records the reads of that tile. The binding replaces the full ring in `storage`, so all future
+    /// copies must have taken their addresses from the rings first. Each planned body has a single caller, so no other
+    /// region needs those bindings.
     pub(super) fn pipeline_inputs(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -988,7 +1014,7 @@ impl<'c, 't> Lowering<'c, 't> {
         index: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
         for load in pipeline.loads() {
-            let tile = self.pipeline_slot(block, load, pipeline.stages(), index)?;
+            let tile = self.pipeline_slot(block, pipeline, load, index)?;
 
             // A product reading packed cells records its own access on the issuing thread.
             if !matrix.tiles.values().any(|layout| layout.source() == tile.owner) {
@@ -2887,7 +2913,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, Array, ArrayElement, ArrayMemberType, ArrayOperation, Compare, ConstantOperation, Context as CoreContext,
+        Add, Array, ArrayElement, ArrayOperation, Compare, ConstantOperation, Context as CoreContext,
         ConvertElementType, DimensionToScalar, Mul, ReferenceRead, ReferenceView, ReferenceWrite, RegionId, bf16,
     };
     use ryft_kernels::{
@@ -2899,6 +2925,8 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::{BlockArgumentRef, Context, Module, Operation, Region, Type, Value};
 
+    #[cfg(feature = "xla")]
+    use ryft_core::ArrayMemberType;
     #[cfg(feature = "xla")]
     use ryft_xla::KernelCompilerBinding;
 
@@ -3454,14 +3482,30 @@ mod tests {
         assert_eq!(fences, [0, 4]);
 
         let [wait] = named_operations(&lowered, "nvvm.mbarrier.try_wait.parity");
-        let phase = producer(producer(wait.operand_value(1).unwrap()).operand_value(0).unwrap());
+        let phase = producer(wait.operand_value(1).unwrap());
         assert_eq!(phase.name().as_str(), Ok("arith.andi"));
+        assert_eq!(phase.result(0).unwrap().r#type().unwrap(), mlir_context.signless_integer_type(32).as_ref());
         let rotation = producer(phase.operand_value(0).unwrap());
         assert_eq!(rotation.name().as_str(), Ok("arith.divui"));
         assert_eq!(integer_constant(rotation.operand_value(1).unwrap()), 3);
-        let relative = producer(rotation.operand_value(0).unwrap());
+        let relative = producer(producer(rotation.operand_value(0).unwrap()).operand_value(0).unwrap());
         assert_eq!(relative.name().as_str(), Ok("arith.subi"));
         assert_eq!(evaluate(relative.operand_value(1).unwrap(), vec![]), 1);
+
+        // Every thread waits. The only block barriers in the loop publish the sum of both tiles and the updated total.
+        let r#loop = wait.parent_operation().unwrap().unwrap();
+        assert_eq!(r#loop.name().as_str(), Ok("scf.for"));
+        let mut waits = 0;
+        let mut published = Vec::new();
+        for operation in r#loop.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap().operations().unwrap() {
+            match operation.unwrap().name().as_str().unwrap() {
+                "nvvm.mbarrier.try_wait.parity" => waits += 1,
+                "gpu.barrier" => published.push(waits),
+                _ => {}
+            }
+        }
+
+        assert_eq!(published, [1, 1]);
         assert_serializes(&lowered);
 
         // The same ring still fits without barriers when the budget is one byte short.
@@ -3483,6 +3527,55 @@ mod tests {
         let fallback = module(&mlir_context, &kernel, &older, &options, &schedule).unwrap().into_module();
         let [_, _, _] = named_operations(&fallback, "nvvm.cp.async.commit.group");
         let [] = named_operations(&fallback, "nvvm.mbarrier.init");
+    }
+
+    #[test]
+    fn test_lowering_issue_pipeline_unread() {
+        // Neither body has a barrier that always runs. The barriers of the nested loop never run, because it is empty.
+        for nested in [false, true] {
+            let source = ArrayType::new_static(DataType::F32, [5 * 256]);
+            let output = ArrayType::new_static(DataType::F32, [256]);
+            let parameters = vec![
+                KernelParameter::whole_array(source, KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(output, KernelParameterAccess::ReadWrite).unwrap(),
+            ];
+            let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+                references[0].context().for_loop(0..5, None, references.clone(), |index, state| {
+                    let body = index.context();
+                    body.tile_load(&state[0], [256], std::slice::from_ref(&index), None::<f32>)?;
+                    if nested {
+                        body.for_loop(0..0, None, vec![state[1].clone()], |index, state| {
+                            state[0].write(&index.context().zeros::<f32>([256])?)?;
+                            Ok(state)
+                        })?;
+                    }
+
+                    Ok(state)
+                })?;
+
+                Ok(())
+            })
+            .unwrap();
+
+            // Every thread must have finished its wait before the next refill.
+            let kernel = definition.verify().unwrap();
+            let context = Context::new();
+            let target = Target::new(9, 0).unwrap();
+            let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+            let lowered = module(&context, &kernel, &target, &Options::default(), &schedule).unwrap().into_module();
+            let [wait] = named_operations(&lowered, "nvvm.mbarrier.try_wait.parity");
+            let following = wait.parent_block().unwrap().unwrap().operations_after(&wait).unwrap();
+            let following = following.map(|operation| operation.unwrap().name().as_str().unwrap().to_owned());
+            assert_eq!(following.filter(|name| name == "gpu.barrier").count(), 1);
+
+            // The storage of the transaction barriers is only free after every thread has met the issuer again.
+            let [_, _, invalidation] = named_operations(&lowered, "nvvm.mbarrier.inval");
+            let guard = invalidation.parent_operation().unwrap().unwrap();
+            let mut following = guard.parent_block().unwrap().unwrap().operations_after(&guard).unwrap();
+            assert_eq!(following.next().unwrap().unwrap().name().as_str(), Ok("gpu.barrier"));
+            assert_serializes(&lowered);
+        }
     }
 
     #[test]
@@ -3508,12 +3601,12 @@ mod tests {
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
         let lowered = module(&context, &kernel, &target, &options, &schedule).unwrap().into_module();
 
-        // A write through a reference keeps the cluster barrier inside the loop.
+        // A write through a reference keeps its cluster barrier inside the loop. The wait for a tile does not add one.
         let [_] = named_operations(&lowered, "nvvm.mbarrier.try_wait.parity");
-        assert!(operations(&lowered).into_iter().any(|operation| {
-            operation.name().as_str() == Ok("nvvm.cluster.wait")
-                && operation.parent_operation().unwrap().unwrap().name().as_str() == Ok("scf.for")
-        }));
+        let mut joins = operations(&lowered);
+        joins.retain(|operation| operation.name().as_str() == Ok("nvvm.cluster.wait"));
+        joins.retain(|join| join.parent_operation().unwrap().unwrap().name().as_str() == Ok("scf.for"));
+        assert_eq!(joins.len(), 1);
         assert_serializes(&lowered);
     }
 
@@ -3563,12 +3656,9 @@ mod tests {
                 "nvvm.mbarrier.inval" => Some("invalidate"),
                 _ => None,
             })
-            .take(9)
+            .take(8)
             .collect::<Vec<_>>();
-        assert_eq!(
-            events,
-            ["block", "block", "block", "block", "invalidate", "invalidate", "invalidate", "block", "cluster"]
-        );
+        assert_eq!(events, ["block", "block", "block", "invalidate", "invalidate", "invalidate", "block", "cluster"]);
 
         // The final output store already joins both blocks.
         let joins = operations(&lowered)

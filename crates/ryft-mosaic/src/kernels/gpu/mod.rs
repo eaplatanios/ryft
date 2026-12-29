@@ -608,14 +608,28 @@ impl Target {
         self.maximum_shared_memory_bytes
     }
 
+    /// Returns the smallest number of processors among the whole devices below with this compute capability. The values
+    /// follow the device specifications in OpenXLA: 114 for the H100 PCIe (132 for its SXM version), 148 for the B200
+    /// and B300 (152 in the GB200 and GB300) and 212 for the Vera Rubin NVL72. Returns [`None`] for other devices,
+    /// whose processor counts vary more.
+    #[cfg(feature = "xla")]
+    pub(crate) fn processors(&self) -> Option<usize> {
+        match self.compute_capability {
+            (9, 0) => Some(114),
+            (10, 0) | (10, 3) => Some(148),
+            (10, 7) => Some(212),
+            _ => None,
+        }
+    }
+
     /// Whether the toolchain can issue `cp.async.bulk`, including tensor transfers and reductions.
     fn supports_bulk_copies(&self) -> bool {
         self.ptx_version().is_none_or(|version| version >= (8, 0))
     }
 
-    /// Whether the toolchain can issue a release fence that only orders the shared memory of a block.
-    /// Such a fence needs PTX 8.6, which is also the first version with compute capability 10.0.
-    fn supports_shared_fences(&self) -> bool {
+    /// Whether the toolchain can issue fences that only release or only acquire, and release fences that only order
+    /// the shared memory of a block. Both need PTX 8.6, which is also the first version with compute capability 10.0.
+    fn supports_one_sided_fences(&self) -> bool {
         self.compute_capability() >= (10, 0) || self.ptx_version().is_some_and(|version| version >= (8, 6))
     }
 
@@ -1239,6 +1253,21 @@ impl Compiler {
         let mut loops = plan.as_ref().map(|plan| plan.loop_resources(kernel)).unwrap_or_default();
         let (mut effective, matrix_groups) = effective_schedule(kernel, options, schedule, plan.as_ref(), &mut loops);
 
+        // The worker limit also bounds the blocks that share the leading transfers of a peer protocol.
+        #[cfg(feature = "xla")]
+        let transfer_blocks = options
+            .peers
+            .as_ref()
+            .zip(plan.as_ref().ok())
+            .and_then(|(peers, plan)| plan.transfer_blocks(peers, target, schedule));
+
+        #[cfg(feature = "xla")]
+        if schedule.persistent_workers().is_some()
+            && let Some((blocks, _)) = &transfer_blocks
+        {
+            effective = effective.with_persistent_workers(NonZeroUsize::new(*blocks).unwrap());
+        }
+
         // Admission enforces the smaller of the device and schedule limits. Reject the schedule only
         // when the kernel exceeds the caller's own limit.
         let scratch_failure = match (schedule.maximum_scratch_bytes(), failure) {
@@ -1429,8 +1458,23 @@ impl Compiler {
                         native_calls += block.calls().len();
                     }
 
-                    // A loop that overlaps its copies and products completes its iterations together.
                     let name = extension.name().into();
+                    if let GpuOperation::Tmem(access) = &native {
+                        let instruction = body.instruction(id).ok()?;
+                        let token = match access.operation() {
+                            TmemOperation::Mma { .. } => instruction.outputs().first(),
+                            TmemOperation::Commit | TmemOperation::Wait => instruction.inputs().first(),
+                            _ => None,
+                        };
+                        if let (Some(&token), Ok(plan)) = (token, &plan)
+                            && plan.joint_products().contains(&ValueId::new(id.region(), token))
+                        {
+                            let effective = "joint with the next product".into();
+                            return Some(KernelSetting::Emulated { requested: name, effective });
+                        }
+                    }
+
+                    // A loop that overlaps its copies and products completes its iterations together.
                     if plan.as_ref().is_ok_and(|plan| plan.has_product_ring(id.region())) {
                         let effective = match native {
                             GpuOperation::Tmem(access) if access.operation() == TmemOperation::Commit => {
@@ -1475,6 +1519,10 @@ impl Compiler {
                     peers.counter_words()
                 )),
             );
+
+            if let Some((_, blocks)) = transfer_blocks {
+                report = report.with_setting("peer_transfer_blocks", KernelSetting::Applied(blocks));
+            }
         }
 
         report = match &plan {
@@ -2830,11 +2878,11 @@ pub(crate) mod tests {
         let target = Target::new(10, 0).unwrap().with_ptx_version(9, 4);
         assert_eq!(target.ptx_version(), Some((9, 4)));
 
-        // Only the declared version tells whether a toolchain for 9.0 has the fence. 10.0 needs a newer one anyway.
-        assert!(!Target::new(9, 0).unwrap().supports_shared_fences());
-        assert!(!Target::new(9, 0).unwrap().with_ptx_version(8, 5).supports_shared_fences());
-        assert!(Target::new(9, 0).unwrap().with_ptx_version(8, 6).supports_shared_fences());
-        assert!(Target::new(10, 0).unwrap().supports_shared_fences());
+        // Only the declared version tells whether a toolchain for 9.0 has these fences. 10.0 needs a newer one anyway.
+        assert!(!Target::new(9, 0).unwrap().supports_one_sided_fences());
+        assert!(!Target::new(9, 0).unwrap().with_ptx_version(8, 5).supports_one_sided_fences());
+        assert!(Target::new(9, 0).unwrap().with_ptx_version(8, 6).supports_one_sided_fences());
+        assert!(Target::new(10, 0).unwrap().supports_one_sided_fences());
     }
 
     #[test]
@@ -4140,6 +4188,11 @@ pub(crate) mod tests {
         let schedule = KernelSchedule::new().with_buffering_depth(NonZeroUsize::new(2).unwrap());
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
+
+        // The products can also run in joint pairs, but these have no copies that the requested depth could apply to.
+        report.require_applied("buffering_depth").unwrap();
+        let joint = Compiler.report(&kernel, &target, &options, &KernelSchedule::new());
+        assert_ne!(Compiler.code_generation_key(&target, &options, &joint).unwrap(), key);
 
         // Each pair drains at the next wait. TMA applies only to explicit copies.
         let tma = options.clone().with_tma(true);

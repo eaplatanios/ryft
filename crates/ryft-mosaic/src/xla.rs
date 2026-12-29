@@ -93,6 +93,11 @@ impl MosaicGpuCustomCallAdapter {
     /// block to finish performs the remaining steps. No block waits for an unscheduled block, so the grid does not
     /// have to fit on the device at once.
     ///
+    /// For a kernel with one block, the compiler can launch additional blocks that share long transfers before the
+    /// first run. The last block to finish its part runs the body. Each block reserves the registers and the shared
+    /// memory of the body. The compilation report shows the number of blocks as `peer_transfer_blocks`. Use
+    /// [`KernelSchedule::with_persistent_workers`] to limit it. A limit of one turns the sharing off.
+    ///
     /// Every wait traps after about eight seconds of polling its counters, so that a failure on one device cannot
     /// block the others indefinitely. Balance the work that precedes a signal on one device and its wait on another.
     /// A trap fails the launch, and the process must restart before it can use CUDA again. To communicate through
@@ -116,8 +121,9 @@ impl MosaicGpuCustomCallAdapter {
     /// Binds a [peer protocol](PeerProtocol) as in [`Self::bind_peers`], using `multimem` instructions for eligible
     /// transfers over all devices in the mesh. XLA allocates the corresponding outputs in collective memory. Multicast
     /// stores accept disjoint windows of any element type if their offsets and length are multiples of 16 bytes, and
-    /// other windows of 32- or 64-bit integers and floats. Reductions accept 32- or 64-bit integers. Other steps,
-    /// including floating-point reductions, retain their order and ordinary peer accesses.
+    /// other windows of 32- or 64-bit integers and floats. Reductions accept 32- or 64-bit integers in outputs, because
+    /// XLA maps only outputs symmetrically. Other steps, including floating-point reductions, retain their order and
+    /// ordinary peer accesses. So do multicasts that several blocks share, because ordinary stores are then faster.
     ///
     /// This requires PTX 8.1 or later and a CUDA system with multicast memory. The pinned runtime checks the
     /// hardware and establishes the symmetric mappings when preparing the executable. Use [`Self::bind_peers`]
@@ -236,7 +242,9 @@ impl PeerAdapter {
         )?;
 
         // SAFETY: The compiler and adapter retain the same immutable plan. Its key includes the peer bindings and
-        // instructions, and its terminal rendezvous protects every buffer through the last remote access.
+        // instructions. The device barrier of the custom call precedes all kernels, so the first steps can access the
+        // buffers of other devices without a signal. The waits of the protocol or a final rendezvous protect every
+        // buffer through the last remote access.
         unsafe { PeerKernelBinding::new(protocol, binding, counters, plan.symmetric_outputs()) }
     }
 }

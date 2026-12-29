@@ -274,8 +274,8 @@ impl KernelParameter {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelError::Type`] when `r#type` has a dynamic shape and [`KernelError::Program`] if building the
-    /// mapping program fails. Propagates the errors of [`BlockMapping::new`] and [`Self::new`].
+    /// Returns [`KernelError::Type`] when `r#type` has a dynamic shape and [`KernelError::Mapping`] if building the
+    /// whole array mapping fails. Propagates the errors of [`Self::new`].
     pub fn whole_array(r#type: ArrayType, access: KernelParameterAccess) -> Result<Self, KernelError> {
         let dimensions = r#type
             .static_dimensions()

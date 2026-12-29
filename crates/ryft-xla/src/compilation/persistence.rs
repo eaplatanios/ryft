@@ -237,6 +237,10 @@ pub(super) struct PersistentInvocationMetadata {
 
     /// Execution key recorded during lowering, or [`None`] for programs without embedded kernels.
     kernel_execution_key: Option<KernelExecutionKey>,
+
+    /// Whether the module embeds a native peer call, or absent when it does not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_native_peer_call: bool,
 }
 
 impl PersistentInvocationMetadata {
@@ -265,6 +269,7 @@ impl PersistentInvocationMetadata {
             automatic_output_layouts: invocation.automatic_output_layouts().to_vec(),
             executable_input_shardings: invocation.executable_input_shardings().to_vec(),
             kernel_execution_key: invocation.kernel_execution_key().cloned(),
+            has_native_peer_call: invocation.has_native_peer_call(),
         })
     }
 
@@ -596,7 +601,8 @@ impl PersistentInvocationMetadata {
                 output_device_assignment,
                 self.kernel_execution_key,
             )
-            .with_automatic_layouts(automatic_input_layouts.into(), automatic_output_layouts.into()),
+            .with_automatic_layouts(automatic_input_layouts.into(), automatic_output_layouts.into())
+            .with_native_peer_call(self.has_native_peer_call),
         ))
     }
 }
@@ -1450,9 +1456,10 @@ mod tests {
         assert_eq!(encoded_json["kernel_execution_key"], serde_json::json!(b"facts"));
         assert_eq!(encoded_json.get("automatic_input_layouts"), None);
         assert_eq!(encoded_json.get("automatic_output_layouts"), None);
+        assert_eq!(encoded_json.get("has_native_peer_call"), None);
 
         let positional = PersistentInvocationMetadata::encode(
-            &invocation.with_automatic_layouts([false, true].into(), [true].into()),
+            &invocation.with_automatic_layouts([false, true].into(), [true].into()).with_native_peer_call(true),
             true,
         )
         .unwrap();
@@ -1463,6 +1470,7 @@ mod tests {
         let positional_json = serde_json::to_value(&positional).unwrap();
         assert_eq!(positional_json["automatic_input_layouts"], serde_json::json!([false, true]));
         assert_eq!(positional_json["automatic_output_layouts"], serde_json::json!([true]));
+        assert_eq!(positional_json["has_native_peer_call"], serde_json::json!(true));
     }
 
     #[test]
@@ -1489,9 +1497,10 @@ mod tests {
 
         // Round-tripping preserves the complete contract with or without a platform index and rebinds to a compatible
         // requesting mesh.
-        for boundary_mapping in
-            [BoundaryMapping::new(&types, &types), BoundaryMapping::new(&types, &types).with_platform_index()]
-        {
+        for (boundary_mapping, has_native_peer_call) in [
+            (BoundaryMapping::new(&types, &types), true),
+            (BoundaryMapping::new(&types, &types).with_platform_index(), false),
+        ] {
             let invocation = InvocationMetadata::new(
                 PjrtCompilationOptions::default(),
                 mesh.clone(),
@@ -1509,7 +1518,8 @@ mod tests {
                 [sharding.clone()].into(),
                 OutputDeviceAssignment::Fixed,
                 None,
-            );
+            )
+            .with_native_peer_call(has_native_peer_call);
             let persistent = PersistentInvocationMetadata::encode(&invocation, false).unwrap();
             let restored = persistent
                 .decode(
@@ -1529,24 +1539,27 @@ mod tests {
                 boundary_mapping.platform_index_input_index(),
             );
             assert_eq!(
-                restored.incompatible_field(&InvocationMetadata::new(
-                    PjrtCompilationOptions::default(),
-                    other_mesh.clone(),
-                    types.clone().into(),
-                    types.clone().into(),
-                    [sharding.clone()].into(),
-                    None,
-                    [false].into(),
-                    0,
-                    1,
-                    [].into(),
-                    boundary_mapping,
-                    [].into(),
-                    [false].into(),
-                    [sharding.clone()].into(),
-                    OutputDeviceAssignment::Fixed,
-                    None,
-                )),
+                restored.incompatible_field(
+                    &InvocationMetadata::new(
+                        PjrtCompilationOptions::default(),
+                        other_mesh.clone(),
+                        types.clone().into(),
+                        types.clone().into(),
+                        [sharding.clone()].into(),
+                        None,
+                        [false].into(),
+                        0,
+                        1,
+                        [].into(),
+                        boundary_mapping,
+                        [].into(),
+                        [false].into(),
+                        [sharding.clone()].into(),
+                        OutputDeviceAssignment::Fixed,
+                        None,
+                    )
+                    .with_native_peer_call(has_native_peer_call),
+                ),
                 None,
             );
         }

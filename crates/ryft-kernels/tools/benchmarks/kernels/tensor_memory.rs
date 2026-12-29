@@ -279,12 +279,19 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
     report.require_applied("producer_warps").unwrap();
     report.require_applied("buffering_depth").unwrap();
 
+    // By default, both forms of the sum run as one joint pair. A request for a buffering depth keeps the copies.
+    assert_eq!(joint_products(&pair, &target, &options, &serial), 1);
+    assert_eq!(joint_products(&pipeline, &target, &options, &serial), 1);
+    assert_eq!(joint_products(&pipeline, &target, &options, &shared), 0);
+    assert_eq!(joint_products(&pipeline, &target, &options, &specialized), 0);
+
     for (products, mut variants) in [
         (1, vec![("tmem", &single, serial), ("xla", &single, serial)]),
         (
             2,
             vec![
                 ("tmem", &pair, serial),
+                ("default", &pipeline, serial),
                 ("shared", &pipeline, shared),
                 ("specialized", &pipeline, specialized),
                 ("xla", &pair, serial),
@@ -340,6 +347,21 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
     }
 }
 
+/// Returns the number of products that the compiler issues together with the next one.
+fn joint_products(
+    definition: &KernelDefinition<GpuOperation>,
+    target: &Target,
+    options: &Options,
+    schedule: &KernelSchedule,
+) -> usize {
+    let report = Compiler.report(&definition.verify().unwrap(), target, options, schedule);
+    let joint = KernelSetting::Emulated {
+        requested: "mosaic_gpu.tmem.mma".to_owned(),
+        effective: "joint with the next product".to_owned(),
+    };
+    report.settings().values().filter(|setting| **setting == joint).count()
+}
+
 /// Compile and reload a native matrix kernel before checking it on the device.
 fn compile_product(
     runner: &DeviceRunner,
@@ -376,11 +398,14 @@ fn check_series<T: ArrayElement>(runner: &DeviceRunner, convert: fn(f32) -> T) {
     let right = ArrayType::new_static(T::data_type(), [CONTRACTION, columns]);
     let definition = series::definition::<T>(&left, &right, &left, &right).unwrap();
 
-    for warps in 1..=3 {
-        let schedule = KernelSchedule::new()
-            .with_producer_warps(NonZeroUsize::new(warps).unwrap())
-            .with_buffering_depth(NonZeroUsize::new(2).unwrap())
-            .with_maximum_scratch_bytes(16 * 1024);
+    // By default, the seven products run in three pairs and a single one. The other schedules request copies.
+    let joint = KernelSchedule::new().with_maximum_scratch_bytes(16 * 1024);
+    let buffered = joint.with_buffering_depth(NonZeroUsize::new(2).unwrap());
+    let mut schedules = vec![(joint, 3), (buffered, 0)];
+    schedules.extend((1..=3).map(|warps| (buffered.with_producer_warps(NonZeroUsize::new(warps).unwrap()), 0)));
+
+    for (schedule, joint) in schedules {
+        assert_eq!(joint_products(&definition, &target, &options, &schedule), joint);
         let (_, program) = compile_product(runner, "series", &definition, target.clone(), options.clone(), schedule);
 
         for seed in [0, 1, 0] {

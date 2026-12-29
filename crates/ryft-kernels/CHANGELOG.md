@@ -20,6 +20,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   conflicting accesses. A `PeerKernel` can also use the same operation extension on each device. Backends can use
   `PeerAccess::elements` and `PeerTransfer::read` to read the same windows in rank order. The unsafe
   `PeerKernel::unverified_protocol` skips the proof that conflicting accesses are ordered.
+- Transfers of a `PeerProtocol` can read local inputs of the kernel, which `PeerAccess::buffer` identifies. Before the
+  first run, they can also write outputs that every body only uses after its first exchange point. A gather or a
+  reduction then needs no local copy.
+- Added `PeerProtocol::requires_final_rendezvous`, which returns whether a device can complete its steps while another
+  device can still access its buffers.
 - Added exchange points, at which the body of a `PeerKernel` pauses while its protocol exchanges values with other
   devices. Operation extensions declare a point through `KernelExtensionMemorySemantics::Exchange`. A body with `P`
   points takes `P + 1` `PeerStep::Run` steps per rank. `PeerKernel::exchange_points` returns their number. At a single

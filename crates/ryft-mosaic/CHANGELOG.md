@@ -38,6 +38,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   if they fit. The compiler report lists each such store.
 - Added sharing of explicit accumulators and left-hand side inputs in tensor memory between the programs of a block.
   On a dynamic grid or with persistent workers, the block allocates them once instead of once for each program.
+- Added joint issue of two consecutive explicit tensor memory products that accumulate into the same tile. Both share
+  one commit and one wait. The compiler report marks the first product of each pair.
 - Added a 192-thread launch for tensor memory products with separate warps for matrix instructions and copies.
 - Added direct matrix reads of tiles packed in 8 × 8 cells, including transposed tiles.
 - Added `Mma::Tmem` for portable matrix products with `F32` accumulation. The compiler reports where it places the
@@ -85,6 +87,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   of independent blocks can run the body first and coordinate across devices when the last block finishes.
 - Added `MosaicGpuCustomCallAdapter::bind_multimem_peers` for native multicast stores and integer reductions across the
   mesh. A multicast of any element type qualifies if its windows are disjoint and consist of aligned groups of 16 bytes.
+- Peer kernels with one block can share long transfers before the first run among up to one block per processor. These
+  blocks use ordinary stores instead of `multimem` instructions. The compilation report shows their number as
+  `peer_transfer_blocks`, and `KernelSchedule::with_persistent_workers` limits it.
+- A peer kernel skips its final rendezvous if the steps of its protocol already keep every device from returning too
+  early.
 - Added runtime tile selection along leading axes of read-only inputs for asynchronous copies.
   `ExplicitKernel::warp_specialized_pipeline` can delay scratch reuse independently for each input.
 - Added tile prefetches into L2, dependent grid signals and Blackwell cluster launch control for distributing work.
@@ -207,6 +214,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   exchange data through it. This shortens copies and tensor memory products in clusters of two or more blocks. It needs
   PTX 8.6, which `Target::with_ptx_version` has to declare on compute capability 9.0. The blocks also no longer meet
   after they release tensor memory.
+- Every thread of a block now waits itself for the bulk copies of a pipelined loop, which saves a barrier in each
+  iteration. The loop also computes its slots with 32-bit integers if its range permits it.
 - A pair of blocks splitting a pointwise output now defaults to two outstanding copy groups. Its first wait publishes
   both groups. Set `KernelSchedule::with_buffering_depth` to one to serialize the transfers.
 - Automatic launches for pointwise kernels now use the output window size. Matching reads, elementwise expressions and a

@@ -96,6 +96,18 @@ use crate::kernels::gpu::{
     Target, WGMMA_MAXIMUM_STAGES,
 };
 
+/// Number of blocks whose packing buffers the shared memory limit of the target must hold before
+/// [`plan_joint_products`] combines products. A processor can then start one block while another one ends.
+const JOINT_BLOCKS: usize = 2;
+
+/// Same as [`JOINT_BLOCKS`] for a program that reads the next inputs before it waits. Joint products then replace the
+/// asynchronous copies of [`plan_matrix_prefetches`], which keep the tensor cores busy with fewer packing buffers. In
+/// measurements on a B200, joint products took up to 43% less time than the copies within this limit. The largest loss
+/// was 5% for seven products with 64 contracted elements and 64 columns in 64 blocks, but the same products took 11%
+/// less time in 256 blocks and 26% less in 2,368. Above the limit, joint products took up to 16% more time in launches
+/// that give each block a processor of its own.
+const READ_AHEAD_JOINT_BLOCKS: usize = 4;
+
 /// One physical implementation under consideration. Each attempt gets a fresh plan. Only the index of the
 /// first entry loop can be shared by the two implementations that split work across blocks.
 struct Candidate<'a> {
@@ -1369,6 +1381,11 @@ impl Plan {
         &self.matrix.prefetches
     }
 
+    /// Returns the tokens of the products that the next product issues together with its own.
+    pub(crate) fn joint_products(&self) -> &HashSet<ValueId> {
+        &self.matrix.joint_products
+    }
+
     /// Returns whether this instruction drains pending copy groups. The compiler report uses the answer to bound the
     /// number of outstanding groups.
     ///
@@ -1821,7 +1838,9 @@ impl Plan {
 
             plan_matrix_parameters(
                 kernel,
+                target,
                 launch,
+                schedule,
                 &mut self.matrix,
                 self.choices.rows().is_empty(),
                 Self::can_use_matrix_maps(options),
@@ -3697,11 +3716,14 @@ pub(super) fn requires_barrier<Extension: KernelExtension>(
 ///     An adjacent second write can also widen the rounded values to `F32`.
 ///
 /// Without an explicit warp assignment, a narrowed tensor memory load can also write a complete aligned slice of its
-/// window. Other private loads can share a temporary once the store has finished reading the previous result.
-/// With one block per cluster, [`plan_matrix_prefetches`] runs first because a prefetched input needs a shared slot.
+/// window. Other private loads can share a temporary once the store has finished reading the previous result. In a
+/// single block, [`plan_joint_products`] can then issue two products together. [`plan_matrix_prefetches`] runs last
+/// and moves the inputs of other products to shared slots.
 fn plan_matrix_parameters<Extension: GpuExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
+    target: &Target,
     launch: Launch,
+    schedule: &KernelSchedule,
     plan: &mut MatrixPlan,
     automatic_rows: bool,
     tma: bool,
@@ -3774,10 +3796,6 @@ fn plan_matrix_parameters<Extension: GpuExtension>(
         }
     }
 
-    if launch.blocks_per_program() == 1 {
-        plan_matrix_prefetches(kernel, &uses, plan);
-    }
-
     let complete = |input, access| {
         let index = entry.input_ids().iter().position(|id| *id == input);
         index.is_some_and(|index| is_complete_window(kernel, index, access))
@@ -3811,12 +3829,16 @@ fn plan_matrix_parameters<Extension: GpuExtension>(
         let last = entry.instructions().iter().rposition(|consumer| consumer.inputs().contains(&output));
         if (carried || uses[output.index()] == 1 && matrix_inputs.contains(&output))
             && last.is_some_and(|last| !records_trace_event(entry, index..last + 1))
-            && !plan.prefetches.contains(&id)
             && read.transforms().is_empty()
             && complete(instruction.inputs()[0], KernelParameterAccess::ReadOnly)
         {
             plan.direct.insert(id, instruction.inputs()[0]);
         }
+    }
+
+    plan_joint_products(entry, target, launch, schedule, plan);
+    if launch.blocks_per_program() == 1 {
+        plan_matrix_prefetches(kernel, &uses, plan);
     }
 
     let mut temporaries = HashMap::new();
@@ -4009,6 +4031,142 @@ pub(super) fn is_complete_window<Extension: KernelExtension>(
         && parameter.mapping().has_complete_tiles(call.grid(), shape.dimensions())
 }
 
+/// Finds pairs of dependent products that one block can issue together.
+///
+/// Both products add to the same accumulator, and the program does nothing between them except to wait for the first
+/// one and to read the inputs of the second one from their parameters. The first product then only packs its inputs.
+/// The second one packs its own, issues both products from one thread and commits once. The hardware runs them in order
+/// ([PTX ISA 9.5] §9.7.18.6.4.1).
+///
+/// ```text
+/// Program    issue A ─▶ commit A ─▶ wait A ─▶ read L, R ─▶ issue B ─▶ commit B ─▶ wait B
+/// Emission   pack A ───────────────────────────────────▶ pack B, issue A, issue B ─▶ commit B ─▶ wait B
+/// ```
+///
+/// This saves a wait and leaves no gap between the products. A longer chain forms several pairs, which all use the
+/// packing buffers and the completion barrier of the first one, and an odd last product uses them as well.
+///
+/// The launch must have one block of 128 threads per cluster, and the products must have 128 rows and `F16` or `BF16`
+/// inputs, because the measurements cover only these. The shared memory limit of `target` must hold the packing buffers
+/// of [`JOINT_BLOCKS`] blocks, or of [`READ_AHEAD_JOINT_BLOCKS`] if the program reads the next inputs before it waits.
+/// Other allocations are not counted, and the limit is that of one block and not the memory of a processor.
+///
+/// Products that read ahead can also use the asynchronous copies of [`plan_matrix_prefetches`], which share their
+/// buffers along the whole run. They only become joint if [`MatrixPlan::direct`] contains the inputs of every product
+/// of the run, because otherwise each part of it would own buffers. A `schedule` with a buffering depth asks for these
+/// copies and one with producer warps also reserves warps for them. The first keeps the copies of products that read
+/// ahead, and the second turns off all joint products.
+///
+/// [`MatrixPlan::joint_products`] records the first product of each pair, [`MatrixPlan::transports`] the buffers and
+/// [`MatrixPlan::slots`] the barriers.
+///
+/// [PTX ISA 9.5]: https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-memory-consistency-model-canonical-sync-patterns-pipelined-same-thread
+fn plan_joint_products<Extension: GpuExtension>(
+    entry: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    target: &Target,
+    launch: Launch,
+    schedule: &KernelSchedule,
+    plan: &mut MatrixPlan,
+) {
+    if schedule.producer_warps().is_some() || launch.blocks_per_cluster() != 1 || launch.threads_per_block() != 128 {
+        return;
+    }
+
+    let instructions = entry.instructions();
+    let value = |atom| ValueId::new(entry.id(), atom);
+    let types = |index: usize| [0, 1].map(|input| array_type(entry, instructions[index].inputs()[input]));
+    let is_read = |instruction: &Instruction<_>| {
+        matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_)))
+    };
+
+    // Only one product can be pending, so a commit or wait between two products belongs to the first one.
+    let reads_ahead = |previous: usize, index: usize| {
+        let between = &instructions[previous + 1..index];
+        let wait = between.iter().position(|between| tmem_operation(between) == Some(TmemOperation::Wait));
+        between[..wait.unwrap_or(0)].iter().any(is_read)
+    };
+
+    let is_direct = |index: usize| {
+        let inputs = &instructions[index].inputs()[..2];
+        inputs.iter().all(|&input| plan.direct.contains_key(&value(input)))
+    };
+
+    // Each run lists products that read their inputs before the wait of the preceding one.
+    let mut runs = Vec::<Vec<usize>>::new();
+    for (index, instruction) in instructions.iter().enumerate() {
+        if !matches!(tmem_operation(instruction), Some(TmemOperation::Mma { left_in_tmem: false, .. })) {
+            continue;
+        }
+
+        match runs.last_mut() {
+            Some(run) if reads_ahead(run[run.len() - 1], index) => run.push(index),
+            _ => runs.push(vec![index]),
+        }
+    }
+
+    // A requested buffering depth applies to the copies, so no run gives them up.
+    runs.retain(|run| schedule.buffering_depth().is_none() && run.iter().all(|&index| is_direct(index)));
+    let replaceable = runs.into_iter().flatten().collect::<HashSet<_>>();
+
+    // Each chain lists products that can follow each other in a pair.
+    let mut chains = Vec::<Vec<usize>>::new();
+    let mut previous = None;
+    for (index, instruction) in instructions.iter().enumerate() {
+        let Some(TmemOperation::Mma { accumulate: Accumulation::Constant(accumulate), left_in_tmem: false }) =
+            tmem_operation(instruction)
+        else {
+            continue;
+        };
+
+        // A block holds the packed inputs of two products with two bytes per element.
+        let inputs = types(index);
+        let bytes = 2 * 2 * inputs.iter().map(|input| input.element_count().unwrap().unwrap()).sum::<usize>();
+        let fits = |blocks: usize| blocks * bytes <= target.maximum_shared_memory_bytes();
+        let is_eligible = matches!(inputs[0].data_type(), DataType::F16 | DataType::BF16)
+            && inputs[0].dimension(0).value() == Some(128)
+            && fits(JOINT_BLOCKS)
+            && is_direct(index);
+        if !is_eligible {
+            previous = None;
+            continue;
+        }
+
+        let follows = accumulate
+            && previous.is_some_and(|previous: usize| {
+                instructions[previous].inputs()[2] == instruction.inputs()[2]
+                    && types(previous) == inputs
+                    && (!reads_ahead(previous, index) || fits(READ_AHEAD_JOINT_BLOCKS) && replaceable.contains(&index))
+                    && instructions[previous + 1..index].iter().all(|between| {
+                        matches!(tmem_operation(between), Some(TmemOperation::Commit | TmemOperation::Wait))
+                            || is_read(between)
+                    })
+            });
+        if follows {
+            chains.last_mut().unwrap().push(index);
+        } else {
+            chains.push(vec![index]);
+        }
+
+        previous = Some(index);
+    }
+
+    // The first two products of a chain own the packing buffers and the first one owns the completion barrier.
+    for chain in chains {
+        let token = |index: usize| value(instructions[index].outputs()[0]);
+        for &[first, _] in chain.as_chunks().0 {
+            plan.joint_products.insert(token(first));
+        }
+
+        for (position, &index) in chain.iter().enumerate().skip(1) {
+            plan.slots.insert(token(index), token(chain[0]));
+            if position > 1 {
+                let owner = InstructionId::new(entry.id(), chain[position % 2]);
+                plan.transports.insert(InstructionId::new(entry.id(), index), owner);
+            }
+        }
+    }
+}
+
 /// Finds pairs of direct reads that can share the publication barrier of the preceding product.
 ///
 /// Both reads must target complete, aligned windows of immutable `F16` or `BF16` parameters. No other instruction can
@@ -4016,9 +4174,9 @@ pub(super) fn is_complete_window<Extension: KernelExtension>(
 /// result. The reads run as copy groups while the tensor cores compute the first product.
 ///
 /// ```text
-/// instructions   issue A ─▶ commit A ─▶ read L ─▶ read R ─▶ wait A ─▶ issue B
-/// tensor cores   ├────────────────── product A ──────────────────┤    ├─ product B
-/// copy groups                           ├─────── L and R ────────┤
+/// Instructions   issue A ─▶ commit A ─▶ read L ─▶ read R ─▶ wait A ─▶ issue B
+/// Tensor Cores   ├────────────────── product A ──────────────────┤    ├─ product B
+/// Copy Groups                           ├─────── L and R ────────┤
 /// ```
 ///
 /// [`MatrixPlan::prefetches`] records both reads, which emission issues as asynchronous copies. If the inputs of both
@@ -4048,6 +4206,12 @@ fn plan_matrix_prefetches<Extension: GpuExtension>(
             continue;
         }
 
+        // Joint products and the odd last product of their chain read their inputs directly.
+        let token = ValueId::new(entry.id(), accumulate.outputs()[0]);
+        if plan.joint_products.contains(&token) || plan.slots.contains_key(&token) {
+            continue;
+        }
+
         let eligible = [left, right].into_iter().zip(accumulate.inputs()).all(|(read, input)| {
             let KernelOperation::Portable(ArrayIrOperation::ReferenceRead(operation)) = read.operation() else {
                 return false;
@@ -4068,6 +4232,7 @@ fn plan_matrix_prefetches<Extension: GpuExtension>(
 
         let inputs = [0, 1].map(|index| ValueId::new(entry.id(), accumulate.inputs()[index]));
         plan.prefetches.extend(inputs);
+        plan.direct.retain(|input, _| !inputs.contains(input));
         if !issue.inputs()[..2]
             .iter()
             .zip(&inputs)
@@ -6221,6 +6386,158 @@ mod tests {
             let inputs = &definition.body().entry_region_ref().input_ids()[..2];
             assert_eq!(plan.matrix.direct.values().filter(|parameter| inputs.contains(parameter)).count(), direct);
         }
+    }
+
+    #[test]
+    fn test_plan_joint_products() {
+        // Traces a chain of products into one accumulator. `overlap` reads the next inputs before each wait. `change`
+        // breaks one condition of the plan in the second product or in the launch, or gives every third left input a
+        // row that is not a multiple of its tile. Asynchronous copies can load it, but products cannot read it
+        // directly.
+        let plan = |[rows, depth]: [usize; 2], count: usize, overlap: bool, change: &str, schedule: &KernelSchedule| {
+            let data_type = if change == "type" { DataType::F8E4M3FN } else { DataType::BF16 };
+            let tile = |shape| ArrayType::new_static(data_type, shape);
+            let mut parameters = (0..count)
+                .flat_map(|product| {
+                    let depth = if change == "shape" && product == 1 { depth / 2 } else { depth };
+                    let access = match change {
+                        "writable" if product == 1 => KernelParameterAccess::ReadWrite,
+                        _ => KernelParameterAccess::ReadOnly,
+                    };
+                    [(tile([rows, depth]), access), (tile([depth, 32]), KernelParameterAccess::ReadOnly)]
+                })
+                .collect::<Vec<_>>();
+            let outputs = if matches!(change, "destination" | "load") { 2 } else { 1 };
+            let output = (ArrayType::new_static(DataType::F32, [rows, 32]), KernelParameterAccess::WriteOnly);
+            parameters.extend(std::iter::repeat_n(output, outputs));
+
+            let parameters = parameters
+                .into_iter()
+                .enumerate()
+                .map(|(index, (array, access))| {
+                    if change != "partial" || index % 6 != 4 || index >= 2 * count {
+                        return (array, access, ParameterWindow::WholeArray);
+                    }
+
+                    let window = ParameterWindow::BlockIndices {
+                        block_shape: vec![rows, depth],
+                        boundary: BoundaryPolicy::InBounds,
+                        indices: vec![MappingExpression::Constant(0), MappingExpression::Constant(0)],
+                    };
+                    (tile([rows, depth + 8]), access, window)
+                })
+                .collect();
+            let call = KernelCallOperation::from_windows(Grid::empty(), parameters, vec![]).unwrap();
+            let definition = KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
+                let context = references[0].context();
+                let bind = |operation: TmemOperation, inputs: &[_]| {
+                    context.bind(KernelOperation::Extension(GpuOperation::Tmem(operation.into())), vec![], inputs)
+                };
+
+                let allocate = TmemOperation::Allocate { rows: rows as u16, columns: 32, data_type: DataType::F32 };
+                let sums = [bind(allocate, &[])?.remove(0), bind(allocate, &[])?.remove(0)];
+                let read = |product: usize| Ok([references[2 * product].read()?, references[2 * product + 1].read()?]);
+                let mut next = Some(read(0)?);
+                for product in 0..count {
+                    let [left, right] = next.take().map_or_else(|| read(product), Ok::<_, ProgramError>)?;
+                    let sum = &sums[usize::from(change == "destination" && product == 1)];
+                    let accumulate = product > 0 && !(change == "overwrite" && product == 1);
+                    let accumulate = accumulate && !(change == "destination" && product == 1);
+                    let issue = TmemOperation::Mma { accumulate: accumulate.into(), left_in_tmem: false };
+                    let token = bind(issue, &[left, right, sum.clone()])?;
+                    bind(TmemOperation::Commit, &token)?;
+                    if (overlap || change == "mixed" && product + 2 == count) && product + 1 < count {
+                        next = Some(read(product + 1)?);
+                    }
+
+                    bind(TmemOperation::Wait, &token)?;
+                    if change == "load" && product == 0 {
+                        references[2 * count + 1].write(&bind(TmemOperation::Load, &sums[..1])?[0])?;
+                    }
+                }
+
+                for (index, sum) in sums.iter().enumerate() {
+                    if index == 0 || change == "destination" {
+                        references[2 * count + index]
+                            .write(&bind(TmemOperation::Load, std::slice::from_ref(sum))?[0])?;
+                    }
+
+                    bind(TmemOperation::Release, std::slice::from_ref(sum))?;
+                }
+
+                Ok(())
+            })
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let launch = Launch::new(if change == "threads" { 192 } else { 128 }).unwrap();
+            let launch = launch.with_blocks_per_cluster(if change == "cluster" { 2 } else { 1 }).unwrap();
+            let target = Target::new(10, 0).unwrap();
+            let target = match change {
+                "partial" => target,
+                _ => target.with_maximum_shared_memory_bytes(160 * 1024).unwrap(),
+            };
+
+            let options = Options::default().with_launch(launch);
+            let plan = Plan::new(&kernel, &target, &options, schedule).unwrap();
+
+            // Lowering also checks that no product overwrites the inputs of a pending one.
+            Compiler.module(&MlirContext::new(), &kernel, &target, &options, schedule).unwrap();
+            (plan.matrix.joint_products.len(), plan.matrix.prefetches.len(), plan.instruction_scratch.len())
+        };
+
+        // A chain runs in pairs that share the buffers of the first one. An odd last product needs no buffers either.
+        let schedule = KernelSchedule::new();
+        for overlap in [false, true] {
+            for (count, joint) in [(1, 0), (2, 1), (3, 1), (4, 2), (7, 3)] {
+                assert_eq!(plan([128, 16], count, overlap, "", &schedule), (joint, 0, count.min(2)));
+            }
+        }
+
+        // Two blocks with four buffers each fit into 160 KiB up to a contraction of 128. A chain that reads ahead needs
+        // space for four blocks and otherwise keeps its asynchronous copies.
+        assert_eq!(plan([128, 128], 2, false, "", &schedule), (1, 0, 2));
+        assert_eq!(plan([128, 144], 2, false, "", &schedule), (0, 0, 2));
+        assert_eq!(plan([128, 64], 2, true, "", &schedule), (1, 0, 2));
+        assert_eq!(plan([128, 80], 2, true, "", &schedule), (0, 2, 1));
+
+        // Only the last product is read ahead. Its packed inputs then replace those of the pair or of the odd product.
+        for count in [3, 4] {
+            assert_eq!(plan([128, 80], count, false, "mixed", &schedule), (1, 2, 2));
+        }
+
+        // A request for producer warps keeps the asynchronous copies.
+        let warps = schedule.with_producer_warps(NonZeroUsize::MIN);
+        assert_eq!(plan([128, 16], 4, true, "", &warps), (0, 6, 1));
+
+        // So does a request for a buffering depth, but products that read after the wait have no copies to keep.
+        let depth = schedule.with_buffering_depth(NonZeroUsize::new(2).unwrap());
+        assert_eq!(plan([128, 16], 4, true, "", &depth), (0, 6, 1));
+        assert_eq!(plan([128, 16], 4, false, "", &depth), (2, 0, 2));
+
+        // Every third product cannot pair. The others then keep the copies as well, because the buffers of each part
+        // would not fit into the default limit of 48 KiB together.
+        assert_eq!(plan([128, 16], 11, true, "partial", &schedule), (0, 20, 1));
+
+        // The second product does not follow the first one, or the compiler does not read its inputs directly. The last
+        // two products still form a pair. After an overwrite or a load, products two and three form one. No product is
+        // eligible with 8-bit inputs, two blocks per cluster or a separate issuing warp.
+        for (change, expected) in [
+            ("type", (0, 0, 4)),
+            ("shape", (1, 0, 4)),
+            ("writable", (1, 0, 4)),
+            ("destination", (1, 0, 4)),
+            ("overwrite", (1, 0, 3)),
+            ("load", (1, 0, 3)),
+            ("cluster", (0, 0, 4)),
+            ("threads", (0, 0, 4)),
+        ] {
+            assert_eq!(plan([128, 32], 4, false, change, &schedule), expected, "{change}");
+        }
+
+        assert_eq!(plan([64, 16], 2, false, "", &schedule), (0, 0, 2));
+
+        // Only the second product still copies its inputs ahead because the last two form a pair.
+        assert_eq!(plan([128, 32], 4, true, "shape", &schedule), (1, 2, 4));
     }
 
     #[test]

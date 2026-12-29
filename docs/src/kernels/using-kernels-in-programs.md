@@ -2,12 +2,12 @@
 
 A verified kernel definition is not tied to the host interpreter. Called with host arrays, a kernel runs in the
 interpreter, as in [The Kernel Language](kernel-language.md). Called inside a traced XLA function, the same call becomes
-one instruction of a larger computation. Batching can add an axis to the kernel's grid. Forward mode can compute the
-value and its tangent in the same kernel.
+one instruction of a larger computation. Batching can add an axis to the kernel's grid, and differentiation can derive
+new kernels from its body.
 
 This chapter computes the average power of a signal with the `square_samples` kernel and traces the computation for XLA.
-It shows how to batch signals, call a kernel that has no inputs and differentiate `square_samples`. It assumes The
-Kernel Language and [Just-In-Time Compilation](../compilation/just-in-time-compilation.md).
+It shows how to batch signals, call a kernel that has no inputs and take the gradient of `square_samples`. It assumes
+The Kernel Language and [Just-In-Time Compilation](../compilation/just-in-time-compilation.md).
 
 Every program except one runs on a host with XLA's CPU plugin. XLA runs a kernel only after a _kernel compiler_ turns it
 into device code, and no kernel compiler targets the CPU. On the host, the interpreter computes every kernel result, and
@@ -213,7 +213,159 @@ records the call in that context and returns the outputs as array tracers. The r
 [Creating Arrays Without Inputs](../concepts/backends-and-contexts.md#creating-arrays-without-inputs) in Backends and
 Contexts describes the same situation for ordinary operations.
 
+## Differentiating a Kernel
+
+A gradient of a function that calls a kernel needs no extra code. The average power is the mean of the squares, so its
+gradient is $2x / 5$ for each of the five samples $x$. This program takes that gradient:
+
+```rust
+{{#include ../../examples/kernels/gradient.rs:imports}}
+
+{{#include ../../examples/kernels/square_samples.rs:kernel}}
+
+{{#include ../../examples/kernels/programs.rs:average_power}}
+
+{{#include ../../examples/kernels/gradient.rs:main}}
+```
+
+The output lists the operations of the traced program. Look for the two kernel calls.
+
+```text
+{{#include ../../examples/kernels/gradient_output.txt}}
+```
+
+The first `kernel_call` is `square_samples`. Ryft derived the second one from its body. It takes the samples and the
+weights of the squares, and each grid point stores the gradient of the tile that it squared.
+
+A derived kernel computes the intermediate values that it needs again instead of saving them. This is usually faster
+for elementwise functions. After an expensive step such as a matrix product, split the kernel in two. The array between
+them is then saved for the backward computation. For a function of a product of $1024 \times 256$ and $256 \times 1024$
+matrices with tiles of 64, this reduced the time of the loss and its gradient from 8.4 ms to 3.7 ms through cuTile on a
+DGX Spark.
+
+[`differentiate_in_parent_at`](../api/ryft/fn.differentiate_in_parent_at.html) differentiates in the XLA context, which
+can call kernels, just as `batch_in_parent` does for batching.
+
+To run the gradient on a GPU, make three changes to the [cuTile program](#compiling-the-call). The binding then also
+compiles the derived kernel. The changed program passed its assertion on the DGX Spark described there.
+
+- Import `ryft::differentiate_in_parent_at`.
+- Replace the body of the closure with
+  `Ok(differentiate_in_parent_at(samples).gradient(|x| average_power(&x))?)`.
+- Set `expected` to `Array::vector(vec![-0.8f32, 0.4, 1.2, -1.6, 2.0])?`.
+
+You only need [`pullback`](../api/ryft_kernels/compilation/struct.VerifiedKernel.html#method.pullback) to inspect a
+derived kernel, to run it on the host or to choose its compiler. Its first list selects inputs of the kernel and its
+second list selects outputs.
+
+Matrix products of `F32` arrays in ordinary XLA programs may use `TensorFloat-32` on a GPU.
+If you compare the gradient of a kernel with such a program, request the `Highest`
+[precision](../operations/dot-products-and-einsum.md#varying-the-precision) there.
+
+### Inputs That Several Grid Points Read
+
+Grid points can read the same element of an input in parallel, but they cannot all write its gradient. In an outer
+product $y_{ij} = x_i w_j$, every grid point $(i, j)$ of a row reads the same $x_i$ and contributes to its gradient.
+
+```rust
+{{#include ../../examples/kernels/shared_input.rs:imports}}
+
+{{#include ../../examples/kernels/shared_input.rs:kernel}}
+
+{{#include ../../examples/kernels/shared_input.rs:main}}
+```
+
+Compare the shapes that the derived kernel stores with those of `x` and `w`, which have two and three elements.
+
+```text
+{{#include ../../examples/kernels/shared_input_output.txt}}
+```
+
+The `[3, 2]` array has a separate gradient of `x` for each $j$, so no two grid points write the same element. Ryft then
+adds up its rows. For the first element of `x`, the sum is $3 \cdot 1 + 5 \cdot 10 + 7 \cdot 100 = 753$.
+
+The separate gradients of one input window can take at most as much memory as all arrays that the backward computation
+takes and returns. If they need more, then Ryft runs the largest shared grid axis in order and adds to a single
+gradient, which can take several kernels. This is only possible if all grid points along that axis read the same window.
+Overlapping windows, as in a stencil, therefore usually fail with an error that names the input. Load each neighbor as a
+tile of its own instead (e.g., `tiles.load([i])` and `tiles.load([i + 1])`).
+
+For a deep matrix product, accumulate over a [sequential grid axis](../api/ryft_kernels/index.html#declaring-a-grid),
+whose steps run in order, instead of a loop with `#[unroll]`. For two $1024 \times 1024$ matrices and tiles of 64 on a
+DGX Spark, the backward computation through Triton took 0.65 ms with a sequential axis and about 30 ms with an unrolled
+loop. Through cuTile, both took about 10 ms. For second derivatives, the work of an unrolled loop grows with the square
+of the number of tiles.
+
+### Choosing a Compiler for a Derivative
+
+Derived kernels use the default compiler of the binding, even if you
+[assigned another one](#choosing-a-compiler-for-one-kernel) to the original kernel. To choose a compiler for them,
+derive the same kernels and assign it to each. In this function, `square` is the definition of `square_samples` and
+`compiler` is a binding such as `mosaic` above.
+
+```rust
+{{#include ../../examples/kernels/compilers.rs:derivative}}
+```
+
+Select exactly the inputs that you differentiate and the outputs that the result depends on. With another selection,
+the calls in the gradient use the default compiler without an error.
+
+### What Ryft Can Differentiate
+
+Ryft derives kernels only from bodies that it can read. The table lists what a kernel does with a differentiated input
+or an output, and whether each transform supports it. `linearize` is the reusable form of `jvp`, and reverse mode covers
+`vjp` and `gradient`. Unsupported kernels fail while Ryft stages the derivative, before anything is compiled.
+
+| Kernel | `jvp` | `linearize` | Reverse mode | What to do instead |
+|---|---|---|---|---|
+| Tile loads, masked loads and stores, conditions, lookups such as `table.dynamic_index(0, row).load()`, and sums along a sequential axis such as a tiled matrix product | Yes | Yes | Yes | |
+| Other updates along a sequential axis, such as a maximum, `log_add_exp` or a partial sum that is also stored | Without masks and tiles | No | No | Attach a rule |
+| Loops that compute with the input or select its rows | Yes | Yes | No | Use a `for` loop with `#[unroll]` |
+| Loops that load tiles of the input or use `#[pipeline(N)]` | No | No | No | Use a `for` loop with `#[unroll]` |
+| Tile loads of the input in a condition | No | No | No | Load the tile before the condition |
+| Lookups through tiles, such as `tiles.load([row, 0])` | No | No | No | Use `table.dynamic_index(0, row).load()` |
+| Dynamic grids and prefetched scalars | No | No | No | [Specialize them](#batching-a-kernel-call) for each call |
+| `inout` arrays, scratch memory, asynchronous copies, atomic updates, peer calls and operations of one compiler | No | No | No | Attach a rule |
+
+[Derivative Rules and Pure Fallbacks](#derivative-rules-and-pure-fallbacks) shows how to attach a rule. Use `#[unroll]`
+without a number, because `#[unroll(2)]` keeps a loop. In an unrolled loop, select row `k` with `x.index(0, k).load()`
+instead of `dynamic_index`.
+
+A derivative can be differentiated again under the same rules, with two exceptions after reverse mode. The backward
+computation of a lookup only supports `jvp`. If the grid reads an input only in part or as several tiles, then its
+backward computation has no further derivative. Apply `jvp` first and reverse mode to its result.
+
+"Yes" means that Ryft derives a kernel and that the host interpreter runs it. A kernel compiler can still reject a
+derived kernel, even if it accepts the original one, and its error names the operation. For example, cuTile, Triton and
+Mosaic GPU reject the backward computation of a lookup inside a condition, so load the row before the condition. The
+derived kernels have only run on one GPU, an NVIDIA GB10, through these three compilers. Other GPUs are untested.
+
+A few details matter as well:
+
+- **Outputs in Conditions:** All transforms reject a masked load of an output in a condition. Compute the value first
+  and store it once.
+- **Padding:** If the derivative at the padding value is infinite, as for a square root at 0, then it can turn the
+  derivatives of valid elements in the same tile into NaN. Choose a padding value with a finite derivative. A value
+  other than zero only works for `linearize` and reverse mode if each grid point loads a single tile of the input.
+- **Checked Indices:** Ryft checks a tile index while the kernel runs if it cannot prove it valid, such as an index from
+  an array. Derived kernels keep these checks. cuTile rejects them, also in the original kernel. Its option
+  [`with_clamped_indices`](../api/ryft_cuda/kernels/cutile/struct.Options.html#method.with_clamped_indices) limits such
+  an index to the valid range instead.
+- **Cumulative Operations:** Of the native compilers, only cuTile accepts the cumulative operations that a Rust helper
+  can apply, except for log-sum-exp. It compiles the derivatives of the sum, but not those of the product, maximum and
+  minimum. For these, provide a pure fallback.
+- **Rematerialization:** A kernel call inside [`rematerialize`](../differentiation/rematerialization.md) supports `jvp`
+  and reverse mode, but not `linearize`. If the call is in a `scan`, reverse mode only works if you rematerialize the
+  body of the `scan` instead of the whole loop.
+- **Large Grids:** If Ryft can only verify a kernel by checking every grid point (e.g., for a copy in reverse order), it
+  does not differentiate a grid with more than 10,000 points. Attach a rule.
+- **Layouts:** Create tangents without an explicit layout, because `jvp` and `linearize` reject one.
+
 ## Derivative Rules and Pure Fallbacks
+
+You can replace the derived kernels with a derivative of your own. The table above says where this is necessary. It is
+also the better choice if you know a formula that is faster or more accurate than the derivative of the body, or if you
+have already tuned a kernel for the backward computation.
 
 For a sample $x$ and an input direction $dx$, forward mode computes the square $x^2$ and its tangent $2x\,dx$ in one
 pass over the tiles. The following program checks the resulting kernel against a _pure fallback_, an ordinary program
@@ -241,11 +393,6 @@ The first trace contains one `kernel_call` even after differentiation. To inspec
 asks for the derivative with respect to the first input. The new definition accepts the samples followed by their
 tangents. Each of the three grid points writes a tile of squares and a tile of tangents. Both stores skip the sixth
 position, which lies outside the five-element signal.
-
-Automatic forward mode requires separate inputs and outputs, effects confined to local array state and a forward rule
-for each operation in the body. Specialize scalar prefetch values first. A tiled body can use masks and non-atomic loads
-and stores. Structured control flow requires a body expressed entirely in array IR. For a kernel that updates an input
-in place, supply an explicit derivative. Peer calls, linearization and reverse mode also require explicit rules.
 
 [`trace_projected`](../api/ryft/struct.TracingContext.html#method.trace_projected) traces the fallback
 $x \mapsto x \cdot x$ for the type of `samples`, and

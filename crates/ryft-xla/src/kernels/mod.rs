@@ -19,21 +19,22 @@
 //! Adapters can use [`KernelCallOperationExtension`] to check buffer layouts and
 //! [`CustomCallOperationKernelExtension`] to inspect and validate a custom call's kernel identity annotations.
 //!
-//! Forward mode can compute the primal outputs and their tangents in one kernel call
-//! when the body satisfies [`VerifiedKernel::jvp`]. Linearization, reverse mode, and forward mode inside a
-//! [`shard_map`](ryft_core::shard_map()) call the original kernel and then derived kernels that compute the tangents or
-//! cotangents. [`KernelStagingContext`](KernelStagingContext#automatic-derivatives) shows these calls. Use an explicit
-//! rule for aliases and for native peer calls. Staging can defer [verification](KernelDefinition::verify) of a dynamic
-//! grid or of a grid that exceeds the default budget, but differentiation cannot. Specialize the grid first, or verify
-//! the definition with a larger budget and attach its derivative. Forward mode uses the rule that
-//! [`KernelStagingContext::stage_kernel_with_jvp`] attaches. Reverse mode would transpose that rule within the default
-//! budget, so attach a [pullback](VerifiedKernel::pullback) with [`KernelStagingContext::stage_kernel_with_vjp`]
-//! instead, which keeps the larger one. Wrap an ordinary kernel in a [`composite`](ryft_core::composite) to give its
-//! call a derivative or batching rule on [`ArrayTracer`](crate::ArrayTracer) values. The primal retains the native
-//! kernel. For rules traced immediately, attach the programs with
-//! [`KernelStagingContext::stage_kernel_with_jvp`], [`KernelStagingContext::stage_kernel_with_vjp`],
-//! or [`KernelStagingContext::stage_kernel_with_fallback`]. Use [`KernelStagingContext::stage_kernel_with_rules`]
-//! for a registered rule source.
+//! Differentiation derives new kernels from the body of a kernel. Forward mode computes the primal outputs and
+//! their tangents in one kernel call if the body satisfies [`VerifiedKernel::jvp`]. For other bodies and inside a
+//! [`shard_map`](ryft_core::shard_map()), it calls the original kernel and then a derived kernel that computes the
+//! tangents. Linearization and reverse mode always call the original kernel and then derived kernels that compute the
+//! tangents or cotangents. [`KernelStagingContext`](KernelStagingContext#automatic-derivatives) shows these calls.
+//!
+//! Aliases and native peer calls need an explicit rule. For rules traced immediately, attach the programs
+//! with [`KernelStagingContext::stage_kernel_with_jvp`], [`KernelStagingContext::stage_kernel_with_vjp`], or
+//! [`KernelStagingContext::stage_kernel_with_fallback`]. Use [`KernelStagingContext::stage_kernel_with_rules`] for a
+//! registered rule source. A [`composite`](ryft_core::composite) around an ordinary kernel gives its call a derivative
+//! or batching rule on [`ArrayTracer`](crate::ArrayTracer) values. The primal retains the native kernel.
+//!
+//! Staging can defer [verification](KernelDefinition::verify) of a dynamic grid or of a grid that exceeds the default
+//! budget, but differentiation cannot. Specialize the grid first, or verify the definition with a larger budget and
+//! attach its derivative. In reverse mode, attach a [pullback](VerifiedKernel::pullback), which keeps the larger
+//! budget. An attached JVP rule only helps forward mode, because reverse mode transposes it within the default budget.
 //!
 //! Batching preserves shared scalar prefetch inputs. When a scalar varies across the batch, a scan stages
 //! the original call for each item. Native compilation needs concrete grid bounds and prefetch values. Use

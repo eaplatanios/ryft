@@ -780,6 +780,7 @@ pub struct Exchange {
 
 impl Exchange {
     /// Returns the number of leading inputs that the exchange publishes to the group.
+    #[cfg(feature = "xla")]
     pub(super) fn publish_count(self) -> usize {
         self.publish
     }
@@ -788,7 +789,7 @@ impl Exchange {
 /// Elementwise update of an initialized global or scratch reference. Each element is a separate
 /// [device-scoped atomic access](ReferenceAccessMode::AtomicAccumulate).
 ///
-///   | Element type               | Operations                       |
+///   | Element Type               | Operations                       |
 ///   |----------------------------|----------------------------------|
 ///   | `I32`, `U32`, `I64`, `U64` | `Min`, `Max`, `And`, `Or`, `Xor` |
 ///   | `F16`, `BF16`              | `Add`, `Min`, `Max`              |
@@ -968,7 +969,7 @@ mod tests {
 
         let operation = GpuOperation::exchange(1, 2).unwrap();
         let GpuOperation::Exchange(exchange) = operation else { unreachable!() };
-        assert_eq!(exchange.publish_count(), 1);
+        assert_eq!(exchange.publish, 1);
         assert_ne!(
             operation.semantic_key(&mut |_| 0).unwrap(),
             GpuOperation::exchange(2, 1).unwrap().semantic_key(&mut |_| 0).unwrap(),

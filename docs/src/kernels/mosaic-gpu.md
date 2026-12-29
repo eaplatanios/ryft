@@ -306,18 +306,19 @@ one. This requires disjoint output windows and space for both accumulators in te
 192 columns each occupy all 512 physical columns after rounding. Look for 256 threads per block and the second warpgroup
 in `product_store[region,instruction]`. Pin 128 threads to compare with an immediate store.
 
-Two blocks can overlap more of this work if you pin `Launch::new(192)?.with_blocks_per_cluster(2)?`. One thread per
-block then issues the copies, one thread of the first block issues the products, and the first four warps of each block
-store the results. Each group runs through the tiles on its own. The pin rejects a kernel that does not qualify and
-gives the reason. Without a launch or worker constraint, `Auto` or a schedule that only selects a dynamic grid replaces
-a second warpgroup that stores results with such a stream for at least 256 programs on compute capability 10.0. The
-stream must keep the number of stages and the asynchronous store. With `Auto`, pinning the launch of the stream makes
-the same choice. Pinning 256 threads per block keeps the second warpgroup. This choice rests on measurements of products
-over ragged groups, and dense products showed no measurable difference.
+One or two blocks can overlap more of this work if you pin `Launch::new(192)?`, with `with_blocks_per_cluster(2)?` for
+two blocks. One warp per block then issues the copies, one warp of the first block issues the products, and the first
+four warps of each block store the results. Each group runs through the tiles on its own. If the kernel does not
+qualify, a pin of two blocks fails with the reason. A pin of one block still compiles, runs the programs one after the
+other and gives the reason under `schedule_fallback`. Without a launch or worker constraint, `Auto` or a schedule that
+only selects a dynamic grid replaces a second warpgroup that stores results with such a stream for at least 256 programs
+on compute capability 10.0. The stream must keep the number of stages and the asynchronous store. With `Auto`, pinning
+the launch of the stream makes the same choice. Pinning 256 threads per block keeps the second warpgroup.
 
 The products of a stream must all run in overlapping loops that copy tiles of the same shapes from the same parameters.
-They must add to a single `F32` accumulator, and one load after each loop must write the whole result to an output tile.
-Look for `product_stream` in the report. These streams have only run on compute capability 10.0.
+They must add to a single `F32` accumulator with up to 256 columns, and one load after each loop must write the whole
+result to an output tile. Look for `product_stream` in the report. These streams have only run on compute capability
+10.0.
 
 For output tiles already in shared memory, a single block can issue a bulk transfer to global memory. The compiler
 uses this path for a complete, contiguous tile of at least 32 KiB when the store is the only use of a write-only

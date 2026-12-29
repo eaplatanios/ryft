@@ -229,12 +229,13 @@ files, or cover tuning and profiling records. A peer cannot provide an executabl
 
 Calling a [portable kernel][kernel-example] with XLA tracers stages its native computation. Ryft can add a batch axis to
 the call. It can also differentiate a pure kernel with separate inputs and outputs. Forward mode computes the primal and
-tangent arrays in one call. Linearization, reverse mode, and forward mode inside a `shard_map` run the original kernel
-and then derived kernels for the tangents or cotangents. These recompute the intermediate values that they need, so only
-the inputs are saved. Ryft verifies them during staging. If several grid points or batch items read the same element of
-a differentiated input, then reverse mode adds up their cotangents. This can take several kernels. It fails if a kernel
-cannot avoid storing separate contributions to one window of an input that need more memory than all arrays that the
-derivative takes and returns.
+tangent arrays in one call if a single kernel supports the body. Otherwise, and inside a `shard_map`, it runs the
+original kernel and then a derived kernel for the tangents. Linearization and reverse mode always run the original
+kernel and then derived kernels for the tangents or cotangents. These recompute the intermediate values that they need,
+so only the inputs are saved. Ryft verifies them during staging. If several grid points or batch items read the same
+element of a differentiated input, then reverse mode adds up their cotangents. This can take several kernels. It fails
+if a kernel cannot avoid storing separate contributions to one window of an input that need more memory than all arrays
+that the derivative takes and returns.
 
 See [`VerifiedKernel::jvp` and `VerifiedKernel::pullback`][kernel-differentiation] for the supported operations and for
 kernels that accumulate an output over the steps of a sequential grid axis. Aliased inputs and native peer calls require

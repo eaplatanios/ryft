@@ -164,18 +164,28 @@ Four input matrices and one output matrix cross the call boundary. The accumulat
 kernel, so the caller supplies no extra buffer for the first product.
 
 The helper loads each subsequent pair after the previous product commits and before it waits for that product. On a
-single block of four warps, the compiler can issue asynchronous copies for complete `F16` or `BF16` windows of read-only
-parameters when each row starts on a four-byte boundary. A buffering depth of two keeps both groups in flight until the
-matrix wait. All warps share the copies by default. Request one to three producer warps with
-`KernelSchedule::with_producer_warps` to reserve the last warps for copies while warp zero issues the matrix
-instructions. Check the compiler report before relying on a choice.
+single block of four warps, the compiler can read complete `F16` or `BF16` windows of read-only parameters in two ways:
+
+- **Joint Products:** Two consecutive products of 128 rows with equal shapes share one commit and one wait. The compiler
+  packs the inputs of both products first and then issues them back to back. It chooses this form if the shared memory
+  limit of the target holds the packed inputs of a pair for four blocks, or for two blocks if the program reads the next
+  inputs only after the wait. The default limit of 48 KiB is enough only for small inputs. Set
+  `Target::with_maximum_shared_memory_bytes` to the capacity of the GPU to allow larger ones.
+  The report marks the first product of each pair.
+- **Asynchronous Copies:** Each product is issued alone while `cp.async` copies load the inputs of the next one. Each
+  row must start on a four-byte boundary. `KernelSchedule::with_buffering_depth` selects this form, and a depth of two
+  keeps both groups in flight until the matrix wait. All warps share the copies by default. Request one to three
+  producer warps with `KernelSchedule::with_producer_warps` to reserve the last warps for copies while warp zero
+  issues the matrix instructions. This request also turns off joint products that read their inputs after the wait.
+
+Check the compiler report before relying on a choice.
 
 With `options.with_launch(Launch::new(192)?)`, the first four warps compute and transfer tensor memory rows. The fifth
 warp issues matrix instructions and the sixth issues asynchronous copies. This configuration fixes the number of
 producer warps at one. All six warps participate in block barriers.
 
-A longer series increases the staged program size. Consecutive, equally shaped products using these reads alternate
-between two pairs of input buffers and reuse the storage for the packed matrices and the completion barrier after each
+A longer series increases the staged program size but not the shared memory of a block. Consecutive, equally shaped
+products using these reads alternate between two pairs of buffers and reuse them and the completion barrier after each
 wait. Changes of shape can require more storage.
 
 For a grid of products, map the row coordinate to the left-hand side input and the column coordinate to the right-hand
@@ -421,6 +431,69 @@ On CUDA systems with multicast memory, `MosaicGpuCustomCallAdapter::bind_multime
 store to every device or reduce integers across all devices. XLA allocates the affected outputs in collective memory.
 Floating-point reductions retain mesh order. To move data with XLA collectives instead, use
 [`KernelStagingContext::stage_peer_protocol`][xla-staging].
+
+A protocol can also transfer an input before the first run, directly to an output that the body only uses after its
+first exchange point. The following peer kernel gathers the left rows of two devices this way. A second, ordinary kernel
+multiplies them by the local right matrix. Keep the product in its own kernel. A peer kernel with an exchange point runs
+its body in a single block, and peer kernels cannot use the Tensor Memory Accelerator for transfers.
+
+```rust,no_run
+use ryft::kernels::{
+    Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSchedule, PeerKernel,
+    PeerSignal, PeerStep, PeerWindow,
+};
+use ryft::mosaic::kernels::gpu::{ExplicitKernel, GpuOperation, Launch, Options, Target};
+use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
+use ryft::xla::{KernelCompilerBinding, PeerKernelBinding};
+use ryft::{ArrayType, DataType, DeviceMesh};
+
+/// Binds a gather of `[128, 128]` rows per device, and the compiler of `product` for the same program.
+fn bind_gather(
+    mesh: &DeviceMesh,
+    target: Target,
+    product: &KernelDefinition<GpuOperation>,
+    compiler: KernelCompilerBinding,
+) -> Result<(PeerKernelBinding<GpuOperation>, KernelCompilerBinding), Box<dyn std::error::Error>> {
+    let rows = ArrayType::new_static(DataType::BF16, [128, 128]);
+    let gathered = ArrayType::new_static(DataType::BF16, [256, 128]);
+    let parameters = vec![
+        KernelParameter::whole_array(rows, KernelParameterAccess::ReadOnly)?,
+        KernelParameter::whole_array(gathered, KernelParameterAccess::WriteOnly)?,
+    ];
+    let operation = KernelCallOperation::new(Grid::empty(), parameters)?;
+    let launch = Launch::new(128)?;
+    let (definition, choices) = ExplicitKernel::trace(operation, launch, |kernel, references, _| {
+        kernel.exchange(&[], &[&references[1]])
+    })?;
+    let gather = PeerKernel::new(definition, vec![])?;
+
+    let elements = 128 * 128;
+    let steps = [0, 1].map(|rank| {
+        let source = PeerWindow::new(0, 0);
+        let destination = PeerWindow::new(1, rank * elements);
+        [
+            PeerStep::MulticastStore { source, destination, elements },
+            PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]),
+            PeerStep::Run,
+            PeerStep::Wait { semaphore: 0, count: 2 },
+            PeerStep::Run,
+        ]
+    });
+    let protocol = gather.verify_protocol(mesh, [&steps[0], &steps[1]])?;
+    let options = Options::default().with_loop_schedule(choices);
+    let gather =
+        MosaicGpuCustomCallAdapter::bind_multimem_peers(&protocol, target, options, KernelSchedule::default())?;
+    let compiler = gather.binding().clone().with_kernel(product, compiler)?;
+    Ok((gather, compiler))
+}
+```
+
+Pass the returned compiler to `CompilationOptions::with_kernel_compiler_binding`.
+Inside the `shard_map`, call `gather.stage(&context, &[left])?`. Its first result is the `gathered` array for
+`context.call_kernel(&product, &[gathered, right])?`. If the transfers before the first run are long enough, several
+blocks share them. A `MulticastStore` then becomes one ordinary store per device, which has the same result and is
+faster with many blocks. The compilation report shows the number of blocks as `peer_transfer_blocks`, and
+`KernelSchedule::with_persistent_workers` limits it.
 
 ## Compiling for Mosaic GPU
 
@@ -984,9 +1057,9 @@ copies complete.
 
 When all prefetched tiles are contiguous, the compiler can issue `cp.async.bulk` copies from one thread and wait on a
 separate barrier for each stage. A single block keeps ordinary copies if one 16-byte transfer per thread suffices or the
-barriers would exceed the scratch budget. Two cooperating blocks need bulk copies for lookahead. Each block waits for
-its own transfer, then the pair publishes the current tile without draining the other slots. If the barriers do not fit,
-the compiler leaves those loads in place or rejects a required ring.
+barriers would exceed the scratch budget. Two cooperating blocks need bulk copies for lookahead. Every thread waits for
+the transfer of its own block, and the blocks can then meet without draining the other slots. If the barriers do not
+fit, the compiler leaves those loads in place or rejects a required ring.
 
 Paired products use bulk copies for every tile. When a table entry can select a tile wholly outside the input, the copy
 warp fills that slot with the declared padding. A tile that can straddle the boundary prevents pairing. An independent

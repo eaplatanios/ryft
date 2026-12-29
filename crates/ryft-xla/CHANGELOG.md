@@ -22,9 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added support for kernel extensions in `KernelTuner::prepare_contract`. Stage the calls with `KernelRegion::new`
   and provide a compiler binding for each extension family.
 - Added `KernelStagingContext::stage_peer_protocol` to transfer or reduce windows of completed outputs between kernel
-  calls on a manual mesh axis. Both this method and `stage_peer_kernel` support kernel extensions.
+  calls on a manual mesh axis. Both this method and `stage_peer_kernel` support kernel extensions. A transfer can also
+  read an input of the kernel.
 - Forward differentiation of a pure portable kernel can now stage a single call for both primal and tangent outputs.
   Linearization and reverse mode stage the original call and derived kernels that compute the tangents or cotangents.
+  Forward differentiation does the same if a single call does not support the body (e.g., a tiled matrix product).
   Aliased calls and native peer calls still need explicit rules.
 - Kernel batching supports scalar prefetch values shared by all items or mapped per item. Native compilation requires
   host specialization of those values.
@@ -42,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `DistributedRuntime::reserve_key_prefix` for libraries that coordinate processes through the key-value store.
 - Added `InputExtentBucketing::with_static_shapes` to compile each bucket for the static extents at its bounds.
   Buckets support functions that call portable kernels and inputs split unevenly across several devices.
+- Added support for `UpdateSliceOperation` with updates that span whole dynamic axes. The result keeps the input's
+  runtime extents, including when a slice pullback writes a strided window along another axis.
 
 ### Changed
 
@@ -56,6 +60,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `with_default_f32_dot_precision` now also applies to ragged dots with two `F32` inputs. They previously used the
   backend default, which can round inputs before multiplying them. Tuning records made with a non-default precision are
   measured again.
+
+### Fixed
+
+- Calls of a program with a native peer kernel now copy each input that shares a buffer with an earlier one, such as an
+  array that is passed twice. A device could read the wrong input of its peer, or XLA could abort the process.
 
 ## [0.0.2] - 2026-12-21
 

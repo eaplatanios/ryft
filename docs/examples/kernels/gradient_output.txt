@@ -1,0 +1,8 @@
+kernel_call
+reduce
+one
+broadcast
+constant
+mul
+kernel_call
+gradient = [-0.8, 0.4, 1.2, -1.6, 2.0]

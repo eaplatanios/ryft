@@ -58,7 +58,7 @@ def log(job):
                 lines.append("matrix_scale " + json.dumps(row))
     elif name == "tensor_memory":
         for products, digest in [(1, DIGEST), (2, "b" * 64)]:
-            variants = ["tmem", "xla"] if products == 1 else ["tmem", "shared", "specialized", "xla"]
+            variants = ["tmem", "xla"] if products == 1 else ["tmem", "default", "shared", "specialized", "xla"]
             for variant in variants[::-1] if reverse else variants:
                 row = dict(products=products, variant=variant, samples_sha256=digest, reverse=reverse,
                            rows=128, contraction=16, columns=32, artifact_bytes=256, temporary_bytes=0,
@@ -153,7 +153,7 @@ def tensor_memory_trace(db):
                        (time, time + 1, time, kind, size))
             time += 10
 
-    for products, variants in [(1, 2), (2, 4)]:
+    for products, variants in [(1, 2), (2, 5)]:
         launch(2, 8, 99, 0)
         fields = [4096, 1024] * products
         for iteration, first in enumerate([0, *range(36), 0, 0]):
@@ -280,8 +280,8 @@ class BenchmarkTest(unittest.TestCase):
         manifest = self.collect("tensor_memory")
         report = analyze.replay(self.output)
         self.assertEqual([row["variant"] for row in report["comparisons"]], [
-            "product/tmem", "product/xla", "sum_of_products/tmem", "sum_of_products/shared",
-            "sum_of_products/specialized", "sum_of_products/xla",
+            "product/tmem", "product/xla", "sum_of_products/tmem", "sum_of_products/default",
+            "sum_of_products/shared", "sum_of_products/specialized", "sum_of_products/xla",
         ])
         self.assertEqual({row["metric"] for row in report["comparisons"]}, {"host_median_ns"})
 
@@ -313,7 +313,7 @@ class BenchmarkTest(unittest.TestCase):
         rows = report["trials"][job["id"]]
 
         # The XLA sum spans both launches, including the gap between them.
-        self.assertEqual([row["metrics"]["device_p95_ns"] for row in rows], [10, 11, 10, 11, 12, 113])
+        self.assertEqual([row["metrics"]["device_p95_ns"] for row in rows], [10, 11, 10, 11, 12, 13, 114])
         with closing(sqlite3.connect(self.output / (job["id"] + ".sqlite"))) as db:
             for fault in ("UPDATE Devices SET uuid = '2'",
                           "DELETE FROM DriverCalls WHERE start=(SELECT max(start) FROM DriverCalls)",

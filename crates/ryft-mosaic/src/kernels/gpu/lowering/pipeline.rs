@@ -36,10 +36,10 @@
 //!
 //!   1. `Lowering::begin_pipeline` initializes one transaction barrier per stage if the loop uses bulk copies.
 //!   2. The warmup issues the first `stages - 1` tiles before the loop starts.
-//!   3. Each iteration first issues the tile that is `stages - 1` iterations ahead, then waits for its own tile. A
-//!      block barrier publishes that tile before the body reads it.
-//!   4. The block barrier at the end of the body retires the readers, so the next iteration can refill the slot.
-//!   5. The drain leaves no copy group outstanding and invalidates the transaction barriers.
+//!   3. Each iteration first issues the tile that is `stages - 1` iterations ahead, then waits for its own tile. With
+//!      bulk copies, every thread waits itself. With copy groups, a block barrier publishes the tile.
+//!   4. The block barriers of the body retire the readers, so the next iteration can refill the slot.
+//!   5. `Lowering::end_pipeline` leaves no copy group outstanding and invalidates the transaction barriers.
 //!
 //! Every issue is guarded by `future < end`, where `end` includes the runtime limit. No copy starts for an iteration
 //! that will not run, so iterations 3 and 4 issue nothing. With `cp.async`, they still commit an empty copy group,
@@ -79,9 +79,9 @@
 //!   - **Body:** The body contains no explicit asynchronous copy. An ordinary body has a single caller and can
 //!     contain nested bounded loops but no other nested regions. A product body contains no nested regions.
 //!   - **Publication:** A pair of blocks uses a bulk transaction per block for each slot. Both blocks wait on
-//!     their own barrier. When only local arithmetic consumes the tiles, each block can advance independently
-//!     until the drain. Otherwise the blocks also publish the current tile to each other. Transfers into other
-//!     slots can continue. Ordinary copy groups would have to drain at every such rendezvous.
+//!     their own barrier. When only local arithmetic consumes the tiles, each block can advance independently until the
+//!     drain. Otherwise, the blocks also meet at the barriers of the loop body, while transfers into other slots can
+//!     continue. Ordinary copy groups would have to drain at every such rendezvous.
 //!   - **Neighbors:** Two blocks that [run one program each](Launch::with_blocks_per_program) share a tile if its
 //!     position depends neither on the last parallel axis nor on a value that the loop captures. Each block copies one
 //!     half of the rows to both blocks. The loop belongs to the entry region and has a constant trip count, so both
@@ -537,6 +537,12 @@ impl Pipeline {
     /// Returns whether the copies of the given load use a tensor map.
     pub(super) fn uses_tensor_map(&self, id: InstructionId) -> bool {
         self.loads.iter().any(|load| load.instruction == id && load.matrix.is_some())
+    }
+
+    /// Returns the width of an integer type that holds every index of the loop. A GPU needs several instructions for
+    /// one 64-bit remainder or product, so this is 32 whenever the range permits it.
+    pub(super) fn index_width(&self) -> usize {
+        if u32::try_from(self.range.end).is_ok() { 32 } else { 64 }
     }
 
     /// Returns whether an iteration copies tiles into slots that an earlier iteration has read.
@@ -3336,7 +3342,7 @@ mod tests {
                 let context = references[0].context();
                 let state = vec![references[0].clone(), context.scalar::<i64>(0)?, references[1].read()?];
                 context.while_loop(
-                    7,
+                    rows.div_ceil(32),
                     None,
                     state,
                     |_, state| state[1].less_than(&state[2]),
@@ -3369,6 +3375,13 @@ mod tests {
             assert_eq!(plan.bulk_bytes(32), (columns == 32).then_some(2048));
         }
         assert!(pipeline(224, 33, 1, false).is_none());
+
+        // Only a loop with this many iterations needs wider integers to compute its slots.
+        for (iterations, width) in [(7, 32), (u32::MAX as usize, 32), (1 << 32, 64)] {
+            let plan = pipeline(32 * iterations, 32, 1, false).unwrap();
+            assert_eq!(plan.range(), 0..iterations);
+            assert_eq!(plan.index_width(), width);
+        }
 
         // A later iteration could fail its checked conversion, skip a tile, or never execute.
         assert!(pipeline(223, 32, 1, false).is_none());

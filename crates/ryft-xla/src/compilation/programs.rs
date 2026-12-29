@@ -723,6 +723,10 @@ pub struct InvocationMetadata {
     /// requires an exact match. When this key is present, each execution validates the kernel participants of the mesh
     /// before submission and export rejects the program.
     kernel_execution_key: Option<KernelExecutionKey>,
+
+    /// Whether the module embeds a call of a [`PeerKernelBinding`](crate::PeerKernelBinding), whose devices access the
+    /// buffers of each other directly. Each execution then copies inputs that share a buffer with an earlier input.
+    has_native_peer_call: bool,
 }
 
 impl InvocationMetadata {
@@ -787,7 +791,14 @@ impl InvocationMetadata {
             executable_input_shardings,
             output_device_assignment,
             kernel_execution_key,
+            has_native_peer_call: false,
         }
+    }
+
+    /// Records whether the module embeds a native peer call.
+    pub(crate) fn with_native_peer_call(mut self, has_native_peer_call: bool) -> Self {
+        self.has_native_peer_call = has_native_peer_call;
+        self
     }
 
     /// Carries locally selected runtimes through compilation without changing the portable contract.
@@ -982,6 +993,12 @@ impl InvocationMetadata {
         self.kernel_execution_key.as_ref()
     }
 
+    /// Returns whether the module embeds a call of a [`PeerKernelBinding`](crate::PeerKernelBinding).
+    #[inline]
+    pub(crate) fn has_native_peer_call(&self) -> bool {
+        self.has_native_peer_call
+    }
+
     /// Returns the logical input index of each of the external `reference_states` of a program, after validating the
     /// states against the logical boundary of the program.
     ///
@@ -1172,6 +1189,8 @@ impl InvocationMetadata {
             Some("committed outputs")
         } else if self.kernel_execution_key != other.kernel_execution_key {
             Some("kernel execution key")
+        } else if self.has_native_peer_call != other.has_native_peer_call {
+            Some("native peer call")
         } else {
             None
         }
@@ -1380,6 +1399,12 @@ mod tests {
     }
 
     impl CompiledProgram {
+        /// Records a native peer call for tests of input preparation without a kernel compiler.
+        pub(crate) fn with_native_peer_call(mut self, has_native_peer_call: bool) -> Self {
+            self.invocation_metadata.has_native_peer_call = has_native_peer_call;
+            self
+        }
+
         /// Replaces the recorded execution key for tests of execution admission without a kernel compiler.
         pub(crate) fn with_kernel_execution_key(mut self, kernel_execution_key: Option<KernelExecutionKey>) -> Self {
             self.invocation_metadata.kernel_execution_key = kernel_execution_key;
@@ -1417,6 +1442,7 @@ mod tests {
             executable_input_shardings: [].into(),
             output_device_assignment: OutputDeviceAssignment::Fixed,
             kernel_execution_key: None,
+            has_native_peer_call: false,
         }
     }
 
@@ -1901,6 +1927,18 @@ mod tests {
         let key = KernelExecutionKey::new(b"runtime".as_slice()).unwrap();
         metadata.kernel_execution_key = Some(key.clone());
         assert_eq!(metadata.kernel_execution_key(), Some(&key));
+    }
+
+    #[test]
+    fn test_invocation_metadata_with_native_peer_call() {
+        let metadata = empty_invocation_metadata(domain_mesh(execution_client(), "x", 1));
+        assert!(!metadata.has_native_peer_call());
+
+        // A replacement without the fact would skip the copies of repeated inputs.
+        let peers = metadata.clone().with_native_peer_call(true);
+        assert!(peers.has_native_peer_call());
+        assert_eq!(peers.incompatible_field(&metadata), Some("native peer call"));
+        assert_eq!(peers.incompatible_field(&peers), None);
     }
 
     #[test]

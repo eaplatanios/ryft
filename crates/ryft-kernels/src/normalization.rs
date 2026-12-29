@@ -41,7 +41,7 @@
 //! A kernel that stores several such blocks for an output stores each of them as soon as it is known. It also moves
 //! loads of windows and tiles next to their first use, so it does not hold all of them at once. Loads with a runtime
 //! check and loads inside conditions or loops stay in place. Any other kernel keeps the order of the program and stores
-//! its results at the end, which is faster for a few large blocks.
+//! its results at the end. Depending on the compiler, this order can be faster for a few large blocks.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -840,8 +840,9 @@ fn load_window<Extension: KernelExtension>(
         block_shape[axis] = extent;
         starts[axis] = *atoms.get(start).ok_or_else(|| {
             unsupported(
-                "the start of one of its tiles is not computed from the grid coordinates alone, so load the elements \
-                 at such an index without tiles (e.g., with `table.dynamic_index(0, row).load()`)",
+                "the start of one of its tiles is not computed from the grid coordinates alone, so use \
+                 `table.dynamic_index(0, row).load()` for whole rows in bounds and handle bounds and padding \
+                 explicitly for other lookups",
             )
         })?;
     }
@@ -1318,8 +1319,8 @@ fn output_blocks<Extension: KernelExtension>(
         blocks.push(OutputBlock { value, path, position, needs_zeros: false, is_added: has_contents });
     }
 
-    // Kernels with a single block run faster if all loads and computations are in front of the first store. With
-    // several blocks, it is faster to store each of them as soon as it is known. The caller then also moves the loads.
+    // When an output has several blocks, storing each as soon as it is known can keep fewer blocks live at once. The
+    // caller then also moves the loads. For a single block, some compilers benefit from delaying the store.
     blocks.sort_by_key(|block| block.position);
     if let [block] = &mut blocks[..] {
         block.position = instructions.len();
@@ -1420,7 +1421,7 @@ fn store_zeros<Extension: KernelExtension>(
 
 /// Replaces the reads of windows that may extend past their arrays with masked loads that give zeros there. This is the
 /// inverse of the convention of [`unmasked_body`]. A read of elements that are in the array at every grid point stays
-/// unmasked, which is faster.
+/// unmasked.
 fn with_masked_reads<Extension: KernelExtension>(
     definition: &KernelDefinition<Extension>,
 ) -> Result<KernelDefinition<Extension>, KernelError> {

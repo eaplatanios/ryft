@@ -832,10 +832,10 @@ consumes its count and leaves any surplus for a later wait. `Observe` checks the
 Here, waiting for just one signal would be insufficient because each rank could satisfy that wait with its own signal.
 
 After a window is initialized, `Load` and `Store` can copy its elements between ranks. `MulticastStore` writes to every
-device, and `LoadReduce` combines the same window on all devices into a local output. For example,
-`PeerWindow::new(1, 4)` selects the start of the second shard in `counts`. The first argument is the parameter index in
-the kernel declaration, and the offset counts elements. Overlapping writes and reads on different ranks require a signal
-and wait between them.
+device, and `LoadReduce` combines the same window on all devices into a local output. A transfer can also read a local
+input of the kernel, which needs no signal. For example, `PeerWindow::new(1, 4)` selects the start of the second shard
+in `counts`. The first argument is the parameter index in the kernel declaration, and the offset counts elements.
+Overlapping writes and reads on different ranks require a signal and wait between them.
 
 The returned `PeerProtocol` runs on the host with `interpret` and also describes a device launch. It provides the steps
 of each rank and the resolved transfers. Each backend checks the device links and operations it supports. An ordinary
@@ -972,7 +972,7 @@ that applies this hint statically distributes independent programs across those 
 programs in sequence, each with its original grid coordinates. The bound does not guarantee simultaneous residency or
 provide synchronization.
 
-Compilers may ignore the hint, as Mosaic GPU and Triton do. When the bound is mandatory, check the compiler report with
+Compilers may ignore the hint, as Triton does. When the bound is mandatory, check the compiler report with
 `report.require_applied("persistent_workers")?`. For peer compilers without a local report, inspect the artifact's
 launch dimensions. For example, cuTile can reuse workers across tiles in a gathered matrix product. It launches at most
 one worker per eligible tile even when the requested bound is larger.

@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 use ryft_core::macros::check_count;
 use ryft_core::{
     AddOperation, Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType,
-    Context, DifferentiableType, Dimension, EagerContext, InterpretableOperation, PartialEvaluationOutput, Placeholder,
-    Program, ProgramBuilder, ProgramError, ReduceOperation, ReductionKind, ResidualInputSource, ShardingDimension,
-    Type, Typed, TypedProgram, Value, ValueProjection, ZeroOperation,
+    Context, DifferentiableType, DifferentiationError, Dimension, EagerContext, EffectClass, InterpretableOperation,
+    PartialEvaluationOutput, Placeholder, ProgramBuilder, ProgramError, ReduceOperation, ReductionKind,
+    ResidualInputSource, ShardingDimension, Type, Typed, TypedProgram, Value, ValueProjection, WHILE_OPERATION_NAME,
+    ZeroOperation,
 };
 
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
@@ -67,8 +68,8 @@ impl<Extension: KernelExtension> KernelTranspose<Extension> {
     /// # Errors
     ///
     /// Returns the errors of `call` and of binding an array operation. The kernels check that the `inputs` match the
-    /// signature of the transpose. If no selected input has a cotangent, then there are no kernels, and this returns no
-    /// cotangents without checking the `inputs`.
+    /// signature of the transpose. If no selected input has a cotangent, the transpose still runs a kernel for any
+    /// runtime checks. If there are neither cotangents nor checks, it ignores the `inputs` and returns an empty vector.
     pub fn apply<C, F>(&self, context: &C, inputs: &[C::Value], mut call: F) -> Result<Vec<C::Value>, ProgramError>
     where
         C: Context<Type = ArrayIrType>,
@@ -194,8 +195,8 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         validate_selection("input", input_indices, inputs.len())?;
         validate_selection("output", output_indices, outputs.len())?;
 
-        let linear_inputs = differentiable_positions(input_indices, call, &inputs)?;
-        let linear_outputs = differentiable_positions(output_indices, call, &outputs)?;
+        let linear_inputs = differentiable_positions(input_indices.iter().copied(), call, &inputs)?;
+        let linear_outputs = differentiable_positions(output_indices.iter().copied(), call, &outputs)?;
         let kernel = NormalizedKernel::new(self, &linear_inputs)?;
         let (windows, output_windows) = parameter_positions(kernel.call());
 
@@ -249,18 +250,6 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
             let known = partition.known_program();
             let linear = partition.residual_program();
 
-            // Core has no transpose for a loop and recommends an iteration bound, which has no effect in a kernel.
-            // The linear part can still contain loops whose results it does not use.
-            let used = linear.clone().into_simplified().and_then(Program::into_pruned).map_err(KernelError::from)?;
-            let mut instructions = used.entry_region_ref().instructions_in_closure();
-            if instructions.any(|(_, instruction)| matches!(instruction.operation(), ArrayIrOperation::While(_))) {
-                return Err(KernelTransformError::Unsupported {
-                    message: "a kernel cannot be transposed if the state of a loop depends on a selected input, so \
-                              use a `for` loop with a fixed number of iterations and `#[unroll]`"
-                        .to_owned(),
-                });
-            }
-
             let residual_indices = linear_windows
                 .iter()
                 .map(|&input| {
@@ -268,7 +257,21 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
                     partition.residual_inputs().iter().position(|&candidate| candidate == source).unwrap()
                 })
                 .collect::<Vec<_>>();
-            let transpose = linear.transpose_with_respect_to(&residual_indices, &[])?;
+
+            // Only core knows which loops need a transpose. For example, a real `sign` stops the cotangent of its
+            // input. Core recommends an iteration bound for a loop that it cannot transpose, which has no effect here.
+            let transpose = match linear.transpose_with_respect_to(&residual_indices, &[]) {
+                Err(DifferentiationError::Program(ProgramError::UnsupportedOperation { message }))
+                    if message.starts_with(&format!("`{WHILE_OPERATION_NAME}` does not support transposition")) =>
+                {
+                    return Err(KernelTransformError::Unsupported {
+                        message: "a kernel cannot propagate a cotangent through a loop, so use a `for` loop with a \
+                                  fixed number of iterations and `#[unroll]`"
+                            .to_owned(),
+                    });
+                }
+                result => result?,
+            };
 
             // The known program returns the outputs independent of the linear inputs first. Their cotangents have
             // no effect. The remaining outputs supply the values that the linear program takes after its linear inputs.
@@ -367,6 +370,15 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for (block, accumulation) in accumulations.iter().enumerate() {
             groups.entry(accumulation.carry_axis).or_default().push(block);
+        }
+
+        // Without input cotangents, the windows come from the verified kernel. Only checks that survive verification
+        // require a launch.
+        if groups.is_empty() {
+            let effects = call.effect_classes(true).union(self.body().effects().classes());
+            if effects.contains(EffectClass::OrderedAssertion) {
+                groups.insert(None, Vec::new());
+            }
         }
 
         let mut definitions = Vec::with_capacity(groups.len());

@@ -5,11 +5,12 @@ use std::time::Instant;
 
 use ryft_core::{
     ArrayOperation, ArrayType, CALL_OPERATION_NAME, CallOperation, CapturePlacement, CompilationCacheDomain,
-    CompilationDomain, Device, DeviceMesh, Dimension, DimensionFromScalarOperation, DimensionVariable, DiskCache,
-    DispatchInputs, DispatchKeyDifference, Execution, ExternalReferenceBinding, FlatProgram, LocalCompilation,
-    LogicalMesh, Operation as CoreOperation, OperationPayloadProjection, PLACE_OPERATION_NAME, Parameterized,
-    PlaceOperation, PlacementRequest, ProgramError, ReferenceDischargeTarget, RegionId, SHARD_MAP_OPERATION_NAME,
-    Sharding, ShardingDimension, ShardingError, StagedProgram, Type as CoreType, TypeError, Typed, TypedProgram,
+    CompilationDomain, CustomCallOperation, Device, DeviceMesh, Dimension, DimensionFromScalarOperation,
+    DimensionVariable, DiskCache, DispatchInputs, DispatchKeyDifference, Execution, ExternalReferenceBinding,
+    FlatProgram, LocalCompilation, LogicalMesh, Operation as CoreOperation, OperationPayloadProjection,
+    PLACE_OPERATION_NAME, Parameterized, PlaceOperation, PlacementRequest, ProgramError, ReferenceDischargeTarget,
+    RegionId, SHARD_MAP_OPERATION_NAME, Sharding, ShardingDimension, ShardingError, StagedProgram, Type as CoreType,
+    TypeError, Typed, TypedProgram,
 };
 use ryft_kernels::KernelExecutionKey;
 use ryft_pjrt::Program as PjrtProgram;
@@ -29,6 +30,7 @@ use crate::compilation::programs::{
 };
 use crate::compilation::{BoundaryPosition, BoundarySide, CompilationError};
 use crate::execution::{validate_input_reduction, wait_for_unobservable_execution};
+use crate::kernels::PEER_COUNTERS_ATTRIBUTE;
 use crate::kernels::staging::select_kernels;
 use crate::lowering::programs::{
     CallTraversal, OutputShardingSource, ProgramLoweringAnalysisExtension, ProgramSessionConstants,
@@ -825,6 +827,12 @@ impl Session {
 
         let executable_input_shardings = boundary_mapping.executable_input_shardings(inputs.shardings.as_slice())?;
 
+        let kernel_execution_key = self.kernel_execution_key(program, options.mesh(), target_platforms)?;
+        let has_native_peer_call = kernel_execution_key.is_some()
+            && self.emits_custom_call(program, target_platforms, |operation| {
+                operation.attributes().iter().any(|(name, _)| name == PEER_COUNTERS_ATTRIBUTE)
+            });
+
         let invocation = InvocationMetadata::new(
             compilation_options,
             options.mesh().clone(),
@@ -841,8 +849,9 @@ impl Session {
             donation_flags.into(),
             executable_input_shardings.into(),
             outputs.device_assignment,
-            self.kernel_execution_key(program, options.mesh(), target_platforms)?,
+            kernel_execution_key,
         )
+        .with_native_peer_call(has_native_peer_call)
         .with_kernel_runtimes(kernel_runtimes)
         .with_automatic_layouts(options.automatic_input_layouts().into(), options.automatic_output_layouts().into());
 
@@ -1766,25 +1775,33 @@ impl Session {
     ) -> Result<Option<KernelExecutionKey>, Error> {
         let target = self.target()?;
 
-        let embeds_kernels = target_platforms.iter().any(|platform| {
+        if !self.emits_custom_call(program, target_platforms, CustomCallOperation::has_kernel_attribute) {
+            return Ok(None);
+        }
+
+        Ok(Some(KernelExecutionFacts::from_target(target, mesh)?.execution_key()?))
+    }
+
+    /// Returns whether lowering `program` for `target_platforms` emits a custom call that satisfies `predicate`.
+    fn emits_custom_call(
+        &self,
+        program: &FlatProgram<Session>,
+        target_platforms: &[String],
+        predicate: impl Fn(&CustomCallOperation) -> bool,
+    ) -> bool {
+        target_platforms.iter().any(|platform| {
             program
                 .entry_region_ref()
                 .emitted_regions(Some(platform.as_str()), self.lowering_rules(), CallTraversal::Enter)
                 .any(|region| {
                     region.instructions().iter().any(|instruction| match instruction.operation() {
                         Operation::CustomCall(operation) | Operation::Array(ArrayOperation::CustomCall(operation)) => {
-                            operation.has_kernel_attribute()
+                            predicate(operation)
                         }
                         _ => false,
                     })
                 })
-        });
-
-        if !embeds_kernels {
-            return Ok(None);
-        }
-
-        Ok(Some(KernelExecutionFacts::from_target(target, mesh)?.execution_key()?))
+        })
     }
 }
 

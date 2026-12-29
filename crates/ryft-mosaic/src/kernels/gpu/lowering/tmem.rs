@@ -220,6 +220,10 @@
 //! instruction loads the result straight into global memory without a mask. The wait then needs no block barrier.
 //! Thread 0 invalidates the completion barrier after the block barrier of the load.
 //!
+//! Two consecutive products that add to one accumulator can form a joint pair. The first one then only writes its
+//! packed inputs. The second one issues both products in program order behind its own barriers, and its commit and wait
+//! cover both.
+//!
 //! In a pair, both blocks synchronize after the block barriers of the issue and the load. The wait needs no such
 //! synchronization because the commit signals a completion barrier in each block and each waits for its own. Before
 //! one block accesses the other's storage, the next issue, row exchange or release synchronizes the pair again.
@@ -555,6 +559,8 @@ impl<'c, 't> ScaleSigns<'c, 't> {
 /// [`Lowering::tmem_wait`] or [`Lowering::tmem_wait_in_every_thread`]. Until that wait, the destination and the inputs
 /// of the operation stay reserved. The first function also invalidates the native barrier, so the next issue can reuse
 /// its shared slot. After the second one, [`Lowering::tmem_retire`] does so.
+///
+/// In a [joint pair](MatrixPlan::joint_products), only the token of the second product is passed to these functions.
 #[derive(Clone)]
 pub(super) struct TmemToken<'c, 't> {
     /// Canonical completion token result that identifies the operation in synchronization events.
@@ -1049,6 +1055,11 @@ impl<'c, 't> Lowering<'c, 't> {
     ///     whose second extent is the number of scales along the contraction. The signs of the left-hand side scales
     ///     have no effect on a tensor memory input.
     ///   - `metadata`: The published selectors for a sparse left matrix.
+    ///   - `is_joint`: Whether the next product issues this one together with its own, so that this function only packs
+    ///     the inputs. The caller must then neither commit the returned token nor wait for it. Both products must have
+    ///     the same shape and destination ([PTX ISA 9.5] §9.7.18.6.4.1).
+    ///
+    /// [PTX ISA 9.5]: https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-memory-consistency-model-canonical-sync-patterns-pipelined-same-thread
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tmem_mma(
         &mut self,
@@ -1062,6 +1073,7 @@ impl<'c, 't> Lowering<'c, 't> {
         accumulate: Accumulate<'c, 't>,
         scales: Option<(&[Tmem<'c, 't>; 2], [usize; 2])>,
         metadata: Option<&Tmem<'c, 't>>,
+        is_joint: bool,
     ) -> Result<TmemToken<'c, 't>, Error> {
         let Transport { instruction, packed_left, mut tile, transfers } = transport;
         let data_type = right.buffer.r#type.data_type();
@@ -1109,6 +1121,8 @@ impl<'c, 't> Lowering<'c, 't> {
         } else {
             let buffer = self.instruction_scratch[&instruction][packed_left.unwrap_or(0)];
             if packed_left.is_none() {
+                let event = SynchronizationEvent::PackTensorInput { token: owner, buffer: (instruction, 0) };
+                self.tmem_issue_event(event)?;
                 self.tmem_pack(block, left.reference(), buffer, 0, 32, signs[0])?;
             }
             let descriptor = self.tmem_descriptor(block, buffer, left_width * element_bytes)?;
@@ -1129,8 +1143,11 @@ impl<'c, 't> Lowering<'c, 't> {
                 if transfers.is_some() { self.instruction_scratch[&instruction][1] } else { right.buffer.memref() };
             self.mma_descriptor(block, buffer, layout.descriptor())?
         } else {
-            let buffer = *self.instruction_scratch[&instruction].last().unwrap();
+            let buffers = &self.instruction_scratch[&instruction];
+            let (position, buffer) = (buffers.len() - 1, *buffers.last().unwrap());
             let swizzle = if metadata.is_some() { 64 } else { 32 };
+            let event = SynchronizationEvent::PackTensorInput { token: owner, buffer: (instruction, position) };
+            self.tmem_issue_event(event)?;
             self.tmem_pack(block, right, buffer, right_axis, swizzle, signs[1])?;
             self.mma_descriptor(block, buffer, matrix_descriptor(contraction * element_bytes, swizzle))?
         };
@@ -1140,7 +1157,16 @@ impl<'c, 't> Lowering<'c, 't> {
             Lowered::Tmem(input) => input.input_type.unwrap_or(data_type),
             _ => left.reference().buffer.r#type.data_type(),
         };
-        let barrier = self.tmem_issue_barrier(block, barrier_slot)?;
+
+        // The issue of the second product initializes the barrier of a joint pair.
+        let product = (left_base, right_base, accumulate);
+        let (barrier, products) = if is_joint {
+            self.packed_product = Some(product);
+            (self.shared_pointer(block, barrier_slot)?, Vec::new())
+        } else {
+            let products = self.packed_product.take().into_iter().chain([product]).collect();
+            (self.tmem_issue_barrier(block, barrier_slot)?, products)
+        };
 
         // A cluster with 64 rows per block computes all columns with one instruction, which gives a half to each warp
         // pair. In a single block, an instruction with 64 rows fills only the first 16 rows of every warp. A second one
@@ -1155,9 +1181,11 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         };
 
+        // A product can read what the previous one of the same thread and shape wrote without waiting for it.
         self.with_participants(block, Participants::TensorIssuer, |lowering, body| {
-            for part in 0..parts {
-                let (mut right_base, mut address, mut tile) = (right_base, destination.address, tile);
+            let issues = products.iter().flat_map(|&product| (0..parts).map(move |part| (part, product)));
+            for (part, (left_base, mut right_base, accumulate)) in issues {
+                let (mut address, mut tile) = (destination.address, tile);
                 if part > 0 {
                     address = lowering.tmem_offset(body, address, part * stride)?;
                     if let Some(layout) = tile {
@@ -1209,6 +1237,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         };
 
+        // The first product of a joint pair counts as issued from here on, which reserves its packed inputs.
         self.record_tmem_product(
             owner,
             destination,
@@ -3610,7 +3639,7 @@ impl<'c, 't> Lowering<'c, 't> {
         };
 
         self.with_participants(block, Participants::Compute, |lowering, body| {
-            lowering.strided_rounds(body, count, 128, rounds, |lowering, body, indices| {
+            lowering.strided_rounds(body, count, 128, rounds, None, |lowering, body, indices| {
                 let element = element_type(lowering.mlir_context, source.r#type.data_type())?;
                 let mut loaded = Vec::with_capacity(indices.len());
                 for &index in indices {
@@ -4326,7 +4355,7 @@ mod tests {
     use ryft_mlir::{BlockArgumentRef, Context, Operation, OperationRef, Region};
 
     #[cfg(feature = "xla")]
-    use ryft_xla::KernelCompilerBinding;
+    use ryft_xla::{KernelCompilerBinding, Session};
 
     use crate::kernels::gpu::authoring::{tmem_matmul, tmem_matmul_sum, tmem_scaled_matmul, with_tmem_accumulator};
     use crate::kernels::gpu::interpretation::tests::packed_sparse_slice;
@@ -5804,6 +5833,187 @@ mod tests {
             expected.extend(["pack", "pack", "pack", "barrier", "issue", "commit", "wait"]);
             assert_eq!(sequence, expected);
             assert_serializes(&module);
+        }
+    }
+
+    #[test]
+    fn test_lowering_tmem_mma_joint_products() {
+        let left = ArrayType::new_static(DataType::BF16, [128, 16]);
+        let right = ArrayType::new_static(DataType::BF16, [16, 32]);
+        let definition = series::definition(&left, &right, &left, &right).unwrap();
+        let kernel = definition.verify().unwrap();
+        let mlir_context = Context::new();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
+        let schedule = KernelSchedule::new();
+
+        // Five products share four packed tiles of 4 KiB or 1 KiB, one barrier and the address of the allocation.
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        assert_eq!(plan.shared_memory.bytes, 10_264);
+
+        // The issues of a pair have no commit, wait or barrier in between.
+        let module = Compiler.module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
+        let mut sequence = Vec::new();
+        for operation in operations(&module) {
+            match operation.name().as_str().unwrap() {
+                "vector.load" => sequence.push("pack"),
+                "gpu.barrier" if !sequence.is_empty() => sequence.push("barrier"),
+                "llvm.call_intrinsic" => sequence.push("issue"),
+                "nvvm.tcgen05.commit" => sequence.push("commit"),
+                "nvvm.mbarrier.try_wait.parity" => sequence.push("wait"),
+                "nvvm.tcgen05.ld" => break,
+                _ => (),
+            }
+        }
+
+        let pack = ["pack"; 3];
+        let pair = [&pack[..], &pack, &["barrier", "issue", "issue", "commit", "wait", "barrier"]].concat();
+        let last = [&pack[..], &["barrier", "issue", "commit", "wait"]].concat();
+        assert_eq!(sequence, [pair.as_slice(), &pair, &last].concat());
+
+        // The products of a pair read different tiles.
+        let issues = operations(&module)
+            .into_iter()
+            .filter(|operation| is_named(operation, "llvm.nvvm.tcgen05.mma"))
+            .collect::<Vec<_>>();
+        for operand in [1, 2] {
+            assert_ne!(issues[0].operand_value(operand).unwrap(), issues[1].operand_value(operand).unwrap());
+        }
+        assert_serializes(&module);
+
+        // The report marks the issue, the commit and the wait of the first product of each pair.
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        assert_eq!(report.effective_schedule().buffering_depth(), None);
+        let joint = report.settings().values().filter(|setting| {
+            matches!(setting, KernelSetting::Emulated { effective, .. } if effective == "joint with the next product")
+        });
+        assert_eq!(joint.count(), 6);
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_tmem_mma_joint_products_gpu() {
+        // Two pairs and an odd last product. Every element depends on all inputs of the product `a * b` or `c * d`.
+        let session = gpu_session();
+        for (depth, columns) in [(16, 32), (32, 64)] {
+            let matrix = |rows: usize, columns: usize, seed: usize| {
+                let values =
+                    (0..rows * columns).map(|index| (7 * (index / columns) + 5 * (index % columns) + seed) % 8);
+                values.collect::<Vec<_>>()
+            };
+
+            let inputs = [(128, depth, 0), (depth, columns, 1), (128, depth, 2), (depth, columns, 5)];
+            let values = inputs.map(|(rows, columns, seed)| matrix(rows, columns, seed));
+            let expected = (0..128 * columns).map(|index| {
+                let product = |left: &[usize], right: &[usize]| {
+                    let row = index / columns * depth;
+                    (0..depth).map(|k| left[row + k] * right[k * columns + index % columns]).sum::<usize>()
+                };
+                (3 * product(&values[0], &values[1]) + 2 * product(&values[2], &values[3])) as f32
+            });
+            let expected = Array::matrix(128, columns, expected.collect::<Vec<_>>()).unwrap();
+
+            let types = inputs.map(|(rows, columns, _)| ArrayType::new_static(DataType::BF16, [rows, columns]));
+            let definition = series::definition(&types[0], &types[1], &types[2], &types[3]).unwrap();
+            let inputs = [0, 1, 2, 3].map(|index| {
+                let (rows, columns, _) = inputs[index];
+                let values = values[index].iter().map(|&value| bf16::from_f32(value as f32)).collect::<Vec<_>>();
+                Array::matrix(rows, columns, values).unwrap()
+            });
+
+            let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+            let options = Options::default().with_launch(Launch::new(128).unwrap());
+            let plan = Plan::new(&definition.verify().unwrap(), &target, &options, &KernelSchedule::new()).unwrap();
+            assert_eq!(plan.matrix.joint_products.len(), 2);
+            let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                Compiler,
+                target,
+                options,
+                KernelSchedule::new(),
+                MosaicGpuCustomCallAdapter,
+                2,
+            )
+            .unwrap();
+            assert_eq!(run_gpu_kernel(&session, &definition, binding, &inputs), expected.storage_bytes());
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_tmem_mma_joint_products_rounding_gpu() {
+        /// Sums five products of two alternating pairs of inputs.
+        #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
+        fn series<T: ArrayElement>(
+            #[input(data_type = T, rank = 2)] a: &Array,
+            #[input(data_type = T, rank = 2)] b: &Array,
+            #[input(data_type = T, rank = 2)] c: &Array,
+            #[input(data_type = T, rank = 2)] d: &Array,
+            #[output(data_type = F32, shape = [a.shape()[0], b.shape()[1]])] output: &mut Array,
+        ) {
+            output.store(tmem_matmul_sum([&a, &c, &c, &a, &a], [&b, &d, &d, &b, &b]));
+        }
+
+        /// Compares joint products bit by bit with the same products issued separately.
+        fn check<T: ArrayElement + Into<f64>>(session: &Session, [depth, columns]: [usize; 2], convert: fn(f32) -> T) {
+            // Signed values of nine magnitudes, so that the partial sums do not fit into the accumulator exactly.
+            let inputs = [[128, depth], [depth, columns], [128, depth], [depth, columns]];
+            let values = [0, 1, 2, 3].map(|input| {
+                let [rows, columns] = inputs[input];
+                let values = (0..rows * columns).map(|index| {
+                    let value = ((7919 * index + 6101 * input) % 2003) as f32 / 1001.0 - 1.0;
+                    value * 2f32.powi((index % 9) as i32 - 4)
+                });
+                values.collect::<Vec<_>>()
+            });
+
+            let types = inputs.map(|shape| ArrayType::new_static(T::data_type(), shape));
+            let definition = series::definition::<T>(&types[0], &types[1], &types[2], &types[3]).unwrap();
+            let inputs = [0, 1, 2, 3].map(|input| {
+                let [rows, columns] = inputs[input];
+                Array::matrix(rows, columns, values[input].iter().copied().map(convert).collect()).unwrap()
+            });
+
+            // A requested buffering depth keeps the asynchronous copies, which need a wait after each product.
+            let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+            let options = Options::default().with_launch(Launch::new(128).unwrap());
+            let joint = KernelSchedule::new();
+            let separate = joint.with_buffering_depth(NonZeroUsize::new(2).unwrap());
+            let outputs = [(joint, 2), (separate, 0)].map(|(schedule, products)| {
+                let plan = Plan::new(&definition.verify().unwrap(), &target, &options, &schedule).unwrap();
+                assert_eq!(plan.matrix.joint_products.len(), products);
+                let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                    Compiler,
+                    target.clone(),
+                    options.clone(),
+                    schedule,
+                    MosaicGpuCustomCallAdapter,
+                    2,
+                )
+                .unwrap();
+                run_gpu_kernel(session, &definition, binding, &inputs)
+            });
+            assert_eq!(outputs[0], outputs[1]);
+
+            // The accumulator rounds, because the exact sums of the same inputs differ from its results.
+            let inputs = inputs.map(|input| input.elements::<T>().unwrap());
+            let exact = (0..128 * columns).map(|index| {
+                let product = |left: &[T], right: &[T]| {
+                    let row = index / columns * depth;
+                    let terms = (0..depth).map(|k| left[row + k].into() * right[k * columns + index % columns].into());
+                    terms.sum::<f64>()
+                };
+                (3.0 * product(&inputs[0], &inputs[1]) + 2.0 * product(&inputs[2], &inputs[3])) as f32
+            });
+            let exact = Array::matrix(128, columns, exact.collect::<Vec<_>>()).unwrap();
+            assert_ne!(outputs[0], exact.storage_bytes());
+        }
+
+        let session = gpu_session();
+        for shape in [[16, 32], [64, 64]] {
+            check(&session, shape, f16::from_f32);
+            check(&session, shape, bf16::from_f32);
         }
     }
 
@@ -8129,7 +8339,7 @@ mod tests {
                             let [major, contraction] = if is_left { [row, column] } else { [column, row] };
                             let atom = major / 8 * (depth / 16) + contraction / 16;
                             let sector = if major % 8 < 4 { 0 } else { 8 };
-                            let expected = 128 * atom + 16 * (major % 8) + (contraction % 16 ^ sector);
+                            let expected = 128 * atom + 16 * (major % 8) + ((contraction % 16) ^ sector);
                             assert_eq!(target + offset, expected);
                             packed[expected] += 1;
                         }
@@ -8327,6 +8537,83 @@ mod tests {
                 assert_eq!(
                     lowering.synchronization[0].simulate(),
                     Err(SynchronizationError::PendingAccess { thread: 0, instruction: read, value: snapshot }),
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_lowering_tmem_pack_before_completion() {
+        let mlir_context = Context::new();
+        let target = Target::new(10, 0).unwrap();
+        let [left, right] = [[128, 16], [16, 32]].map(|shape| ArrayType::new_static(DataType::BF16, shape));
+        let shared = [
+            (ArrayType::new_static(DataType::BF16, [2048]), 256),
+            (ArrayType::new_static(DataType::BF16, [512]), 256),
+            (ArrayType::scalar(DataType::U32), 16),
+            (ArrayType::scalar(DataType::U64), 16),
+        ];
+        module::build(
+            &mlir_context,
+            &target,
+            Launch::new(128).unwrap(),
+            "reuse",
+            &[(0, left.clone()), (1, right.clone())],
+            &SharedMemory::new(shared.into(), target.maximum_shared_memory_bytes()).unwrap(),
+            &[],
+            [1, 1, 1],
+            |block, globals, shared, _| {
+                let mut lowering = lowering(&mlir_context, block.argument(3)?.as_ref(), block.argument(9)?.as_ref());
+                let [left_value, right_value, sum, first, second] =
+                    [0, 1, 2, 3, 4].map(|index| ValueId::new(RegionId::new(0), AtomId::new(index)));
+                lowering.synchronization = vec![CtaSynchronization::new(
+                    NonZeroU32::new(128).unwrap(),
+                    HashMap::from([
+                        (left_value, left.clone()),
+                        (right_value, right.clone()),
+                        (sum, ArrayType::new_static(DataType::F32, [128, 32])),
+                    ]),
+                )?];
+                let [left, right] = [(left_value, globals[0], left.clone()), (right_value, globals[1], right.clone())]
+                    .map(|(owner, storage, r#type)| Buffer { owner, storage: Storage::Global(storage), r#type });
+                let left = Lowered::Reference(lowering.reference(block, left)?);
+                let right = lowering.reference(block, right)?;
+                let owner = InstructionId::new(RegionId::new(0), 0);
+                lowering.instruction_scratch.insert(owner, shared[..2].to_vec());
+
+                // Both products of a joint pair pack into the same buffers, so the second one overwrites the first.
+                let sum = lowering.tmem_allocate(block, sum, 32, shared[2])?;
+                for (token, is_joint) in [(first, true), (second, false)] {
+                    lowering.tmem_mma(
+                        block,
+                        &left,
+                        &right,
+                        &sum,
+                        token,
+                        shared[3],
+                        Transport::new(owner),
+                        (!is_joint).into(),
+                        None,
+                        None,
+                        is_joint,
+                    )?;
+                }
+
+                let packs = [first, second].into_iter().flat_map(|token| {
+                    [0, 1].map(|index| SynchronizationEvent::PackTensorInput { token, buffer: (owner, index) })
+                });
+                let events = lowering.synchronization[0].events();
+                let events = events.filter(|event| matches!(event, SynchronizationEvent::PackTensorInput { .. }));
+                assert_eq!(events.cloned().collect::<Vec<_>>(), packs.collect::<Vec<_>>());
+                assert_eq!(
+                    lowering.synchronization[0].simulate(),
+                    Err(SynchronizationError::TensorMemory {
+                        value: first,
+                        instruction: owner,
+                        reason: "packed input is overwritten before its product completes",
+                    }),
                 );
                 Ok(())
             },

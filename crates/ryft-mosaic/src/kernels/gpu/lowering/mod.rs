@@ -255,7 +255,7 @@ use crate::kernels::gpu::lowering::placement::{Placement, ProductOutput, Product
 use crate::kernels::gpu::lowering::products::{ProductPipeline, ProductRing};
 use crate::kernels::gpu::lowering::streams::{ProductStream, Stream};
 use crate::kernels::gpu::lowering::tiles::TileLayout;
-use crate::kernels::gpu::lowering::tmem::{Accumulate, RowOperation, Tmem, TmemToken, Transport};
+use crate::kernels::gpu::lowering::tmem::{Accumulate, ProductInput, RowOperation, Tmem, TmemToken, Transport};
 use crate::kernels::gpu::operations::{AtomicOperation, GpuExtension, GpuOperation};
 use crate::kernels::gpu::scheduling::explicit::{OrdinaryChoices, RowRole, ordered};
 use crate::kernels::gpu::synchronization::{
@@ -784,6 +784,15 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
         None => buffer_layout,
     };
 
+    let blocks = plan.launch_blocks(schedule)?;
+
+    #[cfg(feature = "xla")]
+    let blocks = options
+        .peers
+        .as_ref()
+        .and_then(|peers| plan.transfer_blocks(peers, target, schedule))
+        .map_or(blocks, |(blocks, _)| blocks);
+
     let (owners, sources): (Vec<_>, Vec<_>) =
         plan.tensor_maps(kernel).map(|(owner, buffer, window)| ((owner, window), (buffer, window))).unzip();
 
@@ -795,7 +804,7 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
         &buffer_layout,
         &plan.shared_memory,
         &sources,
-        [plan.launch_blocks(schedule)?, 1, 1],
+        [blocks, 1, 1],
         |block, globals, shared, descriptors| {
             if parallel_count == 0 {
                 return Ok(());
@@ -893,6 +902,7 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                         })
                         .collect()
                 },
+                packed_product: None,
                 copy_depth: plan.copy_depth(schedule).get(),
                 copy_groups: Vec::new(),
                 pipeline_barriers: plan.pipeline_barriers.map(|index| shared[index]),
@@ -908,7 +918,7 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 // Ordering global memory can cost a microsecond per barrier, so only do it if the programs need it or
                 // if the toolchain cannot restrict the fence to shared memory. Dual products always need it, and peers
                 // reject clusters.
-                cluster_order: if plan.exchanges_global_memory(kernel) || !target.supports_shared_fences() {
+                cluster_order: if plan.exchanges_global_memory(kernel) || !target.supports_one_sided_fences() {
                     ClusterOrder::Global
                 } else {
                     ClusterOrder::Shared
@@ -918,6 +928,8 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 last_barrier: None,
                 last_allocation: None,
                 stream: None,
+                #[cfg(feature = "xla")]
+                one_sided_fences: target.supports_one_sided_fences(),
                 #[cfg(feature = "xla")]
                 peers: None,
                 storage: plan
@@ -994,9 +1006,11 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
             let run = |lowering: &mut Lowering<'c, 't>, block: &mut DetachedBlock<'c, 't>, first| {
                 #[cfg(feature = "xla")]
                 if let Some(peers) = &options.peers {
-                    return peers.emit(lowering, block, &plan, globals, input_count, |lowering, body, globals| {
+                    let program = |lowering: &mut Lowering<'c, 't>, body: &mut _, globals: &[_], first| {
                         lowering.program(body, kernel, &plan, globals, first)
-                    });
+                    };
+
+                    return peers.emit(lowering, block, &plan, globals, input_count, (first, blocks), program);
                 }
 
                 if workers == parallel_count {
@@ -1251,6 +1265,10 @@ struct MatrixPlan {
     /// Shared snapshots of the next two matrix inputs that are copied while the preceding product runs, between its
     /// commit and its wait. [`Lowering::instruction`] lowers their reads to `cp.async` copies.
     prefetches: HashSet<ValueId>,
+
+    /// Tokens of explicit products that the next product issues together with its own. The first product of such a
+    /// joint pair only packs its inputs. Its commit and wait emit nothing because those of the second one cover it.
+    joint_products: HashSet<ValueId>,
 
     /// Scale snapshots that both blocks of a pair receive from one transfer. Each read borrows the completion
     /// barrier of its unique consumer until both blocks have waited for their copy.
@@ -1691,6 +1709,10 @@ struct Lowering<'c, 't> {
     /// Shared buffers for packed inputs, keyed by the instruction that owns them in [`Plan::instruction_scratch`].
     instruction_scratch: HashMap<InstructionId, Vec<KernelValue<'c, 't>>>,
 
+    /// First product of a [joint pair](MatrixPlan::joint_products) after its packing, until the second one issues both.
+    /// It consists of both native inputs and the choice whether to accumulate.
+    packed_product: Option<(ProductInput<'c, 't>, KernelValue<'c, 't>, Accumulate<'c, 't>)>,
+
     /// Tensor memory allocations that portable matrix products reuse across all grid iterations.
     products: Products<'c, 't>,
 
@@ -1743,6 +1765,10 @@ struct Lowering<'c, 't> {
     /// In the program of a role, [`Self::synchronization`] receives no events, because it describes a single sequence
     /// of events for the whole block. The stream records and checks the communication of its roles instead.
     stream: Option<Stream<'c, 't>>,
+
+    /// Whether a [system fence](Lowering::fence_system) of a peer protocol only releases or only acquires.
+    #[cfg(feature = "xla")]
+    one_sided_fences: bool,
 
     /// Steps of the peer protocol that remain to be emitted, or `None` for a kernel on a single device.
     #[cfg(feature = "xla")]
@@ -2099,25 +2125,37 @@ impl<'c, 't> Lowering<'c, 't> {
             });
         }
 
-        self.strided_rounds(block, count, threads, ROUNDS, emit)
+        self.strided_rounds(block, count, threads, ROUNDS, None, emit)
     }
 
     /// Emits a loop like [`Self::strided`] in which each iteration covers `rounds` rounds of `threads` threads.
     ///
     /// The calling thread `t` passes the elements `t`, `t + threads` and so on of one group to `emit`, which can load
     /// all of them before it stores the first one. If `rounds` is more than one, `count` must be a multiple of
-    /// `rounds * threads`.
+    /// `rounds * threads`. With `share`, the calling block visits only the groups that belong to its index among
+    /// several blocks.
     fn strided_rounds(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         count: usize,
         threads: usize,
         rounds: usize,
+        share: Option<(KernelValue<'c, 't>, usize)>,
         emit: impl FnOnce(&mut Self, &mut DetachedBlock<'c, 't>, &[KernelValue<'c, 't>]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let stride = self.index(block, threads * rounds)?;
+        let group = rounds * threads;
+        let (first, blocks) = match share {
+            Some((index, blocks)) => {
+                let size = self.index(block, group)?;
+                let start = append(block, arith::muli(index, size, self.location)?)?;
+                (append(block, arith::addi(start, self.thread, self.location)?)?, blocks)
+            }
+            None => (self.thread, 1),
+        };
 
-        self.strided(block, self.thread, count, stride, |lowering, body, first| {
+        let stride = self.index(block, group * blocks)?;
+
+        self.strided(block, first, count, stride, |lowering, body, first| {
             let mut indices = vec![first; rounds];
             for (round, index) in indices.iter_mut().enumerate().skip(1) {
                 let offset = lowering.index(body, round * threads)?;
@@ -3962,7 +4000,14 @@ impl<'c, 't> Lowering<'c, 't> {
                             accumulate,
                             scales.as_ref().map(|(scales, shape)| (scales, *shape)),
                             metadata,
+                            plan.matrix.joint_products.contains(&output_ids[0]),
                         )?)]
+                    }
+                    TmemOperation::Commit | TmemOperation::Wait
+                        if plan.matrix.joint_products.contains(&ValueId::new(region.id(), instruction.inputs()[0])) =>
+                    {
+                        // The second product of the joint pair commits and waits for both.
+                        Vec::new()
                     }
                     TmemOperation::Commit => {
                         let Lowered::TmemToken(token) = &inputs[0] else { unreachable!() };
@@ -4403,7 +4448,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let first = self.synchronization[0].record_count();
                 self.issue_pipeline(&mut body, pipeline, &carries, current, end, ahead)?;
                 issue = first..self.synchronization[0].record_count();
-                self.wait_pipeline(&mut body, pipeline, Some((start, current)))?;
+                self.wait_pipeline(&mut body, pipeline, start, current)?;
                 self.pipeline_inputs(&mut body, pipeline, &plan.matrix, current)?;
             }
 
@@ -4424,14 +4469,28 @@ impl<'c, 't> Lowering<'c, 't> {
             carries[position] = index(&mut body, counter)?;
             let final_index = index(block, upper)?;
 
-            // No additional barrier is necessary at the end of the body. Each materialized result and carry update ends
+            // The end of the body usually needs no additional barrier. Each materialized result and carry update ends
             // with a block barrier. Deferred views cannot escape the body, and a native product must wait before the
-            // backedge. These barriers also ensure that all threads have finished reading a tile before the next
-            // iteration can reuse its slot.
+            // backedge. These barriers also ensure that all threads have finished reading a tile and waiting for it
+            // before the next iteration can reuse its slot and transaction barrier.
             let updates =
                 plan.deferred_store.is_some_and(|id| id.region() == region.id() && id.index() < instruction_index);
             let pending = updates.then(|| self.begin_updates(&mut body, &mut carries, counter, lower)).transpose()?;
             self.loop_body(&mut body, plan, source_body, &carries, induction)?;
+            if pipeline.is_some_and(Pipeline::refills_slots) {
+                // A body that does not read its tile can lack such a barrier. The waits for the tile must also end
+                // before the next refill in this case. A barrier in a nested loop does not count because the loop can
+                // run zero times.
+                let mut joined = false;
+                for operation in body.operations()? {
+                    joined |= operation?.name().as_str() == Ok("gpu.barrier");
+                }
+
+                if !joined {
+                    self.block_barrier(&mut body)?;
+                }
+            }
+
             self.local_pipeline = false;
             if let Some(pending) = pending {
                 self.end_updates(block, lower, upper, pending)?;
@@ -4440,10 +4499,7 @@ impl<'c, 't> Lowering<'c, 't> {
             block.append_operation(scf::r#for(lower, upper, step, &[], false, body.try_into()?, self.location)?)?;
 
             if let Some(pipeline) = pipeline {
-                if pipeline.joins_before_refill() {
-                    self.record_refill(pipeline, issue)?;
-                }
-                self.wait_pipeline(block, pipeline, None)?;
+                self.end_pipeline(block, pipeline, issue)?;
             }
 
             // The scalars in registers only serve the body. Later consumers read the original carries.
@@ -4958,6 +5014,7 @@ mod tests {
             storage: HashMap::new(),
             tma_descriptors: HashMap::new(),
             instruction_scratch: HashMap::new(),
+            packed_product: None,
             copy_depth: 1,
             copy_groups: Vec::new(),
             pipeline_barriers: None,
@@ -4982,6 +5039,8 @@ mod tests {
             last_barrier: None,
             last_allocation: None,
             stream: None,
+            #[cfg(feature = "xla")]
+            one_sided_fences: true,
             #[cfg(feature = "xla")]
             peers: None,
         }

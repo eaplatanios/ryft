@@ -171,10 +171,12 @@ Each entry names the JAX tool, the Ryft function or type that does its job, what
   numbers and retention. A load takes the parameter types of the structure to restore. See
   [Checkpointing](../training/checkpointing.md).
 - Pallas has a partial equivalent in the [`#[kernel]`](../api/ryft/attr.kernel.html) macro, which describes one block of
-  an array and maps it over a grid. The kernel compiles with cuTile, Triton or Mosaic GPU, and a host interpreter checks
-  it without a GPU. See [The Kernel Language](../kernels/kernel-language.md).
-- `jax.ffi` has a partial equivalent in a custom call, a StableHLO operation that calls a native handler. See [Custom
-  Calls and Native Code](../extending/custom-calls-and-native-code.md).
+  an array and maps it over a grid. The kernel compiles with cuTile, Triton or Mosaic GPU, and a host
+  interpreter checks it without a GPU. See [The Kernel Language](../kernels/kernel-language.md). Ryft can also
+  [derive the gradient of many kernels](../kernels/using-kernels-in-programs.md#differentiating-a-kernel)
+  from their bodies.
+- `jax.ffi` has a partial equivalent in a custom call, a StableHLO operation that calls a native handler.
+  See [Custom Calls and Native Code](../extending/custom-calls-and-native-code.md).
 
 ## Differences That Surprise a JAX User
 

@@ -6,7 +6,7 @@
 //! of the element type. Floating-point reductions keep their original order.
 
 use ryft_core::{ArrayAddressing, DataType, ReductionKind};
-use ryft_kernels::{PeerAccess, PeerReduction, PeerTransfer};
+use ryft_kernels::{PeerAccess, PeerBuffer, PeerReduction, PeerTransfer};
 use ryft_mlir::dialects::arith::{FloatingPointComparisonPredicate, IntegerComparisonPredicate};
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::{arith, gpu, llvm, math, memref, nvvm};
@@ -18,15 +18,17 @@ use crate::kernels::gpu::lowering::peers::{ACQUIRE_RELEASE, HEADER_WORDS, PeerMe
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, append};
 
 impl PeerPlan {
-    /// Returns the ordinary output slots whose allocations need a symmetric mapping, in result order.
-    pub(super) fn multimem_outputs(&self) -> Vec<usize> {
+    /// Returns the ordinary output slots that transfers access through multicast addresses, in result order. With
+    /// `shared`, several blocks share the leading transfers, which then use ordinary addresses and do not count.
+    pub(super) fn multimem_outputs(&self, shared: bool) -> Vec<usize> {
         let mut outputs = Vec::new();
         for program in self.programs.iter() {
-            for step in program.phases.iter().flatten() {
+            for step in program.phases.iter().flatten().skip(if shared { program.leading } else { 0 }) {
                 if let Step::Transfer(transfer) = step
                     && let Some(access) = multimem_access(transfer, self.ranks())
+                    && let PeerBuffer::Output(slot) = access.buffer()
                 {
-                    outputs.push(access.slot());
+                    outputs.push(slot);
                 }
             }
         }
@@ -39,7 +41,7 @@ impl PeerPlan {
 
 /// Selects the side of a transfer that addresses the entire clique. A partial overlap needs the strip order of
 /// [`PeerMemory::transfer`] and ordinary accesses. In-place updates of exactly the same elements need no such order.
-fn multimem_access(transfer: &PeerTransfer, ranks: usize) -> Option<&PeerAccess> {
+pub(super) fn multimem_access(transfer: &PeerTransfer, ranks: usize) -> Option<&PeerAccess> {
     let source = transfer.source();
     let destination = transfer.destination();
     if ranks < 2 || source.overlaps(destination) && source.bytes() != destination.bytes() {
@@ -48,7 +50,8 @@ fn multimem_access(transfer: &PeerTransfer, ranks: usize) -> Option<&PeerAccess>
 
     let integer = matches!(source.data_type(), DataType::I32 | DataType::U32 | DataType::I64 | DataType::U64);
     let access = match transfer.reduction() {
-        Some(_) if integer => source,
+        // XLA maps only outputs symmetrically.
+        Some(_) if integer && matches!(source.buffer(), PeerBuffer::Output(_)) => source,
         None if integer || matches!(source.data_type(), DataType::F32 | DataType::F64) || copies_words(transfer) => {
             destination
         }
@@ -69,6 +72,19 @@ fn copies_words(transfer: &PeerTransfer) -> bool {
         && source.bytes().start.is_multiple_of(16)
         && destination.bytes().start.is_multiple_of(16)
         && source.bytes().len().is_multiple_of(16)
+}
+
+/// Divides a transfer without overlap into groups that `threads` threads copy in one iteration. Returns the number of
+/// elements that each thread copies at once and the number of groups.
+///
+/// Each group of reads costs one round trip to a peer, so a short copy uses the largest group that fits. The last group
+/// can be shorter if its threads copy one element each.
+pub(super) fn groups(transfer: &PeerTransfer, threads: usize) -> (usize, usize) {
+    let source = transfer.source();
+    let width = ArrayAddressing::element_byte_width_for_data_type(source.data_type());
+    let count = source.bytes().len() / if copies_words(transfer) { 16 } else { width };
+    let rounds = if count.is_multiple_of(threads) { 1 << (count / threads).trailing_zeros().min(3) } else { 1 };
+    (rounds, count.div_ceil(rounds * threads))
 }
 
 impl<'c, 't> PeerMemory<'c, 't> {
@@ -119,10 +135,18 @@ impl<'c, 't> PeerMemory<'c, 't> {
         }
     }
 
+    /// Returns the row of a buffer in the address table, which starts with the inputs and the counters.
+    fn slot(&self, access: &PeerAccess) -> usize {
+        match access.buffer() {
+            PeerBuffer::Input(_) => self.parameters[access.parameter()],
+            PeerBuffer::Output(index) => self.counters + 1 + index,
+        }
+    }
+
     /// Checks whether a transfer reads or writes all ranks through the multicast address of a symmetric buffer.
     pub(super) fn multicasts(&self, transfer: &PeerTransfer) -> bool {
         multimem_access(transfer, self.ranks)
-            .is_some_and(|access| self.offsets.iter().any(|&(slot, _)| slot == self.counters + 1 + access.slot()))
+            .is_some_and(|access| self.offsets.iter().any(|&(slot, _)| slot == self.slot(access)))
     }
 
     /// Checks whether two transfers access the same bytes through a multicast address in one and an ordinary address in
@@ -139,7 +163,10 @@ impl<'c, 't> PeerMemory<'c, 't> {
         })
     }
 
-    /// Emits the transfer on the issuing rank. All threads enter and join before the next step.
+    /// Emits the transfer on the issuing rank. All threads enter, and the caller joins them before the next step. With
+    /// `share`, the calling block copies only the groups that belong to its index among several blocks and uses
+    /// ordinary addresses. With many blocks on four or eight B200, one store per device takes less time than a
+    /// multicast, and it needs no alias fence.
     ///
     /// For disjoint windows each thread reads a group of independent elements before writing any of them.
     /// Exact in-place updates also let threads advance independently, one element at a time. With a partial overlap,
@@ -161,13 +188,13 @@ impl<'c, 't> PeerMemory<'c, 't> {
         lowering: &mut Lowering<'c, 't>,
         block: &mut DetachedBlock<'c, 't>,
         transfer: &PeerTransfer,
-        input_count: usize,
+        share: Option<(KernelValue<'c, 't>, usize)>,
     ) -> Result<(), Error> {
         let location = lowering.location;
         let source = transfer.source();
         let destination = transfer.destination();
         let data_type = source.data_type();
-        let multimem = self.multicasts(transfer);
+        let multimem = share.is_none() && self.multicasts(transfer);
         let reduce = multimem && transfer.reduction().is_some();
         let broadcast = multimem && transfer.reduction().is_none();
         let wide = copies_words(transfer);
@@ -180,10 +207,10 @@ impl<'c, 't> PeerMemory<'c, 't> {
         let alignment = Some(bytes as i64);
         let count = source.bytes().len() / bytes;
 
-        // The metadata table starts with all inputs. Each access numbers only the outputs and identifies
-        // the owners of the physical storage, regardless of which ranks wrote it during the kernel body.
+        // Each access identifies the owners of the physical storage, regardless of which ranks wrote it during the
+        // kernel body.
         let mut addresses = |access: &PeerAccess, multicast: bool| {
-            let slot = input_count + access.slot();
+            let slot = self.slot(access);
             let offset = lowering.integer(block, 64, access.bytes().start as u64)?;
             if multicast {
                 // One address per buffer follows all the rows of unicast addresses.
@@ -295,10 +322,9 @@ impl<'c, 't> PeerMemory<'c, 't> {
         };
 
         if !source.overlaps(destination) {
-            // Each group of reads costs one round trip to a peer, so a short copy uses the largest group that fits.
             let threads = lowering.synchronization[0].participants().get() as usize;
-            let rounds = if count.is_multiple_of(threads) { 1 << (count / threads).trailing_zeros().min(3) } else { 1 };
-            lowering.strided_rounds(block, count, threads, rounds, |lowering, body, indices| {
+            let (rounds, _) = groups(transfer, threads);
+            lowering.strided_rounds(block, count, threads, rounds, share, |lowering, body, indices| {
                 emit(lowering, body, indices, None)
             })?;
         } else {
@@ -324,8 +350,6 @@ impl<'c, 't> PeerMemory<'c, 't> {
             })?;
         }
 
-        block.append_operation(gpu::barrier(None, location)?)?;
-
         Ok(())
     }
 }
@@ -338,9 +362,17 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Acquires and releases at the scope of the entire system, which is the default of the LLVM dialect.
-    pub(super) fn fence_system(&self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
-        let ordering = self.atomic_attribute(ACQUIRE_RELEASE);
+    /// Emits a fence at the scope of the entire system, which is the default of the LLVM dialect.
+    ///
+    /// The `ordering` is [`RELEASE`](super::RELEASE) before the relaxed stores of a signal and
+    /// [`ACQUIRE`](super::ACQUIRE) after the relaxed loads of a wait, which are a
+    /// [release pattern and an acquire pattern][patterns]. A fence that does both would also make a wait last until the
+    /// earlier stores of the thread have completed, which can take two microseconds. Toolchains before PTX 8.6 only
+    /// have this fence.
+    ///
+    /// [patterns]: https://docs.nvidia.com/cuda/parallel-thread-execution/#release-acquire-patterns
+    pub(super) fn fence_system(&self, block: &mut DetachedBlock<'c, 't>, ordering: i64) -> Result<(), Error> {
+        let ordering = self.atomic_attribute(if self.one_sided_fences { ordering } else { ACQUIRE_RELEASE });
         block.append_operation(llvm::fence(ordering.as_ref(), None, self.location)?)?;
         Ok(())
     }
@@ -498,24 +530,37 @@ impl<'c, 't> Lowering<'c, 't> {
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use ryft_kernels::{KernelSchedule, PeerSignal, PeerStep, PeerWindow};
+    use ryft_core::{Add, ArrayType, ReferenceRead, ReferenceWrite};
+    use ryft_kernels::{
+        Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSchedule,
+        PeerBinding, PeerKernel, PeerSignal, PeerStep, PeerWindow,
+    };
     use ryft_mlir::{Context, Module, Operation, OperationRef, Value};
 
     use crate::kernels::gpu::lowering::peers::tests::{mesh, pair};
     use crate::kernels::gpu::lowering::tests::{assert_serializes, evaluate, integer_constant, producer};
     use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Compiler, Launch, Options, Target};
+    use crate::kernels::gpu::{Compiler, GpuOperation, Launch, Options, Target};
 
     use super::*;
 
-    /// Rank zero issues the transfers after both ranks initialize their outputs. Rank one observes their completion.
+    /// Lowers the transfers for a kernel that copies its input of 8192 elements to the other device.
     fn transfer_module<'c, 't>(
         context: &'c Context<'t>,
         data_type: DataType,
         steps: &[PeerStep<'_>],
         multimem: bool,
     ) -> Module<'c, 't> {
-        let kernel = pair(data_type, 8192);
+        kernel_module(context, &pair(data_type, 8192), steps, multimem)
+    }
+
+    /// Rank zero issues the transfers after both ranks initialize their outputs. Rank one observes their completion.
+    fn kernel_module<'c, 't>(
+        context: &'c Context<'t>,
+        kernel: &PeerKernel<GpuOperation>,
+        steps: &[PeerStep<'_>],
+        multimem: bool,
+    ) -> Module<'c, 't> {
         let mesh = mesh(2);
         let publish = PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]);
         let ready = PeerStep::Wait { semaphore: 0, count: 2 };
@@ -557,6 +602,41 @@ mod tests {
         assert_eq!(load.parent_block().unwrap(), store.parent_block().unwrap());
         assert_eq!(store.parent_operation().unwrap().unwrap().name().as_str(), Ok("scf.for"));
         assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_peer_memory_transfer_input_source() {
+        // The second kernel also reads the first input of its peer, which has its own row in the address table.
+        let array = ArrayType::new_static(DataType::U32, [2048]);
+        let input = KernelParameter::whole_array(array, KernelParameterAccess::ReadOnly).unwrap();
+        let output = input.clone().with_access(KernelParameterAccess::WriteOnly);
+        let parameters = vec![input.clone(), input.clone(), input, output];
+        let operation = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let definition = KernelDefinition::trace(operation, |(references, _)| {
+            references[3].write(&references[0].read()?.add(&references[1].read()?)?.add(&references[2].read()?)?)
+        });
+
+        let peers = vec![PeerBinding::Input { parameter: 1, source: 0 }];
+        let peer_input = PeerKernel::new(definition.unwrap(), peers).unwrap();
+        let pair = pair(DataType::U32, 8192);
+
+        // The address table starts with the inputs. The counters and the outputs follow.
+        let context = Context::new();
+        for (kernel, parameter, output, row) in
+            [(&pair, 0, 1, 0), (&pair, 1, 1, 2), (&peer_input, 0, 3, 0), (&peer_input, 2, 3, 2)]
+        {
+            let (source, destination) = (PeerWindow::new(parameter, 0), PeerWindow::new(output, 1024));
+            let step = PeerStep::Load { rank: 1, source, destination, elements: 4 };
+            let module = kernel_module(&context, kernel, &[step], false);
+            let [store] = stores(&module);
+            let mut address = producer(producer(store.operand_value(0).unwrap()).operand_value(0).unwrap());
+            while address.name().as_str() != Ok("memref.load") {
+                address = producer(address.operand_value(0).unwrap());
+            }
+            let index = integer_constant(address.operand_value(1).unwrap());
+            assert_eq!(index, (HEADER_WORDS + 2 * row + 1) as i64);
+            assert_serializes(&module);
+        }
     }
 
     #[test]

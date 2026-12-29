@@ -109,8 +109,9 @@ mkdir "$out/pallas" "$out/ryft"
 ```
 
 Check both logs for successful compilation and validation, including one passing Rust test. Match `products` and
-`samples_sha256` before pairing Ryft's `tmem` with `serial`, `shared` with `pipeline` and `specialized` with `warp`. The
-last two pairs apply only to two products.
+`samples_sha256` before pairing Ryft's `tmem` with `serial`, both `default` and `shared` with `pipeline`, and
+`specialized` with `warp`. The last three pairs apply only to two products. The `shared` schedule requests the two
+buffers of the Pallas pipeline, while `default` shows the choice of the compiler without a request.
 
 Several modules can share an entry name. Use the [Ryft](../USAGE.md#compare-tensor-memory-with-xla) and
 [Pallas](#add-gpu-timings) profiling instructions to trace the launch sequence for each variant. Record the module,

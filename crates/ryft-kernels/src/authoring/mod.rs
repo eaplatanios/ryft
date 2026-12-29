@@ -702,25 +702,7 @@ impl KernelCallOperation {
             .into_iter()
             .enumerate()
             .map(|(parameter, (r#type, access, window))| {
-                // Validate both block window forms before lowering expressions. Zipping indices with block extents
-                // would otherwise silently discard extra indices or leave axes without a start.
-                if let ParameterWindow::BlockIndices { block_shape, indices: expressions, .. }
-                | ParameterWindow::ElementStarts { block_shape, starts: expressions, .. } = &window
-                {
-                    let block_rank = block_shape.len();
-                    let array_rank = r#type.rank();
-                    if block_rank != array_rank {
-                        return Err(BlockMappingError::RankMismatch { block_rank, array_rank }.into());
-                    }
-                    BlockMapping::validate_block_shape(block_shape, expressions.len())?;
-                }
-
-                let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-                let inputs =
-                    input_types.iter().map(|r#type| builder.add_input(r#type.clone().into())).collect::<Vec<_>>();
-
-                let (coordinates, prefetches) = inputs.split_at(grid_rank);
-                let (block_shape, boundary, starts) = match window {
+                let (block_shape, boundary, expressions, are_block_indices) = match window {
                     ParameterWindow::WholeArray => {
                         let dimensions = r#type.static_dimensions().ok_or_else(|| {
                             TypeError::invalid(format!(
@@ -732,55 +714,66 @@ impl KernelCallOperation {
                         return KernelParameter::new(r#type, access, mapping);
                     }
                     ParameterWindow::BlockIndices { block_shape, boundary, indices } => {
-                        let starts = indices
-                            .iter()
-                            .zip(&block_shape)
-                            .map(|(index, &block)| {
-                                if let MappingExpression::Constant(index) = index {
-                                    let start = index
-                                        .checked_mul(block)
-                                        .filter(|&start| start <= MAX_DIMENSION_EXTENT)
-                                        .ok_or_else(|| {
-                                            TypeError::invalid(format!(
-                                                "kernel parameter {parameter} block index {index} times block extent \
-                                                 {block} overflows",
-                                            ))
-                                        })?;
-
-                                    // A zero extent can hide an index that cannot itself be represented as a dimension.
-                                    if block == 0 {
-                                        DimensionValue::constant(*index).map_err(ProgramError::from)?;
-                                    }
-                                    let start = DimensionValue::constant(start).map_err(ProgramError::from)?;
-
-                                    return Ok(builder.add_constant(ArrayIrValue::Dimension(start)));
-                                }
-
-                                let index = index.lower(&mut builder, coordinates, prefetches)?;
-                                let scale = DimensionValue::constant(block).map_err(ProgramError::from)?;
-                                let index_type = builder.atoms()[index.index()].r#type();
-                                let operation =
-                                    DimensionMulOperation::new(index_type.as_dimension_type()?, &scale.r#type())
-                                        .map_err(ProgramError::from)?;
-                                let scale = builder.add_constant(ArrayIrValue::Dimension(scale));
-
-                                Ok(builder.add_instruction(operation, vec![], vec![index, scale], None)?[0])
-                            })
-                            .collect::<Result<Vec<_>, KernelError>>()?;
-
-                        (block_shape, boundary, starts)
+                        (block_shape, boundary, indices, true)
                     }
                     ParameterWindow::ElementStarts { block_shape, boundary, starts } => {
-                        let starts = starts
-                            .iter()
-                            .map(|start| start.lower(&mut builder, coordinates, prefetches))
-                            .collect::<Result<Vec<_>, KernelError>>()?;
-                        (block_shape, boundary, starts)
+                        (block_shape, boundary, starts, false)
                     }
                 };
 
-                let rank = starts.len();
-                let program = builder.build(starts, vec![Placeholder; inputs.len()], vec![Placeholder; rank])?;
+                // Validate both block window forms before lowering expressions. Zipping indices with block extents
+                // would otherwise silently discard extra indices or leave axes without a start.
+                let block_rank = block_shape.len();
+                let array_rank = r#type.rank();
+                if block_rank != array_rank {
+                    return Err(BlockMappingError::RankMismatch { block_rank, array_rank }.into());
+                }
+                BlockMapping::validate_block_shape(&block_shape, expressions.len())?;
+
+                let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+                let inputs =
+                    input_types.iter().map(|r#type| builder.add_input(r#type.clone().into())).collect::<Vec<_>>();
+                let (coordinates, prefetches) = inputs.split_at(grid_rank);
+                let starts = expressions
+                    .iter()
+                    .zip(&block_shape)
+                    .map(|(expression, &block)| {
+                        if !are_block_indices {
+                            return expression.lower(&mut builder, coordinates, prefetches);
+                        }
+
+                        if let MappingExpression::Constant(index) = expression {
+                            let start = index
+                                .checked_mul(block)
+                                .filter(|&start| start <= MAX_DIMENSION_EXTENT)
+                                .ok_or_else(|| {
+                                    TypeError::invalid(format!(
+                                        "kernel parameter {parameter} block index {index} times block extent \
+                                         {block} overflows",
+                                    ))
+                                })?;
+
+                            // A zero extent can hide an index that cannot itself be represented as a dimension.
+                            if block == 0 {
+                                DimensionValue::constant(*index).map_err(ProgramError::from)?;
+                            }
+                            let start = DimensionValue::constant(start).map_err(ProgramError::from)?;
+
+                            return Ok(builder.add_constant(ArrayIrValue::Dimension(start)));
+                        }
+
+                        let index = expression.lower(&mut builder, coordinates, prefetches)?;
+                        let scale = DimensionValue::constant(block).map_err(ProgramError::from)?;
+                        let index_type = builder.atoms()[index.index()].r#type();
+                        let operation = DimensionMulOperation::new(index_type.as_dimension_type()?, &scale.r#type())
+                            .map_err(ProgramError::from)?;
+                        let scale = builder.add_constant(ArrayIrValue::Dimension(scale));
+
+                        Ok(builder.add_instruction(operation, vec![], vec![index, scale], None)?[0])
+                    })
+                    .collect::<Result<Vec<_>, KernelError>>()?;
+
+                let program = builder.build(starts, vec![Placeholder; inputs.len()], vec![Placeholder; block_rank])?;
                 KernelParameter::new(r#type, access, BlockMapping::new(program, block_shape, boundary)?)
             })
             .collect::<Result<Vec<_>, KernelError>>()?;

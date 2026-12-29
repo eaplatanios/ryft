@@ -261,7 +261,8 @@ impl KernelSchedule {
     }
 
     /// Requests at most `workers` physical workers per launch. A compiler can ignore this hint or statically distribute
-    /// independent logical programs across the workers. Each program runs once with its original grid coordinates. The
+    /// independent logical programs across the workers. Each program runs once with its original grid coordinates. A
+    /// compiler can also apply the limit to workers that share the transfers of a single program between devices. The
     /// request does not guarantee simultaneous residency or provide synchronization between workers.
     ///
     /// Check [`KernelCompilerReport::require_applied`] with `"persistent_workers"` to require the requested bound. For

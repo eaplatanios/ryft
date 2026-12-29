@@ -628,8 +628,8 @@ pub use operations::{
 };
 pub use pages::{KernelPageAccess, KernelPageError, KernelPagePool, KernelPageSubmission, KernelPageUpdate};
 pub use peers::{
-    PeerAccess, PeerBinding, PeerKernel, PeerProtocol, PeerReduction, PeerSignal, PeerStaging, PeerStep, PeerTransfer,
-    PeerWindow,
+    PeerAccess, PeerBinding, PeerBuffer, PeerKernel, PeerProtocol, PeerReduction, PeerSignal, PeerStaging, PeerStep,
+    PeerTransfer, PeerWindow,
 };
 pub use pipeline::{KernelDispatch, KernelDispatcher, KernelPacket, KernelPending, KernelPipeline};
 pub use readback::{KernelReadback, KernelReadbackBuffer, KernelReadbackBuffers};

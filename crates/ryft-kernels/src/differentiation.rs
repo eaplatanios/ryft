@@ -84,8 +84,8 @@
 //!   - **Loops and Conditions:** Some loads work in a loop or a condition only if none of its computations depend on a
 //!     differentiated input and it does not access an output. These are tile loads, window masks and those masked loads
 //!     that replace elements outside of the array with a value other than zero. Move them out of the loop or the
-//!     condition otherwise, or unroll the loop with `#[unroll]`. A transpose supports a loop only if its state does not
-//!     depend on a differentiated input. Use a `for` loop with a fixed number of iterations and `#[unroll]` otherwise.
+//!     condition otherwise, or unroll the loop with `#[unroll]`. If a cotangent must pass through the loop state,
+//!     use a `for` loop with a fixed number of iterations and `#[unroll]`.
 //!   - **Lookups in a Differentiated Input:** A transpose does not support a loop around a load whose index comes from
 //!     another array (e.g., `table.dynamic_index(0, row)`), so unroll the loop with `#[unroll]`. It supports such a
 //!     load in a condition, but its kernel then updates an array at a dynamic position, which no GPU compiler accepts.
@@ -373,9 +373,8 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
         let call = self.definition().operation();
         let (inputs, outputs) = parameter_positions(call);
         validate_selection("input", input_indices, inputs.len())?;
-        let selected = differentiable_positions(input_indices, call, &inputs)?;
-        let output_positions = (0..outputs.len()).collect::<Vec<_>>();
-        let output_positions = differentiable_positions(&output_positions, call, &outputs)?;
+        let selected = differentiable_positions(input_indices.iter().copied(), call, &inputs)?;
+        let output_positions = differentiable_positions(0..outputs.len(), call, &outputs)?;
 
         // The new kernel takes all primal inputs and the tangents of the selected inputs. A tangent has the windows of
         // its primal.
@@ -434,8 +433,8 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
     /// The forward rules are not involved, and each operation decides whether it can be transposed. A term that does
     /// not depend on the selected inputs has no effect on the result, so an affine kernel has the transpose of its
     /// linear part. An operation whose derivative is zero everywhere (e.g., `sign` or a cast to an integer) counts as
-    /// constant. A loop has no transpose when its state depends on the selected inputs. The body and the grid must
-    /// satisfy the requirements of [`Self::pushforward`].
+    /// constant. A loop can compute the input of such an operation because no cotangent passes through the loop.
+    /// The body and the grid must satisfy the requirements of [`Self::pushforward`].
     ///
     /// If several grid points read the same element of a selected input, then the transpose can need several kernels
     /// and additional array operations. Refer to the [module documentation](self#shared-elements) for the strategies
@@ -451,8 +450,8 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
     ///
     /// Returns [`KernelTransformError::Unsupported`] for invalid selections, read-write parameters, effects other
     /// than runtime checks and local reference state, if verification does not recognize the output windows along a
-    /// sequential grid axis, if the position of a tile of a selected input depends on more than the grid point, if the
-    /// state of a loop depends on a selected input, if the partial cotangents of a selected input would need too much
+    /// sequential grid axis, if the position of a tile of a selected input depends on more than the grid point, if a
+    /// cotangent must pass through a loop, if the partial cotangents of a selected input would need too much
     /// memory, or if checking their windows exceeds the verification limit of this kernel. Returns
     /// [`KernelTransformError::Differentiation`] if an operation cannot be transposed (e.g., because it is not linear
     /// in the selected inputs) and [`KernelTransformError::Kernel`] if the body applies an unsupported operation.
@@ -502,15 +501,16 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
         let pushforward = self.pushforward(input_indices)?;
         let input_count = call.parameter_input_types().count();
         let tangents = (input_count..pushforward.operation().parameter_input_types().count()).collect::<Vec<_>>();
-        let output_positions = (0..outputs.len()).collect::<Vec<_>>();
-        let output_positions = differentiable_positions(&output_positions, call, &outputs)?;
-        let outputs = output_indices.iter().filter_map(|output| output_positions.binary_search(output).ok());
-        let outputs = outputs.collect::<Vec<_>>();
+        let output_positions = differentiable_positions(0..outputs.len(), call, &outputs)?;
+        let selected_outputs = output_indices
+            .iter()
+            .filter_map(|output| output_positions.binary_search(output).ok())
+            .collect::<Vec<_>>();
 
         // Errors name the inputs of this kernel in place of their tangents.
-        let input_positions = differentiable_positions(input_indices, call, &inputs)?;
+        let input_positions = differentiable_positions(input_indices.iter().copied(), call, &inputs)?;
 
-        pushforward.transposed(&tangents, &outputs, &input_positions, self.maximum_programs())
+        pushforward.transposed(&tangents, &selected_outputs, &input_positions, self.maximum_programs())
     }
 
     /// Checks the requirements that all derivatives of a kernel share. `allows_assertions` specifies whether the body
@@ -703,12 +703,12 @@ pub(crate) fn validate_selection(role: &str, indices: &[usize], count: usize) ->
 /// Returns the members of `positions` whose arrays have tangents and cotangents (e.g., not those of integer arrays).
 /// Each member is a position in `parameters`, which contains positions among the parameters of `call`.
 pub(crate) fn differentiable_positions(
-    positions: &[usize],
+    positions: impl ExactSizeIterator<Item = usize>,
     call: &KernelCallOperation,
     parameters: &[usize],
 ) -> Result<Vec<usize>, DifferentiationError> {
     let mut differentiable = Vec::with_capacity(positions.len());
-    for &position in positions {
+    for position in positions {
         if !call.parameters()[parameters[position]].r#type().tangent()?.is_zero_space() {
             differentiable.push(position);
         }
@@ -1808,6 +1808,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_verified_kernel_transpose_loop_with_zero_cotangent() {
+        #[kernel(crate = "crate")]
+        fn signed(
+            #[input(data_type = F32, rank = 0)] x: &Array,
+            #[output(data_type = F32, shape = [])] output: &mut Array,
+        ) {
+            let base = x.load();
+            let mut value = base;
+            for step in 0..2 {
+                value = value * 2.0;
+            }
+            output.store(base + value.sign());
+        }
+
+        // The forward computation needs the loop, but only the first term contributes to the cotangent of `x`.
+        let definition = signed::definition(&ArrayType::scalar(DataType::F32)).unwrap();
+        let transpose = definition.verify().unwrap().transpose(&[0], &[0]).unwrap();
+        let seed = Array::scalar(7f32).unwrap();
+        assert_eq!(transpose.interpret(vec![seed.clone()], 1), Ok(vec![seed]));
+    }
+
+    #[test]
     fn test_verified_kernel_transpose_masked_loads() {
         #[kernel(crate = "crate", grid(i = 2))]
         fn scaled(
@@ -2345,8 +2367,8 @@ pub(crate) mod tests {
         assert_eq!(
             verified.pullback(&[1], &[0]).unwrap_err(),
             KernelTransformError::Unsupported {
-                message: "a kernel cannot be transposed if the state of a loop depends on a selected input, so use a \
-                          `for` loop with a fixed number of iterations and `#[unroll]`"
+                message: "a kernel cannot propagate a cotangent through a loop, so use a `for` loop with a fixed \
+                          number of iterations and `#[unroll]`"
                     .to_owned(),
             },
         );
@@ -2422,8 +2444,14 @@ pub(crate) mod tests {
         assert_eq!(pushforward.interpret(inputs.clone(), 1), Ok(vec![vector([6., 80.])]));
         assert_eq!(pullback.interpret(inputs, 1), Ok(vec![vector([6., 80.])]));
 
+        // A pullback with no input cotangents still checks the primal input.
+        let checks = verified.pullback(&[], &[0]).unwrap();
         let inputs = vec![vector([3., 12.]), vector([1., 10.])];
-        for error in [pushforward.interpret(inputs.clone(), 1), pullback.interpret(inputs, 1)] {
+        for error in [
+            pushforward.interpret(inputs.clone(), 1),
+            pullback.interpret(inputs.clone(), 1),
+            checks.interpret(inputs, 1),
+        ] {
             assert_eq!(
                 error.unwrap_err().downcast_custom::<AssertionError>(),
                 Some(&AssertionError::Failed {
@@ -2616,7 +2644,10 @@ pub(crate) mod tests {
         let pullback = definition.verify().unwrap().pullback(&[0], &[0, 1]).unwrap();
         let inputs = [vec![2f32, 3.], vec![1., 10., 100.], vec![5., 7.]].map(|values| Array::vector(values).unwrap());
         assert_eq!(pullback.interpret(inputs.to_vec(), 2), Ok(vec![Array::vector(vec![84f32, 642.]).unwrap()]));
+    }
 
+    #[test]
+    fn test_verified_kernel_pullback_masked_loads_with_fallback() {
         // A mask selects between the elements of `x` and `fallback`, so each cotangent belongs to only one of them.
         let vector = ArrayType::new_static(DataType::F32, [3]);
         let inputs = [vector.clone(), ArrayType::new_static(DataType::Boolean, [3]), vector.clone()];
@@ -2637,6 +2668,28 @@ pub(crate) mod tests {
             pullback.interpret(vec![x, mask, fallback, cotangent], 1),
             Ok(vec![x_cotangent, fallback_cotangent]),
         );
+    }
+
+    #[test]
+    fn test_verified_kernel_pullback_masked_second_derivative() {
+        #[kernel(crate = "crate", grid(i = 2))]
+        fn cube(
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[output(data_type = F32, shape = [3], block = [2], index = [i], boundary = masked)] y: &mut Array,
+        ) {
+            let tiles = x.tiles([2]).pad(0.0);
+            let tile = tiles.load([i]);
+            y.store(tile * tile * tile);
+        }
+
+        // The pullback computes `3 * x^2 * c` for the cotangent `c`, and its pullback `6 * x * c * u` for the cotangent
+        // `u` of that result.
+        let definition = cube::definition(&ArrayType::new_static(DataType::F32, [3])).unwrap();
+        let first = definition.verify().unwrap().pullback(&[0], &[0]).unwrap();
+        let second = first.definitions()[0].verify().unwrap().pullback(&[0], &[0]).unwrap();
+        let inputs = [[1f32, -2., 3.], [2., 3., 4.], [1., 10., 100.]];
+        let inputs = inputs.map(|values| Array::vector(values.to_vec()).unwrap());
+        assert_eq!(second.interpret(inputs.to_vec(), 2), Ok(vec![Array::vector(vec![12f32, -360., 7200.]).unwrap()]));
     }
 
     #[test]
@@ -2689,8 +2742,9 @@ pub(crate) mod tests {
             verified.pullback(&[1], &[0]).unwrap_err(),
             KernelTransformError::Unsupported {
                 message: "a kernel cannot be differentiated with respect to input 1 because the start of one of its \
-                          tiles is not computed from the grid coordinates alone, so load the elements at such an index \
-                          without tiles (e.g., with `table.dynamic_index(0, row).load()`)"
+                          tiles is not computed from the grid coordinates alone, so use \
+                          `table.dynamic_index(0, row).load()` for whole rows in bounds and handle bounds and padding \
+                          explicitly for other lookups"
                     .to_owned(),
             },
         );

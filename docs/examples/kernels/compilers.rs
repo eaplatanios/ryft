@@ -43,3 +43,21 @@ fn compilers(
     Ok(default.with_kernel(copy, native)?.with_kernel(square, mosaic)?)
 }
 // ANCHOR_END: compilers
+
+// ANCHOR: derivative
+fn derivative_compilers(
+    mut binding: KernelCompilerBinding,
+    square: &KernelDefinition,
+    compiler: &KernelCompilerBinding,
+) -> Result<KernelCompilerBinding, Box<dyn std::error::Error>> {
+    // Derive the kernels that the gradient with respect to input 0 calls.
+    let pullback = square.verify()?.pullback(&[0], &[0])?;
+
+    // Assign the compiler to each of them.
+    for definition in pullback.definitions() {
+        binding = binding.with_kernel(definition, compiler.clone())?;
+    }
+
+    Ok(binding)
+}
+// ANCHOR_END: derivative

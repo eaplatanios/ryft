@@ -327,7 +327,8 @@ impl BlockMapping {
     ///
     /// # Errors
     ///
-    /// Returns [`BlockMappingError::InvalidBlockExtent`] when an extent exceeds [`MAX_DIMENSION_EXTENT`].
+    /// Returns [`BlockMappingError::InvalidBlockExtent`] when an extent exceeds [`MAX_DIMENSION_EXTENT`] and
+    /// [`BlockMappingError::Program`] if building the mapping program fails.
     pub(crate) fn whole_array(input_types: &[DimensionType], shape: Vec<usize>) -> Result<Self, BlockMappingError> {
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
         for r#type in input_types {

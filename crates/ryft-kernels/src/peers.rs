@@ -31,10 +31,10 @@
 //! produce the same values as the host interpreter.
 //!
 //! To coordinate ranks explicitly, give each device a sequence of [steps](PeerStep). Each device runs the body once.
-//! Signals publish preceding writes, waits make them visible, and [windows](PeerWindow) let a rank read or update
-//! initialized outputs. [`PeerKernel::verify_protocol`] checks these steps and binds them to a [`DeviceMesh`]. The host
-//! can [interpret](PeerProtocol::interpret) the resulting protocol. A backend that runs it must support each requested
-//! transfer and establish progress between the participating devices.
+//! Signals publish preceding writes, waits make them visible, and [windows](PeerWindow) let a rank read inputs and read
+//! or update initialized outputs. [`PeerKernel::verify_protocol`] checks these steps and binds them to a
+//! [`DeviceMesh`]. The host can [interpret](PeerProtocol::interpret) the resulting protocol. A backend that runs it
+//! must support each requested transfer and establish progress between the participating devices.
 //!
 //! The body of a compiler-specific kernel can also pause at [exchange points](PeerKernel::exchange_points). At each
 //! point it names the outputs it publishes and those it receives. The steps between two [runs](PeerStep::Run) use
@@ -386,11 +386,12 @@ impl PeerSignal {
 }
 
 /// The first element of a contiguous transfer. Like [`PeerBinding`], the window names a parameter by declaration index.
-/// The parameter must be an output. The offset counts elements in the row-major array held by the receiver. For a
-/// multicast output this array includes every rank's shard.
+/// The parameter must be an output or, for the source of a transfer, a [local input](PeerKernel::local_inputs). The
+/// offset counts elements in the row-major array held by the receiver. For a multicast output this array includes every
+/// rank's shard.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PeerWindow {
-    /// Output parameter, including any earlier inputs in the numbering.
+    /// Input or output parameter, numbered over all parameters.
     parameter: usize,
 
     /// First element of the transfer.
@@ -398,7 +399,7 @@ pub struct PeerWindow {
 }
 
 impl PeerWindow {
-    /// Selects a window starting at `offset` in output `parameter`. The transfer specifies its length.
+    /// Selects a window starting at `offset` in `parameter`. The transfer specifies its length.
     pub const fn new(parameter: usize, offset: usize) -> Self {
         Self { parameter, offset }
     }
@@ -430,10 +431,14 @@ pub enum PeerReduction {
 /// One rank's action in a [peer protocol](PeerKernel::verify_protocol). Steps on the same rank execute in order.
 /// The ranks are indices in [`DeviceMesh::devices`], independent of physical device identifiers.
 ///
-/// Transfers operate on contiguous output [windows](PeerWindow) of the same element type. Each transfer snapshots its
-/// sources before writing, so a reduction can update its local input. A transfer may touch a window only after every
-/// rank responsible for initializing it has published its writes. Overlapping transfers on different ranks need a
-/// signal and wait between them if either writes. Each rank reads its final outputs after its last step.
+/// Transfers operate on contiguous [windows](PeerWindow) of the same element type and write only outputs. Each transfer
+/// snapshots its sources before writing, so a reduction can update an output that it reads. A transfer may touch an
+/// output window only after every rank responsible for initializing it has published its writes. Overlapping transfers
+/// on different ranks need a signal and wait between them if either writes. Each rank reads its final outputs after its
+/// last step.
+///
+/// A transfer can read an input at any time, even before the first run. It can also write an output that early if the
+/// body receives the output at its first [exchange point](PeerKernel::exchange_points) without using it before that.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PeerStep<'a> {
     /// Execute this rank's [kernel](PeerKernel::definition), including its peer and multicast stores. A body with
@@ -450,17 +455,19 @@ pub enum PeerStep<'a> {
     /// Acquire the same writes as [`Self::Wait`] without decrementing the semaphore.
     Observe { semaphore: usize, count: u32 },
 
-    /// Copy a window of rank `rank` into this rank's local output.
+    /// Copy a window of rank `rank` into a local output window.
     Load { rank: usize, source: PeerWindow, destination: PeerWindow, elements: usize },
 
     /// Copy a local window into the output on rank `rank`.
     Store { rank: usize, source: PeerWindow, destination: PeerWindow, elements: usize },
 
-    /// Store a local window on every device, including this one.
+    /// Store a local window on every device, including this one. A compiler can perform it with one ordinary store per
+    /// device, which has the same result. For example, the Mosaic GPU compiler does so if several blocks share the
+    /// transfer, because this is faster.
     MulticastStore { source: PeerWindow, destination: PeerWindow, elements: usize },
 
-    /// Combine the same window on every rank into one local window. All six reductions support `I32`, `U32`, `I64`,
-    /// and `U64`. Sums and extrema also support `BF16`, `F16`, `F8E4M3FN` and `F8E5M2`, and sums support `F32`.
+    /// Combine the same window on every rank into one local output window. All six reductions support `I32`, `U32`,
+    /// `I64`, and `U64`. Sums and extrema also support `BF16`, `F16`, `F8E4M3FN` and `F8E5M2`, and sums support `F32`.
     LoadReduce { source: PeerWindow, destination: PeerWindow, elements: usize, reduction: PeerReduction },
 }
 
@@ -977,6 +984,10 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
     /// preceding point, so all transfers into them must complete first. A rank that receives a peer output directly
     /// must wait for the preceding rank to publish it instead.
     ///
+    /// The first run accesses every output unless the body receives the output at its first point without reading,
+    /// writing or publishing it before that. Transfers can store such an output before this run and concurrently with
+    /// it. No rank has to publish its inputs, so a gather or reduction can start without an initial signal and wait.
+    ///
     /// Verification leaves the serialized kernel and the publication flags of [staged inputs](PeerStaging) unchanged.
     ///
     /// # Errors
@@ -984,10 +995,10 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
     /// Returns a [`TypeError`] if the group sizes disagree, a step is invalid, a counter overflows, a wait has
     /// insufficient signals, progress depends on a cycle, or an incoming output can be read before publication.
     /// Transfers must use valid windows and order conflicting accesses. While a rank waits at an exchange point, they
-    /// can only read what it has published and only write what it receives, and they must store all of the latter. A
-    /// peer output handed directly to its owner cannot participate in transfers. The total increment of each semaphore
-    /// must fit in `u32`. Verification charges one [replay step](DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS) per step
-    /// and signal destination for the initial replay and each check that holds a run or transfer back.
+    /// can read only its inputs and what it has published, and write only what it receives. They must store all of the
+    /// latter. A peer output handed directly to its owner cannot participate in transfers. The total increment of each
+    /// semaphore must fit in `u32`. Verification charges one [replay step](DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS)
+    /// per step and signal destination for the initial replay and each check that holds a run or transfer back.
     pub fn verify_protocol<'a, const N: usize>(
         &'a self,
         mesh: &'a DeviceMesh,
@@ -1157,8 +1168,29 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
         let (mut execution, _) = PeerExecution::replay(self, steps, None)?;
         if verify_dependencies {
             self.verify_contents(&execution)?;
-            self.verify_order(steps, &execution)?;
+            let waits_for_readers = self.verify_order(steps, &execution)?;
             execution.verified = true;
+
+            // A rank can end without a final rendezvous if no other rank accesses its arrays or counters afterward.
+            // Other ranks have only three ways to do so, and each one has its own condition:
+            //
+            // - *Transfers:* `verify_order` holds back one transfer at a time and advances all ranks as far as
+            //   possible. If a rank that owns the source still ends, it does not wait for this transfer, and the
+            //   rendezvous is necessary. The same replay already rejects such a protocol for the destination of a
+            //   transfer and for the outputs that a body writes on another rank.
+            // - *Signals:* A rank that ends has received at least as many signals as its waits require. If this is the
+            //   number that all ranks send to the counter, then none is still on its way. Otherwise, one can be. For
+            //   example, rank 1 signals semaphores 0 and 1 in one step, whose signals arrive in any order. If rank 0
+            //   only waits for semaphore 1, it can end before semaphore 0 changes.
+            // - *Bodies That Read Peer Inputs:* The steps do not show these reads. For example, if every rank only runs
+            //   such a body, the first one to end releases an input that another rank still reads. A body cannot read
+            //   an output of another rank, because `PeerKernel::new` rejects it.
+            execution.rendezvous = !waits_for_readers
+                || counters.values().any(|counter| counter.required != u64::from(counter.signals))
+                || self
+                    .peers
+                    .iter()
+                    .any(|peer| !matches!(peer, PeerBinding::Output { .. } | PeerBinding::MulticastOutput { .. }));
         }
 
         Ok(execution)
@@ -1200,7 +1232,18 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
 
             let PeerTransfer { rank, index, source, destination, .. } = transfer;
             let writers = |mask: u8| (0..N).filter(move |writer| mask & (1 << writer) != 0);
-            if let Some(writer) = writers(source.writers | destination.writers).find(|&writer| runs[writer] == 0) {
+
+            // The group can store and then read an output that the first segment only receives without waiting for its
+            // owner. The replay is one of several orders, so whether the owner has run in it must not matter here.
+            let first = &self.segments[0];
+            let initialized = [source, destination]
+                .into_iter()
+                .filter(|access| {
+                    !first.received.contains(&access.parameter) || first.writes.contains(&access.parameter)
+                })
+                .fold(0, |initialized, access| initialized | access.writers);
+
+            if let Some(writer) = writers(initialized).find(|&writer| runs[writer] == 0) {
                 return Err(TypeError::invalid(format!(
                     "peer rank {rank} step {index} can access an output before rank {writer} initializes it",
                 )));
@@ -1208,7 +1251,8 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
 
             for writer in writers(source.writers) {
                 let ranges = stored.get(&(writer, source.parameter));
-                if !self.segments[runs[writer] - 1].published.contains(&source.parameter)
+                let segment = runs[writer].checked_sub(1).map(|segment| &self.segments[segment]);
+                if !segment.is_some_and(|segment| segment.published.contains(&source.parameter))
                     && !ranges.is_some_and(|ranges| ranges.covers(&source.bytes))
                 {
                     return Err(TypeError::invalid(format!(
@@ -1219,7 +1263,8 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
             }
 
             for writer in writers(destination.writers).filter(|&writer| runs[writer] < self.segments.len()) {
-                if !self.segments[runs[writer] - 1].received.contains(&destination.parameter) {
+                // Before the first run only an open output reaches this check, and the first segment receives it.
+                if !self.segments[runs[writer].saturating_sub(1)].received.contains(&destination.parameter) {
                     return Err(TypeError::invalid(format!(
                         "peer rank {} step {} writes output parameter {} while rank {} does not receive it",
                         rank, index, destination.parameter, writer,
@@ -1236,11 +1281,14 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
     /// prove this, because another sender could satisfy a partial wait first. Instead, hold back each access in turn.
     /// If a later conflicting access is reachable without it, the two are unordered regardless of which sender happened
     /// to unblock the first replay. A final read follows every step of its rank, so it always comes last.
+    ///
+    /// Returns whether every rank also completes its steps only after all transfers that read its arrays.
     fn verify_order<const N: usize>(
         &self,
         steps: [&[PeerStep<'_>]; N],
         execution: &PeerExecution<N>,
-    ) -> Result<(), TypeError> {
+    ) -> Result<bool, TypeError> {
+        let mut waits_for_readers = true;
         for (position, &event) in execution.events.iter().enumerate() {
             let (rank, index) = execution.position(event);
             let (_, reached) = PeerExecution::replay(self, steps, Some((rank, index)))?;
@@ -1290,7 +1338,8 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
                         .find(|&&parameter| self.owners(parameter, rank) & (1 << reader) != 0)
                         .map(|parameter| (parameter, format!("rank {rank}"))),
                     PeerEvent::Transfer(transfer) => {
-                        let destination = &execution.transfers[transfer].destination;
+                        let PeerTransfer { source, destination, .. } = &execution.transfers[transfer];
+                        waits_for_readers &= source.owners & (1 << reader) == 0;
                         (destination.owners & (1 << reader) != 0)
                             .then(|| (&destination.parameter, format!("rank {rank} step {index}")))
                     }
@@ -1304,7 +1353,7 @@ impl<Extension: KernelExtension> PeerKernel<Extension> {
             }
         }
 
-        Ok(())
+        Ok(waits_for_readers)
     }
 }
 
@@ -1561,6 +1610,14 @@ impl<'a, const N: usize, Extension: KernelExtension> PeerProtocol<'a, N, Extensi
         self.execution.verified
     }
 
+    /// Returns whether a rank can complete its steps while another rank can still access its arrays or semaphores. A
+    /// backend whose ranks can return at different times must then add a final rendezvous before it reuses their
+    /// buffers. The result is also `true` for an [unverified](Self::is_verified) protocol, for a kernel that reads peer
+    /// inputs, and if a rank receives more signals than its waits require.
+    pub fn requires_final_rendezvous(&self) -> bool {
+        self.execution.rendezvous
+    }
+
     /// Returns the instructions of each rank, in mesh order. A backend with in-kernel synchronization can execute these
     /// directly, using the [resolved windows](Self::transfers) for the memory operations.
     pub fn steps(&self) -> &[Vec<PeerStep<'a>>; N] {
@@ -1601,9 +1658,15 @@ impl<'a, const N: usize, Extension: KernelExtension> PeerProtocol<'a, N, Extensi
             // follows the bodies that access its windows, and other bodies cannot observe it.
             let mut outputs = kernel.interpret(inputs, maximum_programs)?;
             for transfer in self.transfers() {
-                let value = transfer.load(|rank, source| Ok(outputs[rank][source.slot].clone()))?;
+                let value = transfer.load(|rank, source| {
+                    Ok(match source {
+                        PeerBuffer::Input(index) => inputs[rank][index].clone(),
+                        PeerBuffer::Output(index) => outputs[rank][index].clone(),
+                    })
+                })?;
+
                 for (rank, outputs) in outputs.iter_mut().enumerate() {
-                    transfer.store(rank, &value, &mut outputs[transfer.destination.slot]);
+                    transfer.store(rank, &value, &mut outputs[transfer.output_index()]);
                 }
             }
             return Ok(outputs);
@@ -1645,9 +1708,13 @@ impl<'a, const N: usize, Extension: KernelExtension> PeerProtocol<'a, N, Extensi
                 PeerEvent::Run { rank, .. } => launches[rank].resume()?,
                 PeerEvent::Transfer(position) => {
                     let transfer = &self.execution.transfers[position];
-                    let value = transfer.load(|rank, source| storage[rank][source.slot - offset].read())?;
+                    let value = transfer.load(|rank, source| match source {
+                        PeerBuffer::Input(index) => Ok(inputs[rank][index].clone()),
+                        PeerBuffer::Output(index) => storage[rank][index - offset].read(),
+                    })?;
+
                     for (rank, outputs) in storage.iter().enumerate() {
-                        outputs[transfer.destination.slot - offset].update(|array| {
+                        outputs[transfer.output_index() - offset].update(|array| {
                             let mut array = array.clone();
                             transfer.store(rank, &value, &mut array);
                             Ok((array, ()))
@@ -1666,20 +1733,31 @@ impl<'a, const N: usize, Extension: KernelExtension> PeerProtocol<'a, N, Extensi
     }
 }
 
-/// A resolved output window. Rank masks describe physical owners and initializing writers separately because a peer
-/// output on one rank is written by its predecessor, and one multicast window can span several writers' shards.
+/// Array that contains a [window](PeerAccess) of a transfer on each of its owners.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PeerBuffer {
+    /// Position among the [local inputs](PeerKernel::local_inputs).
+    Input(usize),
+
+    /// Position among the results of [`PeerKernel::interpret`], counting any gathered input first.
+    Output(usize),
+}
+
+/// A resolved window of an output or a local input. Rank masks describe physical owners and initializing writers
+/// separately because a peer output on one rank is written by its predecessor, and one multicast window can span
+/// several writers' shards.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PeerAccess {
     /// Physical parameter index for diagnostics and alias checks.
     parameter: usize,
 
-    /// Slot returned by the ordinary peer interpreter, after any gathered input.
-    slot: usize,
+    /// Array that contains the window.
+    buffer: PeerBuffer,
 
-    /// Ranks storing this output.
+    /// Ranks storing this array.
     owners: u8,
 
-    /// Ranks whose bodies write this range and must have published it before a transfer reads it.
+    /// Ranks whose bodies write this range and must have published it before a transfer reads it. An input has none.
     writers: u8,
 
     /// Physical interval in each owner's buffer.
@@ -1702,9 +1780,16 @@ impl PeerAccess {
             return Err(TypeError::invalid(format!("peer transfer cannot access handed-off output {parameter}")));
         }
 
+        // Peer bindings of inputs are not local. Their contents can be sums or belong to another rank.
         let operation = kernel.definition.operation();
-        let Some((_, Some(slot))) = operation.parameter_slots().nth(parameter) else {
-            return Err(TypeError::invalid(format!("peer transfer requires an output at parameter {parameter}")));
+        let buffer = if let Ok(position) = kernel.local.binary_search_by_key(&parameter, |&(index, _)| index) {
+            PeerBuffer::Input(position)
+        } else if let Some((_, Some(slot))) = operation.parameter_slots().nth(parameter) {
+            PeerBuffer::Output(slot + usize::from(kernel.gathered_input.is_some()))
+        } else {
+            return Err(TypeError::invalid(format!(
+                "peer transfer requires a local input or an output at parameter {parameter}",
+            )));
         };
 
         let multicast = kernel.multicast_output().filter(|&(index, _)| index == parameter);
@@ -1718,12 +1803,14 @@ impl PeerAccess {
         else {
             return Err(TypeError::invalid(format!(
                 "peer transfer of {elements} elements at offset {offset} requires a non-empty physical window \
-                 in output {parameter}",
+                 in parameter {parameter}",
             )));
         };
 
         let bytes = addressing.range(offset..end).map_err(|error| TypeError::invalid(error.to_string()))?.bytes();
-        let writers = if multicast.is_some() {
+        let writers = if matches!(buffer, PeerBuffer::Input(_)) {
+            0
+        } else if multicast.is_some() {
             let shard = addressing.element_count() / kernel.ranks;
             let first = offset / shard;
             let last = (end - 1) / shard;
@@ -1735,17 +1822,15 @@ impl PeerAccess {
             owners
         };
 
-        let slot = slot + usize::from(kernel.gathered_input.is_some());
-
-        Ok(Self { parameter, slot, owners, writers, bytes, data_type })
+        Ok(Self { parameter, buffer, owners, writers, bytes, data_type })
     }
 
-    /// Returns the declared output parameter, suitable for lookup in [`PeerKernel::peers`].
+    /// Returns the declared parameter, suitable for lookup in [`PeerKernel::peers`].
     pub fn parameter(&self) -> usize {
         self.parameter
     }
 
-    /// Returns the bit mask of ranks whose outputs contain the window. Bit `r` identifies rank `r`.
+    /// Returns the bit mask of ranks whose arrays contain the window. Bit `r` identifies rank `r`.
     pub fn owners(&self) -> u8 {
         self.owners
     }
@@ -1755,17 +1840,17 @@ impl PeerAccess {
         self.data_type
     }
 
-    /// Returns the index of the buffer in [`PeerKernel::interpret`] results, counting any gathered input first.
-    pub fn slot(&self) -> usize {
-        self.slot
+    /// Returns the array that contains the window on each [owner](Self::owners).
+    pub fn buffer(&self) -> PeerBuffer {
+        self.buffer
     }
 
-    /// Returns the byte range in the output buffer of each [owner](Self::owners).
+    /// Returns the byte range in the array of each [owner](Self::owners).
     pub fn bytes(&self) -> Range<usize> {
         self.bytes.clone()
     }
 
-    /// Returns the same range as [`Self::bytes`] in elements of the flattened output.
+    /// Returns the same range as [`Self::bytes`] in elements of the flattened array.
     pub fn elements(&self) -> Range<usize> {
         let width = ArrayAddressing::element_byte_width_for_data_type(self.data_type);
         self.bytes.start / width..self.bytes.end / width
@@ -1839,6 +1924,14 @@ impl PeerTransfer {
 
         let source = PeerAccess::new(kernel, from, source, elements)?;
         let destination = PeerAccess::new(kernel, to, destination, elements)?;
+
+        if matches!(destination.buffer, PeerBuffer::Input(_)) {
+            return Err(TypeError::invalid(format!(
+                "peer rank {rank} step {index} cannot write input parameter {}",
+                destination.parameter,
+            )));
+        }
+
         let data_type = source.data_type;
         if data_type != destination.data_type {
             return Err(TypeError::invalid(format!(
@@ -1878,6 +1971,15 @@ impl PeerTransfer {
     /// Returns the window to write. A multicast writes the same byte range on every rank.
     pub fn destination(&self) -> &PeerAccess {
         &self.destination
+    }
+
+    /// Returns the position of the [destination](Self::destination) among the results of [`PeerKernel::interpret`],
+    /// counting any gathered input first.
+    pub fn output_index(&self) -> usize {
+        match self.destination.buffer {
+            PeerBuffer::Output(index) => index,
+            PeerBuffer::Input(_) => unreachable!("only an output can be a destination"),
+        }
     }
 
     /// Returns the combination of the source windows, or [`None`] for an ordinary copy.
@@ -1940,16 +2042,16 @@ impl PeerTransfer {
         Ok(value)
     }
 
-    /// Reads the transferred vector on the host. `output` returns the complete array that contains the source on one
+    /// Reads the transferred vector on the host. `array` returns the complete array that contains the source on one
     /// rank. Load it before calling [`Self::store`] for any rank, so that a multicast may also update its own source.
     fn load(
         &self,
-        mut output: impl FnMut(usize, &PeerAccess) -> Result<Array, ProgramError>,
+        mut array: impl FnMut(usize, PeerBuffer) -> Result<Array, ProgramError>,
     ) -> Result<Array, ProgramError> {
         let source = &self.source;
         let array_type = ArrayType::new_static(source.data_type, [source.elements().len()]);
         self.read(|rank| {
-            let bytes = output(rank, source)?.storage_bytes()[source.bytes.clone()].to_vec();
+            let bytes = array(rank, source.buffer)?.storage_bytes()[source.bytes.clone()].to_vec();
             Array::new(array_type.clone(), bytes)
         })
     }
@@ -1970,7 +2072,8 @@ struct PeerSegment {
     reads: BTreeSet<usize>,
 
     /// Outputs that no other rank can access until the segment ends. The body writes them, publishes earlier writes to
-    /// them or hands their storage over to the group.
+    /// them or hands their storage over to the group. An output that the first segment only receives is missing here,
+    /// because the group can store it from the start of the launch.
     writes: BTreeSet<usize>,
 
     /// Outputs that the group can read when the segment ends.
@@ -2057,7 +2160,12 @@ impl PeerSegment {
                 continue;
             }
 
-            segment.writes.extend(private.intersection(&reads).chain(&writes));
+            let used = |parameter: &&usize| {
+                // The group can store an output that the first segment only receives from the start of the launch.
+                !segments.is_empty() || reads.contains(*parameter) || segment.reads.contains(*parameter)
+            };
+
+            segment.writes.extend(private.intersection(&reads).chain(writes.iter().filter(used)));
             private.retain(|parameter| !reads.contains(parameter) && !writes.contains(parameter));
             segment.published = outputs
                 .iter()
@@ -2116,6 +2224,9 @@ struct PeerExecution<const N: usize> {
     /// Set only after proving the dependencies in every permitted execution.
     verified: bool,
 
+    /// Cleared only after proving that no rank completes its steps before the last remote access to its buffers.
+    rendezvous: bool,
+
     /// Explicit memory operations in one permitted order.
     transfers: Vec<PeerTransfer>,
 
@@ -2132,7 +2243,7 @@ impl<const N: usize> PeerExecution<N> {
         steps: [&[PeerStep<'_>]; N],
         hold: Option<(usize, usize)>,
     ) -> Result<(Self, [usize; N]), TypeError> {
-        let mut execution = Self { verified: false, transfers: Vec::new(), events: Vec::new() };
+        let mut execution = Self { verified: false, rendezvous: true, transfers: Vec::new(), events: Vec::new() };
         let mut counters = BTreeMap::<(usize, usize), u32>::new();
         let mut positions = [0; N];
         let mut runs = [0; N];
@@ -2247,9 +2358,10 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        ArrayElement, ArrayReferenceTransform, ArraySliceAxis, Context, Device, DimensionBounds, DimensionVariable,
-        Layout, LogicalMesh, MeshAxis, MeshAxisType, Mul, ReferenceAddUpdate, ReferenceAtomicAddUpdate, ReferenceRead,
-        ReferenceSwap, ReferenceWrite, Sharding, StridedLayout, TiledLayout,
+        ArrayElement, ArrayReferenceTransform, ArraySliceAxis, Broadcast, Context, Device, DimensionBounds,
+        DimensionVariable, Layout, LogicalMesh, MeshAxis, MeshAxisType, Mul, ReferenceAddUpdate,
+        ReferenceAtomicAddUpdate, ReferenceRead, ReferenceSwap, ReferenceWrite, Reshape, Sharding, StridedLayout,
+        TiledLayout,
     };
     use ryft_macros::kernel;
 
@@ -3326,10 +3438,11 @@ mod tests {
         assert_eq!(transfer.reduction(), None);
         assert_eq!(transfer.source().parameter(), 2);
         assert_eq!(transfer.source().owners(), 0b01);
-        assert_eq!(transfer.source().slot(), 1);
+        assert_eq!(transfer.source().buffer(), PeerBuffer::Output(1));
         assert_eq!(transfer.source().bytes(), 0..8);
         assert_eq!(transfer.destination().owners(), 0b10);
-        assert_eq!(transfer.destination().slot(), 1);
+        assert_eq!(transfer.destination().buffer(), PeerBuffer::Output(1));
+        assert_eq!(transfer.output_index(), 1);
         assert_eq!(transfer.destination().bytes(), 8..16);
     }
 
@@ -3473,12 +3586,14 @@ mod tests {
         let output = PeerWindow::new(1, 0);
         let missing = Load { rank: 2, source: output, destination: output, elements: 1 };
         let immutable = Store { rank: 0, source: output, destination: PeerWindow::new(0, 0), elements: 1 };
+        let undeclared = Load { rank: 0, source: PeerWindow::new(2, 0), destination: output, elements: 1 };
         let invalid = MulticastStore { source: PeerWindow::new(1, 1), destination: output, elements: 1 };
 
         for (step, error) in [
             (missing, "peer rank 0 step 1 addresses missing rank 2"),
-            (immutable, "peer transfer requires an output at parameter 0"),
-            (invalid, "peer transfer of 1 elements at offset 1 requires a non-empty physical window in output 1"),
+            (immutable, "peer rank 0 step 1 cannot write input parameter 0"),
+            (undeclared, "peer transfer requires a local input or an output at parameter 2"),
+            (invalid, "peer transfer of 1 elements at offset 1 requires a non-empty physical window in parameter 1"),
         ] {
             assert_eq!(kernel.verify_protocol(&mesh, [&[Run, step], &[Run]]).unwrap_err(), TypeError::invalid(error));
         }
@@ -3588,6 +3703,177 @@ mod tests {
     }
 
     #[test]
+    fn test_peer_kernel_verify_protocol_input_sources() {
+        #[kernel(crate = "crate", grid(i = 1))]
+        fn staged(
+            #[input(data_type = U32, rank = 1)] local: &Array,
+            #[input(peer = local, chunk_elements = 1, block = [2], index = [i])] remote: &Array,
+            #[output(data_type = U32, shape = [2], block = [2], index = [i])] result: &mut Array,
+        ) {
+            result.store(remote.load());
+        }
+
+        // A transfer can read a local input, but not a parameter bound to inputs of other ranks. Such a parameter has
+        // no buffer that every rank could address.
+        let array = ArrayType::new_static(DataType::U32, [2]);
+        let staged = staged::definition(&array).unwrap();
+        let mesh = mesh(2);
+        let load = |parameter| {
+            let (source, destination) = (PeerWindow::new(parameter, 0), PeerWindow::new(2, 0));
+            Load { rank: 1, source, destination, elements: 2 }
+        };
+
+        let input = |r#type| KernelParameter::whole_array(r#type, ReadOnly).unwrap();
+        let bound = |r#type: ArrayType, binding| {
+            let output = input(array.clone()).with_access(WriteOnly);
+            let call =
+                KernelCallOperation::new(Grid::empty(), vec![input(array.clone()), input(r#type), output]).unwrap();
+            let definition: KernelDefinition =
+                KernelDefinition::trace(call, |(references, _)| references[2].write(&references[0].read()?)).unwrap();
+            PeerKernel::new(definition, vec![binding]).unwrap()
+        };
+
+        let combined = ArrayType::new_static(DataType::U32, [4]);
+        let kernels = [
+            bound(array.clone(), Input { parameter: 1, source: 0 }),
+            bound(array.clone(), SummedInput { parameter: 1, source: 0 }),
+            bound(combined, GatheredInput { parameter: 1, source: 0, chunk_elements: None }),
+            staged,
+        ];
+
+        for kernel in kernels {
+            let protocol = kernel.verify_protocol(&mesh, [&[Run, load(0)], &[Run]]).unwrap();
+            let source = protocol.transfers()[0].source();
+            assert_eq!((source.buffer(), source.parameter(), source.owners()), (PeerBuffer::Input(0), 0, 0b10));
+            assert_eq!(
+                kernel.verify_protocol(&mesh, [&[Run, load(1)], &[Run]]).unwrap_err(),
+                TypeError::invalid("peer transfer requires a local input or an output at parameter 1"),
+            );
+        }
+    }
+
+    #[test]
+    fn test_peer_kernel_verify_protocol_open_outputs() {
+        let mesh = mesh(2);
+        let store = |rank: usize| {
+            let (source, destination) = (PeerWindow::new(0, 0), PeerWindow::new(1, 2 * rank));
+            MulticastStore { source, destination, elements: 2 }
+        };
+
+        let signal = Signal(&[Multicast { semaphore: 0, count: 1 }]);
+        let acquire = Wait { semaphore: 0, count: 2 };
+        let steps = [0, 1].map(|rank| [store(rank), signal, Run, acquire, Run]);
+        let steps = steps.each_ref().map(|steps| steps.as_slice());
+        let kernel = |body: fn(&[KernelTracer<TestExtension>]) -> Result<(), ProgramError>| {
+            PeerKernel::new(exchanging(&[4, 4], body), vec![]).unwrap()
+        };
+
+        // The first segment does not use the received output, so every rank can store it at once.
+        let open = kernel(|references| {
+            exchange(0, &[&references[1]])?;
+            let value = references[1].read()?;
+            references[2].write(&value.add(&value)?)
+        });
+
+        open.verify_protocol(&mesh, steps).unwrap();
+
+        // The body only reads its own output after the signals of both ranks.
+        for (steps, message) in [
+            (
+                [steps[0], &[store(1), signal, Run, Run]],
+                "the run at peer rank 1 step 3 can start before rank 0 step 0 accesses output parameter 1",
+            ),
+            (
+                [steps[0], &[store(1), signal, Run, Wait { semaphore: 0, count: 1 }, Run]],
+                "the run at peer rank 1 step 4 can start before rank 0 step 0 accesses output parameter 1",
+            ),
+            (
+                [&[store(0), store(0), signal, Run, acquire, Run], &[store(0), signal, Run, acquire, Run]],
+                "peer rank 1 step 4 continues before every element of received output 1 is stored",
+            ),
+            (
+                [steps[0], &[store(0), store(1), signal, Run, acquire, Run]],
+                "unordered peer transfers at rank 0 step 0 and rank 1 step 0",
+            ),
+        ] {
+            assert_eq!(open.verify_protocol(&mesh, steps).unwrap_err(), TypeError::invalid(message));
+        }
+
+        // An output that the first segment writes or publishes belongs to its body until the exchange. The same holds
+        // for an output that only a later point receives.
+        let written = kernel(|references| {
+            let value = references[0].read()?.broadcast_leading([2])?.reshape([4])?;
+            references[1].write(&value)?;
+            exchange(0, &[&references[1]])?;
+            let value = references[1].read()?;
+            references[2].write(&value.add(&value)?)
+        });
+
+        let published = kernel(|references| {
+            let value = references[0].read()?.broadcast_leading([2])?.reshape([4])?;
+            references[1].write(&value)?;
+            exchange(1, &[&references[1], &references[1]])?;
+            let value = references[1].read()?;
+            references[2].write(&value.add(&value)?)
+        });
+
+        for kernel in [written, published] {
+            assert_eq!(
+                kernel.verify_protocol(&mesh, steps).unwrap_err(),
+                TypeError::invalid("peer rank 0 step 0 can access an output before rank 0 initializes it"),
+            );
+        }
+    }
+
+    #[test]
+    fn test_peer_kernel_verify_protocol_received_sources() {
+        // One rank stores all received outputs and reads one of them back from its owner before that rank waits. The
+        // result cannot depend on which of the two ranks has the lower number.
+        let input = KernelParameter::whole_array(ArrayType::new_static(DataType::U32, [2]), ReadOnly).unwrap();
+        let output = input.clone().with_access(WriteOnly);
+        let parameters = vec![input, output.clone(), output.clone(), output];
+        let definition =
+            KernelDefinition::trace(KernelCallOperation::new(Grid::empty(), parameters).unwrap(), |(references, _)| {
+                exchange(0, &[&references[1], &references[2]])?;
+                references[3].write(&references[1].read()?.add(&references[2].read()?)?)
+            });
+
+        let kernel = PeerKernel::new(definition.unwrap(), vec![]).unwrap();
+        let mesh = mesh(2);
+        let window = |parameter| PeerWindow::new(parameter, 0);
+        for owner in [0, 1] {
+            let sender = 1 - owner;
+            let store = |rank, parameter| PeerStep::Store {
+                rank,
+                source: window(0),
+                destination: window(parameter),
+                elements: 2,
+            };
+
+            let load = PeerStep::Load { rank: owner, source: window(1), destination: window(2), elements: 2 };
+            let signals = [PeerSignal::Single { rank: owner, semaphore: 0, count: 1 }];
+            let steps = [store(owner, 1), load, store(sender, 1), store(owner, 2), Signal(&signals), Run, Run];
+            let receiver = [Run, Wait { semaphore: 0, count: 1 }, Run];
+            let order = |steps| if owner == 0 { [receiver.as_slice(), steps] } else { [steps, receiver.as_slice()] };
+            let protocol = kernel.verify_protocol(&mesh, order(&steps)).unwrap();
+            let inputs = [[Array::vector(vec![1u32, 2]).unwrap()], [Array::vector(vec![10u32, 20]).unwrap()]];
+            let received = inputs[sender][0].clone();
+            let sum = Array::vector(if sender == 0 { vec![2u32, 4] } else { vec![20u32, 40] }).unwrap();
+            assert_eq!(
+                protocol.interpret(inputs.each_ref().map(|arrays| arrays.as_slice()), 1),
+                Ok([0, 1].map(|_| vec![received.clone(), received.clone(), sum.clone()])),
+            );
+
+            assert_eq!(
+                kernel.verify_protocol(&mesh, order(&steps[1..])).unwrap_err(),
+                TypeError::invalid(format!(
+                    "peer rank {sender} step 0 reads output parameter 1 before rank {owner} publishes it",
+                )),
+            );
+        }
+    }
+
+    #[test]
     fn test_peer_kernel_verify_protocol_handoff() {
         let kernel = handoff(3);
         let mesh = mesh(3);
@@ -3620,6 +3906,74 @@ mod tests {
     }
 
     #[test]
+    fn test_peer_protocol_requires_final_rendezvous() {
+        /// Reads the input of the other device without a step in the protocol.
+        #[kernel(crate = "crate")]
+        fn receive(
+            #[input(data_type = I32, rank = 0)] local: &Array,
+            #[input(peer = local)] remote: &Array,
+            #[output(data_type = I32, shape = [])] output: &mut Array,
+        ) {
+            output.store(remote.load());
+        }
+
+        let mesh = mesh(2);
+        let scalar = ArrayType::scalar(DataType::I32);
+        let signal = Signal(&[Multicast { semaphore: 0, count: 1 }]);
+        let acquire = Wait { semaphore: 0, count: 2 };
+
+        // The signals of one step can arrive in any order. A rank that only waits for one of them can return before the
+        // other changes its counters.
+        let ready = [
+            [Single { rank: 1, semaphore: 0, count: 1 }, Single { rank: 1, semaphore: 1, count: 1 }],
+            [Single { rank: 0, semaphore: 0, count: 1 }, Single { rank: 0, semaphore: 1, count: 1 }],
+        ];
+
+        let [first, second] = [0, 1].map(|semaphore| Wait { semaphore, count: 1 });
+        let send = send::definition(&scalar).unwrap();
+        let steps = ready.each_ref().map(|ready| [Run, Signal(ready), second, first]);
+        let partial = steps.each_ref().map(|steps| &steps[..3]);
+        assert!(send.verify_protocol(&mesh, partial).unwrap().requires_final_rendezvous());
+        let complete = steps.each_ref().map(|steps| steps.as_slice());
+        assert!(!send.verify_protocol(&mesh, complete).unwrap().requires_final_rendezvous());
+
+        // The steps do not show which arrays a body reads on another device.
+        let receive = receive::definition(&scalar).unwrap();
+        for steps in [&[Run][..], &[Run, signal, acquire]] {
+            assert!(receive.verify_protocol(&mesh, [steps; 2]).unwrap().requires_final_rendezvous());
+        }
+
+        // Each rank loads the inputs of both ranks. Without a signal after these loads, a rank can return while the
+        // other one still reads its input.
+        let gather = PeerKernel::new(
+            exchanging(&[4, 4], |references| {
+                exchange(0, &[&references[1]])?;
+                references[2].write(&references[1].read()?)
+            }),
+            vec![],
+        )
+        .unwrap();
+
+        let [first, second] = [0, 1].map(|rank| Load {
+            rank,
+            source: PeerWindow::new(0, 0),
+            destination: PeerWindow::new(1, 2 * rank),
+            elements: 2,
+        });
+
+        let steps = [first, second, Run, Run];
+        assert!(gather.verify_protocol(&mesh, [&steps; 2]).unwrap().requires_final_rendezvous());
+        let steps = [signal, acquire, first, second, Run, Run];
+        assert!(gather.verify_protocol(&mesh, [&steps; 2]).unwrap().requires_final_rendezvous());
+        let steps = [first, second, signal, Run, Run, acquire];
+        assert!(!gather.verify_protocol(&mesh, [&steps; 2]).unwrap().requires_final_rendezvous());
+
+        // SAFETY: No backend receives this protocol.
+        let protocol = unsafe { gather.unverified_protocol(&mesh, [&steps; 2]) }.unwrap();
+        assert!(protocol.requires_final_rendezvous());
+    }
+
+    #[test]
     fn test_peer_kernel_unverified_protocol() {
         let kernel = send::definition(&ArrayType::scalar(DataType::I32)).unwrap();
         let mesh = mesh(2);
@@ -3640,7 +3994,7 @@ mod tests {
         for (steps, error) in [
             (
                 &[Run, invalid][..],
-                "peer transfer of 2 elements at offset 0 requires a non-empty physical window in output 1",
+                "peer transfer of 2 elements at offset 0 requires a non-empty physical window in parameter 1",
             ),
             (&[Run, wait, signal], "peer wait cycle blocks rank 0 at semaphore 0"),
         ] {
@@ -4100,6 +4454,72 @@ mod tests {
         }
 
         check::<2>();
+        check::<8>();
+    }
+
+    #[test]
+    fn test_peer_protocol_interpret_input_sources() {
+        fn check<const N: usize>() {
+            let inputs: [_; N] = std::array::from_fn(|rank| {
+                [Array::vector((0..2 * N).map(|i| (10 * rank + i) as u32).collect()).unwrap()]
+            });
+
+            let inputs = inputs.each_ref().map(|arrays| arrays.as_slice());
+            let mesh = mesh(N);
+            let signal = Signal(&[Multicast { semaphore: 0, count: 1 }]);
+            let acquire = Wait { semaphore: 0, count: N as u32 };
+            let input = KernelParameter::whole_array(ArrayType::new_static(DataType::U32, [2 * N]), ReadOnly).unwrap();
+            let output = |elements| {
+                KernelParameter::whole_array(ArrayType::new_static(DataType::U32, [elements]), WriteOnly).unwrap()
+            };
+
+            let kernel = |elements| {
+                let parameters = vec![input.clone(), output(elements), output(elements)];
+                let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+                let definition = KernelDefinition::trace(call, |(references, _)| {
+                    exchange(0, &[&references[1]])?;
+                    let value = references[1].read()?;
+                    references[2].write(&value.add(&value)?)
+                });
+
+                PeerKernel::new_with_ranks(definition.unwrap(), vec![], N).unwrap()
+            };
+
+            let expected = |values: Vec<u32>| {
+                let doubled = values.iter().map(|value| 2 * value).collect();
+                vec![Array::vector(values).unwrap(), Array::vector(doubled).unwrap()]
+            };
+
+            // Each rank stores its input on all ranks before any body starts.
+            let gather = kernel(2 * N * N);
+            let steps: [_; N] = std::array::from_fn(|rank| {
+                let (source, destination) = (PeerWindow::new(0, 0), PeerWindow::new(1, 2 * N * rank));
+                [MulticastStore { source, destination, elements: 2 * N }, signal, Run, acquire, Run]
+            });
+
+            let protocol = gather.verify_protocol(&mesh, steps.each_ref().map(|steps| steps.as_slice())).unwrap();
+            let gathered = (0..N).flat_map(|rank| (0..2 * N).map(move |i| (10 * rank + i) as u32)).collect::<Vec<_>>();
+            assert_eq!(protocol.interpret(inputs, 1), Ok(std::array::from_fn(|_| expected(gathered.clone()))));
+
+            // Each rank adds its part of all inputs without any synchronization.
+            let scatter = kernel(2);
+            let steps: [_; N] = std::array::from_fn(|rank| {
+                let (source, destination) = (PeerWindow::new(0, 2 * rank), PeerWindow::new(1, 0));
+                [Run, LoadReduce { source, destination, elements: 2, reduction: PeerReduction::Sum }, Run]
+            });
+
+            let protocol = scatter.verify_protocol(&mesh, steps.each_ref().map(|steps| steps.as_slice())).unwrap();
+            assert_eq!(
+                protocol.interpret(inputs, 1),
+                Ok(std::array::from_fn(|rank| {
+                    let sum = |i| (0..N).map(|other| (10 * other + 2 * rank + i) as u32).sum();
+                    expected(vec![sum(0), sum(1)])
+                })),
+            );
+        }
+
+        check::<2>();
+        check::<3>();
         check::<8>();
     }
 

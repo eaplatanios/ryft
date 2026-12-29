@@ -2594,6 +2594,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     .zip(scales.as_ref())
                     .map(|(inputs, [_, source])| (inputs, [product.width, source.shape[1]])),
                 None,
+                false,
             )?;
 
             // Every channel interval reads the same left-hand side input. The first issue packed it into slot zero
