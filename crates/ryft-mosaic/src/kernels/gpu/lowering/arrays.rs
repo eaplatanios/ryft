@@ -114,6 +114,16 @@ use crate::kernels::gpu::lowering::{
     Buffer, KernelValue, Lowering, Participants, ScalarView, Storage, append, element_count, shape,
 };
 
+/// Returns the inputs whose elements the scalar lowering reads. An exemplar contributes only its shape, which the
+/// output type already carries. Its element type and storage are immaterial to the operation.
+pub(super) fn value_inputs<'a, T>(operation: &ArrayOperation<Array>, inputs: &'a [T]) -> &'a [T] {
+    match operation {
+        ArrayOperation::FillLike(_) | ArrayOperation::IotaLike(_) => &inputs[..0],
+        ArrayOperation::BroadcastLike(_) => &inputs[..inputs.len().min(1)],
+        _ => inputs,
+    }
+}
+
 /// Checks that the scalar lowering implements `operation` exactly for these input and output types.
 ///
 /// Planning calls this function before any native operation is constructed. [`Lowering::array`] calls it again before
@@ -133,14 +143,7 @@ pub(super) fn validate(
     inputs: &[ArrayType],
     output: &ArrayType,
 ) -> Result<(), Error> {
-    // The exemplar inputs of the like operations contribute only their shape, which the output type already carries,
-    // so their element types never reach the scalar implementation and must not restrict which operations lower.
-    let value_inputs = match operation {
-        ArrayOperation::FillLike(_) | ArrayOperation::IotaLike(_) => &inputs[..0],
-        ArrayOperation::BroadcastLike(_) => &inputs[..inputs.len().min(1)],
-        _ => inputs,
-    };
-
+    let value_inputs = value_inputs(operation, inputs);
     for input in inputs {
         checked_count(operation, &shape(input)?)?;
     }

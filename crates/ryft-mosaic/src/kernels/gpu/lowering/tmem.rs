@@ -2408,8 +2408,9 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)
     }
 
-    /// Loads an accumulator or a left-hand side input into an array, one row per computation thread, or half of a row
-    /// if the block owns 64 rows. An `F32` output can use [column pairs](Self::tmem_load_column_pairs) instead.
+    /// Loads an accumulator or a left-hand side input into an array, one row per computation thread, or half of
+    /// a row if the block owns 64 rows. A direct `F32` output or a pair of rounded and widened outputs can use
+    /// [column pairs](Self::tmem_load_column_pairs) instead.
     ///
     /// The caller must have waited for the last product or store that wrote `source`. A final barrier publishes
     /// the output and lets later operations reuse the columns. For a shared output split between two blocks, the
@@ -2419,14 +2420,14 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     /// # Parameters
     ///
-    ///   - `source`: Tensor memory columns to load. Each thread reads all of them.
+    ///   - `source`: Tensor memory columns to load.
     ///   - `outputs`: Array window with contiguous columns that receives the rows and an optional second window.
     ///     A complete global window may narrow `F32` values to `F16` or `BF16` after the row arithmetic. The
     ///     second window receives those rounded values widened back to `F32`.
     ///   - `operations`: Operations to apply in order to each vector before storing it.
     ///   - `mask`: Optional Boolean column that selects the rows to store. It requires a narrowed global window.
-    ///   - `reduction`: Optional extremum, absolute value flag and destination for one `F32`, `I32`, or `U32` element
-    ///     per row. The reduction uses the original values before any arithmetic or conversion.
+    ///   - `reduction`: Optional extremum, absolute value flag and destination for one `F32`, `I32`, or `U32`
+    ///     element per row. The reduction uses the original values before any arithmetic or conversion.
     pub(super) fn tmem_load(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -2441,19 +2442,21 @@ impl<'c, 't> Lowering<'c, 't> {
 
         // Load pairs of columns if no step needs a whole row in one thread. On a B200, `F32` outputs with row
         // arithmetic took 4% to 17% less time that way. Unmodified ones were faster for nine of ten shapes and 0.4%
-        // slower for the other one. Narrowed outputs took up to 21% longer, so they keep rows.
+        // slower for the other one. A single narrowed output took up to 21% longer, so it keeps rows. When storing
+        // both widths, adjacent pairs let the threads of a warp write both outputs in contiguous groups.
         let output = outputs.0;
         let column_pairs = reduction.is_none()
             && source.input_type.is_none()
             && !source.half_rows
             && source.columns.is_multiple_of(32)
             && source.accumulation_type == DataType::F32
-            && output.buffer.r#type.data_type() == DataType::F32
+            && (output.buffer.r#type.data_type() == DataType::F32 || outputs.1.is_some())
+            && mask.is_none()
             && matches!(output.buffer.storage, Storage::Global(_));
 
         self.with_participants(block, Participants::Compute, |lowering, body| {
             if column_pairs {
-                lowering.tmem_load_column_pairs(body, source, output, operations)
+                lowering.tmem_load_column_pairs(body, source, outputs, operations)
             } else {
                 lowering.tmem_load_rows(body, source, outputs, operations, mask, reduction)
             }
@@ -2521,7 +2524,7 @@ impl<'c, 't> Lowering<'c, 't> {
         &self,
         block: &mut DetachedBlock<'c, 't>,
         source: &Tmem<'c, 't>,
-        output: &Reference<'c, 't>,
+        outputs: (&Reference<'c, 't>, Option<&Reference<'c, 't>>),
         operations: &[RowOperation<&Reference<'c, 't>>],
     ) -> Result<(), Error> {
         // Thread `t` of a warp starts at row `t / 4` and column `2 * (t % 4)`.
@@ -2539,11 +2542,16 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let pair = append(block, arith::remui(position, four, self.location)?)?;
         let column = append(block, arith::muli(pair, two, self.location)?)?;
-        let stride = self.index(block, output.strides[0])?;
-        let start = self.row_major_index(block, row, stride, column)?;
-        let start = append(block, arith::addi(output.offset, start, self.location)?)?;
+        let mut destination = |output: &Reference<'c, 't>| {
+            self.record_access(&output.buffer, ReferenceAccessMode::Write);
+            let stride = self.index(block, output.strides[0])?;
+            let index = self.row_major_index(block, row, stride, column)?;
+            let start = append(block, arith::addi(output.offset, index, self.location)?)?;
+            Ok::<_, Error>((output.buffer.memref(), output.strides[0], start))
+        };
+        let first = destination(outputs.0)?;
+        let second = outputs.1.map(destination).transpose()?;
         let base = self.tmem_row_base(block, source)?;
-        self.record_access(&output.buffer, ReferenceAccessMode::Write);
 
         // Each thread stores elements of four rows with a distance of eight and reads the operands of each row once.
         let mut row_operations: [Vec<_>; 4] = Default::default();
@@ -2591,19 +2599,33 @@ impl<'c, 't> Lowering<'c, 't> {
                         // Consecutive pairs of words alternate between two rows with a distance of eight.
                         let local_row = half_row + 8 * (pair % 2);
                         let values = self.transform_row(block, values, &row_operations[local_row / 8])?;
-                        let offset = local_row * output.strides[0] + group.start + 8 * (pair / 2);
-                        let offset = self.index(block, offset)?;
-                        let index = append(block, arith::addi(start, offset, self.location)?)?;
-                        block.append_operation(vector::store(
-                            vector::StoreArguments {
-                                value_to_store: values,
-                                base: output.buffer.memref(),
-                                indices: vec![index],
-                                non_temporal: None,
-                                alignment: None,
-                            },
-                            self.location,
-                        )?)?;
+
+                        let store = |block: &mut DetachedBlock<'c, 't>, (base, stride, start), values| {
+                            let offset = local_row * stride + group.start + 8 * (pair / 2);
+                            let offset = self.index(block, offset)?;
+                            let index = append(block, arith::addi(start, offset, self.location)?)?;
+                            block.append_operation(vector::store(
+                                vector::StoreArguments {
+                                    value_to_store: values,
+                                    base,
+                                    indices: vec![index],
+                                    non_temporal: None,
+                                    alignment: None,
+                                },
+                                self.location,
+                            )?)?;
+                            Ok::<_, Error>(())
+                        };
+
+                        if let Some(second) = second {
+                            let data_type = outputs.0.buffer.r#type.data_type();
+                            let (rounded, _) = self.tmem_round_and_pack(block, values, data_type, 1)?;
+                            let widened = append(block, arith::extf(rounded, values.r#type()?, self.location)?)?;
+                            store(block, first, rounded)?;
+                            store(block, second, widened)?;
+                        } else {
+                            store(block, first, values)?;
+                        }
                     }
                 }
             }
@@ -7468,16 +7490,15 @@ mod tests {
             widened.store(result as f32);
         }
 
-        // Neither the accumulator nor the converted tile fits in shared memory. Each block doubles, shifts and
-        // squares its own rows in registers and rounds once, immediately before packing the output. Both stores use
-        // the same rounded vector.
+        // Neither the accumulator nor the converted tile fits in shared memory. Each block doubles, shifts and squares
+        // its own rows in registers. Both stores use the same rounded pair of columns.
         let rows = ArrayType::new_static(DataType::F32, [256, 1]);
         let types = |data_type| [[256, 64], [64, 512]].map(|shape| ArrayType::new_static(data_type, shape));
         let [left, right] = types(DataType::BF16);
         let brain = squared::definition::<bf16>(&left, &right, &rows).unwrap();
         let [left, right] = types(DataType::F16);
         let half = squared::definition::<f16>(&left, &right, &rows).unwrap();
-        for (definition, vector) in [(brain, "vector<32xbf16>"), (half, "vector<32xf16>")] {
+        for (definition, vector) in [(brain, "vector<2xbf16>"), (half, "vector<2xf16>")] {
             let kernel = definition.verify().unwrap();
             let context = Context::new();
             let target = Target::new(10, 0).unwrap();
@@ -7485,9 +7506,25 @@ mod tests {
             let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
 
             let [] = named_operations(&module, "nvvm.mapa");
-            let conversions = named_operations::<8>(&module, "arith.truncf");
-            let extensions = named_operations::<8>(&module, "arith.extf");
-            for (conversion, extension) in conversions.into_iter().zip(extensions) {
+            let [launch] = named_operations(&module, "gpu.launch");
+            let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+            let [block, thread, cluster] = [0, 3, 12].map(|index| body.argument(index).unwrap().as_ref());
+            let stores = operations(&module)
+                .into_iter()
+                .filter(|op| op.name().as_str() == Ok("vector.store") && !is_shared(op.operand_value(1).unwrap()))
+                .collect::<Vec<_>>();
+            assert_eq!(stores.len(), 256);
+            for &[narrow, wide] in stores.as_chunks::<2>().0 {
+                // The second program writes the right half of the first output and the lower half of the second.
+                let [first, second] = [narrow, wide].map(|store| {
+                    evaluate(store.operand_value(2).unwrap(), vec![(block, 3), (thread, 0), (cluster, 1)])
+                });
+                assert_eq!(first % 512, 256 + second % 256);
+                assert_eq!(second / 256, 256 + first / 512);
+
+                let [conversion, extension] = [narrow, wide].map(|store| producer(store.operand_value(0).unwrap()));
+                assert_eq!(conversion.name().as_str(), Ok("arith.truncf"));
+                assert_eq!(extension.name().as_str(), Ok("arith.extf"));
                 assert_eq!(producer(extension.operand_value(0).unwrap()), conversion);
                 assert_eq!(conversion.result_type(0).unwrap().to_string(), vector);
                 let square = producer(conversion.operand_value(0).unwrap());
@@ -7500,6 +7537,7 @@ mod tests {
                 assert_eq!(double.name().as_str(), Ok("arith.addf"));
                 assert_eq!(double.operand_value(0).unwrap(), double.operand_value(1).unwrap());
             }
+
             assert_serializes(&module);
         }
     }

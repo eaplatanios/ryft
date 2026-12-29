@@ -337,8 +337,8 @@ mod tests {
                     ("pipeline_stages", "2"),
                     (
                         "shared_placement",
-                        "50256 bytes per block, 16-byte alignment, byte offsets [16464, 20560, 24656, 41040, 41552, \
-                         42064, 0, 16, 16400, 16416, 16432, 16448]",
+                        "49744 bytes per block, 16-byte alignment, byte offsets [16464, 20560, 24656, 41552, 41040, \
+                         41552, 0, 16, 16400, 16416, 16432, 16448]",
                     ),
                 ]
                 .map(|(name, value)| (name.to_string(), KernelSetting::Applied(value.into()))),
@@ -371,8 +371,8 @@ mod tests {
                     ("pipeline_stages", "2"),
                     (
                         "shared_placement",
-                        "58448 bytes per block, 16-byte alignment, byte offsets [24656, 28752, 32848, 49232, 49744, \
-                         50256, 0, 8192, 8208, 24592, 24608, 24624, 24640]",
+                        "57936 bytes per block, 16-byte alignment, byte offsets [24656, 28752, 32848, 49744, 49232, \
+                         49744, 0, 8192, 8208, 24592, 24608, 24624, 24640]",
                     ),
                 ]
                 .map(|(name, value)| (name.to_string(), KernelSetting::Applied(value.into()))),

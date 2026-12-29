@@ -3752,6 +3752,15 @@ impl<'c, 't> Lowering<'c, 't> {
             // the store must keep that shape instead of the logical one.
             let r#type = if plan.channel_groups.is_some() && validation::store_view(region, instruction) {
                 inputs[0].array().r#type.clone().with_data_type(r#type.data_type())
+            } else if plan.channel_groups.is_some()
+                && plan.matrix.warp
+                && let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Transpose(transpose))) =
+                    operation
+                && inputs[0].array().r#type.shape() != validation::array_type(region, instruction.inputs()[0]).shape()
+            {
+                let shape = shape(&inputs[0].array().r#type).unwrap();
+                let axes = transpose.permutation().normalize(2).unwrap();
+                ArrayType::new_static(r#type.data_type(), [shape[axes[0]], shape[axes[1]]])
             } else {
                 r#type.clone()
             };
@@ -4117,9 +4126,14 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             KernelOperation::TileStore(operation) => {
                 let rank = operation.block_shape().len();
-                let starts = inputs[1..rank + 1].iter().map(Lowered::dimension).collect::<Vec<_>>();
-                let window = self.window(block, inputs[0].reference(), &starts, operation.block_shape())?;
+                let mut starts = inputs[1..rank + 1].iter().map(Lowered::dimension).collect::<Vec<_>>();
                 let input = inputs[rank + 1].array();
+                let dimensions = shape(&input.r#type)?;
+                if plan.channel_groups.is_some() && dimensions != operation.block_shape() {
+                    self.shift_channels(block, &mut starts, 1)?;
+                }
+
+                let window = self.window(block, inputs[0].reference(), &starts, &dimensions)?;
                 if let Some(&store) = plan.bulk_stores.get(&id)
                     && matches!(input.storage, Storage::Shared(_))
                 {
@@ -4132,6 +4146,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     };
                     self.write(block, &window, input, None, update, role)?;
                 }
+
                 vec![]
             }
             KernelOperation::AsyncCopy(operation) => {

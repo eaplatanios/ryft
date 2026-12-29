@@ -2025,8 +2025,9 @@ impl Plan {
     /// A full sum can exceed the block's shared memory budget even after narrowing its input buffers. In that case,
     /// this function traces the first output back through exclusive product sums to a zero initializer. Independent
     /// blocks can recompute the read-only work and accumulate disjoint output columns, preserving the order of each
-    /// sum. The cost is that every block repeats that work. For example, a sum of 512 columns becomes two groups of 256
-    /// columns and the next call turns them into four groups of 128.
+    /// sum. A second output can save the same columns of the sum before normalization. The cost is that every block
+    /// repeats the read-only work. For example, a sum of 512 columns becomes two groups of 256 columns and the next
+    /// call turns them into four groups of 128.
     ///
     /// ```text
     ///  first block                second block
@@ -2081,7 +2082,8 @@ impl Plan {
 
         let uses = atom_use_counts(entry);
 
-        // The output may normalize each row and convert its element type. No other operation can observe a partial sum.
+        // The output may normalize each row and convert its element type. A separate tiled output can save the final
+        // sum itself. Its store uses the same column interval as the normalized output.
         let mut value = store.inputs()[1];
         let mut narrowed = Vec::new();
         let mut channels = None;
@@ -2090,7 +2092,25 @@ impl Plan {
         for instruction in instructions.iter().rev() {
             let position = instruction.outputs().iter().position(|&output| output == value);
             if position.is_some() && uses[value.index()] != 1 {
-                return None;
+                if channels.is_some()
+                    || uses[value.index()] != 2
+                    || !matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
+                {
+                    return None;
+                }
+
+                let saved = stores[1..].iter().find(|store| {
+                    matches!(store.operation(), KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_)))
+                        && store.inputs()[1] == value
+                })?;
+
+                let reference = saved.inputs()[0];
+                let index = entry.input_ids().iter().position(|&input| input == reference)?;
+                if uses[reference.index()] != 1
+                    || call.parameters()[index].mapping().tiling_counts(call.grid()).is_none()
+                {
+                    return None;
+                }
             }
 
             match (instruction.operation(), position) {
@@ -2107,7 +2127,7 @@ impl Plan {
                     narrowed.push(value);
                     value = instruction.inputs()[0];
                 }
-                (KernelOperation::Portable(ArrayIrOperation::While(_)), Some(position)) => {
+                (KernelOperation::Portable(ArrayIrOperation::While(_)), position) => {
                     let condition = entry.with_id(instruction.regions()[0]).ok()?;
                     let body = entry.with_id(instruction.regions()[1]).ok()?;
                     if !condition
@@ -2118,6 +2138,18 @@ impl Plan {
                     {
                         return None;
                     }
+
+                    // An earlier loop can compute independent row statistics. Only the product sums in the chain below
+                    // may use the channel group's offset and width.
+                    let Some(position) = position else {
+                        if narrowed.last() != Some(&value)
+                            || (0..body.instructions().len())
+                                .any(|index| placement.accumulator(InstructionId::new(body.id(), index)).is_some())
+                        {
+                            return None;
+                        }
+                        continue;
+                    };
 
                     let (id, sum) = placement.loop_sum(condition, body)?;
                     if sum.position != position {
@@ -3691,6 +3723,47 @@ mod tests {
         let definition = sum::definition::<2>(&left, &right).unwrap();
         let kernel = definition.verify().unwrap();
         assert!(matches!(Plan::new(&kernel, &target, &options, &schedule), Err(Error::SharedMemory { .. })));
+    }
+
+    #[test]
+    fn test_plan_partition_sum_saved_output() {
+        /// Computes row sums in a separate loop and saves the weighted values before normalization.
+        #[kernel(crate = "ryft_kernels")]
+        fn normalized(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[output(data_type = BF16, shape = [128, 512])] output: &mut Array,
+            #[output(data_type = F32, shape = [128, 512])] saved: &mut Array,
+        ) {
+            let weights = left.tiles([128, 32]).pad(0.0);
+            let values = right.tiles([32, 512]).pad(0.0);
+            let mut scale = zeros::<f32>([128, 1]);
+            for index in 0..2 {
+                scale += (weights.load([0, index]) as f32).sum_keep_dims([1]);
+            }
+
+            let mut total = zeros::<f32>([128, 512]);
+            for index in 0..2 {
+                total += weights.load([0, index]).dot::<f32>(values.load([index, 0]));
+            }
+            output.store((total / scale) as bf16);
+            saved.store(total);
+        }
+
+        let left = ArrayType::new_static(DataType::BF16, [128, 64]);
+        let right = ArrayType::new_static(DataType::BF16, [64, 512]);
+        let definition = normalized::definition(&left, &right).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new();
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+
+        // Both blocks repeat the first loop, then each stores its own columns of both outputs.
+        assert_eq!(plan.channel_groups, Some((2, 256)));
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+        assert_serializes(&module);
     }
 
     #[test]

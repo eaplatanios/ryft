@@ -241,8 +241,10 @@ impl<'c, 't> Lowering<'c, 't> {
         };
 
         let left = shape(&lhs.r#type)?;
-        let height = left[1 - left_axis];
-        let columns = shape(&rhs.r#type)?[1 - right_axis];
+        let right = shape(&rhs.r#type)?;
+        let output_shape = shape(&output.r#type)?;
+        let height = output_shape[0];
+        let columns = output_shape[1];
         let contraction = left[left_axis];
 
         let width = self.index(block, 32)?;
@@ -262,7 +264,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let eight = lowering.index(body, 8)?;
             let step = lowering.index(body, 16)?;
             let row = lowering.row_major_index(body, rows, step, group)?;
-            let column = lowering.row_major_index(body, cols, eight, group)?;
+            let mut column = lowering.row_major_index(body, cols, eight, group)?;
             let result_column = lowering.row_major_index(body, cols, eight, pair)?;
             let stride = lowering.index(body, columns)?;
             let lower = lowering.index(body, 0)?;
@@ -278,6 +280,19 @@ impl<'c, 't> Lowering<'c, 't> {
                 let limit = lowering.index(body, height)?;
                 let partial = if height <= 8 { &mut top } else { &mut bottom };
                 *partial = append(body, arith::remui(*partial, limit, location)?)?;
+            }
+
+            // A channel group owns local output rows or columns. Shift only the corresponding input coordinates after
+            // wrapping short rows. Both inputs retain their full contraction and strides.
+            if let Some(first) = lowering.first_channel {
+                if height != left[1 - left_axis] {
+                    top = append(body, arith::addi(top, first, location)?)?;
+                    bottom = append(body, arith::addi(bottom, first, location)?)?;
+                }
+
+                if columns != right[1 - right_axis] {
+                    column = append(body, arith::addi(column, first, location)?)?;
+                }
             }
 
             let address = |body: &mut DetachedBlock<'c, 't>, index: usize| {
@@ -307,10 +322,15 @@ impl<'c, 't> Lowering<'c, 't> {
             let one = lowering.index(&mut reduction, 1)?;
             let mut registers = Vec::with_capacity(10);
 
-            // Pack consecutive values along K in PTX m16n8k16 row.col register order. A transposed input changes
-            // which axis has unit stride in memory but leaves the register order unchanged.
-            let left_stride = if left_axis == 0 { Some(lowering.index(&mut reduction, height)?) } else { None };
-            let right_stride = (right_axis == 0).then_some(stride);
+            // Pack consecutive values along K in PTX m16n8k16 row.col register order. A transposed input changes which
+            // axis has unit stride in memory but leaves the register order unchanged.
+            let left_stride = if left_axis == 0 { Some(lowering.index(&mut reduction, left[1])?) } else { None };
+            let right_stride = match right_axis {
+                0 if right[1] == columns => Some(stride),
+                0 => Some(lowering.index(&mut reduction, right[1])?),
+                _ => None,
+            };
+
             let mut pack = |input, row_stride, index, offset| {
                 let (start, step) = if let Some(width) = row_stride {
                     (lowering.row_major_index(&mut reduction, offset, width, index)?, width)
@@ -319,6 +339,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 };
                 lowering.pack_pair(&mut reduction, input, start, step)
             };
+
             for offset in [k, high] {
                 let first = pack(lhs, left_stride, top, offset)?;
                 registers.push(first);

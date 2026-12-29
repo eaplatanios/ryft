@@ -1,60 +1,61 @@
 //! Cross-device execution of a verified [peer protocol](PeerProtocol).
 //!
-//! All ranks run the same module. Every step is emitted once per rank and selected through the rank of the device. The
-//! runs of a rank split its other steps into phases, which surround the single copy of the local body and replace its
-//! [exchange points](GpuOperation::Exchange).
+//! All ranks run the same module, which contains the steps of every rank and selects them through the rank of the
+//! device. The runs of a rank split its other steps into phases, which surround the single copy of the local body and
+//! replace its [exchange points](GpuOperation::Exchange). For each launch, XLA supplies a table with the addresses of
+//! all buffers on all ranks.
 //!
 //! ```text
-//!   steps    …  Run  signal  wait  load-reduce  Run  signal
+//!   Steps    …  Run  signal  wait  load-reduce  Run  signal
 //!            │       └──────────┬────────────┘       └──┬──┘
-//!   module   phase 0 ─► body ─► phase 1 ─► body ─► … ─► last phase ─► [final rendezvous]
+//!   Module   phase 0 ─► body ─► phase 1 ─► body ─► … ─► last phase ─► [final rendezvous]
 //! ```
 //!
-//! One block of each rank follows the protocol. All of its threads join before thread zero publishes a signal. A single
-//! release fence at system scope covers the stores to all receivers. A wait polls with relaxed loads, and one acquire
-//! fence on thread zero then makes the preceding writes visible before the rest of the block continues. Splitting a
-//! semaphore into one word per sender avoids cross-device atomic updates.
+//! One block of each rank follows the protocol. All of its threads join before thread zero publishes a signal.
+//! One release fence at system scope covers the stores to all receivers. A wait polls with relaxed loads, and one
+//! acquire fence on thread zero then makes the preceding writes visible before the rest of the block continues.
+//! Splitting a semaphore into one word per sender avoids cross-device atomic updates.
 //!
 //! ```text
-//!                      rank 0                                 rank 1
+//!                      Rank 0                                 Rank 1
 //!              ┌────────────────────┐                 ┌────────────────────┐
-//!   semaphore  │ sender 0  sender 1 │                 │ sender 0  sender 1 │
+//!   Semaphore  │ sender 0  sender 1 │                 │ sender 0  sender 1 │
 //!              ├────────────────────┤                 ├────────────────────┤
-//!   rendezvous │    –      sender 1 │                 │ sender 0     –     │
+//!   Rendezvous │    –      sender 1 │                 │ sender 0     –     │
 //!              └────────────────────┘                 └────────────────────┘
 //! ```
 //!
 //! Each word grows monotonically. A wait for `n` after consuming `m` arrivals succeeds when the sum reaches `m + n`.
-//! Sampling the words at different times can delay success but cannot invent an arrival. The verifier checks all sender
-//! orders, bounds each sum by `u32::MAX` and proves progress with one local program per rank. The final rendezvous uses
-//! the last row. It prevents a rank from returning while another rank could still read or write its buffers, and exists
-//! only if the protocol [requires it](PeerProtocol::requires_final_rendezvous). A wait traps after about eight seconds,
-//! so the work between two signals of one rank must not exceed that time on another.
+//! Sampling the words at different times can delay success but cannot invent an arrival. The verifier checks all
+//! sender orders, bounds each sum by `u32::MAX` and proves progress with one local program per rank. The final
+//! rendezvous uses the last row. It prevents a rank from returning while another rank could still read or write its
+//! buffers, and exists only if the protocol [requires it](PeerProtocol::requires_final_rendezvous). A wait traps after
+//! about eight seconds, so the signals that it needs must arrive within that time.
 //!
 //! A multicast address is a virtual alias of the ordinary address of each copy. Two accesses through different aliases
-//! need an alias fence on the path that orders them. Thread zero fences before every signal, which covers all accesses
-//! of other ranks and those of this rank after the next wait. The whole block fences only when a rank might use both
-//! addresses of the same bytes without a signal and a wait in between. If thread zero has already fenced for a signal,
-//! a barrier of the block replaces that fence. The body counts as a use of every output. An update in place through a
-//! multicast address needs one more fence between the reads and the writes of each thread. Several blocks that share
-//! transfers only use ordinary addresses.
+//! need an alias fence on the path that orders them. If any transfer uses a multicast address, thread zero fences
+//! before every signal, which covers all accesses of other ranks and those of this rank after the next wait. The whole
+//! block fences only when a rank might use both addresses of the same bytes without a signal and a wait in between.
+//! If thread zero has already fenced for a signal, a barrier of the block replaces that fence. The body counts as a
+//! use of every output. An update in place through a multicast address needs one more fence between the reads and the
+//! writes of each thread. Transfers that several blocks share only use ordinary addresses.
 //!
-//! Several blocks can take part in two ways. Each block counts its arrival in one local word, and the last one acquires
-//! all earlier writes and performs the remaining steps of its rank. All other blocks exit. No block waits for another
-//! one, so a launch can have more blocks than the device can hold at once.
+//! Several blocks can take part in two ways. Each block counts its arrival in one local word, and the last one
+//! acquires all earlier writes and performs the remaining steps of its rank. All other blocks exit. No block waits for
+//! another one, so a launch can have more blocks than the device can hold at once.
 //!
 //! ```text
-//!   grid of blocks      every block   body ─► arrive
-//!                       last block              └─► phase 1 ─► [final rendezvous]
+//!   Grid of Blocks      Every Block   body ─► arrive
+//!                       Last Block              └─► phase 1 ─► [final rendezvous]
 //!
-//!   leading transfers   every block   its share ─► arrive
-//!                       last block                   └─► rest of phase 0 ─► body ─► phase 1 ─► …
+//!   Leading Transfers   Every Block   its share ─► arrive
+//!                       Last Block                   └─► rest of phase 0 ─► body ─► phase 1 ─► …
 //! ```
 //!
-//! - *Grid of Blocks:* Every block runs a program of the kernel. The protocol must start with the run and cannot have
-//!   exchange points, because a block cannot wait for one that might still be unscheduled.
-//! - *Leading Transfers:* A kernel with one block gets additional blocks for the transfers before its first run, signal
-//!   or wait. They read inputs that are ready at the launch and write separate ranges, so they need no order.
+//! - **Grid of Blocks:** Every block runs a program of the kernel. The protocol must start with the run and cannot
+//!   have exchange points, because a block cannot wait for one that might still be unscheduled.
+//! - **Leading Transfers:** A kernel with one block gets additional blocks for the transfers before its first run,
+//!   signal or wait. They read inputs that are ready at the launch and write separate ranges, so they need no order.
 //!   [`Plan::transfer_blocks`] chooses the number of blocks.
 
 use std::collections::BTreeMap;
@@ -75,8 +76,9 @@ use crate::kernels::gpu::{Error, Options, Target, source_hash};
 
 mod transfers;
 
-/// The pinned XLA collective metadata starts with four 64-bit words, including the rank in the first word.
-/// One row of addresses per physical buffer follows, with the rank varying fastest.
+/// Number of 64-bit words before the addresses in the pinned XLA collective metadata. The first one is the rank of the
+/// device. One row of addresses per physical buffer follows, with the rank varying fastest. If any output is symmetric,
+/// a last row holds the multicast address of every buffer.
 const HEADER_WORDS: usize = 4;
 
 /// LLVM dialect encoding of the relaxed `AtomicOrdering`, which LLVM calls monotonic.
@@ -113,7 +115,7 @@ pub(crate) struct PeerPlan {
     /// the last one keeps each rank from returning before all others are done.
     semaphores: usize,
 
-    /// Number of blocks that run the body on each rank.
+    /// Number of blocks that run the body on each rank, or zero if the grid is empty or dynamic.
     blocks: usize,
 }
 
@@ -129,11 +131,11 @@ struct Program {
 }
 
 impl Program {
-    /// Counts the transfers before the first run, signal or wait whose accesses need no order among each other. The
-    /// blocks that share them do not synchronize until all of their copies are done, so the count ends at the first
-    /// transfer that reads or writes a part of the destination of an earlier one. No transfer that counts writes what
-    /// an earlier one reads. Before the first run, a verified protocol only lets a transfer read local inputs, which
-    /// never change, and received outputs that an earlier transfer has stored, which end the count.
+    /// Counts the transfers before the first run, signal or wait whose accesses need no order among each other.
+    /// The blocks that share them do not synchronize until all of their copies are done, so the count ends at the
+    /// first transfer that reads or writes a part of the destination of an earlier one. No transfer that counts writes
+    /// what an earlier one reads. Before the first run, a verified protocol only lets a transfer read local inputs,
+    /// which never change, and received outputs that an earlier transfer has stored, which end the count.
     fn count_leading(steps: &[Step]) -> usize {
         let mut transfers = Vec::<&PeerTransfer>::new();
         for step in steps {
@@ -236,6 +238,7 @@ impl PeerPlan {
                             *value += count;
                             Release { rank, semaphore: slot(semaphore), value: *value }
                         });
+
                         actions.push(Step::Signal(releases.collect()));
                     }
                     PeerStep::Wait { semaphore, count } | PeerStep::Observe { semaphore, count } => {
@@ -244,6 +247,7 @@ impl PeerPlan {
                         if matches!(step, PeerStep::Wait { .. }) {
                             *value = threshold;
                         }
+
                         actions.push(Step::Wait { semaphore: slot(semaphore), threshold });
                     }
                     PeerStep::Load { .. }
@@ -253,6 +257,7 @@ impl PeerPlan {
                         let transfer = transfers.remove(&(rank, index)).ok_or_else(|| Error::Invalid {
                             message: format!("missing peer transfer at rank {rank} step {index}"),
                         })?;
+
                         actions.push(Step::Transfer(Box::new(transfer.clone())));
                     }
                 }
@@ -402,12 +407,14 @@ impl PeerPlan {
         Ok(())
     }
 
-    /// A private input supplies zeroed counters. Its alias follows the ordinary outputs. The handler appends
-    /// the device and host metadata pointers to this list. Only the device table enters the kernel.
+    /// Adds the device address table to the kernel arguments in `layout`. XLA passes the zeroed counters after the
+    /// inputs and again after the outputs, so the slot of every output grows by one and the table follows the second
+    /// copy. The kernel finds the counters through the table. XLA also appends a host table, which the kernel ignores.
     pub(super) fn buffer_layout(&self, mut layout: Vec<(usize, ArrayType)>, inputs: usize) -> Vec<(usize, ArrayType)> {
         for (slot, _) in &mut layout[inputs..] {
             *slot += 1;
         }
+
         let buffers = layout.len() + 2;
         let multicast = usize::from(!self.symmetric_outputs.is_empty());
         let words = HEADER_WORDS + buffers * (self.ranks() + multicast);
@@ -444,6 +451,7 @@ impl PeerPlan {
             offsets: Vec::new(),
             multicast: false,
         };
+
         let first = lowering.index(block, 0)?;
         let rank = memory.word(lowering, block, first)?;
         let rank = append(block, arith::trunci(rank, context.signless_integer_type(32), location)?)?;
@@ -462,6 +470,7 @@ impl PeerPlan {
             globals[buffer] = memory.buffer(lowering, block, slot, owner, &plan.buffer_types[buffer])?;
             Ok::<(), Error>(())
         };
+
         if !self.bindings.is_empty() {
             let ranks = lowering.index(block, self.ranks())?;
             let local = append(block, arith::index_castui(rank, context.index_type(), location)?)?;
@@ -473,6 +482,7 @@ impl PeerPlan {
                     PeerBinding::Output { parameter } => (parameter, plan.buffer_indices[parameter] + 1, 1),
                     _ => unreachable!("peer bindings checked at plan construction"),
                 };
+
                 let distance = lowering.index(block, distance)?;
                 let shifted = append(block, arith::addi(local, distance, location)?)?;
                 let owner = append(block, arith::remui(shifted, ranks, location)?)?;
@@ -480,8 +490,8 @@ impl PeerPlan {
             }
         }
 
-        // The group accesses the outputs of this rank while the body is paused. Use the addresses of the transfers in
-        // the body as well, so that no compiler pass can assume that only the body accesses an argument.
+        // All ranks can access the outputs of this rank while the body is paused. Use the addresses of the transfers
+        // in the body as well, so that no compiler pass can assume that only the body accesses an argument.
         if self.programs[0].phases.len() > 2 {
             let owner = append(block, arith::index_castui(rank, context.index_type(), location)?)?;
             for (parameter, &buffer) in plan.buffer_indices.iter().enumerate() {
@@ -655,9 +665,9 @@ pub(super) struct PeerSteps<'c, 't> {
 }
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Publishes the block's writes and runs the protocol through the next acquisition. A received peer output
-    /// now names the tile that the preceding rank wrote here. Verification requires a whole entry parameter,
-    /// so changing its backing buffer preserves the bounds and strides of every subsequent read.
+    /// Joins the block and runs the next phase of the protocol in the middle of the body. A received peer output then
+    /// names the tile that the preceding rank wrote here. Verification requires a whole entry parameter, so changing
+    /// its backing buffer preserves the bounds and strides of every subsequent read.
     pub(super) fn peer_exchange(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -791,16 +801,15 @@ impl<'c, 't> PeerMemory<'c, 't> {
         self.parameter_address(lowering, block, slot, base)
     }
 
-    /// Returns the address of the word that only `sender` writes in one of `rank`'s semaphores.
+    /// Returns the address of the word that only `sender` writes in one semaphore of the counter buffer at `base`.
     fn counter(
         &self,
         lowering: &Lowering<'c, 't>,
         block: &mut DetachedBlock<'c, 't>,
-        rank: usize,
+        base: KernelValue<'c, 't>,
         semaphore: usize,
         sender: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        let base = self.address(lowering, block, self.counters, rank)?;
         let bytes = (semaphore * self.ranks + sender) * size_of::<u32>();
         let offset = lowering.integer(block, 64, bytes as u64)?;
         let address = append(block, arith::addi(base, offset, lowering.location)?)?;
@@ -810,14 +819,14 @@ impl<'c, 't> PeerMemory<'c, 't> {
     /// Divides the leading transfers of every rank among all blocks of the launch.
     ///
     /// No block waits for another one here or while it [counts its arrival](PeerPlan::last_block). Each block can
-    /// therefore finish even if the device cannot hold all of them at once, and the last arrival always happens. That
-    /// block alone executes the steps that wait for other ranks. A rank without leading transfers only counts arrivals.
+    /// therefore finish even if the device cannot hold all of them at once, and one block always arrives last.
+    /// It alone executes the steps that wait for other ranks. A rank without leading transfers only counts arrivals.
     ///
     /// The transfers of a rank do not touch each other's destinations, so they need no order. They use ordinary
-    /// addresses, like the body. The start of a kernel orders all earlier accesses to its buffers, even through another
-    /// address of the same memory (PTX ISA, sections 8.9.4 and 8.9.5). Fences between these copies and later multicasts
-    /// can wait until the last arrival, because an alias fence applies to everything that precedes it in causality
-    /// order, including the copies of other blocks.
+    /// addresses, like the body. The start of a kernel orders all earlier accesses to its buffers, even through
+    /// another address of the same memory (PTX ISA, sections 8.9.4 and 8.9.5). Fences between these copies and later
+    /// multicasts can wait until the last arrival, because an alias fence applies to everything that precedes it in
+    /// causality order, including the copies of other blocks.
     fn leading_transfers(
         &self,
         lowering: &mut Lowering<'c, 't>,
@@ -876,6 +885,12 @@ impl<'c, 't> PeerMemory<'c, 't> {
         // orders these accesses for all threads, without another fence.
         let mut fenced = false;
 
+        // The address table does not change during a launch. Reading the addresses of the counters before the first
+        // step keeps these loads out of the time between the last transfer and its signal.
+        let counters = (0..self.ranks)
+            .map(|rank| self.address(lowering, block, self.counters, rank))
+            .collect::<Result<Vec<_>, _>>()?;
+
         for step in &program.phases[phase][leading..] {
             match step {
                 Step::Signal(releases) => {
@@ -890,7 +905,8 @@ impl<'c, 't> PeerMemory<'c, 't> {
                         // One fence makes each of the following relaxed stores publish the preceding writes.
                         lowering.fence_system(first, RELEASE)?;
                         for release in releases {
-                            let address = self.counter(lowering, first, release.rank, release.semaphore, rank)?;
+                            let base = counters[release.rank];
+                            let address = self.counter(lowering, first, base, release.semaphore, rank)?;
                             let value = lowering.integer(first, 32, release.value as u64)?;
                             let mut store = llvm::store(value, address, Some(4), false, location)?;
                             store.set_attribute("ordering", lowering.atomic_attribute(RELAXED));
@@ -904,11 +920,12 @@ impl<'c, 't> PeerMemory<'c, 't> {
                 }
                 Step::Wait { semaphore, threshold } => {
                     lowering.with_participants(block, Participants::FirstThread, |lowering, first| {
-                        let counters = (0..self.ranks)
-                            .map(|sender| self.counter(lowering, first, rank, *semaphore, sender))
+                        let words = (0..self.ranks)
+                            .map(|sender| self.counter(lowering, first, counters[rank], *semaphore, sender))
                             .collect::<Result<Vec<_>, _>>()?;
-                        self.wait(lowering, first, &counters, *threshold)
+                        self.wait(lowering, first, &words, *threshold)
                     })?;
+
                     block.append_operation(gpu::barrier(None, location)?)?;
 
                     if fenced {
@@ -1003,14 +1020,13 @@ impl<'c, 't> PeerMemory<'c, 't> {
         lowering.integer_intrinsic(block, "llvm.nvvm.barrier.cta.red.or.aligned.all", &[barrier, last], 1)
     }
 
-    /// Polls until the sum of the local `counters` reaches `threshold`. A runtime failure on another device cannot
-    /// strand this block indefinitely. Exhausting the poll budget traps the launch before any dependent access can
-    /// execute.
+    /// Polls until the sum of the local `words` reaches `threshold`. A runtime failure on another device cannot strand
+    /// this block indefinitely. Exhausting the poll budget traps the launch before any dependent access can execute.
     fn wait(
         &self,
         lowering: &Lowering<'c, 't>,
         block: &mut DetachedBlock<'c, 't>,
-        counters: &[KernelValue<'c, 't>],
+        words: &[KernelValue<'c, 't>],
         threshold: u32,
     ) -> Result<(), Error> {
         // A B200 takes about 240 ns per poll for any number of ranks, because the relaxed loads of a poll overlap.
@@ -1027,7 +1043,7 @@ impl<'c, 't> PeerMemory<'c, 't> {
         let mut poll = context.block(&[(word, location)]);
         let remaining = poll.argument(0)?.as_ref();
         let mut total = zero;
-        for &address in counters {
+        for &address in words {
             let mut load = llvm::load(address, word, Some(4), false, location)?;
             load.set_attribute("ordering", lowering.atomic_attribute(RELAXED));
             let value = append(&mut poll, load)?;
@@ -2468,10 +2484,12 @@ mod tests {
             let module = Compiler.module(&context, &verified, &target, &options, &KernelSchedule::default()).unwrap();
             let operations = operations(&module);
 
-            // Releases and transfers use pointers to global memory, while the body accesses its arrays through memrefs.
-            // It stores a shared snapshot, a shared result and the output on both sides of the point. The block joins
-            // before each release and before it uses acquired values. The last phase only contains the final
-            // rendezvous.
+            // Releases and transfers use pointers to global memory, while the body accesses its arrays through
+            // memrefs. It stores a shared snapshot, a shared result and the output on both sides of the point.
+            // The block joins before each release and before it uses acquired values. The last phase only contains the
+            // final rendezvous. Only the address table has 64-bit elements. The entry, each phase and each transfer
+            // start with their reads of it, so none of them delays a signal or a poll.
+            let word = context.signless_integer_type(64);
             let mut phases = Vec::new();
             for operation in &operations {
                 let ordering = operation.integer_attribute("ordering").map_or(0, |ordering| ordering.signless_value());
@@ -2482,6 +2500,7 @@ mod tests {
                     "llvm.load" if ordering == 2 => "poll",
                     "llvm.load" if operation.has_attribute(llvm::VOLATILE_ATTRIBUTE) => "read partial",
                     "llvm.store" if operation.has_attribute(llvm::VOLATILE_ATTRIBUTE) => "write total",
+                    "memref.load" if operation.result(0).unwrap().r#type().unwrap() == word => "address",
                     "memref.store" => "body",
                     "gpu.barrier" => "join",
                     _ => continue,
@@ -2490,10 +2509,10 @@ mod tests {
                     phases.push(phase);
                 }
             }
-            let wait = ["release", "signal", "poll", "acquire", "join"];
-            let exchange = [wait.as_slice(), &["read partial", "write total", "join"]].concat();
+            let wait = ["address", "join", "release", "signal", "poll", "acquire", "join"];
+            let exchange = [wait.as_slice(), &["address", "read partial", "write total", "join"]].concat();
             let body = ["body", "join"].repeat(3);
-            let expected = [body.clone(), exchange.repeat(N), body, wait.repeat(N)].concat();
+            let expected = [vec!["address"], body.clone(), exchange.repeat(N), body, wait.repeat(N)].concat();
             assert_eq!(phases, expected);
 
             assert_serializes(&module);

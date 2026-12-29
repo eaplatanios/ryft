@@ -551,6 +551,16 @@ fill its 16-row fragment and writes only the requested rows. Larger products and
 complete 16-row fragments. A product consumed only by an adjacent addition can write the sum directly after the
 contraction.
 
+When an ordinary warp kernel exceeds its shared memory budget, the compiler can read immutable matrices directly from
+parameter windows. If a loop still needs too much space, it can split a product sum and its tile reductions into groups
+of output columns. Each block repeats the read-only work and updates only its own columns. The compiler tries
+successively smaller groups by halving the width while the warp fragments still fit.
+
+For example, a derived attention gradient can assign channels `c` to one block. That block computes `dQ[:, c]`,
+`dK[:, c]`, and `dV[:, c]`. It still contracts all channels to compute attention scores and still reduces whole rows for
+normalization. Transposing a product before a store moves the split to the product's rows. The contraction order and the
+points at which the derivative rounds to `BF16` stay the same.
+
 ### Selecting Tensor Memory for Portable Products
 
 Pass `Options::default().with_mma(Mma::Tmem)` to compile a portable `left.dot::<f32>(right)`. With two `BF16` or two
@@ -1017,9 +1027,16 @@ and keeps the induction variable and uniform index arithmetic in registers. The 
 the loop carries unchanged, in which case the threads also hold its other unchanged scalars in registers. Other loops
 retain the predicate and bound checks in `scf.while`. An elementwise sum can update an accumulator in place when its
 old value feeds only that sum and the result returns only to the same position. A swap snapshots both old values first.
-In a loop that loads tiles and has no matrix product or write in its body, the elementwise operations that lead to a new
-value run in registers. For example, `total += left * right` stores only the new total. An intermediate result with
-several uses or with a consumer of another shape still goes through shared memory.
+
+The compiler can keep single-use arithmetic in registers. For example, `total += left * right` can store only the new
+total. When a write could change a tile, the load still takes a snapshot before the write. A consumer such as a sum can
+evaluate an expression over the snapshot as it reads each element. Several consumers can also widen the same stored
+`BF16` values to `F32` as they read them.
+
+Within a region, ordinary temporaries can share a slot once the last instruction that reads the earlier value has
+finished. A deferred expression extends the lifetime of its inputs through the instruction that evaluates it. A loop
+keeps its returned values live until it has copied them to the next iteration's carries. Prefetched tiles keep separate
+slots because a copy can start before the corresponding load in the loop body.
 
 To read a few runtime values such as sizes or offsets, pass each one as a read-only scalar parameter, or load it from a
 read-only parameter as a tile of a single element and reshape it to a scalar. Every thread then loads the value into a

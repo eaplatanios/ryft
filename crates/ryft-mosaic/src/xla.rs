@@ -26,7 +26,9 @@
 //! body using [`GpuOperation`]. XLA materializes peer inputs before the local custom call and routes peer outputs
 //! afterward. Pass a received output to a second call to order the two stages. This keeps the native buffer ABI
 //! unchanged and makes remote consumers visible to XLA's buffer assignment. The native collective barrier precedes
-//! the launch, so it cannot guarantee that local storage remains live through the last remote read.
+//! the launch, so it cannot guarantee that local storage remains live through the last remote read. A kernel that
+//! accesses the buffers of other devices itself therefore needs a verified [`PeerProtocol`]. Bind it with
+//! [`MosaicGpuCustomCallAdapter::bind_peers`].
 
 use std::sync::Arc;
 

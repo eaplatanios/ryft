@@ -1,6 +1,6 @@
-//! Copies and reductions over contiguous output windows of a verified peer protocol.
+//! Copies and reductions between contiguous windows of a verified peer protocol.
 //!
-//! Each thread reads from the sources in mesh order, combines the values in a register and writes the result to
+//! Each thread reads from the sources in mesh order, combines the values in registers and writes the result to
 //! every destination. With symmetric memory, a single `multimem` instruction can replace all the reads of an integer
 //! reduction or all the writes of a multicast. Except in such a reduction, transfers between disjoint, aligned windows
 //! move 16 bytes per thread at a time, regardless of the element type. Floating-point reductions keep their original
@@ -19,8 +19,8 @@ use crate::kernels::gpu::lowering::peers::{ACQUIRE_RELEASE, HEADER_WORDS, PeerMe
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, append};
 
 impl PeerPlan {
-    /// Returns the ordinary output slots that transfers access through multicast addresses, in result order. With
-    /// `shared`, several blocks share the leading transfers, which then use ordinary addresses and do not count.
+    /// Returns the ordinary output slots that transfers access through multicast addresses, in result order.
+    /// With `shared`, several blocks share the leading transfers through ordinary addresses, so these do not count.
     pub(super) fn multimem_outputs(&self, shared: bool) -> Vec<usize> {
         let mut outputs = Vec::new();
         for program in self.programs.iter() {
@@ -40,8 +40,9 @@ impl PeerPlan {
     }
 }
 
-/// Selects the side of a transfer that addresses the entire clique. A partial overlap needs the strip order of
-/// [`PeerMemory::transfer`] and ordinary accesses. In-place updates of exactly the same elements need no such order.
+/// Returns the side of a transfer that one `multimem` instruction can access on all ranks, if any. A partial overlap
+/// needs the strip order of [`PeerMemory::transfer`] and ordinary accesses. In-place updates of exactly the same
+/// elements need no such order.
 pub(super) fn multimem_access(transfer: &PeerTransfer, ranks: usize) -> Option<&PeerAccess> {
     let source = transfer.source();
     let destination = transfer.destination();
@@ -180,9 +181,9 @@ impl<'c, 't> PeerMemory<'c, 't> {
         })
     }
 
-    /// Emits the transfer on the issuing rank. All threads enter, and the caller joins them before the next step. With
-    /// `share`, the calling block copies only the groups that belong to its index among several blocks and uses
-    /// ordinary addresses. With many blocks on four or eight B200, one store per device takes less time than a
+    /// Emits the transfer on the issuing rank. All threads enter, and the caller joins them before the next step.
+    /// If `share` has the index of the calling block and the number of blocks, the block moves only its own groups and
+    /// uses ordinary addresses. With many blocks on four or eight B200, one store per device takes less time than a
     /// multicast, and it needs no alias fence.
     ///
     /// For disjoint windows each thread reads a group of independent elements before writing any of them.
@@ -191,15 +192,15 @@ impl<'c, 't> PeerMemory<'c, 't> {
     /// and forwards otherwise. Reading the whole strip before any thread writes preserves the snapshot with just
     /// one element per thread.
     ///
-    /// [`Self::steps`] orders the transfer with other accesses to the same memory. Only an update in place needs
-    /// a fence here, because its reads and writes use different addresses.
-    ///
     /// ```text
     ///                     Strip 2   Strip 1   Strip 0
     ///   Source           [a b c d | e f g h | i j k l]
     ///   Destination        [a b c d | e f g h | i j k l]
     ///                                   ◀─── order
     /// ```
+    ///
+    /// [`Self::steps`] orders the transfer with other accesses to the same memory. Only an update in place needs
+    /// a fence here, because its reads and writes use different addresses.
     pub(super) fn transfer(
         &self,
         lowering: &mut Lowering<'c, 't>,
@@ -246,6 +247,7 @@ impl<'c, 't> PeerMemory<'c, 't> {
                 let base = self.parameter_address(lowering, block, slot, allocation)?;
                 return Ok(vec![append(block, arith::addi(base, offset, location)?)?]);
             }
+
             (0..self.ranks)
                 .filter(|rank| access.owners() & (1 << rank) != 0)
                 .map(|rank| {
@@ -391,6 +393,7 @@ impl<'c, 't> PeerMemory<'c, 't> {
                     body,
                     arith::cmpi(index, last, IntegerComparisonPredicate::UnsignedLessThanOrEqual, location)?,
                 )?;
+
                 let index = append(body, arith::minui(index, last, location)?)?;
                 let index = if reverse { append(body, arith::subi(last, index, location)?)? } else { index };
                 emit(lowering, body, &[index], Some(active))
@@ -447,6 +450,7 @@ impl<'c, 't> Lowering<'c, 't> {
             PeerReduction::Or => ("or", 'b'),
             PeerReduction::Xor => ("xor", 'b'),
         };
+
         let width = data_type.bit_width();
         let assembly = format!("multimem.ld_reduce.relaxed.sys.global.{operation}.{kind}{width} $0, [$1];");
         let constraints = if width == 32 { "=r,l,~{memory}" } else { "=l,l,~{memory}" };
@@ -470,6 +474,7 @@ impl<'c, 't> Lowering<'c, 't> {
         } else {
             value
         };
+
         let assembly = format!("multimem.st.relaxed.sys.global.u{width} [$1], $0;");
         let constraints = if width == 32 { "=r,l,0,~{memory}" } else { "=l,l,0,~{memory}" };
         self.inline_assembly(block, &assembly, constraints, &[pointer, bits], word.as_ref())?;
@@ -491,6 +496,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let position = self.integer(block, 32, index as u64)?;
             *input = append(block, llvm::extract_element(value, position, word.as_ref(), self.location)?)?;
         }
+
         let assembly = "multimem.st.relaxed.sys.global.v4.f32 [$1], {$0, $3, $4, $5};";
         self.inline_assembly(block, assembly, "=r,l,0,r,r,r,~{memory}", &inputs, word.as_ref())?;
         Ok(())
@@ -523,6 +529,7 @@ impl<'c, 't> Lowering<'c, 't> {
             DataType::F16 | DataType::BF16 => value,
             _ => return Ok(value),
         };
+
         append(block, arith::extf(value, context.float32_type(), location)?)
     }
 
