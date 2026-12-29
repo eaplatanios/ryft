@@ -1373,6 +1373,8 @@ impl Plan {
         let counts = atom_use_counts(body);
         let mut fragments = HashSet::new();
         let mut axes = HashMap::new();
+        let producers = kernel.producers(body.id())?;
+        let mut rounded = HashMap::new();
         axes.insert(ValueId::new(entry.id(), initial), 1);
         axes.insert(ValueId::new(entry.id(), result), 1);
         let mut needed = HashMap::from([(sum, 1)]);
@@ -1401,6 +1403,21 @@ impl Plan {
 
             let &[value] = instruction.outputs() else { continue };
             let id = ValueId::new(body.id(), value);
+
+            // A product rounded at its only use can write the converted vector directly from tensor memory.
+            // This also applies to full-width contractions feeding the partitioned updates.
+            if !self.matrix.warp
+                && let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::ConvertElementType(cast))) =
+                    instruction.operation()
+                && !cast.bitcast()
+                && matches!(cast.data_type(), DataType::BF16 | DataType::F16)
+                && counts[inputs[0].index()] == 1
+                && let Some(index) = producers.get(inputs[0])
+                && self.matrix.placement.contains(InstructionId::new(body.id(), index))
+            {
+                rounded.insert(ValueId::new(body.id(), inputs[0]), cast.data_type());
+            }
+
             if let Some(axis) = needed.remove(&value) {
                 if counts[value.index()] != 1 {
                     return None;
@@ -1414,11 +1431,15 @@ impl Plan {
                     ArrayOperation::Add(_) if value == sum => {
                         needed.insert(*inputs.iter().find(|&&input| input != carry)?, axis);
                     }
-                    ArrayOperation::ConvertElementType(_) => {
-                        needed.insert(inputs[0], axis);
-                    }
-                    ArrayOperation::Transpose(transpose) => {
-                        needed.insert(inputs[0], transpose.permutation().normalize(2).ok()?[axis]);
+                    ArrayOperation::ConvertElementType(_) | ArrayOperation::Transpose(_) => {
+                        let input_axis = match operation {
+                            ArrayOperation::Transpose(transpose) => transpose.permutation().normalize(2).ok()?[axis],
+                            _ => axis,
+                        };
+                        needed.insert(inputs[0], input_axis);
+                        if !self.matrix.warp {
+                            deferred.insert(id);
+                        }
                     }
                     ArrayOperation::Dot(_) if axis == 1 || width <= 16 || width.is_multiple_of(16) => {}
                     _ => return None,
@@ -1457,6 +1478,9 @@ impl Plan {
                 dimensions[axis] = width;
                 *array = ArrayType::new_static(array.data_type(), dimensions);
             }
+            if let Some(&data_type) = rounded.get(id) {
+                *array = array.clone().with_data_type(data_type);
+            }
             !deferred.contains(id)
         });
 
@@ -1472,9 +1496,9 @@ impl Plan {
     ///
     /// A slot stays busy through the instruction that reads it, including the write of that instruction's result.
     /// A deferred expression reads its inputs at its consumers. Walk backwards first to extend their lifetimes,
-    /// then give each result the smallest available slot that can hold it. The returned vector maps an index in
-    /// [`Self::storage`] to the index of the buffer whose bytes it can reuse. An empty vector means that every
-    /// buffer keeps its own storage.
+    /// then give each result the smallest available slot that can hold it. The returned vector maps each reusable
+    /// buffer in `buffers` to its physical owner. [`Self::storage`] comes first, followed by the packing buffers of
+    /// partitioned products. Any remaining buffers keep their own storage.
     ///
     /// For partitioned updates this also separates the lifetimes of the prefix and final loop in `regions`,
     /// allowing the latter to reuse an entire earlier accumulator.
@@ -1636,6 +1660,34 @@ impl Plan {
             }
         }
 
+        // Partitioned products wait for completion before the next one starts. Each packs at most two
+        // inputs. Share the larger buffers with one another and the smaller ones with one another so that
+        // a product with a large left input can reuse the space of one with a large right input.
+        if self.partitioned_update.is_some() && !self.matrix.warp {
+            let mut groups = [Vec::new(), Vec::new()];
+            let mut inputs = Vec::with_capacity(2);
+            for (_, arrays) in &self.instruction_scratch {
+                for array in arrays {
+                    let bytes = ArrayAddressing::new(array.clone()).unwrap().storage_byte_len();
+                    inputs.push((bytes, slots.len()));
+                    slots.push(None);
+                }
+
+                inputs.sort_unstable();
+                for (group, input) in groups.iter_mut().zip(inputs.drain(..).rev()) {
+                    group.push(input);
+                }
+            }
+
+            for group in groups {
+                if let Some(&(_, owner)) = group.iter().max() {
+                    for (_, index) in group {
+                        slots[index] = (index != owner).then_some(owner);
+                    }
+                }
+            }
+        }
+
         slots
     }
 
@@ -1664,17 +1716,20 @@ impl Plan {
             return resources;
         }
 
-        let bytes = |array: &ArrayType| ArrayAddressing::new(array.clone()).unwrap().storage_byte_len();
-
-        // Several typed views of a temporary can start at the same offset. Count the largest one once.
+        // Several typed views of a temporary or packing buffer can start at the same offset.
+        // Count the largest one once per region.
         let mut sizes = HashMap::<_, usize>::new();
-        for ((id, array), &offset) in self.storage.iter().zip(&self.shared_memory.offsets) {
-            if let Some(usage) = resources.get_mut(id.region().index()) {
-                let size = sizes.entry((id.region(), offset)).or_default();
+        let mut account = |region: RegionId, offset, array: &ArrayType| {
+            if let Some(usage) = resources.get_mut(region.index()) {
+                let size = sizes.entry((region, offset)).or_default();
                 let previous = *size;
-                *size = previous.max(bytes(array));
+                *size = previous.max(ArrayAddressing::new(array.clone()).unwrap().storage_byte_len());
                 usage.shared_bytes += *size - previous;
             }
+        };
+        let mut offsets = self.shared_memory.offsets.iter();
+        for (id, array) in &self.storage {
+            account(id.region(), *offsets.next().unwrap(), array);
         }
 
         // Only the physical owner retains a scratch allocation. Charge the same bytes to each other body
@@ -1686,11 +1741,13 @@ impl Plan {
             }
         }
         for (id, arrays) in &self.instruction_scratch {
-            let size = arrays.iter().map(bytes).sum::<usize>();
-            resources[id.region().index()].shared_bytes += size;
-            if let Some(regions) = users.get(id) {
-                for region in regions {
-                    resources[region.index()].shared_bytes += size;
+            for array in arrays {
+                let offset = *offsets.next().unwrap();
+                account(id.region(), offset, array);
+                if let Some(regions) = users.get(id) {
+                    for &region in regions {
+                        account(region, offset, array);
+                    }
                 }
             }
         }
@@ -7425,9 +7482,9 @@ mod tests {
         let tensor = normalized::definition::<128, 64, 256>(&full, &full, &full).unwrap();
 
         let context = MlirContext::new();
-        for (definition, mma, target, budget, groups) in [
-            (&warp, Mma::Warp, Target::new(12, 1).unwrap(), 32, 2),
-            (&tensor, Mma::Tmem, Target::new(10, 0).unwrap(), 227, 4),
+        for (definition, mma, target, budget, width) in [
+            (&warp, Mma::Warp, Target::new(12, 1).unwrap(), 32, 64),
+            (&tensor, Mma::Tmem, Target::new(10, 0).unwrap(), 227, 128),
         ] {
             let kernel = definition.verify().unwrap();
             let target = target.with_maximum_shared_memory_bytes(budget * 1024).unwrap();
@@ -7438,21 +7495,29 @@ mod tests {
                 let pullback = kernel.pullback_with_saved_outputs(&[0, 1, 2], &[0], saved).unwrap();
                 let gradient = pullback.definitions()[0].verify().unwrap();
                 let plan = Plan::new(&gradient, &target, &options, &schedule).unwrap();
-                assert_eq!(plan.channel_groups, Some((groups, 64)));
+                assert_eq!(plan.channel_groups, Some((2, width)));
+                let resources = plan.loop_resources(&gradient);
+                assert!(resources.iter().all(|usage| usage.shared_bytes <= budget * 1024));
 
                 let module = Compiler.module(&context, &gradient, &target, &options, &schedule).unwrap();
-                assert_serializes(&module);
-
                 if mma == Mma::Tmem {
                     // Only the three gradient products split. The scores, their cotangents and any
                     // recomputed numerator still need every channel.
                     let entry = gradient.definition().body().entry_region_ref();
                     let products =
                         entry.instructions_in_closure().filter(|(id, _)| plan.matrix.placement.contains(*id));
-                    let split = products.filter(|(id, _)| plan.product_description(*id).contains("across 4 blocks"));
+                    let split = products.filter(|(id, _)| plan.product_description(*id).contains("across 2 blocks"));
                     assert_eq!(split.count(), 3);
+
                     assert!(module.to_string().contains("tcgen05.mma"));
+                    assert!(operations(&module).iter().any(|op| {
+                        op.name().as_str() == Ok("llvm.inline_asm")
+                            && op.has_attribute("has_side_effects")
+                            && op.string_attribute("asm_string").unwrap().string().as_str() == Ok("mov.b32 $0, $1;")
+                    }));
                 }
+
+                assert_serializes(&module);
             }
         }
     }

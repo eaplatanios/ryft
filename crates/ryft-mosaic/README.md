@@ -578,8 +578,10 @@ storage. A full result used by later operations can still require its own shared
 
 Like `Mma::Warp`, an ordinary single-block `Mma::Tmem` kernel can split a loop sum and its tile reductions when the
 full computation exceeds the shared memory budget. Each group must fit the native product shapes. A split along rows
-requires 64 or 128 rows per group and a left input packed in shared memory. The compiler packs immutable inputs
-directly from their windows and tries wider matrix instructions again once the smaller tiles fit.
+requires 64 or 128 rows per group and a left input packed in shared memory. The compiler packs immutable inputs directly
+from their windows. Sequential products share packing buffers, even when their input shapes differ. If a product's only
+use converts it to `BF16` or `F16`, the compiler can round it as it leaves tensor memory and store only the narrower
+tile in shared memory. It then retries wider matrix instructions.
 
 For example, a derived attention gradient can assign channels `c` to one block. That block computes `dQ[:, c]`,
 `dK[:, c]`, and `dV[:, c]`. It still contracts all channels to compute attention scores and still reduces whole rows for

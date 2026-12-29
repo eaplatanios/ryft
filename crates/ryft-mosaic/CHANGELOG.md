@@ -247,7 +247,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Single-block `F16` and `BF16` tensor memory products can also compute 64 or 256 output rows.
 - When a `Mma::Warp` or ordinary `Mma::Tmem` kernel exceeds the shared memory budget, the compiler can read immutable
   matrices on demand and split a loop sum and its tile reductions across blocks. Derived attention gradients can use
-  native products for separate groups of output channels while preserving full-width contractions.
+  native products for separate groups of output channels while preserving full-width contractions. Tensor memory
+  products can share packing buffers and round single-use results on load so that fewer groups repeat those
+  contractions.
 - The GPU compiler now reuses shared memory across temporaries with disjoint lifetimes and evaluates more single-use
   expressions directly in their consumers. A product sum split across blocks can also save its unnormalized output
   alongside the normalized result.

@@ -1135,7 +1135,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.tmem_issue_event(event)?;
                 self.tmem_pack(block, left.reference(), buffer, 0, 32, signs[0])?;
             }
-            let descriptor = self.tmem_descriptor(block, buffer, left_width * element_bytes)?;
+            let descriptor = self.tmem_descriptor(block, buffer, left_width * element_bytes, 32)?;
             if let Some(metadata) = metadata {
                 ProductInput::Sparse {
                     values: descriptor,
@@ -1159,7 +1159,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let event = SynchronizationEvent::PackTensorInput { token: owner, buffer: (instruction, position) };
             self.tmem_issue_event(event)?;
             self.tmem_pack(block, right, buffer, right_axis, swizzle, signs[1])?;
-            self.mma_descriptor(block, buffer, matrix_descriptor(contraction * element_bytes, swizzle))?
+            self.tmem_descriptor(block, buffer, contraction * element_bytes, swizzle)?
         };
 
         // The two types differ only in mixed FP8 products.
@@ -1345,7 +1345,7 @@ impl<'c, 't> Lowering<'c, 't> {
         transport: KernelValue<'c, 't>,
     ) -> Result<KernelValue<'c, 't>, Error> {
         self.tmem_pack(block, window, transport, 0, 32, None)?;
-        self.tmem_descriptor(block, transport, window.shape[1] * 2)
+        self.mma_descriptor(block, transport, matrix_descriptor(window.shape[1] * 2, 32))
     }
 
     /// Describes a 128-row left-hand side input of 16-bit elements that is already packed with the 32-byte swizzle.
@@ -2422,8 +2422,8 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     ///   - `source`: Tensor memory columns to load.
     ///   - `outputs`: Array window with contiguous columns that receives the rows and an optional second window.
-    ///     A complete global window may narrow `F32` values to `F16` or `BF16` after the row arithmetic. The
-    ///     second window receives those rounded values widened back to `F32`.
+    ///     A shared or complete global window may narrow `F32` values to `F16` or `BF16` after the row arithmetic.
+    ///     A second global window receives those rounded values widened back to `F32`.
     ///   - `operations`: Operations to apply in order to each vector before storing it.
     ///   - `mask`: Optional Boolean column that selects the rows to store. It requires a narrowed global window.
     ///   - `reduction`: Optional extremum, absolute value flag and destination for one `F32`, `I32`, or `U32`
@@ -2714,22 +2714,28 @@ impl<'c, 't> Lowering<'c, 't> {
             let column = self.index(block, column * elements_per_column)?;
             let index = append(block, arith::addi(row_start, column, self.location)?)?;
             let data_type = output.buffer.r#type.data_type();
-            if packed_type.is_none() && data_type != source.accumulation_type {
+            let values = if packed_type.is_none() && data_type != source.accumulation_type {
                 let (rounded, packed) = self.tmem_round_and_pack(block, values, data_type, width / 2)?;
-                match selected {
-                    Some(selected) => {
-                        self.when(block, selected, |block| self.store_global_vector(block, output, index, packed))?;
+                if matches!(output.buffer.storage, Storage::Global(_)) {
+                    match selected {
+                        Some(selected) => {
+                            self.when(block, selected, |block| self.store_global_vector(block, output, index, packed))?;
+                        }
+                        None => self.store_global_vector(block, output, index, packed)?,
                     }
-                    None => self.store_global_vector(block, output, index, packed)?,
+
+                    if let Some((window, start)) = widened {
+                        let floats = append(block, arith::extf(rounded, values.r#type()?, self.location)?)?;
+                        let index = append(block, arith::addi(start, column, self.location)?)?;
+                        self.store_global_vector(block, window, index, floats)?;
+                    }
+                    continue;
                 }
 
-                if let Some((window, start)) = widened {
-                    let floats = append(block, arith::extf(rounded, values.r#type()?, self.location)?)?;
-                    let index = append(block, arith::addi(start, column, self.location)?)?;
-                    self.store_global_vector(block, window, index, floats)?;
-                }
-                continue;
-            }
+                rounded
+            } else {
+                values
+            };
 
             self.record_access(&output.buffer, ReferenceAccessMode::Write);
             block.append_operation(vector::store(
@@ -3704,9 +3710,10 @@ impl<'c, 't> Lowering<'c, 't> {
         // load until then. Group rounds of the threads so that their loads from global memory are in flight together.
         // The limit of four rounds is a register budget of at most 16 live words. Only `F16` and `BF16` inputs form
         // groups because the effect on the vectors and signs of the other types has not been measured.
+        // Channel groups can read full contraction tiles through views. Group those scalar loads too.
+        // Elsewhere, keep view loops small because each element can require several operations and branches.
         let count = local_major * contraction / vector_width;
-        // A view can expand into several operations and branches per element. Keep its loop body small.
-        let rounds = if element_bytes == 2 && !deferred {
+        let rounds = if element_bytes == 2 && (!deferred || self.first_channel.is_some()) {
             (2..=4).rev().find(|rounds| count.is_multiple_of(128 * rounds)).unwrap_or(1)
         } else {
             1
@@ -4073,8 +4080,20 @@ impl<'c, 't> Lowering<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         value: KernelValue<'c, 't>,
         row_bytes: usize,
+        swizzle: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        self.mma_descriptor(block, value, matrix_descriptor(row_bytes, 32))
+        let fields = matrix_descriptor(row_bytes, swizzle);
+        if self.first_channel.is_some() {
+            // Keep only the shared address live across the loop. Otherwise LLVM can hoist a separate
+            // 64-bit descriptor for each step of each product in the group.
+            let address = append(block, memref::extract_aligned_pointer_as_index(value, self.location)?)?;
+            let word = self.mlir_context.signless_integer_type(32);
+            let address = append(block, arith::index_castui(address, word, self.location)?)?;
+            let address = self.product_address(block, address)?;
+            self.tmem_descriptor_at(block, address, fields)
+        } else {
+            self.mma_descriptor(block, value, fields)
+        }
     }
 
     /// Combines the 32-bit shared byte address of a product input with its descriptor fields into a 64-bit descriptor.
