@@ -324,7 +324,7 @@ impl<'c, 't> PeerMemory<'c, 't> {
         if !source.overlaps(destination) {
             let threads = lowering.synchronization[0].participants().get() as usize;
             let (rounds, _) = groups(transfer, threads);
-            lowering.strided_rounds(block, count, threads, rounds, share, |lowering, body, indices| {
+            lowering.strided_rounds(block, count, threads, 1, rounds, share, |lowering, body, indices| {
                 emit(lowering, body, indices, None)
             })?;
         } else {

@@ -92,6 +92,8 @@
 //!     [`Options::with_approximate_exp`](crate::kernels::gpu::Options::with_approximate_exp) replaces only
 //!     default-accuracy `F32` exponentials with a hardware approximation.
 
+use std::rc::Rc;
+
 use ryft_core::{
     Accuracy, Array, ArrayAddressing, ArrayIrOperation, ArrayMemberType, ArrayOperation, ArrayType,
     ComparisonDirection, DataType, Operation, ReduceOperation, ReductionKind, RoundingMethod, ShiftKind, Typed,
@@ -108,7 +110,7 @@ use ryft_mlir::{
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::{
-    Buffer, KernelValue, Lowering, Participants, Storage, append, element_count, shape,
+    Buffer, KernelValue, Lowering, Participants, ScalarView, Storage, append, element_count, shape,
 };
 
 /// Checks that the scalar lowering implements `operation` exactly for these input and output types.
@@ -467,10 +469,10 @@ pub(super) fn integer_predicate(direction: ComparisonDirection, signed: bool) ->
 impl<'c, 't> Lowering<'c, 't> {
     /// Validates `operation` and emits the code that writes its complete result to the physical storage of `output`.
     ///
-    /// Each computation thread owns a disjoint set of output elements, which [`Self::distributed`] assigns. The one
-    /// exception is a constant with differing elements, which the first thread writes alone. Nothing is emitted for
-    /// an empty output. This function emits no barrier, so the caller must synchronize the threads before any of them
-    /// consumes another thread's elements.
+    /// Each computation thread owns a disjoint set of output elements, which [`Self::distributed_groups`] assigns, or
+    /// [`Self::distributed`] for a constant with equal elements. A constant with differing elements is the one
+    /// exception, which the first thread writes alone. Nothing is emitted for an empty output. This function emits no
+    /// barrier, so the caller must synchronize the threads before any of them consumes another thread's elements.
     ///
     /// Every operation except a constant goes through [`Self::view_element`], which also evaluates deferred outputs and
     /// individual elements assigned to selected warps.
@@ -511,19 +513,25 @@ impl<'c, 't> Lowering<'c, 't> {
             return Ok(());
         }
 
-        self.distributed(block, count, |lowering, body, index| {
-            let result = lowering.view_element(body, operation, inputs, &output.r#type, index)?;
-            lowering.store(body, output, index, result)
-        })
+        let view = ScalarView::Array { operation: operation.clone(), inputs: inputs.to_vec() };
+        let source =
+            Buffer { owner: output.owner, storage: Storage::View(Rc::new(view)), r#type: output.r#type.clone() };
+
+        self.distributed_groups(
+            block,
+            count,
+            &source,
+            |lowering, body, index| lowering.load(body, &source, index),
+            |lowering, body, index, result| lowering.store(body, output, index, result),
+        )
     }
 
     /// Computes the element at flat row-major `index` of a validated array expression and returns it in a register.
     ///
-    /// [`Self::array`] calls this function for each element that a thread owns. [`Self::load`] calls it for a deferred
-    /// output (i.e., [`ScalarView::Array`](crate::kernels::gpu::lowering::ScalarView::Array)), so a consumer may load
-    /// the element directly when all of its sources remain available. That avoids a shared allocation and a barrier for
-    /// the entire result. Inputs can themselves be deferred, in which case their loads recurse. `index` must lie within
-    /// `output`.
+    /// [`Self::load`] calls this function for the elements that a thread owns in [`Self::array`] and for a deferred
+    /// output (i.e., [`ScalarView::Array`]), so a consumer may load the element directly when all of its sources remain
+    /// available. That avoids a shared allocation and a barrier for the entire result. Inputs can themselves be
+    /// deferred, in which case their loads recurse. `index` must lie within `output`.
     pub(super) fn view_element(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -3041,7 +3049,7 @@ mod tests {
         let mlir_context = MlirContext::new();
         let operation = ArrayOperation::Select(SelectOperation::new());
         let module = verified_module(&mlir_context, &definition(operation, vec![mask, page, scalar], 3));
-        let [select] = named_operations(&module, "arith.select");
+        let [select, ..] = named_operations::<16>(&module, "arith.select");
         let index = select.parent_block().unwrap().unwrap().argument(0).unwrap().as_ref();
 
         // Both full pages use the same flat index. The scalar load is always at zero.
@@ -3213,10 +3221,11 @@ mod tests {
 
             let mlir_context = MlirContext::new();
             let module = verified_module(&mlir_context, &definition);
-            let stores = operations(&module)
-                .into_iter()
-                .filter(|operation| operation.name().as_str() == Ok("memref.store"))
-                .collect::<Vec<_>>();
+
+            // The first store to each buffer belongs to the element at the loop index.
+            let mut stores = operations(&module);
+            stores.retain(|operation| operation.name().as_str() == Ok("memref.store"));
+            stores.dedup_by_key(|store| store.operand_value(1).unwrap());
             let result = stores[shapes.len()];
             for (index, expected) in expected.into_iter().enumerate() {
                 let index = index as i64;
@@ -3257,7 +3266,7 @@ mod tests {
         let mlir_context = MlirContext::new();
         let definition = join::definition(&ArrayType::new_static(DataType::F32, [12, 8])).unwrap();
         let module = verified_module(&mlir_context, &definition);
-        let [sum] = named_operations(&module, "arith.addf");
+        let [sum, _] = named_operations(&module, "arith.addf");
         let element = producer(sum.operand_value(1).unwrap());
         assert_eq!(element.name().as_str(), Ok("scf.if"));
         for branch in [0, 1] {
@@ -3304,7 +3313,7 @@ mod tests {
         let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
 
         // The conversion consumes the full matrix expression directly. The denominator is shared across 128 rows.
-        let [conversion] = named_operations(&module, "arith.truncf");
+        let [conversion, ..] = named_operations::<16>(&module, "arith.truncf");
         let division = producer(conversion.operand_value(0).unwrap());
         assert_eq!(division.name().as_str(), Ok("arith.divf"));
         let numerator = producer(division.operand_value(0).unwrap());

@@ -2811,11 +2811,11 @@ mod tests {
         KernelSchedule, KernelSetting,
     };
     use ryft_macros::kernel;
-    use ryft_mlir::{Context, Operation as MlirOperation};
+    use ryft_mlir::{Block, Context, Operation as MlirOperation, Region, Value};
 
     use crate::kernels::gpu::authoring::tmem_scaled_matmul;
     use crate::kernels::gpu::lowering::tests::{
-        assert_serializes, double_projection_definition, integer_constant, loop_id, producer,
+        assert_serializes, double_projection_definition, evaluate, integer_constant, is_shared, loop_id, producer,
         scaled_projection_definition,
     };
     use crate::kernels::gpu::quantization::{mxfp8_quantize, nvfp4_quantize};
@@ -3665,13 +3665,31 @@ mod tests {
         assert!(layout.offsets[ring] <= layout.offsets[tile]);
         assert!(layout.offsets[tile] + 8192 <= layout.offsets[ring] + 3 * 8192);
 
-        // The division runs inside the guarded store, once per element in this block's half of the result.
+        // The division runs inside the loop of the store, once per element in this block's half of the result.
         let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
-        let [division] = named_operations(&module, "arith.divf");
-        let guard = division.parent_operation().unwrap().unwrap();
-        assert_eq!(guard.name().as_str(), Ok("scf.if"));
-        let elements = guard.parent_operation().unwrap().unwrap();
+        let [division, ..] = named_operations::<16>(&module, "arith.divf");
+        let elements = division.parent_operation().unwrap().unwrap();
+        assert_eq!(elements.name().as_str(), Ok("scf.for"));
         assert_eq!(integer_constant(elements.operand_value(1).unwrap()), 128 * 128);
+
+        // Only the compute threads of the first block store the factors, which do not depend on the channels.
+        let [launch] = named_operations(&module, "gpu.launch");
+        let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let argument = |index: usize| body.argument(index).unwrap().as_ref();
+        let mut stores = operations(&module);
+        stores.retain(|operation| operation.name().as_str() == Ok("memref.store"));
+        stores.retain(|store| !is_shared(store.operand_value(1).unwrap()));
+        let factors = stores.last().unwrap().parent_operation().unwrap().unwrap().parent_operation().unwrap().unwrap();
+        assert_eq!(factors.name().as_str(), Ok("scf.for"));
+        let compute = factors.parent_operation().unwrap().unwrap();
+        let guard = compute.parent_operation().unwrap().unwrap();
+        assert_eq!(guard.name().as_str(), Ok("scf.if"));
+        let selected = [0, 1].map(|index| {
+            let sizes = (1..12).map(|position| (argument(position), usize::from(position >= 6)));
+            evaluate(guard.operand_value(0).unwrap(), sizes.chain([(argument(0), index)]).collect())
+        });
+
+        assert_eq!(selected, [1, 0]);
         assert_serializes(&module);
     }
 
@@ -3770,6 +3788,9 @@ mod tests {
                     _ => {}
                 }
             }
+
+            // Each loop over elements covers several of them per iteration.
+            sequence.dedup();
             assert_eq!(sequence, ["convert", "commit", "wait", "commit", "exp", "wait"]);
             assert_serializes(&module);
         }

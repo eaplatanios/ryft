@@ -1707,7 +1707,8 @@ mod tests {
     fn test_hopper_matmul() {
         // Adding -256 to the first element gives 0 if the kernel first rounds its product of 257 to `BF16`, and 1 for
         // the `F32` output. Each addend tile has one copy, while each streamed input has one before and one inside the
-        // loop. Two blocks with separate programs share the copies of one input.
+        // loop. Two blocks with separate programs share the copies of one input. The loop that adds the tile covers
+        // four elements per iteration.
         for (data_type, addend_type, product_type, addends) in [
             (DataType::F16, None, WgmmaType::F16, 0),
             (DataType::BF16, None, WgmmaType::Bf16, 0),
@@ -1732,7 +1733,7 @@ mod tests {
                 let kernel = matmul(data_type, data_type, addend_type, launch, axes);
                 assert_eq!(
                     check_hopper_kernel(&kernel, product_type, vec![(inputs.clone(), expected.clone())]),
-                    [4, 1, 1, copies + addends, 0, addends, private, shared],
+                    [4, 1, 1, copies + addends, 0, 4 * addends, private, shared],
                 );
             }
         }
@@ -1740,7 +1741,7 @@ mod tests {
 
     #[test]
     fn test_hopper_mixed_matmul() {
-        // Every contracted tile contains all signed 8-bit values.
+        // Every contracted tile contains all signed 8-bit values. The loop that converts them covers 16 per iteration.
         let left_element = |row: usize, index: usize| ((row * CONTRACTED + index) % 256) as f32 - 128.0;
         for (data_type, product_type) in [(DataType::F16, WgmmaType::F16), (DataType::BF16, WgmmaType::Bf16)] {
             let inputs = vec![
@@ -1755,7 +1756,7 @@ mod tests {
                 let kernel = matmul(DataType::I8, data_type, None, launch, axes);
                 assert_eq!(
                     check_hopper_kernel(&kernel, product_type, vec![(inputs.clone(), expected.clone())]),
-                    [4, 1, 1, copies, 1, 0, private, shared],
+                    [4, 1, 1, copies, 16, 0, private, shared],
                 );
             }
         }

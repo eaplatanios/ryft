@@ -3639,7 +3639,7 @@ impl<'c, 't> Lowering<'c, 't> {
         };
 
         self.with_participants(block, Participants::Compute, |lowering, body| {
-            lowering.strided_rounds(body, count, 128, rounds, None, |lowering, body, indices| {
+            lowering.strided_rounds(body, count, 128, 1, rounds, None, |lowering, body, indices| {
                 let element = element_type(lowering.mlir_context, source.r#type.data_type())?;
                 let mut loaded = Vec::with_capacity(indices.len());
                 for &index in indices {
@@ -6407,6 +6407,7 @@ mod tests {
                 assert_eq!(mapped_rows, [(256, 128), (32, 16)]);
             }
             assert_eq!(scale_tiles, [if rows == 256 { "arith.remui" } else { "arith.divui" }, "arith.divui"]);
+            post_operations.dedup();
             assert_eq!(post_operations, if post_scale { vec!["arith.mulf", "arith.addf"] } else { vec![] });
 
             // `NVFP4` advances by one tile per issue. `MXFP8` selects the next scale within each tile instead.
@@ -6746,6 +6747,9 @@ mod tests {
                         _ => (),
                     }
                 }
+
+                // One iteration of a transpose stores several elements.
+                sequence.dedup();
                 assert_eq!(sequence, expected);
                 assert_serializes(&module);
             };
@@ -7493,9 +7497,9 @@ mod tests {
         let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
 
         // The third use needs the original snapshot after the first two writes.
-        let [conversion] = named_operations(&module, "arith.truncf");
+        let [conversion, ..] = named_operations::<16>(&module, "arith.truncf");
         assert_eq!(conversion.result_type(0).unwrap().to_string(), "f16");
-        let [widen] = named_operations(&module, "arith.extf");
+        let [widen, ..] = named_operations::<16>(&module, "arith.extf");
         assert!(is_shared(producer(widen.operand_value(0).unwrap()).operand_value(0).unwrap()));
         assert_serializes(&module);
     }
@@ -7956,7 +7960,7 @@ mod tests {
 
             // A single broadcast scalar cannot supply a full vector of column factors.
             if width == 1 {
-                let [add] = named_operations(&module, "arith.addf");
+                let [add, ..] = named_operations::<16>(&module, "arith.addf");
                 assert_eq!(add.result_type(0).unwrap().to_string(), "f32");
             } else {
                 // Two 128-column issues share one set of factors. The second must continue at column 128.

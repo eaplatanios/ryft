@@ -57,13 +57,21 @@
 //! barriers and leave ordinary global writes to the first block. A cluster can contain up to four such pairs. Each
 //! pair synchronizes independently during the program.
 //!
-//! All threads of a block run the same code. Threads compute independent output elements at a stride of one block.
-//! With `T` computing threads, thread `t` computes the flat elements `t`, `t + T`, `t + 2T` and so on.
+//! All threads of a block run the same code. The elements of an output are independent, so the computing threads divide
+//! them in rounds. In each round, a thread gets neighboring elements that fill eight bytes, so that the device compiler
+//! can combine their accesses. With `T` computing threads and `F32` elements, thread `t` computes the flat elements
+//! `2t` and `2t + 1`, then `2T + 2t` and `2T + 2t + 1`, and so on.
 //!
 //! ```text
-//!   element    0    1   ...  T-1    T   T+1  ...  2T-1   2T   ...
-//!   thread     0    1   ...  T-1    0    1   ...  T-1     0   ...
+//!   Round      0                                 1
+//!   Element    0    1    2    3   ...   2T-1     2T   2T+1  2T+2  2T+3  ...   4T-1
+//!   Thread     0    0    1    1   ...   T-1      0    0     1     1     ...   T-1
 //! ```
+//!
+//! One iteration of the loop of a thread covers up to 16 elements from consecutive rounds. It loads the inputs of all
+//! of them before it stores the first result, so that these loads are in flight together. If the elements do not divide
+//! evenly, the groups are smaller. Other loops, such as those of atomic updates, masked stores and stores by selected
+//! warps, handle a single element per iteration. Thread `t` then handles the elements `t`, `t + T`, `t + 2T` and so on.
 //!
 //! Work that only some threads perform sits in a branch on the thread index, and the barriers stay outside such
 //! branches. A thread that owns no elements therefore still participates in the barriers that publish outputs to its
@@ -232,7 +240,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use ryft_core::{
-    Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
+    Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArraySliceAxis, ArrayType, Atom, AtomId, ConstantOperation, DataType, EffectClass,
     Instruction, InstructionId, Operation as CoreOperation, ReferenceAccessMode, ReferenceAccessOperation,
     ReferenceTransform, RegionId, RegionRef, Typed, ValueId, ZeroOperation, validated_reference_access_descriptors,
@@ -1320,6 +1328,43 @@ impl<'c, 't> Buffer<'c, 't> {
         }
     }
 
+    /// Returns the number of 32-bit words that the calculation of one element loads, or `None` if it contains a loop.
+    /// An array that the calculation reads several times at the index of the element counts once. Every read behind a
+    /// rearrangement (e.g., a slice) counts, because it can select a different element of the same array.
+    fn loaded_words(&self) -> Option<usize> {
+        let mut words = 0;
+        let mut loaded = HashSet::new();
+        let mut pending = vec![(self, false)];
+        while let Some((buffer, rearranged)) = pending.pop() {
+            if let Storage::View(view) = &buffer.storage {
+                match view.as_ref() {
+                    ScalarView::Uniform(_) => continue,
+                    ScalarView::Tile { .. } => {}
+                    ScalarView::Array { operation: ArrayOperation::ArgMax(_) | ArrayOperation::Dot(_), .. } => {
+                        return None;
+                    }
+                    ScalarView::Array { operation: ArrayOperation::Reduce(reduction), .. }
+                        if !reduction.axes().is_empty() =>
+                    {
+                        return None;
+                    }
+                    ScalarView::Array { operation, inputs } => {
+                        let keeps_index =
+                            arrays::is_pointwise(operation) || matches!(operation, ArrayOperation::Reshape(_));
+                        pending.extend(inputs.iter().map(|input| (input, rearranged || !keeps_index)));
+                        continue;
+                    }
+                }
+            }
+
+            if rearranged || loaded.insert(buffer.owner) {
+                words += ArrayAddressing::element_byte_width_for_data_type(buffer.r#type.data_type()).div_ceil(4);
+            }
+        }
+
+        Some(words)
+    }
+
     /// Splits the two inputs of an addition into the inputs of a deferred matrix product and the other term.
     ///
     /// This lets a warp product accumulate into the other term with one instruction sequence. Returns `None` if neither
@@ -2108,57 +2153,101 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Groups independent copies so each thread can issue several reads before the first dependent store.
-    /// A group spans whole rounds of the block to keep neighboring threads on adjacent elements. A partial
-    /// final round uses the ordinary single-element loop for the entire copy.
-    fn copy_indices(
+    /// Distributes `count` flat elements like [`Self::distributed`] but handles a group of up to 16 of them in each
+    /// iteration. An iteration calls `load` for every element of its group before it calls `store` for the first one.
+    ///
+    /// Each thread gets neighboring elements that fill eight bytes, so that LLVM can combine their accesses. The
+    /// elements of a group come from as many rounds of the block as necessary. The groups are smaller, down to a single
+    /// element, if they would not divide the elements evenly.
+    ///
+    /// Two conditions limit the groups further:
+    ///
+    ///   - A group loads at most 64 words of 32 bits, because the values of all its elements can be live at once.
+    ///     Without this limit, a sum of six quotients of `F64` elements needed more than the 255 registers of a thread
+    ///     and spilled. The limit leaves registers for values of the kernel that stay live across the loop. It does not
+    ///     count the intermediate values of a calculation, so it cannot rule out spills.
+    ///   - An element whose calculation contains a loop is a group of its own. The loops of several elements would run
+    ///     one after another and only increase the size of the code.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Block to emit the loop into.
+    ///   - `count`: Number of elements.
+    ///   - `source`: Array that stands for the values that `load` returns. Its element type and its calculation
+    ///     determine the size of the groups.
+    ///   - `load`: Loads or computes the element at an index.
+    ///   - `store`: Stores the value that `load` returned for an index.
+    fn distributed_groups<Loaded>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         count: usize,
-        emit: impl FnOnce(&mut Self, &mut DetachedBlock<'c, 't>, &[KernelValue<'c, 't>]) -> Result<(), Error>,
+        source: &Buffer<'c, 't>,
+        load: impl Fn(&Self, &mut DetachedBlock<'c, 't>, KernelValue<'c, 't>) -> Result<Loaded, Error>,
+        store: impl Fn(&Self, &mut DetachedBlock<'c, 't>, KernelValue<'c, 't>, Loaded) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        const ROUNDS: usize = 8;
-        let threads = self.synchronization[0].participants().get() as usize;
-        if !count.is_multiple_of(threads * ROUNDS) {
-            return self.strided(block, self.thread, count, self.threads, |lowering, body, index| {
-                emit(lowering, body, &[index])
-            });
-        }
+        self.with_participants(block, Participants::Compute, |lowering, body| {
+            let threads = if lowering.specialized || lowering.deferred_store.is_some() {
+                128
+            } else {
+                lowering.synchronization[0].participants().get() as usize
+            };
 
-        self.strided_rounds(block, count, threads, ROUNDS, None, emit)
+            let elements = if count.is_multiple_of(threads) { count / threads } else { 1 };
+            let limit = source.loaded_words().map_or(1, |words| (64 / words.max(1)).clamp(1, 16));
+            let group = 1 << elements.trailing_zeros().min(limit.ilog2());
+            let bytes = ArrayAddressing::element_byte_width_for_data_type(source.r#type.data_type());
+            let width = (8 / bytes).clamp(1, group);
+            lowering.strided_rounds(body, count, threads, width, group / width, None, |lowering, body, indices| {
+                let mut values = Vec::with_capacity(indices.len());
+                for &index in indices {
+                    values.push(load(lowering, body, index)?);
+                }
+
+                for (&index, value) in indices.iter().zip(values) {
+                    store(lowering, body, index, value)?;
+                }
+
+                Ok(())
+            })
+        })
     }
 
-    /// Emits a loop like [`Self::strided`] in which each iteration covers `rounds` rounds of `threads` threads.
+    /// Emits a loop like [`Self::strided`] in which each iteration covers `rounds` rounds of `threads` threads with
+    /// `width` neighboring elements per thread.
     ///
-    /// The calling thread `t` passes the elements `t`, `t + threads` and so on of one group to `emit`, which can load
-    /// all of them before it stores the first one. If `rounds` is more than one, `count` must be a multiple of
-    /// `rounds * threads`. With `share`, the calling block visits only the groups that belong to its index among
-    /// several blocks.
+    /// The calling thread `t` passes the elements `width * t`, `width * t + 1` and so on of each round to `emit`, which
+    /// can load all of them before it stores the first one. If an iteration covers more than one element, `count` must
+    /// be a multiple of `width * rounds * threads`. With `share`, the calling block visits only the groups that belong
+    /// to its index among several blocks.
+    #[allow(clippy::too_many_arguments)]
     fn strided_rounds(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         count: usize,
         threads: usize,
+        width: usize,
         rounds: usize,
         share: Option<(KernelValue<'c, 't>, usize)>,
         emit: impl FnOnce(&mut Self, &mut DetachedBlock<'c, 't>, &[KernelValue<'c, 't>]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let group = rounds * threads;
-        let (first, blocks) = match share {
-            Some((index, blocks)) => {
-                let size = self.index(block, group)?;
-                let start = append(block, arith::muli(index, size, self.location)?)?;
-                (append(block, arith::addi(start, self.thread, self.location)?)?, blocks)
-            }
-            None => (self.thread, 1),
-        };
+        let group = width * rounds * threads;
+        let stride = self.index(block, group * share.map_or(1, |(_, blocks)| blocks))?;
+        let mut first = self.thread;
+        if width != 1 {
+            let width = self.index(block, width)?;
+            first = append(block, arith::muli(first, width, self.location)?)?;
+        }
 
-        let stride = self.index(block, group * blocks)?;
+        if let Some((index, _)) = share {
+            let size = self.index(block, group)?;
+            let start = append(block, arith::muli(index, size, self.location)?)?;
+            first = append(block, arith::addi(start, first, self.location)?)?;
+        }
 
         self.strided(block, first, count, stride, |lowering, body, first| {
-            let mut indices = vec![first; rounds];
-            for (round, index) in indices.iter_mut().enumerate().skip(1) {
-                let offset = lowering.index(body, round * threads)?;
+            let mut indices = vec![first; width * rounds];
+            for (position, index) in indices.iter_mut().enumerate().skip(1) {
+                let offset = lowering.index(body, position / width * width * threads + position % width)?;
                 *index = append(body, arith::addi(first, offset, lowering.location)?)?;
             }
 
@@ -2892,10 +2981,14 @@ impl<'c, 't> Lowering<'c, 't> {
         other: Option<&Buffer<'c, 't>>,
         mask: Option<&Buffer<'c, 't>>,
     ) -> Result<(), Error> {
-        self.distributed(block, output.r#type.element_count()?.unwrap(), |lowering, body, index| {
-            let value = lowering.read_element(body, reference, index, other, mask)?;
-            lowering.store(body, output, index, value)
-        })
+        let count = output.r#type.element_count()?.unwrap();
+        self.distributed_groups(
+            block,
+            count,
+            output,
+            |lowering, body, index| lowering.read_element(body, reference, index, other, mask),
+            |lowering, body, index, value| lowering.store(body, output, index, value),
+        )
     }
 
     /// Computes the [address](Self::address) of an element to write or update.
@@ -2909,13 +3002,26 @@ impl<'c, 't> Lowering<'c, 't> {
         index: KernelValue<'c, 't>,
     ) -> Result<(KernelValue<'c, 't>, KernelValue<'c, 't>), Error> {
         let (offset, mut valid) = self.address(block, reference, index)?;
-        if let Some(rank) = self.pair_rank.filter(|_| matches!(reference.buffer.storage, Storage::Global(_))) {
-            let zero = self.index(block, 0)?;
-            let leader =
-                append(block, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::Equal, self.location)?)?;
+        if let Some(leader) = self.leader(block, reference)? {
             valid = append(block, arith::andi(valid, leader, self.location)?)?;
         }
+
         Ok((offset, valid))
+    }
+
+    /// Returns whether this block is the first one of its pair if the view selects from global memory, which only that
+    /// block writes. Returns `None` if every block writes.
+    fn leader(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        reference: &Reference<'c, 't>,
+    ) -> Result<Option<KernelValue<'c, 't>>, Error> {
+        let Some(rank) = self.pair_rank.filter(|_| matches!(reference.buffer.storage, Storage::Global(_))) else {
+            return Ok(None);
+        };
+
+        let zero = self.index(block, 0)?;
+        append(block, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::Equal, self.location)?).map(Some)
     }
 
     /// Writes the elements of `input` that are valid in the view and selected by `mask`, followed by a block barrier.
@@ -2932,23 +3038,33 @@ impl<'c, 't> Lowering<'c, 't> {
         role: Option<&RowRole>,
     ) -> Result<(), Error> {
         let count = input.r#type.element_count()?.unwrap();
-        if let Storage::View(view) = &input.storage
-            && matches!(view.as_ref(), ScalarView::Tile { padding: None, .. })
-            && !self.specialized
-            && self.deferred_store.is_none()
-            && !self.explicit_copy_warp
-        {
-            // The consuming store must write the corresponding element without a mask or atomic update.
-            debug_assert!(role.is_none() && update.is_none() && mask.is_none());
-            self.copy_indices(block, count, |lowering, body, indices| {
-                let values =
-                    indices.iter().map(|&index| lowering.load(body, input, index)).collect::<Result<Vec<_>, _>>()?;
-                for (&index, value) in indices.iter().zip(values) {
-                    let (offset, valid) = lowering.write_address(body, reference, index)?;
-                    lowering.when(body, valid, |body| lowering.store(body, &reference.buffer, offset, value))?;
-                }
-                Ok(())
-            })?;
+        if role.is_none() && update.is_none() && mask.is_none() {
+            // The first block of a pair and the predicate of the view select all elements or none. Checking them once
+            // keeps the other block from evaluating the input.
+            let mut window = reference.clone();
+            let selected = match (window.predicate.take(), self.leader(block, reference)?) {
+                (Some(predicate), Some(leader)) => Some(append(block, arith::andi(predicate, leader, self.location)?)?),
+                (predicate, leader) => predicate.or(leader),
+            };
+
+            let emit = |lowering: &mut Self, body: &mut DetachedBlock<'c, 't>| {
+                lowering.distributed_groups(
+                    body,
+                    count,
+                    input,
+                    |lowering, body, index| lowering.load(body, input, index),
+                    |lowering, body, index, value| {
+                        let (offset, valid) = lowering.address(body, &window, index)?;
+                        lowering.when(body, valid, |body| lowering.store(body, &window.buffer, offset, value))
+                    },
+                )
+            };
+
+            match selected {
+                Some(selected) => self.when_active(block, selected, emit)?,
+                None => emit(self, block)?,
+            }
+
             return self.barrier(block);
         }
 
@@ -2960,6 +3076,7 @@ impl<'c, 't> Lowering<'c, 't> {
         } else {
             self.distributed(block, count, emit)?;
         }
+
         self.barrier(block)
     }
 
@@ -2975,12 +3092,21 @@ impl<'c, 't> Lowering<'c, 't> {
         let count = input.r#type.element_count()?.unwrap() / 2;
         let half = self.index(block, count)?;
         let start = append(block, arith::muli(self.pair_rank.unwrap(), half, self.location)?)?;
-        self.distributed(block, count, |lowering, body, index| {
-            let index = append(body, arith::addi(start, index, lowering.location)?)?;
-            let value = lowering.load(body, input, index)?;
-            let (offset, valid) = lowering.address(body, reference, index)?;
-            lowering.when(body, valid, |body| lowering.store(body, &reference.buffer, offset, value))
-        })?;
+
+        self.distributed_groups(
+            block,
+            count,
+            input,
+            |lowering, body, index| {
+                let index = append(body, arith::addi(start, index, lowering.location)?)?;
+                Ok((index, lowering.load(body, input, index)?))
+            },
+            |lowering, body, _, (index, value)| {
+                let (offset, valid) = lowering.address(body, reference, index)?;
+                lowering.when(body, valid, |body| lowering.store(body, &reference.buffer, offset, value))
+            },
+        )?;
+
         self.barrier(block)
     }
 
@@ -3158,10 +3284,16 @@ impl<'c, 't> Lowering<'c, 't> {
         if matches!(source.storage, Storage::Shared(_)) && source.memref() == destination.memref() {
             return Ok(());
         }
-        self.distributed(block, destination.r#type.element_count()?.unwrap(), |lowering, body, index| {
-            let value = lowering.load(body, source, index)?;
-            lowering.store(body, destination, index, value)
-        })?;
+
+        let count = destination.r#type.element_count()?.unwrap();
+        self.distributed_groups(
+            block,
+            count,
+            source,
+            |lowering, body, index| lowering.load(body, source, index),
+            |lowering, body, index, value| lowering.store(body, destination, index, value),
+        )?;
+
         self.barrier(block)
     }
 
@@ -4808,12 +4940,12 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, AddOperation, ArrayElement, Compare, CompareOperation, ComparisonDirection, Condition, ConditionOperation,
-        Context as CoreContext, ConvertElementType, Dimension, DimensionBounds, DimensionFromScalarOperation,
-        DimensionSizeOperation, DimensionToScalarOperation, DimensionType, DimensionValue, DimensionVariable,
-        DotOperation, Mul, NestedTracingContext, OneOperation, Placeholder, ProgramBuilder, ProgramError,
-        ReferenceAtomicAddUpdate, ReferenceRead, ReferenceSwap, ReferenceWrite, ReferenceWriteOperation, Reshape,
-        Shape, ValueProjection, WhileOperation, bf16, f16,
+        Add, AddOperation, ArgMax, ArrayElement, Compare, CompareOperation, ComparisonDirection, Condition,
+        ConditionOperation, Context as CoreContext, ConvertElementType, Dimension, DimensionBounds,
+        DimensionFromScalarOperation, DimensionSizeOperation, DimensionToScalarOperation, DimensionType,
+        DimensionValue, DimensionVariable, Div, DotOperation, Mul, NestedTracingContext, OneOperation, Placeholder,
+        ProgramBuilder, ProgramError, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceSwap, ReferenceWrite,
+        ReferenceWriteOperation, Reshape, Shape, Slice, ValueProjection, WhileOperation, bf16, f16,
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
@@ -4834,12 +4966,20 @@ mod tests {
     };
     use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION;
 
+    #[cfg(feature = "xla")]
+    use ryft_xla::KernelCompilerBinding;
+
     use crate::kernels::gpu::authoring::{tmem_matmul, tmem_scaled_matmul, trace_event};
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::quantization::mxfp8_quantize;
     use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, Schedule, SharedOffset};
     use crate::kernels::gpu::tests::{copy_definition, named_operations, operations, trace_events};
     use crate::kernels::gpu::{Compiler, ExplicitKernel, Mma};
+
+    #[cfg(feature = "xla")]
+    use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel};
+    #[cfg(feature = "xla")]
+    use crate::xla::MosaicGpuCustomCallAdapter;
 
     use super::*;
 
@@ -5732,8 +5872,9 @@ mod tests {
                 %view = memref.view %26[%c0][] : memref<0xi8, 3> to memref<1xi32, 3>
                 %c0_4 = arith.constant 0 : index
                 %c0_5 = arith.constant 0 : index
-                %c1_6 = arith.constant 1 : index
-                scf.for %arg14 = %arg5 to %c1_6 step %arg11 {
+                %c32_6 = arith.constant 32 : index
+                %c1_7 = arith.constant 1 : index
+                scf.for %arg14 = %arg5 to %c1_7 step %c32_6 {
                   %true = arith.constant true
                   %27 = scf.if %true -> (i32) {
                     %28 = memref.load %24[%c0_5] : memref<1xi32>
@@ -5745,11 +5886,12 @@ mod tests {
                   memref.store %27, %view[%arg14] : memref<1xi32, 3>
                 }
                 gpu.barrier
-                %c1_7 = arith.constant 1 : index
-                scf.for %arg14 = %arg5 to %c1_7 step %arg11 {
+                %c32_8 = arith.constant 32 : index
+                %c1_9 = arith.constant 1 : index
+                scf.for %arg14 = %arg5 to %c1_9 step %c32_8 {
+                  %27 = memref.load %view[%arg14] : memref<1xi32, 3>
                   %true = arith.constant true
                   scf.if %true {
-                    %27 = memref.load %view[%arg14] : memref<1xi32, 3>
                     memref.store %27, %24[%c0_5] : memref<1xi32>
                   }
                 }
@@ -7045,6 +7187,235 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_distributed_groups() {
+        // The 32 threads of the block handle neighbors that fill eight bytes, in as many rounds as fit 16 elements. An
+        // odd number of elements per thread or a remainder leaves one element per iteration.
+        for (data_type, count, width, group) in [
+            (DataType::F64, 1024, 1, 16),
+            (DataType::F32, 1024, 2, 16),
+            (DataType::I8, 1024, 8, 16),
+            (DataType::I8, 128, 4, 4),
+            (DataType::F32, 192, 2, 2),
+            (DataType::F32, 96, 1, 1),
+            (DataType::F32, 40, 1, 1),
+        ] {
+            let context = Context::new();
+            let module = lower_module(&context, &copy_definition(ArrayType::new_static(data_type, [count])));
+            let [launch] = named_operations(&module, "gpu.launch");
+            let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+            let thread = body.argument(3).unwrap().as_ref();
+            for elements in named_operations::<2>(&module, "scf.for") {
+                let block = elements.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+                let index = block.argument(0).unwrap().as_ref();
+                let mut loads = Vec::new();
+                let mut stores = Vec::new();
+                elements.walk(WalkOrder::PreOrder, |operation| {
+                    match operation.name().as_str().unwrap() {
+                        "memref.load" => {
+                            // All loads of an iteration come before its first store.
+                            assert!(stores.is_empty());
+                            loads.push(operation.operand_value(1).unwrap());
+                        }
+                        "memref.store" => stores.push(operation.operand_value(2).unwrap()),
+                        _ => {}
+                    }
+                    WalkResult::Advance
+                });
+                assert_eq!([loads.len(), stores.len()], [group; 2]);
+
+                let mut covered = Vec::new();
+                for rank in 0..32 {
+                    let bound = |position| evaluate(elements.operand_value(position).unwrap(), vec![(thread, rank)]);
+                    for first in (bound(0)..bound(1)).step_by(bound(2)) {
+                        let element =
+                            |value: &ValueRef<'_, '_, '_>| evaluate(*value, vec![(thread, rank), (index, first)]);
+
+                        let stored = stores.iter().map(element).collect::<Vec<_>>();
+                        assert_eq!(loads.iter().map(element).collect::<Vec<_>>(), stored);
+                        assert!(stored.chunks(width).all(|run| run.iter().copied().eq(run[0]..run[0] + width)));
+                        covered.extend(stored);
+                    }
+                }
+
+                covered.sort_unstable();
+                assert!(covered.into_iter().eq(0..count));
+            }
+
+            assert_serializes(&module);
+        }
+    }
+
+    #[test]
+    fn test_lowering_distributed_groups_limit() {
+        #[kernel(crate = "ryft_kernels")]
+        fn quotients(
+            #[input(data_type = F64, rank = 1)] a: &Array,
+            #[input(data_type = F64, rank = 1)] b: &Array,
+            #[input(data_type = F64, rank = 1)] c: &Array,
+            #[input(data_type = F64, rank = 1)] d: &Array,
+            #[input(data_type = F64, rank = 1)] e: &Array,
+            #[input(data_type = F64, rank = 1)] f: &Array,
+            #[output(data_type = F64, shape = [2048])] output: &mut Array,
+        ) {
+            output.store(a.load() / b.load() + c.load() / d.load() + e.load() / f.load());
+        }
+
+        #[kernel(crate = "ryft_kernels")]
+        fn powers(
+            #[input(data_type = F64, rank = 1)] x: &Array,
+            #[input(data_type = F64, rank = 1)] y: &Array,
+            #[output(data_type = F64, shape = [2048])] output: &mut Array,
+        ) {
+            let left = x.load();
+            let right = y.load();
+            output.store(left * left * left * left + right * right * right * right);
+        }
+
+        #[kernel(crate = "ryft_kernels")]
+        fn sums(
+            #[input(data_type = F32, rank = 2)] x: &Array,
+            #[output(data_type = F32, shape = [2048])] output: &mut Array,
+        ) {
+            output.store(x.load().sum([1]));
+        }
+
+        let call = |input, output| {
+            let input = KernelParameter::whole_array(input, KernelParameterAccess::ReadOnly).unwrap();
+            let output = KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap();
+            KernelCallOperation::new(Grid::empty(), vec![input, output]).unwrap()
+        };
+
+        let vector = &ArrayType::new_static(DataType::F64, [2048]);
+        let input = ArrayType::new_static(DataType::F64, [2051]);
+        let slices = KernelDefinition::trace(call(input, vector.clone()), |(references, _)| {
+            let context = references[0].context();
+            let input = context.tile_load(&references[0], [2051], &[context.scalar::<i64>(0)?], None::<f64>)?;
+            let slice = |start| input.slice_axis(0, start, start + 2048, 1);
+            references[1].write(&slice(0)?.div(&slice(1)?)?.add(&slice(2)?.div(&slice(3)?)?)?)
+        });
+
+        let matrix = ArrayType::new_static(DataType::F32, [2048, 4]);
+        let output = ArrayType::new_static(DataType::I32, [2048]);
+        let positions = KernelDefinition::trace(call(matrix.clone(), output), |(references, _)| {
+            references[1].write(&references[0].read()?.argmax_with_index_data_type(1, DataType::I32)?)
+        });
+
+        let quotients = quotients::definition(vector, vector, vector, vector, vector, vector);
+        let powers = powers::definition(vector, vector);
+        let sums = sums::definition(&matrix);
+        for (definition, groups) in [
+            // Each element loads 12 words, so eight of them would exceed the limit.
+            (quotients.unwrap(), vec![4]),
+            // The repeated use of an input does not load it again.
+            (powers.unwrap(), vec![16]),
+            // The slices load four different elements of one input, which are eight words.
+            (slices.unwrap(), vec![1, 8]),
+            // Each sum and each search for a maximum has a loop. The copies of the input and of the result have none.
+            (sums.unwrap(), vec![16, 1, 16]),
+            (positions.unwrap(), vec![16, 1, 16]),
+        ] {
+            let context = Context::new();
+            let module = lower_module(&context, &definition);
+            let operations = operations(&module);
+            let loops = operations.split(|operation| operation.name().as_str() == Ok("scf.for"));
+            let mut stores = loops
+                .map(|body| body.iter().filter(|operation| operation.name().as_str() == Ok("memref.store")).count())
+                .collect::<Vec<_>>();
+            stores.retain(|&count| count > 0);
+            assert_eq!(stores, groups);
+            assert_serializes(&module);
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a CUDA GPU and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_distributed_groups_gpu() {
+        // The rows have 130 elements and the tiles 33, so the address of most rows of a tile is not a multiple of eight
+        // bytes. Tiles at the end of both axes are incomplete. Only the device compiler decides which of the
+        // neighboring accesses it combines.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(row = 2, column = 4))]
+        fn copy<T: ArrayElement>(
+            #[input(data_type = T, rank = 2, block = [256, 33], index = [row, column], boundary = masked)]
+            input: &Array,
+            #[output(data_type = T, shape = [511, 130], block = [256, 33], index = [row, column], boundary = masked)]
+            output: &mut Array,
+        ) {
+            output.store(input.load_or(0.0));
+        }
+
+        let session = gpu_session();
+        let input = Array::matrix(511, 130, (0..511 * 130).map(|index| (index % 251) as f32).collect()).unwrap();
+        for data_type in [DataType::U8, DataType::BF16, DataType::F32] {
+            let input = input.convert_element_type(data_type).unwrap();
+            let r#type = input.r#type().into_owned();
+            let definition = match data_type {
+                DataType::U8 => copy::definition::<u8>(&r#type),
+                DataType::BF16 => copy::definition::<bf16>(&r#type),
+                _ => copy::definition::<f32>(&r#type),
+            }
+            .unwrap();
+            let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                Compiler,
+                Target::new(10, 0).unwrap(),
+                Options::default().with_launch(Launch::new(32).unwrap()),
+                KernelSchedule::new(),
+                MosaicGpuCustomCallAdapter,
+                8,
+            )
+            .unwrap();
+            let actual = run_gpu_kernel(&session, &definition, binding, std::slice::from_ref(&input));
+            assert_eq!(actual, input.logical_bytes());
+        }
+    }
+
+    #[test]
+    fn test_lowering_write_leader() {
+        // Only the first block of a pair enters the loop that evaluates and stores the elements.
+        let context = Context::new();
+        let definition = copy_definition(ArrayType::new_static(DataType::F32, [1024]));
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(32).unwrap().with_blocks_per_cluster(2).unwrap());
+        let module = module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap().into_module();
+        let [launch] = named_operations(&module, "gpu.launch");
+        let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let block = body.argument(0).unwrap().as_ref();
+        let [read, write] = named_operations(&module, "scf.for");
+        assert_eq!(read.parent_operation().unwrap(), Some(launch));
+        let guard = write.parent_operation().unwrap().unwrap();
+        assert_eq!(guard.name().as_str(), Ok("scf.if"));
+        assert_eq!([0, 1].map(|rank| evaluate(guard.operand_value(0).unwrap(), vec![(block, rank)])), [1, 0]);
+        assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_lowering_write_leader_scratch() {
+        // Each block of a pair fills its own scratch buffer. Only the write to global memory belongs to the first block.
+        let parameter =
+            |access| KernelParameter::whole_array(ArrayType::new_static(DataType::F32, [1024]), access).unwrap();
+        let parameters = vec![parameter(KernelParameterAccess::ReadOnly), parameter(KernelParameterAccess::WriteOnly)];
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let scratch = references[0].context().scratch::<f32>([1024], 4)?;
+            scratch.write(&references[0].read()?)?;
+            references[1].write(&scratch.read()?)
+        })
+        .unwrap();
+
+        let context = Context::new();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(32).unwrap().with_blocks_per_cluster(2).unwrap());
+        let module = module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap().into_module();
+        let loops: [_; 4] = named_operations(&module, "scf.for");
+        let guarded =
+            loops.map(|elements| elements.parent_operation().unwrap().unwrap().name().as_str() == Ok("scf.if"));
+        assert_eq!(guarded, [false, false, false, true]);
+        assert_serializes(&module);
+    }
+
+    #[test]
     fn test_lowering_write_partition() {
         let tile = ArrayType::new_static(DataType::F32, [8, 64]);
         let parameters =
@@ -7069,28 +7440,31 @@ mod tests {
         let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
         let [launch] = named_operations(&module, "gpu.launch");
         let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
-        let [block, thread, threads] = [0, 3, 9].map(|index| body.argument(index).unwrap().as_ref());
+        let [block, thread] = [0, 3].map(|index| body.argument(index).unwrap().as_ref());
 
-        // The threads of each block divide half of the 8 * 64 elements among themselves.
+        // The threads of each block divide half of the 8 * 64 elements among themselves. Each one gets two neighbors.
         let [rows] = named_operations(&module, "scf.for");
-        assert_eq!(rows.operand_value(0).unwrap(), thread);
+        assert_eq!(evaluate(rows.operand_value(0).unwrap(), vec![(thread, 5)]), 10);
         assert_eq!(integer_constant(rows.operand_value(1).unwrap()), 256);
-        assert_eq!(rows.operand_value(2).unwrap(), threads);
+        assert_eq!(integer_constant(rows.operand_value(2).unwrap()), 256);
 
         // The second block reads and writes the second half. Neither block is masked as in an ordinary paired write.
         let index = rows.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap().argument(0).unwrap().as_ref();
-        let [store] = named_operations(&module, "memref.store");
-        assert_eq!(global_slot(store.operand_value(1).unwrap()), 2);
-        let valid = store.parent_operation().unwrap().unwrap().operand_value(0).unwrap();
-        let loads = named_operations::<2>(&module, "memref.load");
-        assert!(loads.iter().all(|load| is_shared(load.operand_value(0).unwrap())));
-        assert_ne!(loads[0].operand_value(0).unwrap(), loads[1].operand_value(0).unwrap());
-        for rank in 0..2 {
-            for element in [0, 1, 63, 64, 127, 128, 255] {
-                let value = |value| evaluate(value, vec![(block, rank), (index, element)]);
-                assert_eq!(value(store.operand_value(2).unwrap()), 256 * rank + element);
-                assert_eq!(loads.map(|load| value(load.operand_value(1).unwrap())), [256 * rank + element; 2]);
-                assert_eq!(value(valid), 1);
+        let stores = named_operations::<2>(&module, "memref.store");
+        let loads = named_operations::<4>(&module, "memref.load");
+        for (position, (store, loads)) in stores.iter().zip(loads.chunks(2)).enumerate() {
+            assert_eq!(global_slot(store.operand_value(1).unwrap()), 2);
+            let valid = store.parent_operation().unwrap().unwrap().operand_value(0).unwrap();
+            assert!(loads.iter().all(|load| is_shared(load.operand_value(0).unwrap())));
+            assert_ne!(loads[0].operand_value(0).unwrap(), loads[1].operand_value(0).unwrap());
+            for rank in 0..2 {
+                for element in [0, 2, 62, 64, 126, 128, 254] {
+                    let value = |value| evaluate(value, vec![(block, rank), (index, element)]);
+                    let expected = 256 * rank + element + position;
+                    assert_eq!(value(store.operand_value(2).unwrap()), expected);
+                    assert!(loads.iter().all(|load| value(load.operand_value(1).unwrap()) == expected));
+                    assert_eq!(value(valid), 1);
+                }
             }
         }
         assert_serializes(&module);
@@ -7453,7 +7827,7 @@ mod tests {
             });
             let batch = [vec!["load"; loads.min(8)], vec!["store"; loads.min(8)]].concat();
             let mut expected = batch.repeat(if loads > 8 { 2 } else { 1 });
-            expected.push("scalar");
+            expected.extend(["scalar"; 16]);
             assert_eq!(memory, expected);
 
             // Even with an aligned stride, the final element must be in bounds and the first one aligned.
@@ -8241,7 +8615,9 @@ mod tests {
 
             // One input comes from the CTA's query storage. The other is a guarded page access with the per-row mask
             // applied inside the contraction, before either `BF16` input is widened to `F32`.
-            let [query, page] = named_operations(&module, "arith.extf");
+            let mut conversions = operations(&module);
+            conversions.retain(|operation| operation.name().as_str() == Ok("arith.extf"));
+            let [query, page, ..] = conversions[..] else { unreachable!() };
             let query = producer(query.operand_value(0).unwrap());
             let page = producer(page.operand_value(0).unwrap());
             assert_eq!(query.name().as_str(), Ok("memref.load"));

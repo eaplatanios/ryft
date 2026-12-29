@@ -216,6 +216,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   after they release tensor memory.
 - Every thread of a block now waits itself for the bulk copies of a pipelined loop, which saves a barrier in each
   iteration. The loop also computes its slots with 32-bit integers if its range permits it.
+- Loads, stores and elementwise expressions of tiles now process up to 16 elements per thread and iteration. Neighboring
+  elements of one thread fill eight bytes, so that the device compiler can combine their accesses.
 - A pair of blocks splitting a pointwise output now defaults to two outstanding copy groups. Its first wait publishes
   both groups. Set `KernelSchedule::with_buffering_depth` to one to serialize the transfers.
 - Automatic launches for pointwise kernels now use the output window size. Matching reads, elementwise expressions and a
