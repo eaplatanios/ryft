@@ -259,12 +259,13 @@ Use the peer launcher when your own cuTile kernel needs data from another GPU. I
 requires 64-bit Linux, CUDA 13, NVLink peer access between every pair, virtual memory support and matching compute
 capability 10.0 or 10.3. Check the fabric before calling the unsafe constructor and supply only trusted code.
 
-With `cutile`, a `#[kernel]` can read another GPU's input with `#[input(peer = local)]` or write a complete result on
-that GPU with `#[output(peer, ...)]`. The two devices run the same body. Each input stays immutable and each output has
-one writer. A kernel cannot consume a result that its peer is still producing.
+With `cutile`, a `#[kernel]` can read the previous GPU's input with `#[input(peer = local)]` or write a complete result
+on the next GPU with `#[output(peer, ...)]`. The group defaults to two devices. Use `#[input(peer = local, ranks = 4)]`
+to form a ring in the launcher's device order. Rank zero reads rank three's immutable input and writes rank one's
+output. Every output has one writer and becomes available after all kernels finish.
 
-For repeated reads, add `chunk_elements` to each peer input you want to stage. In this example, each chunk holds 4,096
-elements.
+On a pair, add `chunk_elements` to each peer input you want to stage for repeated reads. In this example, each chunk
+holds 4,096 elements.
 
 `#[input(peer = left, chunk_elements = 4096, block = [16, 4096], index = [row, 0])]` assigns one producer per row. A
 consumer checks the 16 flags for its complete window once. It uses the local copy only if all 16 are ready. Otherwise,
@@ -651,6 +652,23 @@ Within a block, the Tile IR lowering treats all parameters as potentially aliase
 the last store, atomic update or acquire. A staged producer uses system release after copying its chunk. The consumer
 uses system acquire before reading it. Tokens alone provide no ordering between blocks.
 
+A store through the Tensor Memory Accelerator bypasses the first level cache, and `tileiras` 13.3 does not invalidate
+that cache before a later load. The lowering therefore disables the accelerator for each store whose parameter a later
+load can read, including a load in the next iteration of a loop or sequential grid axis. Other stores keep it.
+
+The threads of a block share the elements of a tile. If a kernel loads a tile through element pointers and stores to the
+same elements again, one thread can overwrite an element before another thread has loaded it. The block needs a barrier
+in between, which `tileiras` 13.3 omits for some tile shapes (e.g., 8x8, 16x4 and 32x2) in two cases:
+
+- The kernel moves the loaded elements to other positions (e.g., with a transpose).
+- The tile has fewer elements than the 128 threads of the block, and the kernel combines the loaded elements with row
+  or column reductions, with a scan or with a matrix product that depends on them (e.g., to normalize a tile in place).
+
+For every parameter that it can store to, the lowering therefore loads such a tile through a view that starts at the
+tile. On a DGX Spark, this made transposes no slower and in-place updates with row sums 1.4 to 2.6 times slower for
+tiles of 4x4, 8x8 and 16x4 elements. Tiles of at least 128 elements avoid that cost. Other updates, reductions and
+matrix products keep element pointers.
+
 When the compiler splits a whole-array map across blocks, the direct launcher and graph capture compare the device
 address ranges of the output and each input. Read-only inputs may overlap freely. Disjoint buffers and exact in-place
 updates require no extra device work. XLA already manages functional buffers and their declared aliases.
@@ -711,7 +729,15 @@ For matrix products, `#[unroll(2)]` on a reduction loop exposes two consecutive 
 their additions in order. An odd number of tiles leaves a final iteration with just one product. Try
 `Options::with_occupancy(Some(2))` to request two resident blocks per multiprocessor. If copying an output tile competes
 with the inputs for shared memory, `Options::with_tma_stores(false)` disables the Tensor Memory Accelerator for ordinary
-partition stores. Loads and publication flags are unaffected.
+partition stores. Loads and publication flags are unaffected. A kernel that adds to an output in every step can avoid
+the loads with `accumulate`, or keep the sum in a local value and store it once.
+
+CUDA limits each thread to 512 KiB of local memory, which holds the values that do not fit in registers. `tileiras` 13.3
+exceeds this limit without an error for some large tiles (e.g., for `x.load() + sums.broadcast([128, 128], [0])` with
+the row sums of a second 128x128 tile). CUDA rejects every launch of such a kernel, so Ryft returns an error with the
+required size when it first loads the kernel. Use smaller tiles, load one of the arrays with
+`Options::with_pointer_loads`, or request `Options::with_worker_warps(Some(8))`. On a DGX Spark,
+each of them reduced the local memory of these kernels to less than 16 KiB.
 
 With `grid(row = grouped(rows, 2), column = columns)`, consecutive blocks can reuse the right tile across two rows. For
 a kernel whose first two parameters are the left and right matrices, `Options::with_pointer_loads([1])` asks cuTile to
@@ -916,6 +942,22 @@ slices and concatenations with the host interpreter.
 ```sh
 timeout 600 cargo test --locked -p ryft-cuda --features cutile --lib \
   kernels::cutile::lowering::tests::test_lowering_array_gpu -- --exact --ignored --nocapture
+```
+
+The next test repeatedly stores tiles and loads them again through element pointers and narrower tiles. It compares the
+results with exact sums.
+
+```sh
+timeout 600 cargo test --locked -p ryft-cuda --features cutile --lib \
+  kernels::cutile::lowering::tests::test_lowering_stored_tiles_gpu -- --exact --ignored --nocapture
+```
+
+The last test updates tiles of an output in place through element pointers, with transposes and with column sums, and
+compares the results with the host interpreter.
+
+```sh
+timeout 600 cargo test --locked -p ryft-cuda --features cutile --lib \
+  kernels::cutile::lowering::tests::test_lowering_rearranged_windows_gpu -- --exact --ignored --nocapture
 ```
 
 Two [graphs](#direct-cuda-graphs) that snapshot the same overlapping inputs can replay at different speeds because each

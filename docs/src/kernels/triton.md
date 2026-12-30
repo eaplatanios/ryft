@@ -163,6 +163,6 @@ README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.
 - The [`ryft-triton` README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md) compiles a
   kernel for AMD targets without a GPU, saves a compiler configuration and loads a compiled kernel on another machine.
 - [CUDA](cuda.md) compiles the same kernel with cuTile and runs a precompiled cubin.
-- [Mosaic GPU](mosaic-gpu.md) compiles it for Hopper and Blackwell GPUs through the CUDA plugin.
+- [Mosaic GPU](mosaic-gpu.md) compiles it for supported NVIDIA GPUs through the CUDA plugin.
 - [Tuning and Ahead-of-Time Bundles](tuning-and-ahead-of-time-bundles.md) compares schedules with cuTile and saves a
   compiled kernel for later use. Triton schedules are passed to the binding in the same way.

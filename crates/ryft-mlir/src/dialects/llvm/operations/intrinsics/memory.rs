@@ -802,15 +802,9 @@ pub trait MemcpyInlineOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
         self.operand_value(1)
     }
 
-    /// Returns the `len` attribute.
-    fn len(&self) -> Result<AttributeRef<'c, 't>, Error> {
-        self.attribute("len")?.ok_or_else(|| {
-            Error::invalid_argument(format!(
-                "missing `{}` attribute in `{}`",
-                "len",
-                self.name().as_str().unwrap_or("<unknown>"),
-            ))
-        })
+    /// Returns the constant byte count.
+    fn length(&self) -> Result<ValueRef<'o, 'c, 't>, Error> {
+        self.operand_value(2)
     }
 
     /// Returns the `isVolatile` attribute.
@@ -827,11 +821,19 @@ pub trait MemcpyInlineOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
 
 mlir_op!(MemcpyInline);
 
-/// Constructs a new detached `llvm.intr.memcpy.inline` operation.
-pub fn intr_memcpy_inline<'v, 'c: 'v, 't: 'c, V0: Value<'v, 'c, 't>, V1: Value<'v, 'c, 't>, L: Location<'c, 't>>(
+/// Constructs a new detached `llvm.intr.memcpy.inline` operation. The `length` operand must be a constant integer.
+pub fn intr_memcpy_inline<
+    'v,
+    'c: 'v,
+    't: 'c,
+    V0: Value<'v, 'c, 't>,
+    V1: Value<'v, 'c, 't>,
+    V2: Value<'v, 'c, 't>,
+    L: Location<'c, 't>,
+>(
     destination: V0,
     source: V1,
-    len: AttributeRef<'c, 't>,
+    length: V2,
     is_volatile: AttributeRef<'c, 't>,
     location: L,
 ) -> Result<DetachedMemcpyInlineOperation<'c, 't>, Error> {
@@ -840,7 +842,7 @@ pub fn intr_memcpy_inline<'v, 'c: 'v, 't: 'c, V0: Value<'v, 'c, 't>, V1: Value<'
     let mut builder = OperationBuilder::new(MEMCPY_INLINE_OPERATION_NAME, location);
     builder = builder.add_operand(destination)?;
     builder = builder.add_operand(source)?;
-    builder = builder.add_attribute("len", len)?;
+    builder = builder.add_operand(length)?;
     builder = builder.add_attribute("isVolatile", is_volatile)?;
     builder.build().and_then(|operation| unsafe {
         operation
@@ -1003,15 +1005,9 @@ pub trait MemsetInlineOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
         self.operand_value(1)
     }
 
-    /// Returns the `len` attribute.
-    fn len(&self) -> Result<AttributeRef<'c, 't>, Error> {
-        self.attribute("len")?.ok_or_else(|| {
-            Error::invalid_argument(format!(
-                "missing `{}` attribute in `{}`",
-                "len",
-                self.name().as_str().unwrap_or("<unknown>"),
-            ))
-        })
+    /// Returns the constant byte count.
+    fn length(&self) -> Result<ValueRef<'o, 'c, 't>, Error> {
+        self.operand_value(2)
     }
 
     /// Returns the `isVolatile` attribute.
@@ -1028,11 +1024,19 @@ pub trait MemsetInlineOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
 
 mlir_op!(MemsetInline);
 
-/// Constructs a new detached `llvm.intr.memset.inline` operation.
-pub fn intr_memset_inline<'v, 'c: 'v, 't: 'c, V0: Value<'v, 'c, 't>, V1: Value<'v, 'c, 't>, L: Location<'c, 't>>(
+/// Constructs a new detached `llvm.intr.memset.inline` operation. The `length` operand must be a constant integer.
+pub fn intr_memset_inline<
+    'v,
+    'c: 'v,
+    't: 'c,
+    V0: Value<'v, 'c, 't>,
+    V1: Value<'v, 'c, 't>,
+    V2: Value<'v, 'c, 't>,
+    L: Location<'c, 't>,
+>(
     destination: V0,
     value: V1,
-    len: AttributeRef<'c, 't>,
+    length: V2,
     is_volatile: AttributeRef<'c, 't>,
     location: L,
 ) -> Result<DetachedMemsetInlineOperation<'c, 't>, Error> {
@@ -1041,7 +1045,7 @@ pub fn intr_memset_inline<'v, 'c: 'v, 't: 'c, V0: Value<'v, 'c, 't>, V1: Value<'
     let mut builder = OperationBuilder::new(MEMSET_INLINE_OPERATION_NAME, location);
     builder = builder.add_operand(destination)?;
     builder = builder.add_operand(value)?;
-    builder = builder.add_attribute("len", len)?;
+    builder = builder.add_operand(length)?;
     builder = builder.add_attribute("isVolatile", is_volatile)?;
     builder.build().and_then(|operation| unsafe {
         operation
@@ -1837,7 +1841,7 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use crate::dialects::func;
+    use crate::dialects::{func, llvm};
     use crate::{Attribute, Block, Context, DialectHandle, Operation, Type};
 
     use super::*;
@@ -2284,8 +2288,8 @@ mod tests {
         let pointer_type = context.llvm_pointer_type(0).unwrap();
         let vector_i32_type = context.parse_type("vector<4xi32>").unwrap();
         let is_volatile = context.boolean_attribute(false).as_ref();
-        let rows = context.integer_attribute(i32_type, 1).as_ref();
-        let columns = context.integer_attribute(i32_type, 1).as_ref();
+        let rows = context.integer_attribute(i32_type, 2).as_ref();
+        let columns = context.integer_attribute(i32_type, 2).as_ref();
         module
             .body()
             .unwrap()
@@ -2326,7 +2330,7 @@ mod tests {
             indoc! {"
                 module {
                   func.func @llvm_intr_matrix_column_major_load_test(%arg0: !llvm.ptr, %arg1: i64) -> vector<4xi32> {
-                    %0 = llvm.intr.matrix.column.major.load %arg0, <stride = %arg1>, is_volatile = false, rows = 1, columns = 1 : vector<4xi32> from !llvm.ptr stride i64
+                    %0 = llvm.intr.matrix.column.major.load %arg0, <stride = %arg1>, is_volatile = false, rows = 2, columns = 2 : vector<4xi32> from !llvm.ptr stride i64
                     return %0 : vector<4xi32>
                   }
                 }
@@ -2345,8 +2349,8 @@ mod tests {
         let pointer_type = context.llvm_pointer_type(0).unwrap();
         let vector_i32_type = context.parse_type("vector<4xi32>").unwrap();
         let is_volatile = context.boolean_attribute(false).as_ref();
-        let rows = context.integer_attribute(i32_type, 1).as_ref();
-        let columns = context.integer_attribute(i32_type, 1).as_ref();
+        let rows = context.integer_attribute(i32_type, 2).as_ref();
+        let columns = context.integer_attribute(i32_type, 2).as_ref();
         module
             .body()
             .unwrap()
@@ -2393,7 +2397,7 @@ mod tests {
             indoc! {"
                 module {
                   func.func @llvm_intr_matrix_column_major_store_test(%arg0: vector<4xi32>, %arg1: !llvm.ptr, %arg2: i64) {
-                    llvm.intr.matrix.column.major.store %arg0, %arg1, <stride = %arg2>, is_volatile = false, rows = 1, columns = 1 : vector<4xi32> to !llvm.ptr stride i64
+                    llvm.intr.matrix.column.major.store %arg0, %arg1, <stride = %arg2>, is_volatile = false, rows = 2, columns = 2 : vector<4xi32> to !llvm.ptr stride i64
                     return
                   }
                 }
@@ -2409,9 +2413,9 @@ mod tests {
         let module = context.module(location).unwrap();
         let i32_type = context.signless_integer_type(32);
         let vector_f32_type = context.parse_type("vector<4xf32>").unwrap();
-        let lhs_rows = context.integer_attribute(i32_type, 1).as_ref();
-        let lhs_columns = context.integer_attribute(i32_type, 1).as_ref();
-        let rhs_columns = context.integer_attribute(i32_type, 1).as_ref();
+        let lhs_rows = context.integer_attribute(i32_type, 2).as_ref();
+        let lhs_columns = context.integer_attribute(i32_type, 2).as_ref();
+        let rhs_columns = context.integer_attribute(i32_type, 2).as_ref();
         module
             .body()
             .unwrap()
@@ -2453,7 +2457,7 @@ mod tests {
             indoc! {"
                 module {
                   func.func @llvm_intr_matrix_multiply_test(%arg0: vector<4xf32>, %arg1: vector<4xf32>) -> vector<4xf32> {
-                    %0 = llvm.intr.matrix.multiply %arg0, %arg1, lhs_rows = 1, lhs_columns = 1, rhs_columns = 1 : (vector<4xf32>, vector<4xf32>) -> vector<4xf32>
+                    %0 = llvm.intr.matrix.multiply %arg0, %arg1, lhs_rows = 2, lhs_columns = 2, rhs_columns = 2 : (vector<4xf32>, vector<4xf32>) -> vector<4xf32>
                     return %0 : vector<4xf32>
                   }
                 }
@@ -2469,8 +2473,8 @@ mod tests {
         let module = context.module(location).unwrap();
         let i32_type = context.signless_integer_type(32);
         let vector_f32_type = context.parse_type("vector<4xf32>").unwrap();
-        let rows = context.integer_attribute(i32_type, 1).as_ref();
-        let columns = context.integer_attribute(i32_type, 1).as_ref();
+        let rows = context.integer_attribute(i32_type, 2).as_ref();
+        let columns = context.integer_attribute(i32_type, 2).as_ref();
         module
             .body()
             .unwrap()
@@ -2506,7 +2510,7 @@ mod tests {
             indoc! {"
                 module {
                   func.func @llvm_intr_matrix_transpose_test(%arg0: vector<4xf32>) -> vector<4xf32> {
-                    %0 = llvm.intr.matrix.transpose %arg0, rows = 1, columns = 1 : vector<4xf32> into vector<4xf32>
+                    %0 = llvm.intr.matrix.transpose %arg0, rows = 2, columns = 2 : vector<4xf32> into vector<4xf32>
                     return %0 : vector<4xf32>
                   }
                 }
@@ -2522,7 +2526,6 @@ mod tests {
         let module = context.module(location).unwrap();
         let i64_type = context.signless_integer_type(64);
         let pointer_type = context.llvm_pointer_type(0).unwrap();
-        let len = context.integer_attribute(i64_type, 1).as_ref();
         let is_volatile = context.boolean_attribute(false).as_ref();
         module
             .body()
@@ -2531,13 +2534,15 @@ mod tests {
                 let mut block = context.block(&[(pointer_type.as_ref(), location), (pointer_type.as_ref(), location)]);
                 let arg_0 = block.argument(0).unwrap();
                 let arg_1 = block.argument(1).unwrap();
-                let op = intr_memcpy_inline(arg_0, arg_1, len, is_volatile, location).unwrap();
+                let constant = llvm::constant(context.integer_attribute(i64_type, 1), i64_type, location).unwrap();
+                let length = block.append_operation(constant).unwrap().result(0).unwrap();
+                let op = intr_memcpy_inline(arg_0, arg_1, length, is_volatile, location).unwrap();
                 assert_eq!(op.destination().unwrap(), arg_0);
                 assert_eq!(op.source().unwrap(), arg_1);
-                assert_eq!(op.len().unwrap(), len);
+                assert_eq!(op.length().unwrap(), length);
                 assert_eq!(op.is_volatile().unwrap(), is_volatile);
                 assert_eq!(op.operation_name(), "llvm.intr.memcpy.inline");
-                assert_eq!(op.operands().collect::<Result<Vec<_>, _>>().unwrap().len(), 2);
+                assert_eq!(op.operands().collect::<Result<Vec<_>, _>>().unwrap().len(), 3);
                 assert_eq!(op.results().collect::<Result<Vec<_>, _>>().unwrap().len(), 0);
                 block.append_operation(op).unwrap();
                 block
@@ -2562,7 +2567,8 @@ mod tests {
             indoc! {"
                 module {
                   func.func @llvm_intr_memcpy_inline_test(%arg0: !llvm.ptr, %arg1: !llvm.ptr) {
-                    \"llvm.intr.memcpy.inline\"(%arg0, %arg1) <{isVolatile = false, len = 1 : i64}> : (!llvm.ptr, !llvm.ptr) -> ()
+                    %0 = llvm.mlir.constant(1 : i64) : i64
+                    \"llvm.intr.memcpy.inline\"(%arg0, %arg1, %0) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> ()
                     return
                   }
                 }
@@ -2699,7 +2705,6 @@ mod tests {
         let i8_type = context.signless_integer_type(8);
         let i64_type = context.signless_integer_type(64);
         let pointer_type = context.llvm_pointer_type(0).unwrap();
-        let len = context.integer_attribute(i64_type, 1).as_ref();
         let is_volatile = context.boolean_attribute(false).as_ref();
         module
             .body()
@@ -2708,13 +2713,15 @@ mod tests {
                 let mut block = context.block(&[(pointer_type.as_ref(), location), (i8_type.as_ref(), location)]);
                 let arg_0 = block.argument(0).unwrap();
                 let arg_1 = block.argument(1).unwrap();
-                let op = intr_memset_inline(arg_0, arg_1, len, is_volatile, location).unwrap();
+                let constant = llvm::constant(context.integer_attribute(i64_type, 1), i64_type, location).unwrap();
+                let length = block.append_operation(constant).unwrap().result(0).unwrap();
+                let op = intr_memset_inline(arg_0, arg_1, length, is_volatile, location).unwrap();
                 assert_eq!(op.destination().unwrap(), arg_0);
                 assert_eq!(op.value().unwrap(), arg_1);
-                assert_eq!(op.len().unwrap(), len);
+                assert_eq!(op.length().unwrap(), length);
                 assert_eq!(op.is_volatile().unwrap(), is_volatile);
                 assert_eq!(op.operation_name(), "llvm.intr.memset.inline");
-                assert_eq!(op.operands().collect::<Result<Vec<_>, _>>().unwrap().len(), 2);
+                assert_eq!(op.operands().collect::<Result<Vec<_>, _>>().unwrap().len(), 3);
                 assert_eq!(op.results().collect::<Result<Vec<_>, _>>().unwrap().len(), 0);
                 block.append_operation(op).unwrap();
                 block
@@ -2739,7 +2746,8 @@ mod tests {
             indoc! {"
                 module {
                   func.func @llvm_intr_memset_inline_test(%arg0: !llvm.ptr, %arg1: i8) {
-                    \"llvm.intr.memset.inline\"(%arg0, %arg1) <{isVolatile = false, len = 1 : i64}> : (!llvm.ptr, i8) -> ()
+                    %0 = llvm.mlir.constant(1 : i64) : i64
+                    \"llvm.intr.memset.inline\"(%arg0, %arg1, %0) <{isVolatile = false}> : (!llvm.ptr, i8, i64) -> ()
                     return
                   }
                 }

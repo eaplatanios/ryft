@@ -15,7 +15,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -1238,6 +1238,29 @@ impl Session {
                     .place_within_client(self, &target, false)?
                     .with_committed(committed)
                     .with_locally_assigned(locally_assigned);
+            }
+        }
+
+        // The native handler of a peer call looks up its own address of a buffer among the allocations of the program
+        // and takes the address of the allocation with the same index on the peer. If two inputs share a buffer, the
+        // lookup can return the index of either one, and another device can choose differently. The kernel then reads
+        // the wrong input of its peer, or XLA aborts the process. This can happen even if only one of the two inputs
+        // reaches the call, so give every input of the program its own buffers.
+        //
+        // No other value can share the address of an input. All devices run one executable, whose buffer assignment
+        // decides which of its values share an allocation, and separate allocations have separate addresses. This loop
+        // does not recognize separate buffers that an unsafe function of the PJRT client borrowed over the same memory.
+        // A caller must not pass those to one program.
+        if program.invocation().has_native_peer_call() {
+            let mut seen = HashSet::new();
+            for input in &mut executable_inputs {
+                let buffers =
+                    input.addressable_shards().filter_map(ArrayShard::buffer).map(Arc::as_ptr).collect::<Vec<_>>();
+                if buffers.iter().any(|buffer| seen.contains(buffer)) {
+                    *input = input.with_copied_shard_buffers(|buffer| seen.contains(&Arc::as_ptr(buffer)))?;
+                }
+
+                seen.extend(buffers);
             }
         }
 
@@ -5998,6 +6021,86 @@ pub(crate) mod tests {
                 "dimension 3 does not refine declared dimension 2"
             )))),
         );
+    }
+
+    #[test]
+    fn test_session_prepare_execution_copies_repeated_inputs_of_native_peer_calls() {
+        let client = cpu_client(2);
+        let mesh = domain_mesh(client, "x", 2);
+        let session = Session::builder().client(client).build().unwrap();
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let inputs = (0..3).map(|_| builder.add_input(replicated_vector_type(&mesh, 2).into())).collect::<Vec<_>>();
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(inputs, vec![Placeholder; 3], vec![Placeholder; 3])
+            .unwrap();
+
+        let options = CompilationOptions::new(mesh.clone()).with_donation_flags(vec![true; 3]);
+        let compiled = session.compile_program(&session.lower_program(&program, 0, &options).unwrap()).unwrap();
+        let peers = compiled.clone().with_native_peer_call(true);
+
+        let device_ids = mesh.devices().iter().map(Device::id).collect::<Vec<_>>();
+        let buffer = |array: &Array, device: usize| {
+            Arc::clone(array.device_shard(device_ids[device]).unwrap().buffer().unwrap())
+        };
+
+        let prepare = |program: &CompiledProgram, inputs: [&Array; 3]| {
+            let inputs = inputs.into_iter().cloned().collect();
+            session.prepare_execution(program, inputs, &[]).unwrap().executable_inputs
+        };
+
+        // Counts the distinct buffers of all inputs on both devices.
+        let distinct = |inputs: &[Array]| {
+            let buffers = inputs.iter().flat_map(|input| [0, 1].map(|device| Arc::as_ptr(&buffer(input, device))));
+            buffers.collect::<HashSet<_>>().len()
+        };
+
+        // An uncommitted array on one device keeps its buffer there each time that it is placed on both devices.
+        // Without a peer call, its inputs share that buffer.
+        let r#type = ArrayType::new_static(DataType::F32, [2]);
+        let repeated = Array::from_host_buffer(&session, r#type, None, None, values_to_bytes(&[1.0f32, 2.0])).unwrap();
+        assert!(!repeated.is_committed());
+        let other = f32_vector(&session, &mesh, &[3.0, 4.0]);
+        assert_eq!(distinct(&prepare(&compiled, [&other, &repeated, &repeated])), 5);
+        let inputs = prepare(&peers, [&other, &repeated, &repeated]);
+        assert_eq!(distinct(&inputs), 6);
+        assert!(Arc::ptr_eq(&buffer(&inputs[1], 0), &buffer(&repeated, 0)));
+        for (input, values) in inputs.iter().zip([[3.0, 4.0], [1.0, 2.0], [1.0, 2.0]]) {
+            assert_eq!(read_addressable_f32s(input), [values, values]);
+        }
+
+        // An input that repeats a buffer on one device only keeps its other buffer. Equal sharing on all devices is
+        // copied as well.
+        let another = f32_vector(&session, &mesh, &[5.0, 6.0]);
+        let mixed = Array::from_shared_addressable_buffers(
+            &session,
+            other.r#type().into_owned(),
+            mesh.clone(),
+            None,
+            vec![buffer(&other, 0), buffer(&another, 1)],
+        )
+        .unwrap();
+
+        let inputs = prepare(&peers, [&other, &mixed, &other]);
+        assert_eq!(distinct(&inputs), 6);
+        assert!(Arc::ptr_eq(&buffer(&inputs[1], 1), &buffer(&another, 1)));
+        for (input, values) in inputs.iter().zip([[[3.0, 4.0]; 2], [[3.0, 4.0], [5.0, 6.0]], [[3.0, 4.0]; 2]]) {
+            assert_eq!(read_addressable_f32s(input), values);
+        }
+
+        // Inputs without a repeated buffer stay as they are.
+        assert_eq!(prepare(&peers, [&other, &another, &other])[..2], [other.clone(), another.clone()]);
+
+        // The copies belong to the call, so it can donate them. The first input still has the buffers of the caller.
+        let donated = |inputs: Vec<Array>| {
+            let arguments = session.prepare_execution(&peers, inputs, &[]).unwrap().into_arguments().unwrap().0;
+            arguments.inputs_by_device()[0].iter().map(|input| input.donatable).collect::<Vec<_>>()
+        };
+
+        assert_eq!(donated(vec![other.clone(), other.clone(), another.clone()]), [false, true, false]);
+
+        // If the caller gives up the array, the call can donate its buffers too.
+        let last = f32_vector(&session, &mesh, &[7.0, 8.0]);
+        assert_eq!(donated(vec![last.clone(), last, another]), [true, true, false]);
     }
 
     #[test]

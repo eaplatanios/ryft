@@ -4,9 +4,13 @@ use pretty_assertions::assert_eq;
 use ryft_macros::kernel;
 
 use core_alias::{
-    Array, ArrayIrOperation, ArrayType, DataType, MAX_DIMENSION_EXTENT, ProgramError, TypeError, WHILE_OPERATION_NAME,
+    Add, Array, ArrayIrOperation, ArrayIrValue, ArrayType, Compare, ComparisonDirection, Context, DataType,
+    DimensionToScalar, DimensionValue, MAX_DIMENSION_EXTENT, ProgramError, ReferenceRead, ReferenceView,
+    ReferenceWrite, Reshape, TypeError, WHILE_OPERATION_NAME,
 };
-use kernels_alias::{KernelDefinition, KernelError, KernelInitializationError, KernelOperation};
+use kernels_alias::{
+    KernelContextExtension, KernelDefinition, KernelError, KernelInitializationError, KernelOperation,
+};
 
 use super::helpers::{CALLS, count};
 
@@ -76,6 +80,70 @@ fn test_kernel_while_loop() {
     assert_eq!(CALLS.get(), 2);
     assert_eq!(triangle::<1, _>(&Array::scalar(8i32).unwrap()), Ok(Array::scalar(1i32).unwrap()));
     assert_ne!(definition.semantic_key().unwrap(), triangle::definition::<3>(&scalar).unwrap().semantic_key().unwrap());
+}
+
+#[test]
+fn test_kernel_while_loop_row_tiles() {
+    /// Skips the header row and adds pairs of elements up to the requested tile count. The final pair of an odd
+    /// row uses -1 for the missing element.
+    #[kernel(crate = "kernels_alias", grid(row = 2))]
+    fn pairs<const HEADER: usize>(
+        #[input(data_type = I32, rank = 2)] input: &Array,
+        #[input(data_type = I32, rank = 0)] limit: &Array,
+        #[output(data_type = I32, shape = [2, 2], block = [1, 2], index = [row, 0])] output: &mut Array,
+    ) {
+        #[specialize]
+        let mut line: Dimension = if input.shape()[0] > 1 { row } else { 0 };
+        line = count(line) + HEADER;
+        let tiles = input.dynamic_index(0, count(line)).tiles([2]).pad(-1);
+        let mut step = 0i32;
+        let mut sum = zeros::<i32>([2]);
+        #[bound(input.shape()[1].div_ceil(2))]
+        while step < limit.load() {
+            sum += tiles.load([step]);
+            step += 1i32;
+        }
+        output.store(sum.reshape([1, 2]));
+    }
+
+    CALLS.set(0);
+    let generated =
+        pairs::definition::<1>(&ArrayType::new_static(DataType::I32, [3, 3]), &ArrayType::scalar(DataType::I32))
+            .unwrap();
+    assert_eq!(CALLS.get(), 2);
+
+    let explicit: KernelDefinition =
+        KernelDefinition::trace(generated.operation().clone(), |(references, coordinates)| {
+            let context = references[0].context();
+            let header = context.lift(ArrayIrValue::Dimension(DimensionValue::constant(1)?))?;
+            let line = coordinates[0].add(&header)?.to_scalar()?;
+            let step = context.scalar::<i32>(0)?;
+            let sum = context.zeros::<i32>([2])?;
+            let values = context.while_loop(
+                2,
+                None,
+                vec![references[0].clone(), references[1].clone(), line, step, sum],
+                |_, values| values[3].compare(&values[1].read()?, ComparisonDirection::LessThan),
+                |context, mut values| {
+                    let row = ReferenceView::new(values[0].clone())?.dynamic_index(0, &values[2])?;
+                    let tile = context.tile_load(&row, [2], &[values[3].clone()], Some(-1i32))?;
+                    values[4] = values[4].add(&tile)?;
+                    values[3] = values[3].add(&context.scalar::<i32>(1)?)?;
+                    Ok(values)
+                },
+            )?;
+            references[2].write(&values[4].reshape([1, 2])?)
+        })
+        .unwrap();
+    assert_eq!(generated.semantic_key().unwrap(), explicit.semantic_key().unwrap());
+
+    let input = Array::matrix(3, 3, (1..=9).collect::<Vec<i32>>()).unwrap();
+    for (count, sums) in [(0i32, [0i32; 4]), (1, [4, 5, 7, 8]), (3, [10, 4, 16, 7])] {
+        let count = Array::scalar(count).unwrap();
+        let expected = Array::matrix(2, 2, sums.to_vec()).unwrap();
+        assert_eq!(pairs::<1, _>(&input, &count), Ok(expected.clone()));
+        assert_eq!(explicit.interpret(vec![input.clone(), count], 1), Ok(vec![expected]));
+    }
 }
 
 #[test]
@@ -272,7 +340,23 @@ fn test_kernel_while_loop_invalid_predicates() {
 
 #[test]
 fn test_kernel_while_loop_initialization() {
-    /// A write in the body is insufficient even when the author knows the predicate starts true.
+    /// The counter comparison guarantees a first write. The last iteration determines the result.
+    #[kernel(crate = "kernels_alias")]
+    fn counted(#[output(data_type = U32, shape = [])] output: &mut Array) {
+        let mut step = 0u32;
+        #[bound(3)]
+        while step < 3u32 {
+            output.store(step);
+            step += 1u32;
+        }
+    }
+
+    let definition = counted::definition().unwrap();
+    definition.verify().unwrap();
+    let restored = KernelDefinition::from_source(definition.to_source().unwrap()).unwrap();
+    assert_eq!(restored.interpret(vec![], 1), Ok(vec![Array::scalar(2u32).unwrap()]));
+
+    /// The verifier only credits body writes when it proves entry from a counter comparison.
     #[kernel(crate = "kernels_alias")]
     fn incomplete(#[output(data_type = I32, shape = [])] output: &mut Array) {
         #[bound(1)]

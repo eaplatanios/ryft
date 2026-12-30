@@ -12,21 +12,35 @@
 //! a custom call. The resulting program shares the in-memory cache and PJRT completion fences of other XLA
 //! programs. A live [`Session`](crate::Session) can also execute the call directly.
 //!
-//! Platform crates own their compiler outputs and implement the [`KernelCustomCallAdapter`] trait defined here to
-//! validate and translate those outputs into custom calls. [`KernelCustomCall::from_compiler`] and
+//! Platform crates own their compiler outputs and implement the [`KernelCustomCallAdapter`] trait defined
+//! here to validate and translate those outputs into custom calls. [`KernelCustomCall::from_compiler`] and
 //! [`KernelCustomCall::from_output`] retain the verified source alongside the selected [`CustomCallOperation`].
 //! Use [`KernelCustomCall::bind`] to stage that call or [`KernelCustomCall::operation`] to inspect it.
 //! Adapters can use [`KernelCallOperationExtension`] to check buffer layouts and
 //! [`CustomCallOperationKernelExtension`] to inspect and validate a custom call's kernel identity annotations.
 //!
-//! Wrap an ordinary kernel in [`composite`](ryft_core::composite) to give its call a derivative or batching rule on
-//! [`ArrayTracer`](crate::ArrayTracer) values. The primal retains the native kernel. Plain calls have no implicit
-//! derivative. For rules traced immediately, attach the programs with [`KernelStagingContext::stage_kernel_with_jvp`],
-//! [`KernelStagingContext::stage_kernel_with_vjp`], or [`KernelStagingContext::stage_kernel_with_fallback`].
-//! Use [`KernelStagingContext::stage_kernel_with_rules`] for a registered rule source. Specialize scalar prefetch
-//! values with [`KernelDefinition::specialize_prefetch`] before staging. Partial evaluation keeps the call in the
-//! residual program and rejects a complete set of known prefetch inputs because it cannot implicitly transfer
-//! captured XLA values to the host.
+//! Differentiation derives new kernels from the body of a kernel. Forward mode computes the primal outputs and
+//! their tangents in one kernel call if the body satisfies [`VerifiedKernel::jvp`]. For other bodies and inside a
+//! [`shard_map`](ryft_core::shard_map()), it calls the original kernel and then a derived kernel that computes the
+//! tangents. Linearization and reverse mode always call the original kernel and then derived kernels that compute the
+//! tangents or cotangents. [`KernelStagingContext`](KernelStagingContext#automatic-derivatives) shows these calls.
+//!
+//! Aliases and native peer calls need an explicit rule. For rules traced immediately, attach the programs
+//! with [`KernelStagingContext::stage_kernel_with_jvp`], [`KernelStagingContext::stage_kernel_with_vjp`], or
+//! [`KernelStagingContext::stage_kernel_with_fallback`]. Use [`KernelStagingContext::stage_kernel_with_rules`] for a
+//! registered rule source. A [`composite`](ryft_core::composite) around an ordinary kernel gives its call a derivative
+//! or batching rule on [`ArrayTracer`](crate::ArrayTracer) values. The primal retains the native kernel.
+//!
+//! Staging can defer [verification](KernelDefinition::verify) of a dynamic grid or of a grid that exceeds the default
+//! budget, but differentiation cannot. Specialize the grid first, or verify the definition with a larger budget and
+//! attach its derivative. In reverse mode, attach a [pullback](VerifiedKernel::pullback), which keeps the larger
+//! budget. An attached JVP rule only helps forward mode, because reverse mode transposes it within the default budget.
+//!
+//! Batching preserves shared scalar prefetch inputs. When a scalar varies across the batch, a scan stages
+//! the original call for each item. Native compilation needs concrete grid bounds and prefetch values. Use
+//! [`KernelDefinition::specialize_grid`] and [`KernelDefinition::specialize_prefetch`] on the host before staging
+//! those calls. Partial evaluation keeps the call in the residual program and rejects a complete set of known
+//! prefetch inputs because it cannot implicitly transfer captured XLA values to the host.
 //!
 //! Per-shard compilation retains the full sharding metadata and requires inputs to be local to the device. Each axis
 //! that an input is sharded over or varies along must be manual and bound by an enclosing shard map with the same
@@ -282,6 +296,9 @@ const KERNEL_ATTRIBUTE_PREFIX: &str = "ryft.kernel.";
 
 /// Number of private U32 counters appended to each side of a native peer custom call during lowering.
 pub(crate) const PEER_COUNTERS_ATTRIBUTE: &str = "ryft.kernel.peer_counters";
+
+/// Increasing U64 indices of the native peer custom call outputs that XLA allocates in collective memory.
+pub(crate) const PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE: &str = "ryft.kernel.peer_collective_outputs";
 
 /// Custom call attribute recording the schema version of a Ryft kernel call.
 const KERNEL_SCHEMA_ATTRIBUTE: &str = "ryft.kernel.schema";
@@ -1005,6 +1022,7 @@ pub(crate) mod tests {
     use std::error::Error as StandardError;
     use std::io;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
@@ -1023,6 +1041,10 @@ pub(crate) mod tests {
         ParameterWindow,
     };
     use ryft_macros::kernel;
+    use ryft_pjrt::extensions::ffi::{
+        FfiAttribute, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiInput, FfiOutput, FfiScalar,
+        FfiTypeId, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
+    };
 
     use crate::tests::{cpu_client, device_mesh_2x2, execution_client, hash_of};
     use crate::{
@@ -1278,6 +1300,109 @@ pub(crate) mod tests {
             KernelSchedule::default(),
             FixtureAdapter::new(target),
             maximum_programs,
+        )
+        .unwrap()
+    }
+
+    /// Kernels that the custom calls of [`InterpretingAdapter`] refer to by index, with their execution counters.
+    static INTERPRETED_KERNELS: Mutex<Vec<(KernelDefinition, Arc<AtomicUsize>)>> = Mutex::new(Vec::new());
+
+    /// Emits custom calls whose CPU handler runs the original kernel in the host interpreter.
+    struct InterpretingAdapter {
+        /// Number of times that a kernel compiled with this adapter ran. Its address identifies the adapter.
+        executions: Arc<AtomicUsize>,
+    }
+
+    impl InterpretingAdapter {
+        /// Custom call handler shared by all interpreted kernels.
+        const TARGET: &str = "ryft.test.interpret_kernel";
+
+        /// Runs the kernel that the `kernel` attribute of the call selects.
+        unsafe extern "C" fn interpret(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+            // SAFETY: XLA owns the frame and its buffers for this callback. The custom call declares the types of the
+            // kernel, whose arrays all have 32-bit elements in these tests, so each buffer holds four bytes per
+            // element.
+            unsafe {
+                FfiHandler::dispatch(call_frame, FfiTypeId::default(), |frame| {
+                    if frame.stage() != FfiExecutionStage::Execution {
+                        return Ok(());
+                    }
+                    let index = frame.attributes().find_map(|attribute| match attribute {
+                        Ok(("kernel", FfiAttribute::Scalar { scalar: FfiScalar::U64(index) })) => Some(index as usize),
+                        _ => None,
+                    });
+                    let index = index.ok_or_else(|| FfiError::invalid_argument("expected a kernel index"))?;
+                    let (definition, executions) = INTERPRETED_KERNELS.lock().unwrap()[index].clone();
+
+                    let inputs = definition
+                        .operation()
+                        .parameter_input_types()
+                        .enumerate()
+                        .map(|(index, r#type)| {
+                            let FfiInput::Buffer { buffer } = frame.input(index)?;
+                            let length = size_of::<f32>() * buffer.element_count()?;
+                            let bytes = std::slice::from_raw_parts(buffer.data().cast::<u8>(), length);
+                            Ok(Array::from_logical_bytes(r#type.clone(), bytes).unwrap())
+                        })
+                        .collect::<Result<Vec<_>, FfiError>>()?;
+                    let outputs = definition
+                        .interpret(inputs, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS)
+                        .map_err(|error| FfiError::internal(error.to_string()))?;
+                    for (index, output) in outputs.iter().enumerate() {
+                        let FfiOutput::Buffer { buffer } = frame.output(index)?;
+                        let bytes = output.logical_bytes();
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.data().cast::<u8>(), bytes.len());
+                    }
+
+                    executions.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                })
+            }
+        }
+    }
+
+    impl KernelCustomCallAdapter<()> for InterpretingAdapter {
+        fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
+            Ok((Arc::as_ptr(&self.executions) as usize).to_le_bytes().to_vec())
+        }
+
+        fn custom_call(
+            &self,
+            kernel: &VerifiedKernel<'_>,
+            output: &(),
+        ) -> Result<CustomCallOperation, KernelCallError> {
+            let mut kernels = INTERPRETED_KERNELS.lock().unwrap();
+            kernels.push((kernel.definition().clone(), self.executions.clone()));
+            Ok(FixtureAdapter::new(Self::TARGET)
+                .custom_call(kernel, output)?
+                .with_attribute("kernel", kernels.len() as u64 - 1))
+        }
+    }
+
+    /// Binds a CPU compiler that runs portable kernels in the host interpreter and adds each run to `executions`. A
+    /// test can then execute the kernels that a transform derives without a native handler for each of them.
+    pub(super) fn interpreting_binding(executions: &Arc<AtomicUsize>) -> KernelCompilerBinding {
+        static REGISTRATION: OnceLock<()> = OnceLock::new();
+
+        let client = cpu_client(1);
+        REGISTRATION.get_or_init(|| {
+            client
+                .register_ffi_handler(
+                    InterpretingAdapter::TARGET,
+                    client.platform_name().unwrap(),
+                    FfiHandler::from(InterpretingAdapter::interpret as XLA_FFI_Handler),
+                    FfiHandlerTraits::NONE,
+                )
+                .unwrap();
+        });
+
+        KernelCompilerBinding::new(
+            CpuCompiler,
+            CpuTarget,
+            Vec::new(),
+            KernelSchedule::default(),
+            InterpretingAdapter { executions: executions.clone() },
+            DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
         )
         .unwrap()
     }

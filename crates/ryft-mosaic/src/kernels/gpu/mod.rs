@@ -1,4 +1,4 @@
-//! Compiles verified Ryft kernels to Mosaic GPU bytecode for Hopper and Blackwell.
+//! Compiles verified Ryft kernels to Mosaic GPU bytecode for NVIDIA GPUs.
 //!
 //! [Verify](ryft_kernels::KernelDefinition::verify) a kernel, then choose a [`Target`], [`Options`] and
 //! [`KernelSchedule`]. The [`Compiler`] [reports](KernelCompiler::report) how it would implement each request.
@@ -13,12 +13,50 @@
 )]
 //! The native Mosaic runtime compiles the bytecode to device code and executes the kernel.
 //!
+//! # Choosing a Launch
+//!
+//! Start with [`Options::default`] and [`KernelSchedule::new`]. The [`Target`] describes the device and toolchain.
+//! The compiler infers the block and cluster dimensions from the operations and the work assigned to each warp.
+//! An unconstrained pointwise kernel uses one block of 32, 64 or 128 threads per program, depending on the number of
+//! elements in its largest output window. Other scalar kernels use one block of 32 threads. Portable matrix products
+//! use scalar accumulation unless [`Options::with_mma`] authorizes a different implementation.
+//!
+//! With [`Mma::Tmem`], [`LoopSchedule::Auto`] tries the following implementations in order when the work permits them.
+//! Each product schedule starts with two stages unless the loop or the kernel specifies a depth.
+//!
+//!   | Implementation                      | Division of Work                                                  |
+//!   | ----------------------------------- | ----------------------------------------------------------------- |
+//!   | [`ProductSchedule::SplitProducts`]   | Two blocks split each product and start both sums at zero.       |
+//!   | [`ProductSchedule::WholeProducts`]   | Two blocks issue different products and can load initial sums.   |
+//!   | [`ProductSchedule::SingleBlock`]     | One block overlaps copies, matrix instructions and row work.     |
+//!   | [`LoopSchedule::Ordinary`]           | Each instruction retains its own lowering and local copy rings.  |
+//!
+//! If a placement cannot fit the available storage, the compiler can try the next implementation. An explicit
+//! [`LoopSchedule::Products`] request requires that decomposition. [`Options::with_launch`] independently requires
+//! both dimensions, even with automatic scheduling. A traced [`ExplicitKernel`] also fixes both dimensions.
+//!
+//! Inspect `loop_schedule`, `threads_per_block`, `blocks_per_cluster` and `blocks_per_program` in the
+//! [report](KernelCompiler::report) or read [`CompiledKernel::launch`] after compilation. A skipped candidate appears
+//! under `schedule_fallback`. If no product schedule applies, `product_pipeline` can explain the failed match. The
+//! tuning key uses the effective decisions and the caller's scratch budget.
+//!
 //! # Execution Model
 //!
-//! A logical program normally runs in one CUDA thread block or a cluster of two blocks. Threads in a block share
-//! storage and divide tile elements among themselves. Uniform control flow keeps every thread participating in the same
-//! barriers. Clusters replicate local arrays and synchronize with cluster barriers. One block performs ordinary global
-//! writes. For a direct tensor memory store, each block writes its own rows.
+//! A logical program runs in one CUDA thread block or a pair of blocks. Threads in a block share storage and divide
+//! tile elements among themselves. Both blocks of a pair replicate local arrays and synchronize at the same barriers.
+//! The first block performs ordinary global writes. For a direct tensor memory store, each block writes its own rows.
+//!
+//! [Group several pairs](Launch::with_blocks_per_cluster) in a cluster to run independent programs side by side.
+//! For example, a cluster of six blocks runs three programs. A grid of five programs needs two clusters.
+//!
+//! ```text
+//! Block Ranks     0, 1     2, 3     4, 5
+//! Cluster 0         0        1        2
+//! Cluster 1         3        4       idle
+//! ```
+//!
+//! The two blocks of a cluster can also [run one program each](Launch::with_blocks_per_program) and share the copies of
+//! the tiles that both programs read.
 //!
 //! Use [`KernelContextExtension::snake_tile_indices`](ryft_kernels::KernelContextExtension::snake_tile_indices) to map
 //! a linear grid coordinate to a pair of tile indices. Consecutive programs then traverse adjacent strips of a matrix
@@ -57,8 +95,8 @@
 //!
 //! # Native Instruction Selection
 //!
-//! [`Options::with_mma`] selects [`Mma::Warp`] for smaller `BF16` products, [`Mma::Tmem`] for matrix products on
-//! Blackwell or [`Mma::Wgmma`] for compatible dot and scaled dot operations on Hopper. Scaled dot on WGMMA requires
+//! [`Options::with_mma`] selects [`Mma::Warp`] for smaller `BF16` products, [`Mma::Tmem`] for products using tensor
+//! memory or [`Mma::Wgmma`] for compatible dot and scaled dot operations on Hopper. Scaled dot on WGMMA requires
 //! `BF16` matrices and scales so packing can preserve the canonical `BF16` multiplication rounding. Explicit
 //! [`GpuOperation`] values retain their own numerical and storage contracts through tracing and executable caching.
 //! For example, [warp matrix multiplication](GpuOperation::WarpMma) starts from an explicit `F32` accumulator. Explicit
@@ -75,42 +113,87 @@
 //!
 //! Each instruction family has its own admission rules:
 //!
-//!   | Family            | Compute Capability | Threads per Block | Requirements                      |
-//!   | ----------------- | ------------------ | ----------------- | --------------------------------- |
-//!   | `BF16` Warp MMA   | 9.x through 12.x   | Multiple of 32    | `BF16` inputs, `F32` accumulator  |
-//!   | WGMMA             | 9.0                | 128               | `F16`/`BF16`, explicit `FP8`/`I8` |
-//!   | `NVFP4` Warp MMA  | 12.0, 12.1         | 32                | Packed `E2M1`, `E4M3` scales      |
-//!   | Tensor Memory     | 10.0, 10.1, 11.0   | 128, 192 or 448   | Depends on the product schedule   |
+//!   | Family           | Compute Capability           | Threads per Block       | Requirements                      |
+//!   | ---------------- | ---------------------------- | ----------------------- | --------------------------------- |
+//!   | `BF16` Warp MMA  | 9.x through 12.x             | Multiple of 32          | `BF16` inputs, `F32` accumulator  |
+//!   | WGMMA            | 9.0                          | 128                     | `F16`/`BF16`, explicit `FP8`/`I8` |
+//!   | `NVFP4` Warp MMA | 12.0, 12.1                   | 32                      | Packed `E2M1`, `E4M3` scales      |
+//!   | Tensor Memory    | 10.0, 10.1, 10.3, 10.7, 11.0 | 128, 192, 256, 320, 448 | Depends on the schedule           |
 //!
 //! Matrix shapes, layouts, and compiler support impose further checks documented on each operation. Family names
 //! such as Blackwell do not imply support for every instruction family. The pinned CUDA 12.9 runtime admits compute
-//! capability 10.1. CUDA 13.4 uses compute capability 11.0 and PTX 9.0 instead. XLA checks this toolchain distinction
-//! before execution.
+//! capability 10.1. CUDA 13.4 calls this target 11.0 and supports 10.7 as of PTX 9.4. XLA checks these toolchain
+//! requirements before execution. See [`Target::with_ptx_version`] for instruction availability.
 //!
 //! With 128 threads all four warps compute and thread zero issues tensor memory products. A single block can use 192
 //! threads to keep the four computation warps separate from the warp issuing matrix instructions and the warp issuing
-//! asynchronous copies. Select this layout with [`Target::with_threads_per_block`]. The whole block still participates
-//! in barriers. Two-block clusters use 128 threads per block for explicit tensor memory operations. A loop with two
-//! projections, two sums and one tile reduction can use 448 threads per block to split each product across the cluster
-//! and give the reduction its own four warps.
+//! asynchronous copies. Pin this layout with [`Options::with_launch`]. The whole block still participates
+//! in barriers. With one or two blocks, a second warpgroup can bring the total to 256 threads per block by storing
+//! the previous result while the first warpgroup computes the next one. A loop with two projections, two sums and one
+//! tile reduction can use 448 threads per block to split each product across the cluster and give the reduction its
+//! own four warps.
+//!
+//! In a block or a cluster of two blocks with 192 threads each, the three groups of warps can run through
+//! the programs on their own, so the products and copies of one program overlap the stores of the preceding one.
+//! A [pinned launch](Options::with_launch) selects this _product stream_. If the kernel does not qualify, compilation
+//! fails with a reason for two blocks, while a single block runs its programs one after the other and reports
+//! the reason under `schedule_fallback`. Without a launch or worker constraint, [`LoopSchedule::Auto`] or a schedule
+//! that only selects a dynamic grid replaces a deferred store with a stream for at least 256 programs on compute
+//! capability 10.0. The stream must keep the number of stages and the asynchronous store. With [`LoopSchedule::Auto`],
+//! pinning the launch of that stream selects the same plan, including its dynamic grid. The kernel must meet these
+//! requirements:
+//!
+//!   - The kernel issues its products itself, in loops that copy their tiles ahead with [`Options::with_tma`]. All
+//!     loops must copy tiles of the same shapes from the same parameters and have the same number of stages. Six stages
+//!     of 64 contraction elements were up to 8% faster on a B200 than three stages of 128, whose inputs take the same
+//!     shared memory, and at most 1% slower.
+//!   - All products add to one `F32` accumulator with up to 256 columns, which the compiler allocates twice. The kernel
+//!     allocates it outside of its loops and cannot make another tensor memory allocation or access a range of columns.
+//!     Each loop starts a new sum. A product before it can do this, or [`Accumulation::Runtime`] in its first
+//!     iteration.
+//!   - One [`TmemOperation::Load`] after each loop writes the result directly to a complete output window, possibly
+//!     with a masked store of whole rows.
+//!   - All other loops only update a counter with a proven range, and the grid has no sequential axis with more than
+//!     one step. With one block, these loops cannot copy tiles ahead.
+//!
+//! The copies of a tile alternate between its groups of 64 columns after every eight rows if the window of the
+//! parameter has a multiple of eight rows. The compiler checks the communication of the stream, but not the scopes of
+//! its waits and only some of its memory fences. Streams have only run on compute capability 10.0.
 //!
 //! # Asynchronous Copies
 //!
 //! [`Options::with_tma`] selects the tensor memory accelerator (TMA) for explicit copies of whole boxes from global
 //! to shared memory with checked descriptor shapes. Up to two TMA copies to distinct scratch allocations may overlap.
-//! Wait on their tokens in either order. Each wait publishes only its own transfer.
+//! Wait on their tokens in either order. Each wait publishes only its own transfer. When two blocks run one
+//! program, the first block multicasts each whole box to both blocks. Each block waits on its local barrier.
+//!
+//! A pair can also receive [replicated scales](TmemOperation::CopyScales) from one contiguous bulk transfer.
+//! The entry region must read a complete, 16-byte aligned tile of a read-only parameter and use it only for that
+//! copy. Each block packs the scales locally after the transfer completes. Partitioned scales keep ordinary reads.
 //!
 //! The same option lets an explicit [matrix product](TmemOperation::Mma) read two complete `F16` or `BF16` tiles
 //! directly in the shared layout that the tensor cores expect. Both loads must read aligned tiles of read-only
-//! parameters and have no other users. In a cluster each block transfers its own rows of the left matrix and its
-//! own columns of the right matrix. Other products keep the ordinary loads and packing step.
+//! parameters and have no other users, and no [trace event](trace_event) can separate them from the product. In a
+//! cluster each block transfers its own rows of the left matrix and its own columns of the right matrix. Other products
+//! keep the ordinary loads and packing step.
 //!
-//! With this option, a block of 128 threads also writes an output tile from tensor memory to global memory with TMA.
-//! The tile must be the `F32` result of a [`TmemOperation::Load`] outside of all loops. The kernel can multiply it by
-//! factors with one value per row. It must then convert the tile to `F16` or `BF16` and store it in the complete output
-//! window. The columns of the tile and of the output must be multiples of 64. The threads must not access the window
-//! themselves before the load. If a sequential grid axis has more than one step, the store must be the only access to
-//! the output.
+//! On Hopper, the option also covers WGMMA products of two `F16` or `BF16` matrices if one block runs each program. TMA
+//! copies both inputs straight into the shared layout that the instruction reads, so the threads neither load nor pack
+//! them. Each input must be a whole read or a tile load of a read-only parameter, and only such products can use it.
+//! The contraction `K` and the output columns `N` must be multiples of 16 up to 256. TMA writes each input in groups of
+//! 128, 64, or 32 bytes per row, whichever is the widest that divides its rows. The rows of the parameter must consist
+//! of whole groups and a tile must start at one. A read with its own [warps](ExplicitKernel::warps) stays a separate
+//! step, and so does one that a [trace event](trace_event) separates from the product. A loop that loads its tiles
+//! ahead keeps them in its copy ring. Its products and all others keep the packing step.
+//!
+//! A [`TmemOperation::Load`] outside of all loops can write its `F32` result directly to a complete output window.
+//! Each thread can first apply a chain of additions and multiplications to its own row in registers. The right-hand
+//! side input of each operation must be the current value itself or a read-only column with one element per row.
+//!
+//! If the kernel converts the result to `F16` or `BF16` before writing it, a block of 128 threads or a product stream
+//! can also use TMA for the store. The tile and the output must both have a multiple of 64 columns. The threads must
+//! not access the window themselves before the load. If a sequential grid axis has more than one step, the store must
+//! be the only access to the output.
 //!
 //! All such stores of a kernel share one slot of 16 KiB, or two if a tile has more than 64 columns. The report has one
 //! `product_store[region,instruction]` setting for each load that uses them. If the slots do not fit or the kernel has
@@ -121,10 +204,11 @@
 //! row. The tile then needs no shared memory.
 //!
 //! With explicit global-to-shared copies, [buffering depth](KernelSchedule::buffering_depth) limits each thread to one
-//! through eight committed groups. The default is one. Issue two copies to distinct scratch allocations before the
-//! first wait and select depth two to overlap the second transfer with use of the first result. Each wait publishes
-//! its completed prefix to the block. The remaining copies still reserve their destinations. Copy groups support
-//! 4- and 8-byte elements, plus aligned `F16` or `BF16` pairs with scalar cleanup of a final unpaired element.
+//! through eight committed groups. The default is one, or two when a pair of blocks splits a pointwise output.
+//! Issue copies to distinct scratch allocations before the first wait to overlap the transfers. In a single block,
+//! each wait publishes its completed prefix. Newer groups still reserve their destinations. In a pair, the first
+//! wait publishes all pending groups. Aligned 32-bit rows can move four elements per transfer. Copies of `F16`
+//! and `BF16` use pairs with scalar cleanup of a final unpaired element.
 //!
 //! An entry copy can read a static window or [index tiles at runtime](ryft_kernels::TileStream::indexed) along one or
 //! more leading axes of a read-only input. Apply any static slices before the first runtime index. Each index selects
@@ -134,14 +218,17 @@
 //! A bounded loop directly in the entry region can copy complete contiguous `F32`, `F16` or `BF16` tiles from a
 //! read-only parameter. After any static leading indices, a scalar `I64` index selects the tile along the next axis.
 //! Each iteration copies into whole scratch buffers allocated in the body and waits for all copies before reuse.
-//! The compiler provides 16-byte alignment even when the buffer requests less. This requires one block per cluster,
-//! a body without nested regions or extensions, ordinary copies and scalar dot lowering.
+//! The compiler provides 16-byte alignment even when the buffer requests less. The body must use ordinary copies
+//! and scalar dot lowering and contain no nested regions or extensions. When two blocks share the program, each
+//! copies into its own scratch and both wait before publishing the result.
 //!
 //! Request two or more [pipeline stages](KernelSchedule::with_pipeline_stages) to prefetch complete, aligned tiles
-//! of read-only inputs across iterations. With one block per cluster, each such load reserves one shared tile per
-//! stage, up to eight stages or the loop's iteration bound, whichever is smaller. When the tiles are contiguous and
-//! the barriers fit, a single thread can use `cp.async.bulk` with one completion barrier per stage. Sequential loops
-//! can reuse storage after draining their copies. Nested loops reserve separate slots for all live tiles and barriers.
+//! of read-only inputs across iterations. The first tile can come from a runtime counter if the compiler can bound
+//! every address the loop visits. Each eligible load reserves one shared tile per stage, up to eight stages or the
+//! loop's iteration bound, whichever is smaller. For contiguous tiles a single thread can use `cp.async.bulk` with
+//! one completion barrier per stage. A pair needs these bulk transfers so both blocks can publish the current tile
+//! without waiting for future tiles. Sequential loops can reuse storage after draining their copies. Nested loops
+//! reserve separate slots for all live tiles and barriers.
 //!
 //! The same request overlaps the copies and products of a loop that issues [tensor memory products](TmemOperation::Mma)
 //! itself, with one or two blocks per cluster. The loop needs a constant range, as in
@@ -149,9 +236,20 @@
 //! from outside the loop, commits it and waits for it. The product must read two tiles that [`Options::with_tma`] can
 //! transfer directly, and the body can contain nothing else except index arithmetic. The product before the loop that
 //! starts the sum overlaps as well if it reads the tiles of the preceding index and computes that index with the same
-//! operations as the body. Each stage reserves shared memory for both tiles. The report has one
-//! `product_loop[region,instruction]` setting for each such loop with at least two requested stages. It describes the
-//! overlap or gives the first requirement that the loop does not meet. Such a loop then keeps its other schedule.
+//! operations as the body. Each stage reserves shared memory for both tiles.
+//!
+//! Without a stage hint, [`LoopSchedule::Auto`] tries up to three stages. For longer contractions it considers up to
+//! six if every slot gets at least two turns. Selecting only a [dynamic grid](scheduling::Schedule::with_dynamic_grid)
+//! also leaves the stage count automatic. If two stages cannot fit, the compiler keeps the original issue order.
+//! See `product_loop[region,instruction]` in the report for the depth or the reason a request could not apply.
+//!
+//! Persistent workers and dynamic grids can also overlap a store with the next product. The compiler needs disjoint
+//! output windows, one accumulator of at most 256 columns and a direct conversion to a complete output tile. A second
+//! warpgroup stores that tile from one half of the allocation while the first computes into the other. If a later
+//! group replaces some rows, the store finishes before the first replacement. Pin 128 threads to store immediately.
+//! With no worker constraint, [`LoopSchedule::Auto`] considers a dynamic grid for this overlap starting at 256 programs
+//! if the launch is unspecified or pinned to 256 threads per block. The claim must fit alongside all selected transfers
+//! and stages.
 //!
 //! A [loop's own stage count](ryft_core::WhileOperation::pipeline_stages) overrides the schedule for that loop
 //! alone. One disables lookahead. Higher counts require every tile load to run ahead. For example, a load indexed
@@ -168,8 +266,10 @@
 //! Shared input packing, barrier slots and alignment gaps contribute to the conservative shared memory bound. Each
 //! WGMMA instruction contracts 16 elements for `F16` or `BF16` and 32 for `FP8` or `I8`. By default, each instruction
 //! forms a group and the enclosing loop's stage count or [`KernelSchedule::pipeline_stages`] bounds the number of
-//! outstanding groups between one and eight. [`Schedule::with_wgmma`](scheduling::Schedule::with_wgmma) can set the
-//! exact commit boundaries and partial waits of one explicit product.
+//! outstanding groups between one and eight. At depth two or more, two adjacent independent WGMMA products can keep
+//! separate accumulators in registers and share a final wait.
+//! [`Schedule::with_wgmma`](scheduling::Schedule::with_wgmma) sets the exact commit boundaries and partial waits
+//! of one explicit product, including its own final wait.
 //!
 //! With [`Mma::Tmem`] the compiler reserves up to 512 columns across the result, the left-hand side input and any
 //! explicit allocations. It can pack the input in shared memory or split the output channels into smaller products.
@@ -196,11 +296,22 @@
 //! padding. A single product can also consume staged rows or produce rows for a reduction or a complete tile store.
 //! Partial tiles, unproven ordered checks and dependencies between rows require ordinary lowering.
 //!
+//! With 320 threads, two groups of four computation warps can share the same copies. Each group owns 128
+//! rows of a 256-row projection, its own row statistics and its part of the sum. While one group prepares
+//! the input of the update, the matrix warp can issue products for the other group.
+//!
 //! Two 128-thread blocks can share two projections when a loop updates two sums and reduces a third product into a
 //! global tile. One block computes both projections and publishes their transformed rows to its peer. It can stream the
-//! third product through two reduction buffers while the peer updates both sums in tensor memory. With 448 threads per
-//! block, both blocks contribute 64 rows to each product. Each cluster owns up to 256 output channels. For 512
-//! channels each cluster repeats the projections over two panels before transforming the rows.
+//! third product through two reduction buffers while the peer updates both sums in tensor memory. This division of
+//! work can load non-zero initial sums for `BF16` products.
+//!
+//! With 448 threads per block, the blocks split each product and both sums must start at zero. For 128-row
+//! projections each block contributes 64 rows to every product. Each cluster owns up to 256 output channels.
+//! For 512 channels each cluster repeats the projections over two panels before transforming the rows.
+//!
+//! For 256-row `BF16` projections with 128 channels, each block contributes 128 rows to the projections and sums
+//! and 64 rows to the reduced product. Each block packs the inputs of its updates into the tensor memory columns
+//! it just read. Only the reduced product needs an exchange between blocks.
 //!
 //! With two stages, block-scaled projections can keep their invariant matrices in shared memory and their scales
 //! in tensor memory. Each projection can use either `MXFP8` or packed `NVFP4`. The matrix warp packs the changing
@@ -208,8 +319,8 @@
 //! directly into the left input of an `MXFP8` product with an `F32` sum. The compiler requires the complete sum,
 //! both slots and all scale groups to fit before selecting this schedule.
 //!
-//! A zero-initialized sum can also span several blocks when its full width exceeds the shared memory budget. Each block
-//! computes independent channels of the same logical program, including the original loop limits and checks. The
+//! A zero-initialized sum can also span several blocks when its full width exceeds the shared memory budget. Each
+//! block computes independent channels of the same logical program, including the original loop limits and checks. The
 //! compiler requires one final store, possibly after normalizing rows and converting the element type. It keeps the
 //! full sum when another operation needs it or the output mapping could assign a column to different blocks across
 //! iterations.
@@ -221,28 +332,50 @@
 //! allocation created in the body before that iteration ends. If the compiler overlaps the products of a loop, one wait
 //! after the loop replaces the waits of the individual iterations.
 //!
+//! For a counted loop over a non-empty range starting at zero, [`Accumulation::Runtime`] with a scalar predicate
+//! `step > 0` lets the first product initialize the accumulator. Pass the predicate immediately after the destination.
+//!
 //! When the only use of the result is to convert it to `F16` or `BF16` and write a complete, aligned output tile,
 //! each block can round and store its own rows directly. Neither the `F32` result nor the converted tile needs a
 //! shared memory buffer.
 //!
 //! [`TmemOperation::Allocate`] selects the type of an explicit accumulator, `F32` for every floating-point product,
-//! `F16` for `F16` and unscaled FP8 inputs or `I32` for `I8` inputs. With 128 rows per block, each element fills a
-//! physical column for every type. With 64 rows, two output columns share one physical column. [`TmemOperation::Store`]
-//! writes a whole array into an accumulator or a left-hand side input created by [`TmemOperation::AllocateInput`]. Set
-//! `left_in_tmem` to multiply that input by an ordinary array with [`TmemOperation::Mma`],
-//! [`TmemOperation::MmaSparse`], [`TmemOperation::MmaBlockScaled`] or [`TmemOperation::MmaNvfp4`]. Each physical column
-//! holds one `F32` element, two `F16` or `BF16` elements, four `I8`, `F8E4M3FN` or `F8E5M2` elements or four packed
-//! `E2M1` pairs per row, with a minimum allocation of 32 columns. For an asynchronous write, [`TmemOperation::Copy`]
-//! packs each block's 128 rows in shared memory. Commit and wait for its token before using the destination.
-//! [`TmemOperation::Load`] returns an accumulator, a left-hand side input or block scales as an array of the same type.
-//! [`TmemOperation::LoadReduce`] returns an `F32` or `I32` accumulator or an `F32` left-hand side input together with
-//! one extremum per row from a single pass over its columns. The compiler uses a native load with reduction for `F32`
-//! when the target supports it and otherwise reduces the loaded registers.
+//! `F16` for `F16` and unscaled FP8 inputs or `I32` for `I8` inputs. It can also hold a `U32` tile, which no product
+//! writes. With 128 rows per block, each element fills a physical column for every type. With 64 rows, two output
+//! columns share one physical column. [`TmemOperation::Store`] writes a whole array into an accumulator or a left-hand
+//! side input created by [`TmemOperation::AllocateInput`]. Set `left_in_tmem` to multiply that input by an ordinary
+//! array with [`TmemOperation::Mma`], [`TmemOperation::MmaSparse`], [`TmemOperation::MmaBlockScaled`] or
+//! [`TmemOperation::MmaNvfp4`]. Each physical column holds one `F32` element, two `F16` or `BF16` elements, four `I8`,
+//! `F8E4M3FN` or `F8E5M2` elements or four packed `E2M1` pairs per row, with a minimum allocation of 32 columns. For an
+//! asynchronous write, [`TmemOperation::Copy`] packs each block's 128 rows in shared memory. Commit and wait for its
+//! token before using the destination. [`TmemOperation::Load`] returns an accumulator, a left-hand side input or block
+//! scales as an array of the same type. [`TmemOperation::LoadReduce`] returns an `F32`, `I32` or `U32` accumulator or
+//! an `F32` left-hand side input together with one extremum per row from a single pass over its columns. The element
+//! type selects a floating-point, signed or unsigned comparison. The compiler uses a native load with reduction for
+//! `F32` when the target supports it and otherwise reduces the loaded registers.
+//!
+//! Use [`TmemOperation::with_slice`] to access part of an allocation. For example, a product can write one half of
+//! an accumulator while another operation reads the other half. Both operations take the original reference.
+//!
+//! ```text
+//! Logical Columns      0                      64                     128
+//!                      |-----------------------|-----------------------|
+//! Index 0              |<------ 64 columns --->|
+//! Index 1                                      |<------ 64 columns --->|
+//! ```
+//!
+//! [`TmemSlice::new(0, 64)?.with_index(64, 2)?`](TmemSlice::with_index) describes these two choices.
+//! A runtime write initializes only the selected columns. If the verifier cannot tell which half was written,
+//! initialize both before reading either one. Accumulators with 64 rows per block split their columns across
+//! different rows of physical storage and require whole accesses. For sparse metadata, slice the product input
+//! in units of contraction positions before compression. Copy and release the entire metadata allocation.
 //!
 //! [`TmemOperation::MmaBlockScaled`] multiplies any pair of `F8E4M3FN` and `F8E5M2` matrices with one `F8E8M0FNU` scale
 //! per 32 elements. [`TmemOperation::MmaNvfp4`] multiplies packed `E2M1` matrices with signed `F8E4M3FN` scales per 16
-//! elements or `F8E8M0FNU` scales per 16 or 32 elements. [`GpuOperation::BlockScaledMatmul`] supports only `F8E4M3FN`
-//! elements with `F8E8M0FNU` scales and packed elements with signed `F8E4M3FN` scales.
+//! elements or `F8E8M0FNU` scales per 16 or 32 elements. On compute capability 10.7 both block sizes also accept
+//! `F8E4M3FN` and unsigned `F8E5M3FNU`. [`TmemOperation::MmaSparseBlockScaled`] doubles the block sizes for packed
+//! inputs. [`GpuOperation::BlockScaledMatmul`] supports only `F8E4M3FN` elements with `F8E8M0FNU` scales and packed
+//! elements with signed `F8E4M3FN` scales.
 //!
 //! Physical allocation widths, including rounded scale storage, cannot increase within a block, even across releases.
 //! Allocations repeated by a loop or sequential grid must therefore have equal widths. A block that runs several
@@ -273,7 +406,7 @@ use ryft_mlir::{Context, Error as MlirError, Module};
 use ryft_xla_sys::mlir::dialects::mosaic::gpu::{MOSAIC_GPU_RESOURCE_SCHEMA_VERSION, MOSAIC_GPU_SERDE_VERSION};
 use ryft_xla_sys::{JAX_COMMIT, XLA_COMMIT};
 
-use crate::kernels::gpu::lowering::Plan;
+use crate::kernels::gpu::lowering::{LoweredKernel, Plan};
 use crate::kernels::gpu::scheduling::explicit::ordered;
 use crate::kernels::gpu::synchronization::SynchronizationError;
 
@@ -289,16 +422,16 @@ pub mod tmem;
 
 pub use authoring::{
     ExplicitKernel, MatrixRef, TmemAccumulator, nvfp4_matmul, tmem_matmul, tmem_matmul_sum, tmem_scaled_matmul,
-    with_tmem_accumulator,
+    trace_event, with_tmem_accumulator,
 };
 pub use native::{NativeBlock, NativeIntrinsic};
-pub use operations::{AtomicOperation, GpuOperation};
+pub use operations::{AtomicOperation, Exchange, GpuExtension, GpuOperation};
 pub use quantization::{
     QuantizationOperation, mxfp8_dequantize, mxfp8_quantize, nvfp4_dequantize, nvfp4_quantize,
     nvfp4_quantize_with_maximum,
 };
-pub use scheduling::LoopSchedule;
-pub use tmem::{TmemOperation, format_tmem_sparse_metadata};
+pub use scheduling::{LoopSchedule, ProductSchedule};
+pub use tmem::{Accumulation, TmemAccess, TmemOperation, TmemSlice, format_tmem_sparse_metadata};
 
 #[cfg(feature = "xla")]
 pub(crate) use lowering::peers::PeerPlan;
@@ -368,11 +501,28 @@ impl Error {
             },
         }
     }
+
+    /// Only an implementation constraint or a resource miss permits another attempt. A failed synchronization
+    /// proof, malformed program or invalid request must reach the caller.
+    fn can_try_another_launch(&self) -> bool {
+        match self {
+            Self::Instruction { source, .. } => source.can_try_another_launch(),
+            Self::Unsupported { .. } | Self::SharedMemory { .. } => true,
+            Self::Invalid { .. }
+            | Self::CopyDepth
+            | Self::ProducerWarps { .. }
+            | Self::Kernel(_)
+            | Self::Initialization(_)
+            | Self::Type(_)
+            | Self::Program(_)
+            | Self::Mlir(_)
+            | Self::Synchronization(_) => false,
+        }
+    }
 }
 
-/// Exact GPU architecture and participating threads.
+/// GPU architecture, toolchain support and device resource limits.
 ///
-/// The block and cluster sizes determine which threads communicate in a collective.
 /// The execution integration must match this architecture and validate the declared resource capacity against every
 /// selected device. Compiler payloads include the architecture so native hash caches cannot cross device targets.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -383,18 +533,15 @@ pub struct Target {
     /// PTX ISA version guaranteed by the compilation toolchain, when known.
     ptx_version: Option<(u32, u32)>,
 
-    /// Number of threads participating in every block barrier.
-    threads_per_block: u32,
-
-    /// Cooperative thread blocks assigned to one logical kernel program.
-    blocks_per_cluster: u32,
-
     /// Per-block shared memory capacity that every selected device must support.
     maximum_shared_memory_bytes: usize,
+
+    /// Number of streaming multiprocessors available to this device, when reported by the caller.
+    multiprocessor_count: Option<NonZeroUsize>,
 }
 
 impl Target {
-    /// Creates an exact Hopper or Blackwell target with 32 threads and a conservative 48 KiB shared memory limit.
+    /// Creates a target for the given compute capability with a conservative 48 KiB shared memory limit.
     ///
     /// # Errors
     ///
@@ -403,16 +550,15 @@ impl Target {
     pub fn new(major: u32, minor: u32) -> Result<Self, Error> {
         if !matches!(major, 9..=12) || minor > 9 {
             return Err(Error::Invalid {
-                message: format!("unsupported compute capability `{major}.{minor}`, expected Hopper or Blackwell"),
+                message: format!("unsupported compute capability `{major}.{minor}`, expected 9.0 through 12.9"),
             });
         }
 
         Ok(Self {
             compute_capability: (major, minor),
             ptx_version: None,
-            threads_per_block: 32,
-            blocks_per_cluster: 1,
             maximum_shared_memory_bytes: DEFAULT_SHARED_MEMORY_BYTES,
+            multiprocessor_count: None,
         })
     }
 
@@ -420,41 +566,20 @@ impl Target {
     /// instruction selection without changing the version emitted by the toolchain. Leave it unset if the version is
     /// unknown.
     ///
+    /// WGMMA and bulk transfers require PTX 8.0 or later. An older declared version rejects WGMMA and explicit TMA
+    /// copies. Optional bulk transfers fall back to ordinary copies and stores. If the version is unknown, the
+    /// compiler relies on the toolchain to support the instructions of the target architecture.
+    ///
+    /// Tensor memory requires PTX 8.6 on compute capabilities 10.0 and 10.1, 8.8 on 10.3, 9.0 on 11.0 and 9.4 on
+    /// 10.7. The `I8` product instructions are unavailable on 10.3 and 10.7. Declaring PTX 9.4 on 10.7 lets the
+    /// compiler store left scales by row and refill the left input of a two-stage product loop as soon as the tensor
+    /// cores finish reading it. The right input still waits for the whole product.
+    ///
     /// PTX 9.4 and newer support native global `F32` atomic addition that preserves subnormal inputs and results.
     /// Otherwise, the compiler uses compare-and-swap to preserve the same arithmetic.
     pub fn with_ptx_version(mut self, major: u32, minor: u32) -> Self {
         self.ptx_version = Some((major, minor));
         self
-    }
-
-    /// Sets the number of threads in each block.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Invalid`] for an empty block or more than 1,024 threads.
-    pub fn with_threads_per_block(mut self, threads: u32) -> Result<Self, Error> {
-        if threads == 0 || threads > 1024 {
-            return Err(Error::Invalid { message: "threads per block must be between 1 and 1024".to_owned() });
-        }
-
-        self.threads_per_block = threads;
-        Ok(self)
-    }
-
-    /// Selects one block or a two-block cluster per logical kernel program. Local arrays are replicated in each
-    /// block, global writes have one owner, and cluster barriers preserve visibility between replicated operations.
-    /// Explicit collective matrix operations distribute and reconstruct their results within that cluster.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Invalid`] unless `blocks` is one or two.
-    pub fn with_blocks_per_cluster(mut self, blocks: u32) -> Result<Self, Error> {
-        if !matches!(blocks, 1 | 2) {
-            return Err(Error::Invalid { message: "blocks per cluster must be 1 or 2".to_owned() });
-        }
-
-        self.blocks_per_cluster = blocks;
-        Ok(self)
     }
 
     /// Sets the shared memory limit per block. A zero limit admits only kernels requiring no shared storage.
@@ -477,6 +602,16 @@ impl Target {
         Ok(self)
     }
 
+    /// Sets the number of streaming multiprocessors available for scheduling independent blocks.
+    ///
+    /// CUDA PJRT reports this count as `core_count`. Supply it when targeting a device partition or when the
+    /// compute capability alone does not identify the size of the GPU. This is a scheduling hint. The kernel
+    /// can still run on a compatible device with fewer processors.
+    pub fn with_multiprocessor_count(mut self, count: NonZeroUsize) -> Self {
+        self.multiprocessor_count = Some(count);
+        self
+    }
+
     /// Returns the exact admitted CUDA compute capability.
     #[inline]
     pub fn compute_capability(&self) -> (u32, u32) {
@@ -489,33 +624,88 @@ impl Target {
         self.ptx_version
     }
 
-    /// Returns the number of threads in each CUDA block.
-    #[inline]
-    pub fn threads_per_block(&self) -> u32 {
-        self.threads_per_block
-    }
-
-    /// Returns the number of cooperative thread blocks assigned to one logical kernel program.
-    #[inline]
-    pub fn blocks_per_cluster(&self) -> u32 {
-        self.blocks_per_cluster
-    }
-
     /// Returns the declared per-block shared memory capacity.
     #[inline]
     pub fn maximum_shared_memory_bytes(&self) -> usize {
         self.maximum_shared_memory_bytes
     }
 
-    /// Checks the warpgroup and the maximum number of outstanding groups. An explicit operation requires native
-    /// support, whereas an incompatible compiler option is an invalid configuration even without any products.
-    fn validate_wgmma(&self, schedule: &KernelSchedule, operation: Option<&'static str>) -> Result<(), Error> {
-        if self.compute_capability() != (9, 0) || self.threads_per_block() != 128 {
-            let reason = "`wgmma` requires compute capability `9.0` and exactly 128 threads per block".to_owned();
-            return Err(match operation {
-                Some(operation) => Error::Unsupported { operation, reason },
-                None => Error::Invalid { message: reason },
+    /// Returns the declared streaming multiprocessor count, if any.
+    #[inline]
+    pub fn multiprocessor_count(&self) -> Option<NonZeroUsize> {
+        self.multiprocessor_count
+    }
+
+    /// Returns the declared count or a conservative estimate for a whole device. The default values
+    /// follow the device specifications in OpenXLA: 114 for the H100 PCIe (132 for its SXM version), 148 for the B200
+    /// and B300 (152 in the GB200 and GB300) and 212 for the Vera Rubin NVL72. Returns [`None`] for other devices,
+    /// whose processor counts vary more.
+    fn processors(&self) -> Option<usize> {
+        if let Some(count) = self.multiprocessor_count {
+            return Some(count.get());
+        }
+
+        match self.compute_capability {
+            (9, 0) => Some(114),
+            (10, 0) | (10, 3) => Some(148),
+            (10, 7) => Some(212),
+            _ => None,
+        }
+    }
+
+    /// Whether the toolchain can issue `cp.async.bulk`, including tensor transfers and reductions.
+    fn supports_bulk_copies(&self) -> bool {
+        self.ptx_version().is_none_or(|version| version >= (8, 0))
+    }
+
+    /// Whether the toolchain can issue fences that only release or only acquire, and release fences that only order
+    /// the shared memory of a block. Both need PTX 8.6, which is also the first version with compute capability 10.0.
+    fn supports_one_sided_fences(&self) -> bool {
+        self.compute_capability() >= (10, 0) || self.ptx_version().is_some_and(|version| version >= (8, 6))
+    }
+
+    /// Returns the first PTX version with tensor memory instructions for this target. PTX 9.0 renamed SM 101 to
+    /// SM 110. PTX 8.8 and 9.4 introduced the target names for SM 103 and SM 107 respectively.
+    pub(crate) fn minimum_tmem_ptx(&self) -> Option<(u32, u32)> {
+        match self.compute_capability() {
+            (10, 0) | (10, 1) => Some((8, 6)),
+            (10, 3) => Some((8, 8)),
+            (10, 7) => Some((9, 4)),
+            (11, 0) => Some((9, 0)),
+            _ => None,
+        }
+    }
+
+    /// Rejects a native instruction if the caller declared a toolchain too old to assemble it.
+    fn require_ptx(&self, operation: &'static str, instruction: &str, (major, minor): (u32, u32)) -> Result<(), Error> {
+        if self.ptx_version().is_some_and(|version| version < (major, minor)) {
+            return Err(Error::Unsupported {
+                operation,
+                reason: format!("{instruction} requires PTX {major}.{minor} or later"),
             });
+        }
+        Ok(())
+    }
+
+    /// Checks the target, warpgroup and maximum number of outstanding groups. An explicit operation requires native
+    /// support, whereas an incompatible compiler option is an invalid configuration even without any products.
+    fn validate_wgmma(
+        &self,
+        launch: Launch,
+        schedule: &KernelSchedule,
+        operation: Option<&'static str>,
+    ) -> Result<(), Error> {
+        let unsupported = |reason: &str| match operation {
+            Some(operation) => Error::Unsupported { operation, reason: reason.into() },
+            None => Error::Invalid { message: reason.into() },
+        };
+
+        if self.compute_capability() != (9, 0) || launch.threads_per_block() != 128 {
+            return Err(unsupported("`wgmma` requires compute capability `9.0` and exactly 128 threads per block"));
+        }
+
+        if self.ptx_version().is_some_and(|version| version < (8, 0)) {
+            return Err(unsupported("`wgmma` requires PTX 8.0 or later"));
         }
 
         if schedule.pipeline_stages().is_some_and(|stages| stages.get() > WGMMA_MAXIMUM_STAGES) {
@@ -526,19 +716,156 @@ impl Target {
     }
 }
 
+/// Physical dimensions of a Mosaic GPU kernel. All threads in a block participate in its block barriers. In a cluster,
+/// consecutive pairs of blocks cooperate on successive logical programs. For example, with four blocks, ranks 0 and 1
+/// share a program and ranks 2 and 3 share the next one. The two blocks of a cluster can also
+/// [run one program each](Self::with_blocks_per_program).
+///
+/// Use [`Options::with_launch`] to require particular dimensions and [`CompiledKernel::launch`] to inspect the
+/// dimensions that the compiler selected.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Launch {
+    /// Number of threads participating in every block barrier.
+    threads_per_block: u32,
+
+    /// Physical blocks in a cluster, including all cooperating pairs.
+    blocks_per_cluster: u32,
+
+    /// Physical blocks that cooperate on one program, which are one or two.
+    blocks_per_program: u32,
+}
+
+impl Launch {
+    /// Creates a launch with the given number of threads per block and one block per cluster.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] for an empty block or more than 1,024 threads.
+    pub fn new(threads: u32) -> Result<Self, Error> {
+        if threads == 0 || threads > 1024 {
+            return Err(Error::Invalid { message: "threads per block must be between 1 and 1024".to_owned() });
+        }
+        Ok(Self { threads_per_block: threads, blocks_per_cluster: 1, blocks_per_program: 1 })
+    }
+
+    /// Selects one block or a cluster of up to four cooperating pairs. Each pair executes a separate program,
+    /// partitions collective matrix operations between its two blocks and assigns a single owner to global writes.
+    /// An unassigned pair in the last cluster skips the program. Schedules that prescribe a particular number of
+    /// participants still require their original launch dimensions.
+    ///
+    /// A WGMMA product is not collective. Both blocks of a pair compute all of it, unless each block
+    /// [runs its own program](Self::with_blocks_per_program). This function discards an earlier choice of the blocks
+    /// per program, so make that choice afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] unless `blocks` is one or a positive even number at most eight.
+    pub fn with_blocks_per_cluster(mut self, blocks: u32) -> Result<Self, Error> {
+        if !matches!(blocks, 1 | 2 | 4 | 6 | 8) {
+            return Err(Error::Invalid { message: "blocks per cluster must be 1, 2, 4, 6 or 8".to_owned() });
+        }
+        self.blocks_per_cluster = blocks;
+        self.blocks_per_program = blocks.min(2);
+        Ok(self)
+    }
+
+    /// Selects how many blocks of a cluster cooperate on one program. By default, two blocks cooperate, which is the
+    /// only choice for more than two blocks per cluster. With one, each block of a two-block cluster computes its own
+    /// program and the blocks share the copies of the tiles that both programs read.
+    ///
+    /// The two programs of a cluster are neighbors along the last parallel axis of the grid. They share a tile if the
+    /// window of its parameter does not depend on that axis and if the position of the tile within the window depends
+    /// only on constants and the loop counter. Each block then loads one half of the rows from global memory and sends
+    /// this half to both blocks, so a cluster reads the tile once. Consider a matrix product with one program per
+    /// output tile. If the last axis selects the columns of the output, both programs need the same tile of the left
+    /// matrix, and each block loads its own tile of the right matrix. If the last axis selects the rows, they share
+    /// the tile of the right matrix instead. The order of the grid axes therefore selects the shared input.
+    ///
+    /// ```text
+    /// global memory         loaded by         shared memory of both blocks
+    /// ┌────────────┐                         ┌────────────┐   ┌────────────┐
+    /// │ upper half │ ──────▶ block 0 ──────▶ │ upper half │   │ upper half │
+    /// ├────────────┤                         ├────────────┤   ├────────────┤
+    /// │ lower half │ ──────▶ block 1 ──────▶ │ lower half │   │ lower half │
+    /// └────────────┘                         └────────────┘   └────────────┘
+    ///  shared tile                              block 0          block 1
+    /// ```
+    ///
+    /// The compiler finds the shared tiles itself, and the kernel needs at least one. It considers the loads of loops
+    /// that request at least two [pipeline stages](KernelSchedule::with_pipeline_stages). Such a loop must run directly
+    /// in the kernel for a constant number of at least two iterations, because the blocks wait for each other before
+    /// one of them overwrites a tile that the other one may still read. All tiles that it loads must run ahead. A tile
+    /// whose rows are not contiguous in global memory must fit one tensor map transfer.
+    ///
+    /// The extent of the last parallel axis and the number of
+    /// [persistent workers](KernelSchedule::with_persistent_workers) must be even. Tensor memory and a dynamic grid are
+    /// not supported. If a kernel does not meet a requirement, the compiler rejects it and names the requirement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] if `blocks` is neither one nor two, if the cluster has a single block or if one block
+    /// per program is requested for a cluster of more than two blocks. Select the
+    /// [blocks per cluster](Self::with_blocks_per_cluster) first.
+    pub fn with_blocks_per_program(mut self, blocks: u32) -> Result<Self, Error> {
+        let message = match (self.blocks_per_cluster, blocks) {
+            (2, 1) | (2.., 2) => {
+                self.blocks_per_program = blocks;
+                return Ok(self);
+            }
+            (1, 1 | 2) => "blocks per program require a cluster, so select two blocks per cluster first",
+            (_, 1) => "one block per program requires two blocks per cluster",
+            _ => "blocks per program must be 1 or 2",
+        };
+        Err(Error::Invalid { message: message.to_owned() })
+    }
+
+    /// Returns the number of threads in each CUDA block.
+    #[inline]
+    pub fn threads_per_block(&self) -> u32 {
+        self.threads_per_block
+    }
+
+    /// Returns the number of physical blocks in each cluster.
+    #[inline]
+    pub fn blocks_per_cluster(&self) -> u32 {
+        self.blocks_per_cluster
+    }
+
+    /// Returns the number of blocks that participate in one program's matrix instructions and barriers.
+    #[inline]
+    pub fn blocks_per_program(&self) -> u32 {
+        self.blocks_per_program
+    }
+
+    /// Number of independent programs a full cluster can execute at once.
+    fn programs_per_cluster(&self) -> u32 {
+        self.blocks_per_cluster / self.blocks_per_program
+    }
+
+    /// Whether the blocks of a cluster run separate programs and share the copies of common tiles.
+    fn shares_tiles(&self) -> bool {
+        self.blocks_per_cluster > 1 && self.blocks_per_program == 1
+    }
+}
+
 /// Native matrix instructions selected for kernel products.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Mma {
-    /// Warp matrix multiplication of ordinary `BF16` matrices with default precision and explicit `F32` accumulation.
-    /// Each warp computes 16 rows and 8 columns at a time. Both the row count and the contraction must be multiples of
-    /// 16, the column count a multiple of 8 and the block a whole number of warps.
+    /// Warp matrix multiplication of `BF16` matrices with default precision and explicit `F32` accumulation.
+    /// Either axis of each matrix can contract.
+    /// Each warp computes 16 rows and 8 columns at a time. The row count can be 1 through 16 or a larger multiple
+    /// of 16. The contraction must be a positive multiple of 16, the column count a positive multiple of 8 and the
+    /// block a whole number of warps. For an ordinary portable product, [automatic scheduling](LoopSchedule::Auto)
+    /// tries one warp per output fragment of the largest product, up to 16 warps per block. It can fall back
+    /// to one warp when the wider block would prevent another instruction or a required pipeline.
     Warp,
 
     /// Hopper warpgroup matrix multiplication with explicit `F32` accumulation.
     Wgmma,
 
-    /// Blackwell tensor memory for ordinary `F16` or `BF16` matrix multiplication with default precision and explicit
-    /// `F32` accumulation. Each block computes 128 rows. The contraction must be a positive multiple of 16 below 16,384
+    /// Tensor memory for `F16` or `BF16` matrix multiplication with default precision and explicit `F32` accumulation.
+    /// Either axis of each matrix can contract. A single block computes 64, 128 or 256 output rows.
+    /// The contraction must be a positive multiple of 16 below 16,384
     /// and the output width a power of two from 32 through 512. Two `BF16` projections can each produce 16 columns if
     /// the compiler can pipeline them with a product that updates a resident sum. The compiler can split a wide output
     /// across products or blocks. This setting also enables [`tmem_scaled_matmul`] with its own packing and rounding
@@ -567,6 +894,9 @@ pub struct Options {
     /// Required loop implementation or automatic selection for this kernel.
     loop_schedule: LoopSchedule,
 
+    /// Exact physical dimensions required by the caller, if any.
+    launch: Option<Launch>,
+
     /// Cross-device operations surrounding the single local program, installed only by the peer binding.
     #[cfg(feature = "xla")]
     peers: Option<PeerPlan>,
@@ -584,7 +914,6 @@ impl Options {
     /// and array literal element costs one unit, including literals embedded in constant operations. Block mappings
     /// are excluded. Product schedules apply the same limit separately to the scalar work of unrolling their row
     /// operations. Zero admits only bodies without instructions or literals.
-    #[inline]
     pub fn with_maximum_instructions(mut self, maximum: usize) -> Self {
         self.maximum_instructions = maximum;
         self
@@ -595,8 +924,11 @@ impl Options {
     /// [buffering depth](KernelSchedule::buffering_depth) for ordinary copy groups.
     ///
     /// Also permits [direct transfers of matrix tiles](self#asynchronous-copies) for explicit tensor memory products
-    /// and their results. Product pipelines can use TMA for strided matrix tiles independently of this option.
-    #[inline]
+    /// and their results, and for the inputs of WGMMA products. A block can also load consecutive pixels of an image or
+    /// gather groups of four rows from an immutable matrix. The compiler keeps ordinary loads when it cannot prove the
+    /// alignment, padding or resource requirements. Product pipelines and blocks that
+    /// [run one program each](Launch::with_blocks_per_program) can use TMA for strided
+    /// tiles independently of this option.
     pub fn with_tma(mut self, tma: bool) -> Self {
         self.tma = tma;
         self
@@ -606,7 +938,6 @@ impl Options {
     /// accumulation order and rounding. A tensor memory product can accumulate directly into an exclusive loop sum.
     /// Only WGMMA supports portable scaled dot operations. Explicit [`GpuOperation`] instructions retain their own
     /// contracts.
-    #[inline]
     pub fn with_mma(mut self, mma: Mma) -> Self {
         self.mma = Some(mma);
         self
@@ -616,7 +947,6 @@ impl Options {
     /// exponentials. Rounding the scaled input can increase error, especially at large magnitudes. The instruction
     /// flushes subnormal inputs and results to signed zero. This option is disabled by default.
     /// [Highest accuracy](Accuracy::Highest) and other element types retain their usual lowering.
-    #[inline]
     pub fn with_approximate_exp(mut self, approximate_exp: bool) -> Self {
         self.approximate_exp = approximate_exp;
         self
@@ -625,9 +955,15 @@ impl Options {
     /// Selects a [`LoopSchedule`] or an explicit [`Schedule`](scheduling::Schedule) for this kernel. A product schedule
     /// is a requirement. The compiler rejects it if the kernel, target or stage limits are incompatible. The default is
     /// [`LoopSchedule::Auto`].
-    #[inline]
     pub fn with_loop_schedule(mut self, schedule: impl Into<LoopSchedule>) -> Self {
         self.loop_schedule = schedule.into();
+        self
+    }
+
+    /// Requires these exact block and cluster dimensions. The compiler rejects incompatible schedules and
+    /// instructions. Leave the launch unspecified to let the compiler select both dimensions.
+    pub fn with_launch(mut self, launch: Launch) -> Self {
+        self.launch = Some(launch);
         self
     }
 
@@ -661,16 +997,32 @@ impl Options {
         &self.loop_schedule
     }
 
+    /// Returns the launch required by [`Self::with_launch`], if any.
+    #[inline]
+    pub fn launch(&self) -> Option<Launch> {
+        self.launch
+    }
+
+    /// Peer coordination requires an ordinary launch that uses device-resolved addresses.
+    fn has_peers(&self) -> bool {
+        #[cfg(feature = "xla")]
+        {
+            self.peers.is_some()
+        }
+
+        #[cfg(not(feature = "xla"))]
+        {
+            false
+        }
+    }
+
     /// Returns the left input index for both explicit and compiler-selected WGMMA products.
-    fn wgmma_lhs_index<Extension: KernelExtension + Into<GpuOperation>>(
-        &self,
-        operation: &KernelOperation<Extension>,
-    ) -> Option<usize> {
+    fn wgmma_lhs_index<Extension: GpuExtension>(&self, operation: &KernelOperation<Extension>) -> Option<usize> {
         match operation {
             KernelOperation::Portable(ArrayIrOperation::Array(
                 ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_),
             )) => (self.mma == Some(Mma::Wgmma)).then_some(0),
-            KernelOperation::Extension(extension) => match GpuOperation::for_lowering(extension).ok()? {
+            KernelOperation::Extension(extension) => match extension.operation() {
                 GpuOperation::Wgmma { accumulate } => Some(usize::from(accumulate)),
                 _ => None,
             },
@@ -688,6 +1040,7 @@ impl Default for Options {
             mma: None,
             approximate_exp: false,
             loop_schedule: LoopSchedule::Auto,
+            launch: None,
             #[cfg(feature = "xla")]
             peers: None,
         }
@@ -714,8 +1067,11 @@ pub struct CompiledKernel {
     #[cfg(feature = "xla")]
     source_hash: [u8; 32],
 
-    /// Architecture and thread membership used to compile the kernel.
+    /// Device requirements used to compile the kernel.
     target: Target,
+
+    /// Physical dimensions of the launch in the compiled module.
+    launch: Launch,
 
     /// Input and output buffer types in native order, excluding assertion tokens.
     buffer_types: Vec<ArrayType>,
@@ -759,6 +1115,12 @@ impl CompiledKernel {
         &self.target
     }
 
+    /// Returns the block and cluster dimensions used by the compiled kernel.
+    #[inline]
+    pub fn launch(&self) -> Launch {
+        self.launch
+    }
+
     /// Returns the input buffer types followed by the output buffer types. A read-write parameter has both an input
     /// and an output entry, even when they share storage. This slice omits assertion tokens, so the native slots in
     /// [`Self::parameter_slots`] cannot always be used to index it.
@@ -792,6 +1154,9 @@ impl CompiledKernel {
 }
 
 /// Stateless compiler for admitted portable kernels and exact Mosaic GPU extensions.
+///
+/// Extension instructions must be staged as [`GpuOperation`] so verification checks the exact instructions that reach
+/// lowering. A conversion from another extension family cannot establish this contract.
 ///
 /// The compiler reports unsupported semantics as [`KernelCompilationError::Unsupported`]. Other failures, such
 /// as an invalid configuration or a shared memory limit violation, retain their concrete [`Error`](enum@Error) in
@@ -837,9 +1202,7 @@ impl Compiler {
                 Constant = ArrayIrValue<Array>,
                 Operation = KernelOperation<Extension>,
             >,
-        Extension: KernelExtension
-            + Into<GpuOperation>
-            + InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>,
+        Extension: GpuExtension + InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>,
     {
         #[cfg(feature = "xla")]
         if options.peers.is_some() {
@@ -850,7 +1213,7 @@ impl Compiler {
         let unverified_ordinary = choices
             .ordinary_choices()
             .is_some_and(|choices| choices.native_code() || choices.register_limits().is_some());
-        if unverified_ordinary || choices.collective_choices().is_some_and(|choices| !choices.verify()) {
+        if unverified_ordinary || choices.split_product_choices().is_some_and(|choices| !choices.verify()) {
             return Err(Error::Invalid { message: "cannot interpret an unverified GPU schedule".into() }.into());
         }
 
@@ -866,7 +1229,7 @@ impl Compiler {
     ///
     /// Returns an [`Error`](enum@Error) if admission, MLIR construction or synchronization simulation fails.
     #[inline]
-    pub fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
+    pub fn module<'c, 't, Extension: GpuExtension>(
         &self,
         mlir_context: &'c Context<'t>,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -874,12 +1237,12 @@ impl Compiler {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<Module<'c, 't>, Error> {
-        lowering::module(mlir_context, kernel, target, options, schedule).map(|(module, _, _, _)| module)
+        lowering::module(mlir_context, kernel, target, options, schedule).map(LoweredKernel::into_module)
     }
 
     /// Reports the same plan used by admission and emission. A rejected order refers to the submitted
     /// instructions, even when the error was discovered while planning a different execution order.
-    fn report_plan<Extension: KernelExtension + Into<GpuOperation>>(
+    fn report_plan<Extension: GpuExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
         target: &Target,
         options: &Options,
@@ -889,7 +1252,6 @@ impl Compiler {
         position: impl Fn(InstructionId) -> InstructionId,
     ) -> KernelCompilerReport {
         let body = kernel.definition().body();
-        let prefetches = plan.as_ref().ok().map(|plan| plan.prefetches());
         let failure = plan.as_ref().err();
         let rejected = match failure {
             Some(Error::Instruction { location, .. }) => {
@@ -901,7 +1263,19 @@ impl Compiler {
         // An invalid option applies even to kernels without matrix products. An explicit product can fail on
         // its own target or stage requirement without any option being requested.
         let invalid_mma = match (options.mma(), failure) {
-            (Some(Mma::Wgmma), Some(Error::Invalid { .. })) => target.validate_wgmma(schedule, None).err(),
+            (Some(Mma::Wgmma), Some(Error::Invalid { .. })) => {
+                let launch = options.launch().or_else(|| match options.loop_schedule() {
+                    LoopSchedule::Explicit(schedule) => schedule.required_launch(),
+                    _ => None,
+                });
+                launch
+                    .map_or_else(
+                        || lowering::validation::OrdinaryLaunch::new(kernel, options).map(|inferred| inferred.launch()),
+                        Ok,
+                    )
+                    .and_then(|launch| target.validate_wgmma(launch, schedule, None))
+                    .err()
+            }
             _ => None,
         };
 
@@ -909,9 +1283,33 @@ impl Compiler {
             failure.filter(|_| rejected.is_some_and(|operation| options.wgmma_lhs_index(operation).is_some()))
         });
 
-        let mut loops = plan.as_ref().map(|plan| plan.loop_resources(kernel, target)).unwrap_or_default();
-        let (mut effective, matrix_groups) =
-            effective_schedule(kernel, target, options, schedule, plan.as_ref(), &mut loops);
+        let mut loops = plan.as_ref().map(|plan| plan.loop_resources(kernel)).unwrap_or_default();
+        let (mut effective, matrix_groups) = effective_schedule(kernel, options, schedule, plan.as_ref(), &mut loops);
+
+        // A worker limit can prevent a further split even when the final grid needs no persistent loop.
+        if let Ok(plan) = &plan
+            && let Some(workers) = schedule.persistent_workers()
+            && plan.benefits_from_more_groups(target, options)
+            && plan.parallel_count() > workers.get() / 2
+        {
+            effective =
+                effective.with_persistent_workers(workers.min(NonZeroUsize::new(plan.parallel_count()).unwrap()));
+        }
+
+        // The worker limit also bounds the blocks that share the leading transfers of a peer protocol.
+        #[cfg(feature = "xla")]
+        let transfer_blocks = options
+            .peers
+            .as_ref()
+            .zip(plan.as_ref().ok())
+            .and_then(|(peers, plan)| plan.transfer_blocks(peers, target, schedule));
+
+        #[cfg(feature = "xla")]
+        if schedule.persistent_workers().is_some()
+            && let Some((blocks, _)) = &transfer_blocks
+        {
+            effective = effective.with_persistent_workers(NonZeroUsize::new(*blocks).unwrap());
+        }
 
         // Admission enforces the smaller of the device and schedule limits. Reject the schedule only
         // when the kernel exceeds the caller's own limit.
@@ -931,7 +1329,7 @@ impl Compiler {
         let pipeline_failure = if let Some(error @ Error::SharedMemory { .. }) = failure
             && scratch_failure.is_none()
             && schedule.pipeline_stages().is_some_and(|stages| stages.get() > 1)
-            && Plan::new(kernel, target, options, &schedule.without_pipeline_stages()).is_ok()
+            && Self.admit(kernel, target, options, &schedule.without_pipeline_stages()).is_ok()
         {
             Some(error)
         } else {
@@ -987,8 +1385,11 @@ impl Compiler {
                     let capacity =
                         predicate.stages.max(usage.stages).max(predicate.matrix_groups).max(usage.matrix_groups).max(1);
 
-                    // A two-block schedule always uses both stages, including when the kernel has no stage hint.
-                    let stages = if plan.as_ref().is_ok_and(Plan::pairs_products) {
+                    // Product schedules and explicit tensor memory rings can overlap iterations without a hint.
+                    let stages = if plan
+                        .as_ref()
+                        .is_ok_and(|plan| plan.pairs_products() || plan.has_product_ring(instruction.regions()[1]))
+                    {
                         usage.stages
                     } else {
                         requested.map_or(1, |stages| stages.get().min(capacity))
@@ -1034,23 +1435,38 @@ impl Compiler {
                     uses_approximate_exp = true;
                     Some(KernelSetting::Applied("ex2.approx.ftz.f32".into()))
                 }
-                KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_))
-                    if prefetches.is_some_and(|reads| {
-                        let output = body.instruction(id).unwrap().outputs()[0];
-                        reads.contains(&ValueId::new(id.region(), output))
-                    }) =>
-                {
-                    Some(KernelSetting::Applied("cp.async".into()))
+                KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_)) => {
+                    let plan = plan.as_ref().ok()?;
+                    let output = ValueId::new(id.region(), body.instruction(id).ok()?.outputs()[0]);
+                    if plan.multicasts_scales(output) {
+                        uses_tma = true;
+                        return Some(KernelSetting::Applied("cp.async.bulk multicast".into()));
+                    }
+
+                    if let Some(transfer) = plan.tile_transfer(output) {
+                        uses_tma = true;
+                        return Some(KernelSetting::Applied(transfer.into()));
+                    }
+
+                    plan.prefetches().contains(&output).then(|| KernelSetting::Applied("cp.async".into()))
                 }
                 KernelOperation::TileLoad(_) => {
                     let plan = plan.as_ref().ok()?;
+                    let output = body.instruction(id).ok()?.outputs()[0];
+                    if let Some(transfer) = plan.tile_transfer(ValueId::new(id.region(), output)) {
+                        uses_tma = true;
+                        return Some(KernelSetting::Applied(transfer.into()));
+                    }
+
                     if plan.stages_matrix(id) {
                         uses_tma = true;
                         return Some(KernelSetting::Applied("cp.async.bulk.tensor".into()));
                     }
 
                     if plan.pipelines_load(id)? {
-                        return Some(KernelSetting::Applied(plan.pipeline_copy(id, target).into()));
+                        let copy = plan.pipeline_copy(id);
+                        uses_tma |= copy == "cp.async.bulk.tensor";
+                        return Some(KernelSetting::Applied(copy.into()));
                     }
 
                     let location =
@@ -1064,7 +1480,8 @@ impl Compiler {
                 }
                 KernelOperation::AsyncCopy(_) if options.tma() => {
                     uses_tma = true;
-                    Some(KernelSetting::Applied("TMA".into()))
+                    let pair = plan.as_ref().is_ok_and(|plan| plan.launch().blocks_per_program() == 2);
+                    Some(KernelSetting::Applied(if pair { "TMA multicast" } else { "TMA" }.into()))
                 }
                 KernelOperation::AsyncCopy(_) if issues_copy_group(kernel, id) => {
                     Some(KernelSetting::Applied("cp.async".into()))
@@ -1073,26 +1490,40 @@ impl Compiler {
                     requested: "async copy".into(),
                     effective: "no committed copy group".into(),
                 }),
-                KernelOperation::Extension(extension)
-                    if extension.clone().into() == GpuOperation::BlockScaledMatmul =>
-                {
-                    uses_mma = true;
-                    Some(KernelSetting::Applied(plan.as_ref().ok()?.product_description(id)))
-                }
                 KernelOperation::Extension(extension) => {
-                    let native = extension.clone().into();
+                    let native = extension.operation();
+                    if native == GpuOperation::BlockScaledMatmul {
+                        uses_mma = true;
+                        return Some(KernelSetting::Applied(plan.as_ref().ok()?.product_description(id)));
+                    }
+
                     if let GpuOperation::Native(block) = &native {
                         native_calls += block.calls().len();
                     }
 
-                    // A loop that overlaps its copies and products completes its iterations together.
                     let name = extension.name().into();
+                    if let GpuOperation::Tmem(access) = &native {
+                        let instruction = body.instruction(id).ok()?;
+                        let token = match access.operation() {
+                            TmemOperation::Mma { .. } => instruction.outputs().first(),
+                            TmemOperation::Commit | TmemOperation::Wait => instruction.inputs().first(),
+                            _ => None,
+                        };
+                        if let (Some(&token), Ok(plan)) = (token, &plan)
+                            && plan.joint_products().contains(&ValueId::new(id.region(), token))
+                        {
+                            let effective = "joint with the next product".into();
+                            return Some(KernelSetting::Emulated { requested: name, effective });
+                        }
+                    }
+
+                    // A loop that overlaps its copies and products completes its iterations together.
                     if plan.as_ref().is_ok_and(|plan| plan.has_product_ring(id.region())) {
                         let effective = match native {
-                            GpuOperation::Tmem(TmemOperation::Commit) => {
+                            GpuOperation::Tmem(access) if access.operation() == TmemOperation::Commit => {
                                 "one commit for each slot of the copy ring and one after the loop"
                             }
-                            GpuOperation::Tmem(TmemOperation::Wait) => {
+                            GpuOperation::Tmem(access) if access.operation() == TmemOperation::Wait => {
                                 "waits before each slot is reused and one wait after the loop"
                             }
                             _ => return Some(KernelSetting::Applied(name)),
@@ -1131,10 +1562,27 @@ impl Compiler {
                     peers.counter_words()
                 )),
             );
+
+            if let Some((_, blocks)) = transfer_blocks {
+                report = report.with_setting("peer_transfer_blocks", KernelSetting::Applied(blocks));
+            }
         }
 
         report = match &plan {
-            Ok(plan) => plan.report_schedule(kernel, report),
+            Ok(plan) => plan
+                .report_schedule(kernel, report)
+                .with_setting(
+                    "threads_per_block",
+                    KernelSetting::Applied(plan.launch().threads_per_block().to_string()),
+                )
+                .with_setting(
+                    "blocks_per_cluster",
+                    KernelSetting::Applied(plan.launch().blocks_per_cluster().to_string()),
+                )
+                .with_setting(
+                    "blocks_per_program",
+                    KernelSetting::Applied(plan.launch().blocks_per_program().to_string()),
+                ),
             Err(error) => {
                 let requested = options.loop_schedule().description();
                 report.with_setting("loop_schedule", KernelSetting::Rejected { requested, reason: error.to_string() })
@@ -1187,7 +1635,7 @@ impl Compiler {
                             )))
                         )
                         || matches!(rejected, Some(KernelOperation::Extension(extension))
-                            if extension.clone().into() == GpuOperation::BlockScaledMatmul)
+                            if extension.operation() == GpuOperation::BlockScaledMatmul)
                         || uses_mma && matches!(error, Error::SharedMemory { .. }) =>
                 {
                     KernelSetting::Rejected { requested: name.into(), reason: error.to_string() }
@@ -1233,7 +1681,7 @@ impl KernelCompilerConfiguration for Compiler {
     ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
         Ok(format!(
             "Mosaic GPU {}; lowering {}; analysis {}; xla {}; jax {}; serde {}; resource {}; {:?}; {:?}; \
-             pipeline_stages={:?}; copy_depth={}; producer_warps={:?}; persistent_workers={:?}; \
+             pipeline_stages={:?}; buffering_depth={:?}; producer_warps={:?}; persistent_workers={:?}; \
              maximum_scratch_bytes={:?}",
             COMPILER_SCHEMA_VERSION,
             LOWERING_SHA256,
@@ -1245,7 +1693,7 @@ impl KernelCompilerConfiguration for Compiler {
             target,
             options,
             schedule.pipeline_stages(),
-            lowering::copy_depth(schedule),
+            schedule.buffering_depth(),
             schedule.producer_warps(),
             schedule.persistent_workers(),
             schedule.maximum_scratch_bytes(),
@@ -1279,57 +1727,44 @@ impl KernelCompilerConfiguration for Compiler {
         // A named requirement and automatic selection can produce the same code. Only the resolved decisions below
         // distinguish those trials. The configuration key used before admission retains the complete request.
         options.loop_schedule = LoopSchedule::Auto;
+        options.launch = None;
 
         let mut schedule = report.effective_schedule();
         if options.mma != Some(Mma::Tmem) {
             schedule = schedule.without_maximum_scratch_bytes();
         }
 
-        // A deeper request can exceed the budget for a complete ring and leave an ordinary pipeline with the same
-        // effective depth as a shallower request that pairs the products.
         let mut key = self.configuration_key(target, &options, &schedule)?;
-        if matches!(report.settings().get("product_pipeline"), Some(KernelSetting::Applied(_))) {
-            for name in
-                ["loop_schedule", "product_order", "collective_protocol", "product_placement", "product_resources"]
-            {
-                if let Some(KernelSetting::Applied(value)) = report.settings().get(name) {
-                    key.extend_from_slice(format!("; {name}={value}").as_bytes());
-                }
-            }
-        } else if report
-            .settings()
-            .values()
-            .any(|setting| matches!(setting, KernelSetting::Applied(copy) if copy == "cp.async.bulk"))
-        {
-            // The same ring can fit with or without the transaction barriers required for bulk copies.
-            key.extend_from_slice(b"; cp.async.bulk");
-        }
 
-        // Keep the resolved decisions that affect individual instructions or shared memory locations.
+        // The report stores decisions in name order. Record every applied lowering decision, including individual
+        // copy rings and product loops. The dense body settings describe the source program and can include source
+        // locations. The normalized configuration above already covers effective options and portable hints.
         for (name, decision) in report.settings() {
-            if (matches!(
-                name.as_str(),
-                "shared_placement"
-                    | "wgmma_groups"
-                    | "unverified_native_code"
-                    | "unverified_register_limits"
-                    | "test_barriers"
-                    | "dynamic_grid"
-                    | "launch_dependents"
-                    | "copy_warp"
-            ) || name.starts_with("pipeline_stages[")
-                || name.starts_with("loop_order[")
-                || name.starts_with("copy_ring[")
-                || name.starts_with("l2_prefetch[")
-                || name.starts_with("product_store[")
-                || name.starts_with("bulk_reduction[")
-                || name.starts_with("wgmma_order[")
-                || name.starts_with("copy_warps[")
-                || name.starts_with("wait_warps[")
-                || name.starts_with("row_warps["))
-                && let KernelSetting::Applied(value) | KernelSetting::Emulated { effective: value, .. } = decision
+            if name.starts_with("instruction[")
+                || name.starts_with("layout[")
+                || name.starts_with("element_type[")
+                || name.starts_with("precision[")
+                || matches!(
+                    name.as_str(),
+                    "pipeline_stages"
+                        | "buffering_depth"
+                        | "producer_warps"
+                        | "persistent_workers"
+                        | "maximum_scratch_bytes"
+                        | "mma"
+                        | "tma"
+                        | "approximate_exp"
+                )
             {
-                key.extend_from_slice(format!("; {name}={value}").as_bytes());
+                continue;
+            }
+
+            match decision {
+                KernelSetting::Applied(value) | KernelSetting::Emulated { effective: value, .. } => {
+                    // Quote both strings so a separator within a value cannot introduce a second setting.
+                    key.extend_from_slice(format!("; {name:?}={value:?}").as_bytes());
+                }
+                KernelSetting::Ignored(_) | KernelSetting::Rejected { .. } | KernelSetting::Unreported(_) => {}
             }
         }
 
@@ -1337,7 +1772,7 @@ impl KernelCompilerConfiguration for Compiler {
     }
 }
 
-impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> for Compiler {
+impl<Extension: GpuExtension> KernelCompiler<Extension> for Compiler {
     type Output = CompiledKernel;
 
     fn report(
@@ -1348,7 +1783,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         schedule: &KernelSchedule,
     ) -> KernelCompilerReport {
         let original = |plan| Self::report_plan(kernel, target, options, schedule, plan, kernel, identity);
-        if let Some(report) = ordered(kernel, target, options, |scheduled, options, order| {
+        if let Some(report) = ordered(kernel, options, |scheduled, options, order| {
             let plan = Plan::new(scheduled, target, options, schedule)?;
             let positions = order.positions();
             let report = Self::report_plan(scheduled, target, options, schedule, Ok(plan), kernel, |id| {
@@ -1374,7 +1809,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         schedule: &KernelSchedule,
     ) -> Result<(), KernelCompilationError<Error>> {
         if let Some(plan) =
-            ordered(kernel, target, options, |ordered, options, _| Plan::new(ordered, target, options, schedule))
+            ordered(kernel, options, |ordered, options, _| Plan::new(ordered, target, options, schedule))
         {
             plan?;
             return Ok(());
@@ -1395,19 +1830,19 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         let mlir_context = Context::new();
 
         // Building the module checks admission before emitting MLIR and reuses the validated plan.
-        let (module, buffer_types, parameter_slots, shared_memory_bytes) =
-            lowering::module(&mlir_context, kernel, target, options, schedule)?;
+        let lowered = lowering::module(&mlir_context, kernel, target, options, schedule)?;
 
-        let bytes = lowering::serialize(&module)?;
+        let bytes = lowering::serialize(lowered.module())?;
         Ok(CompiledKernel {
             hash: Sha256::digest(&bytes).into(),
             #[cfg(feature = "xla")]
             source_hash: source_hash(kernel).map_err(Error::from)?,
             module: bytes,
             target: target.clone(),
-            buffer_types,
-            parameter_slots,
-            shared_memory_bytes,
+            launch: lowered.launch(),
+            buffer_types: lowered.buffer_types().to_vec(),
+            parameter_slots: lowered.parameter_slots().to_vec(),
+            shared_memory_bytes: lowered.shared_memory_bytes(),
             #[cfg(feature = "xla")]
             peers: options.peers.clone(),
         })
@@ -1470,8 +1905,14 @@ const WGMMA_MAXIMUM_STAGES: usize = 8;
 /// Maximum number of committed `cp.async` groups pending in one thread.
 const MAXIMUM_COPY_GROUPS: usize = 8;
 
+/// One warpgroup for the product ring and another for the preceding program's output.
+const DEFERRED_STORE_THREADS: u32 = 2 * 128;
+
 /// Four computation warps, one matrix issue warp and one copy warp.
-const SPECIALIZED_THREADS: u32 = 192;
+const SPECIALIZED_THREADS: u32 = (4 + 1 + 1) * 32;
+
+/// Two groups of four computation warps sharing the same matrix issuer and copy warp.
+const PAIRED_ROW_THREADS: u32 = SPECIALIZED_THREADS + 128;
 
 /// Maximum shared memory per block in bytes for a launch without shared memory opt-in.
 pub(crate) const DEFAULT_SHARED_MEMORY_BYTES: usize = 48 * 1024;
@@ -1488,13 +1929,14 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("authoring/explicit.rs"),
     include_str!("authoring/matrices.rs"),
     include_str!("lowering/mod.rs"),
+    include_str!("lowering/allocations.rs"),
     include_str!("lowering/arrays.rs"),
     include_str!("lowering/dimensions.rs"),
     include_str!("lowering/dual/mod.rs"),
-    include_str!("lowering/dual/collective/mod.rs"),
-    include_str!("lowering/dual/collective/barriers.rs"),
-    include_str!("lowering/dual/collective/protocol.rs"),
-    include_str!("lowering/dual/independent.rs"),
+    include_str!("lowering/dual/split_products/mod.rs"),
+    include_str!("lowering/dual/split_products/barriers.rs"),
+    include_str!("lowering/dual/split_products/protocol.rs"),
+    include_str!("lowering/dual/whole_products.rs"),
     include_str!("lowering/dual/scaled.rs"),
     include_str!("lowering/dual/work.rs"),
     include_str!("lowering/epilogue.rs"),
@@ -1503,6 +1945,7 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("lowering/module.rs"),
     include_str!("lowering/nvfp4.rs"),
     include_str!("lowering/packing.rs"),
+    include_str!("lowering/pairs.rs"),
     include_str!("lowering/peers/mod.rs"),
     include_str!("lowering/peers/transfers.rs"),
     include_str!("lowering/pipeline.rs"),
@@ -1512,20 +1955,22 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("lowering/report.rs"),
     include_str!("lowering/rows.rs"),
     include_str!("lowering/scaled.rs"),
+    include_str!("lowering/stores.rs"),
+    include_str!("lowering/streams.rs"),
     include_str!("lowering/tiles.rs"),
+    include_str!("lowering/transfers.rs"),
     include_str!("lowering/tmem.rs"),
     include_str!("lowering/validation.rs"),
     include_str!("native.rs"),
     include_str!("operations.rs"),
     include_str!("quantization.rs"),
     include_str!("scheduling/mod.rs"),
-    include_str!("scheduling/collectives.rs"),
-    include_str!("scheduling/dependencies.rs"),
+    include_str!("scheduling/split_products.rs"),
     include_str!("scheduling/explicit.rs"),
     include_str!("scheduling/groups.rs"),
-    include_str!("scheduling/independent.rs"),
+    include_str!("scheduling/whole_products.rs"),
     include_str!("scheduling/issues.rs"),
-    include_str!("scheduling/pipelines.rs"),
+    include_str!("scheduling/single_block.rs"),
     include_str!("scheduling/placement.rs"),
     include_str!("scheduling/wgmma.rs"),
     include_str!("scheduling/work.rs"),
@@ -1549,9 +1994,13 @@ struct LoopResources {
     columns: usize,
 }
 
-/// Returns the thread issuing tensor memory products in the first block of a cluster.
+/// Returns the first thread of the warp that issues tensor memory products in the first block of a cluster.
+/// In a specialized block the last two warps issue products and copies, respectively.
 fn tensor_issuer(participants: u32) -> u32 {
-    if participants == SPECIALIZED_THREADS { 128 } else { 0 }
+    match participants {
+        SPECIALIZED_THREADS | PAIRED_ROW_THREADS => participants - 2 * 32,
+        _ => 0,
+    }
 }
 
 /// A compiler assignment follows the semantic key, but its output must also match the loop settings.
@@ -1567,9 +2016,8 @@ fn source_hash<Extension: KernelExtension>(kernel: &VerifiedKernel<'_, Extension
 
 /// Bounds pipeline and copy depth by the largest number of groups that can be outstanding in this kernel. Returns
 /// the effective kernel-wide WGMMA group limit separately because a deeper copy ring can hide a change in waits.
-fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
+fn effective_schedule<Extension: GpuExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
-    target: &Target,
     options: &Options,
     schedule: &KernelSchedule,
     plan: Result<&Plan, &Error>,
@@ -1584,7 +2032,7 @@ fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
     let mut maximum_groups = if prefetch { 2 } else { 0 };
     let mut pending_groups = Vec::new();
     for (id, instruction) in body.entry_region_ref().instructions_in_closure() {
-        if !pending_groups.is_empty() && plan.is_ok_and(|plan| plan.drains_copy_groups(target, id, instruction)) {
+        if !pending_groups.is_empty() && plan.is_ok_and(|plan| plan.drains_copy_groups(id, instruction)) {
             pending_groups.clear();
         }
 
@@ -1593,14 +2041,18 @@ fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
                 continue;
             }
 
-            // Each product drains its groups before the next one starts. A deeper pipeline cannot change
-            // the waits once it can hold the longest contraction in the kernel.
+            // A pair of independent products drains its groups together. A deeper pipeline cannot change
+            // the waits once it can hold the longest sequence of issues in the kernel.
             if let Some(input) = instruction.inputs().get(index)
                 && let ArrayIrType::Array(left) =
                     body.region(id.region()).unwrap().atoms()[input.index()].r#type().as_ref()
                 && let [_, Dimension::Static(contraction)] = left.shape().dimensions()
             {
-                let groups = (contraction / wgmma_issue_width(left.data_type())).min(WGMMA_MAXIMUM_STAGES);
+                let groups = plan
+                    .ok()
+                    .and_then(|plan| plan.wgmma_pair(id))
+                    .unwrap_or_else(|| contraction / wgmma_issue_width(left.data_type()))
+                    .min(WGMMA_MAXIMUM_STAGES);
                 if let Some(usage) = loops.get_mut(id.region().index()) {
                     usage.matrix_groups = usage.matrix_groups.max(groups);
                 } else {
@@ -1666,7 +2118,7 @@ fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
         effective = effective.with_persistent_workers(workers);
     }
 
-    if plan.is_ok_and(|plan| plan.has_copy_warp(target, maximum_groups)) {
+    if plan.is_ok_and(|plan| plan.has_copy_warp(maximum_groups)) {
         effective = effective.with_producer_warps(NonZeroUsize::MIN);
     } else if !prefetch {
         effective = effective.without_producer_warps();
@@ -1679,7 +2131,8 @@ fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
         effective = effective.with_pipeline_stages(stages);
     }
 
-    let depth = schedule.buffering_depth().unwrap_or(NonZeroUsize::MIN);
+    let depth =
+        plan.map_or_else(|_| schedule.buffering_depth().unwrap_or(NonZeroUsize::MIN), |plan| plan.copy_depth(schedule));
     if depth.get() <= MAXIMUM_COPY_GROUPS
         && let Some(maximum) = NonZeroUsize::new(maximum_groups)
     {
@@ -1715,12 +2168,14 @@ pub(crate) mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        ArrayIrOperation, ArrayOperation, Context as CoreContext, DataType, DimensionBounds,
-        DimensionFromScalarOperation, DimensionVariable, DotOperation, Instruction, LogAddExpOperation, Memory,
-        Program, ReferenceRead, ReferenceWrite, Region, RegionId, bf16,
+        Add, ArrayIrOperation, ArrayOperation, Compare, Context as CoreContext, ConvertElementType, DataType,
+        DimensionBounds, DimensionFromScalarOperation, DimensionVariable, DotOperation, Instruction,
+        LogAddExpOperation, Memory, Mul, Program, ReferenceRead, ReferenceWrite, Region, RegionId, bf16,
     };
+    use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter, KernelParameterAccess,
+        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter,
+        KernelParameterAccess, MappingExpression, ParameterWindow,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_version;
@@ -1735,6 +2190,7 @@ pub(crate) mod tests {
     #[cfg(feature = "xla")]
     use ryft_xla::{Array as XlaArray, CompilationOptions, KernelCompilerBinding, Session, Value as XlaValue};
 
+    use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
 
     use super::*;
@@ -1758,6 +2214,19 @@ pub(crate) mod tests {
         binding: KernelCompilerBinding,
         inputs: &[Array],
     ) -> Vec<u8> {
+        let mut outputs = run_gpu_kernel_outputs(session, definition, binding, inputs);
+        assert_eq!(outputs.len(), 1);
+        outputs.pop().unwrap()
+    }
+
+    /// Runs the kernel on the first GPU of `session` and returns the bytes of its arrays in output order.
+    #[cfg(feature = "xla")]
+    pub(crate) fn run_gpu_kernel_outputs(
+        session: &Session,
+        definition: &KernelDefinition<GpuOperation>,
+        binding: KernelCompilerBinding,
+        inputs: &[Array],
+    ) -> Vec<Vec<u8>> {
         let mesh = session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap();
         let session = session.with_device_mesh(mesh.clone());
         let staged = StagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
@@ -1774,8 +2243,13 @@ pub(crate) mod tests {
             XlaValue::Array(XlaArray::from_host_buffer(&session, r#type, None, None, input.storage_bytes()).unwrap())
         });
         let outputs = compiled.executable().execute(&session, arguments.collect()).unwrap();
-        let [XlaValue::Array(output)] = outputs.as_slice() else { panic!("expected one array") };
-        output.copy_to_host_bytes().unwrap()
+        outputs
+            .into_iter()
+            .map(|output| {
+                let XlaValue::Array(output) = output else { panic!("expected an array") };
+                output.copy_to_host_bytes().unwrap()
+            })
+            .collect()
     }
 
     /// Stages the extension through the same array helper boundary as ordinary kernel arithmetic.
@@ -1877,6 +2351,51 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    /// Squares four tiles, recording the first event before the square and the rest after it. Each program's
+    /// trace window has `words` entries between two guards that no marker may touch. Omit the trace parameter
+    /// entirely for an empty `ids` slice.
+    pub(crate) fn trace_events(words: usize, ids: &[u32]) -> KernelDefinition<GpuOperation> {
+        let vector = ArrayType::new_static(DataType::F32, [512]);
+        let tile = ParameterWindow::BlockIndices {
+            block_shape: vec![128],
+            boundary: BoundaryPolicy::InBounds,
+            indices: vec![MappingExpression::GridCoordinate(0)],
+        };
+        let grid = Grid::new(vec![GridAxis::parallel(4)]).unwrap();
+        let mut parameters = vec![
+            (vector.clone(), KernelParameterAccess::ReadOnly, tile.clone()),
+            (vector, KernelParameterAccess::WriteOnly, tile),
+        ];
+        if !ids.is_empty() {
+            let stride = words + 2;
+            let traces = ArrayType::new_static(DataType::U64, [4 * stride]);
+            let start = MappingExpression::GridCoordinate(0) * MappingExpression::Constant(stride);
+            let window = ParameterWindow::ElementStarts {
+                block_shape: vec![words],
+                boundary: BoundaryPolicy::InBounds,
+                starts: vec![start + MappingExpression::Constant(1)],
+            };
+            parameters.push((traces, KernelParameterAccess::ReadWrite, window));
+        }
+
+        let call = KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            let mut ids = ids.iter();
+            if let Some(&id) = ids.next() {
+                trace_event(&references[2], id)?;
+            }
+
+            let input = references[0].read()?;
+            references[1].write(&input.mul(&input)?)?;
+
+            for &id in ids {
+                trace_event(&references[2], id)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    }
+
     /// Stages a product with both inputs loaded before allocating the tensor memory accumulator.
     pub(crate) fn tmem_definition() -> KernelDefinition<GpuOperation> {
         /// Uses one allocation, commit, wait and release.
@@ -1893,6 +2412,249 @@ pub(crate) mod tests {
             &ArrayType::new_static(DataType::BF16, [128, 16]),
             &ArrayType::new_static(DataType::BF16, [16, 32]),
         )
+        .unwrap()
+    }
+
+    /// Stages a program that adds the product of the first two inputs to the last one, or ignores the last one if the
+    /// operation does not accumulate. The inputs in between are the two scale matrices of a block-scaled product or the
+    /// selectors of a sparse product. With `shared`, the program doubles the sum in `F32` or its own integer type,
+    /// which requires the sum in shared memory. A left input in tensor memory then arrives with a store instead of a
+    /// copy. The kernel runs the program `programs` times and concatenates the equal results along the rows.
+    ///
+    /// A runtime choice replaces the initial sum on the first iteration and adds a second product on the next.
+    /// Each iteration waits for its own token.
+    ///
+    /// The result is the last output of `load`, which reads the allocation of input `source`. With a constant choice,
+    /// the program loads and writes a product input before the wait. With `shared`, a result with 8-bit elements
+    /// stays unchanged but is written twice, which also requires shared memory.
+    pub(super) fn tmem_product(
+        operation: TmemOperation,
+        inputs: &[Array],
+        source: usize,
+        load: TmemOperation,
+        shared: bool,
+        programs: usize,
+    ) -> KernelDefinition<GpuOperation> {
+        let types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+        let sum = types.last().unwrap().clone();
+        let extents = |r#type: &ArrayType| [0, 1].map(|axis| r#type.dimension(axis).value().unwrap() as u16);
+        let loaded = &types[source];
+        let doubled = shared && loaded.data_type().bit_width() > 8;
+        let output = match loaded.data_type() {
+            DataType::F16 | DataType::BF16 if doubled => DataType::F32,
+            data_type => data_type,
+        };
+        let mut shape = extents(loaded).map(usize::from).to_vec();
+        if load != TmemOperation::Load {
+            shape.truncate(1);
+        }
+        let mut indices = vec![MappingExpression::Constant(0); shape.len()];
+        indices[0] = MappingExpression::GridCoordinate(0);
+        let window =
+            ParameterWindow::BlockIndices { block_shape: shape.clone(), boundary: BoundaryPolicy::InBounds, indices };
+        shape[0] *= programs;
+        let results = ArrayType::new_static(output, shape);
+        let parameters = types
+            .iter()
+            .map(|r#type| (r#type.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray))
+            .chain([(results, KernelParameterAccess::WriteOnly, window)]);
+        let grid = Grid::new(vec![GridAxis::parallel(programs)]).unwrap();
+        let call = KernelCallOperation::from_windows(grid, parameters.collect(), vec![]).unwrap();
+
+        KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let tmem = |operation: TmemOperation, inputs: &[_]| {
+                context.bind(Extension(Tmem(operation.into())), vec![], inputs)
+            };
+            let complete = |token: &[_]| {
+                tmem(TmemOperation::Commit, token)?;
+                tmem(TmemOperation::Wait, token)
+            };
+
+            let mut values =
+                references[..types.len()].iter().map(ReferenceRead::read).collect::<Result<Vec<_>, _>>()?;
+            let [rows, columns] = extents(&sum);
+            let allocate = TmemOperation::Allocate { rows, columns, data_type: sum.data_type() };
+            let accumulator = tmem(allocate, &[])?.remove(0);
+            tmem(TmemOperation::Store, &[values.pop().unwrap(), accumulator.clone()])?;
+
+            // Replace the inputs that the product reads from tensor memory by their allocations.
+            let mut allocations = vec![accumulator.clone()];
+            if operation.left_in_tmem() {
+                let [rows, columns] = extents(&types[0]);
+                let allocate = TmemOperation::AllocateInput { rows, columns, data_type: types[0].data_type() };
+                let input = tmem(allocate, &[])?.remove(0);
+                let write = [values[0].clone(), input.clone()];
+                if shared {
+                    tmem(TmemOperation::Store, &write)?;
+                } else {
+                    complete(&tmem(TmemOperation::Copy, &write)?)?;
+                }
+                allocations.push(input.clone());
+                values[0] = input;
+            }
+            for (value, r#type) in values.iter_mut().zip(&types).skip(2) {
+                let (allocate, copy) = if r#type.data_type() == DataType::U8 {
+                    let contraction = 128 * extents(r#type)[1];
+                    (TmemOperation::AllocateSparseMetadata { rows, contraction }, TmemOperation::CopySparseMetadata)
+                } else {
+                    let [rows, blocks] = extents(r#type);
+                    let data_type = r#type.data_type();
+                    (TmemOperation::AllocateScales { rows, blocks, data_type }, TmemOperation::CopyScales)
+                };
+                let allocation = tmem(allocate, &[])?.remove(0);
+                complete(&tmem(copy, &[value.clone(), allocation.clone()])?)?;
+                allocations.push(allocation.clone());
+                *value = allocation;
+            }
+
+            values.push(accumulator);
+            let pending = if operation.accumulation() == Some(Accumulation::Runtime) {
+                values = context.for_loop(0..2, None, values, |step, mut inputs| {
+                    let context = step.context();
+                    let bind = |operation: TmemOperation, inputs: &[_]| {
+                        context.bind(Extension(Tmem(operation.into())), vec![], inputs)
+                    };
+                    inputs.push(step.greater_than(&context.scalar::<i64>(0)?)?);
+                    let token = bind(operation, &inputs)?;
+                    bind(TmemOperation::Commit, &token)?;
+                    bind(TmemOperation::Wait, &token)?;
+                    inputs.pop();
+                    Ok(inputs)
+                })?;
+                None
+            } else {
+                let token = tmem(operation, &values)?;
+                tmem(TmemOperation::Commit, &token)?;
+
+                // Only a load of the accumulator must wait for the product.
+                if source + 1 < types.len() {
+                    Some(token)
+                } else {
+                    tmem(TmemOperation::Wait, &token)?;
+                    None
+                }
+            };
+
+            // The compiler writes the result without a shared copy only if the write directly follows the load.
+            let result = tmem(load, &values[source..=source])?.pop().unwrap();
+            if doubled {
+                let result = result.convert_element_type(output)?;
+                references[types.len()].write(&result.add(&result)?)?;
+            } else {
+                references[types.len()].write(&result)?;
+                if shared {
+                    references[types.len()].write(&result)?;
+                }
+            }
+
+            if let Some(token) = pending {
+                tmem(TmemOperation::Wait, &token)?;
+            }
+
+            for allocation in allocations {
+                tmem(TmemOperation::Release, &[allocation])?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    }
+
+    /// Uses 64 contraction positions of one sparse metadata tile. Both halves reside in the same allocation.
+    pub(super) fn sliced_sparse_product(start: u16) -> KernelDefinition<GpuOperation> {
+        sparse_product(TmemSlice::new(start, 64).unwrap(), None)
+    }
+
+    /// Selects the metadata for a sparse product with a fixed start or a literal index.
+    fn sparse_product(slice: TmemSlice, index: Option<u32>) -> KernelDefinition<GpuOperation> {
+        let left = ArrayType::new_static(DataType::BF16, [128, 32]);
+        let right = ArrayType::new_static(DataType::BF16, [64, 64]);
+        let metadata = ArrayType::new_static(DataType::U8, [1, 1, 128, 16]);
+        let allocate = TmemOperation::AllocateSparseMetadata { rows: 128, contraction: 128 };
+        let product = TmemOperation::MmaSparse { accumulate: false.into(), left_in_tmem: false }
+            .with_slice(2, slice)
+            .unwrap();
+        sliced_product([left, right, metadata], 64, allocate, TmemOperation::CopySparseMetadata, product, index)
+    }
+
+    /// Multiplies two FP8 matrices with the first and last four scales of one 132-scale row. Each scale covers
+    /// 32 consecutive contraction elements.
+    pub(super) fn sliced_scale_product() -> KernelDefinition<GpuOperation> {
+        let input = ArrayType::new_static(DataType::F8E4M3FN, [128, 128]);
+        let scales = ArrayType::new_static(DataType::F8E8M0FNU, [128, 132]);
+        let allocate = TmemOperation::AllocateScales { rows: 128, blocks: 132, data_type: DataType::F8E8M0FNU };
+        let product = TmemOperation::MmaBlockScaled { accumulate: false.into(), left_in_tmem: false }
+            .with_slice(2, TmemSlice::new(0, 4).unwrap())
+            .unwrap()
+            .with_slice(3, TmemSlice::new(128, 4).unwrap())
+            .unwrap();
+        sliced_product([input.clone(), input, scales], 128, allocate, TmemOperation::CopyScales, product, None)
+    }
+
+    /// Multiplies packed `E2M1` matrices of 2,112 contraction elements, so that each row consumes 132 scales. Two
+    /// allocations for these scales would fill tensor memory. The matrices therefore read overlapping columns of the
+    /// same allocation, and the right matrix skips the first four.
+    #[cfg(feature = "xla")]
+    pub(super) fn long_scale_product() -> KernelDefinition<GpuOperation> {
+        let [left, right] = [128, 32].map(|rows| ArrayType::new_static(DataType::U8, [rows, 1056]));
+        let scales = ArrayType::new_static(DataType::F8E8M0FNU, [128, 136]);
+        let allocate = TmemOperation::AllocateScales { rows: 128, blocks: 136, data_type: DataType::F8E8M0FNU };
+        let product = TmemOperation::MmaNvfp4 { accumulate: false.into(), left_in_tmem: false }
+            .with_slice(2, TmemSlice::new(0, 132).unwrap())
+            .unwrap()
+            .with_slice(3, TmemSlice::new(4, 132).unwrap())
+            .unwrap();
+        sliced_product([left, right, scales], 32, allocate, TmemOperation::CopyScales, product, None)
+    }
+
+    /// Copies a complete tile, uses selected columns for the product and releases the original allocation.
+    fn sliced_product(
+        types: [ArrayType; 3],
+        columns: u16,
+        allocate: TmemOperation,
+        copy: TmemOperation,
+        product: TmemAccess,
+        index: Option<u32>,
+    ) -> KernelDefinition<GpuOperation> {
+        let mut parameters = types
+            .into_iter()
+            .map(|array| KernelParameter::whole_array(array, KernelParameterAccess::ReadOnly).unwrap())
+            .collect::<Vec<_>>();
+        let output = ArrayType::new_static(DataType::F32, [128, usize::from(columns)]);
+        parameters.push(KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap());
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+
+        KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let bind = |operation: TmemOperation, inputs: &[_]| {
+                context.bind(KernelOperation::Extension(GpuOperation::Tmem(operation.into())), vec![], inputs)
+            };
+            // Allocate the wider of the two tiles first. The sum is wider than the metadata but narrower than
+            // the scales.
+            let accumulator = TmemOperation::Allocate { rows: 128, columns, data_type: DataType::F32 };
+            let sparse = product.operation().sparse();
+            let order = if sparse { [accumulator, allocate] } else { [allocate, accumulator] };
+            let first = bind(order[0], &[])?;
+            let second = bind(order[1], &[])?;
+            let (sum, tile) = if sparse { (&first, &second[0]) } else { (&second, &first[0]) };
+            let token = bind(copy, &[references[2].read()?, tile.clone()])?;
+            bind(TmemOperation::Commit, &token)?;
+            bind(TmemOperation::Wait, &token)?;
+
+            let left = MatrixRef::new(&references[0])?;
+            let right = MatrixRef::new(&references[1])?;
+            let scales = product.operation().block_scaled().then_some([tile, tile]);
+            let index = index.map(|index| context.lift(ArrayIrValue::Array(Array::scalar(index)?))).transpose()?;
+            let indices = index.iter().collect::<Vec<_>>();
+            let token = [product.issue(&left, &right, scales, sparse.then_some(tile), &sum[0], None, &indices)?];
+            bind(TmemOperation::Commit, &token)?;
+            bind(TmemOperation::Wait, &token)?;
+
+            let result = bind(TmemOperation::Load, sum)?;
+            bind(TmemOperation::Release, &second)?;
+            bind(TmemOperation::Release, &first)?;
+            references[3].write(&result[0])
+        })
         .unwrap()
     }
 
@@ -2030,10 +2792,13 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// Attaches a single predicate and body to two entry loops with distinct bindings.
+    /// Stages the two loops of [`product_loops`] with a single predicate and body.
     pub(super) fn shared_product_loops() -> KernelDefinition {
-        let definition = product_loops::<64>();
+        share_loops(&product_loops::<64>())
+    }
 
+    /// Attaches the predicate and body of the first of two entry loops to both of them. Their bindings stay distinct.
+    pub(super) fn share_loops(definition: &KernelDefinition) -> KernelDefinition {
         // Tracing creates distinct regions. Reuse the first pair at both call sites.
         let body = definition.body();
         let mut instructions = body.instructions().to_vec();
@@ -2086,14 +2851,21 @@ pub(crate) mod tests {
         operations
     }
 
-    /// Returns the expected number of operations called `name` in program order.
+    /// Returns whether an operation has the given name or calls an intrinsic whose name starts with it.
+    pub(super) fn is_named(operation: &OperationRef<'_, '_, '_>, name: &str) -> bool {
+        operation.name().as_str() == Ok(name)
+            || operation.name().as_str() == Ok("llvm.call_intrinsic")
+                && operation.string_attribute("intrin").unwrap().string().as_str().unwrap().starts_with(name)
+    }
+
+    /// Returns the expected number of operations that are [called](is_named) `name` in program order.
     #[track_caller]
     pub(super) fn named_operations<'o, 'c, 't, const N: usize>(
         module: &'o Module<'c, 't>,
         name: &str,
     ) -> [OperationRef<'o, 'c, 't>; N] {
         let mut matches = operations(module);
-        matches.retain(|operation| operation.name().as_str() == Ok(name));
+        matches.retain(|operation| is_named(operation, name));
         match matches.try_into() {
             Ok(operations) => operations,
             Err(matches) => panic!("expected {N} operations named `{name}`, found {}", matches.len()),
@@ -2144,15 +2916,14 @@ pub(crate) mod tests {
         let target = Target::new(9, 0).unwrap();
         assert_eq!(target.compute_capability(), (9, 0));
         assert_eq!(target.ptx_version(), None);
-        assert_eq!(target.threads_per_block(), 32);
-        assert_eq!(target.blocks_per_cluster(), 1);
         assert_eq!(target.maximum_shared_memory_bytes(), 48 * 1024);
+        assert_eq!(target.multiprocessor_count(), None);
         assert_eq!(HashMap::from([(target.clone(), "hopper")]).get(&target), Some(&"hopper"));
         assert_ne!(target, Target::new(12, 1).unwrap());
         assert!(matches!(
             Target::new(8, 0),
             Err(Error::Invalid { message })
-                if message == "unsupported compute capability `8.0`, expected Hopper or Blackwell",
+                if message == "unsupported compute capability `8.0`, expected 9.0 through 12.9",
         ));
     }
 
@@ -2160,32 +2931,12 @@ pub(crate) mod tests {
     fn test_target_with_ptx_version() {
         let target = Target::new(10, 0).unwrap().with_ptx_version(9, 4);
         assert_eq!(target.ptx_version(), Some((9, 4)));
-    }
 
-    #[test]
-    fn test_target_with_threads_per_block() {
-        assert_eq!(Target::new(9, 0).unwrap().with_threads_per_block(1024).unwrap().threads_per_block(), 1024);
-        for threads in [0, 1025] {
-            assert!(matches!(
-                Target::new(9, 0).unwrap().with_threads_per_block(threads),
-                Err(Error::Invalid { message }) if message == "threads per block must be between 1 and 1024",
-            ));
-        }
-    }
-
-    #[test]
-    fn test_target_with_blocks_per_cluster() {
-        let target = Target::new(12, 1).unwrap();
-        let clustered = target.clone().with_blocks_per_cluster(2).unwrap();
-        assert_eq!(clustered.blocks_per_cluster(), 2);
-        assert_eq!(clustered.with_blocks_per_cluster(1).unwrap(), target);
-        for blocks in [0, 3] {
-            assert!(matches!(
-                target.clone().with_blocks_per_cluster(blocks),
-                Err(Error::Invalid { message })
-                    if message == "blocks per cluster must be 1 or 2",
-            ));
-        }
+        // Only the declared version tells whether a toolchain for 9.0 has these fences. 10.0 needs a newer one anyway.
+        assert!(!Target::new(9, 0).unwrap().supports_one_sided_fences());
+        assert!(!Target::new(9, 0).unwrap().with_ptx_version(8, 5).supports_one_sided_fences());
+        assert!(Target::new(9, 0).unwrap().with_ptx_version(8, 6).supports_one_sided_fences());
+        assert!(Target::new(10, 0).unwrap().supports_one_sided_fences());
     }
 
     #[test]
@@ -2202,6 +2953,88 @@ pub(crate) mod tests {
             Target::new(9, 0).unwrap().with_maximum_shared_memory_bytes(i32::MAX as usize + 1),
             Err(Error::Invalid { message }) if message == "shared memory capacity exceeds the native byte count range",
         ));
+    }
+
+    #[test]
+    fn test_target_with_multiprocessor_count() {
+        let target = Target::new(10, 0).unwrap().with_multiprocessor_count(NonZeroUsize::new(32).unwrap());
+        assert_eq!(target.multiprocessor_count().unwrap().get(), 32);
+        assert_eq!(target.processors(), Some(32));
+    }
+
+    #[test]
+    fn test_launch_new() {
+        assert_eq!(Launch::new(1024).unwrap().threads_per_block(), 1024);
+        assert_eq!(Launch::new(1).unwrap().blocks_per_cluster(), 1);
+
+        for threads in [0, 1025] {
+            assert!(matches!(
+                Launch::new(threads),
+                Err(Error::Invalid { message }) if message == "threads per block must be between 1 and 1024",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_launch_with_blocks_per_cluster() {
+        let launch = Launch::new(128).unwrap();
+        let clustered = launch.with_blocks_per_cluster(2).unwrap();
+        assert_eq!(clustered.blocks_per_cluster(), 2);
+        assert_eq!(clustered.with_blocks_per_cluster(1).unwrap(), launch);
+
+        for blocks in [2, 4, 6, 8] {
+            let launch = launch.with_blocks_per_cluster(blocks).unwrap();
+            assert_eq!(launch.blocks_per_cluster(), blocks);
+            assert_eq!(launch.blocks_per_program(), 2);
+            assert_eq!(launch.programs_per_cluster(), blocks / 2);
+            assert!(!launch.shares_tiles());
+        }
+
+        for blocks in [0, 3, 7, 9, 10] {
+            assert!(matches!(
+                launch.with_blocks_per_cluster(blocks),
+                Err(Error::Invalid { message })
+                    if message == "blocks per cluster must be 1, 2, 4, 6 or 8",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_launch_with_blocks_per_program() {
+        let block = Launch::new(128).unwrap();
+        let pair = block.with_blocks_per_cluster(2).unwrap();
+        let separate = pair.with_blocks_per_program(1).unwrap();
+        assert_eq!(separate.blocks_per_cluster(), 2);
+        assert_eq!(separate.blocks_per_program(), 1);
+        assert_eq!(separate.programs_per_cluster(), 2);
+        assert!(separate.shares_tiles());
+
+        // A new cluster size discards the earlier choice.
+        assert_eq!(separate.with_blocks_per_program(2).unwrap(), pair);
+        assert_eq!(separate.with_blocks_per_cluster(2).unwrap(), pair);
+        assert_eq!(separate.with_blocks_per_cluster(1).unwrap(), block);
+
+        let clusters = [4, 6, 8].map(|blocks| block.with_blocks_per_cluster(blocks).unwrap());
+        for cluster in clusters {
+            assert_eq!(cluster.with_blocks_per_program(2).unwrap(), cluster);
+        }
+
+        let missing = "blocks per program require a cluster, so select two blocks per cluster first";
+        for (launch, blocks, expected) in [
+            (block, 1, missing),
+            (block, 2, missing),
+            (clusters[0], 1, "one block per program requires two blocks per cluster"),
+            (clusters[2], 1, "one block per program requires two blocks per cluster"),
+            (block, 0, "blocks per program must be 1 or 2"),
+            (pair, 0, "blocks per program must be 1 or 2"),
+            (pair, 3, "blocks per program must be 1 or 2"),
+            (clusters[0], 4, "blocks per program must be 1 or 2"),
+        ] {
+            assert!(matches!(
+                launch.with_blocks_per_program(blocks),
+                Err(Error::Invalid { message }) if message == expected,
+            ));
+        }
     }
 
     #[test]
@@ -2231,9 +3064,17 @@ pub(crate) mod tests {
 
     #[test]
     fn test_options_with_loop_schedule() {
-        let options = Options::default().with_loop_schedule(LoopSchedule::Independent);
-        assert_eq!(options.loop_schedule(), &LoopSchedule::Independent);
+        let options = Options::default().with_loop_schedule(LoopSchedule::Products(ProductSchedule::WholeProducts));
+        assert_eq!(options.loop_schedule(), &LoopSchedule::Products(ProductSchedule::WholeProducts));
         assert_eq!(options.with_loop_schedule(LoopSchedule::Ordinary).loop_schedule(), &LoopSchedule::Ordinary);
+    }
+
+    #[test]
+    fn test_options_with_launch() {
+        let launch = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let options = Options::default();
+        assert_eq!(options.launch(), None);
+        assert_eq!(options.with_launch(launch).launch(), Some(launch));
     }
 
     #[test]
@@ -2290,7 +3131,11 @@ pub(crate) mod tests {
         assert_ne!(
             key,
             Compiler
-                .configuration_key(&target.clone().with_blocks_per_cluster(2).unwrap(), &options, &schedule)
+                .configuration_key(
+                    &target,
+                    &options.clone().with_launch(Launch::new(32).unwrap().with_blocks_per_cluster(2).unwrap()),
+                    &schedule
+                )
                 .unwrap(),
         );
         assert_ne!(key, Compiler.configuration_key(&target, &options.clone().with_tma(true), &schedule).unwrap());
@@ -2306,8 +3151,8 @@ pub(crate) mod tests {
                 .unwrap(),
         );
 
-        // The default serial depth and an explicit depth of one share a key. Partial waits change native code.
-        assert_eq!(
+        // Configuration keys retain the request even when planning can prove that two depths are equivalent.
+        assert_ne!(
             key,
             Compiler
                 .configuration_key(&target, &options, &schedule.with_buffering_depth(NonZeroUsize::new(1).unwrap()))
@@ -2341,10 +3186,11 @@ pub(crate) mod tests {
             format!(
                 "Mosaic GPU 1; lowering {LOWERING_SHA256}; analysis {KERNEL_ANALYSIS_SHA256}; xla {XLA_COMMIT}; \
                  jax {JAX_COMMIT}; serde {MOSAIC_GPU_SERDE_VERSION}; resource {MOSAIC_GPU_RESOURCE_SCHEMA_VERSION}; \
-                 Target {{ compute_capability: (9, 0), ptx_version: None, threads_per_block: 32, \
-                 blocks_per_cluster: 1, maximum_shared_memory_bytes: 49152 }}; Options {{ maximum_instructions: 16384, \
-                 tma: false, mma: None, approximate_exp: false, loop_schedule: Auto{peers} }}; pipeline_stages=None; \
-                 copy_depth=1; producer_warps=None; persistent_workers=None; maximum_scratch_bytes=None",
+                 Target {{ compute_capability: (9, 0), ptx_version: None, maximum_shared_memory_bytes: 49152, \
+                 multiprocessor_count: None }}; \
+                 Options {{ maximum_instructions: 16384, tma: false, mma: None, approximate_exp: false, \
+                 loop_schedule: Auto, launch: None{peers} }}; pipeline_stages=None; buffering_depth=None; \
+                 producer_warps=None; persistent_workers=None; maximum_scratch_bytes=None",
             ),
         );
     }
@@ -2367,12 +3213,62 @@ pub(crate) mod tests {
         assert_eq!(limited_key, key);
         assert_ne!(limited.tuning_key(limited_key).unwrap(), default.tuning_key(key.clone()).unwrap());
 
+        // A redundant launch pin and serial copy hint identify the same trial.
+        let serial = KernelSchedule::new().with_buffering_depth(NonZeroUsize::MIN);
+        let pinned = options.clone().with_launch(Launch::new(32).unwrap());
+        let report = Compiler.report(&kernel, &target, &pinned, &serial);
+        let pinned_key = Compiler.code_generation_key(&target, &pinned, &report).unwrap();
+        assert_eq!(report.tuning_key(pinned_key).unwrap(), default.tuning_key(key.clone()).unwrap());
+        assert_eq!(report.settings()["threads_per_block"], KernelSetting::Applied("32".into()));
+        assert_eq!(report.settings()["blocks_per_cluster"], KernelSetting::Applied("1".into()));
+        assert_eq!(report.settings()["blocks_per_program"], KernelSetting::Applied("1".into()));
+
         // The scalar copy uses none of the requested optimizations.
         let options = options.with_tma(true).with_approximate_exp(true);
         let hints = Compiler.report(&kernel, &target, &options, &schedule.without_maximum_scratch_bytes());
         let hints_key = Compiler.code_generation_key(&target, &options, &hints).unwrap();
         assert_eq!(hints_key, key);
         assert_eq!(hints.tuning_key(hints_key).unwrap(), default.tuning_key(key).unwrap());
+    }
+
+    #[test]
+    fn test_compiler_code_generation_key_blocks_per_program() {
+        // The programs load the same tiles, so two blocks can cooperate on one program or run one program each.
+        let source = ArrayType::new_static(DataType::F32, [24, 64]);
+        let parameters = vec![(source, KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray)];
+        let grid = Grid::new(vec![GridAxis::parallel(2)]).unwrap();
+        let call = KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            context.for_loop(0..3, None, references.clone(), |index, state| {
+                let zero = index.context().scalar::<i64>(0)?;
+                index.context().tile_load(&state[0], [8, 64], &[index.clone(), zero], Some(0f32))?;
+                Ok(state)
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let pair = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let keys = [2, 1].map(|blocks| {
+            let options = Options::default().with_launch(pair.with_blocks_per_program(blocks).unwrap());
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            assert_eq!(report.settings()["blocks_per_cluster"], KernelSetting::Applied("2".into()));
+            assert_eq!(report.settings()["blocks_per_program"], KernelSetting::Applied(blocks.to_string()));
+            let copy = ["cp.async.bulk for both blocks", "cp.async.bulk"][blocks as usize - 1];
+            assert_eq!(
+                report.settings()["copy_ring[1,8]"],
+                KernelSetting::Applied(format!("2 stages at byte 16 via {copy}")),
+            );
+            let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
+            assert!(String::from_utf8(key.clone()).unwrap().contains(&format!("\"blocks_per_program\"=\"{blocks}\"")));
+            [key, Compiler.configuration_key(&target, &options, &schedule).unwrap()]
+        });
+        assert_ne!(keys[0][0], keys[1][0]);
+        assert_ne!(keys[0][1], keys[1][1]);
     }
 
     #[test]
@@ -2398,9 +3294,9 @@ pub(crate) mod tests {
         let enabled = ArrayType::scalar(DataType::Boolean);
         let definition = conditional_tile::definition(&source, &enabled).unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
+        let target = Target::new(9, 0).unwrap();
         let schedule = KernelSchedule::new();
-        let options = Options::default();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         let wgmma = options.clone().with_mma(Mma::Wgmma);
         let default = Compiler.report(&kernel, &target, &options, &schedule);
         let report = Compiler.report(&kernel, &target, &wgmma, &schedule);
@@ -2419,9 +3315,9 @@ pub(crate) mod tests {
     fn test_compiler_code_generation_key_explicit_wgmma() {
         let definition = wgmma_definition(None);
         let kernel = definition.verify().unwrap();
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
+        let target = Target::new(9, 0).unwrap();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(8).unwrap());
-        let options = Options::default();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         let wgmma = options.clone().with_mma(Mma::Wgmma);
 
         // Only portable products consult the option. Both kinds of product bound the effective pipeline depth.
@@ -2447,9 +3343,9 @@ pub(crate) mod tests {
     fn test_compiler_code_generation_key_mixed_products() {
         let definition = wgmma_definition(Some(48));
         let kernel = definition.verify().unwrap();
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
+        let target = Target::new(9, 0).unwrap();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(8).unwrap());
-        let options = Options::default();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         let wgmma = options.clone().with_mma(Mma::Wgmma);
         let default = Compiler.report(&kernel, &target, &options, &schedule);
         let report = Compiler.report(&kernel, &target, &wgmma, &schedule);
@@ -2476,13 +3372,8 @@ pub(crate) mod tests {
         let definition = shared_product_loops();
         let kernel = definition.verify().unwrap();
 
-        let target = Target::new(9, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(96 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Wgmma);
+        let target = Target::new(9, 0).unwrap().with_maximum_shared_memory_bytes(96 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Wgmma);
         let serial = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::MIN);
         let pipelined = serial.with_pipeline_stages(NonZeroUsize::new(2).unwrap());
 
@@ -2512,13 +3403,8 @@ pub(crate) mod tests {
             output.store(total);
         }
 
-        let target = Target::new(9, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(128 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Wgmma);
+        let target = Target::new(9, 0).unwrap().with_maximum_shared_memory_bytes(128 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Wgmma);
         for width in [16, 64] {
             let left = ArrayType::new_static(DataType::BF16, [128, width]);
             let right = ArrayType::new_static(DataType::BF16, [width, 64]);
@@ -2547,13 +3433,8 @@ pub(crate) mod tests {
     fn test_compiler_code_generation_key_product_pipeline() {
         let rows = projection_definition::<1, 32, 1>(32, 32);
         let kernel = rows.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(5).unwrap());
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
@@ -2589,8 +3470,8 @@ pub(crate) mod tests {
         let right = ArrayType::new_static(DataType::BF16, [64, 64]);
         let definition = product::definition(&left, &right).unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default().with_tma(true);
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_tma(true);
         let [streamed, direct] = [48 * 1024, 32 * 1024].map(|bytes| {
             let schedule = KernelSchedule::new().with_maximum_scratch_bytes(bytes);
             let report = Compiler.report(&kernel, &target, &options, &schedule);
@@ -2603,14 +3484,14 @@ pub(crate) mod tests {
         // The keys omit the budget, so only the setting of the store distinguishes them.
         let entry = definition.body().entry_region_ref();
         let load = entry.instructions().iter().position(|instruction| {
-            matches!(instruction.operation(), KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Load)))
+            instruction.operation() == &KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Load.into()))
         });
         let name = format!("product_store[{},{}]", entry.id().index(), load.unwrap());
         let mut settings = streamed.0;
         assert_eq!(settings.remove(&name), Some(KernelSetting::Applied("cp.async.bulk.tensor".into())));
         assert_eq!(settings, direct.0);
         assert_ne!(streamed.1, direct.1);
-        assert_eq!(streamed.1.replace(&format!("; {name}=cp.async.bulk.tensor"), ""), direct.1);
+        assert_eq!(streamed.1.replace(&format!("; {name:?}=\"cp.async.bulk.tensor\""), ""), direct.1);
     }
 
     #[test]
@@ -2658,7 +3539,7 @@ pub(crate) mod tests {
         assert_eq!(settings.remove(&name), Some(KernelSetting::Applied("cp.async.bulk.tensor".into())));
         assert_eq!(settings, atomic.0);
         assert_ne!(bulk.1, atomic.1);
-        assert_eq!(bulk.1.replace(&format!("; {name}=cp.async.bulk.tensor"), ""), atomic.1);
+        assert_eq!(bulk.1.replace(&format!("; {name:?}=\"cp.async.bulk.tensor\""), ""), atomic.1);
     }
 
     #[test]
@@ -2724,8 +3605,8 @@ pub(crate) mod tests {
     fn test_compiler_report_rejects_excessive_stages() {
         let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let kernel = definition.verify().unwrap();
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default().with_mma(Mma::Wgmma);
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Wgmma);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(9).unwrap());
 
         // The request must be valid even if this kernel would ignore it.
@@ -2779,8 +3660,8 @@ pub(crate) mod tests {
                 groups.wait(0)
             })
             .unwrap();
-        let options = Options::default().with_loop_schedule(choice);
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_loop_schedule(choice);
+        let target = Target::new(9, 0).unwrap();
         let schedule = KernelSchedule::new();
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         let id = first.instruction();
@@ -2805,8 +3686,8 @@ pub(crate) mod tests {
     fn test_compiler_report_explicit_wgmma_rejection() {
         let definition = wgmma_definition(None);
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         let reason = "`wgmma` requires compute capability `9.0` and exactly 128 threads per block";
@@ -2843,8 +3724,8 @@ pub(crate) mod tests {
         let right = ArrayType::new_static(DataType::F32, [16, 8]);
         let definition = product::definition(&left, &right).unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default().with_mma(Mma::Wgmma);
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Wgmma);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::MIN);
         let report = Compiler.report(&kernel, &target, &options, &schedule);
 
@@ -2888,8 +3769,8 @@ pub(crate) mod tests {
         let limit = ArrayType::scalar(DataType::U32);
         let definition = sum::definition(&source, &limit).unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         assert_eq!(report.effective_schedule(), schedule);
@@ -3188,15 +4069,15 @@ pub(crate) mod tests {
         );
 
         // In a cluster, publishing the snapshot drains the first copy before issuing the second.
-        let cluster = target.with_blocks_per_cluster(2).unwrap();
-        let report = Compiler.report(&kernel, &cluster, &options, &schedule);
+        let options = options.with_launch(Launch::new(32).unwrap().with_blocks_per_cluster(2).unwrap());
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
         assert_eq!(report.effective_schedule().buffering_depth(), Some(NonZeroUsize::MIN));
-        let compiled = kernel.compile(&Compiler, &cluster, &options, &schedule).unwrap();
-        let serial = kernel.compile(&Compiler, &cluster, &options, &KernelSchedule::new()).unwrap();
+        let compiled = kernel.compile(&Compiler, &target, &options, &schedule).unwrap();
+        let serial = kernel.compile(&Compiler, &target, &options, &KernelSchedule::new()).unwrap();
         assert_eq!(compiled.hash(), serial.hash());
 
         // TMA counts all three pending tokens, including the scalar transfer.
-        let report = Compiler.report(&kernel, &cluster, &options.with_tma(true), &schedule);
+        let report = Compiler.report(&kernel, &target, &options.with_tma(true), &schedule);
         let provenance = definition.body().instructions()[6].provenance();
         assert_eq!(
             report.settings()["tma"],
@@ -3229,9 +4110,10 @@ pub(crate) mod tests {
         let right = ArrayType::new_static(DataType::BF16, [16, 32]);
         let definition = product::definition(&left, &right).unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let target = Target::new(10, 0).unwrap();
         let schedule = KernelSchedule::new().with_buffering_depth(NonZeroUsize::new(3).unwrap());
-        let report = Compiler.report(&kernel, &target, &Options::default(), &schedule);
+        let report =
+            Compiler.report(&kernel, &target, &Options::default().with_launch(Launch::new(128).unwrap()), &schedule);
         assert_eq!(report.effective_schedule().buffering_depth(), NonZeroUsize::new(2));
     }
 
@@ -3239,13 +4121,8 @@ pub(crate) mod tests {
     fn test_compiler_report_product_pipeline() {
         let definition = projection_definition::<1, 32, 1>(32, 32);
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(5).unwrap());
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         assert_eq!(report.effective_schedule().pipeline_stages(), NonZeroUsize::new(3));
@@ -3303,18 +4180,13 @@ pub(crate) mod tests {
     fn test_compiler_report_loop_schedule() {
         let definition = projection_definition::<1, 32, 1>(32, 32);
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-        let options = Options::default().with_mma(Mma::Tmem);
-        let required = options.clone().with_loop_schedule(LoopSchedule::ProductPipeline);
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
+        let required = options.clone().with_loop_schedule(LoopSchedule::Products(ProductSchedule::SingleBlock));
         let automatic = Compiler.report(&kernel, &target, &options, &schedule);
         let report = Compiler.report(&kernel, &target, &required, &schedule);
-        assert_eq!(report.settings()["loop_schedule"], KernelSetting::Applied("product_pipeline".into()));
+        assert_eq!(report.settings()["loop_schedule"], KernelSetting::Applied("single_block".into()));
         assert_eq!(report, automatic);
         assert_ne!(
             Compiler.configuration_key(&target, &options, &schedule).unwrap(),
@@ -3331,19 +4203,19 @@ pub(crate) mod tests {
         assert_ne!(Compiler.code_generation_key(&target, &ordinary, &report).unwrap(), key);
         Compiler.compile(&kernel, &target, &ordinary, &schedule).unwrap();
 
-        let collective = options.with_loop_schedule(LoopSchedule::Collective);
-        let report = Compiler.report(&kernel, &target, &collective, &schedule);
-        let message = "`Collective` requires `Mma::Tmem`, 2 blocks per cluster and 448 threads per block";
+        let split_products = options.with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
+        let report = Compiler.report(&kernel, &target, &split_products, &schedule);
+        let message = "`Products(SplitProducts)` requires `Mma::Tmem`, 2 blocks per cluster and 448 threads per block";
         assert_eq!(
             report.settings()["loop_schedule"],
             KernelSetting::Rejected {
-                requested: "Collective".into(),
+                requested: "Products(SplitProducts)".into(),
                 reason: format!("invalid Mosaic GPU configuration: {message}"),
             },
         );
         assert_eq!(report.tuning_key(Vec::new()), None);
         assert!(matches!(
-            Compiler.admit(&kernel, &target, &collective, &schedule),
+            Compiler.admit(&kernel, &target, &split_products, &schedule),
             Err(KernelCompilationError::Compiler(Error::Invalid { message: reason })) if reason == message,
         ));
 
@@ -3352,7 +4224,8 @@ pub(crate) mod tests {
         assert!(matches!(
             Compiler.compile(&kernel, &target, &required, &schedule),
             Err(KernelCompilationError::Unsupported { requested, location: Some(_), .. })
-                if requested == "cannot apply `ProductPipeline` (a read-write parameter can change a staged input)",
+                if requested
+                    == "cannot apply `Products(SingleBlock)` (a read-write parameter can change a staged input)",
         ));
     }
 
@@ -3372,11 +4245,16 @@ pub(crate) mod tests {
         let right = ArrayType::new_static(DataType::BF16, [16, 32]);
         let definition = products::definition(&left, &right).unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         let schedule = KernelSchedule::new().with_buffering_depth(NonZeroUsize::new(2).unwrap());
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
+
+        // The products can also run in joint pairs, but these have no copies that the requested depth could apply to.
+        report.require_applied("buffering_depth").unwrap();
+        let joint = Compiler.report(&kernel, &target, &options, &KernelSchedule::new());
+        assert_ne!(Compiler.code_generation_key(&target, &options, &joint).unwrap(), key);
 
         // Each pair drains at the next wait. TMA applies only to explicit copies.
         let tma = options.clone().with_tma(true);
@@ -3401,8 +4279,8 @@ pub(crate) mod tests {
         ));
 
         // A specialized block has one copy warp regardless of the requested count.
-        let specialized = target.clone().with_threads_per_block(192).unwrap();
-        let report = Compiler.report(&kernel, &specialized, &options, &invalid);
+        let specialized = options.clone().with_launch(Launch::new(192).unwrap());
+        let report = Compiler.report(&kernel, &target, &specialized, &invalid);
         assert_eq!(report.effective_schedule().producer_warps(), Some(NonZeroUsize::MIN));
         assert_eq!(
             report.settings()["producer_warps"],
@@ -3433,6 +4311,35 @@ pub(crate) mod tests {
             &target,
             &Options::default(),
             &KernelSchedule::default(),
+        ));
+    }
+
+    #[test]
+    fn test_compiler_admit_wgmma_ptx_version() {
+        let definition = wgmma_definition(None);
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
+        let schedule = KernelSchedule::new();
+
+        Compiler.admit(&kernel, &target, &options, &schedule).unwrap();
+        Compiler.admit(&kernel, &target.clone().with_ptx_version(8, 0), &options, &schedule).unwrap();
+
+        let older = target.with_ptx_version(7, 8);
+        let reason = "`wgmma` requires PTX 8.0 or later";
+        assert!(matches!(
+            Compiler.admit(&kernel, &older, &options, &schedule),
+            Err(KernelCompilationError::Unsupported {
+                operation: "mosaic_gpu.wgmma", requested, location: Some(location), ..
+            }) if requested == reason && location.instruction().index() == 2,
+        ));
+
+        // Selecting WGMMA is an invalid configuration even when the kernel has no matrix products.
+        let copy = copy_definition(ArrayType::scalar(DataType::I32));
+        let options = options.with_mma(Mma::Wgmma);
+        assert!(matches!(
+            Compiler.admit(&copy.verify().unwrap(), &older, &options, &schedule),
+            Err(KernelCompilationError::Compiler(Error::Invalid { message })) if message == reason,
         ));
     }
 
@@ -3495,11 +4402,16 @@ pub(crate) mod tests {
         let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let verified = definition.verify().unwrap();
         let target = Target::new(9, 0).unwrap();
-        let compiled = Compiler.compile(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+        let launch = Launch::new(64).unwrap();
+        let options = Options::default().with_launch(launch);
+
+        let compiled = Compiler.compile(&verified, &target, &options, &KernelSchedule::default()).unwrap();
+
         assert_eq!(compiled.buffer_types(), &[ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I32)]);
         assert_eq!(compiled.parameter_slots(), &[1]);
         assert_eq!(compiled.shared_memory_bytes(), 4);
         assert_eq!(compiled.target(), &target);
+        assert_eq!(compiled.launch(), launch);
         assert_eq!(compiled.hash(), &<[u8; 32]>::from(Sha256::digest(compiled.module())));
 
         let mlir_context = Context::new();
@@ -3554,6 +4466,18 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(compiled.buffer_types(), &[ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I32)]);
         assert_eq!(compiled.parameter_slots(), &[2]);
+    }
+
+    #[test]
+    fn test_kernel_definition_verify_sparse_metadata_index() {
+        // Both halves reserve the same physical tile, but only indices zero and one name a logical half.
+        let slice = TmemSlice::new(0, 64).unwrap().with_index(64, 2).unwrap();
+        sparse_product(slice, Some(1)).verify().unwrap();
+        assert!(matches!(
+            sparse_product(slice, Some(2)).verify(),
+            Err(KernelInitializationError::InvalidExtension { message, .. })
+                if message == "kernel reference slice index 2 is outside 0..2",
+        ));
     }
 
     #[test]

@@ -214,6 +214,12 @@ error: kernel grid coordinate cannot be used as static shape metadata
 208 | #[kernel(crate = "ryft_kernels", grid(task = cyclic(2, 3, task)))]
     |                                                           ^^^^
 
+error: kernel grid `prefetch` requires a `#[prefetch]` parameter
+   --> tests/kernels/error_metadata.rs:211:52
+    |
+211 | #[kernel(crate = "ryft_kernels", grid(i = prefetch(count, 4)))]
+    |                                                    ^^^^^
+
 error[E0425]: cannot find value `j` in this scope
   --> tests/kernels/error_metadata.rs:60:62
    |

@@ -180,6 +180,7 @@ struct CopyCompletion<T, B> {
 impl<T, B> CopyCompletion<T, B> {
     /// Wait without holding either mutex. Publish the destination before making success observable.
     fn finish(&self, event: T) -> Result<(), Arc<str>> {
+        // Publish failure to the other observers if the wait unwinds after taking the only event.
         let _guard = CopyWait(&self.terminal);
         let result = (self.wait)(event).map(|buffer| {
             // Only a live caller can recover the destination. Never release it before the transport has drained.
@@ -218,6 +219,7 @@ impl<T: 'static + Send, B: 'static + Send> ReferenceCompletionBackend for CopyCo
 
         let event = pending.take().unwrap();
 
+        // Release the event mutex before waiting on the transport so other observers can check completion.
         drop(pending);
 
         self.finish(event).map(|()| true)

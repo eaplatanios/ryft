@@ -44,7 +44,7 @@ fn main() -> Result<(), ProgramError> {
     }
 
     // Remove the bound only for tracing. Reverse mode cannot stage a
-    // backward pass for this loop. Print the first clause of the error.
+    // backward pass for this loop.
     let traced = trace(
         |a| {
             let gradient = differentiate_at(a)
@@ -54,11 +54,8 @@ fn main() -> Result<(), ProgramError> {
         two.clone(),
     );
     match traced {
-        Err(error) => {
-            let message = error.to_string();
-            println!("{}", message.split(" (").next().unwrap_or_default());
-        }
-        Ok(_) => panic!("a staged unbounded loop should not transpose"),
+        Err(error) => println!("{error}"),
+        Ok(_) => panic!("Newton's method needs a bound here"),
     }
 
     // Restore the bound so the traced program can reserve enough space

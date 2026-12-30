@@ -1090,23 +1090,38 @@ mod tests {
     #[test]
     fn test_pack_launch() -> Result<(), XlaError> {
         let Some((session, ptx)) = packing_session(Nvfp4Quantizer::SOURCE)? else { return Ok(()) };
-        let check = |inputs: Vec<Array>, recipe| {
+        let check = |inputs: Vec<Array>, layout, recipe| {
             let types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
-            let pack = Pack::new(types, Layout::Pair, recipe).unwrap().unwrap();
+            let pack = Pack::new(types, layout, recipe).unwrap().unwrap();
             check_pack_launch(&session, &pack.definition, pack.custom_call(&ptx).unwrap(), inputs)
         };
 
-        // In both cases only two threads of each row group of 16 have valid columns in the last tile.
-        for columns in [16, 144] {
-            let values = (0..16 * columns).map(|index| (index % 97) as f32 / 8.0 - 6.0).collect::<Vec<_>>();
-            let input = Array::from_elements(ArrayType::new_static(DataType::F32, [1, 16, columns]), &values)
+        // The compact layouts leave only two lanes of each row group active in the last tile.
+        // The tiled layout stages the rows in shared memory and reads them back by column.
+        for (layout, rows, columns, recipe) in [
+            (Layout::Pair, 16, 16, Nvfp4Recipe::Portable),
+            (Layout::Pair, 16, 144, Nvfp4Recipe::Portable),
+            (Layout::TiledPair, 128, 256, Nvfp4Recipe::Native),
+        ] {
+            let mut values = (0..rows * columns).map(|index| (index % 97) as f32 / 8.0 - 6.0).collect::<Vec<_>>();
+
+            // One small normal value makes its warp use ordinary division. Other warps correct the product
+            // with the reciprocal of the same non-power-of-two scale.
+            if columns == 144 {
+                values[0] = 2.0f32.powi(-110);
+            }
+
+            let input = Array::from_elements(ArrayType::new_static(DataType::F32, [1, rows, columns]), &values)
                 .unwrap()
                 .convert_element_type(DataType::BF16)
                 .unwrap();
-            let scale = Array::scalar(1.0f32).unwrap();
+            let scale = Array::scalar(if columns == 144 { 0.7f32 } else { 1.0f32 }).unwrap();
             let state = RandomState::from_seed(RandomAlgorithm::ThreeFry, 5892).unwrap();
-            check(vec![input, scale.clone(), scale, state.value().clone()], Nvfp4Recipe::Portable)?;
+            let mut inputs = vec![input, scale.clone(), scale];
+            check(inputs.clone(), layout, recipe)?;
+            inputs.push(state.value().clone());
+            check(inputs, layout, recipe)?;
         }
-        check(subnormal_inputs(), Nvfp4Recipe::Native)
+        check(subnormal_inputs(), Layout::Pair, Nvfp4Recipe::Native)
     }
 }

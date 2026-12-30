@@ -6,6 +6,7 @@ documentation = "https://docs.rs/ryft-mosaic"
 description = "Mosaic kernel loading, compilation, and execution support for Ryft."
 keywords = ["ryft", "mosaic", "compiler", "gpu", "kernels"]
 include = [
+    "examples/torch/**/*",
     "src/**/*",
     "Cargo.toml",
     "CHANGELOG.md",
@@ -33,6 +34,12 @@ pre-release-replacements = [
     { file = "CHANGELOG.md", search = "Release Date", replace = "{{date}}", min = 1 },
     { file = "CHANGELOG.md", search = "<!-- next-header -->", replace = "<!-- next-header -->\n## [Unreleased] - Release Date\n", exactly = 1 },
 ]
+
+[[example]]
+name = "ryft_torch"
+path = "examples/torch/lib.rs"
+crate-type = ["cdylib"]
+required-features = ["xla"]
 
 [dependencies]
 ryft-core.workspace = true

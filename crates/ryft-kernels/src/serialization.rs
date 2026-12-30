@@ -43,7 +43,7 @@
 //! [`KernelDefinition::to_source`] writes [`KERNEL_SOURCE_VERSION`], which is independent of [`KERNEL_KEY_VERSION`].
 //! [`KernelDefinition::from_source`] also accepts version 1 in formats such as JSON that allow missing fields. For
 //! positional formats that do not record field counts, use the original reader to convert version 1 loops and tile
-//! stores to JSON before upgrading.
+//! stores and grids to JSON before upgrading.
 
 use std::fmt::{Debug, Formatter};
 use std::num::NonZeroUsize;
@@ -99,7 +99,7 @@ impl From<SerializationError> for KernelSerializationError {
 
 /// Version of the encoding of a [`KernelSource`], independent of [`KERNEL_KEY_VERSION`]. Incompatible changes to a
 /// released schema increment this version. Version 2 adds the pipeline stage count to `while` operations and the
-/// update mode to tile stores.
+/// update mode to tile stores. It also records grid extents bound to scalar prefetch inputs.
 pub const KERNEL_SOURCE_VERSION: u32 = 2;
 
 /// Version of the encoding of kernel semantic keys, which [`KernelDefinition::semantic_key`] writes in its header and
@@ -1110,6 +1110,31 @@ mod tests {
         let axes = decoded.operation().grid().axes();
         assert_ne!(axes[0].extent(), axes[1].extent());
         assert_eq!(decoded.semantic_key().unwrap(), independent.semantic_key().unwrap());
+    }
+
+    #[test]
+    fn test_kernel_definition_from_source_grid_prefetch() {
+        let extent = DimensionVariable::new("steps", DimensionBounds::non_negative(Some(5)).unwrap());
+        let grid = Grid::new(vec![GridAxis::sequential(extent).with_prefetch(1)]).unwrap();
+        let scalar = ArrayType::scalar(DataType::I32);
+        let call = KernelCallOperation::new_with_prefetch(grid, vec![], vec![scalar; 2]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace_with_prefetch(call, |_| Ok(())).unwrap();
+        let mut wire = serde_json::to_value(&definition).unwrap();
+        let restored: KernelDefinition = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(restored.operation().grid().axes()[0].prefetch(), Some(1));
+        assert_eq!(definition.semantic_key(), restored.semantic_key());
+
+        // The binding participates in the key. A missing input must fail during reconstruction.
+        wire["call"]["grid"][0]["prefetch"] = json!(0);
+        let other: KernelDefinition = serde_json::from_value(wire.clone()).unwrap();
+        assert_ne!(definition.semantic_key(), other.semantic_key());
+        wire["call"]["grid"][0]["prefetch"] = json!(2);
+        assert_eq!(
+            decode_error(wire),
+            KernelSerializationError::Kernel(KernelError::Type(TypeError::invalid(
+                "kernel grid axis 0 selects scalar prefetch input 2 but the call has 2",
+            ))),
+        );
     }
 
     #[test]

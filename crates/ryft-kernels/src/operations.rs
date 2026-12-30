@@ -38,25 +38,26 @@ use ryft_core::programs::serialization::{
 };
 use ryft_core::{
     AddOperation, Array, ArrayIrOperation, ArrayIrOperationKey, ArrayIrType, ArrayIrValue, ArrayOperation,
-    ArrayReferenceTransform, ArrayType, AssertOperation, BatchingError, CallOperation, CastOperation, CompareOperation,
-    CompositeOperation, CompositeTransposeOperation, ConcatenateOperation, ConditionOperation, ConstantOperation,
-    Context, CustomCallOperation, DimensionAddOperation, DimensionDivOperation, DimensionFromScalarOperation,
-    DimensionMaxOperation, DimensionMinOperation, DimensionMulOperation, DimensionOperation, DimensionPowOperation,
-    DimensionRemOperation, DimensionSizeOperation, DimensionSubOperation, DimensionToScalarOperation, DimensionType,
-    DimensionValue, DimensionVariable, Domain, DynamicBroadcastOperation, DynamicReshapeOperation,
-    DynamicSliceOperation, FillLikeOperation, InterpretableOperation, InterpretationDriver, IotaLikeOperation,
-    IotaOperation, LiftedCustomRules, LinearCallOperation, MAX_DIMENSION_EXTENT, OneLikeOperation, OneOperation,
-    Operation, OperationProjection, OperationProvider, PadOperation, ParallelAllGatherOperation,
-    ParallelAllToAllOperation, ParallelBroadcastOperation, ParallelCastOperation, ParallelPermuteOperation,
-    ParallelRaggedAllToAllOperation, ParallelSumScatterOperation, ParallelVaryOperation, PartialEvaluationContext,
-    PartialEvaluationDriver, PartialEvaluationValue, PrintOperation, ProgramError, ReferenceAccessDescriptor,
-    ReferenceAccessOperation, ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation,
-    ReferenceDischargeContext, ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue,
-    ReferenceDischargeableOperation, ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation,
-    ReferenceSwapOperation, ReferenceWriteOperation, RegionInterface, RematerializeOperation, RngBitGeneratorOperation,
-    SaturatingSubOperation, ScanOperation, SelectOperation, SemanticKeyEncoder, SemanticKeyOperation,
-    SerializedArrayIrOperation, ShardMapOperation, StopGradientOperation, TagOperation, TypeError, WhileOperation,
-    ZeroLikeOperation, ZeroOperation,
+    ArrayReference, ArrayReferenceTransform, ArraySliceAxis, ArrayType, AssertOperation, BatchingError, CallOperation,
+    CastOperation, CompareOperation, CompositeOperation, CompositeTransposeOperation, ConcatenateOperation,
+    Concretizable, ConditionOperation, ConstantOperation, Context, CustomCallOperation, DataType,
+    DimensionAddOperation, DimensionDivOperation, DimensionFromScalarOperation, DimensionMaxOperation,
+    DimensionMinOperation, DimensionMulOperation, DimensionOperation, DimensionPowOperation, DimensionRemOperation,
+    DimensionSizeOperation, DimensionSubOperation, DimensionToScalarOperation, DimensionType, DimensionValue,
+    DimensionVariable, Domain, DynamicBroadcastOperation, DynamicReshapeOperation, DynamicSliceOperation,
+    FillLikeOperation, InterpretableOperation, InterpretationDriver, IotaLikeOperation, IotaOperation,
+    LiftedCustomRules, LinearCallOperation, MAX_DIMENSION_EXTENT, OneLikeOperation, OneOperation, Operation,
+    OperationProjection, OperationProvider, PadOperation, ParallelAllGatherOperation, ParallelAllToAllOperation,
+    ParallelBroadcastOperation, ParallelCastOperation, ParallelPermuteOperation, ParallelRaggedAllToAllOperation,
+    ParallelSumScatterOperation, ParallelVaryOperation, PartialEvaluationContext, PartialEvaluationDriver,
+    PartialEvaluationValue, PrintOperation, ProgramError, ReferenceAccessDescriptor, ReferenceAccessOperation,
+    ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceDischargeContext,
+    ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue, ReferenceDischargeableOperation,
+    ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation, ReferenceSwapOperation,
+    ReferenceWriteOperation, RegionInterface, RematerializeOperation, RngBitGeneratorOperation, SaturatingSubOperation,
+    ScanOperation, SelectOperation, SemanticKeyEncoder, SemanticKeyOperation, SerializedArrayIrOperation,
+    ShardMapOperation, StopGradientOperation, TagOperation, TypeError, Typed, WhileOperation, ZeroLikeOperation,
+    ZeroOperation,
 };
 use ryft_macros::Operation;
 
@@ -180,6 +181,185 @@ impl Display for KernelExtensionCompletionProtocol {
     }
 }
 
+/// A slice of a local allocation accessed by a [kernel extension](KernelExtension). The slice spans every axis except
+/// one, along which it covers `size` consecutive elements. Its start can be fixed or selected at runtime by a scalar
+/// input of the operation. All selections share the allocation's identity and lifetime.
+///
+/// For example, `KernelReferenceSlice::new(1, 4, 2).with_index(KernelSliceIndex { input: 2, stride: 4, count: 3 })`
+/// selects columns `4..6`, `8..10` or `12..14` according to input 2. With the index unknown, [`Self::axes`] covers
+/// columns `4..14`, including the gaps. A write initializes only the selected columns.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KernelReferenceSlice {
+    /// Axis along which the operation selects a slice.
+    axis: usize,
+
+    /// First selected coordinate when the index is zero or absent.
+    start: usize,
+
+    /// Number of consecutive coordinates in each slice.
+    size: usize,
+
+    /// Runtime index that offsets the start, or `None` for a fixed slice.
+    index: Option<KernelSliceIndex>,
+}
+
+impl KernelReferenceSlice {
+    /// Selects `size` consecutive elements starting at `start` along `axis`. [`Self::axes`] checks the bounds against
+    /// the allocation.
+    pub const fn new(axis: usize, start: usize, size: usize) -> Self {
+        Self { axis, start, size, index: None }
+    }
+
+    /// Returns this slice with its start offset at runtime by the value of `index` times its stride.
+    pub const fn with_index(self, index: KernelSliceIndex) -> Self {
+        Self { index: Some(index), ..self }
+    }
+
+    /// Returns the axis along which the slice is selected.
+    pub const fn axis(&self) -> usize {
+        self.axis
+    }
+
+    /// Returns the start before adding the runtime offset.
+    pub const fn start(&self) -> usize {
+        self.start
+    }
+
+    /// Returns the number of consecutive elements selected along [`Self::axis`].
+    pub const fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Returns the runtime index, or [`None`] for a fixed slice.
+    pub const fn index(&self) -> Option<KernelSliceIndex> {
+        self.index
+    }
+
+    /// Checks the index input of this operation, if any. [`Self::axes`] checks the value of the index.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TypeError`] if the input is missing or is not a `U32` scalar.
+    pub fn validate_index(&self, inputs: &[ArrayIrType]) -> Result<(), TypeError> {
+        if let Some(KernelSliceIndex { input, .. }) = self.index {
+            let valid = matches!(inputs.get(input), Some(ArrayIrType::Array(array)) if Self::is_index(array));
+            if !valid {
+                return Err(Self::invalid_index(input));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the selected coordinates on each axis of `root`. With [`None`], returns the smallest contiguous interval
+    /// enclosing all possible selections on the sliced axis. Even for a known index, every selection must fit the
+    /// allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TypeError`] for a dynamic shape, invalid axis, zero size or count, an unrepresentable
+    /// or out-of-bounds selection, or an index supplied for a fixed slice.
+    pub fn axes(&self, root: &ArrayType, index: Option<usize>) -> Result<Vec<ArraySliceAxis>, TypeError> {
+        let mut axes = root
+            .shape()
+            .dimensions()
+            .iter()
+            .map(|dimension| dimension.value().map(|extent| ArraySliceAxis::new(0, extent, 1)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| TypeError::invalid("kernel reference slice requires a static shape"))?;
+        let axis = axes.get_mut(self.axis).ok_or_else(|| {
+            TypeError::invalid(format!("kernel reference slice axis {} is outside 0..{}", self.axis, root.rank()))
+        })?;
+
+        let (stride, count) = self.index.map_or((1, 1), |index| (index.stride, index.count));
+        if self.size == 0 || count == 0 {
+            return Err(TypeError::invalid("kernel reference slice size and count must be positive"));
+        }
+        if u32::try_from(count - 1).is_err() {
+            return Err(TypeError::invalid("kernel reference slice index range exceeds `U32`"));
+        }
+
+        let end = (count - 1)
+            .checked_mul(stride)
+            .and_then(|offset| self.start.checked_add(offset))
+            .and_then(|start| start.checked_add(self.size))
+            .filter(|&end| end <= axis.size())
+            .ok_or_else(|| {
+                TypeError::invalid(format!("kernel reference slice exceeds axis {} of `{}`", self.axis, root))
+            })?;
+
+        *axis = if let Some(index) = index {
+            if self.index.is_none() {
+                return Err(TypeError::invalid("fixed kernel reference slice does not accept an index"));
+            }
+            if index >= count {
+                return Err(TypeError::invalid(format!("kernel reference slice index {index} is outside 0..{count}")));
+            }
+
+            // Checking the last slice above also bounds the arithmetic for every earlier start.
+            ArraySliceAxis::new(self.start + index * stride, self.size, 1)
+        } else {
+            ArraySliceAxis::new(self.start, end - self.start, 1)
+        };
+
+        Ok(axes)
+    }
+
+    /// Returns a view of the selected elements in `reference` using the operation's eager `inputs`. Deriving the view
+    /// does not read the allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if `reference` is a view, if the index cannot be read as a `U32` scalar,
+    /// if [`Self::axes`] rejects the selection or if the reference cannot represent the slice.
+    pub fn select(
+        &self,
+        reference: &ArrayReference<Array>,
+        inputs: &[ArrayIrValue<Array>],
+    ) -> Result<ArrayReference<Array>, ProgramError> {
+        if !reference.path().is_root() {
+            return Err(TypeError::invalid("kernel reference slice requires a whole allocation").into());
+        }
+
+        let index = if let Some(KernelSliceIndex { input, .. }) = self.index {
+            match inputs.get(input) {
+                Some(ArrayIrValue::Array(value)) if Self::is_index(&value.r#type()) => Some(value.concretize()?),
+                _ => return Err(Self::invalid_index(input).into()),
+            }
+        } else {
+            None
+        };
+
+        let axes = self.axes(reference.r#type().referent(), index)?;
+
+        reference.with_transform(ArrayReferenceTransform::Slice { axes })
+    }
+
+    /// Checks the scalar type before concretization, which would also accept other integer types.
+    fn is_index(array: &ArrayType) -> bool {
+        array.rank() == 0 && array.data_type() == DataType::U32
+    }
+
+    /// Reports the same input requirement during verification and eager selection.
+    fn invalid_index(input: usize) -> TypeError {
+        TypeError::invalid(format!("kernel reference slice requires a `U32` scalar at input {input}"))
+    }
+}
+
+/// Runtime index of a [`KernelReferenceSlice`]. The named fields keep the stride and the count apart, since a slice
+/// with the two exchanged can still be valid.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KernelSliceIndex {
+    /// Position of the operation's input that supplies the index as a `U32` scalar.
+    pub input: usize,
+
+    /// Distance between consecutive starts. A zero stride reserves the same storage for every index (e.g., when reading
+    /// different fields of a packed tile).
+    pub stride: usize,
+
+    /// Number of possible starts. The index must lie in `0..count`.
+    pub count: usize,
+}
+
 /// Family of extra operations that a kernel body may use in addition to the portable ones. Every target shares the
 /// portable operations of [`KernelOperation`]. A compiler can supply an extension family for instructions that the
 /// portable operations cannot express, such as the tensor memory and tensor core instructions of recent NVIDIA GPUs.
@@ -197,12 +377,15 @@ impl Display for KernelExtensionCompletionProtocol {
 ///   - [`memory_semantics`](Self::memory_semantics) says when those reads and writes take effect (e.g., immediately, or
 ///     only once a later wait completes) and whether the operation allocates or releases memory. The verifier uses it
 ///     to check that memory is initialized before it is read and that asynchronous work is completed.
+///   - [`read_condition_input`](Self::read_condition_input) can identify a Boolean input that decides whether an update
+///     reads the previous value.
+///   - [`reference_slice`](Self::reference_slice) can narrow an access to a range within a local allocation.
 ///   - [`replay_cost`](Self::replay_cost) bounds the work of interpreting the operation on the host, which
 ///     [`KernelDefinition::interpret_interleavings`](crate::KernelDefinition::interpret_interleavings) needs in order
 ///     to explore execution orders.
 ///
-/// The defaults of these functions are conservative. An operation that does not override one of them is rejected by
-/// whatever needs that description, instead of being assumed safe. An extension whose kernels should also run in the
+/// By default, the declared accesses apply in full. An operation that omits a required semantic key, memory contract
+/// or replay bound is rejected by whatever needs that description. An extension whose kernels should also run in the
 /// host interpreter additionally implements [`InterpretableOperation`].
 ///
 /// An implementation states what its operations mean and is trusted to state it correctly. It does not state that a
@@ -251,6 +434,28 @@ pub trait KernelExtension:
     /// memory semantics.
     fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
         Err(TypeError::invalid(format!("kernel extension `{}` has no initialization contract", self.name())))
+    }
+
+    /// Returns the index of the scalar Boolean input that controls all
+    /// [`ReadWrite`](ryft_core::ReferenceAccessMode::ReadWrite) accesses of this operation. When the input is `false`,
+    /// these accesses only write and the affected elements can be uninitialized. With the default [`None`], they always
+    /// read the previous value.
+    ///
+    /// The condition affects only the read of the previous value. The operation still writes the selected elements
+    /// and reserves them until completion. Other access modes retain their declared behavior.
+    fn read_condition_input(&self) -> Option<usize> {
+        None
+    }
+
+    /// Returns the part of reference input `input_index` that this operation accesses. The default [`None`] preserves
+    /// the declared access. A slice requires an untransformed access to a whole local allocation. Releasing the
+    /// allocation always consumes it in full.
+    ///
+    /// Encode the slice in [`Self::semantic_key`]. An interpreter can use [`KernelReferenceSlice::select`] to resolve
+    /// it. The compiler must ensure that every runtime index lies in the declared range before use.
+    fn reference_slice(&self, input_index: usize) -> Option<KernelReferenceSlice> {
+        let _ = input_index;
+        None
     }
 
     /// Returns an upper bound on the number of host replay steps that any binding of this operation takes, or [`None`]
@@ -869,19 +1074,19 @@ pub(crate) mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        ADD_OPERATION_NAME, Add, ArrayIrOperations, ArrayOperationKey, ArrayReference, ArrayReferenceDischarge,
-        ArrayReferenceTransformIndex, ArraySliceAxis, AssertionError, AttachedRegions, AxisIndexOperation,
-        CALL_OPERATION_NAME, CONDITION_OPERATION_NAME, CollectiveAxes, CollectiveOperation, Compare, CompositeJvpRule,
-        Condition, CustomRuleDefinition, CustomRuleRegistration, DataType, Device, DeviceMesh, Dimension,
-        DimensionBounds, EagerContext, EffectClass, EffectClasses, Effects, EmptyRegionDriver, ErasedOperation,
-        EverythingSavable, FlatProgram, GuardOperation, LockstepDeviceGrid, LockstepDomain, LockstepOperation,
-        LogicalMesh, MeshAxis, MeshAxisType, Neg, NoReferenceTransform, NothingSavable, OperationFoldOutput,
-        OperationPayloadProjection, PartialEvaluation, PartialEvaluationOutput, PartialValue,
-        PartiallyEvaluatableOperation, PartitionedProgram, PlaceOperation, Program, RecursiveReferenceDischargeDriver,
-        ReferenceAccessMode, ReferenceEffect, ReferencePlacement, ReferenceRead, ReferenceSwap, ReferenceType,
-        ReferenceWrite, RegionDataFlow, RegionDriver, RegionRef, ResidualPolicyReference, Select,
-        SerializedArrayOperation, Shape, ShardMapBoundary, Sharding, StagingContext, SubOperation, TracingContext,
-        TypeIdentityRenaming, Typed, check_count, check_operation_partial_evaluation, check_operation_type_inference,
+        ADD_OPERATION_NAME, Add, ArrayIrOperations, ArrayOperationKey, ArrayReferenceDischarge,
+        ArrayReferenceTransformIndex, AssertionError, AttachedRegions, AxisIndexOperation, CALL_OPERATION_NAME,
+        CONDITION_OPERATION_NAME, CollectiveAxes, CollectiveOperation, Compare, CompositeJvpRule, Condition,
+        CustomRuleDefinition, CustomRuleRegistration, Device, DeviceMesh, Dimension, DimensionBounds, EagerContext,
+        EffectClass, EffectClasses, Effects, EmptyRegionDriver, ErasedOperation, EverythingSavable, FlatProgram,
+        GuardOperation, LockstepDeviceGrid, LockstepDomain, LockstepOperation, LogicalMesh, MeshAxis, MeshAxisType,
+        Neg, NoReferenceTransform, NothingSavable, OperationFoldOutput, OperationPayloadProjection, PartialEvaluation,
+        PartialEvaluationOutput, PartialValue, PartiallyEvaluatableOperation, PartitionedProgram, PlaceOperation,
+        Program, RecursiveReferenceDischargeDriver, ReferenceAccessMode, ReferenceEffect, ReferencePlacement,
+        ReferenceRead, ReferenceSwap, ReferenceType, ReferenceWrite, RegionDataFlow, RegionDriver, RegionRef,
+        ResidualPolicyReference, Select, SerializedArrayOperation, Shape, ShardMapBoundary, Sharding, StagingContext,
+        SubOperation, TracingContext, TypeIdentityRenaming, check_count, check_operation_partial_evaluation,
+        check_operation_type_inference,
     };
 
     use crate::authoring::ParameterWindow;
@@ -1627,6 +1832,126 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_kernel_reference_slice_new() {
+        const SLICE: KernelReferenceSlice = KernelReferenceSlice::new(1, 4, 2);
+        assert_eq!((SLICE.axis(), SLICE.start(), SLICE.size(), SLICE.index()), (1, 4, 2, None));
+    }
+
+    #[test]
+    fn test_kernel_reference_slice_with_index() {
+        let fixed = KernelReferenceSlice::new(1, 4, 2);
+        let indexed = fixed.with_index(KernelSliceIndex { input: 2, stride: 4, count: 3 });
+        assert_eq!((indexed.axis(), indexed.start(), indexed.size()), (1, 4, 2));
+        assert_eq!(indexed.index(), Some(KernelSliceIndex { input: 2, stride: 4, count: 3 }));
+        assert_eq!(
+            indexed.with_index(KernelSliceIndex { input: 0, stride: 2, count: 4 }),
+            fixed.with_index(KernelSliceIndex { input: 0, stride: 2, count: 4 })
+        );
+    }
+
+    #[test]
+    fn test_kernel_reference_slice_validate_index() {
+        let fixed = KernelReferenceSlice::new(1, 4, 2);
+        let indexed = fixed.with_index(KernelSliceIndex { input: 0, stride: 4, count: 3 });
+        assert_eq!(fixed.validate_index(&[]), Ok(()));
+        assert_eq!(indexed.validate_index(&[ArrayIrType::Array(ArrayType::scalar(DataType::U32))]), Ok(()));
+
+        let error = Err(TypeError::invalid("kernel reference slice requires a `U32` scalar at input 0"));
+        assert_eq!(indexed.validate_index(&[]), error);
+        assert_eq!(indexed.validate_index(&[ArrayIrType::Array(ArrayType::scalar(DataType::I32))]), error);
+        assert_eq!(indexed.validate_index(&[ArrayIrType::Array(ArrayType::new_static(DataType::U32, [1]))]), error);
+    }
+
+    #[test]
+    fn test_kernel_reference_slice_axes() {
+        let root = ArrayType::new_static(DataType::F32, [8, 14]);
+        let fixed = KernelReferenceSlice::new(1, 4, 2);
+        let indexed = fixed.with_index(KernelSliceIndex { input: 2, stride: 4, count: 3 });
+        let rows = ArraySliceAxis::new(0, 8, 1);
+        assert_eq!(fixed.axes(&root, None), Ok(vec![rows, ArraySliceAxis::new(4, 2, 1)]));
+        assert_eq!(indexed.axes(&root, Some(2)), Ok(vec![rows, ArraySliceAxis::new(12, 2, 1)]));
+
+        // A reservation with an unknown index includes the gaps between the possible starts.
+        assert_eq!(indexed.axes(&root, None), Ok(vec![rows, ArraySliceAxis::new(4, 10, 1)]));
+        assert_eq!(
+            indexed.axes(&root, Some(3)),
+            Err(TypeError::invalid("kernel reference slice index 3 is outside 0..3")),
+        );
+        assert_eq!(
+            fixed.axes(&root, Some(0)),
+            Err(TypeError::invalid("fixed kernel reference slice does not accept an index")),
+        );
+    }
+
+    #[test]
+    fn test_kernel_reference_slice_axes_bounds() {
+        let extent = DimensionVariable::new("extent", DimensionBounds::positive(Some(8)).unwrap());
+        let dynamic = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]));
+        let root = ArrayType::new_static(DataType::F32, [8]);
+        let fixed = KernelReferenceSlice::new(0, 1, 2);
+        assert_eq!(
+            fixed.axes(&dynamic, None),
+            Err(TypeError::invalid("kernel reference slice requires a static shape")),
+        );
+        assert_eq!(
+            KernelReferenceSlice::new(1, 0, 1).axes(&root, None),
+            Err(TypeError::invalid("kernel reference slice axis 1 is outside 0..1")),
+        );
+
+        let empty = Err(TypeError::invalid("kernel reference slice size and count must be positive"));
+        assert_eq!(KernelReferenceSlice::new(0, 1, 0).axes(&root, None), empty);
+        assert_eq!(
+            fixed.with_index(KernelSliceIndex { input: 0, stride: 0, count: 2 }).axes(&root, None),
+            fixed.axes(&root, None)
+        );
+        assert_eq!(fixed.with_index(KernelSliceIndex { input: 0, stride: 2, count: 0 }).axes(&root, None), empty);
+
+        // A valid first selection cannot hide an invalid last one, even when the index is known.
+        let outside = Err(TypeError::invalid("kernel reference slice exceeds axis 0 of `f32[8]`"));
+        assert_eq!(fixed.with_index(KernelSliceIndex { input: 0, stride: 3, count: 3 }).axes(&root, Some(0)), outside);
+        assert_eq!(
+            fixed.with_index(KernelSliceIndex { input: 0, stride: usize::MAX, count: 3 }).axes(&root, None),
+            outside
+        );
+        assert_eq!(
+            fixed.with_index(KernelSliceIndex { input: 0, stride: usize::MAX, count: 2 }).axes(&root, None),
+            outside
+        );
+        assert_eq!(KernelReferenceSlice::new(0, usize::MAX, 1).axes(&root, None), outside);
+
+        if let Some(count) = (u32::MAX as usize).checked_add(2) {
+            assert_eq!(
+                fixed.with_index(KernelSliceIndex { input: 0, stride: 1, count }).axes(&root, None),
+                Err(TypeError::invalid("kernel reference slice index range exceeds `U32`")),
+            );
+        }
+    }
+
+    #[test]
+    fn test_kernel_reference_slice_select() {
+        let root = ArrayReference::new(Array::vector(vec![1i32, 2, 3, 4]).unwrap());
+        let indexed = KernelReferenceSlice::new(0, 0, 2).with_index(KernelSliceIndex { input: 1, stride: 2, count: 2 });
+        let mut inputs = [ArrayIrValue::Reference(root.clone()), ArrayIrValue::Array(Array::scalar(1u32).unwrap())];
+        let view = indexed.select(&root, &inputs).unwrap();
+        assert_eq!(view.id(), root.id());
+        assert_eq!(view.read(), Ok(Array::vector(vec![3i32, 4]).unwrap()));
+
+        inputs[1] = ArrayIrValue::Array(Array::scalar(2u32).unwrap());
+        assert_eq!(
+            indexed.select(&root, &inputs),
+            Err(ProgramError::Type(TypeError::invalid("kernel reference slice index 2 is outside 0..2"))),
+        );
+        assert_eq!(
+            indexed.select(&root, &[]),
+            Err(ProgramError::Type(TypeError::invalid("kernel reference slice requires a `U32` scalar at input 1"))),
+        );
+        assert_eq!(
+            KernelReferenceSlice::new(0, 0, 1).select(&view, &[]),
+            Err(ProgramError::Type(TypeError::invalid("kernel reference slice requires a whole allocation"))),
+        );
+    }
+
+    #[test]
     fn test_kernel_extension_semantic_key() {
         assert_eq!(
             DefaultExtension.semantic_key(&mut |_| panic!("an unsupported extension must not assign identities")),
@@ -1640,6 +1965,16 @@ pub(crate) mod tests {
             DefaultExtension.memory_semantics(),
             Err(TypeError::invalid("kernel extension `default_extension` has no initialization contract")),
         );
+    }
+
+    #[test]
+    fn test_kernel_extension_read_condition_input() {
+        assert_eq!(DefaultExtension.read_condition_input(), None);
+    }
+
+    #[test]
+    fn test_kernel_extension_reference_slice() {
+        assert_eq!(DefaultExtension.reference_slice(0), None);
     }
 
     #[test]

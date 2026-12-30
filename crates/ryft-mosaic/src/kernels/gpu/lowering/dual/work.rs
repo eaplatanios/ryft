@@ -10,24 +10,29 @@
 //! The first rows are identified by their two consumers. With block scales, each orientation must be encoded
 //! independently. A transpose of the codes alone would change which elements share a scale.
 
-use ryft_core::{ArrayIrOperation, ArrayMemberType, ArrayOperation, AtomId, DataType, InstructionId, Typed};
-use ryft_kernels::{KernelExtension, KernelOperation, VerifiedKernel};
+use std::cell::OnceCell;
 
-use crate::kernels::gpu::lowering::memory::{Reduction, plan_collective_reduction, plan_reduction};
+use ryft_core::{
+    Array, ArrayIrOperation, ArrayIrValue, ArrayMemberType, ArrayOperation, AtomId, DataType, InstructionId, RegionRef,
+    Typed,
+};
+use ryft_kernels::{KernelOperation, KernelProducers, VerifiedKernel};
+
+use crate::kernels::gpu::lowering::memory::{Reduction, plan_reduction, plan_split_product_reduction};
+use crate::kernels::gpu::lowering::mma::matrix_axes;
 use crate::kernels::gpu::lowering::tiles::transpose_input;
 use crate::kernels::gpu::lowering::validation::read_only;
-use crate::kernels::gpu::operations::GpuOperation;
+use crate::kernels::gpu::operations::{GpuExtension, GpuOperation};
 use crate::kernels::gpu::quantization::QuantizationOperation;
-use crate::kernels::gpu::scheduling::dependencies::Producers;
 
 /// The two-block recognizer requires two projections, two updates and one reduction. Keep the instruction
 /// identities as well as the row inputs. At 128 channels all five products can have the same shape.
-pub(super) struct ProductLoop {
+pub(super) struct ProductLoop<'a> {
     /// Loop that contains the products. All other instructions in this type belong to the body of this loop.
     instruction: InstructionId,
 
     /// Index from each value of the loop body to the instruction that computes it.
-    producers: Producers,
+    producers: &'a KernelProducers,
 
     /// Products from which the row expressions compute the transformed matrices. If the updates reuse the changing
     /// tiles of the projections, each projection has the position of its update in `sums`. Otherwise, they follow
@@ -47,6 +52,9 @@ pub(super) struct ProductLoop {
     /// Number of columns in each sum and in the reduction, which is 128, 256 or 512.
     channels: usize,
 
+    /// Number of rows of the projections and sums. The reduction always has 128 rows.
+    height: usize,
+
     /// Number of block-scaled products among the five, which is zero, one or five. A single one is always the first
     /// projection.
     scaled: usize,
@@ -65,7 +73,7 @@ struct Sum {
     product: InstructionId,
 }
 
-impl ProductLoop {
+impl<'a> ProductLoop<'a> {
     /// Resolves every changed carry other than the counter and accounts for the only store.
     ///
     /// # Parameters
@@ -73,17 +81,19 @@ impl ProductLoop {
     ///   - `kernel`: Kernel that contains the loop.
     ///   - `id`: Loop to match, which must be an instruction of `kernel`.
     ///   - `counter`: Position of the iteration counter in the loop state.
-    ///   - `collective`: Whether both blocks issue each product together, which also permits block-scaled products.
+    ///   - `split_products`: Whether both blocks issue each product together, which also permits block-scaled products.
+    ///   - `producers`: Index of the body's producers. Only loops with five products need this index.
     ///
     /// # Errors
     ///
     /// Returns the first requirement that the loop does not meet, along with the instruction that needs it. The
     /// compiler reports an unsupported instruction at its source even when the work cannot use either schedule.
-    pub(super) fn new<Extension: KernelExtension + Into<GpuOperation>>(
+    pub(super) fn new<Extension: GpuExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
         id: InstructionId,
         counter: usize,
-        collective: bool,
+        split_products: bool,
+        producers: &'a OnceCell<KernelProducers>,
     ) -> Result<Self, (InstructionId, &'static str)> {
         let program = kernel.definition().body();
         let body = program.region_ref(program.instruction(id).unwrap().regions()[1]).unwrap();
@@ -102,7 +112,7 @@ impl ProductLoop {
                 KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_))) => {
                     products.push(instruction)
                 }
-                KernelOperation::Extension(extension) if collective => match extension.clone().into() {
+                KernelOperation::Extension(extension) if split_products => match extension.operation() {
                     GpuOperation::BlockScaledMatmul => {
                         scaled += 1;
                         products.push(instruction);
@@ -121,11 +131,10 @@ impl ProductLoop {
 
         let store = store.ok_or((id, "requires one tile reduction"))?;
         let destination =
-            if collective { plan_collective_reduction(kernel, store) } else { plan_reduction(kernel, store) };
+            if split_products { plan_split_product_reduction(kernel, store) } else { plan_reduction(kernel, store) };
         let destination = destination.ok_or((store, "requires a complete, aligned `F32` tile reduction"))?;
 
-        let producers = Producers::new(body.atoms().len(), instructions);
-
+        let producers = producers.get_or_init(|| kernel.producers(body.id()).unwrap());
         let product = |atom| {
             let producer = InstructionId::new(body.id(), producers.get(atom)?);
             products.contains(&producer).then_some(producer)
@@ -148,7 +157,7 @@ impl ProductLoop {
             if let Some(encoder) = producers.get(inputs[0]).map(|index| &instructions[index])
                 && encoder.outputs() == [inputs[0], inputs[2]]
                 && let KernelOperation::Extension(operation) = encoder.operation()
-                && matches!(operation.clone().into(), GpuOperation::Quantization(QuantizationOperation::Mxfp8Quantize))
+                && matches!(operation.operation(), GpuOperation::Quantization(QuantizationOperation::Mxfp8Quantize))
             {
                 return Ok(encoder.inputs()[0]);
             }
@@ -159,13 +168,30 @@ impl ProductLoop {
         let unsupported = (store, "requires a product of transposed rows as the reduction input");
         let output = *instructions[store.index()].inputs().last().ok_or(unsupported)?;
         let reduction = product(output).ok_or(unsupported)?;
-        let first = transpose_input(body, rows(reduction)?).ok_or(unsupported)?;
+        let first = match product_axes(instructions[reduction.index()].operation()) {
+            Some([1, 0]) => transpose_input(body, rows(reduction)?).ok_or(unsupported)?,
+            Some([0, 0]) => rows(reduction)?,
+            _ => return Err(unsupported),
+        };
         let shape = array(output).and_then(|r#type| r#type.static_dimensions());
-        let channels = match (collective, shape.as_deref()) {
+        let channels = match (split_products, shape.as_deref()) {
             (_, Some([128, 128])) if scaled != 5 => 128,
             (_, Some([128, 256])) => 256,
             (true, Some([128, 512])) => 512,
             _ => return Err((store, "requires a reduction with 128 rows and a supported channel count")),
+        };
+
+        // The rows shared with the reduction span its contracted dimension. Only dense split products with 128 channels
+        // have room for two complete 128-row panels.
+        let shared = array(first).ok_or(unsupported)?;
+        let height = match shared.static_dimensions().as_deref() {
+            Some([128, 128]) => 128,
+            Some([256, 128])
+                if split_products && channels == 128 && scaled == 0 && shared.data_type() == DataType::BF16 =>
+            {
+                256
+            }
+            _ => return Err(unsupported),
         };
 
         // Place the sum that shares its rows with the reduction first, independent of instruction order.
@@ -176,9 +202,11 @@ impl ProductLoop {
                 continue;
             }
 
-            let (_, contribution) = producers.addition(instructions, input, output).ok_or(unsupported)?;
+            let (_, contribution) = producers.addition(position).ok_or(unsupported)?;
             let product = product(contribution).ok_or(unsupported)?;
-            if !is_matrix(input, [128, channels]) {
+            if product_axes(instructions[product.index()].operation()) != Some([1, 0])
+                || !is_matrix(input, [height, channels])
+            {
                 return Err(unsupported);
             }
 
@@ -197,7 +225,7 @@ impl ProductLoop {
         products.retain(|product| ![a.product, b.product, reduction].contains(product));
         let &[x, y] = products.as_slice() else { return Err(unsupported) };
         let mut projections = [x, y];
-        let narrow = collective && array(a.rows).ok_or(unsupported)?.data_type() == DataType::F8E4M3FN;
+        let narrow = split_products && shared.data_type() == DataType::F8E4M3FN;
         if scaled == 5 || narrow {
             if projections.iter().any(|id| !is_matrix(instructions[id.index()].outputs()[0], [128, 128])) {
                 return Err(unsupported);
@@ -220,16 +248,25 @@ impl ProductLoop {
                 return Err((b.product, "requires distinct changing tiles for the two updates"));
             }
 
-            let input = |id| transpose_input(body, tile(id));
-            if input(x).ok_or(unsupported)? != tile(a.product) {
+            let inputs = projections.map(|id| projection_input(body, id));
+            if inputs == [Some(tile(b.product)), Some(tile(a.product))] {
                 projections.swap(0, 1);
-            }
-            if input(projections[0]) != Some(tile(a.product)) || input(projections[1]) != Some(tile(b.product)) {
+            } else if inputs != [Some(tile(a.product)), Some(tile(b.product))] {
                 return Err(unsupported);
             }
         }
 
-        Ok(Self { instruction: id, producers, projections, sums: [a, b], reduction, destination, channels, scaled })
+        Ok(Self {
+            instruction: id,
+            producers,
+            projections,
+            sums: [a, b],
+            reduction,
+            destination,
+            channels,
+            height,
+            scaled,
+        })
     }
 
     /// Returns the loop binding these inputs and outputs.
@@ -277,9 +314,40 @@ impl ProductLoop {
         self.channels
     }
 
+    /// Returns the number of rows of the projections and sums.
+    pub(super) fn height(&self) -> usize {
+        self.height
+    }
+
     /// Returns the number of products that require block scales.
     pub(super) fn scaled(&self) -> usize {
         self.scaled
+    }
+}
+
+/// Returns the contracting axes of a product identified by the loop recognizer.
+fn product_axes<Extension: GpuExtension>(operation: &KernelOperation<Extension>) -> Option<[usize; 2]> {
+    match operation {
+        KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot))) => matrix_axes(dot),
+        KernelOperation::Extension(extension) if matches!(extension.operation(), GpuOperation::BlockScaledMatmul) => {
+            Some([1, 0])
+        }
+        _ => None,
+    }
+}
+
+/// Returns the changing tile of a projection. A pullback can express the transpose directly through the contracting
+/// axes of the product, in which case the tile already has the layout of the update input.
+pub(super) fn projection_input<Extension: GpuExtension>(
+    body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    projection: InstructionId,
+) -> Option<AtomId> {
+    let instruction = &body.instructions()[projection.index()];
+    let input = instruction.inputs()[1];
+    match product_axes(instruction.operation())? {
+        [1, 0] => transpose_input(body, input),
+        [1, 1] => Some(input),
+        _ => None,
     }
 }
 
@@ -289,17 +357,18 @@ mod tests {
 
     use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelOperation, KernelSchedule};
 
+    use crate::kernels::gpu::Compiler;
     use crate::kernels::gpu::lowering::dual::scaled::tests::scaled_definition;
-    use crate::kernels::gpu::lowering::dual::tests::target;
+    use crate::kernels::gpu::lowering::dual::tests::{cluster_options, target};
     use crate::kernels::gpu::operations::GpuOperation;
-    use crate::kernels::gpu::scheduling::LoopSchedule;
-    use crate::kernels::gpu::scheduling::collectives::COLLECTIVE_THREADS;
-    use crate::kernels::gpu::{Compiler, Mma, Options};
+    use crate::kernels::gpu::scheduling::split_products::SPLIT_PRODUCT_THREADS;
+    use crate::kernels::gpu::scheduling::{LoopSchedule, ProductSchedule};
 
     #[test]
     fn test_product_loop_new() {
-        let target = target(COLLECTIVE_THREADS);
-        let options = Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Collective);
+        let target = target();
+        let options = cluster_options(SPLIT_PRODUCT_THREADS)
+            .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
 
         // The wrong scales are well typed. Only the reduction reads them with the transposed codes.
@@ -312,7 +381,8 @@ mod tests {
             .filter(|(_, op)| matches!(op.operation(), KernelOperation::Extension(GpuOperation::BlockScaledMatmul)))
             .last()
             .unwrap();
-        let reason = "cannot apply `Collective` (requires codes and scales from the same `MXFP8` quantization)";
+        let reason =
+            "cannot apply `Products(SplitProducts)` (requires codes and scales from the same `MXFP8` quantization)";
         assert!(matches!(
             Compiler.admit(&kernel, &target, &options, &schedule),
             Err(KernelCompilationError::Unsupported { location: Some(location), requested, .. })
@@ -328,7 +398,8 @@ mod tests {
             .instructions_in_closure()
             .find(|(_, op)| matches!(op.operation(), KernelOperation::TileStore(_)))
             .unwrap();
-        let reason = "cannot apply `Collective` (requires a product of transposed rows as the reduction input)";
+        let reason =
+            "cannot apply `Products(SplitProducts)` (requires a product of transposed rows as the reduction input)";
         assert!(matches!(
             Compiler.admit(&kernel, &target, &options, &schedule),
             Err(KernelCompilationError::Unsupported { location: Some(location), requested, .. })

@@ -375,42 +375,29 @@ mod tests {
     #[test]
     fn test_memory() {
         let client = test_cpu_client();
-        let addressable_memories = client.addressable_memories().unwrap();
-        assert_eq!(addressable_memories.len(), 24);
+        let memories = client.addressable_memories().unwrap();
+        let kinds = [
+            ("device", "CPU_DEVICE", "CpuDeviceMemory"),
+            ("pinned_host", "PINNED_HOST", "PinnedHostMemory"),
+            ("unpinned_host", "UNPINNED_HOST", "UnpinnedHostMemorySpace"),
+            ("swap", "SWAP", "SwapMemorySpace"),
+        ];
+        for (id, memory) in memories.iter().enumerate() {
+            let (kind, name, description) = kinds[id % kinds.len()];
+            let device = client.lookup_device(id / kinds.len()).unwrap();
+            assert_eq!(memory.id().unwrap(), id);
+            assert_eq!(memory.kind().unwrap(), kind);
+            assert_eq!(memory.addressable_by_devices().unwrap(), [device]);
+            assert_eq!(format!("{memory}"), format!("{name}_{id}"));
+            assert_eq!(format!("{memory:?}"), format!("{description}(id={id}, process_index=0, client=cpu)"));
+        }
 
-        let memory_0 = &addressable_memories[0];
-        let memory_1 = &addressable_memories[1];
-        let memory_2 = &addressable_memories[2];
-        let memory_3 = &addressable_memories[3];
-        assert_eq!(memory_0.id().unwrap(), 0);
-        assert_eq!(memory_1.id().unwrap(), 1);
-        assert_eq!(memory_2.id().unwrap(), 2);
-        assert_eq!(memory_0.kind_id().unwrap(), 42097224);
-        assert_eq!(memory_0.kind_id(), memory_3.kind_id());
-        assert_eq!(memory_0.kind().unwrap(), "device");
-        assert_eq!(memory_1.kind().unwrap(), "pinned_host");
-        assert_eq!(memory_2.kind().unwrap(), "unpinned_host");
-        assert_eq!(memory_0, memory_0);
-        assert_ne!(memory_0, memory_3);
-
-        let devices_0 = memory_0.addressable_by_devices().unwrap();
-        let devices_1 = memory_1.addressable_by_devices().unwrap();
-        let devices_2 = memory_2.addressable_by_devices().unwrap();
-        let devices_3 = memory_3.addressable_by_devices().unwrap();
-        assert_eq!(devices_0.len(), 1);
-        assert_eq!(devices_1.len(), 1);
-        assert_eq!(devices_2.len(), 1);
-        assert_eq!(devices_3.len(), 1);
-        assert_eq!(devices_0[0], devices_1[0]);
-        assert_eq!(devices_0[0], devices_2[0]);
-        assert_ne!(devices_0[0], devices_3[0]);
-
-        assert_eq!(format!("{memory_0}"), "CPU_DEVICE_0");
-        assert_eq!(format!("{memory_1}"), "PINNED_HOST_1");
-        assert_eq!(format!("{memory_2}"), "UNPINNED_HOST_2");
-        assert_eq!(format!("{memory_0:?}"), "CpuDeviceMemory(id=0, process_index=0, client=cpu)");
-        assert_eq!(format!("{memory_1:?}"), "PinnedHostMemory(id=1, process_index=0, client=cpu)");
-        assert_eq!(format!("{memory_2:?}"), "UnpinnedHostMemorySpace(id=2, process_index=0, client=cpu)");
+        let first = &memories[0];
+        let second = &memories[kinds.len()];
+        assert_eq!(first.kind_id().unwrap(), 42097224);
+        assert_eq!(first.kind_id(), second.kind_id());
+        assert_eq!(first, &client.lookup_device(0).unwrap().default_memory().unwrap());
+        assert_ne!(first, second);
 
         // Test creating a `Memory` from a null pointer.
         assert!(matches!(

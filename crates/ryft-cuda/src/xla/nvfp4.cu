@@ -63,6 +63,19 @@ __device__ __forceinline__ float divide(float a, const Divisor& b) {
     }
 }
 
+// Two independent divisions with the same rounding and correction as the scalar form.
+template<bool Fast>
+__device__ __forceinline__ float2 divide(float2 a, const Divisor& b) {
+    if constexpr (Fast) {
+        const float2 reciprocal = {b.reciprocal, b.reciprocal};
+        const float2 q = __fmul2_rn(a, reciprocal);
+        const float2 error = __ffma2_rn(q, {b.value, b.value}, {-a.x, -a.y});
+        return __ffma2_rn({-error.x, -error.y}, reciprocal, q);
+    } else {
+        return {__fdiv_rn(a.x, b.value), __fdiv_rn(a.y, b.value)};
+    }
+}
+
 // Round the two block maxima to E4M3 after division by six. Decode the actual stored scales for
 // the element divisions. Clamp before dividing so the numerator is always in range for the
 // corrected product. Both endpoints are exact multiples of six. The lower bound also keeps
@@ -303,9 +316,13 @@ __device__ __forceinline__ void pack_rows(
     #pragma unroll
     for (unsigned r = 0; r < 2; ++r) {
         #pragma unroll
-        for (unsigned i = 0; i < 8; ++i) {
-            x[r][i] = divide<Fast>(__uint_as_float((raw[r][i / 2] >> (16 * (i % 2))) << 16), global);
-            maxima[r] = fmaxf(maxima[r], fabsf(x[r][i]));
+        for (unsigned i = 0; i < 8; i += 2) {
+            const unsigned bits = raw[r][i / 2];
+            const float2 pair = {__uint_as_float(bits << 16), __uint_as_float(bits & 0xffff0000u)};
+            const float2 v = divide<Fast>(pair, global);
+            x[r][i] = v.x;
+            x[r][i + 1] = v.y;
+            maxima[r] = fmaxf(maxima[r], fmaxf(fabsf(v.x), fabsf(v.y)));
         }
         maxima[r] = fmaxf(maxima[r], __shfl_xor_sync(0xffffffff, maxima[r], 1));
     }
@@ -322,10 +339,9 @@ __device__ __forceinline__ void pack_rows(
         } else {
             #pragma unroll
             for (unsigned i = 0; i < 8; i += 4) {
-                const float4 quotients = {
-                    divide<Fast>(x[r][i], block), divide<Fast>(x[r][i + 1], block), divide<Fast>(x[r][i + 2], block),
-                    divide<Fast>(x[r][i + 3], block),
-                };
+                const float2 a = divide<Fast>({x[r][i], x[r][i + 1]}, block);
+                const float2 b = divide<Fast>({x[r][i + 2], x[r][i + 3]}, block);
+                const float4 quotients = {a.x, a.y, b.x, b.y};
                 packed[r] |= unsigned(nearest(quotients)) << (4 * i);
             }
         }
@@ -335,14 +351,21 @@ __device__ __forceinline__ void pack_rows(
 // Packs the 16 transformed rows of one column.
 template<bool Stochastic, bool Fast>
 __device__ __forceinline__ void pack_column(
-    const float (&transformed)[16], const Divisor& global, const uint2 (&words)[8], Byte& stored, Counter& packed
+    const float (&transformed)[16], const Range& range, const Divisor& global, const uint2 (&words)[8],
+    Byte& stored, Counter& packed
 ) {
     float values[16], maximum = 0.0f;
     #pragma unroll
-    for (unsigned i = 0; i < 16; ++i) {
-        values[i] = divide<Fast>(transformed[i], global);
-        maximum = fmaxf(maximum, fabsf(values[i]));
+    for (unsigned i = 0; i < 16; i += 2) {
+        const float2 v = divide<Fast>({transformed[i], transformed[i + 1]}, global);
+        values[i] = v.x;
+        values[i + 1] = v.y;
+        if constexpr (!Fast) maximum = fmaxf(maximum, fmaxf(fabsf(v.x), fabsf(v.y)));
     }
+
+    // The range check already found the largest magnitude. Division by the positive global scale
+    // preserves order for finite values. Keep the reduction of the quotients for exceptional inputs.
+    if constexpr (Fast) maximum = divide<true>(__uint_as_float(range.high), global);
     float unused = maximum;
     stored = Byte(scales(maximum, unused));
     const Divisor block = {maximum, Fast ? __frcp_rn(maximum) : 0.0f};
@@ -356,10 +379,9 @@ __device__ __forceinline__ void pack_column(
     } else {
         #pragma unroll
         for (unsigned i = 0; i < 16; i += 4) {
-            const float4 quotients = {
-                divide<Fast>(values[i], block), divide<Fast>(values[i + 1], block), divide<Fast>(values[i + 2], block),
-                divide<Fast>(values[i + 3], block),
-            };
+            const float2 a = divide<Fast>({values[i], values[i + 1]}, block);
+            const float2 b = divide<Fast>({values[i + 2], values[i + 3]}, block);
+            const float4 quotients = {a.x, a.y, b.x, b.y};
             packed |= Counter(nearest(quotients)) << (4 * i);
         }
     }
@@ -386,6 +408,9 @@ __device__ __forceinline__ void pack_pair(
     const unsigned short* input, const float* scale, const float* transformed_scale, const Counter* state,
     Byte* elements, Byte* block_scales, Byte* transposed_elements, Byte* transposed_scales, unsigned n
 ) {
+    // In a tiled launch, the column pass reads the values that the row pass keeps here instead of loading them again.
+    // Compact launches have not been measured with this tile, so their column pass still reads the input directly.
+    __shared__ __align__(16) unsigned short tile[16][128];
     const unsigned thread = threadIdx.x;
 
     // Idle lanes also enter pack_rows and read the words before the warp votes on the division.
@@ -393,19 +418,30 @@ __device__ __forceinline__ void pack_pair(
     {
         const unsigned row = blockIdx.y * 16 + 2 * (thread / 16);
         const unsigned column = blockIdx.x * 128 + thread % 16 * 8;
-        const bool valid = column < n;
+        const bool valid = Tiled || column < n;
         const Counter index = Counter(row) * n + column;
         const Divisor global = {*scale, __frcp_rn(*scale)};
         unsigned raw[2][4] = {};
         Range range;
         if (valid) {
+            // Reduce two BF16 magnitudes at a time. As in Range::add, subtracting one wraps each
+            // zero to the largest unsigned value so neither half counts toward the minimum.
+            unsigned low = 0xffffffffu, high = 0;
             #pragma unroll
             for (unsigned r = 0; r < 2; ++r) {
                 const uint4 loaded = *reinterpret_cast<const uint4*>(input + index + Counter(r) * n);
+                if constexpr (Tiled) memcpy(&tile[row % 16 + r][column % 128], &loaded, sizeof(loaded));
                 raw[r][0] = loaded.x, raw[r][1] = loaded.y, raw[r][2] = loaded.z, raw[r][3] = loaded.w;
                 #pragma unroll
-                for (unsigned i = 0; i < 8; ++i) range.add((raw[r][i / 2] >> (16 * (i % 2))) & 0x7fffu);
+                for (unsigned i = 0; i < 4; i += 2) {
+                    const unsigned a = raw[r][i] & 0x7fff7fff;
+                    const unsigned b = raw[r][i + 1] & 0x7fff7fff;
+                    high = __vimax3_u16x2(high, a, b);
+                    low = __vimin3_u16x2(low, __vsub2(a, 0x10001), __vsub2(b, 0x10001));
+                }
             }
+            range.low = min(low & 0xffff, low >> 16);
+            range.high = max(high & 0xffff, high >> 16);
             if constexpr (Stochastic) threefry(state[0], state[1] + Counter(row / 2) * n + column, 1, words);
         }
 
@@ -427,14 +463,18 @@ __device__ __forceinline__ void pack_pair(
         }
     }
 
+    if constexpr (Tiled) __syncthreads();
     const unsigned column = blockIdx.x * 128 + thread;
-    if (column >= n) return;
+    if (!Tiled && column >= n) return;
     const Counter index = Counter(blockIdx.y) * 16 * n + column;
     const Divisor global = {*transformed_scale, __frcp_rn(*transformed_scale)};
     float values[16];
     Range range;
     #pragma unroll
-    for (unsigned i = 0; i < 16; ++i) values[i] = __uint_as_float(unsigned(input[index + Counter(i) * n]) << 16);
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned bits = Tiled ? tile[i][thread] : input[index + Counter(i) * n];
+        values[i] = __uint_as_float(bits << 16);
+    }
     hadamard(values);
     #pragma unroll
     for (unsigned i = 0; i < 16; ++i) range.add(__float_as_uint(values[i]) & 0x7fffffffu);
@@ -448,9 +488,9 @@ __device__ __forceinline__ void pack_pair(
     Byte stored;
     Counter packed;
     if (range.irregular(global.value, 23)) {
-        pack_column<Stochastic, false>(values, global, words, stored, packed);
+        pack_column<Stochastic, false>(values, range, global, words, stored, packed);
     } else {
-        pack_column<Stochastic, true>(values, global, words, stored, packed);
+        pack_column<Stochastic, true>(values, range, global, words, stored, packed);
     }
     transposed_scales[scale_offset<Tiled>(column, blockIdx.y, gridDim.y)] = stored;
     reinterpret_cast<Counter*>(transposed_elements)[Counter(column) * gridDim.y + blockIdx.y] = packed;
@@ -486,12 +526,15 @@ __device__ __forceinline__ void pack_pair_native(
     const unsigned short* input, const float* scale, const float* transformed_scale, const Counter* state,
     Byte* elements, Byte* block_scales, Byte* transposed_elements, Byte* transposed_scales, unsigned n
 ) {
+    // In a tiled launch, the column pass reads the values that the row pass keeps here instead of loading them again.
+    // Compact launches have not been measured with this tile, so their column pass still reads the input directly.
+    __shared__ __align__(16) unsigned short tile[16][128];
     const unsigned thread = threadIdx.x;
     uint2 words[2];
     {
         const unsigned row = blockIdx.y * 16 + 2 * (thread / 16);
         const unsigned column = blockIdx.x * 128 + thread % 16 * 8;
-        const bool valid = column < n;
+        const bool valid = Tiled || column < n;
         const Counter index = Counter(row) * n + column;
         const float global = *scale;
         float x[2][8] = {}, maxima[2] = {};
@@ -499,6 +542,7 @@ __device__ __forceinline__ void pack_pair_native(
             #pragma unroll
             for (unsigned r = 0; r < 2; ++r) {
                 const uint4 loaded = *reinterpret_cast<const uint4*>(input + index + Counter(r) * n);
+                if constexpr (Tiled) memcpy(&tile[row % 16 + r][column % 128], &loaded, sizeof(loaded));
                 const unsigned raw[4] = {loaded.x, loaded.y, loaded.z, loaded.w};
                 #pragma unroll
                 for (unsigned i = 0; i < 8; ++i) {
@@ -528,13 +572,17 @@ __device__ __forceinline__ void pack_pair_native(
         }
     }
 
+    if constexpr (Tiled) __syncthreads();
     const unsigned column = blockIdx.x * 128 + thread;
-    if (column >= n) return;
+    if (!Tiled && column >= n) return;
     const Counter index = Counter(blockIdx.y) * 16 * n + column;
     const float global = *transformed_scale;
     float values[16], maximum = 0.0f;
     #pragma unroll
-    for (unsigned i = 0; i < 16; ++i) values[i] = __uint_as_float(unsigned(input[index + Counter(i) * n]) << 16);
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned bits = Tiled ? tile[i][thread] : input[index + Counter(i) * n];
+        values[i] = __uint_as_float(bits << 16);
+    }
     hadamard(values);
     #pragma unroll
     for (unsigned i = 0; i < 16; ++i) maximum = fmaxf(maximum, fabsf(values[i]));

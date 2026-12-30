@@ -15,8 +15,8 @@ use ryft::kernels::{
 };
 use ryft::mosaic::kernels::gpu::GpuOperation::Tmem;
 use ryft::mosaic::kernels::gpu::{
-    Compiler, GpuOperation, Mma, Options, Target, TmemOperation, tmem_matmul, tmem_matmul_sum, tmem_scaled_matmul,
-    with_tmem_accumulator,
+    Compiler, GpuOperation, Launch, Mma, Options, Target, TmemOperation, tmem_matmul, tmem_matmul_sum,
+    tmem_scaled_matmul, with_tmem_accumulator,
 };
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 use ryft::xla::{KernelCompilerBinding, KernelExtension as XlaKernelExtension};
@@ -263,7 +263,7 @@ fn sample<T: ArrayElement>(shape: [usize; 2], counts: &[i32], seed: usize, conve
 /// Keep the compilation, reload, upload and synchronization paths identical. Only the native program stages a kernel
 /// call. The control stages ordinary array operations for XLA to optimize.
 fn measure(runner: &DeviceRunner, reverse: bool) {
-    let target = runner.mosaic_target().with_threads_per_block(128).unwrap();
+    let target = runner.mosaic_target();
     let left = ArrayType::new_static(DataType::BF16, [ROWS, CONTRACTION]);
     let right = ArrayType::new_static(DataType::BF16, [CONTRACTION, COLUMNS]);
     let single = product::definition(&left, &right).unwrap();
@@ -274,10 +274,16 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
     let shared = serial.with_buffering_depth(NonZeroUsize::new(2).unwrap());
     let specialized = shared.with_producer_warps(NonZeroUsize::new(3).unwrap());
 
-    let options = Options::default();
+    let options = Options::default().with_launch(Launch::new(128).unwrap());
     let report = Compiler.report(&pipeline.verify().unwrap(), &target, &options, &specialized);
     report.require_applied("producer_warps").unwrap();
     report.require_applied("buffering_depth").unwrap();
+
+    // By default, both forms of the sum run as one joint pair. A request for a buffering depth keeps the copies.
+    assert_eq!(joint_products(&pair, &target, &options, &serial), 1);
+    assert_eq!(joint_products(&pipeline, &target, &options, &serial), 1);
+    assert_eq!(joint_products(&pipeline, &target, &options, &shared), 0);
+    assert_eq!(joint_products(&pipeline, &target, &options, &specialized), 0);
 
     for (products, mut variants) in [
         (1, vec![("tmem", &single, serial), ("xla", &single, serial)]),
@@ -285,6 +291,7 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
             2,
             vec![
                 ("tmem", &pair, serial),
+                ("default", &pipeline, serial),
                 ("shared", &pipeline, shared),
                 ("specialized", &pipeline, specialized),
                 ("xla", &pair, serial),
@@ -340,6 +347,21 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
     }
 }
 
+/// Returns the number of products that the compiler issues together with the next one.
+fn joint_products(
+    definition: &KernelDefinition<GpuOperation>,
+    target: &Target,
+    options: &Options,
+    schedule: &KernelSchedule,
+) -> usize {
+    let report = Compiler.report(&definition.verify().unwrap(), target, options, schedule);
+    let joint = KernelSetting::Emulated {
+        requested: "mosaic_gpu.tmem.mma".to_owned(),
+        effective: "joint with the next product".to_owned(),
+    };
+    report.settings().values().filter(|setting| **setting == joint).count()
+}
+
 /// Compile and reload a native matrix kernel before checking it on the device.
 fn compile_product(
     runner: &DeviceRunner,
@@ -368,19 +390,23 @@ fn compile_product(
 
 /// Exercise both half-precision encodings under the same bounded storage and warp schedules.
 fn check_series<T: ArrayElement>(runner: &DeviceRunner, convert: fn(f32) -> T) {
-    let target = runner.mosaic_target().with_threads_per_block(128).unwrap();
+    let target = runner.mosaic_target();
+    let options = Options::default().with_launch(Launch::new(128).unwrap());
     let rows = 2 * ROWS;
     let columns = 3 * COLUMNS;
     let left = ArrayType::new_static(T::data_type(), [rows, CONTRACTION]);
     let right = ArrayType::new_static(T::data_type(), [CONTRACTION, columns]);
     let definition = series::definition::<T>(&left, &right, &left, &right).unwrap();
 
-    for warps in 1..=3 {
-        let schedule = KernelSchedule::new()
-            .with_producer_warps(NonZeroUsize::new(warps).unwrap())
-            .with_buffering_depth(NonZeroUsize::new(2).unwrap())
-            .with_maximum_scratch_bytes(16 * 1024);
-        let (_, program) = compile_product(runner, "series", &definition, target.clone(), Options::default(), schedule);
+    // By default, the seven products run in three pairs and a single one. The other schedules request copies.
+    let joint = KernelSchedule::new().with_maximum_scratch_bytes(16 * 1024);
+    let buffered = joint.with_buffering_depth(NonZeroUsize::new(2).unwrap());
+    let mut schedules = vec![(joint, 3), (buffered, 0)];
+    schedules.extend((1..=3).map(|warps| (buffered.with_producer_warps(NonZeroUsize::new(warps).unwrap()), 0)));
+
+    for (schedule, joint) in schedules {
+        assert_eq!(joint_products(&definition, &target, &options, &schedule), joint);
+        let (_, program) = compile_product(runner, "series", &definition, target.clone(), options.clone(), schedule);
 
         for seed in [0, 1, 0] {
             let sample = sample([rows, columns], &[4, 3], seed, convert);
@@ -409,9 +435,9 @@ where
     C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
 {
     let context = inputs[0].context();
-    let token = context.bind(Extension(Tmem(operation)), vec![], inputs)?;
-    context.bind(Extension(Tmem(TmemOperation::Commit)), vec![], &token)?;
-    context.bind(Extension(Tmem(TmemOperation::Wait)), vec![], &token)?;
+    let token = context.bind(Extension(Tmem(operation.into())), vec![], inputs)?;
+    context.bind(Extension(Tmem(TmemOperation::Commit.into())), vec![], &token)?;
+    context.bind(Extension(Tmem(TmemOperation::Wait.into())), vec![], &token)?;
     Ok(())
 }
 
@@ -428,28 +454,29 @@ fn continued_product(sample: &Sample, transfer: Option<TmemOperation>) -> Kernel
         let allocation = TmemOperation::Allocate { rows: ROWS as u16, columns: COLUMNS as u16, data_type };
 
         let mut left = left.read()?;
-        let mut product = TmemOperation::Mma { accumulate: true, left_in_tmem: false };
+        let mut product = TmemOperation::Mma { accumulate: true.into(), left_in_tmem: false };
         if let Some(transfer) = transfer {
-            let input = context.bind(Extension(Tmem(input)), vec![], &[])?.remove(0);
+            let input = context.bind(Extension(Tmem(input.into())), vec![], &[])?.remove(0);
             let inputs = [left, input.clone()];
             if transfer == TmemOperation::Copy {
                 issue_and_wait(transfer, &inputs)?;
             } else {
-                context.bind(Extension(Tmem(transfer)), vec![], &inputs)?;
+                context.bind(Extension(Tmem(transfer.into())), vec![], &inputs)?;
             }
             left = input;
-            product = TmemOperation::Mma { accumulate: true, left_in_tmem: true };
+            product = TmemOperation::Mma { accumulate: true.into(), left_in_tmem: true };
         }
 
-        let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
-        context.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[initial.read()?, accumulator.clone()])?;
+        let accumulator = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?.remove(0);
+        context.bind(Extension(Tmem(TmemOperation::Store.into())), vec![], &[initial.read()?, accumulator.clone()])?;
         issue_and_wait(product, &[left.clone(), right.read()?, accumulator.clone()])?;
 
-        let result = context.bind(Extension(Tmem(TmemOperation::Load)), vec![], std::slice::from_ref(&accumulator))?;
+        let result =
+            context.bind(Extension(Tmem(TmemOperation::Load.into())), vec![], std::slice::from_ref(&accumulator))?;
         output.write(&result[0])?;
-        context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &[accumulator])?;
+        context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], &[accumulator])?;
         if transfer.is_some() {
-            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &[left])?;
+            context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], &[left])?;
         }
 
         Ok(())
@@ -494,11 +521,11 @@ fn loop_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
             TmemOperation::AllocateInput { rows: ROWS as u16, columns: COLUMNS as u16, data_type: DataType::BF16 };
         let allocation =
             TmemOperation::Allocate { rows: ROWS as u16, columns: COLUMNS as u16, data_type: DataType::F32 };
-        let operand = context.bind(Extension(Tmem(input)), vec![], &[])?.remove(0);
-        let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
+        let operand = context.bind(Extension(Tmem(input.into())), vec![], &[])?.remove(0);
+        let accumulator = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?.remove(0);
 
-        context.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[left.read()?, operand.clone()])?;
-        context.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[initial.read()?, accumulator.clone()])?;
+        context.bind(Extension(Tmem(TmemOperation::Store.into())), vec![], &[left.read()?, operand.clone()])?;
+        context.bind(Extension(Tmem(TmemOperation::Store.into())), vec![], &[initial.read()?, accumulator.clone()])?;
 
         let state = vec![context.scalar::<i64>(0)?, limit.read()?, accumulator, operand, first.clone(), second.clone()];
         let results = context.while_loop(
@@ -510,13 +537,17 @@ fn loop_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
                 let [index, _, accumulator, left, first, second] = state.as_slice() else { unreachable!() };
                 let indices = [index.clone(), body.scalar::<i64>(0)?];
                 let first = body.tile_load(first, [COLUMNS, COLUMNS], &indices, None::<bf16>)?;
-                let product = TmemOperation::Mma { accumulate: true, left_in_tmem: true };
+                let product = TmemOperation::Mma { accumulate: true.into(), left_in_tmem: true };
                 issue_and_wait(product, &[left.clone(), first, accumulator.clone()])?;
 
                 let sum = body
-                    .bind(Extension(Tmem(TmemOperation::Load)), vec![], std::slice::from_ref(accumulator))?
+                    .bind(Extension(Tmem(TmemOperation::Load.into())), vec![], std::slice::from_ref(accumulator))?
                     .remove(0);
-                body.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[sum.add(&sum)?, accumulator.clone()])?;
+                body.bind(
+                    Extension(Tmem(TmemOperation::Store.into())),
+                    vec![],
+                    &[sum.add(&sum)?, accumulator.clone()],
+                )?;
 
                 let second = body.tile_load(second, [COLUMNS, COLUMNS], &indices, None::<bf16>)?;
                 issue_and_wait(product, &[left.clone(), second, accumulator.clone()])?;
@@ -526,10 +557,10 @@ fn loop_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
             },
         )?;
 
-        let result = context.bind(Extension(Tmem(TmemOperation::Load)), vec![], &results[2..3])?;
+        let result = context.bind(Extension(Tmem(TmemOperation::Load.into())), vec![], &results[2..3])?;
         output.write(&result[0])?;
         for allocation in &results[2..4] {
-            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], std::slice::from_ref(allocation))?;
+            context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], std::slice::from_ref(allocation))?;
         }
         Ok(())
     })
@@ -696,13 +727,10 @@ fn xla_scaled_product(runner: &DeviceRunner, sample: &Sample) -> (Program, Progr
 }
 
 /// Give both implementations the same block size and shared memory budget.
-fn scaled_target(runner: &DeviceRunner) -> Target {
-    runner
-        .mosaic_target()
-        .with_threads_per_block(128)
-        .unwrap()
-        .with_maximum_shared_memory_bytes(227 * 1024)
-        .unwrap()
+fn scaled_configuration(runner: &DeviceRunner) -> (Target, Options) {
+    let target = runner.mosaic_target_with_opt_in_memory();
+    let options = Options::default().with_launch(Launch::new(128).unwrap());
+    (target, options)
 }
 
 /// Let Mosaic place the scales, input tiles and accumulator.
@@ -727,27 +755,27 @@ fn explicit_scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
 
         // Tensor memory allocations must be issued in nonincreasing column order.
         let allocation = TmemOperation::Allocate { rows, columns, data_type: DataType::F32 };
-        let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
+        let accumulator = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?.remove(0);
         for (index, rows) in [(2, rows), (3, columns)] {
             let source = references[index].read()?;
             let allocation = TmemOperation::AllocateScales { rows, blocks, data_type };
-            let scales = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
+            let scales = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?.remove(0);
             issue_and_wait(TmemOperation::CopyScales, &[source, scales.clone()])?;
             operands.push(scales);
         }
 
         operands.push(accumulator);
         let product = if data_type == DataType::F8E4M3FN {
-            TmemOperation::MmaNvfp4 { accumulate: false, left_in_tmem: false }
+            TmemOperation::MmaNvfp4 { accumulate: false.into(), left_in_tmem: false }
         } else {
-            TmemOperation::MmaBlockScaled { accumulate: false, left_in_tmem: false }
+            TmemOperation::MmaBlockScaled { accumulate: false.into(), left_in_tmem: false }
         };
         issue_and_wait(product, &operands)?;
 
-        let result = context.bind(Extension(Tmem(TmemOperation::Load)), vec![], &operands[4..])?.remove(0);
+        let result = context.bind(Extension(Tmem(TmemOperation::Load.into())), vec![], &operands[4..])?.remove(0);
         references[4].write(&result)?;
         for allocation in &operands[2..] {
-            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], std::slice::from_ref(allocation))?;
+            context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], std::slice::from_ref(allocation))?;
         }
         Ok(())
     })
@@ -847,17 +875,17 @@ fn scaled_sample(
 
 /// Compare explicit tensor memory operations, automatic placement and XLA on the same prepacked products.
 fn measure_scaled_product<T: ArrayElement, S: ArrayElement>(runner: &DeviceRunner, format: &str) {
-    let target = scaled_target(runner);
+    let (target, options) = scaled_configuration(runner);
     let schedule = KernelSchedule::default();
-    let options = Options::default().with_mma(Mma::Tmem);
     let shape = [ROWS, 128, 128];
     let samples = [ScaledInputs::PositiveScales, ScaledInputs::Unit]
         .map(|inputs| scaled_sample(S::data_type(), shape, None, inputs));
     let explicit = explicit_scaled_product(&samples[0]);
     let (explicit, reloaded_explicit) =
-        compile_product(runner, "explicit", &explicit, target.clone(), Options::default(), schedule);
+        compile_product(runner, "explicit", &explicit, target.clone(), options.clone(), schedule);
 
     let native = native_scaled_product::<T, S>(&samples[0]);
+    let options = options.with_mma(Mma::Tmem);
     let report = Compiler.report(&native.verify().unwrap(), &target, &options, &schedule);
     report.require_applied("mma").unwrap();
     let (native, reloaded_native) = compile_product(runner, "native", &native, target, options, schedule);
@@ -897,20 +925,20 @@ fn measure_scaled_product<T: ArrayElement, S: ArrayElement>(runner: &DeviceRunne
 /// The complete output occupies 512 tensor memory columns before reserving any scales. Check each half against the same
 /// columns of the reference using an independently allocated explicit product.
 fn check_scaled_split<T: ArrayElement, S: ArrayElement>(runner: &DeviceRunner) {
-    let target = scaled_target(runner);
+    let (target, options) = scaled_configuration(runner);
     let schedule = KernelSchedule::default();
     let sample = scaled_sample(S::data_type(), [ROWS, 64, 512], None, ScaledInputs::Mixed);
     let [left, right, left_scales, right_scales] = sample.inputs() else { unreachable!() };
     let definition = native_scaled_product::<T, S>(&sample);
-    let options = Options::default().with_mma(Mma::Tmem);
-    let report = Compiler.report(&definition.verify().unwrap(), &target, &options, &schedule);
+    let native = options.clone().with_mma(Mma::Tmem);
+    let report = Compiler.report(&definition.verify().unwrap(), &target, &native, &schedule);
     let packed = T::data_type() == DataType::U8;
     let kind = if packed { "mxf4nvf4" } else { "mxf8f6f4" };
     let split =
         KernelSetting::Applied(format!("tcgen05.mma.kind::{kind}, left in shared memory, 2 × 256 output channels"));
     assert!(report.settings().values().any(|setting| setting == &split), "{report:?}");
 
-    let (original, restored) = compile_product(runner, "split", &definition, target.clone(), options, schedule);
+    let (original, restored) = compile_product(runner, "split", &definition, target.clone(), native, schedule);
     for program in [original, restored] {
         check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
     }
@@ -923,7 +951,7 @@ fn check_scaled_split<T: ArrayElement, S: ArrayElement>(runner: &DeviceRunner) {
         Sample::new(vec![left.clone(), right, left_scales.clone(), scales], vec![output])
     });
     let definition = explicit_scaled_product(&halves[0]);
-    let (original, restored) = compile_product(runner, "half", &definition, target, Options::default(), schedule);
+    let (original, restored) = compile_product(runner, "half", &definition, target, options, schedule);
     for program in [original, restored] {
         for half in &halves {
             check_product(&program, &program.upload_inputs(half.inputs()), half);
@@ -933,8 +961,8 @@ fn check_scaled_split<T: ArrayElement, S: ArrayElement>(runner: &DeviceRunner) {
 
 /// Reuse the same programs at zero, one, the full bound and a limit above it.
 fn measure_scaled_loop<T: ArrayElement, S: ArrayElement>(runner: &DeviceRunner, format: &str) {
-    let target = scaled_target(runner);
-    let options = Options::default().with_mma(Mma::Tmem);
+    let (target, options) = scaled_configuration(runner);
+    let options = options.with_mma(Mma::Tmem);
     let shape = [ROWS, 128, COLUMNS];
     let samples = [7, 1].map(|limit| scaled_sample(S::data_type(), shape, Some(limit), ScaledInputs::Mixed));
     let checks = [0, 8].map(|limit| scaled_sample(S::data_type(), shape, Some(limit), ScaledInputs::Mixed));
@@ -1019,7 +1047,7 @@ fn test_dynamic_shared_memory_on_cuda() {
 fn test_tensor_memory_accumulation_type_on_cuda() {
     let mut launched = false;
     run(Backend::Mosaic, |runner| {
-        let target = runner.mosaic_target().with_threads_per_block(128).unwrap();
+        let target = runner.mosaic_target();
 
         // Sums can cross either limit of `I32`. All partial sums of the floating-point products are exact in `F16`.
         let mut cases = vec![
@@ -1040,7 +1068,7 @@ fn test_tensor_memory_accumulation_type_on_cuda() {
         for (sample, transfer) in cases {
             let definition = continued_product(&sample, transfer);
             assert_eq!(definition.interpret(sample.inputs().to_vec(), 1).unwrap(), sample.expected());
-            let options = Options::default();
+            let options = Options::default().with_launch(Launch::new(128).unwrap());
             let (_, program) =
                 compile_product(runner, "continued", &definition, target.clone(), options, KernelSchedule::default());
             check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
@@ -1055,19 +1083,15 @@ fn test_tensor_memory_accumulation_type_on_cuda() {
 fn test_tensor_memory_loop_on_cuda() {
     let mut launched = false;
     run(Backend::Mosaic, |runner| {
-        let target = runner
-            .mosaic_target()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(64 * 1024)
-            .unwrap();
+        let target = runner.mosaic_target().with_maximum_shared_memory_bytes(64 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         let samples = [-1, 0, 1, 3, 7, 8].map(loop_sample);
         let definition = loop_product(&samples[0]);
         let kernel = definition.verify().unwrap();
         for stages in [1, 3] {
             let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
             if stages > 1 {
-                let report = Compiler.report(&kernel, &target, &Options::default(), &schedule);
+                let report = Compiler.report(&kernel, &target, &options, &schedule);
                 report.require_applied("pipeline_stages").unwrap();
                 let copies = report
                     .settings()
@@ -1077,8 +1101,7 @@ fn test_tensor_memory_loop_on_cuda() {
                 assert_eq!(copies, 2, "{report:?}");
             }
 
-            let (_, program) =
-                compile_product(runner, "loop", &definition, target.clone(), Options::default(), schedule);
+            let (_, program) = compile_product(runner, "loop", &definition, target.clone(), options.clone(), schedule);
             for sample in &samples {
                 check_product(&program, &program.upload_inputs(sample.inputs()), sample);
             }
@@ -1093,7 +1116,7 @@ fn test_tensor_memory_loop_on_cuda() {
 fn test_tensor_memory_attention_on_cuda() {
     let mut launched = false;
     run(Backend::Mosaic, |runner| {
-        let target = runner.mosaic_target().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let target = runner.mosaic_target_with_opt_in_memory();
         let options = Options::default().with_mma(Mma::Tmem);
 
         // Start with the value gradient Pᵀ × dO. Keep Pᵀ fixed while the output gradient changes on each iteration.
@@ -1110,7 +1133,7 @@ fn test_tensor_memory_attention_on_cuda() {
 
             let mut programs = Vec::new();
             for &(threads, stages) in variants {
-                let target = target.clone().with_threads_per_block(threads).unwrap();
+                let options = options.clone().with_launch(Launch::new(threads).unwrap());
                 let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
                 let report = Compiler.report(&kernel, &target, &options, &schedule);
                 report.require_applied("mma").unwrap();
@@ -1126,7 +1149,7 @@ fn test_tensor_memory_attention_on_cuda() {
                     assert!(report.settings().values().any(|setting| setting == &split), "{report:?}");
                 }
 
-                let (_, program) = compile_product(runner, name, &definition, target, options.clone(), schedule);
+                let (_, program) = compile_product(runner, name, &definition, target.clone(), options, schedule);
                 for limit in [0, 3, 8, 0] {
                     let sample = attention_sample(shape, Some(limit));
                     check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
@@ -1145,7 +1168,7 @@ fn test_tensor_memory_attention_on_cuda() {
         let sample = attention_sample([64, 512], None);
         let [left, right] = sample.inputs() else { unreachable!() };
         let definition = split_product::definition(&left.r#type(), &right.r#type()).unwrap();
-        let target = target.with_threads_per_block(192).unwrap();
+        let options = options.with_launch(Launch::new(192).unwrap());
         let schedule = KernelSchedule::default();
         let report = Compiler.report(&definition.verify().unwrap(), &target, &options, &schedule);
         let split = KernelSetting::Applied("tcgen05, left in tensor memory, 2 × 256 output channels".into());
@@ -1163,13 +1186,8 @@ fn test_tensor_memory_attention_on_cuda() {
 fn test_tensor_memory_projection_on_cuda() {
     let mut launched = false;
     run(Backend::Mosaic, |runner| {
-        let target = runner
-            .mosaic_target()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = runner.mosaic_target_with_opt_in_memory();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let left = ArrayType::new_static(DataType::BF16, [ROWS, COLUMNS]);
         let limit = ArrayType::scalar(DataType::U32);
 
@@ -1207,14 +1225,16 @@ fn test_tensor_memory_projection_on_cuda() {
 fn test_tensor_memory_block_scaled_on_cuda() {
     let mut launched = false;
     run(Backend::Mosaic, |runner| {
-        let target = runner.mosaic_target().with_threads_per_block(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let target = runner.mosaic_target();
+        let launch = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let options = Options::default().with_launch(launch);
         let schedule = KernelSchedule::default();
         for (name, scale_type, contraction) in [("MXFP8", DataType::F8E8M0FNU, 64), ("NVFP4", DataType::F8E4M3FN, 128)]
         {
             let samples = [ScaledInputs::Unit, ScaledInputs::Mixed]
                 .map(|inputs| scaled_sample(scale_type, [2 * ROWS, contraction, COLUMNS], None, inputs));
             let definition = explicit_scaled_product(&samples[0]);
-            let (_, program) = compile_product(runner, name, &definition, target.clone(), Options::default(), schedule);
+            let (_, program) = compile_product(runner, name, &definition, target.clone(), options.clone(), schedule);
 
             for sample in samples {
                 check_product(&program, &program.upload_inputs(sample.inputs()), &sample);

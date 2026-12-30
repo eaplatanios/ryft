@@ -3,7 +3,7 @@
 
 use pretty_assertions::assert_eq;
 
-use ryft::kernels::{KernelCallContext, KernelContract, KernelNumerics, KernelSchedule};
+use ryft::kernels::{KernelCallContext, KernelContract, KernelNumerics};
 use ryft::xla::Array as DeviceArray;
 use ryft::{ArrayIrType, ArrayType, BroadcastLike, Mul, Tolerance, Typed, ValueProjection, bf16};
 
@@ -224,7 +224,7 @@ pub(super) fn trace() -> Vec<Frame> {
 /// inputs so replacing a policy does not require recompilation.
 pub(super) fn compile(runner: &DeviceRunner, sample: &Sample) -> Program {
     let (append, decode) = cache::definitions();
-    let binding = runner.binding_for(&[&append, &decode], KernelSchedule::default()).unwrap();
+    let binding = runner.page_binding(&[&append, &decode]).unwrap();
     let types = sample.inputs().iter().map(|array| ArrayIrType::from(array.r#type().into_owned())).collect();
     runner
         .compile_inputs("traffic_kernels", types, binding, |mut inputs| {

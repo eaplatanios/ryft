@@ -1,4 +1,4 @@
-//! Orders the actions of the elected matrix issuer in a two-block collective.
+//! Orders the actions of the elected matrix issuer in a split-product schedule.
 //!
 //! Build a [matrix order](MatrixOrder) from the [products](WorkRegion::products) of one loop body.
 //! A [wait](MatrixIssuer::wait) observes a [completion](Completion) from this iteration or the
@@ -11,9 +11,9 @@ use std::sync::Arc;
 use ryft_core::InstructionId;
 
 use crate::kernels::gpu::Error;
-use crate::kernels::gpu::scheduling::collectives::{self, CopyWait, Issue};
 use crate::kernels::gpu::scheduling::explicit::{RowPublication, Schedule};
 use crate::kernels::gpu::scheduling::placement::Completion;
+use crate::kernels::gpu::scheduling::split_products::{self, CopyWait, Issue};
 use crate::kernels::gpu::scheduling::work::{WorkLoop, WorkProduct, WorkRegion};
 
 /// Bounds the size of the issuer's program independently of the number of loop iterations.
@@ -60,31 +60,39 @@ impl MatrixOrder {
         Ok(Self { source: *step.work().source_hash(), instruction: step.instruction(), steps: issuer.steps.into() })
     }
 
-    /// Issues two groups of products with the library's collective order. The reduction is the unique
+    /// Issues two groups of products with the library's split-product order. The reduction is the unique
     /// `reduce_sum` in `step`. Supply the update that shares its left-hand side input with the reduction first.
     /// For `BF16`, put each projection in the same position as the update that reuses its changing tile. For
     /// `F8E4M3FN`, put the encoded projection first if there is one and otherwise keep program order.
     ///
     /// [`Self::new`] lets an author control the waits and the position of each issue instead. Both paths require
-    /// the same operations and use the same verification at admission. The order follows the publication selected by
-    /// `schedule`. Attach it to the same schedule with [`Schedule::with_matrix_order`].
+    /// the same operations and use the same verification at admission. The issue order depends on when the row
+    /// warps publish their results and when the copy warps load the next inputs. Attach any custom copy order
+    /// with [`Schedule::with_split_product_order`] before calling this function. Attach the result to the same
+    /// schedule with [`Schedule::with_matrix_order`].
+    ///
+    /// With 256 rows the library advances the first projection and waits for both blocks to release the preceding
+    /// reduction before issuing the second. To start the second projection independently, use [`Self::new`] to
+    /// issue it first, wait for the previous [`Completion::Released`] and then issue the first projection in
+    /// the current iteration. The reduction then shares tensor memory with the first projection.
     ///
     /// # Errors
     ///
-    /// Rejects a schedule that is not a collective of `step`, a missing or ambiguous reduction, an unsupported output
-    /// shape or products that do not partition the work of this loop. Admission checks the proposed grouping against
-    /// the actual inputs and layouts.
+    /// Rejects a schedule that is not a split-product schedule of `step`, a missing or ambiguous reduction, an
+    /// unsupported output shape or products that do not partition the work of this loop. Admission checks the proposed
+    /// grouping against the actual inputs and layouts.
     pub fn from_products(
         schedule: &Schedule,
         step: &WorkLoop<'_>,
         projections: [&WorkProduct<'_>; 2],
         updates: [&WorkProduct<'_>; 2],
     ) -> Result<Self, Error> {
-        let publication = schedule.publication(step)?;
+        let choices = schedule.split_product_settings(step)?;
+        let early = choices.publication() == RowPublication::Early;
         let reduction = step.body().only_reduction()?.product()?;
-        let (channels, panels) = collectives::dimensions(step, projections, &reduction)?;
+        let (channels, panels, wide) = split_products::dimensions(step, projections, &reduction)?;
         Self::new(step, |issuer| {
-            for issue in collectives::issues(channels, panels, publication == RowPublication::Early) {
+            for issue in split_products::issues(channels, panels, early, wide, choices.order()) {
                 match issue {
                     Issue::Wait(CopyWait::Current(signal)) => issuer.wait(signal)?,
                     Issue::Wait(CopyWait::Previous(signal)) => issuer.wait_previous(signal)?,
@@ -161,13 +169,13 @@ impl MatrixIssuer<'_> {
         self.issue(product, panel, false)
     }
 
-    /// Issues the next iteration's first projection here. The compiler issues its first instance before a non-empty
+    /// Issues a projection of the next iteration here. The compiler issues its first instance before a non-empty
     /// loop and skips the advance in the last iteration.
     ///
     /// # Errors
     ///
-    /// Checks the same conditions as [`Self::product`] for panel zero. Admission checks that `product` is the first
-    /// projection and that issuing it early preserves its dependencies.
+    /// Checks the same conditions as [`Self::product`] for panel zero. Admission checks that the projection
+    /// fits in one panel and that issuing it early preserves its dependencies.
     pub fn advance(&mut self, product: &WorkProduct<'_>) -> Result<(), Error> {
         self.issue(product, 0, true)
     }
@@ -245,7 +253,7 @@ pub(crate) enum MatrixStep {
         /// Panel of the contraction, which is zero or one. A product with a single panel uses zero.
         panel: usize,
 
-        /// Whether to issue the product for the next iteration. Only the first projection supports this.
+        /// Whether to issue the product for the next iteration. Only projections can advance.
         advance: bool,
     },
 

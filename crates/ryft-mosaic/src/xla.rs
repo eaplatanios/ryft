@@ -4,13 +4,17 @@
 //! call with dense row-major buffers. The native `mosaic_gpu_v2` handler owns compilation, resource serialization,
 //! caching and execution. [`Target`] checks the live device facts before execution.
 //!
+//! The compiled module already specifies the [launch](CompiledKernel::launch). The adapter forwards those exact
+//! bytes and their [hash](CompiledKernel::hash), even when the compiler chose the dimensions automatically.
+//! A [binding](KernelCompilerBinding) checks the target and kernel again before reusing a call.
+//!
 //! The pinned CUDA platform must support the [declared PTX ISA](Target::with_ptx_version), if any. The native
 //! compilation provider checks the actual PTX compiler and LLVM support before selecting their common PTX ISA. Native
 //! compilation and loading remain responsible for driver compatibility because PJRT does not expose those provider or
-//! driver versions here. The `10.1` target spelling is restricted to the pinned CUDA 12.9 runtime, and `11.0` requires
-//! the pinned CUDA 13.4 runtime and PTX 9.0. The target must match the exact compute capability of every selected
-//! device. Shared memory budgets above 48 KiB require each device to report sufficient capacity through PJRT's
-//! `shared_memory_per_block_optin` attribute.
+//! driver versions here. The `10.1` target spelling is restricted to the pinned CUDA 12.9 runtime. Targets `10.7`
+//! and `11.0` require the pinned CUDA 13.4 runtime with PTX 9.4 and 9.0 respectively. The target must match the exact
+//! compute capability of every selected device. Shared memory budgets above 48 KiB require each device to report
+//! sufficient capacity through PJRT's `shared_memory_per_block_optin` attribute.
 //!
 //! [`GpuOperation`] converts to and from the erased [`KernelExtension`](ryft_xla::KernelExtension) carrier.
 //! Stage kernels that use GPU extensions with [`call_kernel`](ryft_kernels::KernelCallContext::call_kernel) and compile
@@ -22,7 +26,9 @@
 //! body using [`GpuOperation`]. XLA materializes peer inputs before the local custom call and routes peer outputs
 //! afterward. Pass a received output to a second call to order the two stages. This keeps the native buffer ABI
 //! unchanged and makes remote consumers visible to XLA's buffer assignment. The native collective barrier precedes
-//! the launch, so it cannot guarantee that local storage remains live through the last remote read.
+//! the launch, so it cannot guarantee that local storage remains live through the last remote read. A kernel that
+//! accesses the buffers of other devices itself therefore needs a verified [`PeerProtocol`]. Bind it with
+//! [`MosaicGpuCustomCallAdapter::bind_peers`].
 
 use std::sync::Arc;
 
@@ -73,25 +79,33 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extensi
 
 impl MosaicGpuCustomCallAdapter {
     /// Binds a verified communication protocol to one native Mosaic GPU program per device. The kernel reads
-    /// and writes peer buffers directly. The runtime maps the buffers and rendezvous counters for each invocation.
+    /// and writes peer buffers directly. Only buffers accessed by another device need entries in the address table.
+    /// Transfers of local buffers use the addresses supplied to the kernel.
     ///
     /// Pass the returned [binding](PeerKernelBinding::binding) to the compilation options and
     /// [stage](PeerKernelBinding::stage) the call directly inside a checked manual shard map. Use the protocol's
     /// exact [device mesh](PeerProtocol::mesh). Each participant must enter the same call in the same order.
     ///
-    /// The body can read inputs and write outputs of the other device in a pair. If it accesses only its own arrays,
-    /// the protocol can connect two to eight devices. Signals, waits and transfers run before the body, at each
-    /// [exchange point](crate::kernels::gpu::ExplicitKernel::exchange) and after the body.
+    /// Two to eight devices form a ring in mesh order. A peer input reads from the preceding device and a peer
+    /// output writes to the next. Signals, waits and transfers run before the body, at each
+    /// [exchange point](crate::kernels::gpu::ExplicitKernel::exchange) and after the body. Use
+    /// [`Self::bind_multimem_peers`] to require symmetric mappings for eligible transfers. A transfer between disjoint
+    /// windows is fastest if both windows start at a multiple of 16 bytes and their length is one as well.
     ///
     /// A device can run a grid of several blocks if the kernel has no exchange points and its protocol starts with
-    /// [`PeerStep::Run`](ryft_kernels::PeerStep::Run). Each block counts its completion in device memory and exits.
-    /// Only block zero waits for the entire grid and then performs the remaining steps, so the grid does not have to
-    /// fit on the device at once.
+    /// [`PeerStep::Run`](ryft_kernels::PeerStep::Run). Each block counts its completion in device memory. The last
+    /// block to finish performs the remaining steps. No block waits for an unscheduled block, so the grid does not
+    /// have to fit on the device at once.
     ///
-    /// Every wait, including the one for the grid, traps after about four million polls of its counters, so that a
-    /// failure on one device cannot block the others indefinitely. Balance the work that precedes a signal on one
-    /// device and its wait on another. A trap fails the launch, and the process must restart before it can use CUDA
-    /// again. To communicate through XLA collectives instead, use
+    /// For a kernel with one block, the compiler can launch additional blocks that share long transfers before the
+    /// first run. The last block to finish its part runs the body. Each block reserves the registers and the shared
+    /// memory of the body. The compilation report shows the number of blocks as `peer_transfer_blocks`. Use
+    /// [`KernelSchedule::with_persistent_workers`] to limit it. A limit of one turns the sharing off.
+    ///
+    /// Every wait traps after about eight seconds of polling its counters, so that a failure on one device cannot
+    /// block the others indefinitely. Balance the work that precedes a signal on one device and its wait on another.
+    /// A trap fails the launch, and the process must restart before it can use CUDA again. To communicate through
+    /// XLA collectives instead, use
     /// [`stage_peer_protocol`](ryft_xla::KernelStagingContext::stage_peer_protocol).
     ///
     /// # Errors
@@ -105,21 +119,36 @@ impl MosaicGpuCustomCallAdapter {
         schedule: KernelSchedule,
     ) -> Result<PeerKernelBinding<GpuOperation>, KernelCallError> {
         let plan = PeerPlan::new(protocol).map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
-        let counters = u32::try_from(plan.counter_words()).map_err(|_| KernelCallError::Invalid {
-            message: "Mosaic GPU peer counter count exceeds the supported range".into(),
-        })?;
-        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
-            Compiler,
-            target,
-            options.with_peers(plan.clone()),
-            schedule,
-            PeerAdapter(plan),
-            1,
-        )?;
+        PeerAdapter(plan).bind(protocol, target, options, schedule)
+    }
 
-        // SAFETY: The compiler and adapter retain the same immutable plan. Its key includes the peer bindings and
-        // instructions, and its terminal rendezvous protects every buffer through the last remote access.
-        unsafe { PeerKernelBinding::new(protocol, binding, counters) }
+    /// Binds a [peer protocol](PeerProtocol) as in [`Self::bind_peers`], using `multimem` instructions for eligible
+    /// transfers over all devices in the mesh. XLA allocates the corresponding outputs and the private counters in
+    /// collective memory. When all other buffers are local, the runtime can reuse the whole address table. Multicast
+    /// stores accept disjoint windows of any element type if their offsets and length are multiples of 16 bytes, and
+    /// other windows of 32- or 64-bit integers and floats. Reductions accept 32- or 64-bit integers in outputs, because
+    /// the adapter leaves ordinary inputs outside collective memory. Other steps, including floating-point reductions,
+    /// retain their order and ordinary peer accesses. So do multicasts shared by several blocks, for which ordinary
+    /// stores are faster.
+    ///
+    /// This requires PTX 8.1 or later and a CUDA system with multicast memory. The pinned runtime checks the
+    /// hardware and establishes the symmetric mappings when preparing the executable. Use [`Self::bind_peers`]
+    /// to run the same protocol without requiring that support.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::bind_peers`] and rejects a target without `multimem` support or a protocol
+    /// with no eligible transfer.
+    pub fn bind_multimem_peers<const N: usize>(
+        protocol: &PeerProtocol<'_, N, GpuOperation>,
+        target: Target,
+        options: Options,
+        schedule: KernelSchedule,
+    ) -> Result<PeerKernelBinding<GpuOperation>, KernelCallError> {
+        let plan = PeerPlan::new(protocol)
+            .and_then(|plan| plan.with_multimem(&target))
+            .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
+        PeerAdapter(plan).bind(protocol, target, options, schedule)
     }
 }
 
@@ -196,14 +225,52 @@ fn checked_call<Extension: KernelExtension>(
 /// Only the verified binding can enable the handler's collective ABI.
 struct PeerAdapter(PeerPlan);
 
+impl PeerAdapter {
+    /// Installs the same checked plan in the compiler and in the adapter that supplies its addresses.
+    fn bind<const N: usize>(
+        self,
+        protocol: &PeerProtocol<'_, N, GpuOperation>,
+        target: Target,
+        options: Options,
+        schedule: KernelSchedule,
+    ) -> Result<PeerKernelBinding<GpuOperation>, KernelCallError> {
+        let counters = u32::try_from(self.0.counter_words()).map_err(|_| KernelCallError::Invalid {
+            message: "Mosaic GPU peer counter count exceeds the supported range".into(),
+        })?;
+        let mut outputs = self.0.symmetric_outputs().to_vec();
+        if !outputs.is_empty() {
+            // The private counter result follows all the ordinary outputs.
+            outputs.push(protocol.kernel().definition().operation().parameter_output_types().count());
+        }
+
+        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+            Compiler,
+            target,
+            options.with_peers(self.0.clone()),
+            schedule,
+            self,
+            1,
+        )?;
+
+        // SAFETY: The compiler and adapter retain the same immutable plan. Its key includes the peer bindings and
+        // instructions. The device barrier of the custom call precedes all kernels, so the first steps can access the
+        // buffers of other devices without a signal. The waits of the protocol or a final rendezvous protect every
+        // buffer through the last remote access.
+        unsafe { PeerKernelBinding::new(protocol, binding, counters, &outputs) }
+    }
+}
+
 impl KernelCustomCallAdapter<CompiledKernel, GpuOperation> for PeerAdapter {
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
-        Ok(format!(
-            "Mosaic GPU peer embedding 1; target {MOSAIC_GPU_FFI_TARGET}; source {MOSAIC_GPU_SERDE_VERSION}; \
+        let mut key = format!(
+            "Mosaic GPU peer embedding 2; target {MOSAIC_GPU_FFI_TARGET}; source {MOSAIC_GPU_SERDE_VERSION}; \
              resources {MOSAIC_GPU_RESOURCE_SCHEMA_VERSION}; inputs then counters then outputs then counters; \
              row-major; ordered local ranks; device barrier"
-        )
-        .into_bytes())
+        );
+        if !self.0.symmetric_outputs().is_empty() {
+            key.push_str(&format!("; symmetric outputs {:?}", self.0.symmetric_outputs()));
+        }
+        Ok(key.into_bytes())
     }
 
     fn custom_call(
@@ -217,9 +284,33 @@ impl KernelCustomCallAdapter<CompiledKernel, GpuOperation> for PeerAdapter {
             });
         }
         let ranks = (0..self.0.ranks()).map(|rank| rank.to_string()).collect::<Vec<_>>().join(",");
-        Ok(checked_call(kernel, compiled, true)?
+        let call = checked_call(kernel, compiled, true)?;
+        let buffers = compiled.buffer_types().len();
+        let inputs = buffers - call.output_types().len();
+        let peers = self.0.peer_buffers(compiled.parameter_slots(), buffers);
+
+        // ParameterMemoryMode in mosaic_gpu.proto assigns 1 to local, 2 to peer and 3 to symmetric memory.
+        // XLA inserts a zeroed counter array after the inputs and its alias after the outputs. Other ranks
+        // write these counters even when the body only reads local inputs.
+        let mut modes = vec!["2"; buffers + 2];
+        for (buffer, peer) in peers.into_iter().enumerate() {
+            if !peer {
+                modes[buffer + usize::from(buffer >= inputs)] = "1";
+            }
+        }
+
+        if !self.0.symmetric_outputs().is_empty() {
+            modes[inputs] = "3";
+            modes[buffers + 1] = "3";
+            for &output in self.0.symmetric_outputs() {
+                modes[inputs + 1 + output] = "3";
+            }
+        }
+
+        Ok(call
             .with_attribute("xla_replica_ids", ranks)
-            .with_attribute("skip_device_barrier", false))
+            .with_attribute("skip_device_barrier", false)
+            .with_attribute("parameter_memory_modes", modes.join(",")))
     }
 }
 
@@ -258,10 +349,16 @@ impl KernelTarget for Target {
             });
         }
 
-        // The `sm_110` target name requires PTX 9.0, but CUDA 12.9 only accepts PTX through 8.8.
-        if self.compute_capability() == (11, 0) && facts.platform_version() == "cuda 12090" {
+        // CUDA 12.9 only accepts PTX through 8.8, before the target names `sm_110` and `sm_107` existed.
+        let (major, minor) = self.compute_capability();
+        if let Some((ptx_major, ptx_minor)) = self.minimum_tmem_ptx()
+            && (ptx_major, ptx_minor) > maximum_ptx
+        {
             return Err(KernelCallError::Invalid {
-                message: "compute capability `11.0` requires PTX 9.0 and the pinned CUDA 13.4 runtime".to_owned(),
+                message: format!(
+                    "compute capability `{major}.{minor}` requires PTX {ptx_major}.{ptx_minor} and the pinned CUDA \
+                     13.4 runtime",
+                ),
             });
         }
 
@@ -272,7 +369,6 @@ impl KernelTarget for Target {
             });
         }
 
-        let (major, minor) = self.compute_capability();
         let expected = PjrtValue::String(format!("{major}.{minor}"));
         let requested = self.maximum_shared_memory_bytes();
         for device in facts.devices() {
@@ -345,7 +441,10 @@ mod tests {
         checked_scalar_definition, copy_definition, dense_definition, projection_definition, tmem_definition,
         warp_mma_definition,
     };
-    use crate::kernels::gpu::{Compiler, Error as GpuError, ExplicitKernel, LoopSchedule, Mma, Options, TmemOperation};
+    use crate::kernels::gpu::{
+        Accumulation, Compiler, Error as GpuError, ExplicitKernel, Launch, LoopSchedule, Mma, Options, ProductSchedule,
+        TmemOperation,
+    };
 
     use super::*;
 
@@ -394,7 +493,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             String::from_utf8(key).unwrap(),
-            "Mosaic GPU embedding 1; target mosaic_gpu_v2; source 9; resources 4; inputs then optional assertion \
+            "Mosaic GPU embedding 1; target mosaic_gpu_v2; source 9; resources 6; inputs then optional assertion \
              token then outputs then optional assertion token; row-major; no collectives; no custom barrier",
         );
     }
@@ -430,11 +529,11 @@ mod tests {
 
     #[test]
     fn test_mosaic_gpu_custom_call_adapter_custom_call_loop_schedule() {
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
+        let target = Target::new(10, 0).unwrap();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let options = Options::default().with_mma(Mma::Tmem);
         let ordinary = options.clone().with_loop_schedule(LoopSchedule::Ordinary);
-        let pipeline = options.with_loop_schedule(LoopSchedule::ProductPipeline);
+        let pipeline = options.with_loop_schedule(LoopSchedule::Products(ProductSchedule::SingleBlock));
         let adapter = MosaicGpuCustomCallAdapter;
         let default =
             KernelCompilerBinding::new(Compiler, target.clone(), ordinary.clone(), schedule, adapter, 1).unwrap();
@@ -450,8 +549,9 @@ mod tests {
         assert_eq!(report.settings()["loop_schedule"], KernelSetting::Applied("ordinary".into()));
 
         let report = binding.report(&definition).unwrap();
-        assert_eq!(report.settings()["loop_schedule"], KernelSetting::Applied("product_pipeline".into()));
+        assert_eq!(report.settings()["loop_schedule"], KernelSetting::Applied("single_block".into()));
         let compiled = definition.verify().unwrap().compile(&Compiler, &target, &pipeline, &schedule).unwrap();
+        assert_eq!(compiled.launch(), Launch::new(192).unwrap());
 
         // A fresh trace of the same kernel selects the same binding. Recheck admission before reusing its module.
         let retraced = projection_definition::<1, 32, 1>(32, 32);
@@ -465,13 +565,19 @@ mod tests {
             .unwrap();
         assert_eq!(call.operation().validate_kernel_identity(&verified, Some((&configuration, &key))), Ok(()));
 
-        // Returning to the default binding must invalidate the custom call even with the same body and portable hints.
-        let configuration = Compiler.configuration_key(&target, &ordinary, &schedule).unwrap();
-        assert!(matches!(
-            call.operation().validate_kernel_identity(&verified, Some((&configuration, &key))),
-            Err(KernelCallError::Invalid { message })
-                if message == "kernel configuration digest differs from the expected binding",
-        ));
+        // Pinning the resolved launch reproduces the native module. XLA still distinguishes the requests,
+        // just as it would if the kernel returned to the default binding.
+        let pinned = pipeline.with_launch(compiled.launch());
+        let repeated = verified.compile(&Compiler, &target, &pinned, &schedule).unwrap();
+        assert_eq!(repeated.hash(), compiled.hash());
+        for options in [pinned, ordinary] {
+            let configuration = Compiler.configuration_key(&target, &options, &schedule).unwrap();
+            assert!(matches!(
+                call.operation().validate_kernel_identity(&verified, Some((&configuration, &key))),
+                Err(KernelCallError::Invalid { message })
+                    if message == "kernel configuration digest differs from the expected binding",
+            ));
+        }
     }
 
     #[test]
@@ -518,7 +624,7 @@ mod tests {
         let first = work.entry().only_loop().unwrap().body().load(0).unwrap().instruction();
         let ring = format!("copy_ring[{},{}]", first.region().index(), first.index());
         let report = binding.report(&replay).unwrap();
-        assert_eq!(report.settings()[&ring], KernelSetting::Applied("3 stages at byte 4096".into()));
+        assert_eq!(report.settings()[&ring], KernelSetting::Applied("3 stages at byte 4096 via cp.async".into()));
 
         // Stage the retained module as a custom call and check that XLA received the complete payload.
         let call = KernelCustomCall::from_output(&kernel, &configuration, &compiled, &adapter).unwrap();
@@ -643,6 +749,7 @@ mod tests {
                 ("use_custom_barrier".to_owned(), CustomCallAttribute::Boolean(false)),
                 ("xla_replica_ids".to_owned(), CustomCallAttribute::String("0,1".to_owned())),
                 ("skip_device_barrier".to_owned(), CustomCallAttribute::Boolean(false)),
+                ("parameter_memory_modes".to_owned(), CustomCallAttribute::String("1,2,2,2".to_owned())),
             ],
         );
 
@@ -667,7 +774,8 @@ mod tests {
         let output = input.clone().with_access(KernelParameterAccess::WriteOnly);
         let operation = KernelCallOperation::new(Grid::empty(), vec![input, output.clone(), output]).unwrap();
         let target = Target::new(10, 0).unwrap();
-        let (definition, choice) = ExplicitKernel::trace(operation, &target, |kernel, references, _| {
+        let launch = Launch::new(32).unwrap();
+        let (definition, choice) = ExplicitKernel::trace(operation, launch, |kernel, references, _| {
             references[1].write(&references[0].read()?)?;
             kernel.exchange(&[&references[1]], &[&references[2]])
         })
@@ -690,7 +798,23 @@ mod tests {
         let protocol = kernel.verify_protocol(&mesh, [&steps; 8]).unwrap();
         let options = Options::default().with_loop_schedule(choice);
         let schedule = KernelSchedule::default();
-        let bound = MosaicGpuCustomCallAdapter::bind_peers(&protocol, target, options, schedule).unwrap();
+        let bound =
+            MosaicGpuCustomCallAdapter::bind_peers(&protocol, target.clone(), options.clone(), schedule).unwrap();
+
+        // The source of the reduction and both occurrences of the counters use symmetric addresses.
+        // The input and the destination stay local, so the runtime needs no peer lookup.
+        let symmetric =
+            MosaicGpuCustomCallAdapter::bind_multimem_peers(&protocol, target.clone(), options.clone(), schedule)
+                .unwrap();
+        assert_ne!(bound.binding().configuration(), symmetric.binding().configuration());
+        let plan = PeerPlan::new(&protocol).unwrap().with_multimem(&target).unwrap();
+        let verified = kernel.definition().verify().unwrap();
+        let compiled = verified.compile(&Compiler, &target, &options.with_peers(plan.clone()), &schedule).unwrap();
+        let call = PeerAdapter(plan).custom_call(&verified, &compiled).unwrap();
+        assert_eq!(
+            call.attributes().last(),
+            Some(&("parameter_memory_modes".into(), CustomCallAttribute::String("1,3,3,1,3".into()))),
+        );
 
         // The native call stages one local input. Collectives have no way to run in the middle of the body.
         let trace = |stage: &dyn Fn(&TestContext, &[Tracer]) -> Result<Vec<Tracer>, ProgramError>| {
@@ -857,14 +981,21 @@ mod tests {
                 if message == "PTX 9.4 exceeds the version supported by `cuda 12090`",
         ));
 
-        let target = Target::new(11, 0).unwrap();
-        target.admit_execution(&execution_facts("cuda 13040", PJRT_VERSION, true, &["11.0"])).unwrap();
-        let execution = execution_facts("cuda 12090", PJRT_VERSION, true, &["11.0"]);
-        assert!(matches!(
-            target.admit_execution(&execution),
-            Err(KernelCallError::Invalid { message })
-                if message == "compute capability `11.0` requires PTX 9.0 and the pinned CUDA 13.4 runtime",
-        ));
+        let target = Target::new(10, 3).unwrap().with_ptx_version(8, 8);
+        target.admit_execution(&execution_facts("cuda 12090", PJRT_VERSION, true, &["10.3"])).unwrap();
+        for (major, minor, version) in [(10, 7, "9.4"), (11, 0, "9.0")] {
+            let target = Target::new(major, minor).unwrap();
+            let device = format!("{major}.{minor}");
+            target.admit_execution(&execution_facts("cuda 13040", PJRT_VERSION, true, &[&device])).unwrap();
+            let execution = execution_facts("cuda 12090", PJRT_VERSION, true, &[&device]);
+            assert!(matches!(
+                target.admit_execution(&execution),
+                Err(KernelCallError::Invalid { message })
+                    if message == format!(
+                        "compute capability `{device}` requires PTX {version} and the pinned CUDA 13.4 runtime",
+                    ),
+            ));
+        }
 
         let execution = execution_facts("cuda 12090", PJRT_VERSION, true, &["12.1"]);
         Target::new(12, 1).unwrap().admit_execution(&execution).unwrap();
@@ -881,10 +1012,15 @@ mod tests {
 
     #[test]
     fn test_kernel_extension_from_gpu_operation() {
-        let operation = GpuOperation::Wgmma { accumulate: false };
-        let extension = XlaKernelExtension::from(operation);
-        assert_eq!(extension, XlaKernelExtension::new(operation));
-        assert_eq!(GpuOperation::try_from(extension), Ok(operation));
+        let product = TmemOperation::Mma { accumulate: Accumulation::Runtime, left_in_tmem: false };
+        for (operation, condition) in
+            [(GpuOperation::Wgmma { accumulate: false }, None), (GpuOperation::Tmem(product.into()), Some(3))]
+        {
+            let extension = XlaKernelExtension::from(operation);
+            assert_eq!(extension, XlaKernelExtension::new(operation));
+            assert_eq!(extension.read_condition_input(), condition);
+            assert_eq!(GpuOperation::try_from(extension), Ok(operation));
+        }
     }
 
     #[test]
@@ -918,8 +1054,8 @@ mod tests {
 
     #[test]
     fn test_gpu_operation_try_from() {
-        let extension = XlaKernelExtension::new(GpuOperation::Tmem(TmemOperation::CopyScales));
-        assert_eq!(GpuOperation::try_from(extension), Ok(GpuOperation::Tmem(TmemOperation::CopyScales)));
+        let extension = XlaKernelExtension::new(GpuOperation::Tmem(TmemOperation::CopyScales.into()));
+        assert_eq!(GpuOperation::try_from(extension), Ok(GpuOperation::Tmem(TmemOperation::CopyScales.into())));
 
         // The same instruction from another extension family has a different carrier.
         assert!(matches!(

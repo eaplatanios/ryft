@@ -20,11 +20,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   conflicting accesses. A `PeerKernel` can also use the same operation extension on each device. Backends can use
   `PeerAccess::elements` and `PeerTransfer::read` to read the same windows in rank order. The unsafe
   `PeerKernel::unverified_protocol` skips the proof that conflicting accesses are ordered.
+- Transfers of a `PeerProtocol` can read local inputs of the kernel, which `PeerAccess::buffer` identifies. Before the
+  first run, they can also write outputs that every body only uses after its first exchange point. A gather or a
+  reduction then needs no local copy.
+- Added `PeerProtocol::requires_final_rendezvous`, which returns whether a device can complete its steps while another
+  device can still access its buffers.
 - Added exchange points, at which the body of a `PeerKernel` pauses while its protocol exchanges values with other
   devices. Operation extensions declare a point through `KernelExtensionMemorySemantics::Exchange`. A body with `P`
-  points takes `P + 1` `PeerStep::Run` steps per rank. `PeerKernel::exchange_points` returns their number.
+  points takes `P + 1` `PeerStep::Run` steps per rank. `PeerKernel::exchange_points` returns their number. At a single
+  point a verified protocol can hand a peer output directly to its owner for local reads.
 - Kernel bodies can now pass dimensions to Rust and inline helpers and use the dimensions they return.
 - Added `VerifiedKernel::loop_bounds` to identify unit-step loops with a constant or invariant runtime limit.
+- Added `VerifiedKernel::producers` to look up instructions by output and identify direct additions to loop carries.
 - Kernel bodies support `left.scaled_dot(right, left_scales, right_scales)` through `ryft_core::ScaledDot`. Each
   scale tile determines its own block size. The default accumulation type is `F32`.
 - Added `tiles.atomic_accumulate([indices], value)` and `KernelContextExtension::tile_atomic_accumulate` to add into
@@ -36,6 +43,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   `ryft_core::CountLeadingZeros`.
 - Added `KernelDefinition::scheduled` to verify a definition and build its schedule with a Rust function over the
   `VerifiedKernel`.
+- Tile helpers can use dimensions for indices with `TileRead<V, I>` and `TileWrite<V, I>`. The index type `I` defaults
+  to the array type `V`.
+- Added `VerifiedKernel::jvp` to compute a portable kernel's outputs and their forward derivatives in one launch,
+  including loops and branches that load tiles at positions read from a table.
+- Added `VerifiedKernel::pushforward`, `VerifiedKernel::transpose`, and `VerifiedKernel::pullback` to compute only the
+  tangents of a kernel or the cotangents of its inputs. They support bodies that consist of array IR, tile loads and
+  masked loads and stores. The steps of a sequential grid axis can share an output window if they accumulate into it
+  (e.g., in a tiled matrix product). Transposes and pullbacks are a `KernelTranspose`, which adds up the cotangents of
+  input elements that several grid points read.
+- Batching a staged kernel call now supports scalar prefetch inputs shared across the batch or mapped per item.
+  `GridAxis::with_prefetch` lets each item supply its own bounded grid extent through one of those inputs.
+- Direct peer bindings now form a ring of two to eight ranks. `PeerKernel::peer_permutation` returns the sender and
+  receiver ranks for each edge in sender order.
+- Added `KernelExtension::read_condition_input` for operations that conditionally read a destination before writing it.
+  A loop can initialize a reference when a counter comparison proves the body executes at least once.
+- Added `KernelExtension::reference_slice` to describe a contiguous range of a reference along one axis. Verification
+  and interpretation use that range to check initialization and conflicts with pending accesses.
+- Added pullbacks of additive loops and tile loads at positions read from a table. Overlapping contributions use atomic
+  `F32` additions. The order of additions can vary between runs.
+- Added `VerifiedKernel::pullback_with_saved_outputs` to reuse selected results of a forward call when computing
+  gradients.
 
 ### Changed
 
@@ -46,8 +74,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   kernel schedule or `Some(stages)` to override it for this loop. Compiler reports identify ignored hints.
 - `KernelContextExtension::tile_pipeline` now takes `stages` after the tile bound. Pass `None` for the default of
   two stages or `Some(n)` to choose a positive stage count.
-- Kernel source version 2 adds loop pipeline hints and tile store modes. Version 1 remains readable in JSON. Migrate
-  positional binary formats that omit field counts with the original reader. The semantic key stays at version 1.
+- Kernel source version 2 adds loop pipeline hints, tile store modes and grid axes bound to scalar prefetch inputs.
+  Version 1 remains readable in JSON. Migrate positional binary formats that omit field counts with the original reader.
+  The semantic key stays at version 1.
 - Artifact caches must account for `KernelDefinition::loop_pipeline_stages` alongside the semantic key and
   compiler configuration. Kernel assignments still match across different loop schedules.
 - `KernelContextExtension::tile_load` now takes optional padding. With `None`, every index must select a complete tile.
@@ -55,9 +84,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   valid and invalid indices.
 - Residual policies now classify a kernel launch as one producer. A rematerialized computation can recreate its known
   outputs from the inputs when the launch has only confined, deterministic reference effects.
-- Implementations of `KernelWrite` must provide `tile_atomic_accumulate` and `tile_reduce_sum` for tile updates.
+- Rust helpers now access tile views through `TileRead` and `TileWrite`, which replace the tile functions of
+  `KernelRead` and `KernelWrite`. Implementations must provide `tile_atomic_accumulate` and `tile_reduce_sum`.
 - `BlockMapping::has_complete_tiles` now also accepts other block indices whose bounds keep every block inside the
   array. Compilers can then access tiles that follow a snake traversal without staging or masking them.
+- Batching a read-only input can now reuse a mixed-radix tiling proof across batch items without enumerating the grid.
+
+### Fixed
+
+- A `KernelSubmission` now waits for the remaining stages before releasing the selected program if an earlier stage's
+  error mapper panics.
+- `BlockMapping::new` now rejects remapped instructions whose signatures disagree with the index program.
+- `KernelDefinition::verify` now checks the inputs and outputs of remapped extensions against their new signatures.
+- Interpreter checks for infinities and NaNs now cover the elements updated by atomic additions in kernel extensions.
 
 ## [0.0.2] - 2026-12-21
 

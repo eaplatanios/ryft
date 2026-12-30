@@ -21,7 +21,8 @@
 use ryft_core::{
     Array, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArrayReferenceTransformPath, ArraySliceAxis, ArrayType,
     DataType, ProgramError, ProjectedValue, ReferenceAccessMode, ReferenceAtomicAddUpdate, ReferenceMemberType,
-    ReferenceRead, ReferenceSwap, ReferenceView, ReferenceWrite, StagingContext, Tracer, TypeError, Typed,
+    ReferenceRead, ReferenceSwap, ReferenceView, ReferenceWrite, StagingContext, Tracer, Type, TypeError, Typed,
+    ValueProjection,
 };
 
 use crate::initialization::slice_axes_overlap;
@@ -29,14 +30,14 @@ use crate::mappings::BoundaryPolicy;
 use crate::operations::{KernelExtension, KernelOperation};
 
 use super::{
-    KernelContextExtension, KernelFill, KernelReferenceTarget, StaticReference, kernel_input, kernel_output,
-    validate_kernel_tracer,
+    KernelContextExtension, KernelFill, KernelReferenceTarget, KernelStatementResult, StaticReference, kernel_input,
+    kernel_output, validate_kernel_tracer,
 };
 
-/// Read access to an array reference or view in a kernel helper. A load returns an immutable snapshot at the point of
-/// the access. Reads from scratch and output windows require prior initialization. All functions propagate
-/// [`ProgramError`]s from checking the selection and staging the access. Use [`Self::tile_load`] for a tile view and
-/// the other functions for whole references and their indexed or sliced views.
+/// Read access to an array reference or view in a kernel helper. A load returns an immutable snapshot at the
+/// point of the access. Reads from scratch and output windows require prior initialization. All functions propagate
+/// [`ProgramError`]s from checking the selection and staging the access. `V` is the array type of the helper. Use these
+/// functions for whole references and their indexed or sliced views and [`TileRead`] for tile views.
 pub trait KernelRead<V> {
     /// Loads the selected array. A masked window requires [`Self::load_or`] or [`Self::load_where`] instead.
     fn load(&self) -> Result<V, ProgramError>;
@@ -49,18 +50,25 @@ pub trait KernelRead<V> {
 
     /// Returns the Boolean mask of valid elements in this view of the current window.
     fn window_mask(&self) -> Result<V, ProgramError>;
-
-    /// Loads a tile with the shape and optional padding declared by the caller. Each index is a non-negative rank-0
-    /// integer array counting tiles along one axis. Without padding, every index must select a complete tile. With or
-    /// without padding, verification rejects a source view that includes padding from a masked parameter window.
-    fn tile_load(&self, indices: &[V]) -> Result<V, ProgramError>;
 }
 
-/// Exclusive access to a reference or view in a kernel helper. A function receives this handle by mutable borrow.
-/// Writes become visible to subsequent reads through the handle in program order. All functions propagate
-/// [`ProgramError`]s from checking the selection and staging the access. Use [`Self::tile_store`],
-/// [`Self::tile_atomic_accumulate`] or [`Self::tile_reduce_sum`] for a tile view and the other
-/// functions for whole references and their indexed or sliced views.
+/// Read access to a tile view in a kernel helper. As with [`KernelRead`], a load returns an immutable snapshot and
+/// requires prior initialization of scratch and output windows.
+///
+/// `V` is the array type of the helper. The tile index type `I` defaults to `V`. Use `TileRead<V, I>` in a helper
+/// generic over both types to accept dimensions as well, preserving their bounds when selecting a tile.
+pub trait TileRead<V, I = V> {
+    /// Loads a tile with the shape and optional padding declared by the caller. Each index is a dimension or a
+    /// non-negative rank-0 integer array counting tiles along one axis. Without padding, every index must select a
+    /// complete tile. With or without padding, verification rejects a source view that includes padding from a masked
+    /// parameter window.
+    fn tile_load(&self, indices: &[I]) -> Result<V, ProgramError>;
+}
+
+/// Exclusive access to a reference or view in a kernel helper. A function receives this handle by mutable
+/// borrow. Writes become visible to subsequent reads through the handle in program order. All functions propagate
+/// [`ProgramError`]s from checking the selection and staging the access. Use these functions for whole references and
+/// their indexed or sliced views and [`TileWrite`] for tile views.
 pub trait KernelWrite<V>: KernelRead<V> {
     /// Replaces the selected array with `value`. Only elements in the full array are published.
     fn store(&mut self, value: &V) -> Result<(), ProgramError>;
@@ -83,16 +91,22 @@ pub trait KernelWrite<V>: KernelRead<V> {
 
     /// Atomically adds `value` to the valid elements selected by the Boolean `mask`.
     fn atomic_accumulate_where(&mut self, value: &V, mask: &V) -> Result<(), ProgramError>;
+}
 
-    /// Writes a tile of the shape declared by the caller, clipping at the boundary. Each index is a non-negative rank-0
-    /// integer array counting tiles along one axis.
-    fn tile_store(&mut self, indices: &[V], value: &V) -> Result<(), ProgramError>;
+/// Exclusive access to a tile view in a kernel helper. A function receives this handle by mutable borrow. As with
+/// [`KernelWrite`], writes become visible to subsequent reads through the handle in program order. The tile index
+/// type `I` has the same role as in [`TileRead`].
+pub trait TileWrite<V, I = V>: TileRead<V, I> {
+    /// Writes a tile of the shape declared by the caller. Each index is a dimension or a non-negative rank-0 integer
+    /// array counting tiles along one axis. A store always clips at the edges of the view and its valid window, even
+    /// when the caller declared no padding. A tile beyond the last element writes nothing.
+    fn tile_store(&mut self, indices: &[I], value: &V) -> Result<(), ProgramError>;
 
     /// Atomically adds each valid element of `value` to an initialized tile selected as in [`Self::tile_store`].
-    fn tile_atomic_accumulate(&mut self, indices: &[V], value: &V) -> Result<(), ProgramError>;
+    fn tile_atomic_accumulate(&mut self, indices: &[I], value: &V) -> Result<(), ProgramError>;
 
     /// Adds into an initialized `F32` parameter under the [tile reduction contract](crate::TileStoreOperation).
-    fn tile_reduce_sum(&mut self, indices: &[V], value: &V) -> Result<(), ProgramError>;
+    fn tile_reduce_sum(&mut self, indices: &[I], value: &V) -> Result<(), ProgramError>;
 }
 
 /// Handle borrowed by the generated Rust call. Keep the root private so a function cannot drop its view or access
@@ -231,12 +245,22 @@ impl<'o, C: StagingContext<Type = ArrayIrType>> KernelReference<'o, C> {
     }
 
     /// Checks the caller's tile declaration and resolves each staged index before a write.
-    fn writable_tile(&self, indices: &[ArrayTracer<C>]) -> Result<(Vec<usize>, Vec<Tracer<C>>), ProgramError> {
+    fn writable_tile<T: Type>(
+        &self,
+        indices: &[ProjectedValue<T, Tracer<C>>],
+    ) -> Result<(Vec<usize>, Vec<Tracer<C>>), ProgramError>
+    where
+        Tracer<C>: ValueProjection<T>,
+        ProjectedValue<T, Tracer<C>>: KernelStatementResult<C>,
+    {
         self.validate_write()?;
         let Some((shape, _)) = &self.tile else {
             return Err(TypeError::invalid("kernel helper tile stores require a tile view").into());
         };
-        let indices = indices.iter().map(|index| self.array(index)).collect::<Result<Vec<_>, _>>()?;
+        let indices = indices
+            .iter()
+            .map(|index| kernel_output(self.context, index.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok((shape.clone(), indices))
     }
 
@@ -278,13 +302,24 @@ where
         self.validate_window()?;
         kernel_input(self.context, self.context.window_mask(&self.view)?)
     }
+}
 
+impl<C, Extension, T: Type> TileRead<ArrayTracer<C>, ProjectedValue<T, Tracer<C>>> for KernelReference<'_, C>
+where
+    C: StagingContext<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = KernelOperation<Extension>>,
+    Extension: KernelExtension,
+    Tracer<C>: ValueProjection<T>,
+    ProjectedValue<T, Tracer<C>>: KernelStatementResult<C>,
+{
     #[inline]
-    fn tile_load(&self, indices: &[ArrayTracer<C>]) -> Result<ArrayTracer<C>, ProgramError> {
+    fn tile_load(&self, indices: &[ProjectedValue<T, Tracer<C>>]) -> Result<ArrayTracer<C>, ProgramError> {
         let Some((shape, padding)) = &self.tile else {
             return Err(TypeError::invalid("kernel helper tile loads require a tile view").into());
         };
-        let indices = indices.iter().map(|index| self.array(index)).collect::<Result<Vec<_>, _>>()?;
+        let indices = indices
+            .iter()
+            .map(|index| kernel_output(self.context, index.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
         let padding = padding.as_ref().map(Padding);
         kernel_input(self.context, self.context.tile_load(&self.view, shape.clone(), &indices, padding)?)
     }
@@ -344,9 +379,21 @@ where
         self.validate_window_write()?;
         self.context.masked_atomic_accumulate(&self.view, &self.array(value)?, &self.array(mask)?)
     }
+}
 
+impl<C, Extension, T: Type> TileWrite<ArrayTracer<C>, ProjectedValue<T, Tracer<C>>> for KernelReference<'_, C>
+where
+    C: StagingContext<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = KernelOperation<Extension>>,
+    Extension: KernelExtension,
+    Tracer<C>: ValueProjection<T>,
+    ProjectedValue<T, Tracer<C>>: KernelStatementResult<C>,
+{
     #[inline]
-    fn tile_store(&mut self, indices: &[ArrayTracer<C>], value: &ArrayTracer<C>) -> Result<(), ProgramError> {
+    fn tile_store(
+        &mut self,
+        indices: &[ProjectedValue<T, Tracer<C>>],
+        value: &ArrayTracer<C>,
+    ) -> Result<(), ProgramError> {
         let (shape, indices) = self.writable_tile(indices)?;
         self.context.tile_store(&self.view, shape, &indices, &self.array(value)?)
     }
@@ -354,7 +401,7 @@ where
     #[inline]
     fn tile_atomic_accumulate(
         &mut self,
-        indices: &[ArrayTracer<C>],
+        indices: &[ProjectedValue<T, Tracer<C>>],
         value: &ArrayTracer<C>,
     ) -> Result<(), ProgramError> {
         let (shape, indices) = self.writable_tile(indices)?;
@@ -362,7 +409,11 @@ where
     }
 
     #[inline]
-    fn tile_reduce_sum(&mut self, indices: &[ArrayTracer<C>], value: &ArrayTracer<C>) -> Result<(), ProgramError> {
+    fn tile_reduce_sum(
+        &mut self,
+        indices: &[ProjectedValue<T, Tracer<C>>],
+        value: &ArrayTracer<C>,
+    ) -> Result<(), ProgramError> {
         let (shape, indices) = self.writable_tile(indices)?;
         self.context.tile_reduce_sum(&self.view, shape, &indices, &self.array(value)?)
     }
@@ -387,8 +438,9 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Context, REFERENCE_SWAP_OPERATION_NAME, ReferenceType, TracerState};
+    use ryft_core::{Context, DimensionValue, EffectClass, REFERENCE_SWAP_OPERATION_NAME, ReferenceType, TracerState};
 
+    use crate::authoring::kernel_dimension_input;
     use crate::authoring::tests::{TestContext, copy_call, vector_window};
     use crate::calls::{KernelCallOperation, KernelDefinition, KernelParameter};
     use crate::grids::{Grid, GridAxis};
@@ -542,11 +594,11 @@ mod tests {
         let mut handle = KernelReference::new(&context, &vector, BoundaryPolicy::InBounds, true).unwrap();
         let value = kernel_input(&context, context.input(ArrayType::new_static(DataType::I32, [3]).into())).unwrap();
         assert_eq!(
-            handle.tile_load(&[]).map(|_| ()),
+            handle.tile_load(std::slice::from_ref(&value)).map(|_| ()),
             Err(ProgramError::Type(TypeError::invalid("kernel helper tile loads require a tile view"))),
         );
         assert_eq!(
-            handle.tile_store(&[], &value),
+            handle.tile_store(std::slice::from_ref(&value), &value),
             Err(ProgramError::Type(TypeError::invalid("kernel helper tile stores require a tile view"))),
         );
 
@@ -671,7 +723,8 @@ mod tests {
     #[test]
     fn test_kernel_reference_window_mask() {
         let definition = masked_update(KernelParameterAccess::WriteOnly, |target, value| {
-            target.store_where(value, &target.window_mask()?)
+            let mask = target.window_mask()?;
+            target.store_where(value, &mask)
         });
         assert_eq!(definition.interpret(vec![], 2), Ok(vec![Array::vector(vec![5i32, 7, 5]).unwrap()]));
     }
@@ -694,16 +747,18 @@ mod tests {
 
         assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![Array::vector(vec![6i32, -3]).unwrap()]));
 
-        // Without padding, index zero selects the only complete tile of the same input.
+        // The constant dimension proves that the unpadded tile fits without a runtime check.
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let source = KernelReference::new(context, &references[0], BoundaryPolicy::InBounds, false)?
                 .tiles([2], None::<i32>)?;
-            let zero = kernel_input(context, context.lift(ArrayIrValue::Array(Array::scalar(0i32)?))?)?;
+            let zero =
+                kernel_dimension_input(context, context.lift(ArrayIrValue::Dimension(DimensionValue::constant(0)?))?)?;
             references[1].write(source.tile_load(&[zero])?.value())
         })
         .unwrap();
 
+        assert!(!definition.body().effects().classes().contains(EffectClass::OrderedAssertion));
         assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));
     }
 
@@ -745,7 +800,10 @@ mod tests {
 
     #[test]
     fn test_kernel_reference_store_where() {
-        let definition = update(|target, value| target.store_where(value, &partial_mask(target.context)?));
+        let definition = update(|target, value| {
+            let mask = partial_mask(target.context)?;
+            target.store_where(value, &mask)
+        });
         assert_update(definition, [10, 3, 30]);
     }
 
@@ -782,7 +840,8 @@ mod tests {
     #[test]
     fn test_kernel_reference_swap_where() {
         let definition = update(|target, value| {
-            let previous = target.swap_where(value, &partial_mask(target.context)?, -1i32)?;
+            let mask = partial_mask(target.context)?;
+            let previous = target.swap_where(value, &mask, -1i32)?;
             target.accumulate(&previous)
         });
         assert_update(definition, [12, 2, 34]);
@@ -803,7 +862,10 @@ mod tests {
 
     #[test]
     fn test_kernel_reference_atomic_accumulate_where() {
-        let definition = update(|target, value| target.atomic_accumulate_where(value, &partial_mask(target.context)?));
+        let definition = update(|target, value| {
+            let mask = partial_mask(target.context)?;
+            target.atomic_accumulate_where(value, &mask)
+        });
         assert_update(definition, [12, 3, 34]);
     }
 

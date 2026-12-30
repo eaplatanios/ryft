@@ -1,5 +1,5 @@
 //! Plans and emits the product pipeline, which overlaps the copies, matrix products and row arithmetic of a loop in one
-//! block of 192 threads. The last section describes a simpler schedule for loops that issue their own products.
+//! block. The last section describes a simpler schedule for loops that issue their own products.
 //!
 //! In the full form of such a loop, one or two *projections* multiply invariant left-hand side inputs by tiles that
 //! change in every iteration. The kernel then turns each row of the projections into a row of the left-hand side input
@@ -8,14 +8,21 @@
 //!
 //!   - The **copy warp** stages the tiles of future iterations in a shared memory ring. Only its first thread, the copy
 //!     issuer, does any work.
-//!   - The **matrix warp** issues the projections and the update. Only its first thread, the tensor issuer, does any
-//!     work, except that the whole warp packs the inputs of block-scaled products.
-//!   - Each of the 128 **computation threads** owns one row. It reads its row of the projections, computes its row of
+//!   - The **matrix warp** elects one thread to issue the projections and the update. The whole warp packs the
+//!     inputs of block-scaled products.
+//!   - Each **computation thread** owns one row. It reads its row of the projections, computes its row of
 //!     the update input and keeps any row state for the next iteration in registers.
 //!
-//! The sum, the invariant input of the first projection and two alternating *intermediate slots* occupy disjoint
-//! columns of one tensor memory allocation. An intermediate slot holds the projections of one iteration until the
-//! computation threads overwrite them with the update input. [`Pair`] describes these columns.
+//! The sum and two alternating *intermediate slots* occupy disjoint tensor memory columns. Each slot holds
+//! the projections of one iteration until the computation threads overwrite them with the update input.
+//! The first projection keeps as much of its invariant input as fits in the remaining columns and reads
+//! the rest from shared memory. [`Pair`] describes these columns.
+//!
+//! Usually 128 computation threads alternate between the two slots on successive iterations. With 256 rows,
+//! [two groups](Lowering::issue_paired_rows) of 128 threads each own a slot. Both groups reuse the same copies.
+//! When two projections fit in each slot, the matrix warp projects the next iteration for both groups before
+//! consuming either update. Otherwise, it alternates between groups so one can compute rows while the
+//! other issues products.
 //!
 //! Two shorter forms use the same machinery. A loop without a projection computes the update input from staged tiles. A
 //! loop without an update carries row values or stores the transformed rows directly in global memory.
@@ -29,7 +36,7 @@
 //!
 //!   - [`Pair`] recognizes the products of a loop and assigns their tensor memory columns.
 //!   - [`Pipeline`] proves that every tile can run ahead and lays out one ring slot.
-//!   - [`PipelineStep`] orders the issues of the matrix warp and the handoffs to the row warps.
+//!   - [`SingleBlockStep`] orders the issues of the matrix warp and the handoffs to the row warps.
 //!   - [`Rows`] checks and emits the arithmetic of one row.
 //!   - [`ScaledProducts`] packs the inputs of block-scaled products.
 //!   - [`Initializer`] and [`Epilogue`] supply the values before the first loop and the stores after the last one.
@@ -84,8 +91,13 @@
 //!
 //! The other forms of the loop change the steps of the matrix warp as follows:
 //!
+//!   - With two groups of 128 rows, eight warps signal `Initial`. Each group publishes to its own `Rows`
+//!     barrier. When both projections commit together, all eight warps wait on the same `Projection` barrier
+//!     and acquire `Release` before rescaling. Otherwise, each group acquires its own `Projection` barrier,
+//!     which also completes its previous update. Only the matrix warp reads staged inputs. It releases each
+//!     slot after the second update.
 //!   - With two projections, two ring slots and a sum split across blocks, the default order issues the update first.
-//!     See [`PipelineStep`].
+//!     See [`SingleBlockStep`].
 //!   - Without a projection, step `n` waits for `copy n` and `publish n` and then issues `update n`. There is no extra
 //!     step.
 //!   - Without an update, step `n` first waits for the rows of iteration `n-2` and signals `Release` for them. It then
@@ -98,29 +110,63 @@
 //!
 //! A kernel can also issue tensor memory products itself. In a typical loop, each iteration loads two tiles, adds their
 //! product to an accumulator and waits for the result. Run as written, the block does only one of these things at a
-//! time. If the loop requests at least two stages and does nothing else, [`Plan::plan_product_ring`] replaces it with
-//! a [`ProductRing`]. The following diagram shows the steady state with two slots and an even `n`:
+//! time. If TMA can transfer both tiles and the loop does nothing else, [`Plan::plan_product_ring`] can replace it
+//! with a [`ProductRing`]. The loop's own stage count takes precedence over the kernel default. When both are absent,
+//! automatic scheduling starts with up to three slots and tries up to six for longer loops. The ring shrinks to fit the
+//! shared memory budget. Selecting only grid cancellation leaves this choice open even with a pinned launch. A ring
+//! never has more slots than products. Requesting one stage keeps the original waits.
+//!
+//! The following diagram shows the steady state with two slots and an even `n`:
 //!
 //! ```text
 //!                 Step n          Step n+1        Step n+2        Step n+3
 //!               ┌───────────────┬───────────────┬───────────────┬───────────────┐
-//! Copy Issuer   │ copy n+1      │ copy n+2      │ copy n+3      │ copy n+4      │
+//! Copy Warp     │ copy n+1      │ copy n+2      │ copy n+3      │ copy n+4      │
 //!               └───────────────┴───────────────┴───────────────┴───────────────┘
 //!                 Slot 1          Slot 0          Slot 1          Slot 0
 //!               ┌───────────────┬───────────────┬───────────────┬───────────────┐
-//! Tensor Issuer │ product n     │ product n+1   │ product n+2   │ product n+3   │
+//! Product Warp  │ product n     │ product n+1   │ product n+2   │ product n+3   │
 //!               └───────────────┴───────────────┴───────────────┴───────────────┘
 //!                 Slot 0          Slot 1          Slot 0          Slot 1
 //! ```
 //!
-//! Two threads issue the work of the loop, and the others wait at the block barrier after it. They use the `Input` and
-//! `Release` barriers from the table above, with one of each per slot:
+//! Two warps issue the copies and products. A second warpgroup can store the preceding result in parallel. The warps
+//! use the `Input` and `Release` barriers from the table above, with one of each per slot:
 //!
-//!   - The **copy issuer** is the first thread of the last warp. It waits until the product of iteration `n-S` releases
-//!     its slot and then copies both tiles of iteration `n` into it. After its last copy it waits for the products of
-//!     the last `S` iterations.
-//!   - The **tensor issuer** waits for the copies of iteration `n`, issues the product and signals `Release` with a
-//!     commit.
+//!   - The **copy warp** is the last one. It waits until the product of iteration `n-S` releases its slot and then
+//!     copies both tiles of iteration `n` into it. After its last copy it waits for the products of the last `S`
+//!     iterations.
+//!   - The **product warp** is the first one. It waits for the copies of iteration `n`, issues the product and signals
+//!     `Release` with a commit.
+//!
+//! All threads of a warp run its loop and its waits. Each step with an effect starts with an
+//! [election](Lowering::elected), which always picks the same thread:
+//!
+//! ```text
+//!               Copy Warp                                   Product Warp
+//!               ┌────────────────────────────┐              ┌─────────────────────────────┐
+//!   All Threads │ wait for `Release` of n-S  │◀──┐      ┌──▶│ wait for `Input` of n       │
+//!               ├───────── election ─────────┤   │      │   ├───────── election ──────────┤
+//!   One Thread  │ copy both tiles of n       │───┼──────┘   │ issue the product of n      │
+//!               └────────────────────────────┘   │          ├───────── election ──────────┤
+//!                                                └──────────│ commit, `Release` of n      │
+//!                                                           └─────────────────────────────┘
+//! ```
+//!
+//! One thread per warp could also run the loop while the other 31 go on to the next block barrier, and the warps could
+//! branch on the thread index instead of a [broadcast warp index](Lowering::warp). Both forms were slower on compute
+//! capability 10.0. The times suggest that a waiting thread resumes later if the rest of its warp waits elsewhere, and
+//! that the assembler has to see that a whole warp takes the same branch. NVIDIA documents neither. A ring with few
+//! slots waits for almost every transfer and product, so such a delay adds up.
+//!
+//! The election also holds the whole warp until its last thread has passed the wait. Without it, the barrier of a slot
+//! could complete twice while a slow thread still waits for the first time. That thread only knows the parity of the
+//! phase and could wait forever.
+//!
+//! With two reusable slots on a target supporting early release, the product warp also signals the last read of the
+//! left input in the two `Projection` slots. The copy warp can then refill that input before `Release`. It elects a
+//! thread for each input, since it waits between them. Replay sees these steps as `ReleaseLeft`, `WaitForLeft` and
+//! `DrainLeft`.
 //!
 //! The products of successive iterations need no wait between them because the tensor cores run them in order. A single
 //! commit and wait after the loop complete the accumulator. They replace the pair that the kernel stages in each
@@ -128,7 +174,8 @@
 //!
 //! Such a loop usually follows a product that replaces the contents of the accumulator. If that product reads the
 //! tiles that precede those of the first iteration, it runs as one more iteration at the start of the ring instead of
-//! finishing before it. The first native instruction of that iteration then starts a new sum.
+//! finishing before it. The same ring can start a sum in a loop from zero whose product accumulates when the counter
+//! is greater than zero. In both forms, only the first native instruction of the first iteration starts a new sum.
 //!
 //! The two blocks of a cluster multiply different parts of the same tiles. Each block copies its own part and credits
 //! the `Input` barrier of the first block, which expects the bytes of both. Only the first block issues products. Each
@@ -140,39 +187,41 @@ use std::rc::Rc;
 
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayOperation, ArrayType, Atom, AtomId,
-    DataType, EffectClass, InstructionId, Operation as CoreOperation, RegionId, RegionRef, Typed, ValueId,
+    ComparisonDirection, Concretizable, DataType, EffectClass, InstructionId, Operation as CoreOperation, RegionId,
+    RegionRef, Typed, ValueId,
 };
 use ryft_kernels::{GridExecution, KernelExtension, KernelOperation, KernelParameterAccess, VerifiedKernel};
 use ryft_mlir::dialects::arith::{FloatingPointComparisonPredicate, IntegerComparisonPredicate};
 use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Operation, TypeRef, UnknownLocationRef, Value};
 
+use crate::kernels::gpu::lowering::allocations::tmem_operation;
 use crate::kernels::gpu::lowering::arrays::one_bits;
 use crate::kernels::gpu::lowering::epilogue::{Epilogue, Initializer};
-use crate::kernels::gpu::lowering::memory::descriptor_capacity;
+use crate::kernels::gpu::lowering::memory::{TmaLoad, descriptor_capacity};
 use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::pipeline::{
-    MATRIX_ALIGNMENT, MatrixCopy, Pipeline, PipelineStore, capture_starts, literals, matrix_transfers,
+    MATRIX_ALIGNMENT, MatrixCopy, Pipeline, PipelineStore, array_literal, capture_starts, literals, matrix_transfers,
     plan_product_loop, source_parameter,
 };
 use crate::kernels::gpu::lowering::placement::{Pair, slot};
 use crate::kernels::gpu::lowering::rows::Rows;
 use crate::kernels::gpu::lowering::scaled::ScaledProducts;
 use crate::kernels::gpu::lowering::tiles::MatrixInput;
-use crate::kernels::gpu::lowering::tmem::{Accumulate, ProductInput, TmemToken, input_slice};
-use crate::kernels::gpu::lowering::validation::{
-    array_type, atom_use_counts, read_only, tmem_operation, uniform_scalars,
-};
+use crate::kernels::gpu::lowering::tmem::{Accumulate, ProductInput, Tmem, TmemToken, input_slice};
+use crate::kernels::gpu::lowering::validation::{array_type, atom_use_counts, read_only, uniform_scalars};
 use crate::kernels::gpu::lowering::{
     Buffer, EntrySchedule, KernelValue, LoopLoad, Lowered, Lowering, Participants, Plan, Reference, ScalarView,
     SharedMemory, Storage, append,
 };
-use crate::kernels::gpu::operations::GpuOperation;
-use crate::kernels::gpu::scheduling::pipelines::{self, Guard, PipelineOrder, PipelineStep, RowInputs};
-use crate::kernels::gpu::synchronization::{ProductAction, ProductBarrier, ProductSynchronization};
-use crate::kernels::gpu::tmem::TmemOperation;
+use crate::kernels::gpu::operations::GpuExtension;
+use crate::kernels::gpu::scheduling::single_block::{self, Guard, RowInputs, SingleBlockOrder, SingleBlockStep};
+use crate::kernels::gpu::synchronization::{
+    ProductAction, ProductBarrier, ProductRole, ProductSynchronization, StoreAction, SynchronizationEvent,
+};
+use crate::kernels::gpu::tmem::{Accumulation, TmemOperation};
 use crate::kernels::gpu::{
-    Error, LoopResources, MAXIMUM_COPY_GROUPS, Options, SPECIALIZED_THREADS, Target, tensor_issuer,
+    Error, Launch, LoopResources, MAXIMUM_COPY_GROUPS, Options, PAIRED_ROW_THREADS, SPECIALIZED_THREADS, tensor_issuer,
 };
 
 /// The schedule of a whole kernel whose loops all run as product pipelines. It covers a chain of one or more loops that
@@ -186,7 +235,7 @@ pub(super) struct ProductPipeline {
     /// The pipeline itself replaces all others.
     setup: Vec<bool>,
 
-    /// Invariant left-hand side input of the first projection, loaded into tensor memory once for all loops. `None` if
+    /// Invariant left-hand side input of the first projection, loaded once for all loops. `None` if
     /// the loops have no projection or if the projections are block-scaled, because [`ScaledProducts`] packs their
     /// inputs in shared memory.
     input: Option<Initializer>,
@@ -222,15 +271,18 @@ impl ProductPipeline {
     ///   - **Entry Region:** It has no outputs and no ordered assertions, and all grid axes are parallel.
     ///   - **Products:** Every loop of the entry region has one or two projections, an update or both, as recognized by
     ///     [`MatrixPlan::pair`](crate::kernels::gpu::lowering::MatrixPlan::pair). A loop with block-scaled products
-    ///     must be the only loop.
+    ///     must be the only loop. Two groups of 128 rows also require a single loop. They share a pair of
+    ///     staged matrices, start the sum at zero and load the invariant input from a complete parameter window.
     ///   - **Stored Parameters:** Nothing else in the entry region uses a parameter that the loop stores, and the loop
     ///     stores every read-write parameter.
-    ///   - **Copies:** The loop has at least two stages and a static bound of two or more iterations.
+    ///   - **Copies:** The loop has at least two stages and a static bound of two or more iterations. Its own
+    ///     [stage count](ryft_core::WhileOperation::pipeline_stages) overrides the kernel schedule. If neither
+    ///     specifies a depth, the single-block implementation uses two stages.
     ///     [`plan_product_loop`] accepts every tile load and tile store of its body. The right-hand side inputs of the
     ///     products come directly from the loaded tiles. Loops that copy a matrix from the same parameter use the same
     ///     tile shape. If the sum spans several blocks, the loop stores no tiles.
     ///   - **Loop State:** Apart from the counter, the sum and the invariant inputs, the state holds unchanged scalars,
-    ///     references and dimensions, or arrays of shape `[128]` or `[128, 1]` with one scalar per row. An unchanged
+    ///     references and dimensions, or arrays of shape `[rows]` or `[rows, 1]` with one scalar per row. An unchanged
     ///     row array needs an [`Initializer`].
     ///   - **Chain:** Every loop uses the same invariant inputs, projection width and number of blocks per sum. Each
     ///     loop takes the sum and the row state from the previous one in the same order and is their only consumer.
@@ -246,15 +298,12 @@ impl ProductPipeline {
     ///
     ///   - `plan`: Plan that supplies the placement of the products and receives the fallback reason.
     ///   - `kernel`: Kernel to match.
-    ///   - `requested`: Number of ring slots for each loop without its own
-    ///     [stage count](ryft_core::WhileOperation::pipeline_stages).
     ///   - `minimum_groups`: Smallest number of blocks that share the output columns of the sum. One requests a single
     ///     block, but a sum that does not fit in tensor memory still uses more.
     ///   - `options`: Compiler options that bound the work of the row computation and select the issue order.
-    fn new<Extension: KernelExtension + Into<GpuOperation>>(
+    fn new<Extension: GpuExtension>(
         plan: &mut Plan,
         kernel: &VerifiedKernel<'_, Extension>,
-        requested: usize,
         minimum_groups: usize,
         options: &Options,
     ) -> Option<Self> {
@@ -287,8 +336,8 @@ impl ProductPipeline {
         let starts = capture_starts(entry, None);
         let uses = atom_use_counts(entry);
         let mut setup = vec![true; entry.instructions().len()];
-        let mut initialize = |atom| {
-            let value = Initializer::new(kernel, atom)?;
+        let mut initialize = |atom, rows| {
+            let value = Initializer::for_rows(kernel, atom, rows)?;
             for index in value.instructions() {
                 setup[index] = false;
             }
@@ -309,7 +358,7 @@ impl ProductPipeline {
             };
 
             let id = InstructionId::new(entry.id(), index);
-            let stages = operation.pipeline_stages().map_or(requested, |stages| stages.get());
+            let stages = operation.pipeline_stages().map_or(plan.default_stages, |stages| stages.get());
             if stages < 2 {
                 plan.product_fallback = Some((id, "requires at least two copy stages"));
                 return None;
@@ -318,7 +367,7 @@ impl ProductPipeline {
             let body = entry.with_id(instruction.regions()[1]).ok()?;
             plan.product_fallback = Some((id, "requires compatible projections, updates and tensor memory placement"));
             let pair = plan.matrix.pair(kernel, id)?;
-            let order = options.loop_schedule().pipeline_order(id);
+            let order = options.loop_schedule().single_block_order(id);
             let Some(pair) = pair.with_groups(minimum_groups, order) else {
                 let update = pair.update().unwrap_or(pair.leader());
                 plan.product_fallback =
@@ -327,6 +376,10 @@ impl ProductPipeline {
             };
 
             let layout = pair.layout();
+            if layout.rows() == 256 && (order.is_some() || !loops.is_empty()) {
+                plan.product_fallback = Some((id, "requires a single loop with the default order for 256 rows"));
+                return None;
+            }
             let leader = pair.leader();
             if let Some(first) = loops.first()
                 && (first.scaled.is_some() || pair.scale_layout().is_some())
@@ -447,12 +500,12 @@ impl ProductPipeline {
                     _ if input == output => continue,
                     _ => return None,
                 };
-                if !matches!(array.static_shape()?.dimensions(), [128] | [128, 1]) {
+                if !matches!(array.static_shape()?.dimensions(), [rows] | [rows, 1] if *rows == layout.rows()) {
                     return None;
                 }
 
                 if input == output {
-                    row_inputs.push((position, initialize(instruction.inputs()[position])?));
+                    row_inputs.push((position, initialize(instruction.inputs()[position], layout.rows())?));
                 } else {
                     carries.push(position);
                 }
@@ -501,6 +554,9 @@ impl ProductPipeline {
                 .chain(row_inputs.iter().map(|(position, _)| body.input_ids()[*position]))
                 .collect::<Vec<_>>();
             let stored = copies.stores().iter().map(PipelineStore::value).collect::<Vec<_>>();
+            if layout.rows() == 256 && (!staged.is_empty() || !stored.is_empty()) {
+                return None;
+            }
             let rows = Rows::new(body, pair.width(), products, left, pair.scale(), &carries, &staged, &stored)?;
 
             // The source limit accounts for each instruction once. Separately bound the scalar work introduced by
@@ -511,9 +567,10 @@ impl ProductPipeline {
                 return None;
             }
 
-            let schedule = PipelineStep::new(instructions, copies.stages(), layout.groups(), scaled.is_some(), order)
-                .inspect_err(|&failure| plan.product_fallback = Some(failure))
-                .ok()?;
+            let schedule =
+                SingleBlockStep::new(instructions, copies.stages(), layout.groups(), scaled.is_some(), order)
+                    .inspect_err(|&failure| plan.product_fallback = Some(failure))
+                    .ok()?;
 
             sum = pair.sum().map(|position| instruction.outputs()[position]);
             state = carries.iter().map(|&position| instruction.outputs()[position]).collect();
@@ -533,11 +590,15 @@ impl ProductPipeline {
         }
 
         let last = loops.last()?;
-        let (input, additional, ..) = invariant?;
+        let (input, additional, layout) = invariant?;
+        let mut initialize = |atom| initialize(atom, layout.rows());
         let input = match input {
             Some(atom) => Some(initialize(atom)?),
             None => None,
         };
+        if layout.rows() == 256 {
+            input.as_ref()?.parameter()?;
+        }
         let additional = match additional {
             Some(atom) => Some(initialize(atom)?.parameter()?),
             None => None,
@@ -545,8 +606,11 @@ impl ProductPipeline {
         let sum_initial = match initial_sum {
             Some(atom) => {
                 let mut initial = initialize(atom)?;
-                if last.pair.layout().groups() > 1 {
-                    initial.partition_sum(last.pair.layout().channels())?;
+                if layout.rows() == 256 && !initial.is_zero() {
+                    return None;
+                }
+                if layout.groups() > 1 {
+                    initial.partition_sum(layout.channels())?;
                 }
                 Some(initial)
             }
@@ -643,12 +707,21 @@ impl ProductPipeline {
             .loops
             .iter()
             .map(|step| {
-                let order = step.schedule.description();
                 let layout = step.pair.layout();
+                if layout.rows() == 256 {
+                    let order = if step.pair.double_buffers_rows() {
+                        "project both groups before updating either"
+                    } else {
+                        "alternating projection and update"
+                    };
+                    return format!("2 × 128 rows, {} channels, {order}", layout.channels());
+                }
+                let order = step.schedule.description();
                 format!("{} × {} channels, {}", layout.groups(), layout.channels(), order)
             })
             .collect::<Vec<_>>();
-        format!("4 computation warps, 1 matrix warp, 1 copy warp, {}", steps.join(", "))
+        let warps = self.loops[0].pair.layout().rows() / 32;
+        format!("{warps} computation warps, 1 matrix warp, 1 copy warp, {}", steps.join(", "))
     }
 
     /// Reports the tensor memory layout shared by the chain and the byte range of each loop's barriers. Shared
@@ -658,9 +731,14 @@ impl ProductPipeline {
         let layout = pair.layout();
         let columns = layout.columns();
         let storage = if pair.scale_layout().is_some() { "scales" } else { "invariant input" };
-        let sum = 0..layout.channels();
+        let sum = 0..layout.sum_columns();
         let slots = [0, 1].map(|slot| layout.intermediate(slot));
         let input = layout.invariant()..layout.invariant() + layout.invariant_columns();
+        let input = if layout.shared_suffix() > 0 && input.is_empty() {
+            "invariant input in shared memory".to_owned()
+        } else {
+            format!("{storage} at {input:?}")
+        };
         let barriers = self
             .loops
             .iter()
@@ -670,7 +748,7 @@ impl ProductPipeline {
             })
             .collect::<Vec<_>>();
         format!(
-            "{columns} tensor columns, sum at {sum:?}, intermediate slots at {slots:?}, {storage} at {input:?}, \
+            "{columns} tensor columns, sum at {sum:?}, intermediate slots at {slots:?}, {input}, \
              copy ring at byte {offset}, completion bytes {barriers:?}",
         )
     }
@@ -764,8 +842,8 @@ impl ProductPipeline {
 ///
 /// The copy ring of the loop has one slot per stage, and iteration `i` uses slot `i % stages`. A slot holds all tiles
 /// of one iteration in the order of [`Pipeline::loads`], followed by one 32-bit word per index table entry. The loop's
-/// barrier arrays follow the ring. The two intermediate slots in tensor memory alternate independently of the ring
-/// depth, so iteration `i` always uses intermediate slot `i % 2`.
+/// barrier arrays follow the ring. A single group of rows uses intermediate slot `i % 2`, independently of the
+/// ring depth. With two groups, each owns a slot and can alternate between its halves.
 struct ProductLoop {
     /// Entry instruction that owns the condition and body regions.
     id: InstructionId,
@@ -774,7 +852,7 @@ struct ProductLoop {
     pair: Pair,
 
     /// Matrix work of one step and the order in which the row warps acquire their inputs.
-    schedule: PipelineStep,
+    schedule: SingleBlockStep,
 
     /// Right-hand side matrices read directly by ordinary products, in projection order followed by the update.
     native: Vec<(MatrixInput, DataType)>,
@@ -806,7 +884,7 @@ impl ProductLoop {
     fn barriers(&self) -> Range<usize> {
         let copies = &self.copies;
         let scales = self.scaled.as_ref().map_or(0, |scaled| scaled.barriers().len());
-        pipelines::barrier_bytes(copies.stages(), copies.slot_bytes(), copies.payload_bytes(), scales)
+        single_block::barrier_bytes(copies.stages(), copies.slot_bytes(), copies.payload_bytes(), scales)
     }
 
     /// Returns the size in bytes of the copy ring and the barrier arrays that follow it. For block-scaled products this
@@ -826,27 +904,25 @@ impl Plan {
     /// The first attempt keeps the complete sum in one block, unless the sum is too wide for tensor memory. If the
     /// layout does not fit in shared memory, each further attempt doubles the number of blocks that own disjoint output
     /// columns of the sum, as long as that can shrink a transfer or the suffix of the first invariant input. All blocks
-    /// repeat the projections.
+    /// repeat the projections. Two groups of 128 rows cannot partition their sum. They can instead free
+    /// shared memory by keeping the invariant input in tensor memory and using one projection per group.
     ///
     /// On success, this function replaces the storage, the shared memory layout, the instruction scratch and the copy
     /// pipelines of the ordinary plan. It also records how each tile load runs ahead and multiplies the number of
     /// parallel programs by the number of blocks per sum.
     ///
-    /// The whole chain, including the live captures and the final stores, has to use the same allocation. Otherwise,
-    /// the ordinary plan stays intact, and only [`Plan::product_fallback`] changes. It names the instruction that
-    /// prevented the schedule and the reason. The compiler report records the reason, and [`Plan::new`] adds it to the
-    /// error for a product that has no ordinary lowering.
+    /// The whole chain, including the live captures and the final stores, has to use the same allocation. On a miss,
+    /// [`Plan::product_fallback`] identifies the instruction and the unmet requirement. [`Plan::new`] uses that
+    /// diagnostic to reject a required pipeline or explain why automatic selection chose ordinary lowering.
     ///
     /// # Parameters
     ///
     ///   - `kernel`: Kernel that the ordinary planning steps have already placed.
-    ///   - `stages`: Number of ring slots for each loop without its own stage count.
     ///   - `maximum`: Largest number of shared memory bytes that the block may use.
     ///   - `options`: Compiler options that bound the work of the row computation and select the issue order.
-    pub(super) fn plan_product_pipeline<Extension: KernelExtension + Into<GpuOperation>>(
+    pub(super) fn plan_product_pipeline<Extension: GpuExtension>(
         &mut self,
         kernel: &VerifiedKernel<'_, Extension>,
-        stages: usize,
         maximum: usize,
         options: &Options,
     ) -> Result<(), Error> {
@@ -854,27 +930,27 @@ impl Plan {
         let mut minimum_groups = 1;
         let mut storage = Vec::new();
         let (products, shared_memory) = loop {
-            let Some(mut products) = ProductPipeline::new(self, kernel, stages, minimum_groups, options) else {
+            let Some(mut products) = ProductPipeline::new(self, kernel, minimum_groups, options) else {
                 return Ok(());
             };
 
             let id = products.loops[0].id;
             let pair = products.loops[0].pair;
             let layout = pair.layout();
-            let order = options.loop_schedule().pipeline_order(id);
-            let offset = order.and_then(PipelineOrder::copy_ring);
-            let fixed = order.is_some_and(PipelineOrder::has_fixed_partition);
+            let order = options.loop_schedule().single_block_order(id);
+            let offset = order.and_then(SingleBlockOrder::copy_ring);
+            let fixed = order.is_some_and(SingleBlockOrder::has_fixed_partition);
             if self.tma_copies.len() + products.matrices.len() > descriptor_capacity(self.buffer_types.len()) {
                 self.product_fallback =
                     Some((pair.leader(), "the matrix descriptors exceed the kernel parameter limit"));
                 return Ok(());
             }
 
-            // Tensor memory may only have room for a prefix of the first invariant input. Only a complete parameter
-            // can supply the suffix separately. For any other source, retry with a smaller sum, which may leave enough
-            // columns for the entire input.
+            // Split the first input only when a non-empty prefix fits in tensor memory. With two groups of
+            // rows the entire input may be in shared memory. The planner already required a complete parameter
+            // in that case. For other sources, retry with a smaller sum to free more columns.
             minimum_groups = 2 * layout.groups();
-            if layout.shared_suffix() > 0 {
+            if layout.shared_suffix() > 0 && layout.invariant_columns() != 0 {
                 let input = products.input.as_mut().unwrap();
                 if input.keep_prefix(2 * layout.invariant_columns()).is_none() {
                     continue;
@@ -890,6 +966,21 @@ impl Plan {
                             storage.push(self.storage[index].clone());
                         }
                     }
+                }
+            }
+
+            // A second projection per row group displaces the invariant input. If its shared copy
+            // does not fit beside the ring, keep the original tensor memory placement.
+            if let Some(buffered) = pair.with_double_buffered_rows() {
+                let captures = storage.len();
+                products.loops[0].pair = buffered;
+                match products.shared_memory(&mut storage, maximum, offset) {
+                    Ok(layout) => break (products, layout),
+                    Err(Error::SharedMemory { .. }) => {
+                        storage.truncate(captures);
+                        products.loops[0].pair = pair;
+                    }
+                    Err(error) => return Err(error),
                 }
             }
 
@@ -918,6 +1009,9 @@ impl Plan {
         };
 
         let layout = products.loops[0].pair.layout();
+        if layout.rows() == 256 {
+            self.launch.threads_per_block = PAIRED_ROW_THREADS;
+        }
         if layout.groups() > 1 {
             self.parallel_count *= layout.groups();
             self.channel_groups = Some((layout.groups(), layout.channels()));
@@ -965,6 +1059,10 @@ pub(super) struct ProductRing {
     /// one would. The ring then starts one iteration earlier and none of these instructions are emitted.
     leading: Option<[InstructionId; 5]>,
 
+    /// Comparison of the counter with zero that starts the sum inside the loop. The tensor issuer evaluates it instead
+    /// of the copy issuer.
+    predicate: Option<InstructionId>,
+
     /// Number of slots. Each slot holds both inputs of one iteration.
     stages: usize,
 }
@@ -979,17 +1077,24 @@ impl ProductRing {
     ///
     ///   - `id`: Loop whose body accumulates at least one explicit product.
     ///   - `requested`: Number of stages before clipping.
+    ///   - `budget`: Shared memory budget for automatic selection, or `None` for a requested depth.
     ///   - `exclusive`: Whether the loop is the only caller of its body.
-    fn new<Extension: KernelExtension + Into<GpuOperation>>(
+    fn new<Extension: GpuExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
-        target: &Target,
+        launch: Launch,
         options: &Options,
         id: InstructionId,
         requested: usize,
+        budget: Option<usize>,
         exclusive: bool,
     ) -> Result<(Self, [InstructionId; 2], [MatrixCopy; 2]), &'static str> {
         if !options.tma() {
             return Err("overlapping product copies require `tma`");
+        }
+
+        // The copies of both blocks credit the input barrier of cluster rank zero, which only one pair can use.
+        if launch.programs_per_cluster() != 1 {
+            return Err("overlapping product copies require one program per cluster");
         }
 
         // The issuers count their own iterations and never evaluate the predicate.
@@ -1013,18 +1118,48 @@ impl ProductRing {
             return Err("the loop body contains a nested region");
         }
 
-        let mut products = instructions.iter().enumerate().filter(|(_, instruction)| {
-            matches!(tmem_operation(instruction), Some(TmemOperation::Mma { left_in_tmem: false, .. }))
+        let mut products = instructions.iter().enumerate().filter_map(|(index, instruction)| {
+            let operation @ TmemOperation::Mma { left_in_tmem: false, .. } = tmem_operation(instruction)? else {
+                return None;
+            };
+            Some((index, instruction, operation))
         });
 
-        let (Some((index, instruction)), None) = (products.next(), products.next()) else {
+        let (Some((index, instruction, operation)), None) = (products.next(), products.next()) else {
             return Err("the loop issues more than one product");
         };
 
         let product = InstructionId::new(body.id(), index);
         let uses = atom_use_counts(body);
+
+        // The ring can start a sum on its first iteration but cannot restart it later. Only move the comparison
+        // to the tensor issuer if the copy issuer does not need its result.
+        let predicate = if operation.accumulation() == Some(Accumulation::Runtime) {
+            let condition = instruction.inputs()[operation.destination_index() + 1];
+            let reason = "the product decides at run time whether to accumulate";
+            let id = arena.producer(ValueId::new(body.id(), condition)).unwrap().ok_or(reason)?;
+            let comparison = &instructions[id.index()];
+            if range.start != 0
+                || uses[condition.index()] != 1
+                || !matches!(
+                    comparison.operation(),
+                    KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Compare(compare)))
+                        if compare.direction() == ComparisonDirection::GreaterThan
+                )
+                || comparison.inputs()[0] != body.input_ids()[counter]
+                || array_literal(kernel.definition(), ValueId::new(body.id(), comparison.inputs()[1]))
+                    .and_then(|value| value.concretize().ok())
+                    != Some(0i64)
+            {
+                return Err(reason);
+            }
+            Some(id)
+        } else {
+            None
+        };
+
         let starts = capture_starts(body, Some((counter, range.clone())));
-        let blocks = target.blocks_per_cluster() as usize;
+        let blocks = launch.blocks_per_cluster() as usize;
         let Some((loads, transfers)) = matrix_transfers(kernel, product, &starts, &uses, blocks) else {
             return Err(
                 "the product needs 128 rows per block and inputs from tile loads that matrix copies can replace",
@@ -1036,7 +1171,7 @@ impl ProductRing {
         };
 
         // Only the final wait completes the sum, so nothing else in the body can use the accumulator.
-        let accumulator = *instruction.inputs().last().unwrap();
+        let accumulator = instruction.inputs()[operation.destination_index()];
         let mut carries = body.input_ids().iter().zip(body.output_ids()).enumerate();
         if uses[accumulator.index()] != 2 || !carries.clone().any(|(_, carry)| carry == (&accumulator, &accumulator)) {
             return Err("the loop reads or replaces the accumulator");
@@ -1055,9 +1190,9 @@ impl ProductRing {
             return Err("the schedule assigns warps inside the loop");
         }
 
-        // One thread evaluates everything else for its copies. A block barrier in that code would deadlock, so each
-        // value must stay in a register.
-        let threads = target.threads_per_block();
+        // Only the warp that issues the copies evaluates everything else. A block barrier in that code would deadlock,
+        // so each value must stay in a register.
+        let threads = launch.threads_per_block();
         let scalars =
             uniform_scalars(body, Some(counter), true, &HashSet::new(), &HashMap::new(), threads, choices.rows());
         let arrays = body
@@ -1076,17 +1211,36 @@ impl ProductRing {
             return Err("the loop contains work besides index arithmetic");
         }
 
-        let leading = Self::leading(kernel, id, (counter, range.start), product, loads, transfers, blocks);
-        let stages = requested.min(MAXIMUM_COPY_GROUPS).min(range.len() + usize::from(leading.is_some()));
+        // Both issuers count the leading product as an iteration of their signed 32-bit loops.
+        let leading = if range.start == 0 {
+            None
+        } else {
+            Self::leading(kernel, id, (counter, range.start), product, loads, transfers, blocks)
+        };
+        let iterations = range.len() + usize::from(leading.is_some());
+        if iterations > i32::MAX as usize {
+            return Err("the product ring exceeds the signed 32-bit iteration limit");
+        }
+
+        // Three slots let the copy issuer get two products ahead. In a longer loop, try more slots if
+        // each gets at least two turns. Count a peeled first issue exactly as one inside the loop. Placement
+        // checks the remaining live storage and reports a fallback if even two slots do not fit.
+        let requested = if let Some(bytes) = budget {
+            let per_stage = transfers[0].bytes() + transfers[1].bytes();
+            requested.min((iterations / 2).max(3)).min((bytes / per_stage).max(2))
+        } else {
+            requested
+        };
+        let stages = requested.min(MAXIMUM_COPY_GROUPS).min(iterations);
         if stages < 2 {
             return Err("fewer than two iterations can overlap");
         }
 
-        Ok((Self { product, completion, leading, stages }, loads, transfers))
+        Ok((Self { product, completion, leading, predicate, stages }, loads, transfers))
     }
 
     /// Returns the commit and the wait of the product at `index`, unless its token has other uses.
-    fn completion<Extension: KernelExtension + Into<GpuOperation>>(
+    fn completion<Extension: GpuExtension>(
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         index: usize,
     ) -> Option<[InstructionId; 2]> {
@@ -1120,7 +1274,7 @@ impl ProductRing {
     ///   - `loads`: Loads of both inputs of `product`.
     ///   - `transfers`: Copies that replace `loads`.
     ///   - `blocks`: Number of blocks per cluster.
-    fn leading<Extension: KernelExtension + Into<GpuOperation>>(
+    fn leading<Extension: GpuExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
         id: InstructionId,
         (counter, first): (usize, usize),
@@ -1133,7 +1287,10 @@ impl ProductRing {
         let [body, region] = [arena.region_ref(product.region()).ok()?, arena.region_ref(id.region()).ok()?];
         let instructions = region.instructions();
         let index = instructions[..id.index()].iter().rposition(|instruction| {
-            matches!(tmem_operation(instruction), Some(TmemOperation::Mma { accumulate: false, left_in_tmem: false }))
+            matches!(
+                tmem_operation(instruction),
+                Some(TmemOperation::Mma { accumulate: Accumulation::Constant(false), left_in_tmem: false })
+            )
         })?;
         let [commit, wait] = Self::completion(region, index)?;
         let arithmetic = (index + 1..id.index()).all(|index| {
@@ -1232,9 +1389,24 @@ impl ProductRing {
             .then_some([left, right, leader, commit, wait])
     }
 
+    /// Returns whether the first issue replaces the contents of the accumulator.
+    pub(super) fn initializes(self) -> bool {
+        self.leading.is_some() || self.predicate.is_some()
+    }
+
     /// Returns the body of the loop.
     pub(super) fn body(self) -> RegionId {
         self.product.region()
+    }
+
+    /// Returns the only product in the loop body.
+    pub(super) fn product(self) -> InstructionId {
+        self.product
+    }
+
+    /// Returns the values of the induction variable in the ring if the loop covers `range`.
+    pub(super) fn iterations(self, range: Range<usize>) -> Range<usize> {
+        range.start - usize::from(self.leading.is_some())..range.end
     }
 
     /// Returns the number of slots.
@@ -1255,38 +1427,55 @@ impl Plan {
     ///   - `requested`: Number of stages that the loop requests, which must be more than one.
     ///   - `exclusive`: Whether the loop is the only caller of its body.
     ///   - `capacity`: Number of pairs of tensor maps that fit in the kernel arguments.
-    pub(super) fn plan_product_ring<Extension: KernelExtension + Into<GpuOperation>>(
+    ///   - `budget`: Shared memory available to an inferred ring, before accounting for other live values.
+    pub(super) fn plan_product_ring<Extension: GpuExtension>(
         &mut self,
         kernel: &VerifiedKernel<'_, Extension>,
-        target: &Target,
         options: &Options,
         id: InstructionId,
         requested: usize,
         exclusive: bool,
         capacity: usize,
+        budget: Option<usize>,
     ) -> bool {
         let arena = kernel.definition().body();
         let body = arena.region(arena.instruction(id).unwrap().regions()[1]).unwrap();
         if !body.instructions().iter().any(|instruction| {
-            matches!(tmem_operation(instruction), Some(TmemOperation::Mma { accumulate: true, left_in_tmem: false }))
+            matches!(
+                tmem_operation(instruction),
+                Some(TmemOperation::Mma {
+                    accumulate: Accumulation::Constant(true) | Accumulation::Runtime,
+                    left_in_tmem: false
+                })
+            )
         }) {
             return false;
         }
 
-        let ring =
-            ProductRing::new(kernel, target, options, id, requested, exclusive).and_then(|(ring, loads, pair)| {
+        let ring = ProductRing::new(kernel, self.launch, options, id, requested, budget, exclusive).and_then(
+            |(ring, loads, pair)| {
                 // Products with the same tensor maps share their buffers, as [`Self::plan_matrix_transfers`] describes.
                 let transfers = &mut self.matrix.transfers;
-                if !transfers.values().any(|other| *other == pair) {
+                if let Some(copies) = transfers.values_mut().find(|copies| **copies == pair) {
+                    MatrixCopy::share(copies, pair);
+                } else {
                     if transfers.len() >= capacity {
                         return Err("the matrix descriptors do not fit");
                     }
                     transfers.insert(ring.product, pair);
                 }
 
-                self.pipeline_loads.extend(loads.map(|load| (load, LoopLoad::Matrix)));
+                // The first two instructions of a leading product load the tiles of one more iteration.
+                // The pipeline of an outer loop still has to copy those that the schedule names.
+                let leading = ring.leading.into_iter().flat_map(|leading| leading.into_iter().take(2));
+                let leading = leading.filter(|id| self.choices.loads().all(|(load, ..)| load != *id));
+                let leading = leading.collect::<Vec<_>>();
+
+                self.pipeline_loads.extend(loads.into_iter().chain(leading).map(|load| (load, LoopLoad::Matrix)));
+
                 Ok(ring)
-            });
+            },
+        );
 
         let planned = ring.is_ok();
         self.product_rings.insert(id, ring);
@@ -1312,7 +1501,8 @@ impl Plan {
             .any(|ring| ring.leading.is_some_and(|leading| leading.contains(&id)))
     }
 
-    /// Gives the packing buffers of each ring one slot per stage and adds a buffer for its barriers.
+    /// Gives the packing buffers of each ring one slot per stage and adds a buffer for its barriers, unless the
+    /// barriers of a [product stream](Plan::stream) serve all rings.
     ///
     /// Another product with the same tensor maps can own the buffers or use only their first slot. Two rings that share
     /// the buffers never run at the same time, so the deeper one determines their size.
@@ -1330,7 +1520,9 @@ impl Plan {
                 let count = buffer.static_shape().unwrap().dimensions()[0];
                 *buffer = ArrayType::new_static(buffer.data_type(), [stages * count]);
             }
-            buffers.push(ArrayType::new_static(DataType::U64, [ProductBarrier::count(stages)]));
+            if self.stream.is_none() {
+                buffers.push(ArrayType::new_static(DataType::U64, [ProductBarrier::count(stages)]));
+            }
         }
     }
 }
@@ -1347,7 +1539,8 @@ struct ProductRun<'o, 'c, 't> {
     /// Positions of resident matrices and row state hold `None` because those values are supplied separately.
     captures: Vec<Option<Lowered<'c, 't>>>,
 
-    /// Shared memory descriptor of the suffix of the first invariant input, when only its prefix fits in tensor memory.
+    /// Descriptor of the part of the first invariant input in shared memory. With two groups of rows
+    /// this can be the entire input.
     suffix: Option<KernelValue<'c, 't>>,
 
     /// Shared memory descriptor of the invariant input of the second projection.
@@ -1361,6 +1554,9 @@ struct ProductRun<'o, 'c, 't> {
 
     /// Tensor memory address of the first column of the allocation that all loops share. The sum starts there.
     tensor: KernelValue<'c, 't>,
+
+    /// Which of the two 128-row groups owns this thread, when each group has a dedicated intermediate slot.
+    row_group: Option<KernelValue<'c, 't>>,
 
     /// Shared memory byte address of the first copy slot.
     shared: KernelValue<'c, 't>,
@@ -1422,7 +1618,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let input = pipeline.input.as_ref().unwrap().parameter().unwrap();
             let source = values[input.index()].as_ref().unwrap().reference();
             let starts = [self.index(block, 0)?, self.index(block, 2 * layout.invariant_columns())?];
-            let window = self.window(block, source, &starts, &[128, layout.shared_suffix()])?;
+            let window = self.window(block, source, &starts, &[layout.rows(), layout.shared_suffix()])?;
             Some(self.tmem_product_input(block, &window, self.storage[&slot(2)].memref())?)
         } else {
             None
@@ -1471,14 +1667,15 @@ impl<'c, 't> Lowering<'c, 't> {
             // Check the issued projections and packed rows independently of the stride reserved by placement.
             let projections = pair.first().into_iter().chain(pair.additional()).count();
             let required = (projections * pair.width()).max(pair.width() / 2);
+            let required = if pair.double_buffers_rows() { 2 * required } else { required };
             synchronization.validate_columns(
                 columns,
-                pair.first().map(|_| {
+                pair.first().filter(|_| layout.invariant_columns() > 0).map(|_| {
                     let width = layout.invariant_columns();
                     layout.invariant()..layout.invariant() + width
                 }),
                 [0, 1].map(|slot| layout.intermediate(slot)..layout.intermediate(slot) + layout.stride()),
-                pair.update().map(|_| 0..layout.channels()),
+                pair.update().map(|_| 0..layout.sum_columns()),
                 required,
             )?;
 
@@ -1490,6 +1687,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 start,
                 count,
                 tensor,
+                row_group: None,
                 shared,
                 barriers,
                 synchronization,
@@ -1502,16 +1700,29 @@ impl<'c, 't> Lowering<'c, 't> {
             self.product_barriers(block, &run, true)?;
 
             self.issue_products(block, &mut run)?;
-            state = self.compute_product_rows(block, |this, block| {
+            state = self.compute_product_rows(block, layout.rows(), |this, block| {
+                let (sum_base, input_base) = if layout.rows() == 256 {
+                    let rows = this.index(block, 128)?;
+                    let group = append(block, arith::divui(this.thread, rows, location)?)?;
+                    let group = append(block, arith::index_castui(group, word, location)?)?;
+                    run.row_group = Some(group);
+                    let sum = this.product_slot(block, row_base, group, 2, layout.channels())?;
+                    let input = this.product_slot(block, row_base, group, 2, layout.invariant_columns() / 2)?;
+                    (sum, input)
+                } else {
+                    (row_base, row_base)
+                };
                 if index == 0 {
                     this.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
 
-                    if let Some(input) = &pipeline.input {
-                        this.initialize_matrix(block, row_base, layout.invariant(), input, values)?;
+                    if let Some(input) = &pipeline.input
+                        && layout.invariant_columns() > 0
+                    {
+                        this.initialize_matrix(block, input_base, layout.invariant(), input, values)?;
                     }
 
                     if let Some(sum) = &pipeline.sum {
-                        this.initialize_matrix(block, row_base, 0, sum, values)?;
+                        this.initialize_matrix(block, sum_base, 0, sum, values)?;
                     }
 
                     for initial in &pipeline.initial {
@@ -1526,7 +1737,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
 
                 let zero = this.integer(block, 32, 0)?;
-                this.product_event(block, &mut run, pipelines::INITIALIZE, zero)?;
+                let initialize = ProductAction::Initialize { warps: layout.rows() / 32 };
+                this.product_event(block, &mut run, initialize, zero)?;
 
                 let mut updated = this.product_iterations(block, count, &state, |this, block, iteration, state| {
                     this.update_product_rows(block, &mut run, body, row_base, iteration, inputs, state)
@@ -1539,7 +1751,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     let counter_type = body.atoms()[counter.index()].r#type().as_array_type().unwrap().data_type();
                     let counter_type = element_type(this.mlir_context, counter_type)?;
                     updated.push(append(block, arith::index_castui(upper, counter_type, location)?)?);
-                    this.store_outputs(block, row_base, Some(layout.channels()), &pipeline.epilogue, &updated, values)?;
+                    this.store_outputs(block, sum_base, Some(layout.channels()), &pipeline.epilogue, &updated, values)?;
                     updated.clear();
                 }
 
@@ -1554,16 +1766,17 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_release_columns(block, tensor, columns)
     }
 
-    /// Runs the operations built by `emit` on the 128 computation threads and returns the values from `emit`. Each
+    /// Runs the operations built by `emit` on the computation threads and returns the values from `emit`. Each
     /// computation thread gets its own row state. The threads of the other two warps get undefined values, which they
     /// never read.
     fn compute_product_rows(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
+        rows: usize,
         emit: impl FnOnce(&mut Self, &mut DetachedBlock<'c, 't>) -> Result<Vec<KernelValue<'c, 't>>, Error>,
     ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
         let location = self.location;
-        let limit = self.index(block, 128)?;
+        let limit = self.index(block, rows)?;
         let predicate =
             append(block, arith::cmpi(self.thread, limit, IntegerComparisonPredicate::UnsignedLessThan, location)?)?;
         let mut active = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
@@ -1604,7 +1817,9 @@ impl<'c, 't> Lowering<'c, 't> {
         let stages = run.step.copies.stages();
         self.with_participants(block, Participants::CopyIssuer, |this, body| {
             let scales = run.step.scaled.as_ref().map_or(0, |scaled| scaled.barriers().len());
-            this.set_product_barriers(body, run.barriers, stages, scales, initialize)
+            let rows = run.step.pair.layout().rows();
+            let arrivals = single_block::arrivals(stages, scales, rows).enumerate();
+            this.set_product_barriers(body, run.barriers, arrivals, initialize)
         })?;
         if initialize {
             self.fence_async_shared(block)?;
@@ -1620,22 +1835,20 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     ///   - `block`: Block that receives the operations.
     ///   - `barriers`: 32-bit address of the first barrier.
-    ///   - `stages`: Number of slots in the copy ring.
-    ///   - `scales`: Number of additional barriers for the copies of scales.
+    ///   - `arrivals`: Physical slot and arrival count of each barrier used by the loop.
     ///   - `initialize`: Whether to initialize the barriers instead of invalidating them.
-    fn set_product_barriers(
+    pub(super) fn set_product_barriers(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         barriers: KernelValue<'c, 't>,
-        stages: usize,
-        scales: usize,
+        arrivals: impl Iterator<Item = (usize, usize)>,
         initialize: bool,
     ) -> Result<(), Error> {
-        for (index, arrivals) in pipelines::arrivals(stages, scales).enumerate() {
+        for (index, count) in arrivals {
             let address = self.add_offset(block, barriers, 8 * index)?;
             let pointer = self.shared_pointer_at(block, address)?;
             if initialize {
-                let count = self.integer(block, 32, arrivals as u64)?;
+                let count = self.integer(block, 32, count as u64)?;
                 block.append_operation(nvvm::mbarrier_init(&[pointer, count], &[], &[], false, self.location)?)?;
             } else {
                 block.append_operation(nvvm::mbarrier_inval(&[pointer], &[], &[], false, self.location)?)?;
@@ -1693,6 +1906,20 @@ impl<'c, 't> Lowering<'c, 't> {
         self.when(block, elected, emit)
     }
 
+    /// Commits all outstanding products of the calling thread to `barrier`, which receives one arrival when they
+    /// complete. In a cluster, the same barrier of the other block receives one as well.
+    pub(super) fn commit_products(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        barrier: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        if self.pair_rank.is_some() {
+            self.commit_split_product(block, barrier, 0b11)
+        } else {
+            self.commit_product(block, barrier)
+        }
+    }
+
     /// Commits all outstanding matrix products or scale copies of the calling thread to `barrier`, which receives one
     /// arrival when they complete. The thread that issued them must run the emitted operation. `barrier` is a pointer
     /// to a completion barrier in shared memory.
@@ -1736,18 +1963,29 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         };
 
-        let barrier = action.barrier();
-        let base = self.add_offset(block, barriers, barrier.offset(stages) * 8)?;
-        let address = self.product_slot(block, base, iteration, barrier.slots(stages), 8)?;
-        let pointer = self.shared_pointer_at(block, address)?;
+        let pointer = self.product_barrier(block, barriers, action.barrier(), stages, iteration)?;
         synchronization.record(action);
 
         Ok((iteration, pointer))
     }
 
+    /// Returns the shared pointer to the slot of `barrier` for `iteration` in a ring of `stages` inputs.
+    fn product_barrier(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        barriers: KernelValue<'c, 't>,
+        barrier: ProductBarrier,
+        stages: usize,
+        iteration: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let base = self.add_offset(block, barriers, barrier.offset(stages) * 8)?;
+        let address = self.product_slot(block, base, iteration, barrier.slots(stages), 8)?;
+        self.shared_pointer_at(block, address)
+    }
+
     /// Returns the parity of the barrier phase that belongs to `iteration` if `slots` barriers serve successive
     /// iterations in turn. See [`Self::product_slot`].
-    fn product_phase(
+    pub(super) fn product_phase(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         iteration: KernelValue<'c, 't>,
@@ -1789,18 +2027,38 @@ impl<'c, 't> Lowering<'c, 't> {
                 let index = self.product_index(block, run, iteration)?;
                 self.issue_product_copies(block, copies, &run.captures, index, slot, pointer)
             }
-            ProductAction::Project | ProductAction::Accumulate => {
+            ProductAction::Project | ProductAction::Multiply | ProductAction::Accumulate => {
                 let pair = run.step.pair;
                 let layout = pair.layout();
                 let project = action == ProductAction::Project;
                 let base = self.add_offset(block, run.tensor, layout.intermediate(0))?;
-                let tile = self.product_slot(block, base, iteration, 2, layout.stride())?;
-                let slot = self.product_slot(block, run.shared, iteration, stages, copies.slot_bytes())?;
-                let (left, output, width) = if project {
-                    (self.add_offset(block, run.tensor, layout.invariant())?, tile, pair.width())
+                let invariant = self.add_offset(block, run.tensor, layout.invariant())?;
+                let (iteration, tile, resident) = if layout.rows() == 128 {
+                    let tile = self.product_slot(block, base, iteration, 2, layout.stride())?;
+                    (iteration, tile, if project { invariant } else { run.tensor })
+                } else if pair.double_buffers_rows() {
+                    // Both projections commit together. Each group alternates its own two sets of columns.
+                    let group = usize::from(action == ProductAction::Accumulate);
+                    let base = self.add_offset(block, base, group * layout.stride())?;
+                    let tile = self.product_slot(block, base, iteration, 2, pair.width())?;
+                    let sum = self.add_offset(block, run.tensor, group * layout.channels())?;
+                    (iteration, tile, sum)
+                } else if project {
+                    // Projection 2n + g uses the staged input of iteration n and the invariant of group g.
+                    let tile = self.product_slot(block, base, iteration, 2, layout.stride())?;
+                    let input = self.product_slot(block, invariant, iteration, 2, layout.invariant_columns() / 2)?;
+                    let two = self.integer(block, 32, 2)?;
+                    let iteration = append(block, arith::divui(iteration, two, location)?)?;
+                    (iteration, tile, input)
                 } else {
-                    (tile, run.tensor, layout.channels())
+                    let group = usize::from(action == ProductAction::Accumulate);
+                    let tile = self.add_offset(block, base, group * layout.stride())?;
+                    let sum = self.add_offset(block, run.tensor, group * layout.channels())?;
+                    (iteration, tile, sum)
                 };
+                let slot = self.product_slot(block, run.shared, iteration, stages, copies.slot_bytes())?;
+                let (left, output, width) =
+                    if project { (resident, tile, pair.width()) } else { (tile, resident, layout.channels()) };
                 self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
                 if let Some(scaled) = &run.step.scaled
                     && (project || scaled.has_update())
@@ -1838,9 +2096,28 @@ impl<'c, 't> Lowering<'c, 't> {
                     self.tmem_product(block, left, right, output, layout, width, [data_type; 2], !project)
                 };
 
+                if project && pair.double_buffers_rows() {
+                    let descriptor = run.suffix.unwrap();
+                    issue(block, 0, ProductInput::Shared { descriptor, rows: 128 }, output)?;
+                    let stride = self.integer(block, 64, (128 * layout.shared_suffix() * 2 / 16) as u64)?;
+                    let descriptor = append(block, arith::addi(descriptor, stride, location)?)?;
+                    let output = self.add_offset(block, output, layout.stride())?;
+                    issue(block, 0, ProductInput::Shared { descriptor, rows: 128 }, output)?;
+                    return self.commit_product(block, pointer);
+                }
+
                 let pointer_type = self.mlir_context.llvm_pointer_type(6)?;
                 let tensor = append(block, llvm::inttoptr(left, pointer_type, self.location)?)?;
                 let input = match run.suffix {
+                    Some(shared) if project && layout.invariant_columns() == 0 => {
+                        // A shared descriptor counts 16-byte sectors. Each group owns 128 `BF16` rows.
+                        let zero = self.integer(block, 32, 0)?;
+                        let stride = 128 * layout.shared_suffix() * 2 / 16;
+                        let offset = self.product_slot(block, zero, step, 2, stride)?;
+                        let offset = append(block, arith::extui(offset, shared.r#type()?, location)?)?;
+                        let descriptor = append(block, arith::addi(shared, offset, location)?)?;
+                        ProductInput::Shared { descriptor, rows: 128 }
+                    }
                     Some(shared) if project => {
                         ProductInput::Split { tensor, shared, columns: layout.invariant_columns() }
                     }
@@ -1861,8 +2138,9 @@ impl<'c, 't> Lowering<'c, 't> {
                         issue(block, if project { 0 } else { inputs.len() - 1 }, input, output)?;
                     }
 
-                    // Both projections write disjoint columns in the same slot. One commit releases them together.
-                    self.commit_product(block, pointer)
+                    // The second update releases the shared input of both row groups. A projection in between
+                    // can complete its own slot earlier, but cannot release the input of the pending update.
+                    if action == ProductAction::Multiply { Ok(()) } else { self.commit_product(block, pointer) }
                 };
                 if run.step.scaled.is_some() { self.when_product_issuer(block, submit) } else { submit(block) }
             }
@@ -1954,7 +2232,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let copies = &run.step.copies;
         let transferred = copies.loads().iter().map(|load| load.bytes()).sum();
-        let [wait, copy] = pipelines::copies(copies.total_bytes(), transferred);
+        let [wait, copy] = single_block::copies(copies.total_bytes(), transferred);
         let stages = self.integer(block, 32, wait.distance(copies.stages()) as u64)?;
         let reuse = append(
             block,
@@ -2004,18 +2282,32 @@ impl<'c, 't> Lowering<'c, 't> {
         let pair = step.pair;
         let layout = pair.layout();
         let copies = &step.copies;
-        let rows = step.schedule.rows();
-        for &wait in rows.waits() {
-            self.product_event(block, run, wait, iteration)?;
-        }
+        let (rows, ordinal) = if let Some(group) = run.row_group {
+            // Each group publishes independently. A joint projection instead uses the iteration to
+            // select its barrier, so both groups acquire the same completion.
+            let first = append(block, arith::addi(iteration, iteration, location)?)?;
+            let ordinal = append(block, arith::addi(first, group, location)?)?;
+            let projection = if pair.double_buffers_rows() { iteration } else { ordinal };
+            self.product_event(block, run, ProductAction::WaitForProjection, projection)?;
+            (RowInputs::Projected, ordinal)
+        } else {
+            let rows = step.schedule.rows();
+            for &wait in rows.waits() {
+                self.product_event(block, run, wait, iteration)?;
+            }
+            (rows, iteration)
+        };
 
-        // The projections complete together. Each slot has a power-of-two width and two 256-column slots would
-        // leave no room for the sum, so the entire slot fits in one load of at most 128 columns.
+        // Each warp loads at most 128 columns. With two projections per group, the iteration selects
+        // the half of the slot containing this projection and later its packed update input.
         let base = self.add_offset(block, row_base, layout.intermediate(0))?;
-        let tile = self.product_slot(block, base, iteration, 2, layout.stride())?;
+        let tile = self.product_slot(block, base, ordinal, 2, layout.stride())?;
+        let tile =
+            if pair.double_buffers_rows() { self.product_slot(block, tile, iteration, 2, pair.width())? } else { tile };
+        let width = if run.row_group.is_some() { pair.width() } else { layout.stride() };
         let project = |block: &mut DetachedBlock<'c, 't>| {
             self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
-            self.tmem_load_vector(block, tile, 0, layout.stride())
+            self.tmem_load_vector(block, tile, 0, width)
         };
         if rows == RowInputs::Projected {
             let projections = project(block)?;
@@ -2075,33 +2367,43 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         let Some(left) = values.left() else {
-            self.product_event(block, run, pipelines::PUBLISH, iteration)?;
+            self.product_event(block, run, single_block::PUBLISH, ordinal)?;
             return Ok(values.into_updates());
         };
 
-        // An earlier update can run during the row operations. Its completion must precede any write to the sum.
-        let wait = step.schedule.previous(values.factor().is_some());
-        let first = self.integer(block, 32, wait.distance(copies.stages()) as u64)?;
-        let initialized = append(
-            block,
-            arith::cmpi(iteration, first, IntegerComparisonPredicate::UnsignedGreaterThanOrEqual, location)?,
-        )?;
-        self.when(block, initialized, |body| {
-            self.product_event(body, run, wait, iteration)?;
-            self.tmem_fence(body, nvvm::Tcgen05FenceKind::After)
-        })?;
+        // Only groups with a single projection per slot know that their projection completed the
+        // previous update. Otherwise, acquire the release before reusing the packed input or sum.
+        if run.row_group.is_none() || pair.double_buffers_rows() {
+            let wait = step.schedule.previous(values.factor().is_some());
+            let first = self.integer(block, 32, wait.distance(copies.stages()) as u64)?;
+            let initialized = append(
+                block,
+                arith::cmpi(iteration, first, IntegerComparisonPredicate::UnsignedGreaterThanOrEqual, location)?,
+            )?;
+            self.when(block, initialized, |body| {
+                self.product_event(body, run, wait, iteration)?;
+                self.tmem_fence(body, nvvm::Tcgen05FenceKind::After)
+            })?;
+        }
+
+        let row_base = if let Some(group) = run.row_group {
+            self.product_slot(block, row_base, group, 2, layout.channels())?
+        } else {
+            row_base
+        };
 
         if let Some(scale) = values.factor() {
-            // Tensor memory loads and stores are warp collectives. Skip the round trip only when every row has a factor
-            // of exactly one. The unordered comparison keeps NaNs on the multiplication path.
+            // All lanes of a warp must issue tensor memory loads and stores together. Skip rescaling only when
+            // every lane has a factor of one. The unordered comparison keeps NaNs on the multiplication path.
             let one = self.literal(block, DataType::F32, one_bits(DataType::F32))?;
             let changed =
                 append(block, arith::cmpf(scale, one, FloatingPointComparisonPredicate::NotEqual, location)?)?;
             let lanes = self.integer(block, 32, u64::from(u32::MAX))?;
             let rescale = self.integer_intrinsic(block, "llvm.nvvm.vote.any.sync", &[lanes, changed], 1)?;
             self.when(block, rescale, |block| {
-                // The next input stays live across this loop. Rescaling 128 columns at once caused spills on the B200.
-                let width = layout.channels().min(64);
+                // Keep the next input live while rescaling. With two row groups, even 64 columns at
+                // a time spilled registers on the B200.
+                let width = layout.channels().min(if run.row_group.is_some() { 32 } else { 64 });
                 let scale = self.broadcast_vector(block, scale, width)?;
                 for column in (0..layout.channels()).step_by(width) {
                     let sum = self.tmem_load_vector(block, row_base, column, width)?;
@@ -2126,7 +2428,7 @@ impl<'c, 't> Lowering<'c, 't> {
             )?;
             self.tmem_store_vector(block, tile, 0, packed)?;
         }
-        self.product_event(block, run, pipelines::PUBLISH, iteration)?;
+        self.product_event(block, run, single_block::PUBLISH, ordinal)?;
 
         Ok(values.into_updates())
     }
@@ -2166,7 +2468,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Emits the loops of the copy issuer and the matrix warp. The computation threads skip both loops.
     ///
-    /// The copy issuer runs one step per iteration. [`PipelineStep`] specifies the work of the matrix warp, where
+    /// The copy issuer runs one step per iteration. [`SingleBlockStep`] specifies the work of the matrix warp, where
     /// `count` is the number of iterations.
     ///
     ///   | Products              | Steps       | Work in Step `n`                                                    |
@@ -2193,10 +2495,17 @@ impl<'c, 't> Lowering<'c, 't> {
             Ok(())
         })?;
 
+        if run.step.pair.layout().rows() == 256 {
+            // Elect once so the assembler can keep matrix descriptors in uniform registers across the loop.
+            return self.with_participants(block, Participants::ProductWarp, |this, block| {
+                this.elected(block, |this, block| this.issue_paired_rows(block, run))
+            });
+        }
+
         let schedule = run.step.schedule;
         let count = run.count;
         let participants =
-            if run.step.scaled.is_some() { Participants::TensorWarp } else { Participants::TensorIssuer };
+            if run.step.scaled.is_some() { Participants::ProductWarp } else { Participants::TensorIssuer };
         self.with_participants(block, participants, |this, block| {
             let zero = this.integer(block, 32, 0)?;
             let issues = schedule.issues();
@@ -2245,20 +2554,105 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
+    /// Issues products for two groups of rows that share each staged right-hand side. Each group reads
+    /// its projection, rescales its sum and publishes its update input independently.
+    ///
+    /// ```text
+    ///                 One projection per group             Two projections per group
+    ///     warmup      project 0 for both groups            project 0 for both groups
+    ///     step n      update n → project n+1 for group 0   project n+1 for both groups
+    ///                 update n → project n+1 for group 1   update n for both groups
+    /// ```
+    ///
+    /// The issuer omits both projections at the end. PTX orders a matrix input read before a subsequent matrix
+    /// output write by the same warp with the same CTA group size. With one projection per group, projection
+    /// `n+1` can therefore overwrite the input of update `n`. Its commit also covers that update.
+    ///
+    /// With double buffering, projection `n+1` overwrites the input of update `n-1`. Both groups can compute
+    /// their next rows during update `n`, but must acquire that update before rescaling either sum.
+    fn issue_paired_rows(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        run: &mut ProductRun<'_, 'c, 't>,
+    ) -> Result<(), Error> {
+        let zero = self.integer(block, 32, 0)?;
+        let one = self.integer(block, 32, 1)?;
+        let buffered = run.step.pair.double_buffers_rows();
+
+        self.product_event(block, run, ProductAction::WaitForInitial, zero)?;
+        let active = append(block, arith::cmpi(run.count, zero, IntegerComparisonPredicate::NotEqual, self.location)?)?;
+        self.when(block, active, |body| {
+            self.product_event(body, run, ProductAction::WaitForInput, zero)?;
+            self.product_event(body, run, ProductAction::Project, zero)?;
+            if !buffered {
+                self.product_event(body, run, ProductAction::Project, one)?;
+            }
+
+            Ok(())
+        })?;
+
+        self.product_iterations(block, run.count, &[], |this, block, iteration, _| {
+            let next = this.add_offset(block, iteration, 1)?;
+            let more = append(
+                block,
+                arith::cmpi(next, run.count, IntegerComparisonPredicate::UnsignedLessThan, this.location)?,
+            )?;
+            let first = append(block, arith::addi(iteration, iteration, this.location)?)?;
+            let second = this.add_offset(block, first, 1)?;
+            let following = this.add_offset(block, first, 2)?;
+
+            if buffered {
+                this.when(block, more, |body| {
+                    this.product_event(body, run, ProductAction::WaitForInput, next)?;
+                    this.product_event(body, run, ProductAction::Project, next)
+                })?;
+            }
+
+            this.product_event(block, run, ProductAction::WaitForRows, second)?;
+            this.product_event(block, run, ProductAction::Multiply, iteration)?;
+            if !buffered {
+                this.when(block, more, |body| {
+                    this.product_event(body, run, ProductAction::WaitForInput, next)?;
+                    this.product_event(body, run, ProductAction::Project, following)
+                })?;
+            }
+
+            this.product_event(block, run, ProductAction::WaitForRows, following)?;
+            this.product_event(block, run, ProductAction::Accumulate, next)?;
+            if !buffered {
+                this.when(block, more, |body| {
+                    let last = this.add_offset(body, following, 1)?;
+                    this.product_event(body, run, ProductAction::Project, last)
+                })?;
+            }
+
+            Ok(Vec::new())
+        })?;
+
+        Ok(())
+    }
+
     /// Emits a loop whose copies run ahead of its products and waits for the final sum. Every thread of the block runs
     /// the emitted code.
     ///
     /// The emitted code runs in the following order:
     ///
-    ///   1. The copy issuer, which is the first thread of the last warp, initializes the barriers of the ring. A block
-    ///      barrier publishes them together with the completion barrier of the final wait.
-    ///   2. The copy issuer and the tensor issuer run separate loops over the same iterations. The copy issuer then
-    ///      drains the ring, i.e., it waits until the products of all slots finish, and invalidates the barriers.
-    ///   3. The commit and the wait from the loop body run once. The commit tracks every earlier product of the tensor
-    ///      issuer. The block barrier of the wait publishes the sum and lets the block reuse the storage of the ring.
+    ///   1. The copy warp initializes the ring barriers. It is the last warp before any store warpgroup. A block
+    ///      barrier publishes the ring and final completion barriers together.
+    ///   2. The copy warp and the product warp run separate loops over the same iterations. The copy warp then drains
+    ///      the ring, i.e., it waits until the products of all slots finish, and invalidates the barriers. A second
+    ///      warpgroup, when present, stores the preceding result during these loops.
+    ///   3. The commit and the wait from the loop body run once. The product warp elects the thread that has issued
+    ///      every product for the commit. The block barrier of the wait publishes the sum and lets the block reuse the
+    ///      storage of the ring.
     ///
-    /// In a cluster, the copy issuer of each block transfers the part of its own block and credits the barrier of the
-    /// first block. The tensor issuer runs only there. The completion of each product arrives at both blocks.
+    /// In a cluster, the copy warp of each block transfers the part of its own block and credits the barrier of the
+    /// first block. The product warp runs only there. The completion of each product arrives at both blocks.
+    ///
+    /// On compute capability 10.7 with PTX 9.4, a two-stage ring can refill the left input as soon as the tensor
+    /// cores have read it. By then the product warp has already acquired the previous input barrier, so the copy warp
+    /// can charge it for both new transfers. The right input still waits for full completion. The next product waits
+    /// for both transfers, and only the full completion signal releases the sum.
     ///
     /// # Parameters
     ///
@@ -2274,7 +2668,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     /// Returns an error if the simulated protocol of the loop is invalid.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn product_ring<Extension: KernelExtension + Into<GpuOperation>>(
+    pub(super) fn product_ring<Extension: GpuExtension>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         plan: &Plan,
@@ -2284,48 +2678,62 @@ impl<'c, 't> Lowering<'c, 't> {
         counter: usize,
         range: Range<usize>,
     ) -> Result<(), Error> {
+        debug_assert!(self.pair_base.is_none());
+
         let location = self.location;
-        let ProductRing { product, completion: [commit, wait], leading, stages } = ring;
-        let range = range.start - usize::from(leading.is_some())..range.end;
+        let ProductRing { product, completion: [commit, wait], stages, .. } = ring;
+        let starts_sum = ring.initializes();
+        let range = ring.iterations(range);
         let parent = self.current_instruction.replace(product);
 
-        let instruction = &body.instructions()[product.index()];
-        let &[left, right, accumulator] = instruction.inputs() else { unreachable!() };
-        let position = body.input_ids().iter().position(|&input| input == accumulator).unwrap();
-        let Lowered::Tmem(destination) = &carries[position] else { unreachable!() };
-        let owner = ValueId::new(body.id(), instruction.outputs()[0]);
+        let destination = ring_destination(ring, body, carries);
+        let owner = ValueId::new(body.id(), body.instructions()[product.index()].outputs()[0]);
         let completion = self.storage[plan.matrix.slots.get(&owner).unwrap_or(&owner)].memref();
 
         // Both issuers address the slots and the barriers with 32-bit shared memory addresses.
         let transport = plan.matrix.transports.get(&product).copied().unwrap_or(product);
-        let [rows, columns] = plan.matrix.transfers[&transport];
-        let word = self.mlir_context.signless_integer_type(32);
-        let mut addresses = Vec::with_capacity(3);
-        for &buffer in &self.instruction_scratch[&transport] {
-            let address = append(block, memref::extract_aligned_pointer_as_index(buffer, location)?)?;
-            addresses.push(append(block, arith::index_castui(address, word, location)?)?);
-        }
-        let [left_slots, right_slots, barriers] = addresses[..] else { unreachable!() };
+        let transfers = plan.matrix.transfers[&transport];
+        let [left_slots, right_slots, barriers] = self.ring_addresses(block, transport)?[..] else { unreachable!() };
+        let slots = [left_slots, right_slots];
 
-        // Thread zero can issue the products, so the copies need a different thread.
-        let copier = Participants::Thread(self.synchronization[0].participants().get() - 32);
-        self.with_participants(block, copier, |this, block| {
-            this.set_product_barriers(block, barriers, stages, 0, true)
+        // Explicit products have no row computations or projections. Only an early release of the left input
+        // uses the two projection slots to mirror the release protocol, including the final drain.
+        let early =
+            self.early_tmem_release && stages == ProductBarrier::Projection.slots(stages) && range.len() > stages;
+        let arrivals = || {
+            [ProductBarrier::Input, ProductBarrier::Projection, ProductBarrier::Release]
+                .into_iter()
+                .filter(|&barrier| early || barrier != ProductBarrier::Projection)
+                .flat_map(|barrier| {
+                    let first = barrier.offset(stages);
+                    (first..first + barrier.slots(stages)).map(move |index| (index, barrier.arrivals()))
+                })
+        };
+
+        self.with_participants(block, Participants::CopyWarp, |this, block| {
+            this.elected(block, |this, block| this.set_product_barriers(block, barriers, arrivals(), true))
         })?;
-        let token = TmemToken::new(owner, self.tmem_issue_barrier(block, completion)?);
 
-        // The product needs both inputs in full. Each block transfers its own part, and all blocks credit one barrier.
-        let expected = [left, right]
-            .map(|input| array_type(body, input).element_count().unwrap().unwrap() * (rows.data_type().bit_width() / 8))
-            .iter()
-            .sum();
-        let transferred = self.synchronization.len() * (rows.bytes() + columns.bytes());
-        let [reuse, copy] = pipelines::copies(expected, transferred);
+        // The two warps have fenced their own barriers. The ring reads fresh transfers from global memory,
+        // so neither block needs to publish ordinary shared writes to its partner.
+        let completion = self.shared_pointer(block, completion)?;
+        self.set_transaction_barriers(block, &[completion])?;
+        self.record_pair_event(SynchronizationEvent::InitializeSignals)?;
+        self.rendezvous(block)?;
+        self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
+        let token = TmemToken::new(owner, completion);
+
+        if self.deferred_store.is_some() {
+            self.store_previous(block)?;
+        }
+
+        let [expected, transferred] = ring_bytes(ring, body, transfers, self.synchronization.len());
+        let [reuse, copy] = single_block::copies(expected, transferred);
 
         let mut synchronization = ProductSynchronization::new(product, stages);
         let count = self.integer(block, 32, range.len() as u64)?;
         let mut windows = None;
-        self.with_participants(block, copier, |this, block| {
+        self.with_participants(block, Participants::CopyWarp, |this, block| {
             let mut values = this.region_values(block, plan, body, carries)?;
             let start = this.literal(block, DataType::I64, range.start as u64)?;
             this.product_iterations(block, count, &[], |this, block, iteration, _| {
@@ -2335,48 +2743,47 @@ impl<'c, 't> Lowering<'c, 't> {
                     arith::cmpi(iteration, depth, IntegerComparisonPredicate::UnsignedGreaterThanOrEqual, location)?,
                 )?;
                 this.when(block, reused, |block| {
-                    this.await_product(block, barriers, &mut synchronization, reuse, iteration)
+                    if early {
+                        let previous = append(block, arith::subi(iteration, depth, location)?)?;
+                        this.await_left_read(
+                            block,
+                            barriers,
+                            &mut synchronization,
+                            ProductAction::WaitForLeft,
+                            previous,
+                        )
+                    } else {
+                        this.await_product(block, barriers, &mut synchronization, reuse, iteration)
+                    }
                 })?;
 
-                // Evaluate the index arithmetic of the body for this iteration. Its loads only select windows.
-                let input = body.input_ids()[counter];
-                let index = append(block, arith::extui(iteration, start.r#type()?, location)?)?;
-                let index = append(block, arith::addi(start, index, location)?)?;
-                values[input.index()] = Some(Lowered::Array(Buffer {
-                    owner: ValueId::new(body.id(), input),
-                    storage: Storage::View(Rc::new(ScalarView::Uniform(index))),
-                    r#type: array_type(body, input),
-                }));
-                for (index, instruction) in body.instructions().iter().enumerate() {
-                    if matches!(instruction.operation(), KernelOperation::Extension(_)) {
-                        continue;
+                let sources = this.ring_windows(block, plan, ring, body, &mut values, (counter, start), iteration)?;
+                let barrier = this.product_barrier(block, barriers, copy.barrier(), stages, iteration)?;
+
+                // One election covers both inputs unless the warp has to wait again before it refills the right one.
+                let groups: &[&[usize]] = if early { &[&[0], &[1]] } else { &[&[0, 1]] };
+                for &axes in groups {
+                    if axes[0] == 1 {
+                        this.when(block, reused, |block| {
+                            this.await_product(block, barriers, &mut synchronization, reuse, iteration)
+                        })?;
                     }
-                    let id = InstructionId::new(body.id(), index);
-                    this.current_instruction = Some(id);
-                    this.instruction(block, plan, body, index, &mut values, &mut None)
-                        .map_err(|error| error.at_instruction(id, instruction.provenance()))?;
-                }
-                this.current_instruction = Some(product);
 
-                let (_, mut barrier) = this.product_site(block, barriers, &mut synchronization, copy, iteration)?;
-                let bytes = this.integer(block, 32, expected as u64)?;
-                if let Some(rank) = this.cluster_rank {
-                    let zero = this.index(block, 0)?;
-                    let first = append(block, arith::cmpi(rank, zero, IntegerComparisonPredicate::Equal, location)?)?;
-                    this.when(block, first, |block| this.expect_transfer(block, barrier, bytes))?;
-                    let leader = this.integer(block, 32, 0)?;
-                    barrier = this.mapped_barrier(block, barrier, leader)?;
-                } else {
-                    this.expect_transfer(block, barrier, bytes)?;
-                }
+                    this.elected(block, |this, block| {
+                        synchronization.record_election(ProductRole::Copy);
+                        if axes[0] == 0 {
+                            this.expect_ring_inputs(block, barrier, expected)?;
+                        }
+                        for &axis in axes {
+                            this.copy_ring_input(block, &sources, transfers, axis, slots, stages, iteration, barrier)?;
+                        }
 
-                let sources = [left, right].map(|input| values[input.index()].as_ref().unwrap().reference().clone());
-                for (axis, (matrix, slots)) in [(rows, left_slots), (columns, right_slots)].into_iter().enumerate() {
-                    let window = this.partition_matrix(block, &sources[axis], axis, matrix)?;
-                    let starts = this.matrix_origin(block, &window)?;
-                    let slot = this.product_slot(block, slots, iteration, stages, matrix.bytes())?;
-                    let slot = this.shared_pointer_at(block, slot)?;
-                    this.copy_matrix(block, matrix, &starts, slot, barrier, this.tmem_group())?;
+                        // The slot counts as published once both transfers have been issued. Replay also needs the
+                        // position of the left transfer if that one runs ahead of the full release.
+                        synchronization.record(if axes.contains(&1) { copy } else { ProductAction::CopyLeft });
+
+                        Ok(())
+                    })?;
                 }
 
                 windows = Some(sources);
@@ -2390,44 +2797,65 @@ impl<'c, 't> Lowering<'c, 't> {
             let remaining = this.integer(block, 32, drained as u64)?;
             this.product_iterations(block, remaining, &[], |this, block, slot, _| {
                 let step = this.add_offset(block, slot, range.len() - drained + 1)?;
+                if early {
+                    let iteration = this.add_offset(block, slot, range.len() - drained)?;
+                    let action = ProductAction::DrainLeft;
+                    this.await_left_read(block, barriers, &mut synchronization, action, iteration)?;
+                }
                 this.await_product(block, barriers, &mut synchronization, ProductAction::Drain, step)?;
                 Ok(Vec::new())
             })?;
 
-            this.set_product_barriers(block, barriers, stages, 0, false)
+            this.elected(block, |this, block| {
+                synchronization.record_election(ProductRole::Copy);
+                synchronization.record_effect(ProductRole::Copy);
+                this.set_product_barriers(block, barriers, arrivals(), false)
+            })
         })?;
 
-        self.with_participants(block, Participants::TensorIssuer, |this, block| {
+        self.with_participants(block, Participants::ProductWarp, |this, block| {
             this.product_iterations(block, count, &[], |this, block, iteration, _| {
                 this.await_product(block, barriers, &mut synchronization, ProductAction::WaitForInput, iteration)?;
                 this.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
 
-                let left = this.product_slot(block, left_slots, iteration, stages, rows.bytes())?;
-                let right = this.product_slot(block, right_slots, iteration, stages, columns.bytes())?;
-                let accumulate = if leading.is_some() {
-                    let zero = this.integer(block, 32, 0)?;
-                    let later = arith::cmpi(iteration, zero, IntegerComparisonPredicate::NotEqual, location)?;
-                    Accumulate::Runtime(append(block, later)?)
-                } else {
-                    Accumulate::Constant(true)
-                };
+                this.elected(block, |this, block| {
+                    synchronization.record_election(ProductRole::Product);
+                    let first = starts_sum.then_some(iteration);
+                    this.record_store(StoreAction::Multiply);
+                    this.accumulate_ring_product(block, transfers, slots, stages, iteration, destination, first)?;
+                    if early {
+                        synchronization.record(ProductAction::Multiply);
+                    }
 
-                this.tmem_accumulate_tiles(block, [rows, columns], [left, right], destination, accumulate)?;
+                    Ok(())
+                })?;
 
-                let step = this.add_offset(block, iteration, ProductAction::Accumulate.distance(stages))?;
-                let (_, release) =
-                    this.product_site(block, barriers, &mut synchronization, ProductAction::Accumulate, step)?;
-                if this.cluster_rank.is_some() {
-                    this.commit_collective_product(block, release, 0b11)?;
-                } else {
-                    this.commit_product(block, release)?;
-                }
+                // The commits cover the product because every election of a warp picks the same thread. On compute
+                // capability 10.0, a single election for both made long products slower.
+                this.elected(block, |this, block| {
+                    if early {
+                        let action = ProductAction::ReleaseLeft;
+                        let (_, left) = this.product_site(block, barriers, &mut synchronization, action, iteration)?;
+                        if this.pair_rank.is_some() {
+                            let mask = this.pair_mask(block, 0b11)?;
+                            this.void_intrinsic(block, "llvm.nvvm.tcgen05.commit.smem.a.read.mc.cg2", &[left, mask])?;
+                        } else {
+                            this.void_intrinsic(block, "llvm.nvvm.tcgen05.commit.smem.a.read.cg1", &[left])?;
+                        }
+                    }
+
+                    let step = this.add_offset(block, iteration, ProductAction::Accumulate.distance(stages))?;
+                    let (_, release) =
+                        this.product_site(block, barriers, &mut synchronization, ProductAction::Accumulate, step)?;
+                    this.commit_products(block, release)
+                })?;
 
                 Ok(Vec::new())
             })?;
 
             Ok(())
         })?;
+
         synchronization.simulate()?;
 
         // The checks of the block see one product that starts in the loop and completes at the final wait.
@@ -2437,13 +2865,13 @@ impl<'c, 't> Lowering<'c, 't> {
             destination,
             |rank| input_slice(&left, 0, rank),
             |rank| input_slice(&right, 1, rank),
-            leading.is_none(),
+            !starts_sum,
             None,
             None,
         )?;
 
         self.current_instruction = Some(commit);
-        self.tmem_commit(block, &token)?;
+        self.tmem_commit(block, &token, Participants::ProductWarp)?;
         self.current_instruction = Some(wait);
         self.tmem_wait(block, &token, plan.choices.barrier_tests())?;
         self.current_instruction = parent;
@@ -2451,11 +2879,187 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
+    /// Returns the 32-bit shared memory addresses of the buffers that belong to the rings with the copies of
+    /// `transport`, starting with the slots of both inputs.
+    pub(super) fn ring_addresses(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        transport: InstructionId,
+    ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
+        let word = self.mlir_context.signless_integer_type(32);
+        let mut addresses = Vec::with_capacity(3);
+        for &buffer in &self.instruction_scratch[&transport] {
+            let address = append(block, memref::extract_aligned_pointer_as_index(buffer, self.location)?)?;
+            addresses.push(append(block, arith::index_castui(address, word, self.location)?)?);
+        }
+        Ok(addresses)
+    }
+
+    /// Evaluates the index arithmetic of the loop body for one iteration of a [`ProductRing`] and returns the windows
+    /// that the product reads. Only the copy warp of a ring or a stream runs the emitted code.
+    ///
+    /// # Parameters
+    ///
+    ///   - `values`: Values of the body, which receive the results of this iteration.
+    ///   - `counter`: Position of the induction variable in the loop inputs and its first value in the ring.
+    ///   - `iteration`: Zero-based iteration of this ring as a 32-bit integer.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ring_windows<Extension: GpuExtension>(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        plan: &Plan,
+        ring: ProductRing,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        values: &mut [Option<Lowered<'c, 't>>],
+        (counter, start): (usize, KernelValue<'c, 't>),
+        iteration: KernelValue<'c, 't>,
+    ) -> Result<[Reference<'c, 't>; 2], Error> {
+        let input = body.input_ids()[counter];
+        let index = append(block, arith::extui(iteration, start.r#type()?, self.location)?)?;
+        let index = append(block, arith::addi(start, index, self.location)?)?;
+        values[input.index()] = Some(Lowered::Array(Buffer {
+            owner: ValueId::new(body.id(), input),
+            storage: Storage::View(Rc::new(ScalarView::Uniform(index))),
+            r#type: array_type(body, input),
+        }));
+
+        // The loads of the body only select windows.
+        for (index, instruction) in body.instructions().iter().enumerate() {
+            let id = InstructionId::new(body.id(), index);
+            if ring.predicate == Some(id) || matches!(instruction.operation(), KernelOperation::Extension(_)) {
+                continue;
+            }
+            self.current_instruction = Some(id);
+            self.instruction(block, plan, body, index, values, &mut None)
+                .map_err(|error| error.at_instruction(id, instruction.provenance()))?;
+        }
+        self.current_instruction = Some(ring.product);
+
+        let &[left, right, ..] = body.instructions()[ring.product.index()].inputs() else { unreachable!() };
+        Ok([left, right].map(|input| values[input.index()].as_ref().unwrap().reference().clone()))
+    }
+
+    /// Lets the input barrier of one iteration of a [`ProductRing`] expect the `expected` bytes from [`ring_bytes`].
+    ///
+    /// All blocks credit the barrier of the first one, which therefore expects the bytes of all of them. `barrier`
+    /// points to the barrier in the shared memory of the calling block. A single thread must run the emitted code.
+    pub(super) fn expect_ring_inputs(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        barrier: KernelValue<'c, 't>,
+        expected: usize,
+    ) -> Result<(), Error> {
+        let bytes = self.integer(block, 32, expected as u64)?;
+        if let Some(rank) = self.pair_rank {
+            let zero = self.index(block, 0)?;
+            let first = append(block, arith::cmpi(rank, zero, IntegerComparisonPredicate::Equal, self.location)?)?;
+            self.when(block, first, |block| self.expect_transfer(block, barrier, bytes))
+        } else {
+            self.expect_transfer(block, barrier, bytes)
+        }
+    }
+
+    /// Issues the copy of one input for one iteration of a [`ProductRing`]. Each block transfers its own part and
+    /// credits the barrier of the first block. A single thread must run the emitted code after
+    /// [`Self::expect_ring_inputs`].
+    ///
+    /// # Parameters
+    ///
+    ///   - `sources`: Windows of both inputs from [`Self::ring_windows`].
+    ///   - `transfers`: Copies of both inputs in one block.
+    ///   - `axis`: Position of the input to copy.
+    ///   - `slots`: 32-bit shared addresses of the slots of both inputs.
+    ///   - `stages`: Number of slots.
+    ///   - `iteration`: Iteration that selects the slot, as a 32-bit integer.
+    ///   - `barrier`: Pointer to the input barrier of the iteration in the shared memory of the calling block.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn copy_ring_input(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        sources: &[Reference<'c, 't>; 2],
+        transfers: [MatrixCopy; 2],
+        axis: usize,
+        slots: [KernelValue<'c, 't>; 2],
+        stages: usize,
+        iteration: KernelValue<'c, 't>,
+        barrier: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        let matrix = transfers[axis];
+        let window = self.partition_matrix(block, &sources[axis], axis, matrix)?;
+        let starts = self.matrix_origin(block, &window)?;
+        let slot = self.product_slot(block, slots[axis], iteration, stages, matrix.bytes())?;
+        let slot = self.shared_pointer_at(block, slot)?;
+        let barrier = if self.pair_rank.is_some() {
+            let leader = self.integer(block, 32, 0)?;
+            self.mapped_barrier(block, barrier, leader)?
+        } else {
+            barrier
+        };
+
+        self.copy_matrix(block, matrix, &starts, slot, barrier, TmaLoad::Matrix(self.tmem_group()))
+    }
+
+    /// Issues the product of one iteration of a [`ProductRing`] without a commit. A single thread must run the emitted
+    /// code, and an election must have selected it (e.g., [`Lowering::elected`]). The assembler can then keep the
+    /// descriptors in uniform registers across all the instructions of one product.
+    ///
+    /// # Parameters
+    ///
+    ///   - `transfers`: Copies that wrote the slots.
+    ///   - `slots`: 32-bit shared addresses of the slots of both inputs.
+    ///   - `stages`: Number of slots.
+    ///   - `iteration`: Iteration that selects the slot, as a 32-bit integer.
+    ///   - `destination`: Tensor memory that holds the sum.
+    ///   - `first`: Zero-based iteration of this ring if its first product starts a new sum, or [`None`] if all
+    ///     products add to the sum that precedes the loop.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn accumulate_ring_product(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        transfers: [MatrixCopy; 2],
+        slots: [KernelValue<'c, 't>; 2],
+        stages: usize,
+        iteration: KernelValue<'c, 't>,
+        destination: &Tmem<'c, 't>,
+        first: Option<KernelValue<'c, 't>>,
+    ) -> Result<(), Error> {
+        let left = self.product_slot(block, slots[0], iteration, stages, transfers[0].bytes())?;
+        let right = self.product_slot(block, slots[1], iteration, stages, transfers[1].bytes())?;
+        let accumulate = if let Some(iteration) = first {
+            let zero = self.integer(block, 32, 0)?;
+            let later = arith::cmpi(iteration, zero, IntegerComparisonPredicate::NotEqual, self.location)?;
+            Accumulate::Runtime(append(block, later)?)
+        } else {
+            Accumulate::Constant(true)
+        };
+
+        self.tmem_accumulate_tiles(block, transfers, [left, right], destination, accumulate)
+    }
+
+    /// Waits for the last read of the left input of `iteration` and records `action`. The copy warp acquires each such
+    /// signal once, either before refilling the slot with [`ProductAction::WaitForLeft`] or before invalidating its
+    /// barrier at the end of [`Self::product_ring`] with [`ProductAction::DrainLeft`]. Unlike [`Self::await_product`],
+    /// this function takes the iteration that issued the product instead of the current step.
+    fn await_left_read(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        barriers: KernelValue<'c, 't>,
+        synchronization: &mut ProductSynchronization,
+        action: ProductAction,
+        iteration: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        let stages = synchronization.stages();
+        let barrier = self.product_barrier(block, barriers, action.barrier(), stages, iteration)?;
+        let phase = self.product_phase(block, iteration, stages)?;
+        synchronization.record(action);
+        self.await_completion(block, barrier, phase)
+    }
+
     /// Waits for the barrier that `action` acquires in a [`ProductRing`] and records the wait. The other parameters are
     /// those of [`Self::product_site`].
     ///
-    /// In a cluster, both blocks credit the inputs to the barrier of the first block, so the tensor issuer needs a wait
-    /// with cluster scope. The copy issuers wait for the completion signals that reach their own blocks.
+    /// In a pair, both blocks credit the inputs to the barrier of the first block and its commits signal both blocks.
+    /// Every wait of the ring therefore has cluster scope.
     fn await_product(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -2466,16 +3070,39 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let (iteration, barrier) = self.product_site(block, barriers, synchronization, action, step)?;
         let phase = self.product_phase(block, iteration, synchronization.stages())?;
-        if self.cluster_rank.is_some() && action == ProductAction::WaitForInput {
-            self.wait_leader(block, barrier, phase)
-        } else {
-            self.await_transfer(block, barrier, phase)
-        }
+        self.await_completion(block, barrier, phase)
     }
 }
 
+/// Returns the accumulator of the product in `ring` among the initial values of its loop.
+pub(super) fn ring_destination<'o, 'c, 't, Extension: KernelExtension>(
+    ring: ProductRing,
+    body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    carries: &'o [Lowered<'c, 't>],
+) -> &'o Tmem<'c, 't> {
+    let &[_, _, accumulator, ..] = body.instructions()[ring.product.index()].inputs() else { unreachable!() };
+    let position = body.input_ids().iter().position(|&input| input == accumulator).unwrap();
+    let Lowered::Tmem(destination) = &carries[position] else { unreachable!() };
+    destination
+}
+
+/// Returns the size in bytes of both inputs of the product in `ring` and the number of bytes that `transfers` copy for
+/// it in all `blocks`. The product needs both inputs in full. Each block transfers its own part.
+pub(super) fn ring_bytes<Extension: KernelExtension>(
+    ring: ProductRing,
+    body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    transfers: [MatrixCopy; 2],
+    blocks: usize,
+) -> [usize; 2] {
+    let inputs = body.instructions()[ring.product.index()].inputs().iter().zip(transfers);
+    let expected = inputs.map(|(&input, copy)| {
+        array_type(body, input).element_count().unwrap().unwrap() * (copy.data_type().bit_width() / 8)
+    });
+    [expected.sum(), blocks * transfers.map(MatrixCopy::bytes).iter().sum::<usize>()]
+}
+
 /// Returns whether an operation computes a dimension or converts one from or to a scalar.
-fn is_dimension_arithmetic<Extension: KernelExtension>(operation: &KernelOperation<Extension>) -> bool {
+pub(super) fn is_dimension_arithmetic<Extension: KernelExtension>(operation: &KernelOperation<Extension>) -> bool {
     matches!(
         operation,
         KernelOperation::Portable(
@@ -2487,36 +3114,46 @@ fn is_dimension_arithmetic<Extension: KernelExtension>(operation: &KernelOperati
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::num::NonZeroUsize;
 
     use pretty_assertions::assert_eq;
 
-    use ryft_core::DataType::{BF16, F32, U32};
+    use ryft_core::DataType::{BF16, F32, U32, U64};
     use ryft_core::{
         Add, ArrayIrType, ArrayType, Compare, Context as CoreContext, ConvertElementType, DataType, DimensionBounds,
-        DimensionFromScalar, DimensionToScalar, DimensionVariable, Div, NestedTracingContext, ProgramError,
-        ReferenceWrite, StagingContext, Sub, Tracer, TracingContext, bf16,
+        DimensionFromScalar, DimensionToScalar, DimensionVariable, Div, Mul, NamedAxes, NestedTracingContext,
+        ProgramError, ReferenceRead, ReferenceWrite, StagingContext, Sub, Tracer, TracingContext, bf16,
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompilationError, KernelCompiler,
         KernelCompilerConfiguration, KernelContextExtension, KernelDefinition, KernelInstructionLocation,
-        KernelParameterAccess, KernelSchedule, KernelSetting, KernelTracer, MappingExpression, ParameterWindow,
+        KernelParameter, KernelParameterAccess, KernelSchedule, KernelSetting, KernelTracer, MappingExpression,
+        ParameterWindow, TileLoadOperation,
     };
     use ryft_macros::kernel;
+    use ryft_mlir::dialects::builtin::VectorTypeDimension;
     use ryft_mlir::dialects::nvvm::{SharedSpace, Tcgen05FenceKind};
-    use ryft_mlir::{Block, Context, Module, Region};
+    use ryft_mlir::{Block, BlockArgumentRef, Context, Module, OperationResultRef, Region, Type};
 
-    use crate::kernels::gpu::lowering::dual::collective::tests::{Site, Thread};
+    #[cfg(feature = "xla")]
+    use ryft_xla::KernelCompilerBinding;
+
+    use crate::kernels::gpu::authoring::trace_event;
     use crate::kernels::gpu::lowering::tests::{
-        assert_serializes, constant_offset, double_projection_definition, integer_constant, loop_id, producer,
-        scaled_projection_definition,
+        Site, assert_serializes, constant_offset, double_projection_definition, integer_constant, loop_id, producer,
+        scaled_projection_definition, thread_sites,
     };
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
-    use crate::kernels::gpu::scheduling::{LoopWork, Schedule, SharedOffset};
+    use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, ProductSchedule, Schedule, SharedOffset};
     use crate::kernels::gpu::tests::{named_operations, operations, projection_definition};
-    use crate::kernels::gpu::{Compiler, LoopSchedule, Mma, Target};
+    use crate::kernels::gpu::{Compiler, GpuOperation, Mma, Target};
+
+    #[cfg(feature = "xla")]
+    use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel};
+    #[cfg(feature = "xla")]
+    use crate::xla::MosaicGpuCustomCallAdapter;
 
     use super::*;
 
@@ -2530,7 +3167,7 @@ mod tests {
     }
 
     /// Replaces the matrix of every iteration with its product with one tile, which the entry block selects at runtime.
-    #[kernel(crate = "ryft_kernels", inline_helpers(cells))]
+    #[kernel(crate = "ryft_kernels", inline(cells))]
     fn updated_products(
         #[input(data_type = BF16, rank = 2)] left: &Array,
         #[input(data_type = BF16, rank = 2)] right: &Array,
@@ -2559,7 +3196,7 @@ mod tests {
     }
 
     /// Adds products of transposed matrices, whose columns have factors, with tiles that two tables select.
-    #[kernel(crate = "ryft_kernels", inline_helpers(cells))]
+    #[kernel(crate = "ryft_kernels", inline(cells))]
     fn scaled_sum(
         #[input(data_type = BF16, rank = 2)] matrices: &Array,
         #[input(data_type = F32, rank = 2)] factors: &Array,
@@ -2599,19 +3236,35 @@ mod tests {
     ///
     /// Each program computes one output tile. The first product replaces the contents of the accumulator. `accumulate`
     /// receives the accumulator, both matrices and a scalar index, and it adds the products of the other `iterations`.
-    fn explicit_products(
-        [rows, columns, depth]: [usize; 3],
+    pub(crate) fn explicit_products(
+        tile: [usize; 3],
         iterations: usize,
         accumulate: impl FnOnce(&[KernelTracer<GpuOperation>]) -> Result<(), ProgramError>,
     ) -> KernelDefinition<GpuOperation> {
-        let length = (iterations + 1) * depth;
-        let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::parallel(2)]).unwrap();
+        product_tiles(tile, iterations + 1, [2, 2], false, |state| {
+            let zero = state[0].context().scalar::<i64>(0)?;
+            issue_product(&zero, state, tile, false, &[TmemOperation::Commit, TmemOperation::Wait])?;
+            accumulate(state)
+        })
+    }
+
+    /// Runs `products` on a grid of disjoint output tiles. Each program contracts `iterations` pairs of input tiles
+    /// into a single accumulator and stores the result.
+    fn product_tiles(
+        [rows, columns, depth]: [usize; 3],
+        iterations: usize,
+        tiles: [usize; 2],
+        read_back: bool,
+        products: impl FnOnce(&[KernelTracer<GpuOperation>]) -> Result<(), ProgramError>,
+    ) -> KernelDefinition<GpuOperation> {
+        let length = iterations * depth;
+        let grid = Grid::new(tiles.map(GridAxis::parallel).to_vec()).unwrap();
         let [row, column] = [0, 1].map(MappingExpression::GridCoordinate);
         let zero = MappingExpression::Constant(0);
         let parameters = [
-            ([2 * rows, length], [rows, length], [row.clone(), zero.clone()], KernelParameterAccess::ReadOnly),
-            ([length, 2 * columns], [length, columns], [zero, column.clone()], KernelParameterAccess::ReadOnly),
-            ([2 * rows, 2 * columns], [rows, columns], [row, column], KernelParameterAccess::WriteOnly),
+            ([tiles[0] * rows, length], [rows, length], [row.clone(), zero.clone()], KernelParameterAccess::ReadOnly),
+            ([length, tiles[1] * columns], [length, columns], [zero, column.clone()], KernelParameterAccess::ReadOnly),
+            ([tiles[0] * rows, tiles[1] * columns], [rows, columns], [row, column], KernelParameterAccess::WriteOnly),
         ]
         .map(|(shape, block_shape, indices, access)| {
             let window = ParameterWindow::BlockIndices {
@@ -2627,37 +3280,33 @@ mod tests {
             let [left, right, output] = references.as_slice() else { unreachable!() };
             let context = output.context();
             let allocation = TmemOperation::Allocate { rows: rows as u16, columns: columns as u16, data_type: F32 };
-            let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
+            let accumulator = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?.remove(0);
             let offset = coordinates[0].to_scalar()?.convert_element_type(DataType::I64)?;
             let state = [accumulator, left.clone(), right.clone(), offset];
-            let tile = [rows, columns, depth];
-            issue_product(
-                &context.scalar::<i64>(0)?,
-                &state,
-                tile,
-                false,
-                &[TmemOperation::Commit, TmemOperation::Wait],
-            )?;
-            accumulate(&state)?;
+            products(&state)?;
 
-            let result = context.bind(Extension(Tmem(TmemOperation::Load)), vec![], &state[..1])?;
+            let result = context.bind(Extension(Tmem(TmemOperation::Load.into())), vec![], &state[..1])?;
             output.write(&result[0].convert_element_type(BF16)?)?;
-            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &state[..1])?;
+            if read_back {
+                output.read()?;
+            }
+            context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], &state[..1])?;
             Ok(())
         })
         .unwrap()
     }
 
     /// Multiplies the tiles at `index` along the contraction and applies the operations in `completion` to the token.
-    fn issue_product<C>(
+    pub(crate) fn issue_product<C>(
         index: &Tracer<C>,
         state: &[Tracer<C>],
         [rows, columns, depth]: [usize; 3],
-        accumulate: bool,
+        accumulate: impl Into<Accumulation>,
         completion: &[TmemOperation],
     ) -> Result<(), ProgramError>
     where
-        C: StagingContext<
+        C: NamedAxes
+            + StagingContext<
                 Type = ArrayIrType,
                 Constant = ArrayIrValue<Array>,
                 Operation = KernelOperation<GpuOperation>,
@@ -2667,16 +3316,21 @@ mod tests {
         let zero = context.scalar::<i64>(0)?;
         let left = context.tile_load(&state[1], [rows, depth], &[zero.clone(), index.clone()], None::<bf16>)?;
         let right = context.tile_load(&state[2], [depth, columns], &[index.clone(), zero], None::<bf16>)?;
-        let product = Extension(Tmem(TmemOperation::Mma { accumulate, left_in_tmem: false }));
-        let token = context.bind(product, vec![], &[left, right, state[0].clone()])?;
+        let accumulate = accumulate.into();
+        let product = Extension(Tmem(TmemOperation::Mma { accumulate, left_in_tmem: false }.into()));
+        let mut inputs = vec![left, right, state[0].clone()];
+        if accumulate == Accumulation::Runtime {
+            inputs.push(index.greater_than(&context.scalar::<i64>(0)?)?);
+        }
+        let token = context.bind(product, vec![], &inputs)?;
         for &operation in completion {
-            context.bind(Extension(Tmem(operation)), vec![], &token)?;
+            context.bind(Extension(Tmem(operation.into())), vec![], &token)?;
         }
         Ok(())
     }
 
     /// Adds one product in each of `iterations` iterations. The loop body also runs `extend`.
-    fn accumulating_loop(
+    pub(crate) fn accumulating_loop(
         tile: [usize; 3],
         iterations: usize,
         mut extend: impl FnMut(&LoopTracer, &mut Vec<LoopTracer>) -> Result<(), ProgramError>,
@@ -2689,6 +3343,28 @@ mod tests {
             })?;
             Ok(())
         })
+    }
+
+    /// Starts the sum on the first iteration of a product loop.
+    pub(crate) fn runtime_product(
+        tile: [usize; 3],
+        iterations: usize,
+        tiles: [usize; 2],
+        read_back: bool,
+    ) -> KernelDefinition<GpuOperation> {
+        product_tiles(tile, iterations, tiles, read_back, |state| {
+            state[0].context().for_loop(0..iterations, None, state.to_vec(), |index, state| {
+                let completion = [TmemOperation::Commit, TmemOperation::Wait];
+                issue_product(&index, &state, tile, Accumulation::Runtime, &completion)?;
+                Ok(state)
+            })?;
+            Ok(())
+        })
+    }
+
+    /// Computes four disjoint tiles with a product ring and a full-width `BF16` store per program.
+    pub(crate) fn streamed_product(blocks: usize, columns: usize) -> KernelDefinition<GpuOperation> {
+        accumulating_loop([128 * blocks, columns, 64], 3, |_, _| Ok(()))
     }
 
     /// Computes the product at `leading(0)` before a loop that adds the one at `next(index)` for `index` in `1..4`.
@@ -2722,16 +3398,67 @@ mod tests {
         index.to_dimension(DimensionVariable::new("index", bounds))?.to_scalar()
     }
 
-    /// Returns a target whose blocks have 128 threads and as much shared memory as Blackwell offers to a kernel.
-    fn ring_target(blocks: usize) -> Target {
-        Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_blocks_per_cluster(blocks as u32)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap()
+    /// Issues one product of 128 rows and columns. Its right tile starts at row `4 * index` of the parameter, which
+    /// `tile_load` cannot express.
+    fn issue_offset_product<C>(index: &Tracer<C>, state: &[Tracer<C>], accumulate: bool) -> Result<(), ProgramError>
+    where
+        C: NamedAxes
+            + StagingContext<
+                Type = ArrayIrType,
+                Constant = ArrayIrValue<Array>,
+                Operation = KernelOperation<GpuOperation>,
+            >,
+    {
+        let context = index.context();
+        let zero = context.scalar::<i64>(0)?;
+        let left = context.tile_load(&state[1], [128, 64], &[zero.clone(), index.clone()], None::<bf16>)?;
+        let [row, column] = [(index.mul(&context.scalar::<i64>(4)?)?, 13), (zero, 1)].map(|(start, end)| {
+            let bounds = DimensionBounds::new(0, Some(end)).unwrap();
+            start.to_dimension(DimensionVariable::new("start", bounds))
+        });
+        let load = TileLoadOperation::new(vec![64, 128], BoundaryPolicy::InBounds)?;
+        let inputs = [state[2].clone(), row?, column?, context.scalar::<bf16>(0)?];
+        let right = context.bind(load, vec![], &inputs)?.remove(0);
+        let product = TmemOperation::Mma { accumulate: accumulate.into(), left_in_tmem: false };
+        let token = context.bind(Extension(Tmem(product.into())), vec![], &[left, right, state[0].clone()])?;
+        for operation in [TmemOperation::Commit, TmemOperation::Wait] {
+            context.bind(Extension(Tmem(operation.into())), vec![], &token)?;
+        }
+        Ok(())
+    }
+
+    /// Each group rescales its own sum between projections of the same staged keys.
+    #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+    fn paired_rows<const KEYS: usize>(
+        #[input(data_type = BF16, rank = 2)] queries: &Array,
+        #[input(data_type = BF16, rank = 2)] keys: &Array,
+        #[input(data_type = BF16, rank = 2)] values: &Array,
+        #[output(data_type = F32, shape = [256, 128])] output: &mut Array,
+    ) {
+        let query = queries.load();
+        let key_tiles = keys.tiles([KEYS, 128]).pad(0.0);
+        let value_tiles = values.tiles([KEYS, 128]).pad(0.0);
+        let mut total = zeros::<f32>([256, 128]);
+        let mut scale = zeros::<f32>([256, 1]);
+        for index in 0..4 {
+            let key = key_tiles.load([index as u32, 0u32]);
+            let value = value_tiles.load([index as u32, 0u32]);
+            let weights = query.dot::<f32>(key.transpose([1, 0]));
+            let peak = weights.reduce_max_keep_dims([1]);
+            total = total * peak + (weights as bf16).dot::<f32>(value);
+            scale += peak;
+        }
+        output.store(total / scale);
+    }
+
+    /// The larger rings require the full shared memory budget of a Blackwell block.
+    fn ring_target() -> Target {
+        Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap()
+    }
+
+    /// Keeps one computation warpgroup per block with either arrangement of the matrix issuers.
+    fn ring_launch(blocks: usize) -> Launch {
+        Launch::new(128).unwrap().with_blocks_per_cluster(blocks as u32).unwrap()
     }
 
     /// Returns the types of `shapes`.
@@ -2742,14 +3469,9 @@ mod tests {
     /// Checks the tensor memory allocation and returns whether each matrix instruction adds to its previous contents.
     fn accumulating_products(definition: &KernelDefinition, columns: i64) -> Vec<bool> {
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
         let options = Options::default().with_mma(Mma::Tmem);
-        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let schedule = KernelSchedule::new();
         Compiler.report(&kernel, &target, &options, &schedule).require_applied("product_pipeline").unwrap();
         let context = Context::new();
         let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
@@ -2833,7 +3555,7 @@ mod tests {
     fn test_plan_plan_product_pipeline() {
         let definition = projection_definition::<1, 32, 1>(32, 32);
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
+        let target = Target::new(10, 0).unwrap();
         let options = Options::default().with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(5).unwrap());
 
@@ -2846,22 +3568,21 @@ mod tests {
         assert!(plan.pipelines.is_empty());
         assert!(plan.instruction_scratch.is_empty());
 
-        let limited = schedule.with_maximum_scratch_bytes(bytes - 1);
-        assert!(matches!(
-            Plan::new(&kernel, &target, &options, &limited),
-            Err(Error::SharedMemory { required, maximum }) if maximum == bytes - 1 && required > maximum,
-        ));
+        // Neither the product pipeline nor ordinary lowering fits below the exact budget.
+        for budget in [bytes - 1, 0] {
+            let limited = schedule.with_maximum_scratch_bytes(budget);
+            assert!(matches!(
+                Plan::new(&kernel, &target, &options, &limited),
+                Err(Error::SharedMemory { required, maximum }) if maximum == budget && required > maximum,
+            ));
+        }
     }
 
     #[test]
     fn test_plan_plan_product_pipeline_fallback() {
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
+        let required = options.clone().with_loop_schedule(LoopSchedule::Products(ProductSchedule::SingleBlock));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
 
         // A reduction across rows needs other lanes. A writable input cannot be held as an immutable snapshot.
@@ -2875,6 +3596,7 @@ mod tests {
             let kernel = definition.verify().unwrap();
             let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
             assert!(!plan.pairs_products());
+            assert_eq!(Some(plan.launch()), options.launch());
             assert_eq!(plan.pipelines.len(), 1);
             assert_eq!(plan.pipeline_stages(), 3);
 
@@ -2885,6 +3607,14 @@ mod tests {
                 .find(|(id, _)| plan.matrix.placement.contains(*id))
                 .unwrap();
             assert_eq!(plan.product_fallback, Some((first, reason)));
+
+            // The pin permits either implementation. A required product schedule must reject the same mismatch.
+            let error = Compiler.admit(&kernel, &target, &required, &schedule).unwrap_err();
+            let KernelCompilationError::Unsupported { location: Some(location), requested, .. } = error else {
+                panic!("unexpected error: {error:?}");
+            };
+            assert_eq!(location.instruction(), first);
+            assert_eq!(requested, format!("cannot apply `Products(SingleBlock)` ({reason})"));
         }
     }
 
@@ -2892,9 +3622,15 @@ mod tests {
     fn test_plan_plan_product_pipeline_stages() {
         let definition = scaled_projection_definition::<0>();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
-        let options = Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::ProductPipeline);
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default()
+            .with_mma(Mma::Tmem)
+            .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SingleBlock));
         let id = loop_id(&definition);
+
+        let plan = Plan::new(&kernel, &target, &options, &KernelSchedule::new()).unwrap();
+        assert_eq!(plan.launch(), Launch::new(192).unwrap());
+        assert_eq!(plan.pipeline_stages(), 2);
 
         for (stages, reason) in
             [(1, "requires at least two copy stages"), (3, "block-scaled products require exactly two copy stages")]
@@ -2904,7 +3640,7 @@ mod tests {
             let KernelCompilationError::Unsupported { location: Some(location), requested, .. } = error else {
                 panic!("unexpected error: {error:?}");
             };
-            assert_eq!(requested, format!("cannot apply `ProductPipeline` ({reason})"));
+            assert_eq!(requested, format!("cannot apply `Products(SingleBlock)` ({reason})"));
             assert_eq!(location.instruction(), id);
         }
     }
@@ -2915,15 +3651,19 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
         let body = work.entry().only_loop().unwrap().body();
-        let reversed = Schedule::pipeline(&work, |pipeline| {
+        let reversed = Schedule::single_block(&work, |pipeline| {
             pipeline.update(&body.product(1)?)?;
             pipeline.project(&body.product(0)?)
         })
         .unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
-        let options = Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Explicit(reversed));
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default()
+            .with_launch(Launch::new(192).unwrap())
+            .with_mma(Mma::Tmem)
+            .with_loop_schedule(LoopSchedule::Explicit(reversed));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-        let reason = "cannot apply `ProductPipeline` (block-scaled products require the original scale transfer order)";
+        let reason =
+            "cannot apply `Products(SingleBlock)` (block-scaled products require the original scale transfer order)";
         assert!(matches!(
             Plan::new(&kernel, &target, &options, &schedule).map_err(Error::into_cause),
             Err(Error::Unsupported { reason: message, .. }) if message == reason,
@@ -2934,13 +3674,8 @@ mod tests {
     fn test_plan_plan_product_pipeline_row_work() {
         let definition = projection_definition::<1, 32, 2>(32, 32);
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
         let loops = &plan.entry.pipeline().unwrap().loops;
@@ -2991,14 +3726,9 @@ mod tests {
             types([(BF16, &[128, 256]), (BF16, &[128, 256]), (BF16, &[128, 512]), (U32, &[])]);
         let definition = project::definition(&left, &right, &weights, &limit).unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
         let options = Options::default().with_mma(Mma::Tmem);
-        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let schedule = KernelSchedule::new();
 
         // Only the second transfer can shrink as the shared memory budget decreases.
         for (budget, channels) in [(80, 256), (56, 128), (44, 64)] {
@@ -3016,7 +3746,7 @@ mod tests {
         let work = LoopWork::new(&kernel).unwrap();
         let body = work.entry().only_loop().unwrap().body();
         let update = body.update(0).unwrap().product();
-        let pinned = Schedule::pipeline(&work, |pipeline| {
+        let pinned = Schedule::single_block(&work, |pipeline| {
             pipeline.partition(NonZeroUsize::new(4).unwrap())?;
             pipeline.project(&body.product(0)?)?;
             pipeline.update(&update)
@@ -3031,7 +3761,7 @@ mod tests {
         assert_eq!(report.settings()["product_placement"], KernelSetting::Applied(placement.into()));
 
         let tight = schedule.with_maximum_scratch_bytes(44 * 1024);
-        let reason = "cannot apply `ProductPipeline` (the requested partition exceeds the shared memory budget)";
+        let reason = "cannot apply `Products(SingleBlock)` (the requested partition exceeds the shared memory budget)";
         assert!(matches!(
             Compiler.admit(&kernel, &target, &pinned, &tight),
             Err(KernelCompilationError::Unsupported { location: Some(location), requested, .. })
@@ -3044,10 +3774,10 @@ mod tests {
         let definition = projection_definition::<1, 32, 2>(32, 32);
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
+        let target = Target::new(10, 0).unwrap();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let plan = |bytes| {
-            let pinned = Schedule::pipeline(&work, |pipeline| {
+            let pinned = Schedule::single_block(&work, |pipeline| {
                 pipeline.copy_ring_at(SharedOffset::new(bytes))?;
                 for step in work.entry().loops() {
                     pipeline.project(&step.body().product(0)?)?;
@@ -3056,7 +3786,10 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            let options = Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Explicit(pinned));
+            let options = Options::default()
+                .with_launch(Launch::new(192).unwrap())
+                .with_mma(Mma::Tmem)
+                .with_loop_schedule(LoopSchedule::Explicit(pinned));
             Plan::new(&kernel, &target, &options, &schedule)
         };
 
@@ -3081,7 +3814,7 @@ mod tests {
         let options = Options::default().with_tma(true);
         let ring = |definition: &KernelDefinition<GpuOperation>, options: &Options, requested, exclusive| {
             let kernel = definition.verify().unwrap();
-            ProductRing::new(&kernel, &ring_target(1), options, loop_id(definition), requested, exclusive)
+            ProductRing::new(&kernel, ring_launch(1), options, loop_id(definition), requested, None, exclusive)
                 .map(|(ring, _, _)| ring.stages())
         };
 
@@ -3104,6 +3837,24 @@ mod tests {
         assert_eq!(ring(&accumulating_loop(tile, 1, |_, _| Ok(())), &options, 16, true), Ok(2));
         assert_eq!(ring(&offset_loop(3), &options, 16, true), Ok(3));
 
+        // Starting the sum in the loop does not add an iteration. Repeating each index twice would replace the
+        // first product instead of adding to it.
+        let runtime = |repeat: bool| {
+            explicit_products(tile, 2, |state| {
+                state[0].context().for_loop(0..3, None, state.to_vec(), |index, state| {
+                    let index = if repeat { index.div(&index.context().scalar::<i64>(2)?)? } else { index };
+                    issue_product(&index, &state, tile, Accumulation::Runtime, &completion)?;
+                    Ok(state)
+                })?;
+                Ok(())
+            })
+        };
+        assert_eq!(ring(&runtime(false), &options, 16, true), Ok(3));
+        assert_eq!(
+            ring(&runtime(true), &options, 16, true),
+            Err("the product decides at run time whether to accumulate")
+        );
+
         assert_eq!(ring(&definition, &Options::default(), 2, true), Err("overlapping product copies require `tma`"));
         assert_eq!(ring(&definition, &options, 2, false), Err("the loop body has another caller"));
 
@@ -3124,7 +3875,7 @@ mod tests {
             Ok(())
         };
         let reads = |index: &LoopTracer, state: &mut Vec<LoopTracer>| {
-            let value = index.context().bind(Extension(Tmem(TmemOperation::Load)), vec![], &state[..1])?;
+            let value = index.context().bind(Extension(Tmem(TmemOperation::Load.into())), vec![], &state[..1])?;
             index.context().scratch::<f32>([128, 128], 4)?.write(&value[0])
         };
         let updates = |index: &LoopTracer, state: &mut Vec<LoopTracer>| {
@@ -3152,6 +3903,30 @@ mod tests {
     }
 
     #[test]
+    fn test_product_ring_new_iteration_limit() {
+        let tile = [128, 128, 64];
+        let options = Options::default().with_tma(true);
+        let limit = i32::MAX as usize;
+        let overflow = Err("the product ring exceeds the signed 32-bit iteration limit");
+
+        // Reuse one tile so the input dimensions stay small. Starting at one folds the preceding product into the ring.
+        for (range, expected) in [(0..limit, Ok(2)), (0..limit + 1, overflow), (1..limit + 1, overflow)] {
+            let definition = explicit_products(tile, 1, |state| {
+                state[0].context().for_loop(range, None, state.to_vec(), |index, state| {
+                    let zero = index.context().scalar::<i64>(0)?;
+                    issue_product(&zero, &state, tile, true, &[TmemOperation::Commit, TmemOperation::Wait])?;
+                    Ok(state)
+                })?;
+                Ok(())
+            });
+
+            let kernel = definition.verify().unwrap();
+            let ring = ProductRing::new(&kernel, ring_launch(1), &options, loop_id(&definition), 2, None, true);
+            assert_eq!(ring.map(|(ring, _, _)| ring.stages()), expected);
+        }
+    }
+
+    #[test]
     fn test_product_ring_leading() {
         let tile = [128, 128, 64];
         let completion = [TmemOperation::Commit, TmemOperation::Wait];
@@ -3159,7 +3934,7 @@ mod tests {
             let kernel = definition.verify().unwrap();
             let options = Options::default().with_tma(true);
             let id = loop_id(definition);
-            let (ring, _, _) = ProductRing::new(&kernel, &ring_target(1), &options, id, 2, true).unwrap();
+            let (ring, _, _) = ProductRing::new(&kernel, ring_launch(1), &options, id, 2, None, true).unwrap();
             ring.leading.map(|ids| {
                 let instructions = kernel.definition().body().region(id.region()).unwrap().instructions();
                 ids.map(|id| instructions[id.index()].operation().name().to_owned())
@@ -3226,7 +4001,7 @@ mod tests {
 
     #[test]
     fn test_plan_plan_product_ring() {
-        let options = Options::default().with_tma(true);
+        let target = ring_target();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         for blocks in [1, 2] {
             let tile = [128 * blocks, 128 * blocks, 64];
@@ -3241,7 +4016,8 @@ mod tests {
                 Ok(())
             });
             let kernel = definition.verify().unwrap();
-            let target = ring_target(blocks);
+            let launch = ring_launch(blocks);
+            let options = Options::default().with_launch(launch).with_tma(true);
             let id = loop_id(&definition);
 
             // The product before the loop has the same tensor maps, so it uses the first slot of the ring.
@@ -3256,7 +4032,7 @@ mod tests {
 
             // The copies need one pair of tensor maps.
             plan.matrix.transfers.clear();
-            assert!(!plan.plan_product_ring(&kernel, &target, &options, id, 2, true, 0));
+            assert!(!plan.plan_product_ring(&kernel, &options, id, 2, true, 0, None));
             assert_eq!(plan.product_rings[&id].err(), Some("the matrix descriptors do not fit"));
 
             let report = Compiler.report(&kernel, &target, &options, &schedule);
@@ -3282,13 +4058,376 @@ mod tests {
                 ],
             );
         }
+
+        // An outer loop still copies the tiles of the product before the ring ahead if the schedule names them.
+        let tile = [128, 128, 64];
+        let completion = [TmemOperation::Commit, TmemOperation::Wait];
+        let definition = product_tiles(tile, 4, [2, 2], false, |state| {
+            state[0].context().for_loop(0..4, None, state.to_vec(), |index, state| {
+                let context = index.context();
+                issue_product(&context.scalar::<i64>(0)?, &state, tile, false, &completion)?;
+                context.for_loop(1..4, None, state.clone(), |index, state| {
+                    issue_product(&index, &state, tile, true, &completion)?;
+                    Ok(state)
+                })?;
+
+                Ok(state)
+            })?;
+
+            Ok(())
+        });
+
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let body = work.entry().only_loop().unwrap().body();
+        let copies = Schedule::ordinary(&work)
+            .with_copies(|copies| body.loads().try_for_each(|load| copies.stage(&load, 2, None)))
+            .unwrap();
+
+        let options = Options::default().with_launch(ring_launch(1)).with_tma(true);
+        let options = options.with_loop_schedule(LoopSchedule::Explicit(copies));
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        assert_eq!(plan.shared_memory.bytes, 196_904);
+        assert_eq!(plan.product_rings.values().filter(|ring| ring.is_ok()).count(), 1);
+        assert_eq!(plan.pipelines.values().map(|pipeline| pipeline.loads().len()).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn test_plan_product_ring_shared_transfers() {
+        // The first product reads aligned rows and the others do not. All of them still share one pair of copies, and
+        // the loop absorbs the first product.
+        for (looped, bytes) in [(false, 65576), (true, 131208)] {
+            let definition = product_tiles([128, 128, 64], 4, [2, 2], false, |state| {
+                let context = state[0].context();
+                issue_offset_product(&context.scalar::<i64>(0)?, state, false)?;
+                if !looped {
+                    return issue_offset_product(&context.scalar::<i64>(1)?, state, true);
+                }
+                context.for_loop(1..4, None, state.to_vec(), |index, state| {
+                    issue_offset_product(&index, &state, true)?;
+                    Ok(state)
+                })?;
+                Ok(())
+            });
+            let options = Options::default().with_launch(ring_launch(1)).with_tma(true);
+            let kernel = definition.verify().unwrap();
+            let plan = Plan::new(&kernel, &ring_target(), &options, &KernelSchedule::new()).unwrap();
+            assert_eq!(plan.matrix.transfers.len(), 1);
+            assert_eq!(plan.shared_memory.bytes, bytes);
+            let rings = plan.product_rings.values().map(|ring| ring.is_ok_and(|ring| ring.initializes()));
+            assert_eq!(rings.collect::<Vec<_>>(), vec![true; usize::from(looped)]);
+        }
+    }
+
+    #[test]
+    fn test_plan_deferred_store() {
+        let target = ring_target();
+        let options = Options::default().with_tma(true);
+        let schedule = KernelSchedule::new();
+        let repeated = schedule.with_persistent_workers(NonZeroUsize::MIN);
+        for blocks in [1, 2] {
+            let definition = streamed_product(blocks, 128);
+            let kernel = definition.verify().unwrap();
+            let plan = |options, schedule| Plan::new(&kernel, &target, options, &schedule);
+            let launch = Launch::new(256).unwrap().with_blocks_per_cluster(blocks as u32).unwrap();
+            let pinned = options.clone().with_launch(launch);
+            let ordinary = options.clone().with_launch(ring_launch(blocks));
+
+            // Two ranges of tensor columns let the computation keep its own width and copy slots.
+            let automatic = plan(&options, repeated).unwrap();
+            let store = automatic.deferred_store.unwrap();
+            let baseline = plan(&ordinary, repeated).unwrap();
+            assert_eq!(automatic.launch, launch);
+            assert_eq!(automatic.matrix.live_columns[&store.region()], 256);
+            assert_eq!(baseline.matrix.live_columns[&store.region()], 128);
+            assert_eq!(automatic.shared_memory.bytes, baseline.shared_memory.bytes);
+            assert_eq!(plan(&pinned, repeated).unwrap().deferred_store, Some(store));
+            assert_eq!(baseline.deferred_store, None);
+
+            let report = |options| Compiler.report(&kernel, &target, options, &repeated);
+            let key = |options| Compiler.code_generation_key(&target, options, &report(options)).unwrap();
+            let setting = format!("product_store[{},{}]", store.region().index(), store.index());
+            assert_eq!(
+                report(&options).settings()[&setting],
+                KernelSetting::Applied("cp.async.bulk.tensor in a second warpgroup during the next program".into()),
+            );
+            assert_eq!(key(&options), key(&pinned));
+            assert_ne!(key(&options), key(&ordinary));
+
+            // Neither a one-shot launch nor a layout without store slots can use the second warpgroup.
+            let limited = repeated.with_maximum_scratch_bytes(automatic.shared_memory.bytes - 1);
+            let serial = repeated.with_pipeline_stages(NonZeroUsize::MIN);
+            for unavailable in [schedule, limited, serial] {
+                assert_eq!(plan(&options, unavailable).unwrap().launch, ring_launch(blocks));
+                assert!(matches!(
+                    plan(&pinned, unavailable),
+                    Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason })
+                        if reason.starts_with("a second warpgroup requires"),
+                ));
+            }
+
+            // Selecting only grid cancellation leaves stage count and launch dimensions open.
+            let choice = Schedule::ordinary(&LoopWork::new(&kernel).unwrap()).with_dynamic_grid().unwrap();
+            let dynamic = options.clone().with_loop_schedule(LoopSchedule::Explicit(choice));
+            let automatic = plan(&dynamic, schedule).unwrap();
+            assert_eq!((automatic.launch, automatic.pipeline_stages()), (launch, 3));
+            let pinned = dynamic.clone().with_launch(launch);
+            assert_eq!(plan(&pinned, schedule).unwrap().pipeline_stages(), 3);
+            let immediate = dynamic.clone().with_launch(ring_launch(blocks));
+            let ordinary = plan(&immediate, schedule).unwrap();
+            assert_eq!((ordinary.pipeline_stages(), ordinary.deferred_store), (3, None));
+            let two = schedule.with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+            let hinted = plan(&pinned, two).unwrap();
+            assert_eq!((hinted.pipeline_stages(), hinted.deferred_store), (2, Some(store)));
+        }
+    }
+
+    #[test]
+    fn test_plan_deferred_store_auto_grid() {
+        let options = Options::default().with_tma(true);
+        let schedule = KernelSchedule::new();
+        for (blocks, minor) in [(1, 0), (1, 3), (2, 0), (2, 3)] {
+            let target = Target::new(10, minor).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+            let tile = [128 * blocks, 128, 64];
+            let small = runtime_product(tile, 4, [8, 8], false);
+            let small = Plan::new(&small.verify().unwrap(), &target, &options, &schedule).unwrap();
+            assert_eq!(small.grid_claim, None);
+
+            let definition = runtime_product(tile, 4, [16, 32], false);
+            let kernel = definition.verify().unwrap();
+            let plan = |options, schedule| Plan::new(&kernel, &target, options, &schedule).unwrap();
+            let automatic = plan(&options, schedule);
+
+            // A product stream has its own claims and stores. The compiler only selects it on compute capability 10.0
+            // and otherwise defers the store.
+            let streams = minor == 0;
+            assert_eq!(automatic.stream.is_some(), streams);
+            assert_eq!(automatic.grid_claim.is_some(), !streams);
+            assert_eq!(automatic.deferred_store.is_some(), !streams);
+            assert_eq!(automatic.launch.threads_per_block(), if streams { 192 } else { 256 });
+            assert_eq!(automatic.launch.blocks_per_cluster(), blocks as u32);
+            let choice = Schedule::ordinary(&LoopWork::new(&kernel).unwrap()).with_dynamic_grid().unwrap();
+            let dynamic = options.clone().with_loop_schedule(LoopSchedule::Explicit(choice));
+            let key = |options| {
+                let report = Compiler.report(&kernel, &target, options, &schedule);
+                report.require_applied("dynamic_grid").unwrap();
+                Compiler.code_generation_key(&target, options, &report).unwrap()
+            };
+            assert_eq!(key(&options), key(&dynamic));
+
+            // The short axis varies fastest so consecutive programs reuse an input tile. The position of a program is
+            // the first block argument with a quotient that is reduced again. The divisor is the extent of the short
+            // axis.
+            let context = Context::new();
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let coordinates = operations(&module)
+                .into_iter()
+                .filter(|operation| operation.name().as_str() == Ok("arith.remui"))
+                .find_map(|long| {
+                    let short = long.operand_value(0).unwrap().cast::<OperationResultRef>()?.operation().unwrap();
+                    let split = short.name().as_str() == Ok("arith.divui")
+                        && short.operand_value(0).unwrap().cast::<BlockArgumentRef>().is_some();
+                    split.then(|| [short, long].map(|operation| integer_constant(operation.operand_value(1).unwrap())))
+                })
+                .unwrap();
+            assert_eq!(coordinates, [16, 32]);
+
+            // A claim cannot displace a stage or a store. Neither a launch pin nor a worker limit leaves
+            // the choice of grid open, even if every program has its own worker.
+            let pinned = options.clone().with_launch(ring_launch(blocks));
+            let baseline = plan(&pinned, schedule);
+            let limited = schedule.with_maximum_scratch_bytes(baseline.shared_memory.bytes);
+            let workers = schedule.with_persistent_workers(NonZeroUsize::new(512).unwrap());
+            for ordinary in [plan(&options, limited), plan(&options, workers), baseline] {
+                assert_eq!(ordinary.grid_claim, None);
+                assert_eq!(ordinary.deferred_store, None);
+                assert!(ordinary.matrix.launch_allocations.is_empty());
+                assert_eq!(ordinary.matrix.stores.len(), 1);
+                assert_eq!(ordinary.pipeline_stages(), automatic.pipeline_stages());
+            }
+        }
+    }
+
+    #[test]
+    fn test_plan_deferred_store_read_back() {
+        // A write-only parameter may be read after its initial write. Even a read whose result is discarded
+        // must wait until the store has completed.
+        let definition = runtime_product([128, 128, 64], 4, [2, 2], true);
+        let kernel = definition.verify().unwrap();
+        let schedule = KernelSchedule::new().with_persistent_workers(NonZeroUsize::MIN);
+        let options = Options::default().with_tma(true);
+        let plan = Plan::new(&kernel, &ring_target(), &options, &schedule).unwrap();
+        assert_eq!(plan.matrix.stores.len(), 1);
+        assert!(plan.product_rings[&loop_id(&definition)].unwrap().initializes());
+        assert_eq!(plan.deferred_store, None);
+    }
+
+    #[test]
+    fn test_plan_plan_product_ring_auto() {
+        let definition = accumulating_loop([128, 128, 64], 6, |_, _| Ok(()));
+        let kernel = definition.verify().unwrap();
+        let target = ring_target();
+        let options = Options::default().with_tma(true);
+        let schedule = KernelSchedule::new();
+        let three = schedule.with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+
+        // The loop and the kernel report the same depth, whether the three slots were inferred or requested.
+        let id = loop_id(&definition);
+        let name = format!("product_loop[{},{}]", id.region().index(), id.index());
+        let instruction = format!("instruction[{}]", id.index());
+        let automatic = Compiler.report(&kernel, &target, &options, &schedule);
+        let hinted = Compiler.report(&kernel, &target, &options, &three);
+        assert_eq!(automatic.effective_schedule().pipeline_stages(), NonZeroUsize::new(3));
+        assert_eq!(automatic.settings()[&name], KernelSetting::Applied("3 stages".into()));
+        assert_eq!(automatic.settings()[&instruction], hinted.settings()[&instruction]);
+        assert_eq!(
+            Compiler.code_generation_key(&target, &options, &automatic).unwrap(),
+            Compiler.code_generation_key(&target, &options, &hinted).unwrap(),
+        );
+
+        // Each pair of input tiles needs 32 KiB, plus storage for the barriers. Only inferred rings may shrink.
+        let depth = |options: &Options, schedule| {
+            Plan::new(&kernel, &target, options, &schedule).map(|plan| plan.pipeline_stages())
+        };
+        let limited = schedule.with_maximum_scratch_bytes(96 * 1024);
+        assert_eq!(depth(&options, limited).unwrap(), 2);
+        assert_eq!(Plan::new(&kernel, &target, &options, &schedule).unwrap().matrix.stores.len(), 1);
+        assert!(Plan::new(&kernel, &target, &options, &limited).unwrap().matrix.stores.is_empty());
+        let small = schedule.with_maximum_scratch_bytes(48 * 1024);
+        let serial = Compiler.report(&kernel, &target, &options, &small);
+        let location =
+            KernelInstructionLocation::new(id, definition.body().instruction(id).unwrap().provenance().clone());
+        assert_eq!(serial.effective_schedule().pipeline_stages(), None);
+        assert_eq!(
+            serial.settings()[&name],
+            KernelSetting::Ignored(format!("the shared memory budget cannot hold two stages at {location}")),
+        );
+
+        let pinned = options.clone().with_launch(ring_launch(1));
+        assert!(matches!(
+            depth(&pinned, three.with_maximum_scratch_bytes(96 * 1024)),
+            Err(Error::SharedMemory { maximum: 98_304, .. }),
+        ));
+
+        let serial = schedule.with_pipeline_stages(NonZeroUsize::MIN);
+        assert_eq!(depth(&options, serial).unwrap(), 0);
+        assert_eq!(depth(&options.with_loop_schedule(LoopSchedule::Ordinary), schedule).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_plan_plan_product_ring_auto_depth() {
+        // Peeling the first iteration must not reduce the inferred depth. Each pair of narrow tiles needs
+        // 32 KiB per stage. Doubling the contraction depth leaves room for only three stages.
+        let target = ring_target();
+        let options = Options::default().with_tma(true);
+        for (iterations, depth, stages) in [(8, 64, 4), (12, 64, 6), (12, 128, 3)] {
+            let tile = [128, 128, depth];
+            let peeled = accumulating_loop(tile, iterations - 1, |_, _| Ok(()));
+            let runtime = runtime_product(tile, iterations, [2, 2], false);
+            for definition in [peeled, runtime] {
+                let kernel = definition.verify().unwrap();
+                let plan = Plan::new(&kernel, &target, &options, &KernelSchedule::new()).unwrap();
+                assert_eq!(plan.pipeline_stages(), stages);
+                assert_eq!(plan.matrix.stores.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn test_plan_plan_product_ring_loop_hint() {
+        // The arguments leave room for three descriptors. Reserve one for a reduction and the last pair for the
+        // second loop, whose explicit hint requires its copies to run ahead.
+        let parameter =
+            (ArrayType::new_static(BF16, [256, 256]), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray);
+        let call = KernelCallOperation::from_windows(Grid::empty(), vec![parameter; 91], vec![]).unwrap();
+        let definition = KernelDefinition::trace(call.clone(), |(references, _)| {
+            let context = references[0].context();
+            let allocation = TmemOperation::Allocate { rows: 128, columns: 128, data_type: F32 };
+            let sum = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?;
+            let tile = [128, 128, 64];
+            let completion = [TmemOperation::Commit, TmemOperation::Wait];
+            for (first, hint) in [(0, None), (2, Some(2))] {
+                let mut inputs = sum.clone();
+                inputs.extend_from_slice(&references[first..first + 2]);
+                if first == 0 {
+                    issue_product(&context.scalar::<i64>(0)?, &inputs, tile, false, &completion)?;
+                }
+
+                inputs.push(context.scalar::<i64>(1)?);
+                context.while_loop(
+                    3,
+                    hint,
+                    inputs,
+                    |predicate, state| state[3].less_than(&predicate.scalar::<i64>(4)?),
+                    |body, mut state| {
+                        issue_product(&state[3], &state, tile, true, &completion)?;
+                        state[3] = state[3].add(&body.scalar::<i64>(1)?)?;
+                        Ok(state)
+                    },
+                )?;
+            }
+
+            context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], &sum)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let kernel = definition.verify().unwrap();
+        let options = Options::default().with_tma(true);
+        let schedule = KernelSchedule::new();
+        for schedule in [schedule, schedule.with_pipeline_stages(NonZeroUsize::MIN)] {
+            let plan = Plan::new(&kernel, &ring_target(), &options, &schedule).unwrap();
+            assert_eq!(plan.product_rings.len(), 1);
+            let (id, ring) = plan.product_rings.first_key_value().unwrap();
+            let instruction = definition.body().instruction(*id).unwrap();
+            let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() else {
+                unreachable!()
+            };
+            assert_eq!(operation.pipeline_stages(), NonZeroUsize::new(2));
+            assert_eq!(ring.unwrap().stages(), 2);
+        }
+
+        // A hinted loop around the products never needs a pair, so the loop inside it can use the last one.
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let allocation = TmemOperation::Allocate { rows: 128, columns: 128, data_type: F32 };
+            let sum = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?;
+            let tile = [128, 128, 64];
+            let completion = [TmemOperation::Commit, TmemOperation::Wait];
+            let mut inputs = sum.clone();
+            inputs.extend_from_slice(&references[..2]);
+            inputs.push(context.scalar::<i64>(0)?);
+            context.while_loop(
+                2,
+                Some(2),
+                inputs,
+                |predicate, state| state[3].less_than(&predicate.scalar::<i64>(2)?),
+                |body, mut state| {
+                    issue_product(&body.scalar::<i64>(0)?, &state, tile, false, &completion)?;
+                    body.for_loop(1..4, None, state[..3].to_vec(), |index, state| {
+                        issue_product(&index, &state, tile, true, &completion)?;
+                        Ok(state)
+                    })?;
+
+                    state[3] = state[3].add(&body.scalar::<i64>(1)?)?;
+                    Ok(state)
+                },
+            )?;
+
+            context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], &sum)?;
+            Ok(())
+        })
+        .unwrap();
+        let plan = Plan::new(&definition.verify().unwrap(), &ring_target(), &options, &schedule).unwrap();
+        let rings = plan.product_rings.values().map(|ring| ring.map(ProductRing::stages));
+        assert_eq!(rings.collect::<Vec<_>>(), [Ok(3)]);
     }
 
     #[test]
     fn test_plan_plan_product_ring_declined() {
         // A predicate that compares the counter with a carried limit gives only a bound for the number of iterations.
         let tile = [128, 128, 64];
-        let definition = explicit_products(tile, 3, |state| {
+        let carried = explicit_products(tile, 3, |state| {
             let context = state[0].context();
             let mut inputs = state.to_vec();
             inputs.extend([context.scalar::<i64>(1)?, context.scalar::<i64>(4)?]);
@@ -3306,36 +4445,121 @@ mod tests {
             Ok(())
         });
 
-        // Without another schedule for the loop, the request changes only the report.
-        let kernel = definition.verify().unwrap();
-        let target = ring_target(1);
-        let options = Options::default().with_tma(true);
-        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-        let modules = [KernelSchedule::new(), schedule].map(|schedule| {
-            let context = Context::new();
-            Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap().to_string()
+        // The comparison with zero can start a sum only if the loop itself starts at zero.
+        let runtime = explicit_products(tile, 3, |state| {
+            state[0].context().for_loop(1..4, None, state.to_vec(), |index, state| {
+                let completion = [TmemOperation::Commit, TmemOperation::Wait];
+                issue_product(&index, &state, tile, Accumulation::Runtime, &completion)?;
+                Ok(state)
+            })?;
+            Ok(())
         });
-        assert_eq!(modules[0], modules[1]);
 
+        let target = ring_target();
+        let options = Options::default().with_launch(ring_launch(1)).with_tma(true);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+
+        for (definition, reason) in [
+            (carried, "the loop has no constant range with an `I64` counter"),
+            (runtime, "the product decides at run time whether to accumulate"),
+        ] {
+            let kernel = definition.verify().unwrap();
+            let id = loop_id(&definition);
+
+            // Both the invariant limit and the static range permit the ordinary copy pipeline. Each product
+            // still completes in order, even when the loop requests two stages.
+            let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+            let body = definition.body().instruction(id).unwrap().regions()[1];
+            assert_eq!(plan.pipelines[&body].stages(), 2);
+            let context = Context::new();
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            assert!(module.verify().unwrap());
+
+            let name = format!("product_loop[{},{}]", id.region().index(), id.index());
+            let location =
+                KernelInstructionLocation::new(id, definition.body().instruction(id).unwrap().provenance().clone());
+            assert_eq!(
+                Compiler.report(&kernel, &target, &options, &schedule).settings()[&name],
+                KernelSetting::Ignored(format!("{reason} at {location}")),
+            );
+            assert!(
+                !Compiler.report(&kernel, &target, &options, &KernelSchedule::new()).settings().contains_key(&name)
+            );
+        }
+
+        // Four blocks hold two pairs, but the copies of a ring credit a barrier that only the first pair could use.
+        let definition = accumulating_loop([256, 128, 64], 3, |_, _| Ok(()));
+        let kernel = definition.verify().unwrap();
         let id = loop_id(&definition);
+        let options = options.with_launch(ring_launch(4));
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        assert_eq!(plan.product_rings[&id].err(), Some("overlapping product copies require one program per cluster"));
         let name = format!("product_loop[{},{}]", id.region().index(), id.index());
         let location =
             KernelInstructionLocation::new(id, definition.body().instruction(id).unwrap().provenance().clone());
         assert_eq!(
             Compiler.report(&kernel, &target, &options, &schedule).settings()[&name],
-            KernelSetting::Ignored(format!("the loop has no constant range with an `I64` counter at {location}")),
+            KernelSetting::Ignored(format!("overlapping product copies require one program per cluster at {location}")),
         );
-        assert!(!Compiler.report(&kernel, &target, &options, &KernelSchedule::new()).settings().contains_key(&name));
+    }
+
+    #[test]
+    fn test_plan_plan_product_ring_trace_event() {
+        // A ring admits no marker, neither before the loop nor in its body. The compiler must keep the loop serial
+        // instead of choosing a ring that makes the kernel fail to compile.
+        for looped in [false, true] {
+            let parameters = [
+                (ArrayType::new_static(BF16, [128, 256]), KernelParameterAccess::ReadOnly),
+                (ArrayType::new_static(BF16, [256, 128]), KernelParameterAccess::ReadOnly),
+                (ArrayType::new_static(U64, [3]), KernelParameterAccess::ReadWrite),
+            ]
+            .map(|(array, access)| KernelParameter::whole_array(array, access).unwrap());
+            let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+            let definition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                let allocation = TmemOperation::Allocate { rows: 128, columns: 128, data_type: F32 };
+                let mut state = context.bind(Extension(Tmem(allocation.into())), vec![], &[])?;
+                state.extend(references.iter().cloned());
+                let tile = [128, 128, 64];
+                let completion = [TmemOperation::Commit, TmemOperation::Wait];
+                if !looped {
+                    trace_event(&state[3], 1)?;
+                }
+
+                issue_product(&context.scalar::<i64>(0)?, &state, tile, false, &completion)?;
+                context.for_loop(1..4, None, state.clone(), |index, state| {
+                    issue_product(&index, &state, tile, true, &completion)?;
+                    if looped {
+                        trace_event(&state[3], 1)?;
+                    }
+
+                    Ok(state)
+                })?;
+                context.bind(Extension(Tmem(TmemOperation::Release.into())), vec![], &state[..1])?;
+                Ok(())
+            })
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let options = Options::default().with_launch(ring_launch(1)).with_tma(true);
+            let inferred = Plan::new(&kernel, &ring_target(), &options, &KernelSchedule::new()).unwrap();
+            assert!(inferred.product_rings.is_empty());
+
+            let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+            assert!(matches!(
+                Plan::new(&kernel, &ring_target(), &options, &schedule).map_err(Error::into_cause),
+                Err(Error::Unsupported { operation: "mosaic_gpu.trace", .. }),
+            ));
+        }
     }
 
     #[test]
     fn test_plan_reserve_product_rings() {
-        let options = Options::default().with_tma(true);
+        let options = Options::default().with_launch(ring_launch(1)).with_tma(true);
         let plan = |depth, stages: usize| {
             let definition = accumulating_loop([128, 128, depth], 7, |_, _| Ok(()));
             let kernel = definition.verify().unwrap();
             let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
-            Plan::new(&kernel, &ring_target(1), &options, &schedule)
+            Plan::new(&kernel, &ring_target(), &options, &schedule)
         };
 
         // Each stage holds two tiles. Eleven barriers follow the three slots of each input. The store of the output
@@ -3353,14 +4577,15 @@ mod tests {
     fn test_lowering_product_pipeline() {
         let definition = projection_definition::<1, 32, 1>(32, 32);
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
+        let target = Target::new(10, 0).unwrap();
         let options = Options::default().with_mma(Mma::Tmem);
-        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let schedule = KernelSchedule::new();
         let context = Context::new();
         let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
 
         let [launch] = named_operations(&module, "gpu.launch");
         assert_eq!(integer_constant(launch.operand_value(1).unwrap()), 1);
+        assert_eq!(integer_constant(launch.operand_value(4).unwrap()), 192);
         let [allocation] = named_operations(&module, "nvvm.tcgen05.alloc");
         assert_eq!(integer_constant(allocation.operand_value(1).unwrap()), 128);
 
@@ -3393,13 +4618,80 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_product_pipeline_paired_rows() {
+        let matrix = ArrayType::new_static(BF16, [256, 128]);
+        let definition = paired_rows::definition::<64>(&matrix, &matrix, &matrix).unwrap();
+        let kernel = definition.verify().unwrap();
+        let options = Options::default()
+            .with_mma(Mma::Tmem)
+            .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SingleBlock));
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let context = Context::new();
+
+        // Each pair of projections reads a shared input and commits together. Each update
+        // contracts 64 elements from tensor memory, using four instructions per group.
+        let target = ring_target();
+        let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+        assert_eq!(product_groups(&module), [[0, 16], [0, 16], [8, 0]]);
+        assert_serializes(&module);
+
+        // With space for the ring alone, both inputs stay in tensor memory. After warmup, the
+        // first update and the first group's next projection share one completion.
+        let limited = target.with_maximum_shared_memory_bytes(96 * 1024).unwrap();
+        let module = Compiler.module(&context, &kernel, &limited, &options, &schedule).unwrap();
+        assert_eq!(product_groups(&module), [[8, 0], [8, 0], [12, 0], [4, 0], [8, 0]]);
+        assert_serializes(&module);
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_product_pipeline_paired_rows_gpu() {
+        let session = gpu_session();
+        let matrix = ArrayType::new_static(BF16, [256, 128]);
+        let shared = ArrayType::new_static(BF16, [512, 128]);
+        for (width, definition) in [
+            (64, paired_rows::definition::<64>(&matrix, &matrix, &matrix).unwrap()),
+            (128, paired_rows::definition::<128>(&matrix, &shared, &shared).unwrap()),
+        ] {
+            let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                Compiler,
+                Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap(),
+                Options::default()
+                    .with_mma(Mma::Tmem)
+                    .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SingleBlock)),
+                KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap()),
+                MosaicGpuCustomCallAdapter,
+                1,
+            )
+            .unwrap();
+
+            // The first group adds tiles 1 through 4. The second doubles its running sum before each addition.
+            // Division by four times the peak leaves the tile width times 10/4 and 26/4.
+            let queries = (1..=2).flat_map(|group| [bf16::from_f32(group as f32); 128 * 128]).collect();
+            let values = (1..=4).flat_map(|tile| vec![bf16::from_f32(tile as f32); width * 128]).collect();
+            let inputs = [
+                Array::matrix(256, 128, queries).unwrap(),
+                Array::matrix(4 * width, 128, vec![bf16::from_f32(1.0 / 128.0); 4 * width * 128]).unwrap(),
+                Array::matrix(4 * width, 128, values).unwrap(),
+            ];
+            let actual = run_gpu_kernel(&session, &definition, binding, &inputs);
+            assert_eq!(actual.len(), 256 * 128 * 4);
+            for (index, &bytes) in actual.as_chunks::<4>().0.iter().enumerate() {
+                let expected = width as f32 * if index < 128 * 128 { 2.5 } else { 6.5 };
+                assert_eq!(f32::from_ne_bytes(bytes), expected, "element {index}");
+            }
+        }
+    }
+
+    #[test]
     fn test_lowering_product_pipeline_order() {
         let definition = projection_definition::<1, 32, 1>(64, 32);
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
         let step = work.entry().only_loop().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let context = Context::new();
 
@@ -3407,7 +4699,7 @@ mod tests {
         // commits to distinguish the two groups in the emitted loop.
         let projection = step.body().projections().next().unwrap();
         let update = step.body().update(0).unwrap().product();
-        let first = Schedule::pipeline(&work, |pipeline| {
+        let first = Schedule::single_block(&work, |pipeline| {
             pipeline.project(&projection)?;
             pipeline.update(&update)
         })
@@ -3419,7 +4711,7 @@ mod tests {
         let module = Compiler.module(&context, &kernel, &target, &first, &schedule).unwrap();
         assert_eq!(product_groups(&module), [[4, 0], [2, 0]]);
 
-        let reversed = Schedule::pipeline(&work, |pipeline| {
+        let reversed = Schedule::single_block(&work, |pipeline| {
             pipeline.update(&update)?;
             pipeline.project(&projection)
         })
@@ -3433,7 +4725,7 @@ mod tests {
 
         // The reversed order must fail admission if the handoff would need a third slot.
         let deeper = schedule.with_pipeline_stages(NonZeroUsize::new(3).unwrap());
-        let reason = "cannot apply `ProductPipeline` (issuing the update first requires two copy stages)";
+        let reason = "cannot apply `Products(SingleBlock)` (issuing the update first requires two copy stages)";
         assert!(matches!(
             Compiler.admit(&kernel, &target, &reversed, &deeper),
             Err(KernelCompilationError::Unsupported { location: Some(location), requested, .. })
@@ -3441,13 +4733,13 @@ mod tests {
         ));
 
         // Issuing a projection after the previous update is legal. Using it as the update changes the sum.
-        let swapped = Schedule::pipeline(&work, |pipeline| {
+        let swapped = Schedule::single_block(&work, |pipeline| {
             pipeline.update(&projection)?;
             pipeline.project(&update)
         })
         .unwrap();
         let swapped = first.with_loop_schedule(LoopSchedule::Explicit(swapped));
-        let reason = "cannot apply `ProductPipeline` (the update must be the product added to the running sum)";
+        let reason = "cannot apply `Products(SingleBlock)` (the update must be the product added to the running sum)";
         assert!(matches!(
             Compiler.admit(&kernel, &target, &swapped, &schedule),
             Err(KernelCompilationError::Unsupported { location: Some(location), requested, .. })
@@ -3462,7 +4754,7 @@ mod tests {
         let work = LoopWork::new(&kernel).unwrap();
         let first = work.entry().loop_at(0).unwrap().body();
         let second = work.entry().loop_at(1).unwrap().body();
-        let pipeline = Schedule::pipeline(&work, |pipeline| {
+        let pipeline = Schedule::single_block(&work, |pipeline| {
             pipeline.project(&first.product(0)?)?;
             pipeline.update(&first.product(1)?)?;
             pipeline.update(&second.product(1)?)?;
@@ -3471,8 +4763,11 @@ mod tests {
         .unwrap();
 
         // The two loops drain independently. Only the second one issues the update before the projection.
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
-        let options = Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Explicit(pipeline));
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default()
+            .with_launch(Launch::new(192).unwrap())
+            .with_mma(Mma::Tmem)
+            .with_loop_schedule(LoopSchedule::Explicit(pipeline));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let context = Context::new();
         let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
@@ -3486,7 +4781,7 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
         let body = work.entry().only_loop().unwrap().body();
-        let split = Schedule::pipeline(&work, |pipeline| {
+        let split = Schedule::single_block(&work, |pipeline| {
             pipeline.project(&body.product(0)?)?;
             pipeline.update(&body.product(2)?)?;
             pipeline.project(&body.product(1)?)
@@ -3496,15 +4791,15 @@ mod tests {
             Err(Error::Invalid { message }) if message == "both projections must issue together",
         ));
 
-        let pipeline = Schedule::pipeline(&work, |pipeline| {
+        let pipeline = Schedule::single_block(&work, |pipeline| {
             pipeline.project(&body.product(1)?)?;
             pipeline.project(&body.product(0)?)?;
             pipeline.update(&body.product(2)?)
         })
         .unwrap();
 
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let key = |options| {
             let report = Compiler.report(&kernel, &target, options, &schedule);
@@ -3534,13 +4829,8 @@ mod tests {
     fn test_lowering_product_pipeline_two_projections() {
         let definition = double_projection_definition(256, 256);
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
         let context = Context::new();
         let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
@@ -3561,12 +4851,20 @@ mod tests {
         assert_eq!(product_groups(&module), [[16, 16], [2, 0]]);
 
         // Both projections must read disjoint halves of the same register vector.
-        let elements = named_operations::<64>(&module, "llvm.extractelement");
-        let row = elements[0].operand_value(0).unwrap();
-        let mut columns = elements.map(|element| {
-            assert_eq!(element.operand_value(0).unwrap(), row);
-            integer_constant(element.operand_value(1).unwrap())
-        });
+        let dimensions = [VectorTypeDimension::Fixed(64)];
+        let vector = context.vector_type(context.float32_type(), &dimensions, context.unknown_location()).unwrap();
+        let mut elements = operations(&module)
+            .into_iter()
+            .filter(|operation| operation.name().as_str() == Ok("llvm.extractelement"))
+            .filter(|element| element.operand_value(0).unwrap().r#type().unwrap() == vector.as_ref())
+            .peekable();
+        let row = elements.peek().unwrap().operand_value(0).unwrap();
+        let mut columns = elements
+            .map(|element| {
+                assert_eq!(element.operand_value(0).unwrap(), row);
+                integer_constant(element.operand_value(1).unwrap())
+            })
+            .collect::<Vec<_>>();
         columns.sort_unstable();
         assert!(columns.into_iter().eq(0..64));
         assert_serializes(&module);
@@ -3608,13 +4906,8 @@ mod tests {
         let [left, right, limit] = types([(BF16, &[128, 512]), (BF16, &[80, 512]), (U32, &[])]);
         let definition = project::definition(&left, &left, &right, &right, &limit).unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let schedule = |stages| KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
         let context = Context::new();
 
@@ -3665,18 +4958,19 @@ mod tests {
             .unwrap();
         let definition = KernelDefinition::new(call, body).unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
+        let target = Target::new(10, 0).unwrap();
         let options = Options::default().with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
-        let windows = plan
-            .entry
-            .pipeline()
-            .unwrap()
-            .resources()
-            .map(|(_, usage)| (usage.stages, usage.columns))
-            .collect::<Vec<_>>();
+        let pipeline = plan.entry.pipeline().unwrap();
+        let windows = pipeline.resources().map(|(_, usage)| (usage.stages, usage.columns)).collect::<Vec<_>>();
         assert_eq!(windows, [(3, 256), (2, 256)]);
+
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        let first = pipeline.loops[0].id;
+        let setting = format!("pipeline_stages[{},{}]", first.region().index(), first.index());
+        assert_eq!(report.settings()[&setting], KernelSetting::Applied("3".into()));
+        assert_eq!(report.effective_schedule().pipeline_stages(), schedule.pipeline_stages());
 
         let context = Context::new();
         let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
@@ -3717,72 +5011,107 @@ mod tests {
 
     #[test]
     fn test_lowering_product_ring() {
-        for (blocks, stages, leading) in [(1, 2, true), (1, 3, false), (2, 2, false), (2, 3, true)] {
-            // The product before the loop runs in the ring if the loop continues its sequence.
+        let target = |minor| Target::new(10, minor).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let native = target(7).with_ptx_version(9, 4);
+        for (blocks, threads, stages, start, target, early) in [
+            (1, 128, 2, 0, &ring_target(), false),
+            (1, 128, 2, 1, &native, true),
+            (1, 128, 3, 2, &native, false),
+            (1, 192, 3, 2, &ring_target(), false),
+            (2, 128, 2, 2, &native, true),
+            (2, 128, 2, 1, &target(7), false),
+            (2, 128, 2, 0, &target(3).with_ptx_version(9, 4), false),
+            (2, 128, 3, 1, &ring_target(), false),
+            (2, 128, 3, 0, &ring_target(), false),
+        ] {
+            // The ring starts a sum either by testing the counter or by absorbing the product before the loop.
+            // If that product does not immediately precede the first tile in the loop, the ring only adds to it.
             let iterations = 7;
             let tile = [128 * blocks, 128 * blocks, 64];
-            let start = if leading { 1 } else { 2 };
-            let definition = explicit_products(tile, iterations + 2, |state| {
-                let end = start + iterations - usize::from(leading);
-                state[0].context().for_loop(start..end, None, state.to_vec(), |index, state| {
-                    issue_product(&index, &state, tile, true, &[TmemOperation::Commit, TmemOperation::Wait])?;
+            let starts_sum = start <= 1;
+            let end = if starts_sum { iterations } else { start + iterations };
+            let definition = product_tiles(tile, end, [2, 2], false, |state| {
+                let context = state[0].context();
+                let completion = [TmemOperation::Commit, TmemOperation::Wait];
+                let accumulate = if start == 0 {
+                    Accumulation::Runtime
+                } else {
+                    issue_product(&context.scalar::<i64>(0)?, state, tile, false, &completion)?;
+                    Accumulation::Constant(true)
+                };
+                context.for_loop(start..end, None, state.to_vec(), |index, state| {
+                    issue_product(&index, &state, tile, accumulate, &completion)?;
                     Ok(state)
                 })?;
                 Ok(())
             });
             let kernel = definition.verify().unwrap();
-            let options = Options::default().with_tma(true);
+            let launch = Launch::new(threads).unwrap().with_blocks_per_cluster(blocks as u32).unwrap();
+            let options = Options::default().with_launch(launch).with_tma(true);
             let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
             let context = Context::new();
-            let module = Compiler.module(&context, &kernel, &ring_target(blocks), &options, &schedule).unwrap();
+            let module = Compiler.module(&context, &kernel, target, &options, &schedule).unwrap();
 
-            // The barriers of the ring follow its tiles and the two slots of the final store. The completion barrier of
-            // the explicit wait comes next at a multiple of 16 bytes.
+            // A block of 192 threads has separate warps for the products and the copies. The others issue the products
+            // from the first of their computation warps and the copies from the last one.
+            let [issuer, copier] = if threads == 192 { [128, 160] } else { [0, 96] };
+
+            // The barriers of the ring follow its tiles and the two slots of the final store, which a block of 192
+            // threads does not have. The completion barrier of the explicit wait comes next at a multiple of 16 bytes.
+            let store_slots = if threads == 192 { 0 } else { 2 };
             let bytes = 128 * 64 * size_of::<bf16>();
             let mask = (1 << blocks) - 1;
             let token = ProductBarrier::count(stages) + 1;
             let input = |iteration| 1 + iteration % stages;
+            let left = |iteration| 1 + stages + iteration % stages;
             let release = |iteration| 5 + stages + iteration % stages;
+            let mut ring_barriers = (0..stages).map(input).collect::<Vec<_>>();
+            if early {
+                ring_barriers.extend((0..stages).map(left));
+            }
+            ring_barriers.extend((0..stages).map(release));
+
             let inputs = |iteration| [iteration % stages * bytes, (stages + iteration % stages) * bytes];
             let other = |name: &str| Site::Other(name.to_owned());
 
             let [launch] = named_operations(&module, "gpu.launch");
             let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
-            for (rank, index) in (0..blocks).flat_map(|rank| [0, 32, 96, 97].map(|index| (rank, index))) {
-                let mut thread = Thread {
-                    rank,
-                    index,
-                    barriers: (2 * stages + 2) * bytes,
-                    slots: (0..32).collect(),
-                    values: vec![
-                        (body.argument(0).unwrap().as_ref(), rank),
-                        (body.argument(3).unwrap().as_ref(), index),
-                    ],
-                    sites: Vec::new(),
-                };
-                for operation in body.operations().unwrap().map(Result::unwrap) {
-                    // The final store follows the ring and starts with a load from tensor memory.
-                    if operation.name().as_str() == Ok("nvvm.tcgen05.ld") {
-                        break;
-                    }
-                    thread.run(operation);
-                }
+
+            // The final store follows the ring and starts with a load from tensor memory.
+            let ring = body
+                .operations()
+                .unwrap()
+                .map(Result::unwrap)
+                .take_while(|operation| operation.name().as_str() != Ok("nvvm.tcgen05.ld"))
+                .collect::<Vec<_>>();
+            let slots = (0..32).collect::<Vec<_>>();
+            let indices = [0, 32, issuer, issuer + 1, copier, copier + 1];
+            for (rank, index) in (0..blocks).flat_map(|rank| indices.map(|index| (rank, index))) {
+                let sites = thread_sites(body, &ring, rank, index, (2 * stages + store_slots) * bytes, &slots, None);
 
                 // Every step between two block barriers starts by acquiring earlier products, and by joining the peer
                 // unless the step follows a wait for a product. The initialization follows the wait for the product
                 // before the ring. If the ring computes the first product, it follows the allocation instead.
-                let mut join = Vec::new();
-                if blocks == 2 {
-                    join.extend([other("nvvm.cluster.arrive"), other("nvvm.cluster.wait")]);
+                let join = if blocks == 2 {
+                    vec![other("nvvm.cluster.arrive.relaxed"), other("nvvm.cluster.wait")]
+                } else {
+                    Vec::new()
+                };
+                let mut initialization = Vec::new();
+                if !starts_sum {
+                    initialization.push(Site::Fence(Tcgen05FenceKind::After));
+                } else if blocks == 2 {
+                    initialization.push(other("llvm.nvvm.fence.release.sync_restrict.space.cta.scope.cluster"));
+                    initialization.extend(join.clone());
                 }
-                let mut initialization =
-                    if leading { join.clone() } else { vec![Site::Fence(Tcgen05FenceKind::After)] };
-                join.push(Site::Fence(Tcgen05FenceKind::After));
 
-                let arrivals = [vec![4], vec![1; stages], vec![1, 1, 4, 4], vec![1; stages]].concat();
+                // All threads of an issuing warp follow its waits, but only the first one has the other effects.
+                if index >= copier {
+                    initialization.push(Site::Elect);
+                }
                 let barriers = match index {
                     0 => vec![(token, 1)],
-                    96 => arrivals.into_iter().enumerate().collect(),
+                    index if index == copier => ring_barriers.iter().map(|&barrier| (barrier, 1)).collect(),
                     _ => Vec::new(),
                 };
                 if !barriers.is_empty() {
@@ -3796,54 +5125,88 @@ mod tests {
                 initialization.push(Site::Publish(SharedSpace::Cta));
 
                 let mut products = join;
-                let wait = |barrier, generation, cluster| Site::Wait {
+                products.push(Site::Fence(Tcgen05FenceKind::After));
+                let wait = |barrier, generation| Site::Wait {
                     barrier: [rank, barrier],
                     parity: generation % 2,
-                    cluster,
+                    cluster: blocks == 2,
                 };
-                if index == 96 {
+                let elected = index % 32 == 0;
+                if index >= copier {
                     for iteration in 0..iterations {
                         if iteration >= stages {
-                            products.push(wait(release(iteration), iteration / stages - 1, false));
+                            let barrier = if early { left(iteration) } else { release(iteration) };
+                            products.push(wait(barrier, iteration / stages - 1));
                         }
+                        products.push(Site::Elect);
 
                         // Both blocks credit the barrier of the first one, which expects the bytes of both.
                         let barrier = [0, input(iteration)];
-                        if rank == 0 {
+                        if elected && rank == 0 {
                             products.push(Site::Expect { barrier, bytes: 2 * blocks * bytes });
                         }
-                        products.extend(inputs(iteration).map(|destination| Site::Copy { barrier, destination }));
-                    }
-                    products.extend(
-                        (iterations - stages..iterations)
-                            .map(|iteration| wait(release(iteration), iteration / stages, false)),
-                    );
-                    products.extend(
-                        (0..ProductBarrier::count(stages)).map(|barrier| Site::Retire { barrier: [rank, barrier] }),
-                    );
-                }
-                if index == 0 {
-                    if rank == 0 {
-                        for iteration in 0..iterations {
-                            products.extend([
-                                wait(input(iteration), iteration / stages, blocks == 2),
-                                Site::Fence(Tcgen05FenceKind::After),
-                                Site::Product { inputs: inputs(iteration), column: 0 },
-                                Site::Commit { barrier: [0, release(iteration)], mask },
-                            ]);
+                        let [rows, columns] = inputs(iteration);
+                        if elected {
+                            products.push(Site::Copy { barrier, destination: rows });
                         }
+                        if early {
+                            if iteration >= stages {
+                                products.push(wait(release(iteration), iteration / stages - 1));
+                            }
+                            products.push(Site::Elect);
+                        }
+                        if elected {
+                            products.push(Site::Copy { barrier, destination: columns });
+                        }
+                    }
+                    for iteration in iterations - stages..iterations {
+                        if early {
+                            products.push(wait(left(iteration), iteration / stages));
+                        }
+                        products.push(wait(release(iteration), iteration / stages));
+                    }
+                    products.push(Site::Elect);
+                    if elected {
+                        products.extend(ring_barriers.iter().map(|&barrier| Site::Retire { barrier: [rank, barrier] }));
+                    }
+                }
+                if (issuer..issuer + 32).contains(&index) && rank == 0 {
+                    for iteration in 0..iterations {
+                        products.extend([
+                            wait(input(iteration), iteration / stages),
+                            Site::Fence(Tcgen05FenceKind::After),
+                            Site::Elect,
+                        ]);
+                        if elected {
+                            products.push(Site::Product { inputs: inputs(iteration), column: 0 });
+                        }
+                        products.push(Site::Elect);
+                        if elected {
+                            if early {
+                                products.push(Site::ReadLeft { barrier: [0, left(iteration)], mask });
+                            }
+                            products.push(Site::Commit { barrier: [0, release(iteration)], mask });
+                        }
+                    }
+
+                    // The final commit only covers the products if the same thread issues it.
+                    products.push(Site::Elect);
+                    if elected {
                         products.push(Site::Commit { barrier: [0, token], mask });
                     }
+                }
+                if index == issuer {
                     products.extend([
-                        wait(token, 0, false),
+                        wait(token, 0),
                         Site::Retire { barrier: [rank, token] },
                         Site::Fence(Tcgen05FenceKind::Before),
                     ]);
                 }
 
-                // The allocation precedes the ring, and so do the copies and the product that are not part of it.
-                let first = if leading { 1 } else { 5 };
-                let steps = thread.sites.split(|site| *site == other("gpu.barrier")).collect::<Vec<_>>();
+                // The allocation precedes the ring, and so do the copies and the product that are not part of it. Two
+                // blocks also meet before they allocate.
+                let first = if starts_sum { blocks } else { 4 + blocks };
+                let steps = sites.split(|site| *site == other("gpu.barrier")).collect::<Vec<_>>();
                 assert_eq!(
                     steps[first..first + 2],
                     [initialization.as_slice(), products.as_slice()],
@@ -3851,8 +5214,8 @@ mod tests {
                 );
             }
 
-            // Each product takes four native instructions. In the ring, only the first instruction can start the sum,
-            // and it compares the iteration with zero if the product before the loop is part of the ring.
+            // Each product takes four native instructions. If the ring starts the sum, only the first instruction
+            // compares the iteration with zero.
             let accumulates = operations(&module)
                 .into_iter()
                 .filter(|operation| {
@@ -3860,13 +5223,28 @@ mod tests {
                         && operation.string_attribute("intrin").unwrap().string().as_str()
                             == Ok("llvm.nvvm.tcgen05.mma.shared")
                 })
-                .map(|product| {
-                    let accumulate = producer(product.operand_value(4).unwrap());
-                    accumulate.integer_attribute("value").map_or(-1, |value| value.signless_value().abs())
-                })
+                .map(|product| product.operand_value(4).unwrap())
                 .collect::<Vec<_>>();
-            let expected: &[i64] = if leading { &[-1, 1, 1, 1] } else { &[0, 1, 1, 1, 1, 1, 1, 1] };
-            assert_eq!(accumulates, expected);
+            assert_eq!(accumulates.len(), if starts_sum { 4 } else { 8 });
+            if starts_sum {
+                let comparison = producer(accumulates[0]);
+                assert_eq!(comparison.name().as_str(), Ok("arith.cmpi"));
+                assert_eq!(
+                    comparison.integer_attribute("predicate").unwrap().signless_value(),
+                    IntegerComparisonPredicate::NotEqual as i64,
+                );
+
+                // The election encloses the product in the body of the loop.
+                let election = comparison.parent_operation().unwrap().unwrap();
+                let iteration = election.parent_block().unwrap().unwrap().argument(0).unwrap().as_ref();
+                assert_eq!(comparison.operand_value(0).unwrap(), iteration);
+                assert_eq!(integer_constant(comparison.operand_value(1).unwrap()), 0);
+            } else {
+                assert_eq!(integer_constant(accumulates[0]), 0);
+            }
+            for &accumulate in &accumulates[1..] {
+                assert_eq!(integer_constant(accumulate).abs(), 1);
+            }
             assert_serializes(&module);
         }
     }
@@ -3876,10 +5254,10 @@ mod tests {
         let tile = [128, 512, 64];
         let definition = accumulating_loop(tile, 3, |_, _| Ok(()));
         let kernel = definition.verify().unwrap();
-        let options = Options::default().with_tma(true);
+        let options = Options::default().with_launch(ring_launch(1)).with_tma(true);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let context = Context::new();
-        let module = Compiler.module(&context, &kernel, &ring_target(1), &options, &schedule).unwrap();
+        let module = Compiler.module(&context, &kernel, &ring_target(), &options, &schedule).unwrap();
 
         // Each product takes four steps along the contraction for each half of the columns. The second half starts 256
         // columns further in tensor memory and four swizzled groups of 64 columns and 64 rows further in the input.

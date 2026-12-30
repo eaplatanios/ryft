@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::json;
 
 use ryft::kernels::{KernelCallContext, KernelSchedule};
-use ryft::mosaic::kernels::gpu::{Compiler, GpuOperation, Options};
+use ryft::mosaic::kernels::gpu::{Compiler, GpuOperation, Launch, Options};
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 use ryft::xla::{ArrayError, ArrayTracer, Error, KernelCompilerBinding, KernelStagingContext};
 use ryft::{
@@ -78,8 +78,8 @@ fn measure(runner: &DeviceRunner, variant: Product) {
     let types = [[128, 16], [32, 32]].map(|shape| bf16_matrix(shape).with_sharding(rows.clone()).unwrap());
     let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
         Compiler,
-        runner.mosaic_target().with_threads_per_block(128).unwrap(),
-        Options::default(),
+        runner.mosaic_target(),
+        Options::default().with_launch(Launch::new(128).unwrap()),
         KernelSchedule::default(),
         MosaicGpuCustomCallAdapter,
         1024,

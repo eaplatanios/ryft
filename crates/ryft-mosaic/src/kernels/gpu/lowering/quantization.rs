@@ -884,7 +884,7 @@ mod tests {
         mxfp8_dequantize, mxfp8_quantize, nvfp4_dequantize, nvfp4_quantize, nvfp4_quantize_with_maximum,
     };
     use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Compiler, Options, Target};
+    use crate::kernels::gpu::{Compiler, Launch, Options, Target};
 
     use super::*;
 
@@ -909,10 +909,9 @@ mod tests {
         let context = Context::new();
         let definition = nvfp4::definition::<f32>(&ArrayType::new_static(DataType::F32, [1, 48])).unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(32).unwrap();
-        let module = Compiler
-            .module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
-            .unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(32).unwrap());
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
         assert_eq!(module.verify(), Ok(true));
 
         let mut comparisons = 0;
@@ -969,7 +968,8 @@ mod tests {
     #[test]
     fn test_lowering_quantization_nvfp4_pairs() {
         let context = Context::new();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
 
         // For a single 192-element row all four warps find the maximum, but only three pack the result.
         for definition in [
@@ -978,9 +978,7 @@ mod tests {
             nvfp4::definition::<bf16>(&ArrayType::new_static(DataType::BF16, [1, 192])).unwrap(),
         ] {
             let kernel = definition.verify().unwrap();
-            let module = Compiler
-                .module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
-                .unwrap();
+            let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
 
             assert_eq!(module.verify(), Ok(true));
 
@@ -1006,11 +1004,10 @@ mod tests {
         let context = Context::new();
         let definition = nvfp4::definition::<f32>(&ArrayType::new_static(DataType::F32, [3, 48])).unwrap();
         let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
         let reductions = |threads| {
-            let target = Target::new(10, 0).unwrap().with_threads_per_block(threads).unwrap();
-            let module = Compiler
-                .module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
-                .unwrap();
+            let options = Options::default().with_launch(Launch::new(threads).unwrap());
+            let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
             assert_eq!(module.verify(), Ok(true));
 
             let operations = operations(&module);
@@ -1061,10 +1058,9 @@ mod tests {
         let maximum = ArrayType::new_static(DataType::F32, [1, 1]);
         let definition = weights::definition(&input, &maximum).unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(96).unwrap();
-        let module = Compiler
-            .module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
-            .unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(96).unwrap());
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
         assert_eq!(module.verify(), Ok(true));
 
         // Both divisions use the same normalized maximum. Taking the reciprocal of the scale changes rounding.
@@ -1086,8 +1082,9 @@ mod tests {
         let context = Context::new();
         let definition = nvfp4::definition::<f32>(&ArrayType::new_static(DataType::F32, [1, 16])).unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(16).unwrap();
-        let result = Compiler.module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default());
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(16).unwrap());
+        let result = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default());
         let Err(Error::Instruction { source, .. }) = result else {
             panic!("expected a diagnostic on the quantization instruction");
         };

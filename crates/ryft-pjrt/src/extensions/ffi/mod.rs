@@ -10,7 +10,8 @@ pub mod versions;
 pub use attributes::{FfiArray, FfiAttribute, FfiAttributes, FfiScalar};
 pub use buffers::{FfiBuffer, FfiBufferType};
 pub use context::{
-    FfiContextExtension, FfiDeviceId, FfiExecutionContext, FfiExecutionState, FfiRunId, FfiStream, FfiTask, FfiUserData,
+    FfiContextExtension, FfiDeviceId, FfiExecutionContext, FfiExecutionState, FfiLogicalDeviceInfo, FfiRunId,
+    FfiStream, FfiTask, FfiUserData,
 };
 pub use errors::FfiError;
 pub use ffi::*;

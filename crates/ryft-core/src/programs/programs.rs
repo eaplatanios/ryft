@@ -381,9 +381,8 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
         })
     }
 
-    /// Returns a vector that has the same length as the number of [`Atom`]s in this [`Program`] and for every atom, it
-    /// contains the index of the [`Instruction`] that produces it. Note that input and constant atoms are not produced
-    /// by an instruction and so the vector contains [`None`] for those atoms.
+    /// Returns the index of the [`Instruction`] that produces each [`Atom`] in this [`Program`]'s entry [`Region`], or
+    /// [`None`] for inputs and constants. Use [`Region::instruction_by_output`] for a nested region.
     #[inline]
     pub fn instruction_by_output(&self) -> Vec<Option<usize>> {
         self.entry_region().instruction_by_output()

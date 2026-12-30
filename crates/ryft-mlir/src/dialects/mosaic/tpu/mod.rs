@@ -1,6 +1,6 @@
 //! The Mosaic TPU dialect provides JAX Mosaic operations, attributes, and types for TPU kernels.
 //!
-//! The wrappers in this module target the Mosaic TPU dialect version pinned by the `ryft-xla-sys` JAX dependency.
+//! The wrappers in this module target the Mosaic TPU dialect in the OpenXLA revision pinned by `ryft-xla-sys`.
 //! Refer to the [JAX Mosaic TPU API documentation](https://docs.jax.dev/en/latest/jax.experimental.pallas.tpu.html)
 //! for more information.
 use ryft_xla_sys::mlir::dialects::mosaic::tpu::mlirGetDialectHandle__tpu__;

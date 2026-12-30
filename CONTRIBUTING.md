@@ -46,8 +46,8 @@ You can also run either workflow from the Actions tab.
 To reproduce a Linux job, run `cargo test --locked` with one `-p <crate>` per package in the group. Use the same group
 to enable the same features. For example, `ryft-checkpoints` runs once with its defaults and again with XLA through
 `ryft`. The Backends job sets `RUST_TEST_THREADS=1` so long XLA compilations do not block other tests that have time
-limits. The facade job runs `cargo test --locked --tests`, `cargo test --locked --doc` and
-`cargo check --locked --examples` with its package selection to avoid linking XLA into every example. Add
+limits. The Backends and Facade jobs run `cargo test --locked --tests`, `cargo test --locked --doc` and
+`cargo check --locked --examples` with their package selections to avoid linking XLA into every example. For Facade, add
 `--features ryft/checkpoints,ryft/datasets,ryft/hugging-face,ryft/optimizers` to these three commands, because `ryft`
 enables only `xla` by default. Check formatting with `cargo fmt --all -- --check`.
 

@@ -16,7 +16,8 @@
 //! | [`PackedPlanner`]   | As many examples as fit into the row     | Examples of different sizes             |
 //! | [`RecordedPlanner`] | The examples that the caller recorded    | Repeating the batches of an earlier run |
 //!
-//! Implement [`BatchPlanner`] and [`EpochPlan`] for another strategy.
+//! Call [`BatchPlanner::bucket`] on any of them to give batches of short rows [a smaller shape](#bucketing). Implement
+//! [`BatchPlanner`] and [`EpochPlan`] for another strategy.
 //!
 //! # Packing
 //!
@@ -32,11 +33,28 @@
 //!
 //! Devices that work on different rows of a step wait for the slowest one. The planner therefore also groups rows of
 //! similar cost into the same step.
+//!
+//! # Bucketing
+//!
+//! A training step is compiled for one shape, so batches usually have the same shape. If the longest row of one batch
+//! has 3 tokens and that of another one has 7, a common length of 8 more than doubles the size of the first batch.
+//! [`BatchPlanner::bucket`] selects one of a few shapes for each batch instead. With the lengths 4 and 8, the step is
+//! compiled twice and the first batch takes half the space.
+//!
+//! ```text
+//!           Longest Row    Length
+//! Step 0    3              4
+//! Step 1    7              8
+//! Step 2    2              4
+//! ```
+//!
+//! All rows of a batch must have the same shape, but a `collate` function only receives the examples of one row.
+//! [`BatchPlan::capacities`] tells it the size that the planner selected for the whole batch.
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::{array, mem};
+use std::{array, iter, mem};
 
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +93,27 @@ pub trait BatchPlanner: Send + Sync {
     ///
     /// Returns a [`DatasetError`] if there is no plan for `epoch`.
     fn plan(&self, epoch: u64) -> Result<Self::Plan, DatasetError>;
+
+    /// Gives each batch the capacities of one of the `buckets` and keeps its rows. The examples have the given `sizes`,
+    /// whose costs do not matter here. Refer to [`BucketedPlanner`] for an example and for help with choosing buckets.
+    ///
+    /// A batch uses the first bucket that has enough space for every row, so list small buckets before large ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatasetError::InvalidArgument`] if this planner and `sizes` are for different numbers of examples,
+    /// if there are no buckets, or if a bucket has no capacities or a capacity of zero. [`BatchPlanner::plan`] returns
+    /// this error if the rows of a batch do not fit into any bucket.
+    fn bucket<const N: usize, B: Into<Arc<[[u64; N]]>>>(
+        self,
+        sizes: ExampleStatistics<ExampleSize<N>>,
+        buckets: B,
+    ) -> Result<BucketedPlanner<Self, N>, DatasetError>
+    where
+        Self: Sized,
+    {
+        BucketedPlanner::new(self, sizes, buckets)
+    }
 }
 
 /// Assignment of examples to the rows of every step in one epoch. Call [`BatchPlanner::plan`] to create it.
@@ -106,13 +145,23 @@ pub struct BatchPlan {
 
     /// Indices of the examples in each row.
     rows: Vec<Vec<usize>>,
+
+    /// Capacities of every row, or an empty vector if the planner does not know them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    capacities: Vec<u64>,
 }
 
 impl BatchPlan {
     /// Creates the plan of the batch at `step` of `epoch`. Each element of `rows` holds the indices of the examples in
     /// one row.
     pub fn new(epoch: u64, step: usize, rows: Vec<Vec<usize>>) -> Self {
-        Self { epoch, step, rows }
+        Self { epoch, step, rows, capacities: Vec::new() }
+    }
+
+    /// Sets the capacities that every row of this batch has.
+    pub fn with_capacities<C: Into<Vec<u64>>>(mut self, capacities: C) -> Self {
+        self.capacities = capacities.into();
+        self
     }
 
     /// Returns the epoch that this batch belongs to.
@@ -128,6 +177,14 @@ impl BatchPlan {
     /// Returns the indices of the examples in each row. A row can be empty if the planner uses [`Remainder::Pad`].
     pub fn rows(&self) -> &[Vec<usize>] {
         &self.rows
+    }
+
+    /// Returns the capacities that every row of this batch has. A `collate` function can pad each row to them,
+    /// so that all rows of the batch have the same shape. A [`PackedPlanner`] gives all batches the same capacities.
+    /// A [`BucketedPlanner`] selects them for each batch. The result is empty for a [`FixedPlanner`], which does not
+    /// know the sizes of the examples.
+    pub fn capacities(&self) -> &[u64] {
+        &self.capacities
     }
 
     /// Returns an iterator over the indices of all examples in this batch, one row after the other.
@@ -591,7 +648,15 @@ impl<const N: usize> BatchPlanner for PackedPlanner<N> {
         });
         let cost_ratio = if cost == 0 { 1.0 } else { largest_costs as f64 * self.row_count as f64 / cost as f64 };
 
-        Ok(PackedEpochPlan { epoch, row_count: self.row_count, indices, row_offsets, padding_fractions, cost_ratio })
+        Ok(PackedEpochPlan {
+            epoch,
+            capacities: self.capacities,
+            row_count: self.row_count,
+            indices,
+            row_offsets,
+            padding_fractions,
+            cost_ratio,
+        })
     }
 }
 
@@ -600,6 +665,9 @@ impl<const N: usize> BatchPlanner for PackedPlanner<N> {
 pub struct PackedEpochPlan<const N: usize> {
     /// Epoch that this plan is for.
     epoch: u64,
+
+    /// Capacities of each row.
+    capacities: [u64; N],
 
     /// Number of rows in every batch.
     row_count: usize,
@@ -647,7 +715,187 @@ impl<const N: usize> EpochPlan for PackedEpochPlan<N> {
             .windows(2)
             .map(|offsets| self.indices[offsets[0]..offsets[1]].to_vec())
             .collect();
-        Some(BatchPlan::new(self.epoch, step, rows))
+        Some(BatchPlan::new(self.epoch, step, rows).with_capacities(self.capacities))
+    }
+}
+
+/// [`BatchPlanner`] that selects the capacities of each batch from a few choices, which are called buckets.
+///
+/// Another planner assigns the examples to rows. This one then gives the batch the first bucket in which each of its
+/// rows fits. A `collate` function reads it from [`BatchPlan::capacities`] and pads its row to that size. Batches in
+/// the same bucket have the same shape, so a compiled training step needs at most one version for each bucket.
+///
+/// Call [`BatchPlanner::bucket`] to create this planner.
+///
+/// ```rust
+/// # use ryft_datasets::{BatchPlanner, DataLoader, DatasetError, EpochPlan, ExampleSize, ExampleStatistics};
+/// # use ryft_datasets::{FixedPlanner, IndexedDataset, Remainder};
+/// # fn main() -> Result<(), DatasetError> {
+/// let examples = vec![vec![1, 2, 3], vec![4], vec![5, 6, 7, 8, 9], vec![10, 11]];
+/// let sizes = examples.iter().map(|tokens| ExampleSize::new([tokens.len() as u64], tokens.len() as u64));
+/// let sizes = ExampleStatistics::new(sizes.collect::<Vec<_>>());
+///
+/// // Place one example in each of two rows. A batch has space for four or for eight tokens per row.
+/// let planner = FixedPlanner::new(&examples, 1, 2, Remainder::Drop)?.bucket(sizes, [[4], [8]])?;
+/// assert_eq!(planner.plan(0)?.padding_fractions(), [1.0 - 11.0 / 24.0]);
+///
+/// let loader = DataLoader::new(examples, planner, |context, examples| {
+///     let mut tokens = examples.concat();
+///     tokens.resize(context.plan().capacities()[0] as usize, 0);
+///     Ok(tokens)
+/// })?;
+///
+/// let batches = loader.map(|batch| Ok(batch?.into_value())).collect::<Result<Vec<_>, DatasetError>>()?;
+/// assert_eq!(batches[0], [[1, 2, 3, 0], [4, 0, 0, 0]]);
+/// assert_eq!(batches[1], [[5, 6, 7, 8, 9, 0, 0, 0], [10, 11, 0, 0, 0, 0, 0, 0]]);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Choosing Buckets
+///
+/// More buckets leave less padding, but each of them can require another compilation. Compare
+/// [`BucketedEpochPlan::padding_fractions`] for different choices, which does not require running the model. Lengths
+/// that grow by a constant factor bound the padding of the longest row in each batch relative to its size. For example,
+/// the lengths 512, 724, and 1024 grow by a factor of about 1.41.
+///
+/// To pack the examples as well, bucket a [`PackedPlanner`] and use its capacities as the last bucket.
+#[derive(Clone, Debug)]
+pub struct BucketedPlanner<P, const N: usize> {
+    /// Planner that assigns the examples to rows.
+    planner: P,
+
+    /// Size of each example.
+    sizes: ExampleStatistics<ExampleSize<N>>,
+
+    /// Capacities of the rows in each bucket.
+    buckets: Arc<[[u64; N]]>,
+}
+
+impl<P: BatchPlanner, const N: usize> BucketedPlanner<P, N> {
+    /// Creates a planner from the arguments of [`BatchPlanner::bucket`].
+    pub(crate) fn new<B: Into<Arc<[[u64; N]]>>>(
+        planner: P,
+        sizes: ExampleStatistics<ExampleSize<N>>,
+        buckets: B,
+    ) -> Result<Self, DatasetError> {
+        if planner.example_count() != sizes.len() {
+            return Err(DatasetError::InvalidArgument {
+                message: format!(
+                    "the planner is for {} examples but there are {} sizes",
+                    planner.example_count(),
+                    sizes.len(),
+                ),
+            });
+        }
+
+        let buckets = buckets.into();
+        if buckets.is_empty() {
+            return Err(DatasetError::InvalidArgument { message: "there must be at least one bucket".to_string() });
+        }
+
+        buckets.iter().try_for_each(|capacities| validate_capacities(capacities))?;
+        Ok(Self { planner, sizes, buckets })
+    }
+}
+
+impl<P: BatchPlanner, const N: usize> BatchPlanner for BucketedPlanner<P, N> {
+    type Plan = BucketedEpochPlan<P::Plan, N>;
+
+    fn example_count(&self) -> usize {
+        self.planner.example_count()
+    }
+
+    fn row_count(&self) -> usize {
+        self.planner.row_count()
+    }
+
+    fn fingerprint(&self) -> u64 {
+        let settings = [3, self.planner.fingerprint(), N as u64, self.buckets.len() as u64];
+        let sizes = self.sizes.iter().flat_map(|size| size.usage);
+        fingerprint(settings.into_iter().chain(self.buckets.iter().flatten().copied()).chain(sizes))
+    }
+
+    fn plan(&self, epoch: u64) -> Result<Self::Plan, DatasetError> {
+        let plan = self.planner.plan(epoch)?;
+        let mut bucket_indices = Vec::with_capacity(plan.step_count());
+        let mut total_usage = [0u128; N];
+        let mut total_capacities = [0u128; N];
+        for batch in plan.batches() {
+            // Find the largest usage of each capacity by any row. All rows of the batch must fit into the same bucket.
+            let mut largest_usage = [0u128; N];
+            for row in batch.rows() {
+                let mut usage = [0u128; N];
+                for example in row {
+                    let size = &self.sizes[*example];
+                    usage = array::from_fn(|index| usage[index] + size.usage[index] as u128);
+                }
+
+                largest_usage = array::from_fn(|index| largest_usage[index].max(usage[index]));
+                total_usage = array::from_fn(|index| total_usage[index] + usage[index]);
+            }
+
+            let bucket_index = self
+                .buckets
+                .iter()
+                .position(|capacities| {
+                    iter::zip(largest_usage, capacities).all(|(usage, space)| usage <= *space as u128)
+                })
+                .ok_or_else(|| DatasetError::InvalidArgument {
+                    message: format!(
+                        "the rows of step {} in epoch {} need the capacities {:?} but no bucket has that much space",
+                        batch.step(),
+                        epoch,
+                        largest_usage,
+                    ),
+                })?;
+            let row_count = batch.rows().len() as u128;
+            let capacities = &self.buckets[bucket_index];
+            total_capacities = array::from_fn(|index| total_capacities[index] + capacities[index] as u128 * row_count);
+            bucket_indices.push(bucket_index);
+        }
+
+        let padding_fractions = array::from_fn(|index| match total_capacities[index] {
+            0 => 0.0,
+            capacity => 1.0 - total_usage[index] as f64 / capacity as f64,
+        });
+
+        Ok(BucketedEpochPlan { plan, buckets: Arc::clone(&self.buckets), bucket_indices, padding_fractions })
+    }
+}
+
+/// [`EpochPlan`] of a [`BucketedPlanner`] that wraps a planner with plans of type `P`.
+#[derive(Clone, Debug)]
+pub struct BucketedEpochPlan<P, const N: usize> {
+    /// Assignment of the examples to rows.
+    plan: P,
+
+    /// Capacities of the rows in each bucket.
+    buckets: Arc<[[u64; N]]>,
+
+    /// Index of the bucket of each step.
+    bucket_indices: Vec<usize>,
+
+    /// Fraction of each capacity that no example uses.
+    padding_fractions: [f64; N],
+}
+
+impl<P, const N: usize> BucketedEpochPlan<P, N> {
+    /// Returns the fraction of each capacity that the examples leave unused in the selected buckets, including rows
+    /// without examples.
+    pub fn padding_fractions(&self) -> [f64; N] {
+        self.padding_fractions
+    }
+}
+
+impl<P: EpochPlan, const N: usize> EpochPlan for BucketedEpochPlan<P, N> {
+    fn step_count(&self) -> usize {
+        self.plan.step_count()
+    }
+
+    fn batch(&self, step: usize) -> Option<BatchPlan> {
+        let capacities = self.buckets[*(*self.bucket_indices).get(step)?];
+        Some(self.plan.batch(step)?.with_capacities(capacities))
     }
 }
 
@@ -752,7 +1000,15 @@ impl BatchPlanner for RecordedPlanner {
             let values = rows.flat_map(|row| [row.len()].into_iter().chain(row.iter().copied()));
             [batches.len()].into_iter().chain(values)
         });
-        fingerprint([2, self.example_count, self.row_count].into_iter().chain(rows).map(|value| value as u64))
+        let settings = [2, self.example_count, self.row_count].into_iter().chain(rows).map(|value| value as u64);
+
+        // Leave out missing capacities, because saved states contain the fingerprints of recordings without them.
+        let batches = self.epochs.iter().flat_map(|batches| batches.iter());
+        let has_capacities = batches.clone().any(|batch| !batch.capacities.is_empty());
+        let capacities = batches
+            .filter(|_| has_capacities)
+            .flat_map(|batch| [batch.capacities.len() as u64].into_iter().chain(batch.capacities.iter().copied()));
+        fingerprint(settings.chain(capacities))
     }
 
     fn plan(&self, epoch: u64) -> Result<Self::Plan, DatasetError> {
@@ -877,6 +1133,19 @@ mod tests {
 
         let serialized = serde_json::to_string(&batch).unwrap();
         assert_eq!(serialized, r#"{"epoch":3,"step":7,"rows":[[4,2],[],[9]]}"#);
+        assert_eq!(serde_json::from_str::<BatchPlan>(&serialized).unwrap(), batch);
+    }
+
+    #[test]
+    fn test_batch_plan_with_capacities() {
+        let batch = BatchPlan::new(0, 1, vec![vec![2]]);
+        assert!(batch.capacities().is_empty());
+
+        let batch = batch.with_capacities([8, 3]);
+        assert_eq!(batch.capacities(), [8, 3]);
+
+        let serialized = serde_json::to_string(&batch).unwrap();
+        assert_eq!(serialized, r#"{"epoch":0,"step":1,"rows":[[2]],"capacities":[8,3]}"#);
         assert_eq!(serde_json::from_str::<BatchPlan>(&serialized).unwrap(), batch);
     }
 
@@ -1090,6 +1359,7 @@ mod tests {
             assert_eq!(plan.batch(batches.len()), None);
             for (step, batch) in batches.iter().enumerate() {
                 assert_eq!((batch.epoch(), batch.step(), batch.rows().len()), (0, step, 8));
+                assert_eq!(batch.capacities(), capacities);
                 for row in batch.rows() {
                     for (capacity_index, capacity) in capacities.iter().enumerate() {
                         let usage = row.iter().map(|index| sizes[*index].usage()[capacity_index]).sum::<u64>();
@@ -1168,6 +1438,109 @@ mod tests {
     }
 
     #[test]
+    fn test_batch_planner_bucket() {
+        let sizes = sizes(10);
+        let planner = FixedPlanner::new(&[(); 10][..], 1, 2, Remainder::Pad).unwrap();
+        assert!(matches!(
+            planner.clone().bucket(self::sizes(9), [[1_024, 1_024]]),
+            Err(DatasetError::InvalidArgument { message })
+                if message == "the planner is for 10 examples but there are 9 sizes",
+        ));
+        assert!(matches!(
+            planner.clone().bucket(sizes.clone(), []),
+            Err(DatasetError::InvalidArgument { message }) if message == "there must be at least one bucket",
+        ));
+        assert!(matches!(
+            planner.bucket(sizes, [[1_024, 1_024], [2_048, 0]]),
+            Err(DatasetError::InvalidArgument { message })
+                if message == "a row must have at least one capacity and none of them can be zero",
+        ));
+    }
+
+    #[test]
+    fn test_bucketed_planner_fingerprint() {
+        // Compare the exact result, because a changed fingerprint breaks saved states.
+        let examples = vec![(); 10];
+        let inner = FixedPlanner::new(&examples, 1, 2, Remainder::Pad).unwrap();
+        let planner = inner.clone().bucket(sizes(10), [[512, 512], [1_024, 1_024]]).unwrap();
+        assert_eq!(planner.fingerprint(), 0x9da261ac82f795cc);
+
+        let other_inner = inner.clone().with_order(Order::Shuffled { seed: 0 });
+        let mut other_sizes = sizes(10).to_vec();
+        other_sizes[9] = ExampleSize::new([1, 1], 1);
+        for other in [
+            other_inner.bucket(sizes(10), [[512, 512], [1_024, 1_024]]).unwrap(),
+            inner.clone().bucket(ExampleStatistics::new(other_sizes), [[512, 512], [1_024, 1_024]]).unwrap(),
+            inner.clone().bucket(sizes(10), [[512, 512], [1_024, 1_025]]).unwrap(),
+            inner.bucket(sizes(10), [[1_024, 1_024]]).unwrap(),
+        ] {
+            assert_ne!(other.fingerprint(), planner.fingerprint());
+        }
+    }
+
+    #[test]
+    fn test_bucketed_planner_plan() {
+        let sizes = sizes(5_000);
+        let inner = PackedPlanner::new(sizes.clone(), [2_048, 1_100], 8, Remainder::Pad)
+            .unwrap()
+            .with_order(Order::Shuffled { seed: 42 });
+        let buckets = [[1_536, 1_100], [2_048, 800], [2_048, 1_100]];
+        let planner = inner.clone().bucket(sizes.clone(), buckets).unwrap();
+        assert_eq!(planner.example_count(), 5_000);
+        assert_eq!(planner.row_count(), 8);
+
+        // The rows stay the same, and each batch has the first bucket with enough space for its largest rows.
+        let inner = inner.plan(1).unwrap();
+        let plan = planner.plan(1).unwrap();
+        assert_eq!(plan.step_count(), inner.step_count());
+        assert_eq!(plan.batch(plan.step_count()), None);
+        for (batch, inner) in plan.batches().zip(inner.batches()) {
+            assert_eq!((batch.epoch(), batch.step(), batch.rows()), (1, inner.step(), inner.rows()));
+            let usage = [0, 1].map(|capacity_index| {
+                let rows = batch.rows().iter();
+                rows.map(|row| row.iter().map(|index| sizes[*index].usage()[capacity_index]).sum::<u64>())
+                    .max()
+                    .unwrap()
+            });
+            let bucket = buckets.iter().find(|bucket| usage[0] <= bucket[0] && usage[1] <= bucket[1]).unwrap();
+            assert_eq!(batch.capacities(), bucket);
+        }
+    }
+
+    #[test]
+    fn test_bucketed_planner_plan_with_large_rows() {
+        let examples = vec![(); 4];
+        let sizes = ExampleStatistics::new([4, 1, 8, 2].map(|usage| ExampleSize::new([usage], 1)));
+        let planner = FixedPlanner::new(&examples, 2, 1, Remainder::Drop).unwrap();
+        assert_eq!(
+            planner.bucket(sizes, [[4], [8]]).unwrap().plan(0).unwrap_err(),
+            DatasetError::InvalidArgument {
+                message: "the rows of step 1 in epoch 0 need the capacities [10] but no bucket has that much space"
+                    .to_string(),
+            },
+        );
+
+        // The usage of a row can exceed the range of a `u64`.
+        let sizes = ExampleStatistics::new([ExampleSize::new([u64::MAX], 1); 2]);
+        let planner = FixedPlanner::new(&examples[..2], 2, 1, Remainder::Drop).unwrap();
+        assert!(planner.bucket(sizes, [[u64::MAX]]).unwrap().plan(0).is_err());
+    }
+
+    #[test]
+    fn test_bucketed_epoch_plan_padding_fractions() {
+        // The first batch has two rows with space for 4 each. The second one has an empty row and space for 8 per row.
+        let examples = vec![(); 3];
+        let sizes = ExampleStatistics::new([4, 1, 7].map(|usage| ExampleSize::new([usage], 1)));
+        let planner = FixedPlanner::new(&examples, 1, 2, Remainder::Pad).unwrap();
+        let planner = planner.bucket(sizes, [[4], [8]]).unwrap();
+        assert_eq!(planner.plan(0).unwrap().padding_fractions(), [0.5]);
+
+        let planner = FixedPlanner::new(&examples[..0], 1, 2, Remainder::Pad).unwrap();
+        let planner = planner.bucket(ExampleStatistics::new([]), [[4], [8]]).unwrap();
+        assert_eq!(planner.plan(0).unwrap().padding_fractions(), [0.0]);
+    }
+
+    #[test]
     fn test_recorded_planner_new() {
         let examples = vec![(); 5];
         for (batches, expected_message) in [
@@ -1208,6 +1581,14 @@ mod tests {
         // Moving an example to another row changes the fingerprint as well.
         let other = RecordedPlanner::new(&examples, [BatchPlan::new(0, 0, vec![vec![0], vec![1, 2]])]).unwrap();
         assert_ne!(other.fingerprint(), planner.fingerprint());
+
+        // Other capacities change the shapes of the batches.
+        let batch = BatchPlan::new(0, 0, vec![vec![0, 1], vec![2]]);
+        let recordings = [[4], [8]].map(|capacities| {
+            RecordedPlanner::new(&examples, [batch.clone().with_capacities(capacities)]).unwrap().fingerprint()
+        });
+        assert_ne!(recordings[0], recordings[1]);
+        assert_ne!(recordings[0], planner.fingerprint());
     }
 
     #[test]

@@ -1,10 +1,10 @@
-//! Places the synchronization objects and tensor memory views of a two-block collective.
+//! Places the synchronization objects and tensor memory views of a split-product schedule.
 //!
 //! A [warp join](WarpJoin) synchronizes a fixed group of threads by hardware index. A [completion](Completion) signals
 //! the end of asynchronous work through an eight-byte object in shared memory. Each block uses the same layout so that
 //! a peer can address its copy of a completion barrier at the same offset.
 //!
-//! [`CollectivePlacement`] records the resolved locations. The tensor memory allocation has 512 columns per block.
+//! [`SplitProductPlacement`] records the resolved locations. The tensor memory allocation has 512 columns per block.
 //! Each product stacks two halves of its output in the same columns, one in each half of the 128 tensor memory rows.
 //! The default layout below divides the columns into four groups of 128. The two projections move together because
 //! the row warps read both through a single base address. Scale transfers follow the group whose storage they reuse.
@@ -21,19 +21,19 @@ use std::array;
 use std::fmt::Debug;
 
 use crate::kernels::gpu::Error;
-use crate::kernels::gpu::scheduling::collectives::ISSUER_WARPS;
+use crate::kernels::gpu::scheduling::split_products::ISSUER_WARPS;
 
 /// Width of each independently placeable group of tensor columns.
 pub(crate) const GROUP_COLUMNS: usize = 128;
 
-/// First logical tensor memory column of each running sum in the collective, in sum order. A sum has at most 256
-/// output columns per cluster. Each block holds 64 of its rows and stacks the two halves of the output columns in
-/// tensor memory rows 0 to 63 and 64 to 127, so the sum occupies at most 128 columns.
+/// First logical tensor memory column of each running sum in the split-product schedule, in sum order. A sum has at
+/// most 256 output columns per cluster. Each block holds 64 of its rows and stacks the two halves of the output columns
+/// in tensor memory rows 0 to 63 and 64 to 127, so the sum occupies at most 128 columns.
 pub(crate) const SUM_COLUMNS: [usize; 2] = [0, 128];
 
-/// First logical tensor memory column of each projection in the collective. A projection has 128 output columns and
-/// occupies 64 tensor memory columns, stacked like a sum. After the transformed rows are in shared memory, the scales
-/// of block-scaled updates and of a block-scaled reduction can reuse both ranges.
+/// First logical tensor memory column of each projection in the split-product schedule. A projection has 128 output
+/// columns and occupies 64 tensor memory columns, stacked like a sum. After the transformed rows are in shared memory,
+/// the scales of block-scaled updates and of a block-scaled reduction can reuse both ranges.
 pub(crate) const PROJECTION_COLUMNS: [usize; 2] = [256, 320];
 
 /// First logical tensor memory column of the product added to global memory. It occupies at most
@@ -45,11 +45,11 @@ pub(crate) const REDUCTION_COLUMN: usize = 384;
 pub(crate) const TENSOR_COLUMNS: usize = 512;
 
 /// Number of completion barriers in each block. They occupy the last `8 * SIGNALS` bytes of the shared allocation of
-/// the pipeline. Every collective reserves all of them even if its products use fewer.
+/// the pipeline. Every split-product schedule reserves all of them even if its products use fewer.
 pub(crate) const SIGNALS: usize = 17;
 
-/// Byte offset from the aligned start of one block's shared memory allocation. Use a [`PipelineOffset`] to select a
-/// slot within the allocation of a collective.
+/// Byte offset from the aligned start of one block's shared memory allocation. Use a [`SplitProductOffset`] to select a
+/// slot within the allocation of a split-product schedule.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SharedOffset(usize);
 
@@ -65,12 +65,12 @@ impl SharedOffset {
     }
 }
 
-/// Byte offset from the start of a collective's shared allocation in each block. The compiler chooses where that
-/// allocation starts, and `product_placement` in the compiler report lists the slots relative to it.
+/// Byte offset from the start of a split-product schedule's shared allocation in each block. The compiler chooses where
+/// that allocation starts, and `product_placement` in the compiler report lists the slots relative to it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct PipelineOffset(usize);
+pub struct SplitProductOffset(usize);
 
-impl PipelineOffset {
+impl SplitProductOffset {
     /// Requests an exact offset. Admission checks that a projection slot of the right size starts there.
     pub fn new(bytes: usize) -> Self {
         Self(bytes)
@@ -127,7 +127,8 @@ pub enum Completion {
     /// Staging of an update's input, or a group of scale copies for block-scaled products.
     Staged(usize),
 
-    /// First half of a split update or first panel of a projection.
+    /// First half of a split update or first panel of a projection. With 256 projection rows, the
+    /// second slot instead signals that both blocks have packed their local inputs for the second update.
     Partial(usize),
 
     /// Last panel of a projection.
@@ -210,7 +211,7 @@ impl BarrierOffset {
     }
 }
 
-/// A product's view of the collective's tensor memory allocation.
+/// A product's view of the split-product schedule's tensor memory allocation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TensorView {
     /// A running sum in sum order, starting at zero.
@@ -240,8 +241,8 @@ impl TensorView {
 pub struct TensorColumn(usize);
 
 impl TensorColumn {
-    /// Selects a starting column. [`CollectivePins::tensor`] and
-    /// [`IndependentBlocks::update_at`](super::IndependentBlocks::update_at) check the alignment of each view.
+    /// Selects a starting column. [`SplitProductPins::tensor`] and
+    /// [`WholeProductBlocks::update_at`](super::WholeProductBlocks::update_at) check the alignment of each view.
     ///
     /// # Errors
     ///
@@ -260,11 +261,11 @@ impl TensorColumn {
     }
 }
 
-/// Physical locations shared by both blocks of a collective. The default uses warp joins 1 and 2 and assigns the
-/// completion barriers consecutive slots in declaration order. The placement retains which locations the caller
-/// required, independently of pin order. Only the resolved locations affect native code.
+/// Physical locations shared by both blocks of a split-product schedule. The default uses warp joins 1 and 2 and
+/// assigns the completion barriers consecutive slots in declaration order. The placement retains which locations the
+/// caller required, independently of pin order. Only the resolved locations affect native code.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct CollectivePlacement {
+pub struct SplitProductPlacement {
     /// Warp that elects the matrix issuer, which is 12 or 13, or [`None`] if the caller did not choose one. In that
     /// case, warp 13 elects it.
     matrix_warp: Option<u8>,
@@ -291,7 +292,7 @@ pub struct CollectivePlacement {
     pinned_views: [bool; 5],
 }
 
-impl Default for CollectivePlacement {
+impl Default for SplitProductPlacement {
     fn default() -> Self {
         Self {
             matrix_warp: None,
@@ -305,17 +306,17 @@ impl Default for CollectivePlacement {
     }
 }
 
-impl CollectivePlacement {
+impl SplitProductPlacement {
     /// Reserves the locations selected by `build`, then assigns the remaining resources. Any unpinned resource keeps
-    /// its default location if it is free. Pass the result to [`Schedule::collective`](super::Schedule::collective).
+    /// its default location if free. Pass the result to [`Schedule::split_products`](super::Schedule::split_products).
     ///
     /// ```rust
     /// # use ryft_mosaic::kernels::gpu::Error;
     /// # use ryft_mosaic::kernels::gpu::scheduling::{
-    /// #     BarrierOffset, CollectivePlacement, Completion, JoinIndex, WarpJoin,
+    /// #     BarrierOffset, SplitProductPlacement, Completion, JoinIndex, WarpJoin,
     /// # };
     /// # fn main() -> Result<(), Error> {
-    /// let placement = CollectivePlacement::new(|pins| {
+    /// let placement = SplitProductPlacement::new(|pins| {
     ///     pins.join(WarpJoin::Rows, JoinIndex::new(2)?)?;
     ///     pins.barrier(Completion::Ready, BarrierOffset::new(0)?)
     /// })?;
@@ -328,8 +329,8 @@ impl CollectivePlacement {
     /// # Errors
     ///
     /// Propagates errors from `build`, including conflicting pins and unsupported tensor views.
-    pub fn new(build: impl FnOnce(&mut CollectivePins) -> Result<(), Error>) -> Result<Self, Error> {
-        let mut pins = CollectivePins {
+    pub fn new(build: impl FnOnce(&mut SplitProductPins) -> Result<(), Error>) -> Result<Self, Error> {
+        let mut pins = SplitProductPins {
             matrix_warp: None,
             joins: [None; 16],
             barriers: [None; SIGNALS],
@@ -385,8 +386,8 @@ impl CollectivePlacement {
         Ok(TensorColumn(self.column(view.location()?.1)))
     }
 
-    /// Maps a logical tensor column to its physical group, preserving offsets inside that group. The collective
-    /// protocol checks that every access stays in one group, including all reads of packed scales.
+    /// Maps a logical tensor column to its physical group, preserving offsets inside that group. The split-product
+    /// schedule protocol checks that every access stays in one group, including all reads of packed scales.
     pub(crate) fn column(&self, logical: usize) -> usize {
         usize::from(self.groups[logical / GROUP_COLUMNS]) * GROUP_COLUMNS + logical % GROUP_COLUMNS
     }
@@ -402,8 +403,9 @@ impl CollectivePlacement {
     }
 }
 
-/// Exact locations requested while building a [`CollectivePlacement`]. Each call reserves one location in both blocks.
-pub struct CollectivePins {
+/// Exact locations requested while building a [`SplitProductPlacement`]. Each call reserves one location in both
+/// blocks.
+pub struct SplitProductPins {
     /// Requested warp for the matrix issuer, which is 12 or 13, or [`None`] until the caller chooses one.
     matrix_warp: Option<u8>,
 
@@ -422,7 +424,7 @@ pub struct CollectivePins {
     views: [bool; 5],
 }
 
-impl CollectivePins {
+impl SplitProductPins {
     /// Chooses which of warps 12 and 13 issues the products. The other warp issues dense copies. The row and
     /// reduction warps keep their positions because each reads a specific set of tensor memory rows.
     ///
@@ -583,14 +585,14 @@ mod tests {
     }
 
     #[test]
-    fn test_collective_placement_new() {
-        let original = CollectivePlacement::default();
-        assert_eq!(CollectivePlacement::new(|_| Ok(())).unwrap(), original);
+    fn test_split_product_placement_new() {
+        let original = SplitProductPlacement::default();
+        assert_eq!(SplitProductPlacement::new(|_| Ok(())).unwrap(), original);
         assert_eq!(*original.joins(), [1, 2]);
         assert_eq!(*original.slots(), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 
         // The last barrier displaces the first, which must also skip the slot reserved by the second panel.
-        let placement = CollectivePlacement::new(|pins| {
+        let placement = SplitProductPlacement::new(|pins| {
             pins.join(WarpJoin::Reduction, JoinIndex::new(1)?)?;
             pins.barrier(Completion::Received, BarrierOffset::new(0)?)?;
             pins.barrier(Completion::Load(1, 0), BarrierOffset::new(128)?)
@@ -602,7 +604,7 @@ mod tests {
         assert_eq!(*placement.slots(), [2, 1, 16, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0]);
 
         // Explicit requests for the remaining locations leave the resolved schedule unchanged.
-        let explicit = CollectivePlacement::new(|pins| {
+        let explicit = SplitProductPlacement::new(|pins| {
             pins.barrier(Completion::Load(0, 0), BarrierOffset::new(16)?)?;
             pins.barrier(Completion::Load(1, 0), BarrierOffset::new(128)?)?;
             pins.barrier(Completion::Received, BarrierOffset::new(0)?)?;
@@ -616,19 +618,19 @@ mod tests {
     }
 
     #[test]
-    fn test_collective_pins_matrix_warp() {
-        let placement = CollectivePlacement::new(|pins| pins.matrix_warp(12)).unwrap();
+    fn test_split_product_pins_matrix_warp() {
+        let placement = SplitProductPlacement::new(|pins| pins.matrix_warp(12)).unwrap();
         assert_eq!(placement.matrix_warp(), 12);
         assert_eq!(placement.copy_warp(), 13);
 
         for index in [11, 14] {
-            let result = CollectivePlacement::new(|pins| pins.matrix_warp(index));
+            let result = SplitProductPlacement::new(|pins| pins.matrix_warp(index));
             assert!(matches!(
                 result,
                 Err(Error::Invalid { message }) if message == format!("the matrix warp must be 12 or 13, got {index}"),
             ));
         }
-        let result = CollectivePlacement::new(|pins| {
+        let result = SplitProductPlacement::new(|pins| {
             pins.matrix_warp(13)?;
             pins.matrix_warp(12)
         });
@@ -639,8 +641,8 @@ mod tests {
     }
 
     #[test]
-    fn test_collective_pins_join() {
-        let conflict = CollectivePlacement::new(|pins| {
+    fn test_split_product_pins_join() {
+        let conflict = SplitProductPlacement::new(|pins| {
             pins.join(WarpJoin::Rows, JoinIndex::new(7)?)?;
             pins.join(WarpJoin::Reduction, JoinIndex::new(7)?)
         });
@@ -652,8 +654,8 @@ mod tests {
     }
 
     #[test]
-    fn test_collective_pins_barrier() {
-        let conflict = CollectivePlacement::new(|pins| {
+    fn test_split_product_pins_barrier() {
+        let conflict = SplitProductPlacement::new(|pins| {
             pins.barrier(Completion::Ready, BarrierOffset::new(8)?)?;
             pins.barrier(Completion::Reduced, BarrierOffset::new(8)?)
         });
@@ -663,7 +665,7 @@ mod tests {
                 if message == "cannot pin `Reduced` to completion barrier bytes 8..16, already reserved by `Ready`",
         ));
 
-        let duplicate = CollectivePlacement::new(|pins| {
+        let duplicate = SplitProductPlacement::new(|pins| {
             pins.barrier(Completion::Ready, BarrierOffset::new(0)?)?;
             pins.barrier(Completion::Ready, BarrierOffset::new(8)?)
         });
@@ -676,7 +678,7 @@ mod tests {
 
         // A bad index must fail before flattening, even when the resulting slot would fit.
         for completion in [Completion::Load(0, 2), Completion::Load(usize::MAX, 1), Completion::Updated(2)] {
-            let result = CollectivePlacement::new(|pins| pins.barrier(completion, BarrierOffset::new(0)?));
+            let result = SplitProductPlacement::new(|pins| pins.barrier(completion, BarrierOffset::new(0)?));
             assert!(matches!(
                 result,
                 Err(Error::Invalid { message })
@@ -686,8 +688,8 @@ mod tests {
     }
 
     #[test]
-    fn test_collective_pins_tensor() {
-        let placement = CollectivePlacement::new(|pins| {
+    fn test_split_product_pins_tensor() {
+        let placement = SplitProductPlacement::new(|pins| {
             pins.tensor(TensorView::Sum(0), TensorColumn::new(0)?)?;
             pins.tensor(TensorView::Sum(1), TensorColumn::new(128)?)?;
             pins.tensor(TensorView::Projection(0), TensorColumn::new(256)?)?;
@@ -698,12 +700,12 @@ mod tests {
 
         // Move both projections by pinning only the second one. The displaced sum takes their old group.
         let moved =
-            CollectivePlacement::new(|pins| pins.tensor(TensorView::Projection(1), TensorColumn::new(64)?)).unwrap();
+            SplitProductPlacement::new(|pins| pins.tensor(TensorView::Projection(1), TensorColumn::new(64)?)).unwrap();
         assert_eq!(moved.tensor(TensorView::Projection(0)).unwrap().column(), 0);
         assert_eq!(moved.tensor(TensorView::Sum(0)).unwrap().column(), 256);
         assert_eq!(moved.tensor(TensorView::Reduction).unwrap().column(), 384);
 
-        let conflict = CollectivePlacement::new(|pins| {
+        let conflict = SplitProductPlacement::new(|pins| {
             pins.tensor(TensorView::Reduction, TensorColumn::new(128)?)?;
             pins.tensor(TensorView::Sum(0), TensorColumn::new(128)?)
         });
@@ -713,7 +715,7 @@ mod tests {
                 if message == "cannot pin `Sum(0)` to tensor columns 128..256, already reserved by `Reduction`",
         ));
 
-        let duplicate = CollectivePlacement::new(|pins| {
+        let duplicate = SplitProductPlacement::new(|pins| {
             pins.tensor(TensorView::Sum(1), TensorColumn::new(128)?)?;
             pins.tensor(TensorView::Sum(1), TensorColumn::new(128)?)
         });
@@ -723,12 +725,12 @@ mod tests {
                 if message == "tensor view `Sum(1)` is already pinned",
         ));
         assert!(matches!(
-            CollectivePlacement::new(|pins| pins.tensor(TensorView::Projection(2), TensorColumn::new(320)?)),
+            SplitProductPlacement::new(|pins| pins.tensor(TensorView::Projection(2), TensorColumn::new(320)?)),
             Err(Error::Invalid { message })
                 if message == "tensor view `Projection(2)` requires an index in `0..2`",
         ));
         assert!(matches!(
-            CollectivePlacement::new(|pins| pins.tensor(TensorView::Reduction, TensorColumn::new(320)?)),
+            SplitProductPlacement::new(|pins| pins.tensor(TensorView::Reduction, TensorColumn::new(320)?)),
             Err(Error::Invalid { message })
                 if message == "tensor view `Reduction` requires offset 0 in a group of 128 columns, got 320",
         ));

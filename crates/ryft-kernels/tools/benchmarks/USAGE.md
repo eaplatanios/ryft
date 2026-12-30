@@ -160,7 +160,9 @@ devices. Timings on resident inputs exclude uploads and result readback.
 - [Transfers](kernels/readback.rs) compares blocking transfers, asynchronous uploads and queued readback using the same
   three warmed page programs. Both workloads use 39 ticks with 66 active rows. Validation checks the published cache,
   retained inputs, replacements and generations, cancellation and attention. Cache bytes and zero results must match
-  exactly. The `BF16` attention relative error limit is 1/128.
+  exactly. The `BF16` attention relative error limit is 1/128. Both workloads request `Mma::Warp` for Mosaic. The
+  decoder multiplies four query rows at a time with `F32` accumulation. Mosaic infers the block size from the number of
+  independent output fragments.
 - [Matrix](kernels/matrix/mod.rs) runs 1,024 `BF16` products per launch on Mosaic GPU for six contraction lengths. The
   scalar `F32` oracle must agree exactly on the original inputs and a second sample with a padded tail. Four warmups
   precede 32 synchronized calls per schedule. Each round rotates the first schedule. A finite schedule that exceeds
@@ -181,16 +183,17 @@ python3 "$tools/run.py" --gpu 4 --workloads tensor_memory --profile
 ```
 
 The workload compares a native Mosaic tensor-memory kernel (`tmem`) with ordinary array operations (`xla`) for a
-`[128, 16] × [16, 32]` `BF16` product and the sum of two distinct products. The sum also tests two schedules that load
-the next input pair while accumulating. Both use two buffers. The `shared` schedule shares the work across warps and
-`specialized` assigns three producer warps. Every reloaded executable must match an independent integer reference
-exactly in `F32` and preserve both input sets. Four warmups precede 32 synchronized calls per variant, rotating which
-variant runs first.
+`[128, 16] × [16, 32]` `BF16` product and the sum of two distinct products. The sum also tests three schedules of a
+kernel that reads the next input pair while accumulating. The `default` schedule leaves the choice to the compiler,
+which issues both products together. The other two request two buffers and therefore copy the next pair asynchronously.
+The `shared` schedule shares the work across warps and `specialized` assigns three producer warps. Every reloaded
+executable must match an independent integer reference exactly in `F32` and preserve both input sets. Four warmups
+precede 32 synchronized calls per variant, rotating which variant runs first.
 
 Before timing, both builds check seven-product series in `F16` and `BF16` under a 16 KiB shared memory budget. The test
 uses a two-by-three grid to exercise non-zero row and column offsets. It changes the inputs across repeated calls and
-checks all three producer warp counts. The separate [Pallas control](pallas/USAGE.md) uses the timed shapes and the same
-exact samples.
+checks the default schedule, two buffers without producer warps and all three producer warp counts. The separate
+[Pallas control](pallas/USAGE.md) uses the timed shapes and the same exact samples.
 
 For tensor-memory profiles, the analyzer groups launches by the completion callbacks on the thread submitting the Mosaic
 kernels. It checks the validation readbacks, input replacements and rotating kernel sequence. This separates the

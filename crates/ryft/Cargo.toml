@@ -26,8 +26,8 @@ license.workspace = true
 
 [package.metadata.docs.rs]
 features = [
-    "checkpoints", "datasets", "optimizers", "cutile", "mosaic", "cuda-12", "cuda-13",
-    "rocm-10", "tpu", "neuron", "metal", "mps",
+    "checkpoints", "datasets", "optimizers", "cutile", "mosaic", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron",
+    "metal", "mps",
 ]
 rustdoc-args = ["--cfg", "docsrs"]
 
@@ -142,6 +142,10 @@ required-features = ["datasets", "hugging-face"]
 name = "datasets_training"
 path = "examples/datasets/training.rs"
 required-features = ["checkpoints", "datasets"]
+
+[[example]]
+name = "kernels_attention_gradients"
+path = "examples/kernels/attention_gradients.rs"
 
 [[example]]
 name = "kernels_cutile"

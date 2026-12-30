@@ -1049,6 +1049,55 @@ mod tests {
     }
 
     #[test]
+    fn test_cumulative_operation_lower_non_linear_executes_with_gradient() -> Result<(), Error> {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?;
+        let input_type = replicated_vector_type(&mesh, 4);
+        let values = [2.0f32, 1.0, 3.0, 4.0];
+
+        // The gradient of the sum of the prefixes adds the derivatives of all prefixes that contain an element. The
+        // derivative of `log(exp(x[0]) + ... + exp(x[j]))` with respect to `x[i]` is `exp(x[i] - prefix[j])`.
+        let sums = values.iter().scan(0.0, |sum, value| {
+            *sum += value.exp();
+            Some(*sum)
+        });
+        let inverses = sums.map(|sum| 1.0 / sum).collect::<Vec<_>>();
+        let log_sum_exp = (0..4).map(|index| values[index].exp() * inverses[index..].iter().sum::<f32>()).collect();
+        for (kind, expected) in [
+            (CumulativeKind::Product, vec![17.0, 32.0, 10.0, 6.0]),
+            (CumulativeKind::Max, vec![2.0, 0.0, 1.0, 1.0]),
+            (CumulativeKind::Min, vec![1.0, 3.0, 0.0, 0.0]),
+            (CumulativeKind::LogSumExp, log_sum_exp),
+        ] {
+            // The traced closure cannot return errors, so a failed operation panics the test.
+            let total: CompiledFunction<ArrayType, ArrayType> = compile(
+                |x| x.cumulative(0, kind, false).unwrap().reduce(&[0], ReductionKind::Sum).unwrap(),
+                input_type.clone(),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )?;
+            let input = Array::from_host_buffer(
+                &session,
+                input_type.clone(),
+                mesh.clone(),
+                None,
+                values_to_bytes::<f32>(&values).as_slice(),
+            )?;
+            let gradient: CompiledFunction<ArrayType, ArrayType> = total.gradient(&session)?;
+            let output = read_first_shard::<f32>(client, &gradient.executable().execute(&session, input)?);
+            assert!(
+                output
+                    .iter()
+                    .zip(&expected)
+                    .all(|(output, expected): (&f32, &f32)| (output - expected).abs() < 1e-5),
+                "{kind}: {output:?} instead of {expected:?}",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_cumulative_operation_lower_log_sum_exp_identities() -> Result<(), Error> {
         // Invalid unchecked programs still cannot seed a fold with a value that is not an identity.
         for element_type in [DataType::F6E2M3FN, DataType::F8E5M3FNU, DataType::F8E8M0FNU] {

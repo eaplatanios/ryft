@@ -68,6 +68,42 @@ mod tests {
     }
 
     #[test]
+    fn test_stable_hlo_refine_shapes_bitcast_convert() {
+        register_stable_hlo_passes();
+        let context = Context::new();
+        context.load_dialect(DialectHandle::func().unwrap()).unwrap();
+        context.load_dialect(DialectHandle::stable_hlo().unwrap()).unwrap();
+        let module = context
+            .parse_module(indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<3xf32>, %arg1: tensor<5x2xi16>) -> (tensor<?x?xi8>, tensor<?xf32>) {
+                    %0 = stablehlo.bitcast_convert %arg0 : (tensor<3xf32>) -> tensor<?x?xi8>
+                    %1 = stablehlo.bitcast_convert %arg1 : (tensor<5x2xi16>) -> tensor<?xf32>
+                    return %0, %1 : tensor<?x?xi8>, tensor<?xf32>
+                  }
+                }
+            "})
+            .unwrap();
+
+        // Narrowing adds a minor dimension for the pieces of each element. Widening consumes that dimension.
+        let manager = context.pass_manager_on_operation("builtin.module").unwrap();
+        manager.as_operation_pass_manager().unwrap().add_pass_pipeline("stablehlo-refine-shapes").unwrap();
+        assert!(manager.run(&module.as_operation().unwrap()).is_success());
+        assert_eq!(
+            module.to_string(),
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<3xf32>, %arg1: tensor<5x2xi16>) -> (tensor<3x4xi8>, tensor<5xf32>) {
+                    %0 = stablehlo.bitcast_convert %arg0 : (tensor<3xf32>) -> tensor<3x4xi8>
+                    %1 = stablehlo.bitcast_convert %arg1 : (tensor<5x2xi16>) -> tensor<5xf32>
+                    return %0, %1 : tensor<3x4xi8>, tensor<5xf32>
+                  }
+                }
+            "},
+        );
+    }
+
+    #[test]
     fn test_module_remove_unused_stable_hlo_constants() {
         // Unused constants are removed from nested regions as well, and constants with uses are kept.
         let context = Context::new();

@@ -2,7 +2,8 @@
 //!
 //! Each rank owns its local inputs and the outputs it will receive. Each output element has one writer. All uploads
 //! finish before any kernel launches, and no kernel consumes another kernel's result. Any rank can finish before its
-//! peers start.
+//! peers start. Direct peer bindings form a [ring](PeerKernel::peer_permutation). Each device reads immutable inputs
+//! on the previous device and writes outputs on the next one.
 //!
 //! A gathered input holds all shards in rank order. The upload writes the local shard in place. Ordinarily the launcher
 //! copies the other shards on the launch stream before running the kernel. For
@@ -12,13 +13,13 @@
 //! A [summed input](PeerBinding::SummedInput) reads each rank's contribution through a multicast mapping. Uploads
 //! target the local [aliases]. All upload streams finish before the first consuming grid, and no kernel can write to
 //! either alias. For a [multicast output](PeerBinding::MulticastOutput), each rank writes its own contiguous shard
-//! through the multicast mapping. Only the host transfer reads a local alias, after every writing grid completes. A
-//! group of more than two devices supports one unchunked gather, one summed input or one multicast output.
+//! through the multicast mapping. Only the host transfer reads a local alias, after every writing grid completes.
+//! A group of more than two devices can use one of these collective bindings or a ring of direct bindings.
 //!
 //! A pair can [stage](ryft_kernels::PeerStaging) multiple inputs. Each parameter owns a separate copy and publication
 //! flags, even when two parameters refer to the same immutable source. This lets the two windows use different chunk
-//! sizes. Consumers use the staged copies only after acquiring all flags for all their windows. Otherwise they read the
-//! original inputs directly. The launcher clears every incoming flag before either kernel starts, even on repeated
+//! sizes. Consumers use the staged copies only after acquiring all flags for all their windows. Otherwise, they read
+//! the original inputs directly. The launcher clears every incoming flag before either kernel starts, even on repeated
 //! submissions.
 //!
 //! For a staged gather the upload marks all local chunks ready and the peer publishes the other shard during execution.
@@ -31,7 +32,7 @@ use std::mem::size_of_val;
 use std::ptr;
 
 use ryft_core::{Array, ArrayAddressing, ArrayType};
-use ryft_kernels::{KernelParameterAccess, PeerBinding};
+use ryft_kernels::{KernelParameterAccess, PeerBinding, PeerKernel};
 
 use crate::collectives::storage::{Multicast, Storage, validate_devices};
 use crate::collectives::{
@@ -48,10 +49,10 @@ use crate::{
 /// A compiled peer kernel, one primary context per device and reusable storage for one generation at a time.
 ///
 /// Supply each rank's local inputs to [`Self::upload`] in declaration order. [`Self::submit`] launches the same program
-/// on every rank. A [gathered input](PeerBinding::GatheredInput) shares storage with the first result on each device. A
-/// [summed input](PeerBinding::SummedInput) or [multicast output](PeerBinding::MulticastOutput) requires hardware
-/// multicast on every rank. A pair can also read inputs in place and write exclusively to outputs on the other device.
-/// Neither an NCCL operation nor a device barrier is required.
+/// on every rank. A [gathered input](PeerBinding::GatheredInput) shares storage with the first result on each device.
+/// A [summed input](PeerBinding::SummedInput) or [multicast output](PeerBinding::MulticastOutput) requires hardware
+/// multicast on every rank. Direct bindings read the previous rank's inputs in place and write exclusively to outputs
+/// on the next rank. They require neither an NCCL operation nor a device barrier.
 ///
 /// Await the submission before reading any outputs. Cancellation drains all ranks and discards their results. Use
 /// [`Self::shutdown`] to observe cleanup errors.
@@ -409,8 +410,7 @@ impl Group {
                     if access == KernelParameterAccess::ReadOnly
                         && definition.peers().binary_search_by_key(&position, PeerBinding::parameter).is_ok()
                     {
-                        // A sum is the only multicast input. Pair bindings and gathers are resolved after all ranks own
-                        // their storage.
+                        // A sum is the only multicast input. Direct bindings and gathers need every rank's allocation.
                         rank.addresses.push(self.multicast.as_ref().map_or(0, Multicast::address));
                         continue;
                     }
@@ -438,28 +438,8 @@ impl Group {
                 Rank::bind_gather(&mut self.ranks, parameter, source, shard_bytes);
             }
 
+            Rank::bind_peers(&mut self.ranks, definition);
             if let [first, second] = self.ranks.as_mut_slice() {
-                // Readback keeps the receiver's original output addresses even when the other kernel writes.
-                for &binding in definition.peers() {
-                    match binding {
-                        PeerBinding::Input { parameter, source }
-                        | PeerBinding::StagedInput { parameter, source, .. } => {
-                            first.addresses[parameter] = second.addresses[source];
-                            second.addresses[parameter] = first.addresses[source];
-                        }
-                        PeerBinding::Output { parameter } => {
-                            std::mem::swap(&mut first.addresses[parameter], &mut second.addresses[parameter]);
-                        }
-                        PeerBinding::GatheredInput { parameter, chunk_elements: Some(_), .. } => {
-                            first.addresses[parameter] = second.gather;
-                            second.addresses[parameter] = first.gather;
-                        }
-                        PeerBinding::GatheredInput { chunk_elements: None, .. }
-                        | PeerBinding::SummedInput { .. }
-                        | PeerBinding::MulticastOutput { .. } => (),
-                    }
-                }
-
                 first.bind_staging(second);
                 second.bind_staging(first);
             }
@@ -930,6 +910,36 @@ impl Rank {
         })
     }
 
+    /// Gives each launch the preceding rank's input addresses and the next rank's output addresses. Readback keeps the
+    /// receiver's original output addresses. A staged gather also needs the address of the other rank's copy.
+    fn bind_peers(ranks: &mut [Self], kernel: &PeerKernel) {
+        for &binding in kernel.peers() {
+            match binding {
+                PeerBinding::Input { parameter, source } | PeerBinding::StagedInput { parameter, source, .. } => {
+                    for (sender, receiver) in kernel.peer_permutation() {
+                        ranks[receiver].addresses[parameter] = ranks[sender].addresses[source];
+                    }
+                }
+                PeerBinding::Output { parameter } => {
+                    // In sender order only the final receiver has already replaced its address.
+                    let first = ranks[0].addresses[parameter];
+                    for (sender, receiver) in kernel.peer_permutation() {
+                        let address = if receiver == 0 { first } else { ranks[receiver].addresses[parameter] };
+                        ranks[sender].addresses[parameter] = address;
+                    }
+                }
+                PeerBinding::GatheredInput { parameter, chunk_elements: Some(_), .. } => {
+                    for (sender, receiver) in kernel.peer_permutation() {
+                        ranks[sender].addresses[parameter] = ranks[receiver].gather;
+                    }
+                }
+                PeerBinding::GatheredInput { chunk_elements: None, .. }
+                | PeerBinding::SummedInput { .. }
+                | PeerBinding::MulticastOutput { .. } => (),
+            }
+        }
+    }
+
     /// Appends one group of four pointers per staged input. Each kernel reads its local copy and publishes into the
     /// other rank's incoming shard.
     fn bind_staging(&mut self, peer: &Self) {
@@ -1022,17 +1032,31 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    use ryft_core::{ArrayElement, DataType, Typed, bf16};
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    use ryft_kernels::{KernelPending, KernelSchedule, PeerKernel};
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    use ryft_core::DataType;
     use ryft_macros::kernel;
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    use ryft_core::{ArrayElement, Typed, bf16};
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    use ryft_kernels::{KernelPending, KernelSchedule};
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     use crate::kernels::cutile::{Compiler, Options, Target};
 
     use super::*;
+
+    /// Subtracts the previous rank's input and sends the local input to the next rank.
+    #[kernel(crate = "ryft_kernels")]
+    fn exchange(
+        #[input(data_type = F32, rank = 1)] local: &Array,
+        #[input(peer = local, ranks = 3)] remote: &Array,
+        #[output(data_type = F32, shape = [4])] retained: &mut Array,
+        #[output(peer, data_type = F32, shape = [4])] sent: &mut Array,
+    ) {
+        let values = local.load();
+        retained.store(values - remote.load());
+        sent.store(values);
+    }
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     /// Delays every peer launch until rank zero completes. This also forces direct reads for unpublished chunks.
@@ -1126,6 +1150,35 @@ mod tests {
 
             assert_eq!(pair.shutdown(), Ok(()));
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires three NVLink-connected B200 GPUs and the CUDA 13.5 toolchain"]
+    fn test_cuda_peer_kernel_submit_ring_gpu() {
+        let kernel = exchange::definition(&ArrayType::new_static(DataType::F32, [4])).unwrap();
+        let compiled = Compiler::from_env()
+            .compile_peer(&kernel, Target::new(10, 0).unwrap(), &KernelSchedule::default())
+            .unwrap();
+
+        // SAFETY: The test owns the three NVLink devices and trusts the local compiler.
+        let mut ring = unsafe { CudaPeerKernel::new([2, 0, 1], compiled) }.unwrap();
+        for (values, delayed) in [([3f32, 1., 8.], true), ([5., 7., 0.], false)] {
+            let arrays = values.map(|value| [Array::vector(vec![value; 4]).unwrap()]);
+            let inputs = arrays.each_ref().map(|input| input.as_slice());
+            let expected = kernel.interpret(inputs, 1).unwrap();
+            let generation = ring.upload(inputs).unwrap();
+            if delayed {
+                submit_with_delayed_peer(&mut ring, generation);
+            } else {
+                assert_eq!(ring.submit(generation).unwrap().r#await(), Ok(()));
+            }
+
+            for (rank, outputs) in expected.iter().enumerate() {
+                assert_eq!(&ring.download(generation, rank).unwrap(), outputs);
+            }
+        }
+        assert_eq!(ring.shutdown(), Ok(()));
     }
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -1685,6 +1738,18 @@ mod tests {
                 assert!(transfers.next().is_none());
             }
         }
+    }
+
+    #[test]
+    fn test_rank_bind_peers() {
+        // Each launch reads its predecessor and writes its successor, including the last-to-first edge.
+        let kernel = exchange::definition(&ArrayType::new_static(DataType::F32, [4])).unwrap();
+        let mut ranks = [0x3000, 0x1000, 0x2000]
+            .map(|base| Rank { addresses: vec![base, 0, base + 16, base + 32], ..Rank::default() });
+        Rank::bind_peers(&mut ranks, &kernel);
+        assert_eq!(ranks[0].addresses, [0x3000, 0x2000, 0x3010, 0x1020]);
+        assert_eq!(ranks[1].addresses, [0x1000, 0x3000, 0x1010, 0x2020]);
+        assert_eq!(ranks[2].addresses, [0x2000, 0x1000, 0x2010, 0x3020]);
     }
 
     #[test]

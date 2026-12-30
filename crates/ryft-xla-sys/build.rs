@@ -427,6 +427,18 @@ impl BuildConfiguration {
                 println!("cargo::rustc-link-arg=-Wl,-rpath,{}", library_directory.display());
             }
             OperatingSystem::MacOS => {
+                // XNNPACK's Arm SME kernels call compiler-rt routines such as `__arm_tpidr2_save`. Rust passes
+                // `-nodefaultlibs` to Clang, so consumers of the static archive must link the runtime explicitly.
+                if self.architecture == Architecture::AArch64 {
+                    let runtime = Command::new("clang")
+                        .args(["--target=arm64-apple-macos", "--print-runtime-dir"])
+                        .output()
+                        .expect("failed to locate the macOS Clang runtime");
+                    assert!(runtime.status.success(), "{}", String::from_utf8_lossy(&runtime.stderr));
+                    println!("cargo::rustc-link-search=native={}", String::from_utf8_lossy(&runtime.stdout).trim());
+                    println!("cargo::rustc-link-lib=static:-bundle=clang_rt.osx");
+                }
+
                 println!("cargo::rustc-link-lib=c++");
                 println!("cargo::rustc-link-lib=framework=CoreFoundation");
                 println!("cargo::rustc-link-arg=-g");
@@ -943,8 +955,8 @@ impl BuildConfiguration {
         match artifact {
             Artifact::RyftXlaSys => format!("ryft-xla-sys-{self}.tar.gz"),
             Artifact::PjrtPlugin => match self.device {
-                Device::Tpu => "libtpu-0.0.53.1-cp311-cp311-manylinux_2_31_x86_64.whl".to_string(),
-                Device::Neuron => "libneuronxla-3.0.12293.0%2B7d133f20-py3-none-linux_x86_64.whl".to_string(),
+                Device::Tpu => "libtpu-0.0.55-cp311-cp311-manylinux_2_31_x86_64.whl".to_string(),
+                Device::Neuron => "libneuronxla-3.0.14080.0%2Bc36166a1-py3-none-linux_x86_64.whl".to_string(),
                 Device::Metal => "jax_metal-0.1.1-py3-none-macosx_13_0_arm64.whl".to_string(),
                 Device::Mps => "jax_mps-0.11.1-py3-none-macosx_14_0_arm64.whl".to_string(),
                 _ => format!("pjrt-plugin-{}.tar.gz", self.platform_string()),
@@ -957,7 +969,7 @@ impl BuildConfiguration {
     fn precompiled_artifact_url_prefix(&self, artifact: Artifact) -> String {
         match (artifact, self.device) {
             (Artifact::PjrtPlugin, Device::Tpu) => {
-                "https://files.pythonhosted.org/packages/15/57/8a5cc3ce52d57206da3ffaeecc19c13a62515f502e22521ee88c6eddcfaf"
+                "https://files.pythonhosted.org/packages/48/50/448de2fde6fc53cd035c79d0106bf30842cd64059d61f1b4601434d1a672"
                     .to_string()
             }
             (Artifact::PjrtPlugin, Device::Neuron) => "https://pip.repos.neuron.amazonaws.com/libneuronxla".to_string(),
@@ -981,52 +993,52 @@ impl BuildConfiguration {
     fn precompiled_artifact_checksum(&self, artifact: Artifact) -> Option<&'static str> {
         match (artifact, self.operating_system, self.architecture, self.device) {
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Cpu) => {
-                Some("a1a79deea43fcf42f83341ef1246b484b6d486b5f921ca583b1579cade7df210")
+                Some("b4cb56ce957c2776205334b23e1eb429dde0e6bdfb9fbb63535d4d408d75a2c6")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::AArch64, Device::Cpu) => {
-                Some("abab6075903c9ce87c3b050cc5d503208d362e056a104d61215072abe5f6e3a2")
+                Some("22595beec07062ece3e44b8fce3625ddb476ab8476bf7aa6afbfe0494f78e08b")
             }
             (Artifact::RyftXlaSys, OperatingSystem::MacOS, Architecture::AArch64, Device::Cpu) => {
-                Some("37844ef566eb5634739068d0c35cd0c09feaa11acf84bd31774e60ca8944668c")
+                Some("1a7aa3f6e43ed5a0d9be0ef36f022162fa2a2eb3570e914f1a0ab6211903003f")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Windows, Architecture::X86_64, Device::Cpu) => {
-                Some("d8e178b77422e119ed2fd1afa77bc73cfd1bf9dd46b2d52f9b74a05843626599")
+                Some("e83966fab23e5f0182a15d0993b633e1a277eae8e5a574b946fa99850385a522")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda12) => {
-                Some("96c07a5c90e2565e61039311dcce8db6b71cf5cbd85bc35f0c77074d06936f73")
+                Some("c5fa13915eaff3b447dc8d045e2ff5154fbc166442e4321f45dfea19ce77e3d8")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda12) => {
-                Some("2d92435a3767fa30d96ca2e215a7221efb7992f843c3fa70a69591222fd4f23b")
+                Some("b41d177e6bb223f1cc5b88c005230aaa0675524e81ce20a101718b7c5d487df4")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda13) => {
-                Some("1938d0413f8b6dc097f4eebd040db166a5c0bc0eda9e25264357e7ba5ad2e047")
+                Some("eb353b9cd47030d977d93bc6b091aeac724534f32379642bc050297aa286b785")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda13) => {
-                Some("d5ddaf16d3c5fceaf4c92ffd34010d2e31ad7c173b34ad18317f99154d7eb437")
+                Some("3f3a502277fd4ccd598c8385b7c4580b64611ef87e743a22b21297d37df4a512")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Rocm10) => {
-                Some("4c21aa17cfc956ad63b42129fdfadd72f1dcb3b5e67e81781b83a3e4dda2c819")
+                Some("f93d60fe634681e7f0f34870543df43d5cf90e9488a407ebc071668061085661")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda12) => {
-                Some("2e33cefaf0849d05d288ff61c27cecea1a5dce866c249dfc9bf91c08bf874403")
+                Some("8094cb344f38b54e29d552a8104222b3470c0de24e75343a22775bbc719877ff")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda12) => {
-                Some("3614f23ac6799d98abf9ffff5a11dbaf31d3e7bed85d9da106a4b8afb59c5f09")
+                Some("281df25f64f0ed36a9c6cf3bbb7c43a14f93a0f92c5b837c8c0308b6aa73add9")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda13) => {
-                Some("ca23f25c5ad0260895f5a1e46017b9b166f81b6dc37037d8226e664d9fe41b59")
+                Some("8f24a0650e39a7544ac07205277ebfe657051006044ed5c0d850c6ae56cc2b51")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda13) => {
-                Some("b00970e9789f96f4f2bfc612e1039ec5602c01a509de5432796151dc6766701f")
+                Some("0df0d97bffc432ac252aaffde819f1a1bdd784ce94595deb902c94afa1ba19c5")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Rocm10) => {
-                Some("d44da536b6dcd1d415ee5fa556fba5843076beb07fa4fddda9cd76680c4bbdc8")
+                Some("9b78841235464410da102741b457c2c9aac1a18811975804a6c624b1e8fc7e69")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Tpu) => {
-                Some("e300a3ccd01933894103303c9886c6c0dc88fcd3166928cecfd1e36b54ae95d3")
+                Some("42f11fcd905b03e50d555eb1abfe769a1483695a30cd80e52f7c6c86b8902abc")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Neuron) => {
-                Some("998b4e39a7bb4b78d13c35b7762a3d1ea2f74441acaa1958c54287beae2e30d9")
+                Some("5259a423c52671524e54077d3356fbbc5a5ed4c1cc140b132798b2d29c73d68b")
             }
             (Artifact::PjrtPlugin, OperatingSystem::MacOS, Architecture::AArch64, Device::Metal) => {
                 Some("f1dbfecb298cdd3ba6da3ad6dc9a2adb63d71741f8b8ece28c296b32d608b6c8")

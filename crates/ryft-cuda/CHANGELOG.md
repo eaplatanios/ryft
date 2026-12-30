@@ -50,6 +50,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   2.22 library that the session loads from a trusted path, and contract them with cuBLASLt. The quantizer declares
   `BF16` as its weight precision, so its products compute current scales after rounding weights to `BF16`. Their forward
   and backward preparations use the same measured maximum, including when gathering weights across devices.
+- `CudaPeerKernel` now supports rings of two to eight GPUs. Each rank reads immutable inputs on the preceding GPU and
+  writes exclusive outputs on the next GPU.
 
 ### Changed
 
@@ -64,9 +66,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - cuTile now ends a zero-based, unit-step `U32` loop at the smaller of its invariant runtime limit and its bound.
 - cuTile can accumulate a matrix product directly into a loop-carried sum when the addition is its only use. This can
   change floating-point rounding.
+- `Nvfp4Quantizer` now divides pairs of values together when packing both orientations. For tiled scales, the column
+  pass reuses the input staged by the row pass in shared memory.
 
 ### Fixed
 
+- Fixed cuTile kernels that load an output again after storing it (e.g., `output.store(output.load_or(0.0) + product)`
+  in a sequential grid step). They could read the elements from before the store because `tileiras` does not invalidate
+  the first level cache after a store that uses the Tensor Memory Accelerator. Ryft now disables the accelerator for
+  every store whose array a later load can read.
+- Fixed cuTile kernels that load a tile of an output through element pointers and store to the same elements again after
+  moving its elements to other positions (e.g., `window.store(window.load().transpose([1, 0]))` for an 8x8 slice that
+  does not start at a multiple of 8) or after combining a tile of fewer than 128 elements with row or column reductions
+  (e.g., `output.store(output.load_or(0.0) + sums.broadcast([16, 2], [1]))`). They could return wrong numbers because
+  `tileiras` omits a barrier for some tile shapes (e.g., 8x8, 16x4 and 32x2). Ryft now loads such a tile through a view
+  that starts at the tile. In-place updates of small tiles with row or column reductions can take up to 2.6 times as
+  long as before.
+- Loading a kernel that needs more than 512 KiB of local memory per thread now returns an error with the required size.
+  Some cuTile kernels with 128x128 tiles and row sums compile to such code, and each launch failed with
+  `CUDA_ERROR_INVALID_VALUE`.
 - Fixed the DGX Spark launch benchmark to keep overlapping views aligned to 16 bytes and apply the graph crossover patch
   with GNU `patch`.
 - Fixed the error for a counted loop whose index selects a tile inside a nested condition or loop.

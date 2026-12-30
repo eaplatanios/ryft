@@ -3,6 +3,7 @@
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
+use syn::spanned::Spanned;
 
 use super::{
     Access, Binding, GeneratedValue, KernelCodeGenerator, Scope, ShapeAnnotation, ValueKind, identifier, is_reserved,
@@ -109,9 +110,7 @@ impl KernelCodeGenerator {
             let source = std::mem::replace(&mut view.source, format_ident!("__kernel_{}_source", name));
             let binding = &view.source;
             declaration.extend(quote!(let #binding = #source.clone();));
-            scope
-                .bindings
-                .push(Binding { name: binding.clone(), mutable: false, assigned: false, kind: view.kind });
+            scope.bindings.push(Binding { kind: view.kind, ..Binding::local(binding.clone(), false) });
         }
 
         for (position, transform) in view.transforms.iter_mut().enumerate().skip(prefix) {
@@ -228,10 +227,28 @@ impl KernelCodeGenerator {
                     axis: self.generate_size(&call.args[0], Some(scope))?,
                     index: self.generate_size(&call.args[1], Some(scope))?,
                 },
-                "dynamic_index" if call.args.len() == 2 => Transform::DynamicIndex {
-                    axis: self.generate_size(&call.args[0], Some(scope))?,
-                    index: self.generate_value(&call.args[1], scope)?.tokens,
-                },
+                "dynamic_index" if call.args.len() == 2 => {
+                    let axis = self.generate_size(&call.args[0], Some(scope))?;
+                    let value = self.generate_unscoped_value(&call.args[1], scope)?;
+
+                    // A helper can return either a dimension or an integer array. Check the actual tracer once, before
+                    // capturing a named view's index for use in a nested region.
+                    let core = &self.core;
+                    let index = quote!({
+                        let __kernel_index = #value;
+                        if ::core::matches!(
+                            #core::Typed::r#type(&__kernel_index).as_ref(),
+                            #core::ArrayIrType::Dimension(_)
+                        ) {
+                            #core::DimensionToScalar::to_scalar(&__kernel_index)?
+                        } else {
+                            __kernel_index
+                        }
+                    });
+
+                    let index = self.generate_scoped_value(call.args[1].span(), index, scope);
+                    Transform::DynamicIndex { axis, index }
+                }
                 _ => {
                     return Err(syn::Error::new_spanned(
                         call,
@@ -440,6 +457,19 @@ mod tests {
 
     use super::*;
 
+    /// Expected conversion of a dynamic index whose type is known only at tracing time.
+    fn dynamic_index() -> TokenStream {
+        let core = quote!(kernels::__private::core);
+        scoped(quote!({
+            let __kernel_index = accumulator.clone();
+            if ::core::matches!(#core::Typed::r#type(&__kernel_index).as_ref(), #core::ArrayIrType::Dimension(_)) {
+                #core::DimensionToScalar::to_scalar(&__kernel_index)?
+            } else {
+                __kernel_index
+            }
+        }))
+    }
+
     #[test]
     fn test_kernel_code_generator_declare_view() {
         let generator = generator();
@@ -468,7 +498,7 @@ mod tests {
         // The second declaration reuses the dynamic binding from the first one. Only that staged binding needs
         // to cross a region boundary. Static axis, index, range and shape bindings are captured by the closure.
         let count = scope.bindings.len();
-        let index = scoped(quote!(accumulator.clone()));
+        let index = dynamic_index();
         assert_eq!(
             generator
                 .generate_statement(&parse_quote!(let row = left.dynamic_index(0, accumulator);), &mut scope,)
@@ -578,7 +608,7 @@ mod tests {
             .generate_reference_target(&parse_quote!(row.slice([..]).dynamic_index(0, accumulator)), &scope.region())
             .unwrap();
         assert_eq!(target.kind, ValueKind::Parameter(0));
-        let index = scoped(quote!(accumulator.clone()));
+        let index = dynamic_index();
         assert_eq!(
             target.tokens.to_string(),
             quote! {

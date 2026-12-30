@@ -207,6 +207,9 @@ two facades have the same shortest path length, use the owning module (e.g., `Ta
   test modules import shared helpers from there (e.g., `crate::lowering::tests::producer`).
 - **Sealing Traits:** Keep `sealed::Sealed` or `private::Sealed` inline in bounds and implementations outside the
   sealing module. Do not import the sealing trait.
+- **Enum Variants:** Qualify variants of locally defined enums with the enum name or `Self`. In state machines,
+  qualify both the state and the input in patterns (e.g., `(State::Ready, Event::Start)`).
+  This keeps the two roles clear when several enums have similarly named variants.
 
 Group leaf imports from the same exact module, including aliases, in one brace group. Never nest brace groups
 or combine imports across visibility or attribute boundaries (including `#[cfg]`). Keep variant imports such as
@@ -220,8 +223,11 @@ Keep internal helpers and fields at their narrowest visibility.
 
 ### Macros
 
-- At in-crate declarative macro call sites, import macros from `crate::macros` (grouping related macros where useful)
-  and invoke them unqualified. Reserve `$crate::...` paths for hygienic references inside macro definitions.
+- Import crate-wide declarative macros from `crate::macros`. Keep a macro used only within one
+  module and its descendants in that module. When a child needs it, import it from the owning module (e.g.,
+  `use crate::parent::define_item;`). A private `use` in the owner can make the macro available by path
+  to its descendants.
+- Invoke imported macros unqualified. Reserve `$crate::...` paths for hygienic references inside macro definitions.
 - For macros that generate per-type implementations, accept one type per invocation and invoke the macro separately
   for each supported type instead of accepting a list of types.
 

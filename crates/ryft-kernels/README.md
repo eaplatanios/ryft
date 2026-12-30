@@ -669,6 +669,11 @@ the array types. The upper bound 5 is exclusive. Calling `specialize_grid(&[4])`
 tracing `double` again. Supply one extent per grid axis, including repeated and fixed axes. Specialize the grid and any
 prefetched scalars before verification. Array shapes and window sizes remain static.
 
+If each call supplies a different count, use `grid(i = prefetch(count, samples.shape()[0]))` with a
+`#[prefetch(data_type = U32)] count: &Array` parameter. The macro also generates the callable in this case. The
+interpreter reads the count on each call, including a count of zero. For compilation, use `specialize_prefetch` with a
+host value to fix the extent before staging the kernel.
+
 ## Communicating Across Devices
 
 The next three examples use the host interpreter to simulate a group of devices. Choose a gather when every device needs
@@ -729,8 +734,12 @@ gather cannot be combined with other staged inputs.
 To run the same calculation on four devices, add `ranks = 4` to the annotation on `signal`, use `grid(i = 4)` and set
 the output shape to `[signal.shape()[0]]`. Pass four slices of local inputs to `interpret` and set its program limit to
 four. Each device receives the same sixteen samples in the order you supplied the slices, followed by the sixteen
-squares. Groups of three to eight devices support a single gather that copies all remote inputs before execution. Direct
-peer references and chunked copies require a pair.
+squares. Groups of three to eight devices support a single unchunked gather. Chunked copies require a pair.
+
+For a ring of four devices, use `#[input(peer = local, ranks = 4)]` to read the previous rank's input and
+`#[output(peer, ...)]` to write a result on the next rank. Rank zero reads rank three's input and writes rank one's
+result. Each input stays immutable and each output has one writer. On three or more devices, a ring cannot share a
+kernel with a gather, sum or multicast output.
 
 ### Summing Inputs Across Devices
 
@@ -823,10 +832,10 @@ consumes its count and leaves any surplus for a later wait. `Observe` checks the
 Here, waiting for just one signal would be insufficient because each rank could satisfy that wait with its own signal.
 
 After a window is initialized, `Load` and `Store` can copy its elements between ranks. `MulticastStore` writes to every
-device, and `LoadReduce` combines the same window on all devices into a local output. For example,
-`PeerWindow::new(1, 4)` selects the start of the second shard in `counts`. The first argument is the parameter index in
-the kernel declaration, and the offset counts elements. Overlapping writes and reads on different ranks require a signal
-and wait between them.
+device, and `LoadReduce` combines the same window on all devices into a local output. A transfer can also read a local
+input of the kernel, which needs no signal. For example, `PeerWindow::new(1, 4)` selects the start of the second shard
+in `counts`. The first argument is the parameter index in the kernel declaration, and the offset counts elements.
+Overlapping writes and reads on different ranks require a signal and wait between them.
 
 The returned `PeerProtocol` runs on the host with `interpret` and also describes a device launch. It provides the steps
 of each rank and the resolved transfers. Each backend checks the device links and operations it supports. An ordinary
@@ -850,6 +859,11 @@ The body calls [`ExplicitKernel::exchange`][mosaic-exchange] with the outputs it
 Each rank then needs one `Run` for every part of the body, with the usual steps in between. The verifier checks that
 these steps completely fill the received outputs before the body reads them. Such a kernel runs natively on two to eight
 devices through a `PeerKernelBinding`. XLA collectives cannot run inside a body, so `stage_peer_protocol` rejects it.
+
+When a kernel has a single exchange point, it can publish and receive the same peer output. Each rank first writes the
+next rank's buffer. The protocol must order those writes before that rank resumes. From then on each rank can read its
+own buffer, which contains the tile from the preceding rank. This requires a verified protocol and excludes transfer
+steps involving the buffer.
 
 The unsafe `unverified_protocol` constructor opts out of the dependency proof for one explicit launch plan. It still
 checks rank counts, memory bounds, semaphore counts and progress. The caller must ensure that each launch orders
@@ -958,7 +972,7 @@ that applies this hint statically distributes independent programs across those 
 programs in sequence, each with its original grid coordinates. The bound does not guarantee simultaneous residency or
 provide synchronization.
 
-Compilers may ignore the hint, as Mosaic GPU and Triton do. When the bound is mandatory, check the compiler report with
+Compilers may ignore the hint, as Triton does. When the bound is mandatory, check the compiler report with
 `report.require_applied("persistent_workers")?`. For peer compilers without a local report, inspect the artifact's
 launch dimensions. For example, cuTile can reuse workers across tiles in a gathered matrix product. It launches at most
 one worker per eligible tile even when the requested bound is larger.
@@ -993,7 +1007,6 @@ When you trace a function that calls `square_samples`, Ryft records the kernel c
 it with the [`ryft::xla` API][xla-kernels], enable the `xla` feature and pass a `KernelCompilerBinding` in
 `CompilationOptions`. You supply the compiler, target, options, schedule and verification budget, along with the adapter
 that turns the compiler output into an XLA custom call. The session needs a matching runtime to launch it.
-Differentiation requires [explicit derivative rules or a pure fallback program][rules].
 
 ### Customizing a Call
 
@@ -1019,8 +1032,26 @@ or the tracing context passed to your closure by `ryft::xla::trace_with_context`
 `context.call_kernel(&definition, &inputs)` for ordinary values or `context.call_projected_kernel(&definition, &inputs)`
 for projected arrays. The context must support the definition's extension family.
 
-To differentiate a kernel in an XLA trace, wrap the ordinary call in a [projected composite][rules]. To attach your own
-derivative rules or a pure fallback to a definition, use [`ryft::xla::KernelStagingContext`][xla-staging].
+### Differentiating a Call
+
+For the [square kernel](#example), `definition.verify()?.jvp(&[0])?` builds a kernel that takes the samples and a
+direction and returns both the squares and their directional derivatives. Each grid point computes both tiles, using the
+same windows as the original kernel. [`VerifiedKernel::jvp`][differentiation] numbers the inputs in call order. Pass all
+original inputs, then the tangents in selection order. Integer arrays need no tangent.
+
+For reverse mode, `definition.verify()?.pullback(&[0], &[0])?` maps the samples and the cotangents of the squares to the
+cotangents of the samples. Every grid point stores the cotangent of the tile that it loaded in the original kernel. If
+several grid points load the same element (e.g., of a weight), then their cotangents add up. This can take several
+kernels and a sum of their outputs. The returned `KernelTranspose` lists the kernels and applies the whole computation
+to host arrays or in an XLA context. The differentiated kernel can also accumulate its output along a sequential grid
+axis, such as a tiled matrix product, if the steps after the first one only add to the output. The
+[differentiation module][differentiation] explains how cotangents add up and lists the supported kernels.
+
+Forward mode, linearization and reverse mode in XLA derive these kernels automatically. The guide has a
+[complete gradient and a table of the supported kernels][kernel-gradients]. Specialize scalar prefetch values first.
+Supply a rule for an `inout` parameter, which aliases an input and an output, and for operations that only one kernel
+compiler defines. To override the derivative, wrap the call in a [projected composite][rules] or attach a rule or pure
+fallback with [`ryft::xla::KernelStagingContext`][xla-staging].
 
 ## Loops and Pipelines
 
@@ -1076,7 +1107,9 @@ an empty table.
 With zero tokens, the first predicate is false and the kernel stores zero. With 49 tokens, a fourth page would be
 needed, but the loop reaches its bound and returns three without testing the predicate again. Validate lengths against
 capacity before processing real data and ensure the token offsets fit in `U32`. Initialize any required outputs even
-when the body never runs. A copy started in a loop body must finish in that body.
+when the body never runs. If a counter comparison proves that the body runs at least once, a write on its first
+iteration can initialize an output. For example, a loop starting with `step = 0u32` and testing `step < 3u32` can
+initialize a scalar output with `output.store(step)`. A copy started in a loop body must finish in that body.
 
 For an explicit trace, [`KernelContextExtension::while_loop`][authoring] takes the bound, an optional pipeline depth,
 the initial state and two closures. Pass `None` to inherit the kernel schedule or `Some(stages)` to override it for
@@ -1277,8 +1310,8 @@ tracing functions are `KernelContextExtension::tile_pipeline_loop` and, for the 
   stage a nested launch, which verification rejects. Use `#[specialize]` on an `if` or `#[unroll]` on a bounded `for` to
   choose which helper calls run while tracing. A reference used only in an inactive static branch or an empty unroll
   adds no state to an enclosing staged loop. If you define an [inline helper named `power`][loop] with a constant
-  exponent, list its path in `#[kernel(inline_helpers(power))]` and call it as `power::<2>(value)`. The macro infers the
-  staging parameters. Other Rust paths keep their ordinary generic arguments.
+  exponent, list its path in `#[kernel(inline(power))]` and call it as `power::<2>(value)`. The macro infers the staging
+  parameters. Other Rust paths keep their ordinary generic arguments.
 - Call `window_mask()` on a view to get its validity mask. Given a readable view `source` and a writable view `buffer`,
   use `let token = source.slice([0..2]).copy_to(buffer.slice([2..4]));` to start a copy. Ryft returns a token so you can
   do independent work before calling `token.wait();`. Wait in the same region that started the copy. Leave the source
@@ -1349,6 +1382,9 @@ independent calculation after the launch completes.
 - The [paged attention example][paged-decode] uses a [shared kernel][paged-kernels] for four query heads at a time.
   `paged_decode::definition::<0>` uses a fixed range with guarded loads. `paged_decode::definition::<1>` stops at the
   last live page. Compare both with `cargo test -p ryft --no-default-features --example kernels_paged_decode`.
+- The [attention gradients example][attention-gradients] inlines a tile's pullback in a loop over queries. Run
+  `cargo run -p ryft --no-default-features --example kernels_attention_gradients` to see how the forward and
+  backward kernels can divide up the work differently.
 - The [prompt tree attention example][prompt-tree-attention] computes attention and all three input gradients for
   prompts with a shared prefix. Run `cargo run -p ryft --no-default-features --example kernels_prompt_tree_attention`
   to check the kernels against an independent calculation that follows each token's parent chain. Append `-- --mixed`
@@ -1365,6 +1401,7 @@ independent calculation after the launch completes.
 [contracts]: https://docs.rs/crate/ryft-kernels/latest/source/src/contracts.rs
 [cutile]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#cutile-compilation
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/cutile.rs
+[differentiation]: https://docs.rs/crate/ryft-kernels/latest/source/src/differentiation.rs
 [execution]: https://docs.rs/crate/ryft-core/latest/source/src/compilation/functions.rs
 [guide]: https://platanios.ai/ryft/
 [guide-kernel-language]: https://platanios.ai/ryft/kernels/kernel-language.html
@@ -1373,6 +1410,7 @@ independent calculation after the launch completes.
 [inline]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#writing-an-inline-helper
 [inputs]: https://docs.rs/crate/ryft-kernels/latest/source/src/inputs.rs
 [interpretation]: https://docs.rs/crate/ryft-kernels/latest/source/src/interpretation.rs
+[kernel-gradients]: https://platanios.ai/ryft/kernels/using-kernels-in-programs.html#differentiating-a-kernel
 [kernel-rules]: https://docs.rs/crate/ryft/latest/source/examples/kernels/rules.rs
 [lib]: https://docs.rs/crate/ryft-kernels/latest/source/src/lib.rs
 [loop]:
@@ -1390,6 +1428,7 @@ independent calculation after the launch completes.
 [pages]: https://docs.rs/crate/ryft-kernels/latest/source/src/pages.rs
 [peers]: https://docs.rs/crate/ryft-kernels/latest/source/src/peers.rs
 [pipeline]: https://docs.rs/crate/ryft-kernels/latest/source/src/pipeline.rs
+[attention-gradients]: https://docs.rs/crate/ryft/latest/source/examples/kernels/attention_gradients.rs
 [prompt-tree-attention]: https://docs.rs/crate/ryft/latest/source/examples/kernels/prompt_tree_attention/main.rs
 [readback]: https://docs.rs/crate/ryft-kernels/latest/source/src/readback.rs
 [rules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#kernel-rules

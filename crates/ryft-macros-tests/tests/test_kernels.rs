@@ -868,11 +868,11 @@ mod capabilities {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    /// Defines one kernel per unary elementwise capability function.
+    /// Defines one kernel per unary capability function.
     macro_rules! unary {
         ($($function:ident),* $(,)?) => {
             $(
-                /// Applies one unary elementwise capability function.
+                /// Applies one unary capability function.
                 #[ryft_macros::kernel(crate = "kernels_alias")]
                 pub(super) fn $function(
                     #[input(data_type = F32, rank = 1)] input: &Array,
@@ -918,6 +918,7 @@ mod capabilities {
     }
 
     unary!(abs, ceil, cos, erf, exp, exp_m1, floor, ln_1p, log, logistic, round, rsqrt, sign, sin, sqrt, tan, tanh);
+    unary!(stop_gradient);
 
     /// Rounds the same input with both halfway tie policies.
     #[ryft_macros::kernel(crate = "kernels_alias")]
@@ -2517,6 +2518,48 @@ fn test_kernel_coordinate_arithmetic_static_inputs() {
 }
 
 #[test]
+fn test_kernel_dimension_assignment() {
+    /// A literal assigned inside a static branch keeps the declared kind after the branch.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn assigned<const SIZE: usize>(#[output(data_type = I32, shape = [])] output: &mut Array) {
+        let mut index: Dimension = 0;
+
+        #[specialize]
+        if SIZE > 1 {
+            index = 1;
+        }
+
+        // The branches agree on the same constant dimension for both supported sizes.
+        index = if index < SIZE { index } else { SIZE - 1 };
+        let mut inferred = index;
+        let value = inferred as usize;
+        inferred = value as i32;
+        output.store(inferred);
+    }
+
+    assert_eq!(assigned::<1, Array>(), Ok(Array::scalar(0i32).unwrap()));
+    assert_eq!(assigned::<2, Array>(), Ok(Array::scalar(1i32).unwrap()));
+
+    /// The type of a loaded value is checked when tracing the assignment.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn invalid(
+        #[input(data_type = I32, rank = 0)] input: &Array,
+        #[output(data_type = I32, shape = [])] output: &mut Array,
+    ) {
+        let mut index: Dimension = 0;
+        let first = index as i32;
+        index = input.load();
+        output.store(first + index as i32);
+    }
+
+    let error = TypeError::invalid("expected dimension type but got array type");
+    assert_eq!(
+        invalid::definition(&ArrayType::scalar(DataType::I32)).unwrap_err(),
+        KernelError::Program(ProgramError::Type(error)),
+    );
+}
+
+#[test]
 fn test_kernel_static_tile_indices() {
     /// Loads and stores tiles whose indices are known during tracing.
     #[ryft_macros::kernel(crate = "kernels_alias")]
@@ -2652,6 +2695,18 @@ fn test_kernel_capabilities() {
     let flags = Array::vector(vec![true, false, true]).unwrap();
     assert_eq!(capabilities::any(&flags), Ok(Array::scalar(true).unwrap()));
     assert_eq!(capabilities::all(&flags), Ok(Array::scalar(false).unwrap()));
+}
+
+#[test]
+fn test_kernel_stop_gradient() {
+    let input = Array::vector(vec![2f32, -3.]).unwrap();
+    assert_eq!(capabilities::stop_gradient(&input), Ok(input.clone()));
+
+    let definition = capabilities::stop_gradient::definition(&input.r#type()).unwrap();
+    let jvp = definition.verify().unwrap().jvp(&[0]).unwrap();
+    let tangent = Array::vector(vec![5f32, 7.]).unwrap();
+    let zero = Array::vector(vec![0f32, 0.]).unwrap();
+    assert_eq!(jvp.interpret(vec![input.clone(), tangent], 1), Ok(vec![input, zero]));
 }
 
 #[test]

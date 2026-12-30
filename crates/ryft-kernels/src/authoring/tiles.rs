@@ -52,9 +52,8 @@ where
         }
     };
 
-    let scalar = |value| context.scalar::<u32>(value);
     let split = |offset: &Tracer<C>, width| -> Result<_, ProgramError> {
-        let width = scalar(width)?;
+        let width = context.scalar::<u32>(width)?;
         let quotient = offset.div(&width)?;
         let remainder = offset.sub(&quotient.mul(&width)?)?;
         Ok((quotient, remainder))
@@ -71,16 +70,16 @@ where
         // Keep each divisor a positive constant so that the GPU compiler emits plain unsigned division without a guard.
         let tail = minor_extent % strip_width;
         if tail != 0 {
-            let last = strip.equal(&scalar(minor_extent / strip_width)?)?;
+            let last = strip.equal(&context.scalar::<u32>(minor_extent / strip_width)?)?;
             let (last_major, last_minor) = split(&offset, tail)?;
             major = last.select(&last_major, &major)?;
             minor = last.select(&last_minor, &minor)?;
         }
 
-        let one = scalar(1)?;
+        let one = context.scalar::<u32>(1)?;
         let odd = strip.and(&one)?.equal(&one)?;
-        let reverse = scalar(major_extent - 1)?.sub(&major)?;
-        let start = strip.mul(&scalar(strip_width)?)?;
+        let reverse = context.scalar::<u32>(major_extent - 1)?.sub(&major)?;
+        let start = strip.mul(&context.scalar::<u32>(strip_width)?)?;
         (odd.select(&reverse, &major)?, start.add(&minor)?)
     };
 

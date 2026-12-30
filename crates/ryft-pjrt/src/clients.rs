@@ -1368,14 +1368,14 @@ mod tests {
 
         let plugin = test_cpu_plugin();
         let client = test_cpu_client();
-        assert_eq!(client.attribute("stablehlo_current_version"), Ok(Value::i64_list([1, 27, 2])));
+        assert_eq!(client.attribute("stablehlo_current_version"), Ok(Value::i64_list([1, 27, 6])));
         assert_eq!(client.attribute("stablehlo_minimum_version"), Ok(Value::i64_list([0, 9, 0])));
         assert_eq!(client.attribute("xla_version"), Ok(Value::i64(2)));
         assert!(matches!(
             client.attribute("__missing__"),
             Err(Error::NotFound { message, .. }) if message.contains("__missing__")));
         let attributes = client.attributes().unwrap();
-        assert_eq!(attributes.get("stablehlo_current_version"), Some(&Value::i64_list([1, 27, 2])));
+        assert_eq!(attributes.get("stablehlo_current_version"), Some(&Value::i64_list([1, 27, 6])));
         assert_eq!(attributes.get("stablehlo_minimum_version"), Some(&Value::i64_list([0, 9, 0])));
         assert_eq!(attributes.get("xla_version"), Some(&Value::i64(2)));
         assert_eq!(attributes.get("__missing__"), None);
@@ -1389,12 +1389,7 @@ mod tests {
         assert_eq!(client.addressable_devices().unwrap().len(), 8);
         assert!(client.lookup_addressable_device(0).is_ok());
         assert!(matches!(client.lookup_addressable_device(8), Err(Error::InvalidArgument { .. })));
-        let addressable_memories = client.addressable_memories().unwrap();
-        assert_eq!(addressable_memories.len(), 24);
-        assert_eq!(format!("{}", addressable_memories[0]), "CPU_DEVICE_0");
-        assert_eq!(format!("{}", addressable_memories[1]), "PINNED_HOST_1");
-        assert_eq!(format!("{}", addressable_memories[2]), "UNPINNED_HOST_2");
-        assert_eq!(format!("{}", addressable_memories[3]), "CPU_DEVICE_3");
+        assert_eq!(client.addressable_memories().unwrap().len(), 32);
         assert_eq!(
             client.default_device_assignment(2, 4),
             Ok(DeviceAssignment { replica_count: 2, computation_count: 4, assignment: vec![0, 1, 2, 3, 4, 5, 6, 7] }),

@@ -1,11 +1,10 @@
 //! Native operations for Mosaic GPU kernels.
 //!
-//! [`GpuOperation`] extends [`KernelOperation`] with matrix products, tile conversions and atomic updates. Its
-//! [`Operation`] implementation checks the input types and records effects during staging. [`KernelExtension`]
+//! [`GpuOperation`] extends [`KernelOperation`] with matrix products, tile conversions, atomic updates and tracing.
+//! Its [`Operation`] implementation checks the input types and records effects during staging. [`KernelExtension`]
 //! describes when writes become visible and encodes the payload for the kernel's semantic key.
 //! [`Compiler`](crate::kernels::gpu::Compiler) then checks the target and tile sizes before lowering the kernel.
 
-use std::any::TypeId;
 use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
 use std::sync::LazyLock;
@@ -16,12 +15,48 @@ use ryft_core::{
     ProgramError, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation, ReferenceEffect,
     RegionInterface, StagingContext, Tracer, TypeError,
 };
-use ryft_kernels::{KernelExtension, KernelExtensionMemorySemantics, KernelOperation, NoKernelExtension};
+use ryft_kernels::{
+    KernelExtension, KernelExtensionMemorySemantics, KernelOperation, KernelReferenceSlice, KernelSliceIndex,
+    NoKernelExtension,
+};
 
 use crate::kernels::gpu::native::NativeBlock;
 use crate::kernels::gpu::quantization::QuantizationOperation;
-use crate::kernels::gpu::tmem::{TmemOperation, block_scaled_shape};
-use crate::kernels::gpu::{Error, accumulation_type, supports_product};
+use crate::kernels::gpu::tmem::{TmemAccess, block_scaled_shape};
+use crate::kernels::gpu::{accumulation_type, supports_product};
+
+/// Kernel extensions that the Mosaic GPU compiler accepts. [`NoKernelExtension`] is for portable kernels and
+/// [`GpuOperation`] for kernels that select GPU instructions.
+///
+/// This trait is sealed. Verification checks the signature and the effects of the original extension, so the compiler
+/// must lower exactly that operation. A conversion written outside this crate could change either of them.
+pub trait GpuExtension: KernelExtension + sealed::Sealed {
+    /// Returns the operation that the compiler lowers.
+    fn operation(&self) -> GpuOperation;
+}
+
+impl GpuExtension for NoKernelExtension {
+    #[inline]
+    fn operation(&self) -> GpuOperation {
+        match *self {}
+    }
+}
+
+impl GpuExtension for GpuOperation {
+    #[inline]
+    fn operation(&self) -> GpuOperation {
+        *self
+    }
+}
+
+/// Restricts [`GpuExtension`] to the implementations in this module.
+mod sealed {
+    /// Marker for the extensions that the compiler can lower.
+    pub trait Sealed {}
+
+    impl Sealed for ryft_kernels::NoKernelExtension {}
+    impl Sealed for super::GpuOperation {}
+}
 
 /// Operations whose instruction selection is part of the kernel contract.
 ///
@@ -30,14 +65,23 @@ use crate::kernels::gpu::{Error, accumulation_type, supports_product};
 /// participating threads, input shapes and storage before constructing native code.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GpuOperation {
-    /// A [`TmemOperation`] that manages tensor memory or issues an asynchronous product on datacenter Blackwell.
-    Tmem(TmemOperation),
+    /// A [`TmemOperation`](super::TmemOperation) that manages tensor memory or issues an asynchronous
+    /// product on datacenter Blackwell. It acts on whole allocations unless the [`TmemAccess`] has
+    /// [slices](TmemAccess::with_slice). Any runtime indices of the slices follow the ordinary inputs
+    /// in the order that [`TmemAccess`] describes.
+    Tmem(TmemAccess),
 
     /// Encodes a tile of activations or weights, or reconstructs one for a matrix product.
     Quantization(QuantizationOperation),
 
     /// Combines each element of a global or scratch reference with the corresponding element of an array.
     Atomic(AtomicOperation),
+
+    /// Appends a [trace event](super::trace_event) to the current program's buffer.
+    Trace {
+        /// Caller-defined identifier stored alongside the timestamp.
+        id: u32,
+    },
 
     /// An unchecked register computation with an explicit [`NativeBlock`] declaration. The compiler admits it only when
     /// the caller opts in for this exact kernel.
@@ -90,11 +134,13 @@ pub enum GpuOperation {
     /// shape `[M, N]` with native rounding. The accumulator starts at zero unless the product accumulates directly into
     /// an exclusive loop sum. Apply any outer scales separately.
     ///
-    ///   - `MXFP8` uses [`TmemOperation::MmaBlockScaled`] with `F8E4M3FN` arrays `[M, K]` and `[K, N]`, followed by
-    ///     `F8E8M0FNU` scales `[M, K / 32]` and `[N, K / 32]`. Only the right scales are transposed.
-    ///   - `NVFP4` uses [`TmemOperation::MmaNvfp4`] with packed `U8` arrays `[M, K / 2]` and `[N, K / 2]`, followed by
-    ///     signed `F8E4M3FN` scales `[M, K / 16]` and `[N, K / 16]`. Both right inputs are transposed. Each byte holds
-    ///     two `E2M1` values with the earlier contraction element in the low nibble.
+    ///   - `MXFP8` uses [`TmemOperation::MmaBlockScaled`](super::TmemOperation::MmaBlockScaled) with `F8E4M3FN` arrays
+    ///     `[M, K]` and `[K, N]`, followed by `F8E8M0FNU` scales `[M, K / 32]` and `[N, K / 32]`. Only the right scales
+    ///     are transposed.
+    ///   - `NVFP4` uses [`TmemOperation::MmaNvfp4`](super::TmemOperation::MmaNvfp4) with packed `U8` arrays
+    ///     `[M, K / 2]` and `[N, K / 2]`, followed by signed `F8E4M3FN` scales `[M, K / 16]` and `[N, K / 16]`. Both
+    ///     right inputs are transposed. Each byte holds two `E2M1` values with the earlier contraction element in the
+    ///     low nibble.
     ///
     /// `M` must be 128 or 256, `N` a power of two from 32 through 512, and `K` a positive multiple of 32 for `MXFP8` or
     /// 64 for `NVFP4`. Scale storage supports up to 128 blocks along `K`. The compiler may split the output columns and
@@ -143,45 +189,17 @@ pub enum GpuOperation {
     /// Pauses the block until the group has run this rank's [peer protocol](ryft_kernels::PeerProtocol) up to its next
     /// [run](ryft_kernels::PeerStep::Run). The inputs are references to whole output parameters. Stage this operation
     /// through [`ExplicitKernel::exchange`](super::ExplicitKernel::exchange).
-    Exchange {
-        /// Number of leading references whose current contents the group can read.
-        publish: usize,
-
-        /// Number of trailing references whose contents the group replaces completely.
-        receive: usize,
-    },
+    Exchange(Exchange),
 }
 
 impl GpuOperation {
-    /// Reference updates, native calls, swizzles and accumulator loads must be checked under their own declarations.
-    /// A foreign extension can implement `Into` with a different signature or payload, or produce different values on
-    /// successive conversions. Enforce the same restriction during planning and emission.
-    pub(super) fn for_lowering<Extension: KernelExtension + Into<Self>>(extension: &Extension) -> Result<Self, Error> {
-        let operation = extension.clone().into();
-        if TypeId::of::<Extension>() == TypeId::of::<Self>() {
-            return Ok(operation);
+    /// Checks the lengths of the two reference slices before tracing an exchange.
+    pub(super) fn exchange(publish: usize, receive: usize) -> Result<Self, TypeError> {
+        match publish.checked_add(receive) {
+            None => Err(TypeError::invalid("the number of exchange references overflows `usize`")),
+            Some(0) => Err(TypeError::invalid("an exchange point requires at least one reference")),
+            Some(_) => Ok(Self::Exchange(Exchange { publish, receive })),
         }
-
-        let reason = match operation {
-            Self::Tmem(TmemOperation::Copy | TmemOperation::LoadReduce { .. }) => {
-                "tensor memory copies and load reductions require a checked `GpuOperation`"
-            }
-            Self::Atomic(_) => "atomic updates require a checked `GpuOperation` reference access",
-            Self::Native(_) => "unchecked native code must be declared directly in a `GpuOperation` kernel",
-            Self::Swizzle { .. } => "swizzled matrices require a checked `GpuOperation` layout",
-            Self::Wgmma { accumulate: true } => "accumulator loads require a checked `GpuOperation` matrix type",
-            Self::Exchange { .. } => "exchange points require a checked `GpuOperation` reference access",
-            _ => return Ok(operation),
-        };
-
-        Err(Error::Unsupported { operation: operation.name(), reason: reason.into() })
-    }
-}
-
-impl From<NoKernelExtension> for GpuOperation {
-    #[inline]
-    fn from(extension: NoKernelExtension) -> Self {
-        match extension {}
     }
 }
 
@@ -197,7 +215,7 @@ impl Operation for GpuOperation {
 
     fn name(&self) -> &'static str {
         match self {
-            Self::Tmem(operation) => operation.name(),
+            Self::Tmem(access) => access.operation().name(),
             Self::Quantization(operation) => operation.name(),
             Self::Atomic(operation) => match operation {
                 AtomicOperation::Add => "mosaic_gpu.atomic_add",
@@ -207,6 +225,7 @@ impl Operation for GpuOperation {
                 AtomicOperation::Or => "mosaic_gpu.atomic_or",
                 AtomicOperation::Xor => "mosaic_gpu.atomic_xor",
             },
+            Self::Trace { .. } => "mosaic_gpu.trace",
             Self::Native(_) => "mosaic_gpu.native",
             Self::Swizzle { .. } => "mosaic_gpu.swizzle",
             Self::WarpMma => "mosaic_gpu.warp_mma",
@@ -214,7 +233,7 @@ impl Operation for GpuOperation {
             Self::BlockScaledMatmul => "mosaic_gpu.block_scaled_matmul",
             Self::Nvfp4 { .. } => "mosaic_gpu.nvfp4",
             Self::Nvfp4Sparse { .. } => "mosaic_gpu.nvfp4_sparse",
-            Self::Exchange { .. } => "mosaic_gpu.exchange",
+            Self::Exchange(_) => "mosaic_gpu.exchange",
         }
     }
 
@@ -228,7 +247,7 @@ impl Operation for GpuOperation {
         }
 
         match self {
-            Self::Tmem(operation) => operation.infer_output_types(input_types, region_interfaces),
+            Self::Tmem(access) => access.infer_output_types(input_types),
             Self::Quantization(operation) => operation.infer_output_types(input_types),
             Self::Atomic(operation) => {
                 let [ArrayIrType::Reference(destination), ArrayIrType::Array(update)] = input_types else {
@@ -254,6 +273,20 @@ impl Operation for GpuOperation {
                         destination.referent(),
                         update,
                     )));
+                }
+
+                Ok(vec![])
+            }
+            Self::Trace { .. } => {
+                let valid = matches!(input_types, [ArrayIrType::Reference(buffer)]
+                if buffer.referent().data_type() == DataType::U64
+                    && buffer.referent().static_shape().is_some_and(|shape| {
+                        matches!(shape.dimensions(), [words] if words % 2 == 1)
+                    }));
+                if !valid {
+                    return Err(TypeError::invalid(
+                        "`mosaic_gpu.trace` requires a reference to a static `U64` vector of odd length",
+                    ));
                 }
 
                 Ok(vec![])
@@ -288,7 +321,7 @@ impl Operation for GpuOperation {
                     return Err(TypeError::invalid("`mosaic_gpu.warp_mma` requires three array inputs"));
                 };
 
-                if !supports_warp_mma(left, right) {
+                if !supports_warp_mma(left, right, [1, 0], false) {
                     return Err(TypeError::invalid(
                         "`mosaic_gpu.warp_mma` requires `bf16` matrices [M, K] and [K, N] with positive M, N and K \
                          divisible by 16, 8 and 16 respectively",
@@ -350,8 +383,15 @@ impl Operation for GpuOperation {
                 let scale_type = if packed { DataType::F8E4M3FN } else { DataType::F8E8M0FNU };
                 if [left, right].iter().any(|input| input.data_type() == DataType::F8E5M2)
                     || left_scales.data_type() != scale_type
-                    || !block_scaled_shape(left, right, left_scales, right_scales, packed)
-                        .is_some_and(|[_, columns]| (32..=512).contains(&columns) && columns.is_power_of_two())
+                    || !block_scaled_shape(left, right, left_scales, right_scales, packed).is_some_and(
+                        |[_, columns]| {
+                            (32..=512).contains(&columns)
+                                && columns.is_power_of_two()
+                                && (!packed
+                                    || left.dimension(1).value().map(|bytes| bytes / 8)
+                                        == left_scales.dimension(1).value())
+                        },
+                    )
                 {
                     return Err(TypeError::invalid(format!(
                         "`mosaic_gpu.block_scaled_matmul` requires matching `MXFP8` or packed `NVFP4` tiles and scales \
@@ -448,9 +488,8 @@ impl Operation for GpuOperation {
 
                 Ok(vec![ArrayIrType::Array(inputs[4].clone())])
             }
-            Self::Exchange { .. } => {
-                if input_types.is_empty()
-                    || input_types.len() != self.base_input_count()
+            Self::Exchange(_) => {
+                if input_types.len() != self.base_input_count()
                     || !input_types.iter().all(|input| matches!(input, ArrayIrType::Reference(_)))
                 {
                     return Err(TypeError::invalid("`mosaic_gpu.exchange` requires at least one array reference"));
@@ -461,18 +500,18 @@ impl Operation for GpuOperation {
     }
 
     fn effects(&self) -> Cow<'_, Effects> {
+        /// Declares an update of the first input with no additional reference effects.
+        fn update(mode: ReferenceAccessMode) -> Effects {
+            Effects::new(EffectClasses::NONE, vec![ReferenceEffect::Access { input_index: 0, mode }]).unwrap()
+        }
+
+        static ATOMIC: LazyLock<Effects> = LazyLock::new(|| update(ReferenceAccessMode::AtomicAccumulate));
+        static TRACE: LazyLock<Effects> = LazyLock::new(|| update(ReferenceAccessMode::ReadWrite));
+
         match self {
-            Self::Tmem(operation) => operation.effects(),
-            Self::Atomic(_) => {
-                static EFFECTS: LazyLock<Effects> = LazyLock::new(|| {
-                    Effects::new(
-                        EffectClasses::NONE,
-                        vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::AtomicAccumulate }],
-                    )
-                    .unwrap()
-                });
-                Cow::Borrowed(&EFFECTS)
-            }
+            Self::Tmem(access) => access.effects(),
+            Self::Atomic(_) => Cow::Borrowed(&ATOMIC),
+            Self::Trace { .. } => Cow::Borrowed(&TRACE),
             Self::Quantization(_)
             | Self::Native(_)
             | Self::Swizzle { .. }
@@ -483,7 +522,7 @@ impl Operation for GpuOperation {
             Self::Nvfp4Sparse { .. } => {
                 Cow::Owned(Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion)))
             }
-            Self::Exchange { publish, receive } => {
+            Self::Exchange(Exchange { publish, receive }) => {
                 let reads = (0..*publish).map(|index| (index, ReferenceAccessMode::Read));
                 let writes = (*publish..publish + receive).map(|index| (index, ReferenceAccessMode::Write));
                 let accesses = reads.chain(writes);
@@ -495,7 +534,7 @@ impl Operation for GpuOperation {
 
     fn render(&self, formatter: &mut Formatter<'_>, indentation: usize) -> std::fmt::Result {
         match self {
-            Self::Tmem(operation) => operation.render(formatter, indentation),
+            Self::Tmem(access) => access.render(formatter, indentation),
             Self::Quantization(QuantizationOperation::Nvfp4Quantize { global_scaling, scale_selection }) => {
                 OperationFormatter::new(formatter, indentation, self.name())?.bracketed(|operation| {
                     operation.field("global_scaling", format_args!("{global_scaling:?}"))?;
@@ -509,6 +548,8 @@ impl Operation for GpuOperation {
             Self::Quantization(_) | Self::Atomic(_) | Self::WarpMma | Self::BlockScaledMatmul => {
                 formatter.write_str(self.name())
             }
+            Self::Trace { id } => OperationFormatter::new(formatter, indentation, self.name())?
+                .bracketed(|operation| operation.field("id", id)),
             Self::Native(block) => OperationFormatter::new(formatter, indentation, self.name())?
                 .bracketed(|operation| operation.field("calls", format_args!("{:?}", block.calls()))),
             Self::Swizzle { bytes, inverse } => OperationFormatter::new(formatter, indentation, self.name())?
@@ -522,11 +563,12 @@ impl Operation for GpuOperation {
                 OperationFormatter::new(formatter, indentation, self.name())?
                     .bracketed(|operation| operation.field("tensor_scale", tensor_scale))
             }
-            Self::Exchange { publish, receive } => OperationFormatter::new(formatter, indentation, self.name())?
-                .bracketed(|operation| {
+            Self::Exchange(Exchange { publish, receive }) => {
+                OperationFormatter::new(formatter, indentation, self.name())?.bracketed(|operation| {
                     operation.field("publish", publish)?;
                     operation.field("receive", receive)
-                }),
+                })
+            }
         }
     }
 }
@@ -536,17 +578,17 @@ impl ReferenceAccessOperation for GpuOperation {
 
     fn base_input_count(&self) -> usize {
         match self {
-            Self::Tmem(operation) => operation.base_input_count(),
+            Self::Tmem(access) => access.input_count(),
             Self::Quantization(operation) => operation.base_input_count(),
             Self::Atomic(_) => 2,
             Self::Native(block) => block.input_count(),
-            Self::Swizzle { .. } => 1,
+            Self::Trace { .. } | Self::Swizzle { .. } => 1,
             Self::WarpMma => 3,
             Self::Wgmma { accumulate } => 2 + usize::from(*accumulate),
             Self::BlockScaledMatmul => 4,
             Self::Nvfp4 { tensor_scale } => 5 + usize::from(*tensor_scale),
             Self::Nvfp4Sparse { tensor_scale } => 6 + usize::from(*tensor_scale),
-            Self::Exchange { publish, receive } => publish + receive,
+            Self::Exchange(Exchange { publish, receive }) => publish + receive,
         }
     }
 
@@ -554,15 +596,23 @@ impl ReferenceAccessOperation for GpuOperation {
         &self,
         input_index: usize,
     ) -> Option<ReferenceAccessDescriptor<'_, Self::Transform>> {
-        match self {
-            Self::Tmem(operation) => operation.reference_access_descriptor(input_index),
-            Self::Atomic(_) if input_index == 0 => Some(ReferenceAccessDescriptor::new(&[], 2..2)),
-            Self::Exchange { .. } if input_index < self.base_input_count() => {
-                let count = self.base_input_count();
-                Some(ReferenceAccessDescriptor::new(&[], count..count))
-            }
-            _ => None,
-        }
+        let reference = match self {
+            Self::Tmem(access) => access.operation().reference_access_descriptor(input_index).is_some(),
+            Self::Atomic(_) | Self::Trace { .. } => input_index == 0,
+            Self::Exchange(_) => input_index < self.base_input_count(),
+            Self::Quantization(_)
+            | Self::Native(_)
+            | Self::Swizzle { .. }
+            | Self::WarpMma
+            | Self::Wgmma { .. }
+            | Self::BlockScaledMatmul
+            | Self::Nvfp4 { .. }
+            | Self::Nvfp4Sparse { .. } => false,
+        };
+        reference.then(|| {
+            let count = self.base_input_count();
+            ReferenceAccessDescriptor::new(&[], count..count)
+        })
     }
 
     fn with_reference_access_transforms(
@@ -571,15 +621,15 @@ impl ReferenceAccessOperation for GpuOperation {
         transforms: Vec<Self::Transform>,
     ) -> Result<Self, ProgramError> {
         match self {
-            Self::Tmem(operation) => {
-                operation.with_reference_access_transforms(input_index, transforms).map(Self::Tmem)
+            Self::Tmem(access) => {
+                access.operation().with_reference_access_transforms(input_index, transforms).map(|_| *self)
             }
-            Self::Atomic(_) if input_index == 0 && transforms.is_empty() => Ok(*self),
-            Self::Atomic(_) => Err(ProgramError::UnsupportedOperation {
+            Self::Atomic(_) | Self::Trace { .. } if input_index == 0 && transforms.is_empty() => Ok(*self),
+            Self::Atomic(_) | Self::Trace { .. } => Err(ProgramError::UnsupportedOperation {
                 message: format!("`{}` requires a whole reference as its first input", self.name()),
             }),
-            Self::Exchange { .. } if input_index < self.base_input_count() && transforms.is_empty() => Ok(*self),
-            Self::Exchange { .. } => Err(ProgramError::UnsupportedOperation {
+            Self::Exchange(_) if input_index < self.base_input_count() && transforms.is_empty() => Ok(*self),
+            Self::Exchange(_) => Err(ProgramError::UnsupportedOperation {
                 message: "`mosaic_gpu.exchange` requires references to whole arrays".into(),
             }),
             _ => Err(ProgramError::UnsupportedOperation {
@@ -592,7 +642,7 @@ impl ReferenceAccessOperation for GpuOperation {
 impl KernelExtension for GpuOperation {
     fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
         match self {
-            Self::Tmem(operation) => operation.semantic_key(identity),
+            Self::Tmem(access) => access.semantic_key(identity),
             Self::Quantization(operation) => {
                 let mut key = format!("ryft-mosaic.gpu.operations.v1\0{}\0", operation.name()).into_bytes();
                 // Preserve the four-over-six keys, including the empty suffix for a supplied maximum.
@@ -614,6 +664,11 @@ impl KernelExtension for GpuOperation {
                 Ok(key)
             }
             Self::Atomic(_) => Ok(format!("ryft-mosaic.gpu.operations.v1\0{}\0", self.name()).into_bytes()),
+            Self::Trace { id } => {
+                let mut key = b"ryft-mosaic.gpu.operations.v1\0trace\0".to_vec();
+                key.extend(id.to_le_bytes());
+                Ok(key)
+            }
             Self::Native(block) => Ok(block.semantic_key()),
             Self::Swizzle { bytes, inverse } => {
                 let mut key = b"ryft-mosaic.gpu.operations.v1\0swizzle\0".to_vec();
@@ -637,7 +692,7 @@ impl KernelExtension for GpuOperation {
                 key.push(u8::from(*tensor_scale));
                 Ok(key)
             }
-            Self::Exchange { publish, receive } => {
+            Self::Exchange(Exchange { publish, receive }) => {
                 let mut key = b"ryft-mosaic.gpu.operations.v1\0exchange\0".to_vec();
                 key.extend([publish, receive].into_iter().flat_map(|&count| (count as u64).to_le_bytes()));
                 Ok(key)
@@ -647,9 +702,58 @@ impl KernelExtension for GpuOperation {
 
     fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
         match self {
-            Self::Tmem(operation) => operation.memory_semantics(),
-            Self::Exchange { .. } => Ok(KernelExtensionMemorySemantics::Exchange),
-            _ => Ok(KernelExtensionMemorySemantics::Synchronous),
+            Self::Tmem(access) => access.operation().memory_semantics(),
+            Self::Quantization(_)
+            | Self::Atomic(_)
+            | Self::Trace { .. }
+            | Self::Native(_)
+            | Self::Swizzle { .. }
+            | Self::WarpMma
+            | Self::Wgmma { .. }
+            | Self::BlockScaledMatmul
+            | Self::Nvfp4 { .. }
+            | Self::Nvfp4Sparse { .. } => Ok(KernelExtensionMemorySemantics::Synchronous),
+            Self::Exchange(_) => Ok(KernelExtensionMemorySemantics::Exchange),
+        }
+    }
+
+    fn read_condition_input(&self) -> Option<usize> {
+        match self {
+            Self::Tmem(access) => access.operation().read_condition_input(),
+            Self::Quantization(_)
+            | Self::Atomic(_)
+            | Self::Trace { .. }
+            | Self::Native(_)
+            | Self::Swizzle { .. }
+            | Self::WarpMma
+            | Self::Wgmma { .. }
+            | Self::BlockScaledMatmul
+            | Self::Nvfp4 { .. }
+            | Self::Nvfp4Sparse { .. }
+            | Self::Exchange(_) => None,
+        }
+    }
+
+    fn reference_slice(&self, input_index: usize) -> Option<KernelReferenceSlice> {
+        match self {
+            // The slice selects positions inside packed metadata. Both element and pair selectors occupy tiles
+            // of 16 bytes per row. Only a whole copy can write them, so reserve every tile and check the index.
+            Self::Tmem(access) if access.metadata_input() == Some(input_index) => {
+                let index = access.reference_slice(input_index)?.index()?;
+                Some(KernelReferenceSlice::new(3, 0, 16).with_index(KernelSliceIndex { stride: 0, ..index }))
+            }
+            Self::Tmem(access) => access.reference_slice(input_index),
+            Self::Quantization(_)
+            | Self::Atomic(_)
+            | Self::Trace { .. }
+            | Self::Native(_)
+            | Self::Swizzle { .. }
+            | Self::WarpMma
+            | Self::Wgmma { .. }
+            | Self::BlockScaledMatmul
+            | Self::Nvfp4 { .. }
+            | Self::Nvfp4Sparse { .. }
+            | Self::Exchange(_) => None,
         }
     }
 
@@ -662,23 +766,45 @@ impl KernelExtension for GpuOperation {
     }
 }
 
+/// The partition of the references of a [peer exchange](GpuOperation::Exchange). Only
+/// [explicit tracing](super::ExplicitKernel::exchange) supplies these counts, from the actual reference slices.
+/// This keeps the effect list bounded by the number of references even when queried before type inference.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Exchange {
+    /// Number of leading references whose current contents the group can read.
+    publish: usize,
+
+    /// Number of trailing references whose contents the group replaces completely.
+    receive: usize,
+}
+
+impl Exchange {
+    /// Returns the number of leading inputs that the exchange publishes to the group.
+    #[cfg(feature = "xla")]
+    pub(super) fn publish_count(self) -> usize {
+        self.publish
+    }
+}
+
 /// Elementwise update of an initialized global or scratch reference. Each element is a separate
 /// [device-scoped atomic access](ReferenceAccessMode::AtomicAccumulate).
 ///
-///   | Element type               | Operations                       |
+///   | Element Type               | Operations                       |
 ///   |----------------------------|----------------------------------|
 ///   | `I32`, `U32`, `I64`, `U64` | `Min`, `Max`, `And`, `Or`, `Xor` |
 ///   | `F16`, `BF16`              | `Add`, `Min`, `Max`              |
 ///
 /// Floating-point updates use aligned pairs on complete global tiles with even row and block widths. Those updates
-/// require a four-byte aligned buffer and PTX 8.1 or newer. Updates to the two elements can interleave. Other
-/// in-bounds windows and scratch allocations use individual 16-bit accesses and require PTX 7.8 or newer. Each
-/// operation preserves subnormals. The extrema return the numeric input when only one input is NaN and a NaN
-/// when both are NaNs. They order negative zero before positive zero.
+/// require a four-byte aligned buffer and PTX 8.1 or newer. Updates to the two elements can interleave. Other in-bounds
+/// windows, scratch allocations and updates assigned to a [warp role](super::ExplicitKernel::warps) use individual
+/// 16-bit accesses and require PTX 7.8 or newer. Each operation preserves subnormals. The extrema return the numeric
+/// input when only one input is NaN and a NaN when both are NaNs. They order negative zero before positive zero.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AtomicOperation {
     /// Add two `F16` or `BF16` values, rounding once to nearest with ties to even. Use
-    /// [`ReferenceAtomicAddUpdate`](ryft_core::ReferenceAtomicAddUpdate) for `F32` or `U32` addition.
+    /// [`ReferenceAtomicAddUpdate`](ryft_core::ReferenceAtomicAddUpdate) for an `F32` scalar and
+    /// [`tile_atomic_accumulate`](ryft_kernels::KernelContextExtension::tile_atomic_accumulate) for an `F32` or
+    /// `U32` tile.
     Add,
 
     /// Keep the smaller value.
@@ -719,13 +845,28 @@ impl AtomicOperation {
     }
 }
 
-/// Checks that the two matrices form complete `mma.sync` fragments for either an explicit warp product or a dot.
-pub(super) fn supports_warp_mma(left: &ArrayType, right: &ArrayType) -> bool {
-    let ([m, k], [width, n]) = (left.shape().dimensions(), right.shape().dimensions()) else { return false };
-    left.data_type() == DataType::BF16
-        && right.data_type() == DataType::BF16
-        && k == width
-        && m.value().is_some_and(|m| m > 0 && m.is_multiple_of(16))
+/// Checks the matrices of an `mma.sync` product. Only portable dots can fill a short fragment by repeating rows.
+pub(super) fn supports_warp_mma(
+    left: &ArrayType,
+    right: &ArrayType,
+    [left_axis, right_axis]: [usize; 2],
+    allow_short_rows: bool,
+) -> bool {
+    if left.data_type() != DataType::BF16
+        || right.data_type() != DataType::BF16
+        || left.rank() != 2
+        || right.rank() != 2
+    {
+        return false;
+    }
+
+    let left = left.shape().dimensions();
+    let right = right.shape().dimensions();
+    let m = &left[1 - left_axis];
+    let n = &right[1 - right_axis];
+    let k = &left[left_axis];
+    k == &right[right_axis]
+        && m.value().is_some_and(|m| m > 0 && (m.is_multiple_of(16) || allow_short_rows && m < 16))
         && n.value().is_some_and(|n| n > 0 && n.is_multiple_of(8))
         && k.value().is_some_and(|k| k > 0 && k.is_multiple_of(16))
 }
@@ -758,13 +899,19 @@ mod tests {
     use ryft_core::ReferenceType;
 
     use crate::kernels::gpu::native::NativeIntrinsic;
+    use crate::kernels::gpu::tmem::{Accumulation, TmemOperation, TmemSlice};
 
     use super::*;
 
     #[test]
     fn test_gpu_operation() {
         assert_eq!(GpuOperation::Atomic(AtomicOperation::And).to_string(), "mosaic_gpu.atomic_and");
-        assert_eq!(GpuOperation::Tmem(TmemOperation::Wait).to_string(), "mosaic_gpu.tmem.wait");
+        assert_eq!(GpuOperation::Trace { id: 17 }.to_string(), "mosaic_gpu.trace [id=17]");
+        assert_eq!(GpuOperation::Tmem(TmemOperation::Wait.into()).to_string(), "mosaic_gpu.tmem.wait");
+
+        let slice = TmemSlice::new(16, 16).unwrap().with_index(32, 2).unwrap();
+        let load = GpuOperation::Tmem(TmemOperation::Load.with_slice(0, slice).unwrap());
+        assert_eq!(load.to_string(), "mosaic_gpu.tmem.load [slice[0]=16..32 + 32 * input[1] in 0..2]");
 
         let quantize = QuantizationOperation::Nvfp4Quantize {
             global_scaling: Nvfp4GlobalScaling::PerSlice,
@@ -795,26 +942,27 @@ mod tests {
             GpuOperation::Nvfp4Sparse { tensor_scale: false }.to_string(),
             "mosaic_gpu.nvfp4_sparse [tensor_scale=false]",
         );
-        assert_eq!(
-            GpuOperation::Exchange { publish: 1, receive: 2 }.to_string(),
-            "mosaic_gpu.exchange [publish=1, receive=2]",
-        );
+        assert_eq!(GpuOperation::exchange(1, 2).unwrap().to_string(), "mosaic_gpu.exchange [publish=1, receive=2]");
     }
 
     #[test]
     fn test_gpu_operation_exchange() {
-        let operation = GpuOperation::Exchange { publish: 1, receive: 1 };
+        assert_eq!(
+            GpuOperation::exchange(0, 0),
+            Err(TypeError::invalid("an exchange point requires at least one reference")),
+        );
+        assert_eq!(
+            GpuOperation::exchange(usize::MAX, 1),
+            Err(TypeError::invalid("the number of exchange references overflows `usize`")),
+        );
+
+        let operation = GpuOperation::exchange(1, 1).unwrap();
         let vector = ArrayType::new_static(DataType::U32, [2]);
         let reference = ArrayIrType::Reference(ReferenceType::new(vector.clone()));
         assert_eq!(operation.infer_output_types(&[reference.clone(), reference.clone()], &[]), Ok(vec![]));
 
         // Each reference access must name one whole array of the protocol, so an array value cannot stand in for it.
-        let empty = GpuOperation::Exchange { publish: 0, receive: 0 };
-        for (operation, inputs) in [
-            (operation, vec![reference.clone()]),
-            (operation, vec![reference.clone(), ArrayIrType::Array(vector)]),
-            (empty, vec![]),
-        ] {
+        for inputs in [vec![reference.clone()], vec![reference, ArrayIrType::Array(vector)]] {
             assert_eq!(
                 operation.infer_output_types(&inputs, &[]),
                 Err(TypeError::invalid("`mosaic_gpu.exchange` requires at least one array reference")),
@@ -834,8 +982,34 @@ mod tests {
             }),
         );
 
-        let key = |publish, receive| GpuOperation::Exchange { publish, receive }.semantic_key(&mut |_| 0).unwrap();
-        assert_ne!(key(1, 2), key(2, 1));
+        let operation = GpuOperation::exchange(1, 2).unwrap();
+        let GpuOperation::Exchange(exchange) = operation else { unreachable!() };
+        assert_eq!(exchange.publish, 1);
+        assert_ne!(
+            operation.semantic_key(&mut |_| 0).unwrap(),
+            GpuOperation::exchange(2, 1).unwrap().semantic_key(&mut |_| 0).unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_gpu_operation_trace_type_inference() {
+        let operation = GpuOperation::Trace { id: 1 };
+        let buffer = ArrayType::new_static(DataType::U64, [1]);
+        assert_eq!(operation.infer_output_types(&[ReferenceType::new(buffer.clone()).into()], &[]), Ok(vec![]));
+        for input in [
+            buffer.into(),
+            ReferenceType::new(ArrayType::new_static(DataType::U64, [0])).into(),
+            ReferenceType::new(ArrayType::new_static(DataType::U64, [2])).into(),
+            ReferenceType::new(ArrayType::new_static(DataType::U64, [1, 3])).into(),
+            ReferenceType::new(ArrayType::new_static(DataType::U32, [3])).into(),
+        ] {
+            assert_eq!(
+                operation.infer_output_types(&[input], &[]),
+                Err(TypeError::invalid(
+                    "`mosaic_gpu.trace` requires a reference to a static `U64` vector of odd length"
+                )),
+            );
+        }
     }
 
     #[test]
@@ -912,8 +1086,8 @@ mod tests {
             Err(TypeError::invalid("`mosaic_gpu.warp_mma` requires three array inputs")),
         );
 
-        for (data_type, width) in [(DataType::F16, 32), (DataType::BF16, 24)] {
-            let left = ArrayIrType::Array(ArrayType::new_static(data_type, [16, width]));
+        for (data_type, rows, width) in [(DataType::F16, 16, 32), (DataType::BF16, 16, 24), (DataType::BF16, 4, 32)] {
+            let left = ArrayIrType::Array(ArrayType::new_static(data_type, [rows, width]));
             let right = ArrayIrType::Array(ArrayType::new_static(data_type, [width, 8]));
             assert_eq!(
                 operation.infer_output_types(&[inputs[0].clone(), left, right], &[]),
@@ -1114,6 +1288,19 @@ mod tests {
             )),
         );
 
+        // Only explicit tensor memory products can choose 32 elements per scale.
+        let mut longer = inputs.clone();
+        longer[2] = ArrayIrType::Array(ArrayType::new_static(DataType::F8E4M3FN, [128, 4]));
+        longer[3] = ArrayIrType::Array(ArrayType::new_static(DataType::F8E4M3FN, [32, 4]));
+        assert_eq!(
+            operation.infer_output_types(&longer, &[]),
+            Err(TypeError::invalid(
+                "`mosaic_gpu.block_scaled_matmul` requires matching `MXFP8` or packed `NVFP4` tiles and scales \
+                 with 128 or 256 rows and a power of two in [32, 512] columns but got `u8[128, 64]`, `u8[32, 64]`, \
+                 `f8e4m3fn[128, 4]` and `f8e4m3fn[32, 4]`",
+            )),
+        );
+
         // A logical four-bit element cannot stand in for a packed pair.
         inputs[0] = ArrayIrType::Array(ArrayType::new_static(DataType::F4E2M1FN, [128, 64]));
         assert_eq!(
@@ -1217,7 +1404,11 @@ mod tests {
             GpuOperation::Atomic(AtomicOperation::And).effects().reference_accesses().collect::<Vec<_>>(),
             vec![(0, ReferenceAccessMode::AtomicAccumulate)],
         );
-        assert_eq!(GpuOperation::Tmem(TmemOperation::Release).effects(), TmemOperation::Release.effects());
+        assert_eq!(
+            GpuOperation::Trace { id: 0 }.effects().reference_accesses().collect::<Vec<_>>(),
+            vec![(0, ReferenceAccessMode::ReadWrite)],
+        );
+        assert_eq!(GpuOperation::Tmem(TmemOperation::Release.into()).effects(), TmemOperation::Release.effects());
         assert_eq!(GpuOperation::WarpMma.effects().as_ref(), Effects::empty());
         assert_eq!(GpuOperation::Wgmma { accumulate: true }.effects().as_ref(), Effects::empty());
         assert_eq!(GpuOperation::BlockScaledMatmul.effects().as_ref(), Effects::empty());
@@ -1231,7 +1422,7 @@ mod tests {
     #[test]
     fn test_gpu_operation_base_input_count() {
         assert_eq!(GpuOperation::Atomic(AtomicOperation::Or).base_input_count(), 2);
-        assert_eq!(GpuOperation::Tmem(TmemOperation::CopyScales).base_input_count(), 2);
+        assert_eq!(GpuOperation::Tmem(TmemOperation::CopyScales.into()).base_input_count(), 2);
         assert_eq!(GpuOperation::WarpMma.base_input_count(), 3);
         assert_eq!(GpuOperation::Wgmma { accumulate: false }.base_input_count(), 2);
         assert_eq!(GpuOperation::Wgmma { accumulate: true }.base_input_count(), 3);
@@ -1247,8 +1438,11 @@ mod tests {
         let atomic = GpuOperation::Atomic(AtomicOperation::Max);
         assert_eq!(atomic.reference_access_descriptor(0), Some(ReferenceAccessDescriptor::new(&[], 2..2)));
         assert_eq!(atomic.reference_access_descriptor(1), None);
+        let trace = GpuOperation::Trace { id: 0 };
+        assert_eq!(trace.reference_access_descriptor(0), Some(ReferenceAccessDescriptor::new(&[], 1..1)));
+        assert_eq!(trace.reference_access_descriptor(1), None);
         assert_eq!(
-            GpuOperation::Tmem(TmemOperation::CopyScales).reference_access_descriptor(1),
+            GpuOperation::Tmem(TmemOperation::CopyScales.into()).reference_access_descriptor(1),
             Some(ReferenceAccessDescriptor::new(&[], 2..2)),
         );
         assert_eq!(GpuOperation::Wgmma { accumulate: true }.reference_access_descriptor(0), None);
@@ -1266,8 +1460,18 @@ mod tests {
             }),
         );
 
-        let copy = GpuOperation::Tmem(TmemOperation::CopyScales);
+        let copy = GpuOperation::Tmem(TmemOperation::CopyScales.into());
         assert_eq!(copy.with_reference_access_transforms(1, vec![]), Ok(copy));
+        let slice = TmemSlice::new(4, 4).unwrap();
+        let access = GpuOperation::Tmem(TmemOperation::CopyScales.with_slice(1, slice).unwrap());
+        assert_eq!(access.with_reference_access_transforms(1, vec![]), Ok(access));
+        assert_eq!(
+            access.with_reference_access_transforms(1, vec![ArrayReferenceTransform::Slice { axes: vec![] }]),
+            Err(ProgramError::UnsupportedOperation {
+                message: "tensor memory operations require whole references".to_owned(),
+            }),
+        );
+
         assert_eq!(
             GpuOperation::Wgmma { accumulate: true }.with_reference_access_transforms(0, vec![]),
             Err(ProgramError::UnsupportedOperation {
@@ -1279,13 +1483,14 @@ mod tests {
     #[test]
     fn test_gpu_operation_semantic_key() {
         let cases: &[(GpuOperation, &[u8])] = &[
+            (GpuOperation::Trace { id: 0x12345678 }, b"ryft-mosaic.gpu.operations.v1\0trace\0\x78\x56\x34\x12"),
             (GpuOperation::Atomic(AtomicOperation::Add), b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.atomic_add\0"),
             (GpuOperation::Atomic(AtomicOperation::Min), b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.atomic_min\0"),
             (GpuOperation::Atomic(AtomicOperation::Max), b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.atomic_max\0"),
             (GpuOperation::Atomic(AtomicOperation::And), b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.atomic_and\0"),
             (GpuOperation::Atomic(AtomicOperation::Or), b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.atomic_or\0"),
             (GpuOperation::Atomic(AtomicOperation::Xor), b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.atomic_xor\0"),
-            (GpuOperation::Tmem(TmemOperation::Commit), b"ryft-mosaic.gpu.tmem.v1\0\x02"),
+            (GpuOperation::Tmem(TmemOperation::Commit.into()), b"ryft-mosaic.gpu.tmem.v1\0\x02"),
             (
                 GpuOperation::Quantization(QuantizationOperation::Nvfp4Quantize {
                     global_scaling: Nvfp4GlobalScaling::PerSlice,
@@ -1343,11 +1548,12 @@ mod tests {
     #[test]
     fn test_gpu_operation_memory_semantics() {
         assert_eq!(
-            GpuOperation::Tmem(TmemOperation::Commit).memory_semantics(),
+            GpuOperation::Tmem(TmemOperation::Commit.into()).memory_semantics(),
             TmemOperation::Commit.memory_semantics(),
         );
         for operation in [
             GpuOperation::Atomic(AtomicOperation::Max),
+            GpuOperation::Trace { id: 0 },
             GpuOperation::WarpMma,
             GpuOperation::Wgmma { accumulate: false },
             GpuOperation::BlockScaledMatmul,
@@ -1359,13 +1565,60 @@ mod tests {
     }
 
     #[test]
+    fn test_gpu_operation_read_condition_input() {
+        let product = TmemOperation::Mma { accumulate: Accumulation::Runtime, left_in_tmem: false };
+        let slice = TmemSlice::new(0, 32).unwrap().with_index(32, 2).unwrap();
+        let access = GpuOperation::Tmem(product.with_slice(2, slice).unwrap());
+        assert_eq!(GpuOperation::Tmem(product.into()).read_condition_input(), Some(3));
+        assert_eq!(access.read_condition_input(), Some(3));
+        assert_eq!(GpuOperation::Wgmma { accumulate: true }.read_condition_input(), None);
+    }
+
+    #[test]
+    fn test_gpu_operation_reference_slice() {
+        let product = TmemOperation::MmaBlockScaled { accumulate: true.into(), left_in_tmem: true };
+        let left = TmemSlice::new(0, 128).unwrap().with_index(128, 2).unwrap();
+        let left_scales = TmemSlice::new(4, 4).unwrap();
+        let right_scales = TmemSlice::new(0, 4).unwrap().with_index(4, 2).unwrap();
+        let destination = TmemSlice::new(0, 32).unwrap().with_index(32, 3).unwrap();
+        let access = product.with_slice(4, destination).unwrap().with_slice(3, right_scales).unwrap();
+        let access = access.with_slice(2, left_scales).unwrap().with_slice(0, left).unwrap();
+        let operation = GpuOperation::Tmem(access);
+
+        // Index inputs follow ordinary inputs in reference order even when slices were added in reverse.
+        assert_eq!(operation.base_input_count(), 8);
+        assert_eq!(
+            operation.reference_slice(0),
+            Some(KernelReferenceSlice::new(1, 0, 128).with_index(KernelSliceIndex { input: 5, stride: 128, count: 2 }))
+        );
+        assert_eq!(operation.reference_slice(1), None);
+        assert_eq!(operation.reference_slice(2), Some(KernelReferenceSlice::new(1, 4, 4)));
+        assert_eq!(
+            operation.reference_slice(3),
+            Some(KernelReferenceSlice::new(1, 0, 4).with_index(KernelSliceIndex { input: 6, stride: 4, count: 2 }))
+        );
+        assert_eq!(
+            operation.reference_slice(4),
+            Some(KernelReferenceSlice::new(1, 0, 32).with_index(KernelSliceIndex { input: 7, stride: 32, count: 3 }))
+        );
+        assert_eq!(operation.reference_slice(5), None);
+        assert_eq!(GpuOperation::Tmem(product.into()).reference_slice(4), None);
+
+        // Slices retain the product's reference modes and completion token without adding reference transforms.
+        assert_eq!(operation.effects(), product.effects());
+        assert_eq!(operation.memory_semantics(), product.memory_semantics());
+        assert_eq!(operation.reference_access_descriptor(4), Some(ReferenceAccessDescriptor::new(&[], 8..8)));
+        assert_eq!(operation.reference_access_descriptor(5), None);
+    }
+
+    #[test]
     fn test_gpu_operation_replay_cost() {
         const CALLS: &[NativeIntrinsic] = &[NativeIntrinsic::new("llvm.nvvm.ex2.approx.ftz", &[0])];
         // SAFETY: This is a pure unary `F32` intrinsic, and the test never compiles it.
         let native = unsafe { NativeBlock::new(1, CALLS) }.unwrap();
         assert_eq!(GpuOperation::Native(native).replay_cost(), None);
         for operation in [
-            GpuOperation::Tmem(TmemOperation::Commit),
+            GpuOperation::Tmem(TmemOperation::Commit.into()),
             GpuOperation::Quantization(QuantizationOperation::Mxfp8Quantize),
             GpuOperation::Atomic(AtomicOperation::Or),
             GpuOperation::Wgmma { accumulate: true },

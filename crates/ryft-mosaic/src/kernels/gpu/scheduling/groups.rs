@@ -208,6 +208,12 @@ impl GroupOrder {
         &self.indices
     }
 
+    /// Keeps the path for admission's unique-use check after applying this permutation. The reordered body is
+    /// already in issue order, so compiling it again must leave every instruction in place.
+    pub(super) fn applied(&self) -> Self {
+        Self { path: self.path.clone(), body: self.body, indices: (0..self.indices.len()).collect() }
+    }
+
     /// Maps original instruction indices to the positions used for storage planning.
     pub(crate) fn positions(&self) -> Vec<usize> {
         let mut positions = vec![0; self.indices.len()];

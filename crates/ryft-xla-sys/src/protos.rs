@@ -1307,6 +1307,37 @@ pub enum DetectionMode {
     Dump = 3,
 }
 
+/// Experimental features available to XLA's tiled emitters.
+///
+/// This type corresponds to `DebugOptions.ExperimentalTilingOption` in [XLA](https://github.com/openxla/xla).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
+#[repr(i32)]
+pub enum ExperimentalTilingOption {
+    /// No feature specified.
+    Unspecified = 0,
+
+    /// Enable all experimental tiling features.
+    All = 1,
+
+    /// Allow padding before the first element of a dimension.
+    LowPadding = 2,
+
+    /// Read the tiling configuration relative to an anchor instruction.
+    NewConfig = 3,
+
+    /// Tile gather operations.
+    Gather = 4,
+
+    /// Tile windowed reductions.
+    ReduceWindow = 5,
+
+    /// Tile scatter operations.
+    Scatter = 6,
+
+    /// Allow a tile to span multiple concatenated operands in an existing fusion.
+    UnalignedConcatenate = 7,
+}
+
 /// Controls the usage of the `libnvjitlink` library for PTX linking on NVIDIA GPUs. `libnvjitlink` is NVIDIA's library
 /// for just-in-time linking of PTX code. This enum controls whether XLA uses it for linking GPU kernels.
 ///
@@ -1402,6 +1433,28 @@ pub enum PgleStrictnessLevel {
 
     /// Halt compilation when the profile does not match the program.
     Error = 2,
+}
+
+/// Implementation of ragged all-to-all on GPUs.
+///
+/// This type corresponds to `DebugOptions.RaggedAllToAllImpl` in [XLA](https://github.com/openxla/xla).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
+#[repr(i32)]
+pub enum RaggedAllToAllImplementation {
+    /// Use the one-shot kernel and decompose transfers between hosts.
+    OneShot = 0,
+
+    /// Use the NCCL device kernel for both local and remote peers.
+    DeviceKernel = 1,
+
+    /// Submit NCCL transfers from the host.
+    NcclFallback = 2,
+
+    /// Pad the operands and use a dense all-to-all for debugging.
+    ReferenceDecomposer = 3,
+
+    /// Use the GXL backend for testing.
+    Gxl = 4,
 }
 
 /// Controls runtime shape validation policies for XLA programs. Shape checking verifies that tensor shapes at runtime
@@ -1764,7 +1817,8 @@ pub struct DebugOptions {
     #[prost(message, optional, tag = "424")]
     pub xla_gpu_experimental_thunk_buffer_debug_filter: Option<ThunkBufferDebugFilter>,
 
-    /// Filters that enable NCCL symmetric buffers for specific collective operation types and sizes.
+    /// Deprecated filters. Use [`Self::xla_gpu_use_symmetric_memory_for_collectives`] instead.
+    #[deprecated]
     #[prost(message, repeated, tag = "503")]
     pub xla_enable_nccl_symmetric_buffers_for_collectives: Vec<CollectiveFilter>,
 
@@ -1901,7 +1955,8 @@ pub struct DebugOptions {
     #[prost(bool, optional, tag = "148")]
     pub xla_gpu_deterministic_ops: Option<bool>,
 
-    /// Controls deviceless CUB use during GPU compilation.
+    /// Deprecated control for deviceless CUB use during GPU compilation.
+    #[deprecated]
     #[prost(enumeration = "DevicelessCubMode", optional, tag = "483")]
     pub xla_gpu_deviceless_cub_mode: Option<i32>,
 
@@ -2169,7 +2224,8 @@ pub struct DebugOptions {
     #[prost(bool, optional, tag = "366")]
     pub xla_gpu_experimental_enable_heuristic_collective_combining: Option<bool>,
 
-    /// If `true`, NCCL symmetric buffers will be enabled.
+    /// Deprecated flag. Use [`Self::xla_gpu_use_symmetric_memory_for_collectives`] to select collectives.
+    #[deprecated]
     #[prost(bool, optional, tag = "406")]
     pub xla_gpu_experimental_enable_nccl_symmetric_buffers: Option<bool>,
 
@@ -3232,6 +3288,46 @@ pub struct DebugOptions {
     /// If `true`, bundle CPU kernels compiled ahead of time into a single shared object.
     #[prost(bool, optional, tag = "594")]
     pub xla_cpu_aot_emit_shared_object: Option<bool>,
+
+    /// Order GPU launches explicitly so that all peers dispatch a collective before any peer runs later computation.
+    #[prost(bool, optional, tag = "595")]
+    pub xla_gpu_experimental_explicit_launch_ordering: Option<bool>,
+
+    /// Rewrite supported Triton collective fusions as peer operations.
+    #[prost(bool, optional, tag = "596")]
+    pub xla_gpu_experimental_collective_peer_op_rewrites: Option<bool>,
+
+    /// Move a sum reduce-scatter into a batched dot product. Reassociation may change rounding or overflow.
+    #[prost(bool, optional, tag = "597")]
+    pub xla_gpu_experimental_dot_reduce_scatter_rewrite: Option<bool>,
+
+    /// Maximum combined result size in bytes for CPU all-gathers. Zero disables combining.
+    #[prost(int64, optional, tag = "598")]
+    pub xla_cpu_all_gather_combine_threshold_bytes: Option<i64>,
+
+    /// Enable fused convolutions in MIOpen.
+    #[prost(bool, optional, tag = "599")]
+    pub xla_gpu_enable_miopen_fused_convs: Option<bool>,
+
+    /// Maximum number of instructions in a captured GPU graph before splitting. Zero removes the limit.
+    #[prost(int32, optional, tag = "600")]
+    pub xla_gpu_graph_max_graph_size: Option<i32>,
+
+    /// Recreate broadcast constants inside a loop when they can fuse with a consumer in the loop body.
+    #[prost(bool, optional, tag = "601")]
+    pub xla_gpu_experimental_while_loop_sink_broadcast_constants: Option<bool>,
+
+    /// Collective operations and message sizes for which to use symmetric GPU memory.
+    #[prost(message, repeated, tag = "602")]
+    pub xla_gpu_use_symmetric_memory_for_collectives: Vec<CollectiveFilter>,
+
+    /// Experimental features enabled for tiled emitters.
+    #[prost(enumeration = "ExperimentalTilingOption", repeated, tag = "603")]
+    pub xla_experimental_tiling_options: Vec<i32>,
+
+    /// Implementation to use for ragged all-to-all on GPUs.
+    #[prost(enumeration = "RaggedAllToAllImplementation", optional, tag = "604")]
+    pub xla_gpu_ragged_all_to_all_impl: Option<i32>,
 }
 
 /// Represents the device IDs assigned to replicas for a single computation. In XLA's device assignment model, each
@@ -4257,6 +4353,10 @@ pub struct GpuDeviceInformation {
     #[prost(int32, tag = "49")]
     pub locality_domain_count: i32,
 
+    /// Width of the memory bus in bits. An unknown width is distinct from a reported width of zero.
+    #[prost(int64, optional, tag = "50")]
+    pub memory_bus_width_in_bits: Option<i64>,
+
     /// Compute capability of the device specifying the GPU architecture and its supported features.
     #[prost(oneof = "GpuComputeCapability", tags = "16, 17, 22")]
     pub compute_capability: Option<GpuComputeCapability>,
@@ -4301,6 +4401,32 @@ pub struct GpuRuntimeVersion {
     pub patch: i32,
 }
 
+/// Compute capability selected for kernel compilation. The target and the physical device use different wire tags.
+///
+/// This type corresponds to `stream_executor.GpuComputeCapabilityProto` in [XLA](https://github.com/openxla/xla).
+#[derive(Clone, PartialEq, Eq, Hash, Message)]
+pub struct GpuTargetComputeCapability {
+    /// Target architecture, including any requested feature extensions.
+    #[prost(oneof = "GpuTargetArchitecture", tags = "1, 2, 3")]
+    pub compute_capability: Option<GpuTargetArchitecture>,
+}
+
+/// Platform-specific architecture in a [`GpuTargetComputeCapability`].
+#[derive(Clone, PartialEq, Eq, Hash, Oneof)]
+pub enum GpuTargetArchitecture {
+    /// NVIDIA CUDA target.
+    #[prost(message, tag = "1")]
+    Cuda(CudaComputeCapability),
+
+    /// AMD ROCm target.
+    #[prost(message, tag = "2")]
+    Rocm(RocmComputeCapability),
+
+    /// Intel oneAPI target.
+    #[prost(message, tag = "3")]
+    OneApi(OneApiComputeCapability),
+}
+
 /// GPU device target configuration for XLA compilation that aggregates all the information XLA needs
 /// to compile and optimize code for a specific GPU device.
 ///
@@ -4312,6 +4438,10 @@ pub struct GpuTargetConfiguration {
     /// [`GpuDeviceInformation`] about the target GPU device.
     #[prost(message, optional, tag = "1")]
     pub gpu_device_information: Option<GpuDeviceInformation>,
+
+    /// Compute capability to compile for. XLA uses the device's capability when this field is absent.
+    #[prost(message, optional, tag = "9")]
+    pub target_compute_capability: Option<GpuTargetComputeCapability>,
 
     /// Name of the GPU platform (e.g., `"CUDA"` or `"ROCm"`).
     #[prost(string, tag = "4")]
@@ -4946,7 +5076,7 @@ mod tests {
         // Explicit false values and enum selections must survive wire decoding and re-encoding.
         let bytes = [
             0x98, 0x22, 0x13, 0xa0, 0x22, 0x00, 0xa8, 0x22, 0x01, 0xe0, 0x22, 0x02, 0xea, 0x23, 0x01, 0x14, 0xb8, 0x24,
-            0x01, 0x88, 0x25, 0x03, 0x90, 0x25, 0x00,
+            0x01, 0x88, 0x25, 0x03, 0x90, 0x25, 0x00, 0xda, 0x25, 0x02, 0x04, 0x06, 0xe0, 0x25, 0x01,
         ];
         let options = DebugOptions::decode(bytes.as_slice()).unwrap();
         assert_eq!(options.xla_autotuner_preferred_backend(), AutoTuneBackend::TensorIr);
@@ -4960,6 +5090,11 @@ mod tests {
         assert_eq!(options.xla_fail_on_autotune_cache_miss, Some(true));
         assert_eq!(options.xla_gpu_experimental_temp_buffer_mode(), TempBufferMode::IsolateTempsFromNonDonatedOutputs);
         assert_eq!(options.xla_cpu_aot_emit_shared_object, Some(false));
+        assert_eq!(
+            options.xla_experimental_tiling_options().collect::<Vec<_>>(),
+            vec![ExperimentalTilingOption::Gather, ExperimentalTilingOption::Scatter],
+        );
+        assert_eq!(options.xla_gpu_ragged_all_to_all_impl(), RaggedAllToAllImplementation::DeviceKernel);
         assert_eq!(options.encode_to_vec(), bytes);
         assert_eq!(DebugOptions::default().encode_to_vec(), Vec::<u8>::new());
     }
@@ -4998,7 +5133,7 @@ mod tests {
     fn test_gpu_device_information_one_api_and_memory() {
         let bytes = [
             0xb2, 0x01, 0x06, 0x0a, 0x02, b'x', b'e', 0x18, 0x0f, 0xf8, 0x02, 0x80, 0x20, 0x80, 0x03, 0x01, 0x88, 0x03,
-            0x02,
+            0x02, 0x90, 0x03, 0x00,
         ];
         let information = GpuDeviceInformation::decode(bytes.as_slice()).unwrap();
         assert_eq!(
@@ -5011,7 +5146,26 @@ mod tests {
         assert_eq!(information.oversized_shared_memory_per_block_in_bytes, 4096);
         assert!(information.confidential_computing_enabled);
         assert_eq!(information.locality_domain_count, 2);
+        assert_eq!(information.memory_bus_width_in_bits, Some(0));
         assert_eq!(information.encode_to_vec(), bytes);
+    }
+
+    #[test]
+    fn test_gpu_target_configuration_compute_capability() {
+        // The compilation target can request accelerated CUDA features independently of the physical device.
+        let bytes = [0x4a, 0x06, 0x0a, 0x04, 0x08, 0x0a, 0x18, 0x02];
+        let target = GpuTargetConfiguration::decode(bytes.as_slice()).unwrap();
+        assert_eq!(
+            target.target_compute_capability,
+            Some(GpuTargetComputeCapability {
+                compute_capability: Some(GpuTargetArchitecture::Cuda(CudaComputeCapability {
+                    major: 10,
+                    minor: 0,
+                    feature_extension: CudaFeatureExtension::AcceleratedFeatures as i32,
+                })),
+            }),
+        );
+        assert_eq!(target.encode_to_vec(), bytes);
     }
 
     #[test]

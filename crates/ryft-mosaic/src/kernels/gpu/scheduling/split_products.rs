@@ -1,19 +1,26 @@
 //! Orders copying, matrix instructions, row computation and reduction for two blocks of a cluster.
 //!
-//! [`Collective::build`] binds the loop's inputs to one timeline. Both automatic and explicit schedules use it.
-//! An explicit schedule can supply the steps of all four roles, including the matrix warp's issue order. The compiler
-//! checks the resulting dependencies before [lowering](crate::kernels::gpu::lowering).
+//! [`SplitProductProtocol::build`] binds the loop's inputs to one timeline. Both automatic and explicit schedules use
+//! it. An explicit schedule can supply the steps of all four roles, including the matrix warp's issue order. The
+//! compiler checks the resulting dependencies before [lowering](crate::kernels::gpu::lowering).
 //!
 //! Each projection produces a tile of rows. The row warps transform these tiles into the left inputs of two updates.
-//! One of those inputs also supplies the reduction. Its transpose must remain available until both blocks finish
-//! exchanging quadrants. This dependence keeps the second projection of the next iteration behind the reduction.
+//! The blocks also exchange quadrants of `W` to form the reduction input `Wᵀ`. With 128 rows and 128 channels, the
+//! matrix warp can start both projections of the next iteration before the reduction. The row warps can then compute
+//! the next `Z` while the reduction reads `Wᵀ`. They wait for that read to finish before reusing the exchange tile.
 //!
 //! ```text
-//!   row warps      transform Z ─────────── transform W ── exchange Wᵀ ──┐
-//!                      │                      │                        │
-//!                      ▼                      ▼                        ▼
-//!   matrix warp       Q += Z S     next U    P += W R                 Wᵀ F
+//!   row warps      publish Z ─── publish W ── exchange ────── publish next Z ──┐
+//!                      │                         │                             │
+//!                      ▼                         ▼                             ▼
+//!   matrix warp    Q += Z S ── next U ────── P += W R ── next V ── D = Wᵀ F ── next Q
 //! ```
+//!
+//! With 256 projection rows, `D` normally reuses the upper half of `V` after the matrix warp reads `W` for `P`.
+//! The matrix warp can still start the next `U` after `Q`. It issues the next `V` only after both blocks have read `D`.
+//! An explicit [matrix order](MatrixOrder) can instead issue `V` before waiting for the release and then issue `U`.
+//! In that case `D` reuses the upper half of `U`. In both orders the row warps acquire both projections before
+//! writing the exchange tile, so they need no separate wait for the preceding reduction.
 //!
 //! If computing `Z` needs both projections, wait for both before either update. If all five products are encoded,
 //! the two updates share their scale transfer and commit with the reduction. The copy warp stays idle.
@@ -31,10 +38,15 @@
 //!   | 384 to 415 | 12      | Copy warp, whose first thread copies dense matrices to shared memory                   |
 //!   | 416 to 447 | 13      | Matrix warp, in which one elected thread of the first block issues every product       |
 //!
-//! Some row threads have additional roles. Threads 0 to 127 clear the sums, copy the tiles with one value per row and
-//! pack block-scaled matrices. Thread 0 initializes the barriers, exchanges transformed rows with the peer and signals
-//! the matrix warp. Thread 256 issues the reductions. The copy warp has no work if all products are block-scaled, and
-//! the matrix warp of the second block never has any.
+//! Threads 0 to 127 clear the sums and pack block-scaled matrices. They also stage the tiles with one value per
+//! row unless the copy warp prefetches them into alternating slots. With 256 projection rows, the copy warp can
+//! prefetch these tiles if both slots fit in shared memory.
+//!
+//! Thread 0 initializes the barriers and signals the matrix warp except after a peer exchange.
+//! Thread 128 sends the outgoing quadrant. With 128 projection rows it also waits for the incoming
+//! quadrant and signals the matrix warp. With 256 rows, thread 256 takes over that wait and signal so all eight row
+//! warps can start the next iteration. Thread 256 issues the reductions in both cases. The copy warp has no work
+//! if all products are block-scaled, and the matrix warp of the second block never has any.
 //!
 //! # Timeline
 //!
@@ -67,8 +79,9 @@
 //!
 //!   - If `Z` depends only on `U`, the row warps publish `Z` before they wait for `V`. The `transformed` barrier then
 //!     lets the matrix warp issue `Q` without waiting for `W`.
-//!   - In that case, with 256 channels and two dense projections, the matrix warp also issues the next `U` right after
-//!     `Q`. The next `V` stays behind the reduction to protect the exchanged rows from reuse.
+//!   - With early publication and two dense projections of 128 or 256 channels, the matrix warp issues the next `U`
+//!     right after `Q` if the copy order permits it. With 128 rows and 128 channels it also issues the next `V`
+//!     right after `P`. The row warps then acquire the preceding `reduced` completion before publishing `W` again.
 //!   - With `BF16` rows, `S` and `R` reuse the slots of the projection inputs. The copy warp waits for the projections
 //!     before it starts these copies. With `F8E4M3FN` rows they have dedicated slots, so it waits only for the updates
 //!     of the previous iteration.
@@ -99,10 +112,10 @@ pub(crate) const REDUCTION_THREADS: Range<usize> = ROW_THREADS.end..ROW_THREADS.
 pub(crate) const ISSUER_WARPS: Range<usize> = REDUCTION_THREADS.end / 32..REDUCTION_THREADS.end / 32 + 2;
 
 /// A block consists of fourteen warps, including both issuing warps.
-pub(crate) const COLLECTIVE_THREADS: u32 = (ISSUER_WARPS.end * 32) as u32;
+pub(crate) const SPLIT_PRODUCT_THREADS: u32 = (ISSUER_WARPS.end * 32) as u32;
 
 /// A pair of reduction warps stages 64 rows of 32 columns. The other pair stages the corresponding columns
-/// from the second half of the output, so one commit credits two slabs.
+/// from the second half of the output. One bulk group transfers one or two such pairs.
 pub(crate) const REDUCTION_SLAB: [usize; 2] = [64, 32];
 
 /// Shared memory layout of one block when the updates are dense. Both blocks use the same layout. All fields are in
@@ -138,16 +151,19 @@ pub(crate) struct Layout {
     /// the `changing` slots for `BF16` rows and dedicated slots for all other row types.
     updates: [usize; 2],
 
-    /// Offset of the 64 transformed rows of `W`. The 64 rows of `Z` and then the exchange tile follow them directly.
+    /// Start of the transformed rows. With 256 rows only the quadrant sent to the peer needs its own slot.
     transformed: usize,
 
     /// Size of one 64-row panel of each projection input, which is zero for a block-scaled projection.
     panels: [usize; 2],
 
-    /// Size of this block's columns of `F`, which start at offset zero. Each update input has the same size.
+    /// Size of this block's columns of `F`, which start at offset zero.
     right: usize,
 
-    /// Size of 64 transformed rows with 128 columns, which is half of a complete tile of 128 rows.
+    /// Whether each block computes 128 rows and packs both update inputs in tensor memory.
+    wide: bool,
+
+    /// Size of the exchange tile, which contains one quadrant from each block.
     half: usize,
 
     /// Whether two products consume the two halves of each changing tile, as for `BF16` rows with 256 channels.
@@ -183,7 +199,36 @@ impl Layout {
         }
         let (updates, transformed) =
             if rows == DataType::BF16 { (changing, end) } else { ([end, end + right], end + 2 * right) };
-        Self { fixed, changing, updates, transformed, panels, right, half: 64 * 128 * (rows.bit_width() / 8), split }
+        let half = 64 * 128 * (rows.bit_width() / 8);
+        Self { fixed, changing, updates, transformed, panels, right, half, split, wide: false }
+    }
+
+    /// A 256-row projection doubles the fixed inputs and the right-hand side of the reduction. Each changing
+    /// panel still holds 64 rows, and an update reuses that slot once the projection completes.
+    pub(crate) fn wide_rows() -> Self {
+        let panel = 64 * 128 * 2;
+        let changing = [4 * panel, 5 * panel];
+        Self {
+            fixed: [6 * panel, 2 * panel],
+            changing,
+            updates: changing,
+            transformed: 8 * panel,
+            panels: [panel; 2],
+            right: 2 * panel,
+            half: 2 * panel,
+            split: false,
+            wide: true,
+        }
+    }
+
+    /// Returns whether each block computes 128 rows of each projection.
+    pub(crate) fn wide(&self) -> bool {
+        self.wide
+    }
+
+    /// Returns the size in bytes of the invariant panel supplied by each block.
+    pub(crate) fn fixed_bytes(&self, projection: usize) -> usize {
+        self.panels[projection] * if self.wide { 2 } else { 1 }
     }
 
     /// The two changing panels occupy the interval before the first fixed panel. A slot can serve
@@ -193,7 +238,7 @@ impl Layout {
         a.abs_diff(b) == self.fixed[0] - a.max(b)
     }
 
-    /// Returns the byte offset of a projection's left-hand side input. Each slot holds one panel with 64 rows.
+    /// Returns the byte offset of a projection's left-hand side input.
     /// If the first projection is block-scaled, the first offset is the base of its packed tiles.
     pub(crate) fn fixed(&self, projection: usize) -> usize {
         self.fixed[projection]
@@ -229,7 +274,8 @@ impl Layout {
     /// Returns the bytes that one product of an update reads from its 64 transformed rows and from the slot of its
     /// changing input, each relative to the start of that input.
     pub(crate) fn update_inputs(&self, half: usize) -> [Range<usize>; 2] {
-        [self.half, self.right].map(|bytes| {
+        let right = if self.wide { self.right / 2 } else { self.right };
+        [self.half, right].map(|bytes| {
             let bytes = bytes / self.halves();
             half * bytes..(half + 1) * bytes
         })
@@ -240,8 +286,14 @@ impl Layout {
         0..self.right
     }
 
-    /// Returns the bytes of this block's 64 rows of `W` if `sum` is zero and of `Z` if it is one.
+    /// Returns this block's shared rows of `W` or `Z`, in sum order. With wide rows only the outgoing
+    /// quadrant of `W` needs storage here. The local quadrant goes directly into the exchange tile.
     pub(crate) fn transformed(&self, sum: usize) -> Range<usize> {
+        if self.wide {
+            let end = self.transformed + self.half / 2;
+            return if sum == 0 { self.transformed..end } else { end..end };
+        }
+
         let start = self.transformed + sum * self.half;
         start..start + self.half
     }
@@ -252,7 +304,7 @@ impl Layout {
         start..start + self.half
     }
 
-    /// Returns the bytes of one quadrant with 64 rows and 64 columns, relative to the start of a tile. In the rows of
+    /// Returns the bytes of one quadrant with 64 columns, relative to the start of a tile. In the rows of
     /// `W`, `rank` is that of the block that reduces the columns. In the exchange tile, it is that of the block that
     /// computed them.
     pub(crate) fn quadrant(&self, rank: usize) -> Range<usize> {
@@ -266,8 +318,10 @@ impl Layout {
 /// Each active barrier advances once per iteration, so the parity of the iteration number selects the phase to wait
 /// for. A barrier with two arrivals joins both blocks at the matrix warp. The names refer to logical
 /// completions before placement. Barriers 0 to 11 form pairs. The position in a pair is that of a projection for
-/// `load0`, `load1` and `projected`, and that of an update in issue order for `staged` and `updated`. A `partial`
-/// barrier belongs to an update if tiles are split and to a projection otherwise.
+/// `load0`, `load1` and `projected`, and that of an update in issue order for `staged` and `updated`.
+///
+/// The table describes projections with 128 rows. A `partial` barrier belongs to an update if tiles are split
+/// and to a projection otherwise. Projections with 256 rows reuse both `partial` barriers as described below.
 ///
 ///   | Index  | Name          | Arrivals | Completed by                                         | Waiting threads    |
 ///   | ------ | ------------- | -------- | ---------------------------------------------------- | ------------------ |
@@ -278,14 +332,21 @@ impl Layout {
 ///   | 8, 9   | `projected`   | 1        | Last panel of a projection                           | Row and copy warps |
 ///   | 10, 11 | `updated`     | 1        | Last product of an update                            | Copy warps         |
 ///   | 12     | `transformed` | 2        | Thread 0 of each block after it publishes `Z` early  | Matrix warp        |
-///   | 13     | `ready`       | 2        | Thread 0 of each block after all rows are in place   | Matrix warp        |
-///   | 14     | `reduced`     | 1        | Product `D`                                          | Reduction warps    |
+///   | 13     | `ready`       | 2        | After exchange, or after both direct stores         | Matrix warp        |
+///   | 14     | `reduced`     | 1        | Product `D`                                          | Reduction and rows |
 ///   | 15     | `released`    | 2        | Thread 256 of each block after the last read of `D`  | Matrix warp        |
-///   | 16     | `received`    | 1        | Quadrant of `W` that the peer sends                  | Thread 0           |
+///   | 16     | `received`    | 1        | Quadrant of `W` that the peer sends                  | Thread 128 or 256  |
 ///
 /// The matrix warp waits only on the barriers in the first block. For `load0`, `load1` and `staged`, the copy warp of
 /// that block contributes the arrival together with the byte count of both blocks. Every product that completes a
 /// barrier signals the copies of that barrier in both blocks, so all other waits are local.
+///
+/// With 256 projection rows, the first `partial` barrier is local to each block. When the copy warp stages the
+/// row inputs, the row warps wait on it before reading their slot. Thread 0 of each block signals the second
+/// `partial` barrier after packing `W`. The matrix warp can then start the second update while thread 128
+/// sends its quadrant. Thread 256 waits for `received` and signals `ready` so the row warps can continue
+/// during the exchange. Only the reduction needs both quadrants. With 128 projection rows, thread 128
+/// both sends and waits.
 ///
 /// Block-scaled products use some barriers differently. Commits of scale copies signal only the first block, because no
 /// thread of its peer waits for them.
@@ -301,8 +362,8 @@ impl Layout {
 const ARRIVALS: [usize; SIGNALS] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 1, 2, 1];
 
 /// Size in bytes of a tile with 128 rows and 128 columns of two-byte `BF16` elements, which is 32 KiB. Each input of an
-/// independent product has at most 256 columns and therefore fits in two such tiles. The collective schedule uses the
-/// same size as the limit for one panel of a projection input.
+/// independent product has at most 256 columns and therefore fits in two such tiles. The split-product schedule uses
+/// the same size as the limit for one panel of a projection input.
 pub(crate) const TILE_BYTES: usize = 128 * 128 * 2;
 
 /// The order of the two copies that stage one panel of a projection. Both copies credit the same completion
@@ -336,7 +397,7 @@ pub enum CopyWait {
     Current(Completion),
 }
 
-/// One action of a two-block collective. Each warp executes its own sequence once per iteration. The order between
+/// One action of a split-product schedule. Each warp executes its own sequence once per iteration. The order between
 /// warps comes from waits and arrivals. The two joins delimit the loops and include every thread of both blocks.
 ///
 /// ```text
@@ -349,7 +410,7 @@ pub enum CopyWait {
 /// An encoded projection adds packing before staging. Encoded updates also require the row warps to acquire
 /// `Reduced` before the next iteration, in addition to the acquisition by the reduction warps.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum CollectiveStep {
+pub enum SplitProductStep {
     /// Copy the resident dense matrices once, using the first load barrier before its initialization for the loop.
     StageMatrices,
 
@@ -386,10 +447,12 @@ pub enum CollectiveStep {
     /// Pack the changing projection inputs before staging the rows.
     PackProjections,
 
-    /// Stage the inputs with one element per row, then join all eight row warps.
+    /// Acquire the inputs with one element per row from the copy warp, or stage them and join all eight row warps.
     StageRows,
 
     /// Wait for the local copy of a product completion before reading its tensor columns or reusing its inputs.
+    /// When the matrix warp advances the second projection, acquiring it also waits for the previous reduction
+    /// to finish reading the exchange tile. The first iteration skips that wait.
     Acquire(Completion),
 
     /// Transform the available projections and publish their rows. With early publication this occurs twice.
@@ -410,8 +473,9 @@ pub enum CollectiveStep {
     /// Join all four reduction warps after the last read and signal that the tensor columns can be reused.
     Release,
 
-    /// Stage and commit a pair of 32-column slabs, one from each half of the output. The offset is relative
-    /// to the first half. Both slabs wait for any preceding transfers to finish reading the shared buffer.
+    /// Stage a pair of 32-column slabs, one from each half of the output. The offset is relative to the first
+    /// half. With 256 projection rows and enough shared memory, both pairs from a read share a single commit.
+    /// Otherwise each pair waits for the preceding transfer to finish reading the shared buffer.
     Reduce(usize),
 
     /// Wait for all global accumulations issued by this block.
@@ -424,11 +488,11 @@ pub enum CollectiveStep {
     Retire,
 }
 
-/// The setup, loops and drain of a two-block collective. Attach this order with
-/// [`Schedule::with_collective_order`](super::Schedule::with_collective_order). The [matrix order](MatrixOrder)
-/// supplies the operations at [`Issue`](CollectiveStep::Issue) and can be set independently.
+/// The setup, loops and drain of a split-product schedule. Attach this order with
+/// [`Schedule::with_split_product_order`](super::Schedule::with_split_product_order). The [matrix order](MatrixOrder)
+/// supplies the operations at [`Issue`](SplitProductStep::Issue) and can be set independently.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct CollectiveOrder {
+pub struct SplitProductOrder {
     /// Digest of the kernel that contains the loop, including its pipeline hints. A schedule rejects an order whose
     /// digest differs from that of its own kernel.
     source: [u8; 32],
@@ -438,50 +502,52 @@ pub struct CollectiveOrder {
 
     /// Between 1 and 64 actions with valid completion indices, grouped by role. Only admission checks that they cover
     /// the setup, all four roles, the final drain and the stores.
-    steps: Arc<[CollectiveStep]>,
+    steps: Arc<[SplitProductStep]>,
 }
 
-impl CollectiveOrder {
-    /// Records the [steps](CollectiveStep) of one loop. Start from the [library order](Self::from_products)
+impl SplitProductOrder {
+    /// Records the [steps](SplitProductStep) of one loop. Start from the [library order](Self::from_products)
     /// or specify all steps directly. The order can change which matrices are staged first, the order of the
-    /// transactions, the two slab transfers of a read and the final stores. Dense projections let the row warps
-    /// [stage their inputs](CollectiveStep::StageRows) just before or after acquiring their first projection.
+    /// transactions, the two slab pairs of a read and the final stores. Dense projections let the row warps
+    /// [stage their inputs](SplitProductStep::StageRows) just before or after acquiring their first projection.
     ///
     /// # Errors
     ///
     /// Rejects an empty order, more than 64 steps or an invalid completion index. Admission checks that every
     /// role covers its assigned work and that each copy waits for the reader of its slot. By default, it also
     /// verifies the dependencies across roles and iterations.
-    pub fn new(step: &WorkLoop<'_>, steps: &[CollectiveStep]) -> Result<Self, Error> {
+    pub fn new(step: &WorkLoop<'_>, steps: &[SplitProductStep]) -> Result<Self, Error> {
         if !(1..=64).contains(&steps.len()) {
-            return Err(step.invalid("a collective order requires between 1 and 64 steps"));
+            return Err(step.invalid("a split-product order requires between 1 and 64 steps"));
         }
         for &action in steps {
             match action {
-                CollectiveStep::Copy { complete, wait: CopyWait::Previous(signal) | CopyWait::Current(signal) } => {
+                SplitProductStep::Copy { complete, wait: CopyWait::Previous(signal) | CopyWait::Current(signal) } => {
                     complete.validate_index()?;
                     signal.validate_index()?;
                 }
-                CollectiveStep::Drain(signal) | CollectiveStep::Acquire(signal) | CollectiveStep::Arrive(signal) => {
+                SplitProductStep::Drain(signal)
+                | SplitProductStep::Acquire(signal)
+                | SplitProductStep::Arrive(signal) => {
                     signal.validate_index()?;
                 }
-                CollectiveStep::StageMatrices
-                | CollectiveStep::PackInvariants
-                | CollectiveStep::InitializeBarriers
-                | CollectiveStep::ClearSums
-                | CollectiveStep::Join
-                | CollectiveStep::Issue
-                | CollectiveStep::PackProjections
-                | CollectiveStep::StageRows
-                | CollectiveStep::PublishRows
-                | CollectiveStep::PackUpdates
-                | CollectiveStep::Exchange
-                | CollectiveStep::Read(_)
-                | CollectiveStep::Release
-                | CollectiveStep::Reduce(_)
-                | CollectiveStep::DrainReductions
-                | CollectiveStep::StoreSum(_)
-                | CollectiveStep::Retire => {}
+                SplitProductStep::StageMatrices
+                | SplitProductStep::PackInvariants
+                | SplitProductStep::InitializeBarriers
+                | SplitProductStep::ClearSums
+                | SplitProductStep::Join
+                | SplitProductStep::Issue
+                | SplitProductStep::PackProjections
+                | SplitProductStep::StageRows
+                | SplitProductStep::PublishRows
+                | SplitProductStep::PackUpdates
+                | SplitProductStep::Exchange
+                | SplitProductStep::Read(_)
+                | SplitProductStep::Release
+                | SplitProductStep::Reduce(_)
+                | SplitProductStep::DrainReductions
+                | SplitProductStep::StoreSum(_)
+                | SplitProductStep::Retire => {}
             }
         }
 
@@ -492,36 +558,42 @@ impl CollectiveOrder {
     /// the same order as for [`MatrixOrder::from_products`]. Each dense projection uses at most two panels.
     /// Block-scaled products instead share a packing step and transfer their scales as a group. The timeline follows
     /// the publication selected by `schedule`. Attach it to the same schedule with
-    /// [`Schedule::with_collective_order`].
+    /// [`Schedule::with_split_product_order`].
+    ///
+    /// Projections with 256 rows require the default role order and placement. Use [`MatrixOrder`] for product order.
     ///
     /// # Errors
     ///
-    /// Rejects a schedule that is not a collective of `step`, a missing or ambiguous reduction, an unsupported output
-    /// shape or products that do not partition the loop body. Admission checks the proposed grouping and publication
-    /// against the actual inputs.
+    /// Rejects a schedule that is not a split-product schedule of `step`, a missing or ambiguous reduction, an
+    /// unsupported output shape or products that do not partition the loop body. Admission checks the proposed grouping
+    /// and publication against the actual inputs.
     pub fn from_products(
         schedule: &Schedule,
         step: &WorkLoop<'_>,
         projections: [&WorkProduct<'_>; 2],
         updates: [&WorkProduct<'_>; 2],
     ) -> Result<Self, Error> {
-        let publication = schedule.publication(step)?;
+        let publication = schedule.split_product_settings(step)?.publication();
         let body = step.body();
         let reduction = body.only_reduction()?.product()?;
         let products = [projections[0], projections[1], updates[0], updates[1], &reduction];
         if body.products().count() != products.len() || body.products().any(|product| !products.contains(&&product)) {
-            return Err(step.invalid("a collective order requires all five products of the selected loop"));
+            return Err(step.invalid("a split-product order requires all five products of the selected loop"));
         }
 
-        let (channels, panels) = dimensions(step, projections, &reduction)?;
+        let (channels, panels, wide) = dimensions(step, projections, &reduction)?;
+        if wide {
+            return Err(step.invalid("256 projection rows require the default split-product role order and placement"));
+        }
+
         let input = reduction.lhs();
         let rows = if input.scale().is_some() { None } else { Some(input.r#type().as_array_type()?.data_type()) };
-        let steps = timeline(channels, panels, rows, publication == RowPublication::Early);
+        let steps = timeline(channels, panels, rows, publication == RowPublication::Early, false);
         Self::new(step, &steps)
     }
 
     /// Returns the actions grouped by role, including the setup and final drain.
-    pub fn steps(&self) -> &[CollectiveStep] {
+    pub fn steps(&self) -> &[SplitProductStep] {
         &self.steps
     }
 
@@ -536,12 +608,12 @@ impl CollectiveOrder {
     }
 }
 
-/// Determines the collective output width and projection panel counts for both public order builders.
+/// Determines the split-product output width, projection panel counts and row layout for both public order builders.
 pub(super) fn dimensions(
     step: &WorkLoop<'_>,
     projections: [&WorkProduct<'_>; 2],
     reduction: &WorkProduct<'_>,
-) -> Result<(usize, [usize; 2]), Error> {
+) -> Result<(usize, [usize; 2], bool), Error> {
     let output = reduction.output();
     let shape = output.r#type().as_array_type()?.static_dimensions();
     let Some([128, channels @ (128 | 256 | 512)]) = shape.as_deref() else {
@@ -550,8 +622,10 @@ pub(super) fn dimensions(
 
     // Each block supplies 64 rows of a dense panel, up to 32 KiB. Encoded products transfer their scales
     // as a group and have no dense panels.
+    let mut wide = false;
     let mut panels = [0; 2];
     for (i, product) in projections.iter().enumerate() {
+        wide |= matches!(product.output().r#type().as_array_type()?.static_dimensions().as_deref(), Some([256, _]));
         let input = product.lhs();
         if input.scale().is_none() {
             let data_type = input.r#type().as_array_type()?.data_type();
@@ -562,7 +636,7 @@ pub(super) fn dimensions(
         return Err(step.invalid("a single encoded projection must come first"));
     }
 
-    Ok((*channels, panels))
+    Ok((*channels, panels, wide))
 }
 
 /// One action of the elected matrix issuer. An advanced projection has a separate first issue and repeats only while
@@ -717,7 +791,7 @@ pub(crate) enum RowAction {
         early: bool,
     },
 
-    /// Signal the matrix issuer from the first thread of each block.
+    /// Signal the matrix issuer once per block.
     Arrive {
         /// Barrier in the leader block that receives one arrival from each block.
         signal: Completion,
@@ -731,7 +805,7 @@ pub(crate) enum RowAction {
 /// The other two roles have a variable number of transfers, issues and waits. The verifier and the emitter both consume
 /// these sequences, including the guarded sites in the prologue and drain.
 #[cfg_attr(test, derive(Clone))]
-pub(crate) struct Collective<Matrix> {
+pub(crate) struct SplitProductProtocol<Matrix> {
     /// Number of arrivals that complete one phase of each barrier, indexed by [`Completion::index`]. The placement of
     /// the barriers does not affect this order.
     arrivals: [usize; SIGNALS],
@@ -753,7 +827,7 @@ pub(crate) struct Collective<Matrix> {
     issues: Vec<Issue>,
 
     /// Complete timeline, with the setup followed by the actions of each role, the final stores and the retirement.
-    steps: Vec<CollectiveStep>,
+    steps: Vec<SplitProductStep>,
 
     /// Whether an explicit order changed a step other than a copy. The schedule description then lists the roles.
     custom_roles: bool,
@@ -769,7 +843,7 @@ pub(crate) struct Collective<Matrix> {
     split: bool,
 }
 
-impl<Matrix> Collective<Matrix> {
+impl<Matrix> SplitProductProtocol<Matrix> {
     /// Schedules one cluster. A zero panel count denotes a block-scaled projection. With two such projections
     /// the updates also use block scales and there is no dense row type. `bind` resolves a selected matrix panel
     /// to its source and the number of bytes in one block. Neither the verifier nor the emitter reorders it.
@@ -778,11 +852,17 @@ impl<Matrix> Collective<Matrix> {
         panels: [usize; 2],
         rows: Option<DataType>,
         early: bool,
+        wide: bool,
+        order: Option<&SplitProductOrder>,
         mut bind: impl FnMut(MatrixSource, [usize; 2]) -> (Matrix, usize),
     ) -> Self {
         let split = rows == Some(DataType::BF16) && channels == 256;
-        let steps = timeline(channels, panels, rows, early);
+        let steps = timeline(channels, panels, rows, early, wide);
         let mut arrivals = ARRIVALS;
+        if wide {
+            arrivals[Completion::Partial(1).index()] = 2;
+        }
+
         let packed = match panels {
             [0, 0] => Some(Completion::Transformed),
             [0, _] => {
@@ -797,7 +877,7 @@ impl<Matrix> Collective<Matrix> {
         let mut drain = Vec::new();
         for &step in &steps {
             match step {
-                CollectiveStep::Copy { complete: Completion::Load(panel, index), wait } => {
+                SplitProductStep::Copy { complete: Completion::Load(panel, index), wait } => {
                     let columns = if split { 128 } else { channels / panels[index] };
                     let shape = [64, columns];
                     let (matrix, bytes) = bind(MatrixSource::Changing(index), shape);
@@ -812,7 +892,7 @@ impl<Matrix> Collective<Matrix> {
                         complete: Completion::Load(panel, index),
                     });
                 }
-                CollectiveStep::Copy { complete: Completion::Staged(slot), wait } => {
+                SplitProductStep::Copy { complete: Completion::Staged(slot), wait } => {
                     let shape = if split { [64, 128] } else { [128, channels.min(256) / 2] };
                     let (matrix, bytes) = bind(MatrixSource::Update(1 - slot), shape);
                     updates.push(Transfer {
@@ -825,7 +905,7 @@ impl<Matrix> Collective<Matrix> {
                         bytes: 2 * bytes,
                     });
                 }
-                CollectiveStep::Drain(signal) => drain.push(signal),
+                SplitProductStep::Drain(signal) => drain.push(signal),
                 _ => {}
             }
         }
@@ -836,7 +916,7 @@ impl<Matrix> Collective<Matrix> {
             copy_order: [ProjectionCopyOrder::default(); 2],
             updates,
             drain,
-            issues: issues(channels, panels, early),
+            issues: issues(channels, panels, early, wide, order),
             steps,
             custom_roles: false,
             packed,
@@ -846,45 +926,45 @@ impl<Matrix> Collective<Matrix> {
     }
 
     /// Returns the setup, up to and including the rendezvous that makes the inputs visible to the cluster.
-    pub(crate) fn setup(&self) -> &[CollectiveStep] {
-        let join = self.steps.iter().position(|&step| step == CollectiveStep::Join).unwrap();
+    pub(crate) fn setup(&self) -> &[SplitProductStep] {
+        let join = self.steps.iter().position(|&step| step == SplitProductStep::Join).unwrap();
         &self.steps[..=join]
     }
 
     /// Returns the actions of the row warps. Their last action for encoded products and the first action of
     /// the reduction warps both acquire the same completion. Only the latter immediately precedes a read.
-    pub(crate) fn row_steps(&self) -> &[CollectiveStep] {
-        let issue = self.steps.iter().position(|&step| step == CollectiveStep::Issue).unwrap();
-        let read = self.steps.iter().position(|step| matches!(step, CollectiveStep::Read(_))).unwrap();
+    pub(crate) fn row_steps(&self) -> &[SplitProductStep] {
+        let issue = self.steps.iter().position(|&step| step == SplitProductStep::Issue).unwrap();
+        let read = self.steps.iter().position(|step| matches!(step, SplitProductStep::Read(_))).unwrap();
         &self.steps[issue + 1..read - 1]
     }
 
     /// Groups adjacent steps that share an instruction sequence. Packing and staging use one join. An early
-    /// publication keeps the intermediate values live across the wait for the second projection. The exchange
-    /// and the arrival that follows it use the same elected thread.
+    /// publication keeps the intermediate values live across the wait for the second projection. An exchange
+    /// defers the arrival until the incoming quadrant is ready.
     pub(crate) fn row_actions(&self) -> impl Iterator<Item = RowAction> {
         let mut steps = self.row_steps();
         std::iter::from_fn(move || {
             let (action, rest) = match steps {
                 [] => return None,
-                [CollectiveStep::PackProjections, CollectiveStep::StageRows, rest @ ..] => {
+                [SplitProductStep::PackProjections, SplitProductStep::StageRows, rest @ ..] => {
                     (RowAction::Stage { pack: true }, rest)
                 }
-                [CollectiveStep::StageRows, rest @ ..] => (RowAction::Stage { pack: false }, rest),
-                [CollectiveStep::Acquire(signal), rest @ ..] => (RowAction::Acquire(*signal), rest),
-                [CollectiveStep::PackUpdates, rest @ ..] => (RowAction::PackUpdates, rest),
+                [SplitProductStep::StageRows, rest @ ..] => (RowAction::Stage { pack: false }, rest),
+                [SplitProductStep::Acquire(signal), rest @ ..] => (RowAction::Acquire(*signal), rest),
+                [SplitProductStep::PackUpdates, rest @ ..] => (RowAction::PackUpdates, rest),
                 [
-                    CollectiveStep::PublishRows,
-                    CollectiveStep::Arrive(Completion::Transformed),
-                    CollectiveStep::Acquire(Completion::Projected(1)),
-                    CollectiveStep::PublishRows,
+                    SplitProductStep::PublishRows,
+                    SplitProductStep::Arrive(Completion::Transformed),
+                    SplitProductStep::Acquire(Completion::Projected(1)),
+                    SplitProductStep::PublishRows,
                     rest @ ..,
                 ] => (RowAction::Publish { early: true }, rest),
-                [CollectiveStep::PublishRows, rest @ ..] => (RowAction::Publish { early: false }, rest),
-                [CollectiveStep::Exchange, CollectiveStep::Arrive(signal), rest @ ..] => {
+                [SplitProductStep::PublishRows, rest @ ..] => (RowAction::Publish { early: false }, rest),
+                [SplitProductStep::Exchange, SplitProductStep::Arrive(signal), rest @ ..] => {
                     (RowAction::Arrive { signal: *signal, exchange: true }, rest)
                 }
-                [CollectiveStep::Arrive(signal), rest @ ..] => {
+                [SplitProductStep::Arrive(signal), rest @ ..] => {
                     (RowAction::Arrive { signal: *signal, exchange: false }, rest)
                 }
                 _ => unreachable!(),
@@ -895,15 +975,15 @@ impl<Matrix> Collective<Matrix> {
     }
 
     /// Returns the tensor reads and slab transfers between the acquisition of the result and the final drain.
-    pub(crate) fn reduction_steps(&self) -> &[CollectiveStep] {
-        let read = self.steps.iter().position(|step| matches!(step, CollectiveStep::Read(_))).unwrap();
-        let drain = self.steps.iter().position(|&step| step == CollectiveStep::DrainReductions).unwrap();
+    pub(crate) fn reduction_steps(&self) -> &[SplitProductStep] {
+        let read = self.steps.iter().position(|step| matches!(step, SplitProductStep::Read(_))).unwrap();
+        let drain = self.steps.iter().position(|&step| step == SplitProductStep::DrainReductions).unwrap();
         &self.steps[read..drain]
     }
 
     /// Returns the running sums in store order. Both writes follow the final join and precede retirement.
     pub(crate) fn stores(&self) -> [usize; 2] {
-        let [.., CollectiveStep::StoreSum(first), CollectiveStep::StoreSum(second), CollectiveStep::Retire] =
+        let [.., SplitProductStep::StoreSum(first), SplitProductStep::StoreSum(second), SplitProductStep::Retire] =
             self.steps.as_slice()
         else {
             unreachable!()
@@ -941,6 +1021,18 @@ impl<Matrix> Collective<Matrix> {
         &self.issues
     }
 
+    /// Returns the projection that shares tensor columns with `D` for 256 rows. If the matrix warp issues `V`
+    /// before both blocks release the preceding `D`, only `U` can share those columns. The dependency proof then
+    /// checks that the wait precedes `U`.
+    pub(crate) fn reduction_projection(&self) -> usize {
+        let second_before_release = self
+            .issues
+            .iter()
+            .take_while(|issue| !matches!(issue, Issue::Wait(CopyWait::Previous(Completion::Released))))
+            .any(|issue| matches!(issue, Issue::Project { index: 1, .. }));
+        if second_before_release { 0 } else { 1 }
+    }
+
     /// Returns the signal that publishes the packed projection inputs, if any.
     pub(crate) fn packed(&self) -> Option<Completion> {
         self.packed
@@ -951,23 +1043,28 @@ impl<Matrix> Collective<Matrix> {
         self.early
     }
 
+    /// When the next `V` precedes the reduction, acquiring `V` alone cannot release the exchange tile.
+    pub(crate) fn advances_second_projection(&self) -> bool {
+        self.issues.iter().any(|issue| matches!(issue, Issue::Project { index: 1, advance: true, .. }))
+    }
+
     /// Whether the projections swap slots between iterations to share their split tiles with the updates.
     pub(crate) fn split(&self) -> bool {
         self.split
     }
 
     /// Checks the roles against the bound tiles before the dependency proof. The staging barrier is shared
-    /// with the loop, so it must be idle when the leader initializes it. A read keeps exactly two slabs live
-    /// in registers. Each pair can be reduced in either order before the next read overwrites those registers.
-    pub(crate) fn order_roles(&mut self, order: &CollectiveOrder) -> Result<(), &'static str> {
+    /// with the loop, so it must be idle when the leader initializes it. A read keeps two pairs of slabs live
+    /// in registers. Both pairs must be reduced before the next read overwrites those registers.
+    pub(crate) fn order_roles(&mut self, order: &SplitProductOrder) -> Result<(), &'static str> {
         let steps = order.steps();
         if steps.len() != self.steps.len() {
-            return Err("a collective order must cover setup, all four roles, the drain and both stores");
+            return Err("a split-product order must cover setup, all four roles, the drain and both stores");
         }
 
         let setup = &steps[..self.setup().len() - 1];
-        let matrices = setup.iter().position(|&step| step == CollectiveStep::StageMatrices);
-        let initialize = setup.iter().position(|&step| step == CollectiveStep::InitializeBarriers);
+        let matrices = setup.iter().position(|&step| step == SplitProductStep::StageMatrices);
+        let initialize = setup.iter().position(|&step| step == SplitProductStep::InitializeBarriers);
         if let (Some(matrices), Some(initialize)) = (matrices, initialize)
             && matrices > initialize
         {
@@ -978,23 +1075,23 @@ impl<Matrix> Collective<Matrix> {
         for (i, (&expected, &action)) in self.steps.iter().zip(steps).enumerate() {
             match (expected, action) {
                 (
-                    CollectiveStep::StageMatrices
-                    | CollectiveStep::PackInvariants
-                    | CollectiveStep::InitializeBarriers
-                    | CollectiveStep::ClearSums,
+                    SplitProductStep::StageMatrices
+                    | SplitProductStep::PackInvariants
+                    | SplitProductStep::InitializeBarriers
+                    | SplitProductStep::ClearSums,
                     _,
                 ) => {
                     if !setup.contains(&expected) {
-                        return Err("each required collective setup step must occur exactly once before the join");
+                        return Err("each required split-product setup step must occur exactly once before the join");
                     }
                 }
                 (
-                    CollectiveStep::Copy { complete: Completion::Load(..), .. },
-                    CollectiveStep::Copy { complete: complete @ Completion::Load(..), .. },
+                    SplitProductStep::Copy { complete: Completion::Load(..), .. },
+                    SplitProductStep::Copy { complete: complete @ Completion::Load(..), .. },
                 )
                 | (
-                    CollectiveStep::Copy { complete: Completion::Staged(_), .. },
-                    CollectiveStep::Copy { complete: complete @ Completion::Staged(_), .. },
+                    SplitProductStep::Copy { complete: Completion::Staged(_), .. },
+                    SplitProductStep::Copy { complete: complete @ Completion::Staged(_), .. },
                 ) => {
                     if !self.steps.contains(&action) {
                         return Err("each copy must wait for the reader of its destination slot");
@@ -1002,27 +1099,27 @@ impl<Matrix> Collective<Matrix> {
                     copies.push(complete);
                     continue;
                 }
-                (CollectiveStep::StageRows, CollectiveStep::Acquire(_))
+                (SplitProductStep::StageRows, SplitProductStep::Acquire(_))
                     if self.packed.is_none() && self.steps[i + 1] == action && steps[i + 1] == expected =>
                 {
                     // Dense projections use no row inputs. Acquiring the first result can precede staging those
                     // inputs, provided that all eight warps still join before publishing any transformed rows.
                 }
-                (CollectiveStep::Acquire(_), CollectiveStep::StageRows)
+                (SplitProductStep::Acquire(_), SplitProductStep::StageRows)
                     if self.packed.is_none() && self.steps[i - 1] == action && steps[i - 1] == expected => {}
-                (CollectiveStep::Reduce(_), CollectiveStep::Reduce(_)) if expected != action => {
-                    let other = if matches!(self.steps[i - 1], CollectiveStep::Reduce(_)) { i - 1 } else { i + 1 };
+                (SplitProductStep::Reduce(_), SplitProductStep::Reduce(_)) if expected != action => {
+                    let other = if matches!(self.steps[i - 1], SplitProductStep::Reduce(_)) { i - 1 } else { i + 1 };
                     if steps[other] != expected || self.steps[other] != action {
                         return Err("each read must supply both slab pairs exactly once");
                     }
                 }
-                (CollectiveStep::StoreSum(_), CollectiveStep::StoreSum(_)) if expected != action => {
+                (SplitProductStep::StoreSum(_), SplitProductStep::StoreSum(_)) if expected != action => {
                     if !steps.contains(&expected) {
-                        return Err("a collective must store each running sum exactly once");
+                        return Err("a split-product order must store each running sum exactly once");
                     }
                 }
                 _ if expected != action => {
-                    return Err("the collective steps do not match the required role boundaries and handoffs");
+                    return Err("the split-product steps do not match the required role boundaries and handoffs");
                 }
                 _ => {}
             }
@@ -1238,7 +1335,7 @@ pub(crate) fn panel_width(channels: usize, data_type: DataType) -> usize {
 /// Orders the transfers of one iteration and the waits after the final iteration. The copy warps stage the
 /// changing inputs of both projections before the updates. With two panels they also stage the invariant inputs,
 /// because only one panel fits at a time. A projection with no dense panels uses the row warps instead.
-fn transfers(panels: [usize; 2], split: bool, separate: bool, early: bool, mut issue: impl FnMut(CollectiveStep)) {
+fn transfers(panels: [usize; 2], split: bool, separate: bool, early: bool, mut issue: impl FnMut(SplitProductStep)) {
     if panels == [0, 0] {
         return;
     }
@@ -1249,7 +1346,7 @@ fn transfers(panels: [usize; 2], split: bool, separate: bool, early: bool, mut i
         for index in 0..2 {
             let previous = [Completion::Partial(index), Completion::Updated(index)];
             for (panel, signal) in previous.into_iter().enumerate() {
-                issue(CollectiveStep::Copy {
+                issue(SplitProductStep::Copy {
                     complete: Completion::Load(panel, index),
                     wait: CopyWait::Previous(signal),
                 });
@@ -1257,14 +1354,14 @@ fn transfers(panels: [usize; 2], split: bool, separate: bool, early: bool, mut i
         }
 
         for index in 0..2 {
-            issue(CollectiveStep::Copy {
+            issue(SplitProductStep::Copy {
                 complete: Completion::Staged(1 - index),
                 wait: CopyWait::Current(Completion::Projected(index)),
             });
         }
 
-        issue(CollectiveStep::Drain(Completion::Partial(0)));
-        issue(CollectiveStep::Drain(Completion::Partial(1)));
+        issue(SplitProductStep::Drain(Completion::Partial(0)));
+        issue(SplitProductStep::Drain(Completion::Partial(1)));
     } else {
         for panel in 0..2 {
             for (index, &count) in panels.iter().enumerate() {
@@ -1278,7 +1375,7 @@ fn transfers(panels: [usize; 2], split: bool, separate: bool, early: bool, mut i
                     CopyWait::Current(Completion::Partial(index))
                 };
 
-                issue(CollectiveStep::Copy { complete: Completion::Load(panel, index), wait });
+                issue(SplitProductStep::Copy { complete: Completion::Load(panel, index), wait });
             }
         }
 
@@ -1289,25 +1386,31 @@ fn transfers(panels: [usize; 2], split: bool, separate: bool, early: bool, mut i
                 CopyWait::Current(Completion::Projected(slot))
             };
 
-            issue(CollectiveStep::Copy { complete: Completion::Staged(slot), wait });
+            issue(SplitProductStep::Copy { complete: Completion::Staged(slot), wait });
         }
 
         // A separate update slot lets the copy warp defer acquisition of the first projection until the next
         // iteration. Without an early reader that leaves its final notification outstanding. The second commit
         // covers both products but cannot establish delivery of the first notification.
         if separate && !early && panels[0] != 0 {
-            issue(CollectiveStep::Drain(Completion::Projected(0)));
+            issue(SplitProductStep::Drain(Completion::Projected(0)));
         }
     }
 
-    issue(CollectiveStep::Drain(Completion::Updated(0)));
-    issue(CollectiveStep::Drain(Completion::Updated(1)));
+    issue(SplitProductStep::Drain(Completion::Updated(0)));
+    issue(SplitProductStep::Drain(Completion::Updated(1)));
 }
 
 /// Builds one iteration of the elected issuer. A zero panel count denotes a projection whose data and scales
 /// the row warps supply. Other projections consume one or two panels from the copy warp. With two panels the
 /// first commit releases the shared slot before the second transfer reuses it.
-pub(crate) fn issues(channels: usize, panels: [usize; 2], early: bool) -> Vec<Issue> {
+pub(crate) fn issues(
+    channels: usize,
+    panels: [usize; 2],
+    early: bool,
+    wide: bool,
+    order: Option<&SplitProductOrder>,
+) -> Vec<Issue> {
     let mut issues = Vec::with_capacity(16);
     let mixed = panels[0] == 0 && panels[1] != 0;
 
@@ -1333,12 +1436,28 @@ pub(crate) fn issues(channels: usize, panels: [usize; 2], early: bool) -> Vec<Is
         issues.push(Issue::Wait(CopyWait::Current(Completion::Ready)));
         issues.push(Issue::Encoded { project: false, copied: Completion::Staged(1) });
     } else {
-        // Finish the first projection before the second. The row warps can start on the first result alone, or wait for
-        // the second commit to acquire both results.
-        let advance = early && channels == 256 && !mixed;
+        // With 128 channels each update releases a whole input slot. If the copy warp waits for the second
+        // update before loading either input, starting the next projection after the first update would deadlock.
+        let first_copy = order.and_then(|order| {
+            order.steps().iter().find_map(|step| match step {
+                SplitProductStep::Copy { wait, .. } => Some(*wait),
+                _ => None,
+            })
+        });
+        let waits_for_second = first_copy == Some(CopyWait::Previous(Completion::Updated(1)));
+        let first = early && !mixed && (channels == 256 || channels == 128 && !waits_for_second);
+        let advance = [first, first && channels == 128 && !wide];
+
+        // With 256 rows, the default order lets the second projection reuse the preceding reduction's tensor columns.
+        // Waiting here lets the copy warp refill its input while the reduction is in flight.
+        if wide {
+            issues.push(Issue::Wait(CopyWait::Previous(Completion::Released)));
+        }
+
+        // The row warps can start on the first result alone or wait for the second commit to acquire both.
         for pass in (0..channels.div_ceil(256)).rev() {
             for (index, &panels) in panels.iter().enumerate().skip(usize::from(mixed)) {
-                if pass < panels && !(advance && index == 0) {
+                if pass < panels && !advance[index] {
                     let complete = if pass == 0 { Completion::Projected(index) } else { Completion::Partial(index) };
                     issues.push(Issue::Project { index, panel: panels - pass - 1, advance: false, complete });
                 }
@@ -1348,18 +1467,26 @@ pub(crate) fn issues(channels: usize, panels: [usize; 2], early: bool) -> Vec<Is
         if !early {
             issues.push(Issue::Wait(CopyWait::Current(Completion::Ready)));
         }
-        for slot in 0..2 {
+        for (slot, advance) in advance.into_iter().enumerate() {
             issues.push(Issue::Wait(CopyWait::Current(Completion::Staged(slot))));
             if early {
-                issues.push(Issue::Wait(CopyWait::Current([Completion::Transformed, Completion::Ready][slot])));
+                let second = if wide { Completion::Partial(1) } else { Completion::Ready };
+                issues.push(Issue::Wait(CopyWait::Current([Completion::Transformed, second][slot])));
             }
             issues.push(Issue::Update { slot });
-            if advance && slot == 0 {
-                issues.push(Issue::Project { index: 0, panel: 0, advance: true, complete: Completion::Projected(0) });
+            if advance {
+                issues.push(Issue::Project {
+                    index: slot,
+                    panel: 0,
+                    advance: true,
+                    complete: Completion::Projected(slot),
+                });
             }
         }
 
-        if !mixed {
+        if wide {
+            issues.push(Issue::Wait(CopyWait::Current(Completion::Ready)));
+        } else if !mixed {
             issues.push(Issue::Wait(CopyWait::Previous(Completion::Released)));
         }
         issues.push(Issue::Reduce);
@@ -1371,33 +1498,39 @@ pub(crate) fn issues(channels: usize, panels: [usize; 2], early: bool) -> Vec<Is
 
 /// Builds one iteration of each role between the two cluster rendezvous. Only the setup and final stores
 /// run even if the loop is empty. The matrix warp expands `Issue` independently of the other three roles.
-fn timeline(channels: usize, panels: [usize; 2], rows: Option<DataType>, early: bool) -> Vec<CollectiveStep> {
+fn timeline(
+    channels: usize,
+    panels: [usize; 2],
+    rows: Option<DataType>,
+    early: bool,
+    wide: bool,
+) -> Vec<SplitProductStep> {
     let mut steps = Vec::with_capacity(40);
 
     if rows.is_some() {
-        steps.push(CollectiveStep::StageMatrices);
+        steps.push(SplitProductStep::StageMatrices);
     }
 
     if panels[0] == 0 {
-        steps.push(CollectiveStep::PackInvariants);
+        steps.push(SplitProductStep::PackInvariants);
     }
 
-    steps.extend([CollectiveStep::InitializeBarriers, CollectiveStep::ClearSums, CollectiveStep::Join]);
+    steps.extend([SplitProductStep::InitializeBarriers, SplitProductStep::ClearSums, SplitProductStep::Join]);
 
     let split = rows == Some(DataType::BF16) && channels == 256;
     let separate = rows == Some(DataType::F8E4M3FN);
 
     transfers(panels, split, separate, early, |step| steps.push(step));
-    steps.push(CollectiveStep::Issue);
+    steps.push(SplitProductStep::Issue);
 
     if panels[0] == 0 {
-        steps.push(CollectiveStep::PackProjections);
+        steps.push(SplitProductStep::PackProjections);
     }
 
-    steps.push(CollectiveStep::StageRows);
+    steps.push(SplitProductStep::StageRows);
 
     if panels[0] == 0 {
-        steps.push(CollectiveStep::Arrive(if panels[1] == 0 {
+        steps.push(SplitProductStep::Arrive(if panels[1] == 0 {
             Completion::Transformed
         } else {
             Completion::Load(0, 0)
@@ -1406,53 +1539,58 @@ fn timeline(channels: usize, panels: [usize; 2], rows: Option<DataType>, early: 
 
     if early {
         steps.extend([
-            CollectiveStep::Acquire(Completion::Projected(0)),
-            CollectiveStep::PublishRows,
-            CollectiveStep::Arrive(Completion::Transformed),
+            SplitProductStep::Acquire(Completion::Projected(0)),
+            SplitProductStep::PublishRows,
+            SplitProductStep::Arrive(Completion::Transformed),
         ]);
     }
 
     // Both blocks contribute to Ready. For dense updates the local exchange must finish first. With encoded
     // updates the row warps write both destinations, including their separate scale groups.
-    steps.push(CollectiveStep::Acquire(Completion::Projected(1)));
+    steps.push(SplitProductStep::Acquire(Completion::Projected(1)));
 
     if rows.is_none() {
-        steps.push(CollectiveStep::PackUpdates);
+        steps.push(SplitProductStep::PackUpdates);
     }
 
-    steps.push(CollectiveStep::PublishRows);
+    steps.push(SplitProductStep::PublishRows);
+    if wide {
+        // The second update reads the local packed rows. Only the reduction needs the peer's quadrant.
+        // A single-panel projection leaves its partial completion available for the local publication.
+        steps.push(SplitProductStep::Arrive(Completion::Partial(1)));
+    }
 
     if rows.is_some() {
-        steps.push(CollectiveStep::Exchange);
+        steps.push(SplitProductStep::Exchange);
     }
 
-    steps.push(CollectiveStep::Arrive(Completion::Ready));
+    steps.push(SplitProductStep::Arrive(Completion::Ready));
 
     // The changing matrices and both orientations of the block-scaled rows share a single slot. Their last consumer
     // is the streamed reduction.
     if rows.is_none() {
-        steps.push(CollectiveStep::Acquire(Completion::Reduced));
+        steps.push(SplitProductStep::Acquire(Completion::Reduced));
     }
 
     // Release the tensor columns immediately after the last read. The shared slabs become available after the
     // bulk reads finish. The global writes can still be pending until the drain.
     let width = channels.min(256) / 2;
     let slab = REDUCTION_SLAB[1];
-    steps.push(CollectiveStep::Acquire(Completion::Reduced));
+    steps.push(SplitProductStep::Acquire(Completion::Reduced));
     for first in (0..width).step_by(2 * slab) {
-        steps.push(CollectiveStep::Read(first));
+        steps.push(SplitProductStep::Read(first));
         if first + 2 * slab == width {
-            steps.push(CollectiveStep::Release);
+            steps.push(SplitProductStep::Release);
         }
-        steps.extend([CollectiveStep::Reduce(first), CollectiveStep::Reduce(first + slab)]);
+        steps.extend([SplitProductStep::Reduce(first), SplitProductStep::Reduce(first + slab)]);
     }
 
     steps.extend([
-        CollectiveStep::DrainReductions,
-        CollectiveStep::Join,
-        CollectiveStep::StoreSum(0),
-        CollectiveStep::StoreSum(1),
-        CollectiveStep::Retire,
+        SplitProductStep::DrainReductions,
+        SplitProductStep::Join,
+        SplitProductStep::StoreSum(0),
+        SplitProductStep::StoreSum(1),
+        SplitProductStep::Retire,
     ]);
 
     steps
@@ -1467,44 +1605,48 @@ pub(crate) mod tests {
     use super::*;
 
     // The lowering tests damage one part of an otherwise complete schedule to exercise the verifier.
-    pub(crate) fn replace_first_panel<Matrix>(collective: &mut Collective<Matrix>, matrix: Matrix, bytes: usize) {
-        let transfer = &mut collective.projections[0];
+    pub(crate) fn replace_first_panel<Matrix>(
+        protocol: &mut SplitProductProtocol<Matrix>,
+        matrix: Matrix,
+        bytes: usize,
+    ) {
+        let transfer = &mut protocol.projections[0];
         transfer.matrix = matrix;
         transfer.bytes = bytes;
     }
 
-    pub(crate) fn issues_mut<Matrix>(collective: &mut Collective<Matrix>) -> &mut Vec<Issue> {
-        &mut collective.issues
+    pub(crate) fn issues_mut<Matrix>(protocol: &mut SplitProductProtocol<Matrix>) -> &mut Vec<Issue> {
+        &mut protocol.issues
     }
 
-    pub(crate) fn drain_mut<Matrix>(collective: &mut Collective<Matrix>) -> &mut Vec<Completion> {
-        &mut collective.drain
+    pub(crate) fn drain_mut<Matrix>(protocol: &mut SplitProductProtocol<Matrix>) -> &mut Vec<Completion> {
+        &mut protocol.drain
     }
 
     #[test]
-    fn test_collective_order_new() {
+    fn test_split_product_order_new() {
         let definition = projection_definition::<1, 32, 1>(32, 32);
         let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
         let step = work.entry().only_loop().unwrap();
-        CollectiveOrder::new(&step, &[CollectiveStep::Join; 64]).unwrap();
-        for steps in [&[][..], &[CollectiveStep::Join; 65]] {
-            let Err(Error::Instruction { location, source }) = CollectiveOrder::new(&step, steps) else { panic!() };
+        SplitProductOrder::new(&step, &[SplitProductStep::Join; 64]).unwrap();
+        for steps in [&[][..], &[SplitProductStep::Join; 65]] {
+            let Err(Error::Instruction { location, source }) = SplitProductOrder::new(&step, steps) else { panic!() };
             assert_eq!(location.instruction(), step.instruction());
             assert!(matches!(
                 *source,
-                Error::Invalid { message } if message == "a collective order requires between 1 and 64 steps",
+                Error::Invalid { message } if message == "a split-product order requires between 1 and 64 steps",
             ));
         }
 
         let invalid = Completion::Staged(2);
         for action in [
-            CollectiveStep::Copy { complete: invalid, wait: CopyWait::Previous(Completion::Reduced) },
-            CollectiveStep::Copy { complete: Completion::Staged(0), wait: CopyWait::Current(invalid) },
-            CollectiveStep::Drain(invalid),
-            CollectiveStep::Acquire(invalid),
-            CollectiveStep::Arrive(invalid),
+            SplitProductStep::Copy { complete: invalid, wait: CopyWait::Previous(Completion::Reduced) },
+            SplitProductStep::Copy { complete: Completion::Staged(0), wait: CopyWait::Current(invalid) },
+            SplitProductStep::Drain(invalid),
+            SplitProductStep::Acquire(invalid),
+            SplitProductStep::Arrive(invalid),
         ] {
-            let result = CollectiveOrder::new(&step, &[CollectiveStep::Join, action]);
+            let result = SplitProductOrder::new(&step, &[SplitProductStep::Join, action]);
             assert!(matches!(
                 result,
                 Err(Error::Invalid { message }) if message == "completion `Staged(2)` requires indices in `0..2`",

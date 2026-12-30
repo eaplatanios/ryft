@@ -150,7 +150,7 @@ mod tests {
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::scheduling::explicit::Schedule;
     use crate::kernels::gpu::scheduling::work::LoopWork;
-    use crate::kernels::gpu::{Compiler, Error, ExplicitKernel, Options, Target};
+    use crate::kernels::gpu::{Compiler, Error, ExplicitKernel, Launch, Options, Target};
 
     use super::*;
 
@@ -279,8 +279,9 @@ mod tests {
     #[test]
     fn test_schedule_with_unverified_native_code_of_traced_kernel() {
         // Only the second warp squares the input. The whole block then evaluates the native exponentials.
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(64).unwrap();
-        let (definition, choice) = ExplicitKernel::trace(call(64), &target, |kernel, references, _| {
+        let target = Target::new(10, 0).unwrap();
+        let launch = Launch::new(64).unwrap();
+        let (definition, choice) = ExplicitKernel::trace(call(64), launch, |kernel, references, _| {
             let input = references[0].read()?;
             let square = kernel.warps(1..2, || input.mul(&input))?;
             let operation = KernelOperation::Extension(GpuOperation::Native(exponential_block(true)));

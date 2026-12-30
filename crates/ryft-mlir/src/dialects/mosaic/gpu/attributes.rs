@@ -446,6 +446,26 @@ mosaic_gpu_enum_attribute!(
     },
 );
 
+mosaic_gpu_enum_attribute!(
+    enum_name = CumulativeReductionKind,
+    attribute_name = CumulativeReductionKindAttributeRef,
+    context_method = mosaic_gpu_cumulative_reduction_kind_attribute,
+    ffi_kind = MlirMosaicGpuEnumAttribute::RYFT_MLIR_MOSAIC_GPU_ENUM_ATTRIBUTE_CUMULATIVE_REDUCTION_KIND,
+    mnemonic = "cumulative_reduction_kind",
+    description = "cumulative reduction kind",
+    variants = {
+        Add => ("add", 0),
+        Mul => ("mul", 1),
+        SignedMax => ("maxsi", 2),
+        UnsignedMax => ("maxui", 3),
+        MaximumF => ("maximumf", 4),
+        SignedMin => ("minsi", 5),
+        UnsignedMin => ("minui", 6),
+        MinimumF => ("minimumf", 7),
+        LogAddExp => ("logaddexp", 8),
+    },
+);
+
 /// Mosaic GPU tile transform [`Attribute`] for shared-memory memrefs.
 #[derive(Copy, Clone)]
 pub struct TileTransformAttributeRef<'c, 't> {
@@ -1037,6 +1057,15 @@ mod tests {
         AtomicOpTypeAttributeRef,
         Add,
         Min,
+    );
+
+    enum_attribute_tests!(
+        test_cumulative_reduction_kind_attribute,
+        mosaic_gpu_cumulative_reduction_kind_attribute,
+        CumulativeReductionKind,
+        CumulativeReductionKindAttributeRef,
+        Add,
+        LogAddExp,
     );
 
     #[test]

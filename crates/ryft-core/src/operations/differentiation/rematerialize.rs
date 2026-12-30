@@ -624,14 +624,35 @@ where
             // consumers use the same rounded value, and forwarding comes last, as for partial evaluation.
             let placement: Rc<dyn ResidualPlacement<C::Constant, C::Operation>> =
                 Rc::new(RoundedResidualPlacement::new(self.policy.clone(), ExcessPrecisionRounding));
-            let (partition, _) = fused.entry_region_ref().partition_with_configuration(
+            let partition = fused.entry_region_ref().partition_with_configuration(
                 input_known.as_slice(),
                 true,
                 true,
                 true,
                 Some(required_known_outputs.as_slice()),
                 Some(placement),
-            )?;
+            );
+
+            // An operation can support a fused derivative that this partition cannot split. Its rule rejects the body
+            // only when linearizing it directly, so prefer that error, which names the operation's actual limitation.
+            // If the body can be linearized directly, then only this boundary prevents its differentiation.
+            let (partition, _) = match partition {
+                Ok(partition) => partition,
+                Err(error) => {
+                    driver.linearize_program(body, active_input_indices.as_slice(), Some(&[]))?;
+                    return Err(match error {
+                        ProgramError::MalformedProgram(_) => ProgramError::UnsupportedOperation {
+                            message: "`rematerialize` cannot divide the derivative of its body into a primal and a \
+                                      tangent part because an operation computes both together or their effects are \
+                                      ordered (differentiate the body without `rematerialize` instead)"
+                                .to_owned(),
+                        },
+                        error => error,
+                    }
+                    .into());
+                }
+            };
+
             let partition = partition.with_rounded_residuals(&ExcessPrecisionRounding, true)?.forward_residuals()?;
             let residual_operation =
                 fused_operation.with_residual_optimization_barrier(&partition).with_differentiated(true);
@@ -2673,6 +2694,30 @@ mod tests {
     }
 
     #[test]
+    fn test_rematerialize_differentiation_indivisible_body() {
+        // The JVP rule prints the tangent before the body prints its output. Prints keep their order, so the output
+        // cannot be computed ahead of the tangent.
+        let sine = composite(|x: TestTracer| x.sin()).with_jvp(|x, tangent| {
+            let tangent = tangent.print("tangent")?;
+            Ok((x.sin()?, x.cos()? * tangent))
+        });
+        let function = rematerialize(move |x: TestTracer| sine.call(x)?.print("output"));
+        assert_eq!(
+            differentiate_at(Array::scalar(0.5f64).unwrap())
+                .linearize(|x| function.call(x))
+                .map(|_| ())
+                .unwrap_err(),
+            ProgramError::UnsupportedOperation {
+                message: "`rematerialize` cannot divide the derivative of its body into a primal and a tangent part \
+                          because an operation computes both together or their effects are ordered (differentiate \
+                          the body without `rematerialize` instead)"
+                    .to_owned(),
+            }
+            .into(),
+        );
+    }
+
+    #[test]
     fn test_rematerialize_differentiation_call_body() {
         // A call with derivatives derived from its primal keeps the same values and derivatives inside a checkpoint.
         let sine = composite(|x: TestTracer| x.sin()).with_jvp_from_primal();
@@ -3783,8 +3828,8 @@ mod tests {
 
     #[test]
     fn test_rematerialize_differentiation_unbounded_while_body() {
-        // The body `while (x < 16) { x = x * x }` has no reverse mode derivative, but evaluating it and differentiating
-        // it in forward mode derive nothing that only reverse mode needs. At `x = 2`, the loop computes `x⁴` locally.
+        // At `x = 2`, the loop computes `x⁴` in two steps. Only reverse mode needs to transpose the update
+        // `dx = x * dx + dx * x`, which scales the tangent at each step.
         let scalar_type = ArrayType::scalar(DataType::F64);
         let condition = {
             let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
@@ -3827,10 +3872,8 @@ mod tests {
             program.linearize().unwrap().pullback(),
             Err(DifferentiationError::Program(ProgramError::UnsupportedOperation { message })) if message
                 == format!(
-                    "`{WHILE_OPERATION_NAME}` does not support transposition (reverse mode differentiation through \
-                     staged linear `{WHILE_OPERATION_NAME}` loops is not supported; eager differentiation executes \
-                     concrete duals, and the forward mode rule of loops built with `with_iteration_bound` stages a \
-                     transposable masked scan)",
+                    "`{WHILE_OPERATION_NAME}` transposition requires additive linear state, but state 1 changes its \
+                     cotangent",
                 ),
         ));
     }

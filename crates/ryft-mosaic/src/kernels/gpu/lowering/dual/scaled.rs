@@ -1,12 +1,12 @@
-//! Block-scaled products of the collective schedule.
+//! Block-scaled products of the split-product schedule.
 //!
 //! A block-scaled matrix consists of elements and one scale per block of consecutive elements in a row. The native
 //! instruction reads the elements from shared memory and the scales from tensor memory. This module plans where both
-//! parts go and emits the packing and the products. It serves collectives in which all five products are block-scaled
-//! and collectives in which only one projection is.
+//! parts go and emits the packing and the products. It serves split-product schedules in which all five products are
+//! block-scaled and split-product schedules in which only one projection is.
 //!
 //! During planning, [`ScaledSources::new`] matches the sources and assigns shared memory offsets. During emission,
-//! the [`collective`](crate::kernels::gpu::lowering::dual::collective) module calls three functions.
+//! the [`split_products`](crate::kernels::gpu::lowering::dual::split_products) module calls three functions.
 //!
 //!   - [`Lowering::pack_invariant_inputs`] packs the invariant inputs once before the loop.
 //!   - [`Lowering::pack_changing_inputs`] packs the changing inputs in every iteration.
@@ -51,10 +51,10 @@ use crate::kernels::gpu::lowering::tiles::transpose_input;
 use crate::kernels::gpu::lowering::tmem::scale_width;
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, Reference, append};
 use crate::kernels::gpu::scheduling::placement::{
-    CollectivePlacement, PROJECTION_COLUMNS, REDUCTION_COLUMN, SUM_COLUMNS, TENSOR_COLUMNS,
+    PROJECTION_COLUMNS, REDUCTION_COLUMN, SUM_COLUMNS, SplitProductPlacement, TENSOR_COLUMNS,
 };
 
-/// Sources and shared memory layout of the block-scaled products of one collective.
+/// Sources and shared memory layout of the block-scaled products of one split-product schedule.
 ///
 /// An instance describes the invariant parameter reads, the changing tile loads and where each block packs them. Both
 /// blocks use the same offsets. All offsets are in bytes and relative to a base that the caller passes to the packing
@@ -97,11 +97,11 @@ impl ScaledSources {
     ///
     /// # Errors
     ///
-    /// Returns the instruction and the first unmet requirement when the collective cannot pack an input. The caller
-    /// uses the instruction's original location to explain the decline.
+    /// Returns the instruction and the first unmet requirement when the split-product schedule cannot pack an input.
+    /// The caller uses the instruction's original location to explain the decline.
     pub(super) fn new<Extension: KernelExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
-        work: &ProductLoop,
+        work: &ProductLoop<'_>,
         copies: &Pipeline,
         setup: &mut [bool],
     ) -> Result<Self, (InstructionId, &'static str)> {
@@ -256,7 +256,7 @@ impl ScaledSources {
     /// Returns the byte offset of the tiles with one value per row, which follow the reduction buffers. This applies
     /// only if all products are block-scaled.
     pub(super) fn rows(&self) -> usize {
-        self.bytes + Reduction::COLLECTIVE_SHARED_BYTES
+        self.bytes + Reduction::SPLIT_PRODUCT_SHARED_BYTES
     }
 
     /// Returns the packed inputs in matrix issue order. The verifier uses the same tiles to check shared memory
@@ -377,7 +377,7 @@ impl<'c, 't> Lowering<'c, 't> {
         scaled: &ScaledSources,
         shared: KernelValue<'c, 't>,
         tensor: KernelValue<'c, 't>,
-        placement: &CollectivePlacement,
+        placement: &SplitProductPlacement,
         signal: KernelValue<'c, 't>,
         phase: KernelValue<'c, 't>,
         project: bool,
@@ -394,7 +394,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let source = self.add_offset(block, shared, tile.scales())?;
                 let destination = self.add_offset(block, tensor, placement.column(column))?;
                 column += scale_width(128, tile.blocks());
-                self.copy_collective_scales(block, source, destination, tile)?;
+                self.copy_split_product_scales(block, source, destination, tile)?;
                 Ok::<_, Error>(destination)
             };
             let scales = [copy(product.left)?, copy(product.right)?];
@@ -409,7 +409,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         // Only the issuing thread waits for the scales, so the commit signals only the first block. The barrier of the
         // peer must not advance to a phase that no thread will acquire.
-        self.commit_collective_product(block, signal, ScaledSources::SCALE_MASK)?;
+        self.commit_split_product(block, signal, ScaledSources::SCALE_MASK)?;
         self.await_transfer(block, signal, phase)?;
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
 
@@ -423,7 +423,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 REDUCTION_COLUMN
             };
             let destination = self.add_offset(block, tensor, placement.column(column))?;
-            self.issue_scaled_collective_product(
+            self.issue_scaled_split_product(
                 block,
                 inputs,
                 scales,
@@ -453,7 +453,7 @@ impl<'c, 't> Lowering<'c, 't> {
         [data, scales]: [&Reference<'c, 't>; 2],
     ) -> Result<(), Error> {
         let width = self.index(block, tile.rows() / 2)?;
-        let first = append(block, arith::muli(self.cluster_rank.unwrap(), width, self.location)?)?;
+        let first = append(block, arith::muli(self.pair_rank.unwrap(), width, self.location)?)?;
         let destinations =
             [self.add_offset(block, shared, tile.data())?, self.add_offset(block, shared, tile.scales())?];
         let offset = |block: &mut DetachedBlock<'c, 't>, source: &Reference<'c, 't>, stride| {
@@ -469,7 +469,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let data = offset(block, data, tile.bytes())?;
         let scales = offset(block, scales, tile.blocks())?;
-        self.pack_collective_input(
+        self.pack_split_input(
             block,
             [&data, &scales],
             destinations,
@@ -495,13 +495,13 @@ pub(super) mod tests {
     use ryft_mlir::{Attribute, Context, Operation};
 
     use crate::kernels::gpu::authoring::tmem_scaled_matmul;
-    use crate::kernels::gpu::lowering::dual::tests::target;
+    use crate::kernels::gpu::lowering::dual::tests::{cluster_options, target};
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant};
     use crate::kernels::gpu::quantization::mxfp8_quantize;
-    use crate::kernels::gpu::scheduling::LoopSchedule;
-    use crate::kernels::gpu::scheduling::collectives::COLLECTIVE_THREADS;
-    use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Compiler, GpuOperation, Mma, Options};
+    use crate::kernels::gpu::scheduling::split_products::SPLIT_PRODUCT_THREADS;
+    use crate::kernels::gpu::scheduling::{LoopSchedule, ProductSchedule};
+    use crate::kernels::gpu::tests::{is_named, named_operations, operations};
+    use crate::kernels::gpu::{Compiler, GpuOperation};
 
     /// Builds two scaled projections, two scaled updates and a scaled reduction.
     pub(crate) fn scaled_definition<const MISMATCH: usize>() -> KernelDefinition<GpuOperation> {
@@ -581,8 +581,9 @@ pub(super) mod tests {
 
     #[test]
     fn test_scaled_sources_new() {
-        let target = target(COLLECTIVE_THREADS);
-        let options = Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Collective);
+        let target = target();
+        let options = cluster_options(SPLIT_PRODUCT_THREADS)
+            .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
 
         // A reshape gives the required shape but leaves the contracted elements in the wrong order.
@@ -594,7 +595,7 @@ pub(super) mod tests {
             .instructions_in_closure()
             .find(|(_, op)| matches!(op.operation(), KernelOperation::Extension(GpuOperation::BlockScaledMatmul)))
             .unwrap();
-        let reason = "cannot apply `Collective` (requires a transposed `MXFP8` right-hand side input)";
+        let reason = "cannot apply `Products(SplitProducts)` (requires a transposed `MXFP8` right-hand side input)";
         assert!(matches!(
             Compiler.admit(&kernel, &target, &options, &schedule),
             Err(KernelCompilationError::Unsupported { location: Some(location), requested, .. })
@@ -604,8 +605,8 @@ pub(super) mod tests {
 
     #[test]
     fn test_lowering_issue_encoded_products() {
-        let target = target(COLLECTIVE_THREADS);
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = target();
+        let options = cluster_options(SPLIT_PRODUCT_THREADS);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let context = Context::new();
         for swap in [false, true] {
@@ -621,25 +622,33 @@ pub(super) mod tests {
             }
 
             let report = Compiler.report(&kernel, &target, &options, &schedule);
-            report.require_applied("collective_protocol").unwrap();
+            report.require_applied("split_product_protocol").unwrap();
             assert_eq!(report.effective_schedule().producer_warps(), None);
             let module = module.unwrap();
             let [launch] = named_operations(&module, "gpu.launch");
             assert_eq!(integer_constant(launch.operand_value(1).unwrap()), 4);
 
             // Each pair of commits publishes scales to the leader, then a group of products to both blocks. The
-            // reduction and row warps acquire the final commit, which covers both updates and the reduction.
+            // reduction and row warps acquire the final commit, which covers both updates and the reduction. Their
+            // waits have cluster scope, because the leader commits for both blocks. The issuer waits for its own
+            // scales.
             let commits = named_operations::<4>(&module, "nvvm.tcgen05.commit");
-            let waits = named_operations::<5>(&module, "nvvm.mbarrier.try_wait.parity");
             assert_eq!(commits.map(|commit| integer_constant(commit.operand_value(1).unwrap())), [1, 3, 1, 3]);
-            for (wait, source) in waits.into_iter().zip([0, 2, 1, 3, 3]) {
-                assert_eq!(wait.operand_value(0).unwrap(), commits[source].operand_value(0).unwrap());
-            }
-
+            let commits = commits.map(|commit| commit.operand_value(0).unwrap());
             let operations = operations(&module);
+            let sources = |name| {
+                let waits = operations.iter().filter(|operation| is_named(operation, name));
+                waits
+                    .filter_map(|wait| commits.iter().position(|commit| *commit == wait.operand_value(0).unwrap()))
+                    .collect::<Vec<_>>()
+            };
 
-            // Both blocks must observe all initialized barriers before any loop, then finish their stores before
-            // retirement. Only the three active roles have loops when the row warps pack every changing input.
+            assert_eq!(sources("nvvm.mbarrier.try_wait.parity"), [0, 2]);
+            assert_eq!(sources("llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta"), [1, 3, 3]);
+
+            // Both blocks must run before they allocate together. They must observe all initialized barriers before any
+            // loop, then finish their stores before retirement. Only the three active roles have loops when the row
+            // warps pack every changing input.
             let mut joins = 0;
             let mut initialized = Vec::new();
             let mut retired = Vec::new();
@@ -647,15 +656,15 @@ pub(super) mod tests {
                 match operation.name().as_str().unwrap() {
                     "nvvm.cluster.wait" => joins += 1,
                     "nvvm.mbarrier.init" => {
-                        assert_eq!(joins, 1);
+                        assert_eq!(joins, 2);
                         initialized.push(operation.operand_value(0).unwrap());
                     }
-                    "scf.for" | "nvvm.cp.async.bulk.wait_group" => assert_eq!(joins, 2),
+                    "scf.for" | "nvvm.cp.async.bulk.wait_group" => assert_eq!(joins, 3),
                     "nvvm.mbarrier.inval" => {
-                        assert_eq!(joins, 3);
+                        assert_eq!(joins, 4);
                         retired.push(operation.operand_value(0).unwrap());
                     }
-                    "nvvm.tcgen05.dealloc" => assert_eq!(joins, 4),
+                    "nvvm.tcgen05.dealloc" => assert_eq!(joins, 5),
                     _ => {}
                 }
             }

@@ -1,4 +1,4 @@
-//! Schedules the copy warp, matrix warp and four computation warps of a single-block product pipeline.
+//! Schedules the copy warp, matrix warp and computation warps of a single-block product pipeline.
 //!
 //! In each iteration the copy warp stages the inputs of one or two projections and an update. The computation warps
 //! transform the projections into the input of the update. The matrix warp can overlap each update with the next
@@ -25,7 +25,7 @@ use crate::kernels::gpu::scheduling::placement::{SharedOffset, TENSOR_COLUMNS};
 use crate::kernels::gpu::scheduling::work::{LoopWork, WorkProduct};
 use crate::kernels::gpu::synchronization::{ProductAction as Action, ProductBarrier};
 
-/// Records the matrix instructions for [`Schedule::pipeline`](super::Schedule::pipeline). Visit the entry loops in
+/// Records matrix instructions for [`Schedule::single_block`](super::Schedule::single_block). Visit the entry loops in
 /// their original order. Within each loop, issue the projections together and the update either before or after them.
 /// An update issued first consumes the rows of the preceding iteration and requires two copy slots.
 ///
@@ -35,13 +35,13 @@ use crate::kernels::gpu::synchronization::{ProductAction as Action, ProductBarri
 /// A chain can change its issue order at each loop boundary. The running sum stays in the same tensor memory columns,
 /// and the next loop reuses the same copy ring once the previous loop drains. For that reason [`Self::partition`] and
 /// [`Self::copy_ring_at`] apply to the whole chain.
-pub struct Pipeline<'o> {
+pub struct SingleBlockProducts<'o> {
     /// Index of the kernel being scheduled. Products of any other kernel are rejected.
     work: &'o LoopWork,
 
     /// Roles recorded so far, keyed by the instruction of their entry loop. Only the last loop can receive another
     /// product, because the running sum visits the loops in source order.
-    orders: BTreeMap<InstructionId, PipelineOrder>,
+    orders: BTreeMap<InstructionId, SingleBlockOrder>,
 
     /// Exact number of blocks that divide the columns of the running sum, or [`None`] to let the compiler use the
     /// fewest that fit. The count is a power of two and is copied to the order of every loop.
@@ -52,13 +52,13 @@ pub struct Pipeline<'o> {
     copy_ring: Option<usize>,
 }
 
-impl Pipeline<'_> {
+impl SingleBlockProducts<'_> {
     /// Records all products once. Keep the enclosing loop with each order because two loops can share a body.
     pub(super) fn build(
         work: &LoopWork,
-        build: impl FnOnce(&mut Pipeline<'_>) -> Result<(), Error>,
-    ) -> Result<BTreeMap<InstructionId, PipelineOrder>, Error> {
-        let mut pipeline = Pipeline { work, orders: BTreeMap::new(), partitions: None, copy_ring: None };
+        build: impl FnOnce(&mut SingleBlockProducts<'_>) -> Result<(), Error>,
+    ) -> Result<BTreeMap<InstructionId, SingleBlockOrder>, Error> {
+        let mut pipeline = SingleBlockProducts { work, orders: BTreeMap::new(), partitions: None, copy_ring: None };
 
         build(&mut pipeline)?;
 
@@ -168,7 +168,7 @@ impl Pipeline<'_> {
 
     /// Checks the path before comparing instruction positions. A shared body can repeat a product in
     /// another loop, but the running sum must still visit the loops in the source order.
-    fn order(&mut self, product: &WorkProduct<'_>) -> Result<&mut PipelineOrder, Error> {
+    fn order(&mut self, product: &WorkProduct<'_>) -> Result<&mut SingleBlockOrder, Error> {
         let id = product.instruction();
 
         let invalid = |message: &str| product.work().invalid(Some(id), message.into());
@@ -194,7 +194,7 @@ impl Pipeline<'_> {
 
 /// The requested roles of the original products and any placement shared by the chain.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct PipelineOrder {
+pub(crate) struct SingleBlockOrder {
     /// Projections in issue order, which can differ from their order in the kernel. A loop with a single projection
     /// fills only the first entry, and a loop that only updates the sum fills neither.
     projections: [Option<InstructionId>; 2],
@@ -215,7 +215,7 @@ pub(crate) struct PipelineOrder {
     copy_ring: Option<usize>,
 }
 
-impl PipelineOrder {
+impl SingleBlockOrder {
     /// Returns the required byte offset of the copy ring, if the schedule provided one.
     pub(crate) fn copy_ring(self) -> Option<usize> {
         self.copy_ring
@@ -237,12 +237,20 @@ impl PipelineOrder {
 ///
 ///   | Columns                                          | Contents                                              |
 ///   | ------------------------------------------------ | ----------------------------------------------------- |
-///   | `0..channels()`                                  | Running sum, if the loop has an update                |
+///   | `0..sum_columns()`                               | Running sums, if the loop has an update               |
 ///   | `intermediate(0)..intermediate(1)`               | Projections and update input of the even iterations   |
 ///   | `intermediate(1)..invariant()`                   | Projections and update input of the odd iterations    |
 ///   | `invariant()..invariant() + invariant_columns()` | Packed input of the first projection, or block scales |
+///
+/// With two groups of 128 rows the first slot always belongs to the first group and the second to the second
+/// group. With double buffering, each group alternates between the two halves of its slot. The sums
+/// occupy two consecutive intervals in the same order. The invariant inputs follow the same order in
+/// shared memory when the sums and slots fill all tensor memory columns.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PipelineLayout {
+pub(crate) struct SingleBlockLayout {
+    /// Number of rows whose sums and invariant inputs live simultaneously in this block.
+    rows: usize,
+
     /// Number of blocks that own disjoint columns of the logical sum.
     groups: usize,
 
@@ -262,7 +270,7 @@ pub(crate) struct PipelineLayout {
     split: bool,
 }
 
-impl PipelineLayout {
+impl SingleBlockLayout {
     /// Places the sum and both slots, leaving the remaining columns for the first invariant input or the scales. A
     /// projection needs `width` columns for its `F32` output. Without projections, a slot only holds the packed input
     /// of the update, with two elements per column. Each issue can update at most 256 columns.
@@ -280,6 +288,7 @@ impl PipelineLayout {
         let stride = if projections == 0 { width / 2 } else { projections * width };
         let shared = if projections == 2 && scales.is_none() { contraction } else { 0 };
         let mut layout = Self {
+            rows: 128,
             groups: 1,
             channels,
             stride,
@@ -296,6 +305,38 @@ impl PipelineLayout {
         }
 
         Some(layout)
+    }
+
+    /// Gives each of two groups of 128 rows its own sum, invariant input and intermediate slot.
+    pub(crate) fn with_paired_rows(mut self) -> Option<Self> {
+        self.rows = 256;
+        self.input *= 2;
+        // Two 128-column projections and two 128-column sums occupy the entire allocation. Place both
+        // groups of the invariant input in shared memory in that case, keeping the same sum and slot offsets.
+        self.split = self.invariant() == TENSOR_COLUMNS;
+        (self.columns() <= TENSOR_COLUMNS).then_some(self)
+    }
+
+    /// Gives each group space for two projections by moving the invariant input to shared memory.
+    /// Both groups must move together because they share the descriptor of the first row.
+    pub(crate) fn with_double_buffered_rows(mut self) -> Option<Self> {
+        if self.rows != 256 {
+            return None;
+        }
+
+        self.stride *= 2;
+        self.split = true;
+        (self.invariant() == TENSOR_COLUMNS).then_some(self)
+    }
+
+    /// Returns the number of computation threads, one per row.
+    pub(crate) fn rows(self) -> usize {
+        self.rows
+    }
+
+    /// Returns the number of tensor memory columns that hold all the running sums.
+    pub(crate) fn sum_columns(self) -> usize {
+        self.channels * (self.rows / 128)
     }
 
     /// Returns the number of independent blocks that compute the sum.
@@ -316,12 +357,12 @@ impl PipelineLayout {
     /// Returns the first column of the selected intermediate slot.
     pub(crate) fn intermediate(self, slot: usize) -> usize {
         debug_assert!(slot < 2);
-        self.channels + slot * self.stride
+        self.sum_columns() + slot * self.stride
     }
 
     /// Returns the first column reserved for the invariant input or block scales.
     pub(crate) fn invariant(self) -> usize {
-        self.channels + 2 * self.stride
+        self.sum_columns() + 2 * self.stride
     }
 
     /// Returns the number of columns that start at [`Self::invariant`], before rounding the allocation.
@@ -334,13 +375,13 @@ impl PipelineLayout {
     /// Returns the elements per row of the first invariant matrix that follow its tensor memory prefix. For
     /// example, a `BF16` contraction of 512 with 128 columns left for the prefix has a suffix of 256 elements.
     pub(crate) fn shared_suffix(self) -> usize {
-        2 * (self.input - self.invariant_columns())
+        2 * (self.input - self.invariant_columns()) / (self.rows / 128)
     }
 
     /// Returns the shared elements of the second invariant input followed by the suffix of the first. The
     /// block-scaled packer places its own inputs, so both sizes are zero for block-scaled projections.
     pub(crate) fn shared_elements(self) -> [usize; 2] {
-        [128 * self.shared, 128 * self.shared_suffix()]
+        [128 * self.shared, self.rows * self.shared_suffix()]
     }
 
     /// Returns the enclosing tensor memory allocation in columns, rounded up to a power of two.
@@ -351,7 +392,8 @@ impl PipelineLayout {
     /// Returns whether each half of this block's sum would still contain complete swizzle groups. This holds
     /// whether the transfer or only the descriptor is narrowed.
     pub(crate) fn can_partition(self, swizzle: Option<usize>) -> bool {
-        swizzle.is_some_and(|columns| self.channels != 0 && self.channels.is_multiple_of(2 * columns))
+        self.rows == 128
+            && swizzle.is_some_and(|columns| self.channels != 0 && self.channels.is_multiple_of(2 * columns))
     }
 
     /// Halves the columns held by this block and doubles the number of blocks computing the sum.
@@ -370,7 +412,7 @@ impl PipelineLayout {
         mut self,
         minimum: usize,
         swizzle: Option<usize>,
-        order: Option<PipelineOrder>,
+        order: Option<SingleBlockOrder>,
     ) -> Option<Self> {
         let exact = order.and_then(|order| order.partitions);
         let required = minimum.max(exact.map_or(1, NonZeroUsize::get));
@@ -400,7 +442,7 @@ enum Groups {
 /// The order of the matrix instructions and the corresponding handoffs to the row warps. Reversing the two
 /// projections changes their issue order without changing the columns that the row warps read.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PipelineStep {
+pub(crate) struct SingleBlockStep {
     /// Groups that the matrix warp issues in each step and their relative order.
     groups: Groups,
 
@@ -409,7 +451,7 @@ pub(crate) struct PipelineStep {
     reverse: bool,
 }
 
-impl PipelineStep {
+impl SingleBlockStep {
     /// Assigns the verified projections and update to one step after staging and partitioning. A two-slot ring
     /// can stall the next projection until an earlier update releases its inputs. Issue the update first by
     /// default when two projections share that ring with a partitioned sum.
@@ -423,13 +465,13 @@ impl PipelineStep {
         stages: usize,
         partitions: usize,
         scaled: bool,
-        requested: Option<PipelineOrder>,
+        requested: Option<SingleBlockOrder>,
     ) -> Result<Self, (InstructionId, &'static str)> {
         let projections = [first, second];
         let update_first = stages == 2 && second.is_some() && partitions > 1 && update.is_some();
 
         let order =
-            requested.unwrap_or(PipelineOrder { projections, update, update_first, ..PipelineOrder::default() });
+            requested.unwrap_or(SingleBlockOrder { projections, update, update_first, ..SingleBlockOrder::default() });
         if order.update != update {
             return Err((order.update.or(update).unwrap(), "the update must be the product added to the running sum"));
         }
@@ -618,10 +660,7 @@ impl RowInputs {
     }
 }
 
-/// Each computation warp publishes the initial contents of its tensor memory rows.
-pub(crate) const INITIALIZE: Action = Action::Initialize { warps: 4 };
-
-/// The same warps release their rows together at the end of every iteration.
+/// The four warps of a computation group release their rows together at the end of every iteration.
 pub(crate) const PUBLISH: Action = Action::Publish { warps: 4 };
 
 /// The copy issuer acquires the slot from its previous reader before publishing its new contents.
@@ -637,13 +676,17 @@ pub(crate) fn barrier_bytes(stages: usize, stride: usize, payload: usize, scales
     start..start + 8 * (ProductBarrier::count(stages) + scales)
 }
 
-/// Returns the arrival count of each barrier in physical order. Each scale copy has a separate completion.
-pub(crate) fn arrivals(stages: usize, scales: usize) -> impl Iterator<Item = usize> {
-    use ProductBarrier::{Initial, Input, Projection, Release, Rows};
+/// Returns the arrival count of each barrier in physical order. All computation warps publish the initial inputs
+/// together. Each group then publishes its own rows. Each scale copy has a separate completion.
+pub(crate) fn arrivals(stages: usize, scales: usize, rows: usize) -> impl Iterator<Item = usize> {
+    use ProductBarrier::{Input, Projection, Release, Rows};
 
-    [Initial, Input, Projection, Rows, Release]
-        .into_iter()
-        .flat_map(move |barrier| std::iter::repeat_n(barrier.arrivals(), barrier.slots(stages)))
+    std::iter::once(rows / 32)
+        .chain(
+            [Input, Projection, Rows, Release]
+                .into_iter()
+                .flat_map(move |barrier| std::iter::repeat_n(barrier.arrivals(), barrier.slots(stages))),
+        )
         .chain(std::iter::repeat_n(1, scales))
 }
 
@@ -673,10 +716,10 @@ mod tests {
         let projection = body.product(0).unwrap();
         let update = body.product(1).unwrap();
 
-        let missing = Schedule::pipeline(&work, |pipeline| pipeline.project(&projection));
+        let missing = Schedule::single_block(&work, |pipeline| pipeline.project(&projection));
         assert_invalid(missing, update.instruction(), "missing product in the pipeline");
 
-        let duplicate = Schedule::pipeline(&work, |pipeline| {
+        let duplicate = Schedule::single_block(&work, |pipeline| {
             pipeline.update(&update)?;
             pipeline.project(&update)
         });
@@ -684,7 +727,7 @@ mod tests {
 
         let definition = projection_definition::<1, 32, 2>(32, 32);
         let other = LoopWork::new(&definition.verify().unwrap()).unwrap();
-        let foreign = Schedule::pipeline(&other, |pipeline| pipeline.project(&projection));
+        let foreign = Schedule::single_block(&other, |pipeline| pipeline.project(&projection));
         assert_invalid(foreign, projection.instruction(), "the instruction belongs to a different kernel");
     }
 
@@ -696,13 +739,13 @@ mod tests {
         let second = work.entry().loop_at(1).unwrap();
         let update = first.product(1).unwrap();
 
-        let missing = Schedule::pipeline(&work, |pipeline| {
+        let missing = Schedule::single_block(&work, |pipeline| {
             pipeline.project(&first.product(0)?)?;
             pipeline.update(&update)
         });
         assert_invalid(missing, second.instruction(), "missing loop in the product pipeline");
 
-        let reversed = Schedule::pipeline(&work, |pipeline| {
+        let reversed = Schedule::single_block(&work, |pipeline| {
             pipeline.project(&second.body().product(0)?)?;
             pipeline.update(&update)
         });
@@ -715,11 +758,11 @@ mod tests {
         let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
         let step = work.entry().only_loop().unwrap();
 
-        let uneven = Schedule::pipeline(&work, |pipeline| pipeline.partition(NonZeroUsize::new(3).unwrap()));
+        let uneven = Schedule::single_block(&work, |pipeline| pipeline.partition(NonZeroUsize::new(3).unwrap()));
         let reason = "the number of blocks per sum must be a power of two";
         assert!(matches!(uneven, Err(Error::Invalid { message }) if message == reason));
 
-        let missing = Schedule::pipeline(&work, |pipeline| {
+        let missing = Schedule::single_block(&work, |pipeline| {
             pipeline.partition(NonZeroUsize::new(2).unwrap())?;
             for product in step.body().products() {
                 pipeline.project(&product)?;
@@ -730,11 +773,21 @@ mod tests {
     }
 
     #[test]
+    fn test_pipeline_layout_with_paired_rows() {
+        let layout = SingleBlockLayout::new(1, 128, 128, DataType::BF16, None, 128, None).unwrap();
+        let paired = layout.with_paired_rows().unwrap();
+        assert_eq!(paired.sum_columns(), 256);
+        assert_eq!([paired.intermediate(0), paired.intermediate(1)], [256, 384]);
+        assert_eq!(paired.invariant_columns(), 0);
+        assert_eq!(paired.shared_elements(), [0, 256 * 128]);
+    }
+
+    #[test]
     fn test_pipeline_layout_with_groups() {
         // The update can shrink to one complete BF16 swizzle group. A further split would make two
         // blocks read different parts of the same group.
         let swizzle = Some(64);
-        let layout = PipelineLayout::new(1, 32, 256, DataType::BF16, None, 512, swizzle).unwrap();
+        let layout = SingleBlockLayout::new(1, 32, 256, DataType::BF16, None, 512, swizzle).unwrap();
         let smallest = layout.with_groups(8, swizzle, None).unwrap();
         assert_eq!((smallest.groups(), smallest.channels()), (8, 64));
         assert!(layout.with_groups(16, swizzle, None).is_none());

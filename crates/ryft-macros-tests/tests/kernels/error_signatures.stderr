@@ -64,7 +64,7 @@ error: kernel `input` and `prefetch` parameters must use `&Array`, and kernel `o
 45 |     #[prefetch(data_type = I32)] offset: &mut Array,
    |                                          ^^^^^^^^^^
 
-error: `ranks` requires `gather` or `sum`
+error: `ranks` requires `peer`, `gather`, or `sum`
   --> tests/kernels/error_signatures.rs:52:30
    |
 52 |     #[input(data_type = F32, ranks = 1)] input: &Array,

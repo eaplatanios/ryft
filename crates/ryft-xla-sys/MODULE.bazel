@@ -15,21 +15,21 @@ bazel_dep(name = "rules_python", version = "2.4.5")
 bazel_dep(name = "xla")
 bazel_dep(name = "zstd", version = "1.6.0")
 
-XLA_COMMIT = "81e0dbf11b269cffad51cfc546dab6f078249227"
+XLA_COMMIT = "4bc010d082a216b3ff04aad7b22fb94312f26b4c"
 
-XLA_SHA256 = "c4c7718897102ca5436bf823fa15746389144d0a5fe9ab5798248b5c27b04456"
+XLA_SHA256 = "9011c96131b2be685a99f56a4c60c59c4fe53e53f3d24afb93367812d2da0939"
 
 # Number of the native build for this `XLA_COMMIT`, read by `build.rs` and the release workflow. The archives ship as
-# `ryft-xla-sys-<XLA_COMMIT>-<XLA_BUILD>`. Published crates verify the checksums of their archives,
-# so a build with different contents needs a new number.
+# `ryft-xla-sys-<XLA_COMMIT>-<XLA_BUILD>`. Published crates verify the checksums of their archives, so a build with
+# different contents needs a new number.
 # buildifier: disable=unused-variable
-XLA_BUILD = "3"
+XLA_BUILD = "1"
 
-JAX_COMMIT = "9564ca1d3df0d312cad4346458b8d41ce5204ff7"
+JAX_COMMIT = "0b6c3c1920bbb531972484e135636c0bf6dd0c19"
 
-JAX_SHA256 = "b19d4509c7c07b7e320ec7fca98e55103498b7665b66d2d6814b555b3f7c0031"
+JAX_SHA256 = "985bdaa4e735ec5ae49961ce96d57c9d54f91b00d9228697cd0ad9ccb45370d7"
 
-TRITON_COMMIT = "5155a9a3901a8243f36b6af3377d8260c6e8405a"
+TRITON_COMMIT = "7b35e54aea340b84b74a02c2cbf010e385bea89e"
 
 archive_override(
     module_name = "xla",
@@ -37,8 +37,9 @@ archive_override(
     patches = [
         "//patches:xla-eigh-rotation-threshold.patch",
         "//patches:xla-embedded-constants-target.patch",
-        "//patches:xla-fp6-nan-predicate.patch",
         "//patches:xla-llvm-sharded-op-defs.patch",
+        "//patches:xla-pjrt-swap-scratch.patch",
+        "//patches:xla-shardy-unreduced-axes.patch",
         "//patches:xla-triton-nvidia-llvm-bit-cast.patch",
         "//patches:xla-xnnpack-integer-min-max.patch",
     ],
@@ -55,9 +56,8 @@ archive_override(
     patch_strip = 1,
     patches = [
         "//patches:jax-mosaic-c-api-visibility.patch",
-        "//patches:jax-mosaic-gpu-mbarrier-serde.patch",
+        "//patches:jax-mosaic-gpu-mbarrier-phase.patch",
         "//patches:jax-mosaic-gpu-runtime-symbols.patch",
-        "//patches:jax-mosaic-xla-target-lowering.patch",
     ],
     sha256 = JAX_SHA256,
     strip_prefix = "jax-{commit}".format(commit = JAX_COMMIT),
@@ -70,22 +70,34 @@ archive_override(
 # Module overrides apply only at the root. Use XLA's pinned patches and the source integrity from each BCR release.
 XLA_PATCH_URL = "https://raw.githubusercontent.com/openxla/xla/{}/third_party/".format(XLA_COMMIT)
 
+# JAX declares this module without a version. Only the root module can override its archive.
+archive_override(
+    module_name = "rules_fortran",
+    integrity = "sha256-ygfBIwCt4Kfl//kuuVzCfkYYr5k4Qbkql4TSOcNMdVc=",
+    remote_patch_strip = 1,
+    remote_patches = {
+        "https://raw.githubusercontent.com/jax-ml/jax/{}/third_party/rules_fortran/toolchains.patch".format(JAX_COMMIT): "sha256-49YbzI4oXq1Y0K32QOMUJHI+ibNo50Tm5wbd8jDBIgs=",
+    },
+    strip_prefix = "rules_fortran-f0cac73ebdcbda7bc01b38b8a4ee33869416c220",
+    urls = ["https://github.com/miinso/rules_fortran/archive/f0cac73ebdcbda7bc01b38b8a4ee33869416c220.tar.gz"],
+)
+
 archive_override(
     module_name = "rules_ml_toolchain",
-    integrity = "sha256-DyPpivV94o/rvCzthoVGLPacEFAnC3V4ryqqE/6Qdks=",
-    strip_prefix = "rules_ml_toolchain-c3a7158891712f5dba4a431b435f29f18df3fc67",
-    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/c3a7158891712f5dba4a431b435f29f18df3fc67.tar.gz"],
+    integrity = "sha512-iSQCObe6cCQsGAVgGGCToq9yfABIZgCIBZSu0oR3JPzQbHzCYJH1E1oQ36qUiGqs2GaRW3UmRtF2SnyuFon/sA==",
+    strip_prefix = "rules_ml_toolchain-685d0cf7b5d3eb068bbc4877e259e8801e9e9dc2",
+    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/685d0cf7b5d3eb068bbc4877e259e8801e9e9dc2.tar.gz"],
 )
 
 archive_override(
     module_name = "grpc",
-    integrity = "sha256-QbaVYUsmZS/56XzlDP1KbHo9Ran+WY0UVEB3Rkmbvyw=",
+    integrity = "sha256-wKvYnZhwy2HjuoP91Kz3qycmFWo5dclGiaZUo+DOmRg=",
     remote_patch_strip = 1,
     remote_patches = {
-        XLA_PATCH_URL + "grpc/grpc.patch": "sha256-d9icuZ5+qp4MeXfaezP3OTgIx8PZAf4T65MBLlM3hlg=",
+        XLA_PATCH_URL + "grpc/grpc.patch": "sha256-WnfzqUdUW+HYLeO01LZGOPfQOC83rvW0gIZTz/EEybg=",
     },
-    strip_prefix = "grpc-1.81.0",
-    urls = ["https://github.com/grpc/grpc/archive/refs/tags/v1.81.0.tar.gz"],
+    strip_prefix = "grpc-1.83.2",
+    urls = ["https://github.com/grpc/grpc/archive/refs/tags/v1.83.2.tar.gz"],
 )
 
 archive_override(

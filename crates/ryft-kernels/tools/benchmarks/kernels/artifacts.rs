@@ -4,7 +4,7 @@ use pretty_assertions::assert_eq;
 
 use ryft::kernels::{KernelDefinition, KernelSchedule};
 use ryft::mlir::{Context, Operation, WalkOrder, WalkResult};
-use ryft::mosaic::kernels::gpu::{Compiler, Mma, Options, Target};
+use ryft::mosaic::kernels::gpu::{Compiler, Launch, Mma, Options, Target};
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 use ryft::xla::{CompilationOptions, CompiledKernel, KernelCompilerBinding, Session};
 use ryft::{MeshAxis, MeshAxisType};
@@ -41,8 +41,8 @@ fn check(
 
 /// Use the same target and compiler options for host inspection and hardware execution.
 fn hopper() -> (Target, Options) {
-    let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
-    (target, Options::default().with_mma(Mma::Wgmma))
+    let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Wgmma);
+    (Target::new(9, 0).unwrap(), options)
 }
 
 #[test]

@@ -8,17 +8,17 @@ use core_alias::{
 };
 use kernels_alias::{
     KernelContextExtension, KernelDefinition, KernelError, KernelInitializationError, KernelRead,
-    KernelReferenceTarget, KernelWrite,
+    KernelReferenceTarget, KernelWrite, TileRead, TileWrite,
 };
 
 use super::views::update_cache;
 
 /// Copies one tile with the declared padding and clipping. The two indices need not select the same tile.
-fn copy_tile<V>(
-    source: &impl KernelRead<V>,
-    destination: &mut impl KernelWrite<V>,
-    write_index: &V,
-    read_index: &V,
+fn copy_tile<V, I>(
+    source: &impl TileRead<V, I>,
+    destination: &mut impl TileWrite<V, I>,
+    write_index: &I,
+    read_index: &I,
 ) -> Result<(), ProgramError> {
     destination.tile_store(std::slice::from_ref(write_index), &source.tile_load(std::slice::from_ref(read_index))?)
 }
@@ -61,7 +61,7 @@ fn update<V>(destination: &mut impl KernelWrite<V>, replacement: &V) -> Result<(
 
 #[test]
 fn test_kernel_reference_helper_tiles() {
-    /// Binds the tile indices to locals because a helper receives arrays, while a literal index stages a dimension.
+    /// Binds the tile indices to locals so they stage as scalar arrays.
     #[kernel(crate = "kernels_alias")]
     fn inline(
         #[input(data_type = I32, rank = 0)] row: &Array,
@@ -78,31 +78,49 @@ fn test_kernel_reference_helper_tiles() {
         dst.store([second_write], src.load([second_read]));
     }
 
-    /// Extracts the two loads and stores from the inline update of the runtime-selected cache row.
+    /// Copies the same tiles with either dimension or scalar array indices.
     #[kernel(crate = "kernels_alias")]
-    fn extracted(
+    fn extracted<const DIMENSIONS: usize>(
         #[input(data_type = I32, rank = 0)] row: &Array,
         #[input(data_type = I32, rank = 1)] values: &Array,
         #[inout(data_type = I32, rank = 2)] cache: &mut Array,
     ) {
         let dst = cache.dynamic_index(0, row.load()).tiles([4]);
         let src = values.tiles([4]).pad(0);
-        copy_tile(&src, &mut dst, 0i32, 0i32);
-        copy_tile(&src, &mut dst, 1i32, 1i32);
+
+        #[specialize]
+        if DIMENSIONS == 1 {
+            #[unroll]
+            for i in 0..2 {
+                let write: Dimension = i;
+                let read: Dimension = i;
+                copy_tile(&src, &mut dst, write, read);
+            }
+        } else {
+            copy_tile(&src, &mut dst, 0i32, 0i32);
+            copy_tile(&src, &mut dst, 1i32, 1i32);
+        }
     }
 
     let scalar = ArrayType::scalar(DataType::I32);
     let vector = ArrayType::new_static(DataType::I32, [6]);
     let matrix = ArrayType::new_static(DataType::I32, [3, 6]);
     let inline = inline::definition(&scalar, &vector, &matrix).unwrap();
-    let helper = extracted::definition(&scalar, &vector, &matrix).unwrap();
-    helper.verify().unwrap();
-    assert_eq!(helper.semantic_key().unwrap(), inline.semantic_key().unwrap());
+    let direct = update_cache::definition(&scalar, &vector, &matrix).unwrap();
+    let arrays = extracted::definition::<0>(&scalar, &vector, &matrix).unwrap();
+    let dimensions = extracted::definition::<1>(&scalar, &vector, &matrix).unwrap();
+    for (helper, expected) in [(&arrays, inline), (&dimensions, direct)] {
+        helper.verify().unwrap();
+        assert_eq!(helper.semantic_key().unwrap(), expected.semantic_key().unwrap());
+    }
+
     let values = Array::vector((10i32..16).collect()).unwrap();
     let cache = Array::matrix(3, 6, (0i32..18).collect()).unwrap();
     for index in [-1i32, 1, 7] {
         let row = Array::scalar(index).unwrap();
-        assert_eq!(extracted(&row, &values, &cache), update_cache(&row, &values, &cache));
+        let expected = update_cache(&row, &values, &cache);
+        assert_eq!(extracted::<0, _>(&row, &values, &cache), expected);
+        assert_eq!(extracted::<1, _>(&row, &values, &cache), expected);
     }
 }
 

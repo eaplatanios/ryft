@@ -7,12 +7,15 @@
 //!
 //! # Supported Layouts
 //!
-//!   | Layout            | Element Types                       | Contracting Axis | Accepted By                     |
-//!   | ----------------- | ----------------------------------- | ---------------- | ------------------------------- |
-//!   | 8-by-8 cells      | `BF16`, `F16`                       | Rows or columns  | Ordinary and pipeline products  |
-//!   | 8-by-16 cells     | `F8E4M3FN` elements of `MXFP8`      | Columns          | Block-scaled pipeline products  |
-//!   | 128-byte swizzle  | `BF16`, `F16`, `F8E4M3FN`, `F8E5M2` | Rows or columns  | Pipeline and two-block products |
-//!   | 64-byte swizzle   | `F8E4M3FN`, `F8E5M2`                | Rows or columns  | Collective products             |
+//!   | Layout           | Element Types                       | Contracting Axis | Accepted By                     |
+//!   | ---------------- | ----------------------------------- | ---------------- | ------------------------------- |
+//!   | 8-by-8 cells     | `BF16`, `F16`                       | Rows or columns  | Ordinary and pipeline products  |
+//!   | 8-by-16 cells    | `F8E4M3FN` elements of `MXFP8`      | Columns          | Block-scaled pipeline products  |
+//!   | 128-byte swizzle | `BF16`, `F16`, `F8E4M3FN`, `F8E5M2` | Rows or columns  | Pipeline and two-block products |
+//!   | 64-byte swizzle  | `F8E4M3FN`, `F8E5M2`                | Rows or columns  | Split products                  |
+//!
+//! WGMMA products use [`TileLayout`] too. They read the matrices that TMA copies write in groups of 128, 64 or 32 bytes
+//! and the atoms that the threads [pack](TileLayout::packed_matrix) themselves.
 //!
 //! The following example shows a matrix of 32 rows and 64 columns in 8-by-8 cells of 16-bit elements. Cells are
 //! numbered in memory order, 128 bytes apart. A cell stores its rows one after another, so each 16-byte row holds eight
@@ -32,8 +35,9 @@
 //! can contract either axis of the matrix by exchanging the two strides. Cells of 8 rows and 16 columns are also 128
 //! bytes long, but consecutive cells cover consecutive columns, so the contraction varies fastest.
 //!
-//! A swizzled matrix comes from a tensor map copy instead. It consists of column groups of 128 or 64 bytes per row.
-//! Each group stores all rows of the matrix before the next group starts.
+//! A swizzled matrix comes from a tensor map copy instead. It consists of column groups of 128, 64 or 32 bytes per row.
+//! Each group stores all rows of the matrix before the next group starts. In an interleaved matrix, the groups
+//! alternate after every eight rows instead.
 //!
 //! # Which Copy a Product Reads
 //!
@@ -50,15 +54,18 @@ use ryft_core::{
 use ryft_kernels::{KernelExtension, KernelOperation};
 
 use crate::kernels::gpu::lowering::MatrixPlan;
+use crate::kernels::gpu::lowering::allocations::tmem_operation;
 use crate::kernels::gpu::lowering::mma::MAX_DESCRIPTOR_STRIDE;
 use crate::kernels::gpu::lowering::pipeline::{panel_columns, swizzle_columns};
-use crate::kernels::gpu::lowering::validation::tmem_operation;
-use crate::kernels::gpu::operations::GpuOperation;
+use crate::kernels::gpu::operations::GpuExtension;
 use crate::kernels::gpu::tmem::TmemOperation;
 
+#[cfg(doc)]
+use crate::kernels::gpu::lowering::module::TmaWindow;
+
 /// A matrix input bound to a copy slot or to the address of a panel in shared memory. A single-block pipeline records
-/// an offset until it knows which slot is current. A collective binds the address after the copy warp and the matrix
-/// warp have selected the same half of the tile.
+/// an offset until it knows which slot is current. A split-product schedule binds the address after the copy warp and
+/// the matrix warp have selected the same half of the tile.
 #[derive(Copy, Clone)]
 pub(super) struct MatrixInput<Storage = usize> {
     /// Native layout of the matrix, which supplies the descriptor fields and the distance to each contracted step.
@@ -126,11 +133,35 @@ impl TileLayout {
         debug_assert!(rows.is_multiple_of(8) && columns.is_multiple_of(group));
         Self {
             source,
-            storage: TileStorage::Swizzled { rows, swizzle: group * (data_type.bit_width() / 8) },
+            storage: TileStorage::Swizzled { rows, groups: 1, swizzle: group * (data_type.bit_width() / 8) },
             contraction: if contiguous_columns { rows } else { columns },
             contiguous_columns,
             column_offset: 0,
         }
+    }
+
+    /// Describes a matrix that the threads of a block pack for a WGMMA product.
+    ///
+    /// Each of the `rows` packed rows holds the `contraction` elements that one output row or column contracts. The
+    /// layout is that of an interleaved copy with 32-byte groups, which the documentation of `mma.rs` illustrates.
+    pub(super) fn packed_matrix(source: ValueId, rows: usize, contraction: usize, data_type: DataType) -> Self {
+        let groups = contraction * (data_type.bit_width() / 8) / 32;
+        Self {
+            source,
+            storage: TileStorage::Swizzled { rows, groups, swizzle: 32 },
+            contraction,
+            contiguous_columns: false,
+            column_offset: 0,
+        }
+    }
+
+    /// Describes the same swizzled matrix of `columns` columns after a copy with a [`TmaWindow::Interleaved`]. A matrix
+    /// that is stored cell by cell keeps its layout, since such a copy cannot produce it.
+    pub(super) fn with_interleaved_groups(mut self, columns: usize, data_type: DataType) -> Self {
+        if let TileStorage::Swizzled { groups, .. } = &mut self.storage {
+            *groups = columns / panel_columns(data_type, columns);
+        }
+        self
     }
 
     /// Selects the first output column of a product that computes a slice of the result. The offset must be a cell
@@ -162,13 +193,22 @@ impl TileLayout {
         self.contiguous_columns
     }
 
-    /// Returns the constant descriptor fields, i.e., the two strides, version one and any swizzle. The caller supplies
-    /// the shared address.
+    /// Returns the constant descriptor fields of a tensor memory product, i.e., the two strides, version one and any
+    /// swizzle. The caller supplies the shared address.
     pub(super) fn descriptor(self) -> u64 {
         match self.storage {
             TileStorage::Cells([stride, leading]) => (1 << 46) | ((stride as u64) << 32) | ((leading as u64) << 16),
-            TileStorage::Swizzled { rows, swizzle } => swizzled_descriptor(rows, self.contiguous_columns, swizzle),
+            TileStorage::Swizzled { rows, groups, swizzle } => {
+                swizzled_descriptor(rows, groups, self.contiguous_columns, swizzle)
+            }
         }
+    }
+
+    /// Returns the constant descriptor fields of a WGMMA product. They are those of [`Self::descriptor`] without the
+    /// version in bit 46. The swizzle code of a WGMMA descriptor starts at bit 62 instead of bit 61 and has half the
+    /// value, so its bits are the same.
+    pub(super) fn wgmma_descriptor(self) -> u64 {
+        self.descriptor() & !(1 << 46)
     }
 
     /// Returns the distance from the start of the tile to the elements that issue number `group` contracts, in units of
@@ -176,11 +216,11 @@ impl TileLayout {
     pub(super) fn offset(self, group: usize, element_bytes: usize) -> usize {
         match self.storage {
             TileStorage::Cells([columns, contraction]) => self.column_offset / 8 * columns + group * 2 * contraction,
-            TileStorage::Swizzled { rows, swizzle } => {
+            TileStorage::Swizzled { rows, groups, swizzle } => {
                 let start = self.column_offset * element_bytes;
                 debug_assert!(start.is_multiple_of(swizzle) && (start == 0 || self.contiguous_columns));
-                start / swizzle * rows * swizzle / 16
-                    + swizzled_offset(rows, self.contiguous_columns, swizzle, element_bytes, group)
+                start / swizzle * group_rows(rows, groups) * swizzle / 16
+                    + swizzled_offset(rows, groups, self.contiguous_columns, swizzle, element_bytes, group)
             }
         }
     }
@@ -193,12 +233,15 @@ enum TileStorage {
     /// axes, in units of 16 bytes.
     Cells([usize; 2]),
 
-    /// Swizzled column groups, as a TMA copy writes them.
+    /// Swizzled column groups, as a TMA copy or the packing loop of a WGMMA product writes them.
     Swizzled {
         /// Number of matrix rows in each column group.
         rows: usize,
 
-        /// Number of bytes of one row in a group, which is 64 or 128.
+        /// Number of column groups that alternate after every eight rows, or one if the groups follow one another.
+        groups: usize,
+
+        /// Number of bytes of one row in a group, which is 32, 64 or 128.
         swizzle: usize,
     },
 }
@@ -211,28 +254,42 @@ impl MatrixPlan {
     }
 }
 
-/// Returns the constant descriptor fields of a matrix in swizzled groups of `swizzle` bytes per row, either 64 or 128.
+/// Returns the constant descriptor fields of a matrix in swizzled groups of `swizzle` bytes per row (i.e., 32, 64 or
+/// 128).
 ///
-/// The stride spans eight rows. Only a transposed input uses the leading dimension to advance between swizzle groups.
-/// The other orientation selects the group in the base address, which [`swizzled_offset`] computes.
-pub(super) fn swizzled_descriptor(rows: usize, transpose: bool, swizzle: usize) -> u64 {
+/// The stride leads to the next eight rows of the same group. Only a transposed input uses the leading dimension to
+/// advance between swizzle groups. The other orientation selects the group in the base address, which
+/// [`swizzled_offset`] computes.
+///
+/// # Parameters
+///
+///   - `rows`: Number of rows of the matrix.
+///   - `groups`: Number of column groups that alternate after every eight rows, or one if they follow one another.
+///   - `transpose`: Whether the rows contract instead of the columns.
+///   - `swizzle`: Number of bytes of one row in a group.
+pub(super) fn swizzled_descriptor(rows: usize, groups: usize, transpose: bool, swizzle: usize) -> u64 {
     let mode = match swizzle {
+        32 => 6,
         64 => 4,
         128 => 2,
         _ => unreachable!(),
     };
     let sectors = swizzle / 16;
-    let leading = if transpose { rows * sectors } else { 0 };
-    (1 << 46) | ((8 * sectors as u64) << 32) | ((leading as u64) << 16) | (mode << 61)
+    let stride = 8 * sectors * groups;
+    let leading = if transpose { group_rows(rows, groups) * sectors } else { 0 };
+    (1 << 46) | ((stride as u64) << 32) | ((leading as u64) << 16) | (mode << 61)
 }
 
 /// Returns the distance from the start of a swizzled matrix to the elements that issue number `group` contracts, in
 /// units of 16 bytes. Each issue contracts `32 / element_bytes` elements.
 ///
-/// A transposed input contracts over the rows, so each issue skips that many complete rows of a swizzle group.
-/// Otherwise, an issue advances by 32 bytes within a row and moves to the next swizzle group once the row ends.
+/// A transposed input contracts over the rows, so each issue skips that many complete rows of a swizzle group. This is
+/// a multiple of eight rows, so it also skips the same rows of all groups that alternate with this one. Otherwise, an
+/// issue advances by 32 bytes within a row and moves to the next swizzle group once the row ends. The first four
+/// parameters are those of [`swizzled_descriptor`].
 pub(super) fn swizzled_offset(
     rows: usize,
+    groups: usize,
     transpose: bool,
     swizzle: usize,
     element_bytes: usize,
@@ -240,11 +297,17 @@ pub(super) fn swizzled_offset(
 ) -> usize {
     let sectors = swizzle / 16;
     if transpose {
-        group * (32 / element_bytes) * sectors
+        group * (32 / element_bytes) * sectors * groups
     } else {
-        let groups = swizzle / 32;
-        group / groups * rows * sectors + group % groups * 2
+        let issues = swizzle / 32;
+        group / issues * group_rows(rows, groups) * sectors + group % issues * 2
     }
+}
+
+/// Returns the number of consecutive rows of one column group in shared memory. This is all `rows` of the matrix unless
+/// several `groups` alternate after every eight rows.
+fn group_rows(rows: usize, groups: usize) -> usize {
+    if groups == 1 { rows } else { 8 }
 }
 
 /// Returns the matrix before a transpose that exchanges its two axes, or `None` if `body` does not produce `value` with
@@ -283,7 +346,7 @@ pub(super) fn transpose_input<Extension: KernelExtension>(
 ///   - `depths`: Number of deferred operations behind each atom, where zero requires storage. When an ordinary product
 ///     reads its tile directly, the function gives storage to the tile alone and defers the shape changes after it. It
 ///     does the same for a plain tile whose only transpose becomes a view.
-pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
+pub(super) fn plan_tiles<Extension: GpuExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     uses: &[usize],
     matrix: &mut MatrixPlan,
@@ -315,7 +378,9 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
 
     for (index, instruction) in region.instructions().iter().enumerate() {
         let id = InstructionId::new(region.id(), index);
-        if !matrix.placement.contains(id) && !matches!(tmem_operation(instruction), Some(TmemOperation::Mma { .. })) {
+        if matrix.placement.requires_packing(id)
+            || !matrix.placement.contains(id) && !matches!(tmem_operation(instruction), Some(TmemOperation::Mma { .. }))
+        {
             continue;
         }
 
@@ -453,7 +518,7 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use ryft_core::ArrayType;
+    use ryft_core::{ArrayType, RegionId};
     use ryft_kernels::KernelSchedule;
     use ryft_macros::kernel;
     use ryft_mlir::{Context, Operation};
@@ -462,7 +527,7 @@ mod tests {
     use crate::kernels::gpu::lowering::Plan;
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, producer};
     use crate::kernels::gpu::tests::operations;
-    use crate::kernels::gpu::{Compiler, Mma, Options, Target};
+    use crate::kernels::gpu::{Compiler, GpuOperation, Launch, Mma, Options, Target};
 
     use super::*;
 
@@ -487,14 +552,40 @@ mod tests {
     }
 
     #[test]
+    fn test_tile_layout_with_interleaved_groups() {
+        let source = ValueId::new(RegionId::new(0), AtomId::new(0));
+        let offsets = |layout: TileLayout| [0, 1, 3, 4, 7].map(|group| layout.offset(group, 2));
+
+        // Two groups of 64 columns alternate after every eight rows, which occupy 64 units of 16 bytes. The next eight
+        // rows of a group are therefore 128 units away and the next group 64 units.
+        let layout = TileLayout::swizzled_matrix(source, 64, 128, true, DataType::BF16);
+        let interleaved = layout.with_interleaved_groups(128, DataType::BF16);
+        assert_eq!(layout.descriptor(), (1 << 46) | (64 << 32) | (512 << 16) | (2 << 61));
+        assert_eq!(interleaved.descriptor(), (1 << 46) | (128 << 32) | (64 << 16) | (2 << 61));
+        assert_eq!(offsets(layout), [0, 128, 384, 512, 896]);
+        assert_eq!(offsets(interleaved), [0, 256, 768, 1024, 1792]);
+        assert_eq!(layout.with_column_offset(64).offset(1, 2), 640);
+        assert_eq!(interleaved.with_column_offset(64).offset(1, 2), 320);
+
+        // Four issues read the columns of one group before the next group starts.
+        let layout = TileLayout::swizzled_matrix(source, 128, 128, false, DataType::BF16);
+        let interleaved = layout.with_interleaved_groups(128, DataType::BF16);
+        assert_eq!(layout.descriptor(), (1 << 46) | (64 << 32) | (2 << 61));
+        assert_eq!(interleaved.descriptor(), (1 << 46) | (128 << 32) | (2 << 61));
+        assert_eq!(offsets(layout), [0, 2, 6, 1024, 1030]);
+        assert_eq!(offsets(interleaved), [0, 2, 6, 64, 70]);
+
+        // The layouts of a single group agree.
+        let layout = TileLayout::swizzled_matrix(source, 64, 64, true, DataType::BF16);
+        let interleaved = layout.with_interleaved_groups(64, DataType::BF16);
+        assert_eq!(interleaved.descriptor(), layout.descriptor());
+        assert_eq!(offsets(interleaved), offsets(layout));
+    }
+
+    #[test]
     fn test_plan_tiles() {
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(225 * 1024)
-            .unwrap();
-        let options = Options::default();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(225 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
         let rows = ArrayType::new_static(DataType::BF16, [3, 2048]);
         for (row_count, contraction, columns, stride, leading) in
@@ -525,7 +616,10 @@ mod tests {
             for operation in operations(&module) {
                 match operation.name().as_str().unwrap() {
                     "nvvm.cp.async.bulk.shared.cluster.global" => copies += 1,
-                    "llvm.call_intrinsic" => {
+                    "llvm.call_intrinsic"
+                        if operation.string_attribute("intrin").unwrap().string().as_str()
+                            == Ok("llvm.nvvm.tcgen05.mma.shared") =>
+                    {
                         let descriptor = integer_constant(operation.operand_value(3).unwrap());
                         assert_eq!((descriptor >> 16) & 1, i64::from(contraction == 32));
                         let address = producer(operation.operand_value(2).unwrap());
@@ -570,8 +664,8 @@ mod tests {
         )
         .unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::default();
         let context = Context::new();
         let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
@@ -592,13 +686,8 @@ mod tests {
         let left = ArrayType::new_static(DataType::BF16, [128, 32]);
         let rows = ArrayType::new_static(DataType::BF16, [3, 2048]);
         let output = ArrayType::new_static(DataType::F32, [128, 64]);
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(225 * 1024)
-            .unwrap();
-        let options = Options::default();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(225 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         let schedule = KernelSchedule::default();
 
         // Four rows per cell change the physical order. Two readers can share the packed cells only in a product

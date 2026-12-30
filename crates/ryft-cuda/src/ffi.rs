@@ -119,6 +119,9 @@ pub(crate) const MULTICAST_GRANULARITY_MINIMUM: u32 = 0;
 /// `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES` from `CUfunction_attribute`.
 pub(crate) const FUNCTION_ATTRIBUTE_SHARED_SIZE_BYTES: i32 = 1;
 
+/// `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES` from `CUfunction_attribute`.
+pub(crate) const FUNCTION_ATTRIBUTE_LOCAL_SIZE_BYTES: i32 = 3;
+
 /// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` from `CUfunction_attribute`.
 pub(crate) const FUNCTION_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
 
