@@ -3039,7 +3039,7 @@ checksum = "8a0d197bd2c9dc6e53b84da9556a69ba4cdfab8619eb41a8bd1cc2027a0f6b1d"
 
 [[package]]
 name = "ryft"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "ryft-checkpoints",
  "ryft-core",
@@ -3062,7 +3062,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-checkpoints"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64 0.23.1",
  "hex",
@@ -3083,7 +3083,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-core"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "approx 0.7.0",
  "base64 0.23.1",
@@ -3115,7 +3115,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-cuda"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "cc",
  "cutile-ir",
@@ -3226,7 +3226,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-kernels"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "indoc",
  "pretty_assertions",
@@ -3239,7 +3239,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-macros"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "hex",
  "indoc",
@@ -3266,7 +3266,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-mlir"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "half",
  "indoc",
@@ -3296,7 +3296,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-mosaic"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "indoc",
  "pretty_assertions",
@@ -3313,7 +3313,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-optimizers"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "indexmap",
  "pretty_assertions",
@@ -3324,7 +3324,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-pjrt"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "futures",
  "half",
@@ -3340,7 +3340,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-rocm"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "hex",
  "libloading 0.9.1",
@@ -3380,7 +3380,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-triton"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "hex",
  "indoc",
@@ -3403,7 +3403,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-xla"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "getrandom 0.4.1",
  "half",
@@ -3430,7 +3430,7 @@ dependencies = [
 
 [[package]]
 name = "ryft-xla-sys"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "bindgen",

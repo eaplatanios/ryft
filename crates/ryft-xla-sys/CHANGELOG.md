@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.5] - 2026-12-30
+
 ### Added
 
 - Added `XLA_BUILD`, the number of the native build for `XLA_COMMIT`. Native archives are now released as

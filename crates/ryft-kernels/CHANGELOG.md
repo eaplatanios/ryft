@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.3] - 2026-12-30
+
 ### Added
 
 - Added `TileStream::blocks` for static block coordinates, `TileStream::dynamic_blocks` for runtime block coordinates

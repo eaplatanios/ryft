@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.2] - 2026-12-30
+
 ### Added
 
 - Added `CudaKernelArtifact::with_pointer_alignment`. Launches and command buffers reject device pointers that do not
