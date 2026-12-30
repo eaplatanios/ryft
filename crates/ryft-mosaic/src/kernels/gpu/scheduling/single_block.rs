@@ -1,4 +1,4 @@
-//! Schedules the copy warp, matrix warp and four computation warps of a single-block product pipeline.
+//! Schedules the copy warp, matrix warp and computation warps of a single-block product pipeline.
 //!
 //! In each iteration the copy warp stages the inputs of one or two projections and an update. The computation warps
 //! transform the projections into the input of the update. The matrix warp can overlap each update with the next
@@ -237,12 +237,19 @@ impl SingleBlockOrder {
 ///
 ///   | Columns                                          | Contents                                              |
 ///   | ------------------------------------------------ | ----------------------------------------------------- |
-///   | `0..channels()`                                  | Running sum, if the loop has an update                |
+///   | `0..sum_columns()`                               | Running sums, if the loop has an update               |
 ///   | `intermediate(0)..intermediate(1)`               | Projections and update input of the even iterations   |
 ///   | `intermediate(1)..invariant()`                   | Projections and update input of the odd iterations    |
 ///   | `invariant()..invariant() + invariant_columns()` | Packed input of the first projection, or block scales |
+///
+/// With two groups of 128 rows the first slot always belongs to the first group and the second to the second
+/// group. The sums occupy two consecutive intervals in the same order. The invariant inputs follow
+/// the same order in shared memory when the sums and slots fill all tensor memory columns.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SingleBlockLayout {
+    /// Number of rows whose sums and invariant inputs live simultaneously in this block.
+    rows: usize,
+
     /// Number of blocks that own disjoint columns of the logical sum.
     groups: usize,
 
@@ -280,6 +287,7 @@ impl SingleBlockLayout {
         let stride = if projections == 0 { width / 2 } else { projections * width };
         let shared = if projections == 2 && scales.is_none() { contraction } else { 0 };
         let mut layout = Self {
+            rows: 128,
             groups: 1,
             channels,
             stride,
@@ -296,6 +304,27 @@ impl SingleBlockLayout {
         }
 
         Some(layout)
+    }
+
+    /// Gives each of two groups of 128 rows its own sum, invariant input and intermediate slot. The two
+    /// groups share a staged right matrix, so neither needs a second slot for the next iteration.
+    pub(crate) fn with_paired_rows(mut self) -> Option<Self> {
+        self.rows = 256;
+        self.input *= 2;
+        // Two 128-column projections and two 128-column sums occupy the entire allocation. Place both
+        // groups of the invariant input in shared memory in that case, keeping the same sum and slot offsets.
+        self.split = self.invariant() == TENSOR_COLUMNS;
+        (self.columns() <= TENSOR_COLUMNS).then_some(self)
+    }
+
+    /// Returns the number of computation threads, one per row.
+    pub(crate) fn rows(self) -> usize {
+        self.rows
+    }
+
+    /// Returns the number of tensor memory columns that hold all the running sums.
+    pub(crate) fn sum_columns(self) -> usize {
+        self.channels * (self.rows / 128)
     }
 
     /// Returns the number of independent blocks that compute the sum.
@@ -316,12 +345,12 @@ impl SingleBlockLayout {
     /// Returns the first column of the selected intermediate slot.
     pub(crate) fn intermediate(self, slot: usize) -> usize {
         debug_assert!(slot < 2);
-        self.channels + slot * self.stride
+        self.sum_columns() + slot * self.stride
     }
 
     /// Returns the first column reserved for the invariant input or block scales.
     pub(crate) fn invariant(self) -> usize {
-        self.channels + 2 * self.stride
+        self.sum_columns() + 2 * self.stride
     }
 
     /// Returns the number of columns that start at [`Self::invariant`], before rounding the allocation.
@@ -334,13 +363,13 @@ impl SingleBlockLayout {
     /// Returns the elements per row of the first invariant matrix that follow its tensor memory prefix. For
     /// example, a `BF16` contraction of 512 with 128 columns left for the prefix has a suffix of 256 elements.
     pub(crate) fn shared_suffix(self) -> usize {
-        2 * (self.input - self.invariant_columns())
+        2 * (self.input - self.invariant_columns()) / (self.rows / 128)
     }
 
     /// Returns the shared elements of the second invariant input followed by the suffix of the first. The
     /// block-scaled packer places its own inputs, so both sizes are zero for block-scaled projections.
     pub(crate) fn shared_elements(self) -> [usize; 2] {
-        [128 * self.shared, 128 * self.shared_suffix()]
+        [128 * self.shared, self.rows * self.shared_suffix()]
     }
 
     /// Returns the enclosing tensor memory allocation in columns, rounded up to a power of two.
@@ -351,7 +380,8 @@ impl SingleBlockLayout {
     /// Returns whether each half of this block's sum would still contain complete swizzle groups. This holds
     /// whether the transfer or only the descriptor is narrowed.
     pub(crate) fn can_partition(self, swizzle: Option<usize>) -> bool {
-        swizzle.is_some_and(|columns| self.channels != 0 && self.channels.is_multiple_of(2 * columns))
+        self.rows == 128
+            && swizzle.is_some_and(|columns| self.channels != 0 && self.channels.is_multiple_of(2 * columns))
     }
 
     /// Halves the columns held by this block and doubles the number of blocks computing the sum.
@@ -618,10 +648,7 @@ impl RowInputs {
     }
 }
 
-/// Each computation warp publishes the initial contents of its tensor memory rows.
-pub(crate) const INITIALIZE: Action = Action::Initialize { warps: 4 };
-
-/// The same warps release their rows together at the end of every iteration.
+/// The four warps of a computation group release their rows together at the end of every iteration.
 pub(crate) const PUBLISH: Action = Action::Publish { warps: 4 };
 
 /// The copy issuer acquires the slot from its previous reader before publishing its new contents.
@@ -637,13 +664,17 @@ pub(crate) fn barrier_bytes(stages: usize, stride: usize, payload: usize, scales
     start..start + 8 * (ProductBarrier::count(stages) + scales)
 }
 
-/// Returns the arrival count of each barrier in physical order. Each scale copy has a separate completion.
-pub(crate) fn arrivals(stages: usize, scales: usize) -> impl Iterator<Item = usize> {
-    use ProductBarrier::{Initial, Input, Projection, Release, Rows};
+/// Returns the arrival count of each barrier in physical order. All computation warps publish the initial inputs
+/// together. Each group then publishes its own rows. Each scale copy has a separate completion.
+pub(crate) fn arrivals(stages: usize, scales: usize, rows: usize) -> impl Iterator<Item = usize> {
+    use ProductBarrier::{Input, Projection, Release, Rows};
 
-    [Initial, Input, Projection, Rows, Release]
-        .into_iter()
-        .flat_map(move |barrier| std::iter::repeat_n(barrier.arrivals(), barrier.slots(stages)))
+    std::iter::once(rows / 32)
+        .chain(
+            [Input, Projection, Rows, Release]
+                .into_iter()
+                .flat_map(move |barrier| std::iter::repeat_n(barrier.arrivals(), barrier.slots(stages))),
+        )
         .chain(std::iter::repeat_n(1, scales))
 }
 
@@ -727,6 +758,16 @@ mod tests {
             Ok(())
         });
         assert_invalid(missing, step.instruction(), "partitioning a sum requires an update in every loop");
+    }
+
+    #[test]
+    fn test_pipeline_layout_with_paired_rows() {
+        let layout = SingleBlockLayout::new(1, 128, 128, DataType::BF16, None, 128, None).unwrap();
+        let paired = layout.with_paired_rows().unwrap();
+        assert_eq!(paired.sum_columns(), 256);
+        assert_eq!([paired.intermediate(0), paired.intermediate(1)], [256, 384]);
+        assert_eq!(paired.invariant_columns(), 0);
+        assert_eq!(paired.shared_elements(), [0, 256 * 128]);
     }
 
     #[test]

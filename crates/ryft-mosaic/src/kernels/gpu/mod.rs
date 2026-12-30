@@ -113,12 +113,12 @@
 //!
 //! Each instruction family has its own admission rules:
 //!
-//!   | Family           | Compute Capability           | Threads per Block  | Requirements                      |
-//!   | ---------------- | ---------------------------- | ------------------ | --------------------------------- |
-//!   | `BF16` Warp MMA  | 9.x through 12.x             | Multiple of 32     | `BF16` inputs, `F32` accumulator  |
-//!   | WGMMA            | 9.0                          | 128                | `F16`/`BF16`, explicit `FP8`/`I8` |
-//!   | `NVFP4` Warp MMA | 12.0, 12.1                   | 32                 | Packed `E2M1`, `E4M3` scales      |
-//!   | Tensor Memory    | 10.0, 10.1, 10.3, 10.7, 11.0 | 128, 192, 256, 448 | Depends on the product schedule   |
+//!   | Family           | Compute Capability           | Threads per Block       | Requirements                      |
+//!   | ---------------- | ---------------------------- | ----------------------- | --------------------------------- |
+//!   | `BF16` Warp MMA  | 9.x through 12.x             | Multiple of 32          | `BF16` inputs, `F32` accumulator  |
+//!   | WGMMA            | 9.0                          | 128                     | `F16`/`BF16`, explicit `FP8`/`I8` |
+//!   | `NVFP4` Warp MMA | 12.0, 12.1                   | 32                      | Packed `E2M1`, `E4M3` scales      |
+//!   | Tensor Memory    | 10.0, 10.1, 10.3, 10.7, 11.0 | 128, 192, 256, 320, 448 | Depends on the schedule           |
 //!
 //! Matrix shapes, layouts, and compiler support impose further checks documented on each operation. Family names
 //! such as Blackwell do not imply support for every instruction family. The pinned CUDA 12.9 runtime admits compute
@@ -296,14 +296,22 @@
 //! padding. A single product can also consume staged rows or produce rows for a reduction or a complete tile store.
 //! Partial tiles, unproven ordered checks and dependencies between rows require ordinary lowering.
 //!
+//! With 320 threads, two groups of four computation warps can share the same copies. Each group owns 128
+//! rows of a 256-row projection, its own row statistics and its part of the sum. While one group prepares
+//! the input of the update, the matrix warp can issue products for the other group.
+//!
 //! Two 128-thread blocks can share two projections when a loop updates two sums and reduces a third product into a
 //! global tile. One block computes both projections and publishes their transformed rows to its peer. It can stream the
 //! third product through two reduction buffers while the peer updates both sums in tensor memory. This division of
 //! work can load non-zero initial sums for `BF16` products.
 //!
-//! With 448 threads per block, both blocks contribute 64 rows to each product. Both sums must start at zero. Each
-//! cluster owns up to 256 output channels. For 512 channels each cluster repeats the projections over two panels
-//! before transforming the rows.
+//! With 448 threads per block, the blocks split each product and both sums must start at zero. For 128-row
+//! projections each block contributes 64 rows to every product. Each cluster owns up to 256 output channels.
+//! For 512 channels each cluster repeats the projections over two panels before transforming the rows.
+//!
+//! For 256-row `BF16` projections with 128 channels, each block contributes 128 rows to the projections and sums
+//! and 64 rows to the reduced product. Each block packs the inputs of its updates into the tensor memory columns
+//! it just read. Only the reduced product needs an exchange between blocks.
 //!
 //! With two stages, block-scaled projections can keep their invariant matrices in shared memory and their scales
 //! in tensor memory. Each projection can use either `MXFP8` or packed `NVFP4`. The matrix warp packs the changing
@@ -1903,6 +1911,9 @@ const DEFERRED_STORE_THREADS: u32 = 2 * 128;
 /// Four computation warps, one matrix issue warp and one copy warp.
 const SPECIALIZED_THREADS: u32 = (4 + 1 + 1) * 32;
 
+/// Two groups of four computation warps sharing the same matrix issuer and copy warp.
+const PAIRED_ROW_THREADS: u32 = SPECIALIZED_THREADS + 128;
+
 /// Maximum shared memory per block in bytes for a launch without shared memory opt-in.
 pub(crate) const DEFAULT_SHARED_MEMORY_BYTES: usize = 48 * 1024;
 
@@ -1983,9 +1994,13 @@ struct LoopResources {
     columns: usize,
 }
 
-/// Returns the thread issuing tensor memory products in the first block of a cluster.
+/// Returns the first thread of the warp that issues tensor memory products in the first block of a cluster.
+/// In a specialized block the last two warps issue products and copies, respectively.
 fn tensor_issuer(participants: u32) -> u32 {
-    if participants == SPECIALIZED_THREADS { 128 } else { 0 }
+    match participants {
+        SPECIALIZED_THREADS | PAIRED_ROW_THREADS => participants - 2 * 32,
+        _ => 0,
+    }
 }
 
 /// A compiler assignment follows the semantic key, but its output must also match the loop settings.

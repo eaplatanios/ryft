@@ -600,6 +600,9 @@ impl Pair {
 /// where [`Lowering::allocate_products`] turns [`Self::columns`] into native allocations.
 #[derive(Default)]
 pub(super) struct Placement {
+    /// Whether a single-block pipeline can dedicate a second warpgroup to the next 128 rows.
+    pub(super) paired_rows: bool,
+
     /// Managed products by instruction.
     products: HashMap<InstructionId, Product>,
 
@@ -633,9 +636,11 @@ impl Placement {
     }
 
     /// Returns whether this product needs strided packing or a different row layout. The direct matrix
-    /// transfers and specialized pipelines require a 128-row product in ordinary matrix order.
+    /// transfers require complete groups of 128 rows in ordinary matrix order.
     pub(super) fn requires_packing(&self, id: InstructionId) -> bool {
-        self.products.get(&id).is_some_and(|product| product.axes != [1, 0] || product.rows != 128)
+        self.products.get(&id).is_some_and(|product| {
+            product.axes != [1, 0] || product.rows != 128 && !(self.paired_rows && product.rows == 256)
+        })
     }
 
     /// Returns whether the kernel has any compiler-managed tensor memory product.
@@ -743,7 +748,8 @@ impl Placement {
     ///
     /// The final plan checks that an unscaled `F8E4M3FN` product has a matching split-product or paired schedule and
     /// that a product with 16 output channels belongs to a pair of projections (see [`Plan::unsupported_product`]).
-    /// `launch_rows` counts 128 rows per participating block. The left input determines the actual output height.
+    /// For split products, `launch_rows` gives the height of the scheduled product. Ordinary products require
+    /// one block per cluster and derive the output height from the left input.
     /// Only a split-product schedule also accepts an `F8E5M2` right-hand side input.
     ///
     /// # Errors
@@ -757,7 +763,7 @@ impl Placement {
         launch_rows: usize,
         split_products: bool,
     ) -> Result<(), Error> {
-        if launch_rows != 128 {
+        if launch_rows != 128 && !(split_products && launch_rows == 256) {
             return Err(Error::Unsupported {
                 operation: operation.name(),
                 reason: "ordinary `tcgen05` matrix multiplication requires one block per cluster".to_owned(),
@@ -810,13 +816,13 @@ impl Placement {
         }
 
         // Split products check the contracting axes separately for each role in the loop.
-        if (rows != 128 && split_products)
+        if (rows != launch_rows && split_products)
             || ((rows != 128 || axes != [1, 0]) && (data_type == DataType::F8E4M3FN || channels == 16))
         {
             return Err(Error::Unsupported {
                 operation: operation.name(),
                 reason: "transposed inputs or a result with 64 or 256 rows require an `F16` or `BF16` product \
-                         with at least 32 output columns. Split products require 128 rows"
+                         with at least 32 output columns. Split products require the row count of their schedule"
                     .to_owned(),
             });
         }
@@ -1140,7 +1146,7 @@ impl Placement {
                     scale.operation(),
                     KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Mul(_)))
                 ) || scale.inputs()[0] != carry
-                    || !row_factors(region, scale.inputs()[1])
+                    || !row_factors(region, scale.inputs()[1], product.rows)
                     || region.atoms()[carry.index()].r#type() != region.atoms()[output.index()].r#type()
                 {
                     continue;
@@ -1422,7 +1428,19 @@ impl MatrixPlan {
         }
         let first = *products.first()?;
         let projection = &self.placement.products[&first];
+        if products.iter().any(|id| self.placement.products[id].rows != projection.rows) {
+            return None;
+        }
         let scaled = projection.scales.is_some();
+        if projection.rows == 256
+            && (scaled
+                || projection.data_type != DataType::BF16
+                || products.len() != 2
+                || projection.contraction != 128
+                || !matches!(projection.channels, 64 | 128))
+        {
+            return None;
+        }
         if !scaled && projection.data_type == DataType::F8E4M3FN {
             return None;
         }
@@ -1574,6 +1592,14 @@ impl MatrixPlan {
             channels,
             swizzle,
         )?;
+        let layout = if projection.rows == 256 {
+            if channels != 128 {
+                return None;
+            }
+            layout.with_paired_rows()?
+        } else {
+            layout
+        };
         let pair = Pair {
             first: Some(first),
             additional,
@@ -1787,8 +1813,10 @@ impl Plan {
         if let Some(products) = self.entry.dual() {
             if products.is_split_products() {
                 let channels = product.channels.min(256);
+                let rows = products.product_rows(id) / 2;
+                let inputs = if products.tensor_input(id) { "left in tensor memory" } else { "shared inputs" };
                 return format!(
-                    "{instruction}, split products, shared inputs, 64 rows per block, \
+                    "{instruction}, split products, {inputs}, {rows} rows per block, \
                      {channels} output channels",
                 );
             }
@@ -1817,7 +1845,7 @@ impl Plan {
                 let mut description = format!(
                     "{}, paired products, resident sum in tensor memory columns 0..{}",
                     instruction,
-                    layout.channels()
+                    layout.sum_columns()
                 );
 
                 if layout.groups() > 1 {
@@ -1837,8 +1865,9 @@ impl Plan {
                 let offset = if pair.first() == Some(id) { 0 } else { pair.width() };
                 let first = layout.intermediate(0) + offset;
                 let second = layout.intermediate(1) + offset;
+                let order = if layout.rows() == 256 { "by row group in" } else { "alternating between" };
                 let mut description = format!(
-                    "{}, {}, {} channels alternating between tensor memory columns {}..{} and {}..{}",
+                    "{}, {}, {} channels {order} tensor memory columns {}..{} and {}..{}",
                     instruction,
                     rows,
                     pair.width(),
@@ -1849,7 +1878,12 @@ impl Plan {
                 );
 
                 if pair.first() == Some(id) && layout.shared_suffix() > 0 {
-                    description.push_str(&format!(", last {} input channels in shared memory", layout.shared_suffix()));
+                    if layout.invariant_columns() == 0 {
+                        description.push_str(", input in shared memory");
+                    } else {
+                        description
+                            .push_str(&format!(", last {} input channels in shared memory", layout.shared_suffix()));
+                    }
                 }
 
                 description
@@ -2195,7 +2229,7 @@ impl Plan {
                     value = instruction.inputs()[0];
                 }
                 (KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Div(_))), Some(_))
-                    if channels.is_none() && row_factors(entry, instruction.inputs()[1]) =>
+                    if channels.is_none() && row_factors(entry, instruction.inputs()[1], 128) =>
                 {
                     narrowed.push(value);
                     value = instruction.inputs()[0];
@@ -2994,18 +3028,19 @@ fn stores_tile<Extension: KernelExtension>(operation: &KernelOperation<Extension
     matches!(operation, KernelOperation::TileStore(store) if !store.is_atomic())
 }
 
-/// Returns whether an array has one factor for each of the 128 rows. Such a column vector of shape `[128, 1]`
+/// Returns whether an array has one factor for each output row. Such a column vector of shape `[rows, 1]`
 /// broadcasts over any non-empty subset of the output channels.
 fn row_factors<Extension: KernelExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     atom: AtomId,
+    rows: usize,
 ) -> bool {
     region.atoms()[atom.index()]
         .r#type()
         .as_array_type()
         .unwrap()
         .static_shape()
-        .is_some_and(|shape| shape.dimensions() == [128, 1])
+        .is_some_and(|shape| shape.dimensions() == [rows, 1])
 }
 
 #[cfg(test)]

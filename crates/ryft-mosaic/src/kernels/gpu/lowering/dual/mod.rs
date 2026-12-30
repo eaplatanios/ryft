@@ -2,8 +2,10 @@
 //!
 //! The loop computes two projections, combines their rows into two transformed matrices, updates one running sum with
 //! each of them and adds a third product to a tile of global memory. The third product reads the transpose of the first
-//! transformed matrix. This module uses the following names, where `N` is the number of channels. The matrices `U`,
-//! `V`, `W` and `Z` have shape `[128, 128]` and all others have shape `[128, N]`.
+//! transformed matrix. Let `M` be the number of rows in a projection and `N` the number of channels. The projections
+//! `U` and `V` and their transformed rows `W` and `Z` have shape `[M, 128]`. The invariant inputs `A`, `B` and `F` and
+//! sums `P` and `Q` have shape `[M, N]`. The changing inputs `X`, `Y`, `R` and `S` and the reduction `D` have shape
+//! `[128, N]`.
 //!
 //! ```text
 //!   U = A · Xᵀ ──┐                       ┌──▶ P += W · R      sum that shares `W`
@@ -28,8 +30,10 @@
 //!   | `SplitProducts` | 448               | `F32`       | Block-scaled, as are the other products | 256, 512      |
 //!
 //! In the _whole-product_ schedule each block issues whole products. The first block computes both projections and `D`
-//! while its peer updates both sums. In the _split-product_ schedule both blocks contribute 64 rows to every product.
-//! The [`split_products`] module describes that division and its synchronization.
+//! while its peer updates both sums. In the _split-product_ schedule each block contributes half the rows of every
+//! product. All schedules support `M = 128`. Dense `BF16` split products with `N = 128` also support `M = 256` when the
+//! first projection alone supplies the rows of `Z`. The [`split_products`] module describes that division and its
+//! synchronization.
 //!
 //! # Kernel Shape
 //!
@@ -50,7 +54,8 @@
 //!   - With `BF16` rows, `X` is the same tile as `R`, `Y` is the same tile as `S` and `F` is the same matrix as `A`. In
 //!     addition, `A` differs from `B` and `R` differs from `S`.
 //!   - The row computation uses only operations that [`Rows`] supports and never reads the sums. Its other inputs are
-//!     scalars, invariant values with one element per row and tiles that hold one 32-bit value per row.
+//!     scalars, invariant values with one element per projection row and tiles that hold one 32-bit value per row of
+//!     the reduction.
 //!   - After the loop, each sum is stored with an optional constant multiplier and conversion. Nothing else follows.
 //!   - The kernel arguments have room for all tensor maps, including the one of the reduction.
 //!
@@ -123,7 +128,7 @@
 //!                └───────────────────────────────┴───────────────────────────────┘
 //! ```
 //!
-//! In the split-product schedule each block holds 64 rows of every result. Tensor memory rows 0 to 63 hold the lower
+//! With 128 projection rows, each block holds 64 rows of every split product. Tensor memory rows 0 to 63 hold the lower
 //! half of the output columns and rows 64 to 127 hold the upper half, so a result needs only half as many tensor memory
 //! columns as it has output columns. A cluster computes at most 256 of the `N` output columns of `P`, `Q` and `D`. The
 //! constants in [`placement`](crate::kernels::gpu::scheduling::placement) give the first column of each range.
@@ -142,6 +147,11 @@
 //! Block scales reuse columns whose contents are no longer needed. The scales of the projections replace the previous
 //! `D` once both blocks have read it. The scales of the other three products replace `U` and `V` once the transformed
 //! rows are in shared memory.
+//!
+//! With 256 projection rows, each block holds 128 complete rows of each projection and sum, but still only 64 rows of
+//! `D`. The sums occupy columns 0 to 255, `U` occupies 256 to 383 and `V` occupies 384 to 511. The row warps pack `Z`
+//! and `W` into the middle 64 columns of `U` and `V`, respectively, as `BF16`. The same matrix warp issues the
+//! update that reads `W` before writing `D` to the upper half of `V`. Both blocks must read `D` before the next `V`.
 
 use std::cell::OnceCell;
 use std::rc::Rc;
@@ -181,11 +191,15 @@ mod scaled;
 mod whole_products;
 mod work;
 
+/// Offset of a packed update within a 128-column projection. Each warp group overwrites only columns
+/// it has already read. The first group packs columns 0..64 into 32..64 and the second packs 64..128 into 64..96.
+pub(super) const PACKED_OFFSET: usize = 32;
+
 /// Sources of the two inputs of one projection in a split-product schedule with ordinary updates.
 enum Projection {
     /// A product of two ordinary matrices that the copy warps stage in shared memory.
     Ordinary {
-        /// Invariant left-hand side input with shape `[128, N]`.
+        /// Invariant left-hand side input with shape `[M, N]`.
         fixed: MatrixCopy,
 
         /// Index in [`Pipeline::loads`] of the tile load that supplies the changing right-hand side input. That tile
@@ -215,14 +229,29 @@ struct SplitProductSources {
     /// Indices in [`Pipeline::loads`] of the changing right-hand side inputs of the updates, in sum order.
     updates: [usize; 2],
 
-    /// Invariant right-hand side input of the reduction with shape `[128, N]`.
+    /// Products that read the transformed rows in tensor memory when each block owns 128 rows.
+    update_ids: [InstructionId; 2],
+
+    /// Product with 128 output rows even when the other four products have 256.
+    reduction_id: InstructionId,
+
+    /// Whether a single bulk group transfers both pairs of slabs from each tensor memory read.
+    paired_reduction: bool,
+
+    /// Invariant right-hand side input of the reduction with shape `[M, N]`.
     reduction: MatrixCopy,
 }
 
 impl SplitProductSources {
+    /// Returns whether each block computes a full 128 rows of the projections and sums.
+    fn wide(&self) -> bool {
+        self.reduction.shape()[0] == 256
+    }
+
     /// Returns the number of columns in one panel of projection `i`, which is the part of its contracted dimension that
-    /// a block stages at a time. A single 32 KiB panel holds 64 rows of 256 `BF16` or 512 `F8E4M3FN` elements. A
-    /// projection with fewer columns fits in one panel, and a block-scaled projection always counts as one panel.
+    /// a block stages at a time. A single 32 KiB panel holds 64 rows of 256 `BF16` or 512 `F8E4M3FN` elements, or 128
+    /// rows of 128 `BF16` elements. A projection with fewer columns fits in one panel, and a block-scaled projection
+    /// always counts as one panel.
     fn columns(&self, i: usize) -> usize {
         let Projection::Ordinary { fixed: matrix, .. } = self.projections[i] else {
             return self.reduction.shape()[1];
@@ -291,6 +320,11 @@ enum Sources {
 }
 
 impl Sources {
+    /// Whether both pairs of reduction slabs fit in shared memory at once.
+    fn paired_reduction(&self) -> bool {
+        matches!(self, Self::SplitProducts(inputs) if inputs.paired_reduction)
+    }
+
     /// Returns the byte offset of the first tile with one value per row. These tiles follow the matrices and the
     /// reduction buffers in the shared memory of each block.
     fn row_offset(&self) -> usize {
@@ -456,6 +490,7 @@ impl DualProducts {
 
         let work = ProductLoop::new(kernel, id, counter, split_products, producers)?;
         let channels = work.channels();
+        let height = work.height();
 
         // Two clusters of two blocks share each grid point for the widest output.
         if channels == 512 && plan.parallel_count > i32::MAX as usize / 4 {
@@ -465,7 +500,7 @@ impl DualProducts {
         let mut setup = vec![false; entry.instructions().len()];
         setup[..index].fill(true);
         let initialize = |position: usize, setup: &mut [bool]| {
-            let initial = Initializer::new(kernel, instruction.inputs()[position])?;
+            let initial = Initializer::for_rows(kernel, instruction.inputs()[position], height)?;
             for i in initial.instructions() {
                 setup[i] = false;
             }
@@ -537,7 +572,11 @@ impl DualProducts {
             }
 
             let copies = plan_reducing_loop(kernel, id, 2, &inputs).ok_or(unstable)?;
-            let misaligned = (id, "requires aligned matrix windows with 128 rows and matching channels");
+            let misaligned = if height == 256 {
+                (id, "requires aligned `BF16` windows with 256 fixed rows, 128 changing rows and 128 channels")
+            } else {
+                (id, "requires aligned matrix windows with 128 rows and matching channels")
+            };
 
             let load = |i: usize| {
                 let index = copies.loads().iter().position(|load| load.output() == inputs[i])?;
@@ -566,7 +605,7 @@ impl DualProducts {
 
                 // The product schedules have no `F16` form, although a tensor map could transfer such a matrix.
                 let matrix = MatrixCopy::entry(kernel, ValueId::new(entry.id(), op.inputs()[0]))?;
-                (matrix.data_type() != DataType::F16 && matrix.shape() == [128, channels]).then_some(matrix)
+                (matrix.data_type() != DataType::F16 && matrix.shape() == [height, channels]).then_some(matrix)
             };
 
             let mut matrix = |value| matrix(value).ok_or(misaligned);
@@ -584,6 +623,9 @@ impl DualProducts {
                     projections: [first, second],
                     reverse: false,
                     updates,
+                    update_ids: [a, b],
+                    reduction_id: work.reduction(),
+                    paired_reduction: height == 256,
                     reduction,
                 })
             } else {
@@ -629,11 +671,12 @@ impl DualProducts {
                 && let Ok(value) = body.atoms()[input.index()].r#type().as_array_type()
                 && value.rank() != 0
             {
-                if !matches!(value.static_dimensions().as_deref(), Some([128] | [128, 1])) {
+                if !matches!(value.static_dimensions().as_deref(), Some([rows] | [rows, 1]) if *rows == height) {
                     return Err(unsupported);
                 }
 
-                row_inputs.push((i, Initializer::new(kernel, instruction.inputs()[i]).ok_or(unsupported)?));
+                let initial = Initializer::for_rows(kernel, instruction.inputs()[i], height).ok_or(unsupported)?;
+                row_inputs.push((i, initial));
                 available.push(input);
             }
         }
@@ -669,7 +712,7 @@ impl DualProducts {
                 if setup[i]
                     && let Ok(array) = entry.atoms()[output.index()].r#type().as_array_type()
                     && array.rank() != 0
-                    && !matches!(array.static_dimensions().as_deref(), Some([128] | [128, 1]))
+                    && !matches!(array.static_dimensions().as_deref(), Some([rows] | [rows, 1]) if *rows == height)
                 {
                     return Err(unsupported);
                 }
@@ -693,6 +736,24 @@ impl DualProducts {
         } else {
             (early, placement)
         };
+
+        // The reduction overwrites the last 32 packed columns of the second update input. Its matrix warp
+        // must issue the read of those columns before the reduction writes them.
+        if height == 256 {
+            if !early {
+                return Err((id, "256 projection rows require early row publication"));
+            }
+            if placement != SplitProductPlacement::default()
+                || choices.is_some_and(|choices| {
+                    choices.order().is_some()
+                        || choices.matrix_order().is_some()
+                        || !choices.slots().is_empty()
+                        || !choices.copy_orders().is_empty()
+                })
+            {
+                return Err((id, "256 projection rows require the default split-product order and placement"));
+            }
+        }
 
         let mut products = Self {
             id,
@@ -753,10 +814,37 @@ impl DualProducts {
         matches!(self.sources, Sources::SplitProducts(_))
     }
 
-    /// Returns whether product `id` reads its left-hand side input from tensor memory. Only the second projection of
-    /// the whole-product schedule does.
+    /// Returns the logical number of output rows of a product in this loop.
+    pub(super) fn product_rows(&self, id: InstructionId) -> usize {
+        match &self.sources {
+            Sources::SplitProducts(inputs) if id != inputs.reduction_id => inputs.reduction.shape()[0],
+            _ => 128,
+        }
+    }
+
+    /// Returns whether product `id` reads its left-hand side input from tensor memory.
     pub(super) fn tensor_input(&self, id: InstructionId) -> bool {
-        matches!(self.sources, Sources::WholeProducts { tensor_projection, .. } if tensor_projection == id)
+        match &self.sources {
+            Sources::WholeProducts { tensor_projection, .. } => *tensor_projection == id,
+            Sources::SplitProducts(inputs) => inputs.wide() && inputs.update_ids.contains(&id),
+            Sources::Scaled(_) => false,
+        }
+    }
+
+    /// Returns the first logical column of each projection. A full 128 rows per block uses twice as many columns.
+    fn projection_columns(&self) -> [usize; 2] {
+        match &self.sources {
+            Sources::SplitProducts(inputs) if inputs.wide() => [PROJECTION_COLUMNS[0], REDUCTION_COLUMN],
+            _ => PROJECTION_COLUMNS,
+        }
+    }
+
+    /// Returns the first logical column of the reduction, which can reuse the upper half of the second projection.
+    fn reduction_column(&self) -> usize {
+        match &self.sources {
+            Sources::SplitProducts(inputs) if inputs.wide() => REDUCTION_COLUMN + 64,
+            _ => REDUCTION_COLUMN,
+        }
     }
 
     /// Reports the tensor columns and completion barriers of each block. Shared addresses include the setup
@@ -779,8 +867,8 @@ impl DualProducts {
         let matrix = self.placement.matrix_warp();
         let copy = self.placement.copy_warp();
         let sums = SUM_COLUMNS.map(|column| self.placement.column(column));
-        let projections = PROJECTION_COLUMNS.map(|column| self.placement.column(column));
-        let reduction = self.placement.column(REDUCTION_COLUMN);
+        let projections = self.projection_columns().map(|column| self.placement.column(column));
+        let reduction = self.placement.column(self.reduction_column());
         let inputs = match &self.sources {
             Sources::SplitProducts(inputs) => {
                 let layout = inputs.layout();
@@ -848,7 +936,7 @@ impl DualProducts {
             Sources::SplitProducts(inputs) => {
                 for i in 0..2 {
                     if let Projection::Ordinary { fixed, load } = inputs.projections[i] {
-                        copies[i] = Some(fixed.panel([64, inputs.columns(i)]));
+                        copies[i] = Some(fixed.panel([fixed.shape()[0] / 2, inputs.columns(i)]));
                         let columns = if inputs.split() { 128 } else { inputs.columns(i) };
                         copies[i + 2] = Some(matrix(load).panel([64, columns]));
                     }
@@ -856,7 +944,7 @@ impl DualProducts {
                         copies[i + 5] = Some(matrix(inputs.updates[i]).panel([128, inputs.block_columns()]));
                     }
                 }
-                copies[4] = Some(inputs.reduction.panel([128, inputs.block_columns()]));
+                copies[4] = Some(inputs.reduction.panel([inputs.reduction.shape()[0], inputs.block_columns()]));
             }
             Sources::Scaled(_) => {}
         }
@@ -905,19 +993,13 @@ impl DualProducts {
     /// Returns an error at the loop if the synchronization of a split-product schedule cannot be proved or if the
     /// shared memory layout would move pinned inputs, and an error if a block would need more than `maximum` bytes.
     pub(super) fn assign<Extension: KernelExtension>(
-        &self,
+        &mut self,
         kernel: &VerifiedKernel<'_, Extension>,
         plan: &mut Plan,
         maximum: usize,
     ) -> Result<(), Error> {
         let entry = kernel.definition().body().entry_region_ref();
         let provenance = entry.instructions()[self.id.index()].provenance();
-        if let Some(protocol) = &self.protocol {
-            protocol
-                .validate(self, self.copies.range().len(), self.verify)
-                .map_err(|error| error.at_instruction(self.id, provenance))?;
-        }
-
         let mut storage = Vec::new();
         for (index, instruction) in entry.instructions().iter().enumerate() {
             if self.setup(index) {
@@ -931,9 +1013,29 @@ impl DualProducts {
         }
         storage.push((slot(0), ArrayType::scalar(DataType::U32)));
         storage.sort_by_key(|(id, _)| *id);
-        let mut buffers = storage.iter().map(|(_, array)| (array.clone(), 16)).collect::<Vec<_>>();
-        buffers.push((ArrayType::new_static(DataType::U8, [self.bytes()]), MATRIX_ALIGNMENT));
-        plan.shared_memory = SharedMemory::new(buffers, maximum)?;
+
+        // Staging both pairs of reduction slabs together saves a wait and a commit per read. Keep the
+        // smaller layout available when the setup buffers or the scratch limit leave room for only one pair.
+        let allocate = |bytes| {
+            let mut buffers = storage.iter().map(|(_, array)| (array.clone(), 16)).collect::<Vec<_>>();
+            buffers.push((ArrayType::new_static(DataType::U8, [bytes]), MATRIX_ALIGNMENT));
+            SharedMemory::new(buffers, maximum)
+        };
+        let mut memory = allocate(self.bytes());
+        if matches!(memory, Err(Error::SharedMemory { .. }))
+            && let Sources::SplitProducts(inputs) = &mut self.sources
+            && inputs.paired_reduction
+        {
+            inputs.paired_reduction = false;
+            memory = allocate(self.bytes());
+        }
+        plan.shared_memory = memory?;
+
+        if let Some(protocol) = &self.protocol {
+            protocol
+                .validate(self, self.copies.range().len(), self.verify)
+                .map_err(|error| error.at_instruction(self.id, provenance))?;
+        }
 
         // The matrix buffer has the strictest alignment and normally starts at zero. Declaration order can
         // move it when only that layout fits. A pin is absolute, so that fallback must preserve its address.
@@ -1049,9 +1151,11 @@ mod tests {
 
     use crate::kernels::gpu::authoring::tmem_scaled_matmul;
     use crate::kernels::gpu::lowering::Plan;
-    use crate::kernels::gpu::lowering::tests::{assert_serializes, deserialize, integer_constant, loop_id, producer};
+    use crate::kernels::gpu::lowering::tests::{
+        assert_serializes, constant_offset, deserialize, integer_constant, loop_id, producer,
+    };
     use crate::kernels::gpu::scheduling::explicit::{RowPublication, Schedule};
-    use crate::kernels::gpu::scheduling::placement::SplitProductPlacement;
+    use crate::kernels::gpu::scheduling::placement::{SplitProductPlacement, TensorColumn, TensorView};
     use crate::kernels::gpu::scheduling::work::LoopWork;
     use crate::kernels::gpu::scheduling::{LoopSchedule, ProductSchedule};
     use crate::kernels::gpu::tests::{named_operations, operations};
@@ -1077,18 +1181,23 @@ mod tests {
 
     /// Builds two projections, two running sums and a reduction with a runtime iteration limit.
     pub(super) fn project_definition<const WIDTH: usize>() -> KernelDefinition<GpuOperation> {
+        project_rows_definition::<128, WIDTH>()
+    }
+
+    /// Varies the height of the sums independently of the 128 rows of the reduction.
+    pub(super) fn project_rows_definition<const ROWS: usize, const WIDTH: usize>() -> KernelDefinition<GpuOperation> {
         /// Reuses each projection's input tile in a sum and the first sum's weights in a reduction.
         #[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(tile = 2, column = 2))]
-        fn project<const WIDTH: usize>(
-            #[input(data_type = BF16, rank = 2, block = [128, WIDTH], index = [tile, column])] left: &Array,
-            #[input(data_type = BF16, rank = 2, block = [128, WIDTH], index = [tile, column])] right: &Array,
+        fn project<const ROWS: usize, const WIDTH: usize>(
+            #[input(data_type = BF16, rank = 2, block = [ROWS, WIDTH], index = [tile, column])] left: &Array,
+            #[input(data_type = BF16, rank = 2, block = [ROWS, WIDTH], index = [tile, column])] right: &Array,
             #[input(data_type = BF16, rank = 2)] first: &Array,
             #[input(data_type = BF16, rank = 2)] second: &Array,
             #[input(data_type = U32, rank = 0)] limit: &Array,
             #[inout(data_type = F32, rank = 2)] totals: &mut Array,
-            #[output(data_type = BF16, shape = [256, 2 * WIDTH], block = [128, WIDTH], index = [tile, column])]
+            #[output(data_type = BF16, shape = [2 * ROWS, 2 * WIDTH], block = [ROWS, WIDTH], index = [tile, column])]
             x: &mut Array,
-            #[output(data_type = BF16, shape = [256, 2 * WIDTH], block = [128, WIDTH], index = [tile, column])]
+            #[output(data_type = BF16, shape = [2 * ROWS, 2 * WIDTH], block = [ROWS, WIDTH], index = [tile, column])]
             y: &mut Array,
         ) {
             let left_matrix = left.load();
@@ -1101,8 +1210,8 @@ mod tests {
             let end = limit.load() / scalar::<u32>(128);
             let count = end.maximum(start).minimum(scalar::<u32>(2)) - start;
 
-            let mut first_sum = zeros::<f32>([128, WIDTH]);
-            let mut second_sum = zeros::<f32>([128, WIDTH]);
+            let mut first_sum = zeros::<f32>([ROWS, WIDTH]);
+            let mut second_sum = zeros::<f32>([ROWS, WIDTH]);
             let mut offset = 0u32;
 
             #[bound(2)]
@@ -1140,10 +1249,11 @@ mod tests {
             y.store(second_sum as bf16);
         }
 
-        let matrix = ArrayType::new_static(DataType::BF16, [256, 2 * WIDTH]);
+        let fixed = ArrayType::new_static(DataType::BF16, [2 * ROWS, 2 * WIDTH]);
+        let changing = ArrayType::new_static(DataType::BF16, [256, 2 * WIDTH]);
         let limit = ArrayType::scalar(DataType::U32);
         let totals = ArrayType::new_static(DataType::F32, [256, 2 * WIDTH]);
-        project::definition::<WIDTH>(&matrix, &matrix, &matrix, &matrix, &limit, &totals).unwrap()
+        project::definition::<ROWS, WIDTH>(&fixed, &fixed, &changing, &changing, &limit, &totals).unwrap()
     }
 
     /// Checks that pinning the launch selects the same implementation as requiring the two-block schedule.
@@ -1372,6 +1482,39 @@ mod tests {
     }
 
     #[test]
+    fn test_dual_products_new_wide_rows() {
+        let definition = project_rows_definition::<256, 128>();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let target = target();
+        let schedule = KernelSchedule::new();
+
+        // Both pairs of slabs can share a bulk group. A smaller allocation keeps the two transfers separate.
+        let options = cluster_options(448).with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
+        let paired = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        let limited = schedule.with_maximum_scratch_bytes(200 * 1024);
+        let compact = Plan::new(&kernel, &target, &options, &limited).unwrap();
+        assert_eq!(paired.shared_memory.bytes, compact.shared_memory.bytes + 16 * 1024);
+
+        // A pin that is valid for 128 rows would put the second projection in the middle of the first one.
+        let placement =
+            SplitProductPlacement::new(|pins| pins.tensor(TensorView::Projection(1), TensorColumn::new(320)?)).unwrap();
+        let default = SplitProductPlacement::default();
+        let order = "256 projection rows require the default split-product order and placement";
+        let early = "256 projection rows require early row publication";
+        for (publication, placement, reason) in
+            [(RowPublication::Early, placement, order), (RowPublication::Together, default, early)]
+        {
+            let request = Schedule::split_products(&step, publication, placement).unwrap();
+            let options = cluster_options(448).with_loop_schedule(request);
+            let error = Compiler.admit(&kernel, &target, &options, &schedule).unwrap_err();
+            let KernelCompilationError::Unsupported { requested, .. } = error else { panic!() };
+            assert_eq!(requested, format!("cannot apply `Products(SplitProducts)` ({reason})"));
+        }
+    }
+
+    #[test]
     fn test_dual_products_new_tuning_key() {
         let definition = project_definition::<256>();
         let kernel = definition.verify().unwrap();
@@ -1488,6 +1631,46 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_split_product_dual_products_with_wide_rows() {
+        let context = Context::new();
+        let module = lower(&context, &project_rows_definition::<256, 128>(), ProductSchedule::SplitProducts);
+
+        // The 256-row updates read packed tensor memory. Only the 128-row reduction reads a transpose, and its
+        // contraction spans all 256 rows of the exchanged tile.
+        let mut updates = Vec::new();
+        let mut reductions = 0;
+        for operation in operations(&module) {
+            if operation.name().as_str() != Ok("llvm.call_intrinsic") {
+                continue;
+            }
+            match operation.string_attribute("intrin").unwrap().string().as_str().unwrap() {
+                "llvm.nvvm.tcgen05.mma.tensor" => {
+                    let descriptor = integer_constant(operation.operand_value(3).unwrap());
+                    assert_eq!(((descriptor >> 24) & 31) * 16, 256);
+                    updates.push(constant_offset(operation.operand_value(1).unwrap()));
+                }
+                "llvm.nvvm.tcgen05.mma.shared" => {
+                    let descriptor = integer_constant(operation.operand_value(3).unwrap());
+                    if descriptor & (1 << 15) != 0 {
+                        assert_eq!(((descriptor >> 24) & 31) * 16, 128);
+                        reductions += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Each group must pack its 64 values within the columns it read. Each instruction reads eight
+        // packed columns, starting a quarter of the way into the projection.
+        let expected = [288, 416].into_iter().flat_map(|base| (0..8).map(move |step| base + step * 8));
+        assert_eq!(updates, expected.collect::<Vec<_>>());
+        assert_eq!(reductions, 16);
+        let [copy] = named_operations(&module, "nvvm.cp.async.bulk.shared.cluster.shared.cta");
+        assert_eq!(integer_constant(copy.operand_value(3).unwrap()), 128 * 64 * 2);
+        assert_serializes(&module);
+    }
+
+    #[test]
     fn test_lowering_split_product_dual_products() {
         let context = Context::new();
         for (definition, partitions) in [(project_definition::<256>(), 1), (project_definition::<512>(), 2)] {
@@ -1580,6 +1763,7 @@ mod tests {
         let session = gpu_session();
         for (definition, selection, limits) in [
             (project_definition::<128>(), ProductSchedule::SplitProducts, &[256u32, 128][..]),
+            (project_rows_definition::<256, 128>(), ProductSchedule::SplitProducts, &[256, 128]),
             (project_definition::<256>(), ProductSchedule::WholeProducts, &[256]),
             (scaled_definition::<0>(), ProductSchedule::SplitProducts, &[256]),
         ] {

@@ -52,6 +52,9 @@ pub(super) struct ProductLoop<'a> {
     /// Number of columns in each sum and in the reduction, which is 128, 256 or 512.
     channels: usize,
 
+    /// Number of rows of the projections and sums. The reduction always has 128 rows.
+    height: usize,
+
     /// Number of block-scaled products among the five, which is zero, one or five. A single one is always the first
     /// projection.
     scaled: usize,
@@ -178,6 +181,19 @@ impl<'a> ProductLoop<'a> {
             _ => return Err((store, "requires a reduction with 128 rows and a supported channel count")),
         };
 
+        // The rows shared with the reduction span its contracted dimension. Only dense split products with 128 channels
+        // have room for two complete 128-row panels.
+        let shared = array(first).ok_or(unsupported)?;
+        let height = match shared.static_dimensions().as_deref() {
+            Some([128, 128]) => 128,
+            Some([256, 128])
+                if split_products && channels == 128 && scaled == 0 && shared.data_type() == DataType::BF16 =>
+            {
+                256
+            }
+            _ => return Err(unsupported),
+        };
+
         // Place the sum that shares its rows with the reduction first, independent of instruction order.
         let unsupported = (id, "requires exactly two carried sums, one sharing its rows with the reduction");
         let mut sums = [None; 2];
@@ -189,7 +205,7 @@ impl<'a> ProductLoop<'a> {
             let (_, contribution) = producers.addition(position).ok_or(unsupported)?;
             let product = product(contribution).ok_or(unsupported)?;
             if product_axes(instructions[product.index()].operation()) != Some([1, 0])
-                || !is_matrix(input, [128, channels])
+                || !is_matrix(input, [height, channels])
             {
                 return Err(unsupported);
             }
@@ -209,7 +225,7 @@ impl<'a> ProductLoop<'a> {
         products.retain(|product| ![a.product, b.product, reduction].contains(product));
         let &[x, y] = products.as_slice() else { return Err(unsupported) };
         let mut projections = [x, y];
-        let narrow = split_products && array(a.rows).ok_or(unsupported)?.data_type() == DataType::F8E4M3FN;
+        let narrow = split_products && shared.data_type() == DataType::F8E4M3FN;
         if scaled == 5 || narrow {
             if projections.iter().any(|id| !is_matrix(instructions[id.index()].outputs()[0], [128, 128])) {
                 return Err(unsupported);
@@ -240,7 +256,17 @@ impl<'a> ProductLoop<'a> {
             }
         }
 
-        Ok(Self { instruction: id, producers, projections, sums: [a, b], reduction, destination, channels, scaled })
+        Ok(Self {
+            instruction: id,
+            producers,
+            projections,
+            sums: [a, b],
+            reduction,
+            destination,
+            channels,
+            height,
+            scaled,
+        })
     }
 
     /// Returns the loop binding these inputs and outputs.
@@ -286,6 +312,11 @@ impl<'a> ProductLoop<'a> {
     /// Returns the number of columns in each sum and the reduction.
     pub(super) fn channels(&self) -> usize {
         self.channels
+    }
+
+    /// Returns the number of rows of the projections and sums.
+    pub(super) fn height(&self) -> usize {
+        self.height
     }
 
     /// Returns the number of products that require block scales.

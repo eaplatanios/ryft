@@ -57,8 +57,8 @@
 //! load any other completed allocation. The four computation warps load their own selections. A CTA barrier orders
 //! those reads before an overwrite or release. Lowering emits the proxy, load and store fences.
 //!
-//! With 128 threads, thread zero issues tensor memory products. In a specialized CTA of 192 threads, thread 128 issues
-//! them and the last warp copies the next tiles of a pipelined loop. If a warp elects its issuer, these threads
+//! With 128 threads, thread zero issues tensor memory products. In a specialized CTA of 192 or 320 threads, thread
+//! 128 or 256 issues them and the last warp copies the next tiles. If a warp elects its issuer, these threads
 //! represent the elected one in the replay. Each tile stays reserved until its producer waits and the CTA publishes the
 //! copy. Reuse also requires a barrier after the last reader, including a product that reads the tile directly. With
 //! 256 threads the first 128 run the product ring. The second warpgroup reads the preceding result from one half of the
@@ -89,7 +89,8 @@ use ryft_core::{
 };
 
 use crate::kernels::gpu::{
-    DEFERRED_STORE_THREADS, MAXIMUM_COPY_GROUPS, SPECIALIZED_THREADS, TmemSlice, WGMMA_MAXIMUM_STAGES, tensor_issuer,
+    DEFERRED_STORE_THREADS, MAXIMUM_COPY_GROUPS, PAIRED_ROW_THREADS, SPECIALIZED_THREADS, TmemSlice,
+    WGMMA_MAXIMUM_STAGES, tensor_issuer,
 };
 
 /// Maximum cost of a communication replay or of the finite prefixes used to prove a collective loop.
@@ -696,7 +697,10 @@ impl CtaSynchronization {
     /// Assigns separate warps to products and copies before recording events. Ordinary kernels can use the same CTA
     /// size and distribute copies over all threads.
     pub(super) fn with_specialized_warps(mut self, specialized: bool) -> Self {
-        debug_assert!(!specialized || matches!(self.participants.get(), SPECIALIZED_THREADS | DEFERRED_STORE_THREADS));
+        debug_assert!(
+            !specialized
+                || matches!(self.participants.get(), SPECIALIZED_THREADS | DEFERRED_STORE_THREADS | PAIRED_ROW_THREADS)
+        );
         self.specialized = specialized;
         self
     }
@@ -3279,7 +3283,7 @@ pub(super) enum ProductAction {
     /// The matrix issuer waits for all converted rows before starting the accumulating product.
     WaitForRows,
 
-    /// The matrix issuer starts the instructions of an explicit product that releases its left-hand side input early.
+    /// The matrix issuer starts a product without releasing the shared input. A second issue follows it.
     Multiply,
 
     /// The matrix issuer signals the last read of the left-hand side input by the instructions that it has started.
@@ -3562,6 +3566,10 @@ impl ProductSynchronization {
             return self.simulate_explicit(copy, early);
         }
 
+        if self.rows.first() == Some(&ProductAction::Initialize { warps: 8 }) {
+            return self.simulate_paired_rows(copy);
+        }
+
         // A pipeline can omit either product. The computation warps then read only staged inputs or only store tiles.
         let input = ProductAction::WaitForInput;
         let rows = ProductAction::WaitForRows;
@@ -3744,6 +3752,96 @@ impl ProductSynchronization {
                 apply(ProductAction::Drain, count)?;
             }
 
+            if slots.iter().any(|slot| slot.readers != [false; 2]) {
+                return Err(SynchronizationError::Barrier {
+                    instruction,
+                    reason: "exits with an unobserved product publication",
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Replay two row groups sharing one copy per iteration. Each group owns one projection slot and one
+    /// publication slot. The first update leaves the input live until the second update commits both reads.
+    fn simulate_paired_rows(&self, copy: ProductAction) -> Result<(), SynchronizationError> {
+        use ProductAction::{
+            Accumulate, Drain, Initialize, Multiply, Project, Publish, WaitForInitial, WaitForInput, WaitForProjection,
+            WaitForReuse, WaitForRows,
+        };
+
+        let instruction = self.instruction;
+        let initialize = Initialize { warps: 8 };
+        let publish = Publish { warps: 4 };
+        if self.products
+            != [
+                WaitForInitial,
+                WaitForInput,
+                Project,
+                Project,
+                WaitForRows,
+                Multiply,
+                WaitForInput,
+                Project,
+                WaitForRows,
+                Accumulate,
+                Project,
+            ]
+            || self.rows != [initialize, WaitForProjection, publish, Drain]
+        {
+            return Err(SynchronizationError::Barrier {
+                instruction,
+                reason: "requires alternating products and independent publication by both row groups",
+            });
+        }
+
+        for count in 0..=4 * self.stages + 1 {
+            let mut slots = [ProductSlot::default(); ProductBarrier::count(MAXIMUM_COPY_GROUPS)];
+            let mut apply = |action: ProductAction, step: usize| {
+                let iteration = step - action.distance(self.stages);
+                let barrier = action.barrier();
+                let width = barrier.slots(self.stages);
+                let index = barrier.offset(self.stages) + iteration % width;
+                let reused = action == Accumulate && iteration + self.stages < count;
+                let observed = action != Accumulate || iteration + 1 == count;
+                slots[index].apply(instruction, action, iteration / width, observed, reused)
+            };
+
+            apply(initialize, 0)?;
+            apply(WaitForInitial, 0)?;
+            for iteration in 0..count.min(self.stages) {
+                apply(copy, iteration)?;
+            }
+            if count == 0 {
+                continue;
+            }
+
+            apply(WaitForInput, 0)?;
+            apply(Project, 0)?;
+            apply(Project, 1)?;
+            for iteration in 0..count {
+                for group in 0..2 {
+                    let ordinal = 2 * iteration + group;
+                    apply(WaitForProjection, ordinal)?;
+                    apply(publish, ordinal)?;
+                    apply(WaitForRows, ordinal + 1)?;
+                    if group == 1 {
+                        apply(Accumulate, iteration + 1)?;
+                        if iteration + self.stages < count {
+                            apply(WaitForReuse, iteration + self.stages)?;
+                            apply(copy, iteration + self.stages)?;
+                        }
+                    }
+                    if iteration + 1 < count {
+                        if group == 0 {
+                            apply(WaitForInput, iteration + 1)?;
+                        }
+                        apply(Project, ordinal + 2)?;
+                    }
+                }
+            }
+            apply(Drain, count)?;
             if slots.iter().any(|slot| slot.readers != [false; 2]) {
                 return Err(SynchronizationError::Barrier {
                     instruction,
@@ -4946,6 +5044,13 @@ mod tests {
                     reason: "issue, commit, and wait require the elected CTA thread",
                 }),
             );
+        }
+
+        // A second group of row warps moves the matrix warp past both groups.
+        for (threads, issuer) in [(192, 128), (320, 256)] {
+            let mut synchronization = fixture(threads).with_specialized_warps(true);
+            let wait = SynchronizationEvent::WaitTensorMemory { token: value(4) };
+            assert_eq!(synchronization.record(issuer, instruction(3), wait), Ok(()));
         }
     }
 

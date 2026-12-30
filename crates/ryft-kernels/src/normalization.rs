@@ -2306,14 +2306,14 @@ fn with_masked_reads<Extension: KernelExtension>(
                 return true;
             }
 
-            // The last grid point has the smallest valid part, unless verification must enumerate the grid.
+            // The window with the greatest starts has the smallest valid part along each axis.
             let is_mutable = parameter.access() != KernelParameterAccess::ReadOnly;
             let qualification = WindowQualification::new(call.grid(), parameter, is_mutable);
             let shape = parameter.r#type().static_shape().unwrap();
             if let Some(axes) = path.root_slice_axes(parameter.referent_type())
                 && let Some(point) = &last_point
                 && !matches!(qualification, WindowQualification::Enumerate)
-                && let Ok(window) = parameter.mapping().evaluate_window(point, shape.dimensions())
+                && let Ok(window) = parameter.mapping().maximal_window(call.grid(), point, shape.dimensions())
             {
                 return axes.iter().zip(window.valid_shape()).all(|(axis, valid)| axis.start() + axis.size() <= valid);
             }
@@ -2793,6 +2793,21 @@ mod tests {
         ) {
             y.store(x.slice([0..2]).load_or(0.0) + x.slice([2..4]).load_or(0.0));
         }
+        #[kernel(crate = "crate", grid(i = 2, j = 2))]
+        fn reversed(
+            #[input(
+                data_type = F32,
+                rank = 1,
+                block = [4],
+                index = [2 * i + (x.shape()[0] / 7 - (j + 1))],
+                boundary = masked,
+            )]
+            x: &Array,
+            #[output(data_type = F32, shape = [8], block = [2], index = [2 * i + (x.shape()[0] / 7 - (j + 1))])]
+            y: &mut Array,
+        ) {
+            y.store(x.slice([0..2]).load_or(0.0) + x.slice([2..4]).load_or(0.0));
+        }
         #[kernel(crate = "crate", grid(i = 4))]
         fn repeated(
             #[input(data_type = F32, rank = 1, block = [4], index = [i % 3], boundary = masked)] x: &Array,
@@ -2833,6 +2848,18 @@ mod tests {
                 "%7:f32[2] = masked_load [transforms=[slice(axes=[2:4])]] %0 %5 %6",
             ],
         );
+
+        // The reversed digit puts the partial window at (1, 0). It needs the same mask as the ordered traversal.
+        let reversed = reversed::definition(&ArrayType::new_static(DataType::F32, [14])).unwrap();
+        reversed.verify_with_limit(0).unwrap();
+        assert_eq!(
+            loads(&normalized(reversed), " %0"),
+            [
+                "let %4:f32[2] = reference_read [transforms=[slice(axes=[0:2])]] %0",
+                "%8:f32[2] = masked_load [transforms=[slice(axes=[2:4])]] %0 %6 %7",
+            ],
+        );
+
         let definition = normalized(repeated::definition(&ArrayType::new_static(DataType::F32, [10])).unwrap());
         assert_eq!(
             loads(&definition, " %0"),

@@ -71,6 +71,8 @@ impl MatrixOrder {
     /// with [`Schedule::with_split_product_order`] before calling this function. Attach the result to the same
     /// schedule with [`Schedule::with_matrix_order`].
     ///
+    /// Projections with 256 rows require the default order and placement.
+    ///
     /// # Errors
     ///
     /// Rejects a schedule that is not a split-product schedule of `step`, a missing or ambiguous reduction, an
@@ -87,7 +89,7 @@ impl MatrixOrder {
         let reduction = step.body().only_reduction()?.product()?;
         let (channels, panels) = split_products::dimensions(step, projections, &reduction)?;
         Self::new(step, |issuer| {
-            for issue in split_products::issues(channels, panels, early, choices.order()) {
+            for issue in split_products::issues(channels, panels, early, false, choices.order()) {
                 match issue {
                     Issue::Wait(CopyWait::Current(signal)) => issuer.wait(signal)?,
                     Issue::Wait(CopyWait::Previous(signal)) => issuer.wait_previous(signal)?,

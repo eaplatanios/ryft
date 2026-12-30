@@ -12,7 +12,7 @@
 //!
 //! # Division of Rows and Columns
 //!
-//! In every product, the block with cluster rank `r` supplies 64 rows of the left-hand side input and the part of
+//! With 128 projection rows, block `r` supplies 64 rows of the left-hand side input and the part of
 //! the right-hand side input that belongs to half of the output columns. A cluster computes `C = min(N, 256)` output
 //! columns of `P`, `Q` and `D`, starting at `c`. For 512 channels, two clusters share each grid point and `c` is 0 or
 //! 256.
@@ -52,6 +52,12 @@
 //!                      block 0                 block 1
 //! ```
 //!
+//! With 256 projection rows, block `r` keeps 128 rows of `A` and `B`. Each row warp handles 32 rows and 64
+//! columns of `U` and `V`. The first four warps cover the first 64 columns, the next four cover the rest.
+//! Each group packs its `BF16` update input into 32 of its own columns, starting at [`PACKED_OFFSET`] within
+//! the projection for the first group. Each block still supplies 64 rows of `X` and `Y`, computes 64
+//! rows of `D` and exchanges one quadrant of `W`. Each quadrant now holds 128 rows and 64 columns.
+//!
 //! # Panels
 //!
 //! In this module a _panel_ is the part of a projection's contracted dimension that a block stages at a time. A slot of
@@ -75,7 +81,9 @@ use ryft_mlir::{Block, DetachedBlock};
 
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::dual::work::ProductLoop;
-use crate::kernels::gpu::lowering::dual::{DualProducts, Projection, Sources, SplitProductSources, TILE_BYTES};
+use crate::kernels::gpu::lowering::dual::{
+    DualProducts, PACKED_OFFSET, Projection, Sources, SplitProductSources, TILE_BYTES,
+};
 use crate::kernels::gpu::lowering::memory::Reduction;
 use crate::kernels::gpu::lowering::pipeline::MatrixCopy;
 use crate::kernels::gpu::lowering::placement::slot;
@@ -83,7 +91,7 @@ use crate::kernels::gpu::lowering::tiles::{MatrixInput, TileLayout};
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, append, element_type};
 use crate::kernels::gpu::scheduling::explicit::SplitProductChoices;
 use crate::kernels::gpu::scheduling::placement::{
-    Completion, PROJECTION_COLUMNS, REDUCTION_COLUMN, SIGNALS, SUM_COLUMNS, TENSOR_COLUMNS,
+    Completion, PROJECTION_COLUMNS, SIGNALS, SUM_COLUMNS, TENSOR_COLUMNS,
 };
 use crate::kernels::gpu::scheduling::split_products::{
     CopyWait, Issue, Layout, MatrixSource, REDUCTION_THREADS, ROW_THREADS, RowAction, SplitProductOrder,
@@ -98,6 +106,10 @@ pub(crate) use self::barriers::SplitProductBarriers;
 impl SplitProductSources {
     /// Binds the layout to the sizes of the input panels and the optional packed input.
     pub(super) fn layout(&self) -> Layout {
+        if self.wide() {
+            return Layout::wide_rows();
+        }
+
         let panels = [0, 1].map(|i| match self.projections[i] {
             Projection::Ordinary { fixed, .. } => fixed.panel([64, self.columns(i)]).bytes(),
             Projection::Scaled(_) => 0,
@@ -109,7 +121,7 @@ impl SplitProductSources {
 
     /// Returns the byte offset of the tiles with one value per row, which follow the reduction buffers.
     pub(super) fn rows(&self) -> usize {
-        self.layout().exchange().end + Reduction::SPLIT_PRODUCT_SHARED_BYTES
+        self.layout().exchange().end + Reduction::split_product_shared_bytes(self.paired_reduction)
     }
 }
 
@@ -186,7 +198,8 @@ impl Protocol {
         });
 
         let rows = inputs.map(|inputs| inputs.reduction.data_type());
-        Self::build(products.channels, panels, rows, early, order, |requested, shape| {
+        let wide = inputs.is_some_and(SplitProductSources::wide);
+        Self::build(products.channels, panels, rows, early, wide, order, |requested, shape| {
             let inputs = inputs.unwrap();
             let changing = |i: usize| products.copies.loads()[i].matrix().unwrap();
             let source = match requested {
@@ -246,6 +259,9 @@ impl Protocol {
         let mixed = dense.is_some() && packed.is_some();
         let columns = products.channels.min(256);
         let split = self.split();
+        let wide = dense.is_some_and(SplitProductSources::wide);
+        let fixed_rows = if wide { 128 } else { 64 };
+        let projection_columns = products.projection_columns();
 
         let zero = lowering.index(block, 0)?;
         let width = lowering.index(block, columns / 2)?;
@@ -292,7 +308,7 @@ impl Protocol {
         // `lane` is the tensor memory address of column 0 in the tensor memory rows that belong to the current warp.
         // Warps whose indices differ by a multiple of four share the same tensor memory rows.
         let lane = lowering.tmem_lane(block, tensor)?;
-        let result = lowering.add_offset(block, tensor, placement.column(REDUCTION_COLUMN))?;
+        let result = lowering.add_offset(block, tensor, placement.column(products.reduction_column()))?;
         let shared =
             append(block, memref::extract_aligned_pointer_as_index(lowering.pipeline_barriers.unwrap(), location)?)?;
         let shared = append(block, arith::index_castui(shared, word, location)?)?;
@@ -351,16 +367,23 @@ impl Protocol {
 
                     // Every invariant matrix that fits in one panel stays in shared memory for the whole loop,
                     // including the columns of the reduction's right-hand side input that this block supplies.
-                    let matrix = inputs.reduction.panel([128, inputs.block_columns()]);
+                    let matrix = inputs.reduction.panel([2 * fixed_rows, inputs.block_columns()]);
                     let window = lowering.window(block, source(matrix), &[zero, column], &matrix.shape())?;
                     let mut windows = Vec::with_capacity(3);
                     windows.push((matrix, window, right));
+                    let fixed_start = if wide {
+                        let height = lowering.index(block, fixed_rows)?;
+                        append(block, arith::muli(lowering.pair_rank.unwrap(), height, location)?)?
+                    } else {
+                        first_row
+                    };
                     for (i, &address) in fixed.iter().enumerate() {
                         if let Projection::Ordinary { fixed, .. } = inputs.projections[i]
                             && inputs.columns(i) == products.channels
                         {
-                            let matrix = fixed.panel([64, products.channels]);
-                            let window = lowering.window(block, source(matrix), &[first_row, zero], &matrix.shape())?;
+                            let matrix = fixed.panel([fixed_rows, products.channels]);
+                            let window =
+                                lowering.window(block, source(matrix), &[fixed_start, zero], &matrix.shape())?;
                             windows.push((matrix, window, address));
                         }
                     }
@@ -565,7 +588,7 @@ impl Protocol {
                     let load = &copies.loads()[load];
                     let types = [invariant.data_type(), load.matrix().unwrap().data_type()];
                     let columns = inputs.columns(i);
-                    let output = this.add_offset(block, tensor, placement.column(PROJECTION_COLUMNS[i]))?;
+                    let output = this.add_offset(block, tensor, placement.column(projection_columns[i]))?;
                     let halves = layout.halves();
                     let tile = TileLayout::swizzled_matrix(load.output(), 64, columns / halves, false, types[1]);
                     let input = if split { slots(block, phase)?[i] } else { dynamic[i] };
@@ -575,16 +598,12 @@ impl Protocol {
                         let offset = layout.projection(i, half).start;
                         let left = this.add_offset(block, fixed[i], offset)?;
                         let right = this.add_offset(block, input, offset)?;
-                        this.issue_split_product(
-                            block,
-                            left,
-                            MatrixInput::new(tile, right),
-                            output,
-                            128,
-                            types,
-                            panel + half != 0,
-                            false,
-                        )?;
+                        let right = MatrixInput::new(tile, right);
+                        if wide {
+                            this.issue_wide_product(block, left, right, output, false)?;
+                        } else {
+                            this.issue_split_product(block, left, right, output, 128, types, panel + half != 0, false)?;
+                        }
                     }
                     this.commit_split_product(block, barriers.completion(complete), 0b11)
                 };
@@ -660,18 +679,17 @@ impl Protocol {
                                 let input = if split { slots(block, phase)?[i] } else { updates[slot] };
                                 for half in 0..halves {
                                     let [lhs, rhs] = layout.update_inputs(half);
-                                    let lhs = this.add_offset(block, left[i], lhs.start)?;
                                     let rhs = this.add_offset(block, input, rhs.start)?;
-                                    this.issue_split_product(
-                                        block,
-                                        lhs,
-                                        MatrixInput::new(tile, rhs),
-                                        output,
-                                        columns,
-                                        types,
-                                        true,
-                                        false,
-                                    )?;
+                                    let rhs = MatrixInput::new(tile, rhs);
+                                    if wide {
+                                        // The first projection feeds the second sum, and vice versa.
+                                        let start = placement.column(projection_columns[slot] + PACKED_OFFSET);
+                                        let lhs = this.add_offset(block, tensor, start)?;
+                                        this.issue_wide_product(block, lhs, rhs, output, true)?;
+                                    } else {
+                                        let lhs = this.add_offset(block, left[i], lhs.start)?;
+                                        this.issue_split_product(block, lhs, rhs, output, columns, types, true, false)?;
+                                    }
                                     let completion = if half + 1 < halves {
                                         Completion::Partial(slot)
                                     } else {
@@ -686,7 +704,7 @@ impl Protocol {
                                 this.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
                                 let layout = TileLayout::swizzled_matrix(
                                     inputs.reduction.input(),
-                                    128,
+                                    2 * fixed_rows,
                                     inputs.block_columns(),
                                     true,
                                     data_type,
@@ -733,7 +751,7 @@ impl Protocol {
                 offset += load.bytes();
             }
 
-            let projection = this.add_offset(block, lane, placement.column(PROJECTION_COLUMNS[0]))?;
+            let projection = this.add_offset(block, lane, placement.column(projection_columns[0]))?;
             this.product_iterations(block, count, &[], |this, block, iteration, _| {
                 let phase = append(block, arith::andi(iteration, one, location)?)?;
                 let index = append(block, arith::index_castui(iteration, index_type, location)?)?;
@@ -804,13 +822,17 @@ impl Protocol {
                             this.join_split_product_rows(block, &barriers, Some(space))?;
                         }
                         RowAction::Arrive { signal, exchange: send } => {
-                            // The first four warps can stage the next iteration's rows while the fifth waits for
-                            // the peer. All eight warps rejoin after staging, before reading the new rows.
+                            // With wide rows the reduction warp waits for the peer. All eight row warps
+                            // can start the next iteration as soon as the transfer is in flight.
                             this.when(block, if send { sender } else { first }, |block| {
                                 if send {
                                     let bytes = layout.as_ref().unwrap().quadrant(0).len();
                                     let received = barriers.completion(Completion::Received);
-                                    this.exchange_rows(block, rank, left[0], exchange, received, phase, bytes)?;
+                                    this.exchange_rows(block, rank, left[0], exchange, received, bytes, wide)?;
+                                    if wide {
+                                        return Ok(());
+                                    }
+                                    this.wait_cluster_barrier(block, received, phase)?;
                                 }
                                 this.signal_leader(block, &barriers, signal)
                             })?;
@@ -832,6 +854,14 @@ impl Protocol {
                     this.pipeline_store_window(block, &copies.stores()[0], |i| captures[i].as_ref().unwrap(), index)?;
                 let destination = this.window(block, &full, &[zero, first_channel], &[128, columns])?;
 
+                // The matrix warp needs both incoming quadrants before it can issue the reduction.
+                if wide {
+                    this.when(block, reducer, |block| {
+                        this.wait_cluster_barrier(block, barriers.completion(Completion::Received), phase)?;
+                        this.signal_leader(block, &barriers, Completion::Ready)
+                    })?;
+                }
+
                 this.acquire_split_product(block, &barriers, Completion::Reduced, phase)?;
                 this.reduce_split_product(
                     block,
@@ -842,6 +872,7 @@ impl Protocol {
                     reduction_slots,
                     reducer,
                     self.reduction_steps(),
+                    products.sources.paired_reduction(),
                     &barriers,
                 )?;
 
@@ -876,9 +907,9 @@ impl Protocol {
 }
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Sends one quadrant of this block's transformed rows to the peer and waits for the one that the peer sends.
+    /// Sends one quadrant of this block's transformed rows to the peer.
     ///
-    /// The 64 rows of each block consist of two contiguous quadrants with 64 columns each. The caller has already
+    /// Each block computes two quadrants with 64 columns each. The caller has already
     /// stored the diagonal quadrant (i.e., the one whose columns have the same range as the block's rows) in the
     /// local exchange tile. This function copies the other one into the exchange tile of the peer. The copies in both
     /// directions must complete before the reduction reads the tiles, so the caller signals the matrix warp only
@@ -888,11 +919,11 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     ///   - `block`: MLIR block that receives the operations.
     ///   - `rank`: Cluster rank of this block as a 32-bit integer.
-    ///   - `source`: Shared memory address of this block's 64 rows, in bytes.
+    ///   - `source`: Shared memory address of this block's source tile, in bytes.
     ///   - `exchange`: Shared memory address of the exchange tile, in bytes. Its offset is equal in both blocks.
     ///   - `received`: Local completion barrier for the incoming quadrant.
-    ///   - `phase`: Parity of the barrier phase to wait for.
     ///   - `bytes`: Size of one quadrant in bytes.
+    ///   - `wide`: Whether the shared source holds only the outgoing quadrant.
     #[allow(clippy::too_many_arguments)]
     fn exchange_rows(
         &self,
@@ -901,19 +932,18 @@ impl<'c, 't> Lowering<'c, 't> {
         source: KernelValue<'c, 't>,
         exchange: KernelValue<'c, 't>,
         received: KernelValue<'c, 't>,
-        phase: KernelValue<'c, 't>,
         bytes: usize,
+        wide: bool,
     ) -> Result<(), Error> {
         let location = self.location;
         let one = self.integer(block, 32, 1)?;
         let peer = append(block, arith::xori(rank, one, location)?)?;
         let bytes = self.integer(block, 32, bytes as u64)?;
-        let source = self.row_major_index(block, peer, bytes, source)?;
+        let source = if wide { source } else { self.row_major_index(block, peer, bytes, source)? };
         let source = self.shared_pointer_at(block, source)?;
         let destination = self.row_major_index(block, rank, bytes, exchange)?;
         let destination = self.shared_pointer_at(block, destination)?;
-        self.send_rows(block, peer, source, destination, received, bytes)?;
-        self.wait_cluster_barrier(block, received, phase)
+        self.send_rows(block, peer, source, destination, received, bytes)
     }
 }
 

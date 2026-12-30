@@ -145,8 +145,8 @@
 //! grid axis, which orders the grid points that share a window. Qualification also skips enumeration for a
 //! [mixed-radix tiling](BlockMapping::has_mixed_radix_tiling), which never repeats a window. For read-only parameters,
 //! [tiling counts](BlockMapping::tiling_counts) suffice even when an unused grid axis repeats a window. In each case,
-//! interpreting the mapping at the maximal grid point checks every window's bounds and the coverage of a write-only
-//! output. Qualification likewise skips grid enumeration for a read-only or read-write parameter whose mapping starts
+//! checking the greatest start along each axis proves every window's bounds and the coverage of a write-only output.
+//! Qualification likewise skips grid enumeration for a read-only or read-write parameter whose mapping starts
 //! are each affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead instructions),
 //! provided any non-atomic, non-empty mutations have at most one unseparated varying grid axis and that axis is
 //! sequential, where a varying grid axis is separated when some block axis advances along it by at least its logical
@@ -472,7 +472,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
             unmasked_accesses.extend(initialization.unmasked_accesses);
         }
 
-        let maximal_point = (points.len() != 0).then(|| extents.iter().map(|&extent| extent - 1).collect::<Vec<_>>());
+        let last_point = (points.len() != 0).then(|| extents.iter().map(|&extent| extent - 1).collect::<Vec<_>>());
         let mut valid_shapes = BTreeMap::new();
 
         for (parameter, declaration) in call.parameters().iter().enumerate() {
@@ -486,7 +486,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
             let shape = addressing.r#type().static_shape().unwrap();
 
             if !matches!(windows[parameter], WindowQualification::Enumerate) {
-                let Some(maximal_point) = &maximal_point else {
+                let Some(last_point) = &last_point else {
                     if declaration.access() == KernelParameterAccess::WriteOnly && addressing.element_count() != 0 {
                         return Err(KernelInitializationError::IncompleteOutput { parameter });
                     }
@@ -494,9 +494,8 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                     continue;
                 };
 
-                // These proofs have monotone starts. Evaluating the maximal point checks bounds and arithmetic for the
-                // whole grid and gives the smallest valid masked extent along each axis.
-                let last = mapping.evaluate_window(maximal_point, shape.dimensions())?;
+                // The largest starts give the smallest valid masked extent along each axis.
+                let last = mapping.maximal_window(call.grid(), last_point, shape.dimensions())?;
                 if mapping.boundary_policy() == BoundaryPolicy::Masked {
                     valid_shapes.insert(root, last.valid_shape());
                 }
@@ -641,6 +640,26 @@ impl BlockMapping {
                 DimensionValue::new(r#type, coordinate).map_err(ProgramError::from)
             })
             .collect()
+    }
+
+    /// Returns the window with the greatest starts for a non-empty grid qualified without enumeration.
+    pub(crate) fn maximal_window(
+        &self,
+        grid: &Grid,
+        last_point: &[usize],
+        array_shape: &[usize],
+    ) -> Result<BlockWindow, KernelInitializationError> {
+        // Reversed digits reach their maximum at coordinate zero. The tiling proof checks every instruction and bounds
+        // each count times its block extent, so we can compute the greatest starts directly.
+        if self.program().instructions().iter().any(|instruction| {
+            matches!(instruction.operation(), ArrayIrOperation::Dimension(DimensionOperation::Sub(_)))
+        }) && let Some(counts) = self.tiling_counts(grid)
+        {
+            let starts = counts.iter().zip(self.block_shape()).map(|(&count, &width)| (count - 1) * width).collect();
+            return Ok(self.window(starts, array_shape)?);
+        }
+
+        self.evaluate_window(last_point, array_shape)
     }
 
     /// Evaluates this mapping at the concrete grid `coordinates` for an array with `array_shape`.
@@ -2000,8 +2019,8 @@ pub(crate) enum WindowQualification {
     /// A separable or mixed-radix tiling uses each grid axis at most once, so unequal windows are disjoint.
     Tiled(WindowOrder),
 
-    /// Monotone starts require only a final bounds check. Any required ordering has already been proved.
-    Monotone,
+    /// The greatest starts suffice for bounds checks. Any required ordering has already been proved.
+    Bounded,
 
     /// Check each grid point and compare potentially conflicting windows.
     Enumerate,
@@ -2016,7 +2035,7 @@ impl WindowQualification {
         if declaration.access() == KernelParameterAccess::ReadOnly {
             // A shared input can repeat the same mixed-radix tiling for every batch item.
             if mapping.tiling_counts(grid).is_some() {
-                return Self::Monotone;
+                return Self::Bounded;
             }
         } else {
             // Reusing a grid axis for two block axes can leave gaps between windows (e.g., a diagonal tiling).
@@ -2045,7 +2064,7 @@ impl WindowQualification {
             || mapping.block_shape().contains(&0)
             || declaration.r#type().shape().dimensions().contains(&Dimension::Static(0))
         {
-            return Self::Monotone;
+            return Self::Bounded;
         }
 
         // Two windows are disjoint when some block axis advances by at least its logical extent.
@@ -2056,7 +2075,7 @@ impl WindowQualification {
         });
 
         match order {
-            WindowOrder::Disjoint | WindowOrder::Sequential(_) => Self::Monotone,
+            WindowOrder::Disjoint | WindowOrder::Sequential(_) => Self::Bounded,
             WindowOrder::Unordered => Self::Enumerate,
         }
     }

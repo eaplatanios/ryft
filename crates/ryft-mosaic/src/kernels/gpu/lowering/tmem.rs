@@ -1508,6 +1508,35 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_product(block, input, right, destination, layout, columns, data_types, accumulate)
     }
 
+    /// Issues a `[256, 128]` product of two `BF16` inputs on behalf of both blocks of a pair. As for
+    /// [`Self::issue_split_product`], only the elected thread of the first block issues and commits the product.
+    ///
+    /// A projection reads 128 rows of `left` in shared memory per block and replaces `destination` in tensor memory.
+    /// An update reads those rows from 64 packed tensor memory columns instead and adds to the running sum. In both
+    /// cases the shared tile `right` supplies 64 output columns per block.
+    pub(super) fn issue_wide_product(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        left: KernelValue<'c, 't>,
+        right: MatrixInput<KernelValue<'c, 't>>,
+        destination: KernelValue<'c, 't>,
+        update: bool,
+    ) -> Result<(), Error> {
+        let layout = right.layout();
+        debug_assert!(self.pair_rank.is_some() && layout.swizzled() && layout.contraction() == 128);
+        debug_assert_eq!(layout.contiguous_columns(), update);
+
+        let left = if update {
+            ProductInput::Tensor(self.tmem_address(block, left, 0)?)
+        } else {
+            // Both inputs use the same descriptor. Only the advance to the next group of 64 columns differs.
+            let address = self.product_address(block, left)?;
+            self.tmem_swizzled_input(block, address, layout)?
+        };
+        let right = self.product_address(block, right.data())?;
+        self.tmem_product(block, left, right, destination, layout, 128, [DataType::BF16; 2], update)
+    }
+
     /// Adds the product of two tiles that TMA copies left in swizzled shared memory to `destination`.
     ///
     /// In a pair, only the elected thread of the first block may execute the emitted code. Each block then supplies
@@ -4066,8 +4095,8 @@ impl<'c, 't> Lowering<'c, 't> {
         if self.pair_rank.is_some() { nvvm::CtaGroupKind::Cta2 } else { nvvm::CtaGroupKind::Cta1 }
     }
 
-    /// Records an operation of the tensor issuer in each participating block, i.e., thread 128 of a block with 192
-    /// threads and thread zero otherwise.
+    /// Records an operation of the tensor issuer in each participating block. The first thread represents
+    /// the issuing warp even when the warp elects its issuer at run time.
     fn tmem_issue_event(&mut self, event: SynchronizationEvent) -> Result<(), Error> {
         let thread = tensor_issuer(self.synchronization[0].participants().get());
         self.record_synchronization(None, thread, event)
@@ -6229,6 +6258,37 @@ mod tests {
                 let transposed = if columns == 128 { exchanged } else { 0x4000_4040_0400_0000 };
                 assert_eq!(fields, [exchanged, transposed]);
             }
+        }
+    }
+
+    #[test]
+    fn test_lowering_issue_wide_product() {
+        let context = Context::new();
+        let source = ValueId::new(RegionId::new(0), AtomId::new(0));
+        for (update, [rows, columns], descriptor, offsets) in
+            [(false, [64, 128], 0x1020_0490, [1024, 512]), (true, [128, 64], 0x1021_0490, [32, 512])]
+        {
+            let mut block = context.block(&[(context.index_type().as_ref(), context.unknown_location())]);
+            let thread = block.argument(0).unwrap().as_ref();
+            let mut lowering = lowering(&context, thread, thread);
+            lowering.pair_rank = Some(thread);
+            let base = lowering.integer(&mut block, 32, 0).unwrap();
+            let layout = TileLayout::swizzled_matrix(source, rows, columns, update, BF16);
+            lowering.issue_wide_product(&mut block, base, MatrixInput::new(layout, base), base, update).unwrap();
+
+            let issues = block
+                .operations()
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|operation| operation.name().as_str() == Ok("llvm.call_intrinsic"))
+                .collect::<Vec<_>>();
+            assert_eq!(issues.len(), 8);
+            assert_eq!(integer_constant(issues[0].operand_value(3).unwrap()), descriptor);
+            assert_eq!(integer_constant(issues[0].operand_value(4).unwrap()) != 0, update);
+
+            // At the second swizzle group the projection skips 128 rows on the left and 64 on the right. The
+            // update advances by 32 packed tensor columns on the left and 64 shared rows on the right.
+            assert_eq!([1, 2].map(|i| constant_offset(issues[4].operand_value(i).unwrap())), offsets);
         }
     }
 

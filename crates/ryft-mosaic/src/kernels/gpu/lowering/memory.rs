@@ -231,9 +231,13 @@ impl Reduction {
     /// tensor memory product.
     pub(super) const SHARED_BYTES: usize = 2 * Self::SLOT_BYTES;
 
-    /// Shared bytes for [`Lowering::reduce_split_product`]. Both pairs of warps stage their slabs together, so
-    /// this holds two consecutive slabs of 8 KiB.
+    /// Shared bytes for one pair of slabs in [`Lowering::reduce_split_product`]. Each pair of warps stages 8 KiB.
     pub(super) const SPLIT_PRODUCT_SHARED_BYTES: usize = 2 * REDUCTION_SLAB[0] * REDUCTION_SLAB[1] * size_of::<f32>();
+
+    /// Returns the shared bytes for one bulk group. Pairing two reduction steps stages all four slabs together.
+    pub(super) const fn split_product_shared_bytes(paired: bool) -> usize {
+        if paired { 2 * Self::SPLIT_PRODUCT_SHARED_BYTES } else { Self::SPLIT_PRODUCT_SHARED_BYTES }
+    }
 
     /// Returns the destination parameter and layout for host descriptor initialization.
     pub(super) fn descriptor(self) -> (usize, TmaWindow) {
@@ -1622,8 +1626,9 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Second Pair of Warps   rows 64 to 127             `column + half` to `column + half + 31`
     /// ```
     ///
-    /// Both slabs go to the same global rows, which start at row zero in the first block and row 64 in the second. The
-    /// issuer commits both transfers as one group and waits for their shared reads before the warps refill the slabs.
+    /// Both slabs go to the same global rows, which start at row zero in the first block and row 64 in the second.
+    /// The issuer commits one or two pairs of slabs together and waits for their shared reads before the warps
+    /// refill the slabs. Pairing both steps of a tensor read saves a wait and a join between them.
     /// The caller waits for the global writes with
     /// [`wait_split_product_reductions`](Self::wait_split_product_reductions) after the loop.
     ///
@@ -1632,9 +1637,10 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `destination`: Global window with 128 rows and 128 or 256 columns that receives the sum of both blocks.
     ///   - `tensor`: Tensor memory address of the first column of the product.
     ///   - `rank`: Rank of this block in its pair, as a 32-bit integer.
-    ///   - `shared`: Shared byte address of the two slabs, which occupy [`Reduction::SPLIT_PRODUCT_SHARED_BYTES`].
+    ///   - `shared`: Shared byte address of the slabs sized by [`Reduction::split_product_shared_bytes`].
     ///   - `issuer`: Predicate that is true only in the thread that issues and waits for the transfers.
     ///   - `steps`: Verified tensor reads, release and paired slab transfers in issue order.
+    ///   - `paired`: Whether to issue both reduction steps of each tensor read in one bulk group.
     ///   - `barriers`: Joins and completions that release the tensor columns and protect the shared slabs.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn reduce_split_product(
@@ -1647,25 +1653,25 @@ impl<'c, 't> Lowering<'c, 't> {
         shared: KernelValue<'c, 't>,
         issuer: KernelValue<'c, 't>,
         steps: &[SplitProductStep],
+        paired: bool,
         barriers: &SplitProductBarriers<'_, 'c, 't>,
     ) -> Result<(), Error> {
         let [rows, columns] = REDUCTION_SLAB;
 
         debug_assert!(matches!(reduction.window, TmaWindow::Swizzled(REDUCTION_SLAB)));
         debug_assert!(matches!(destination.shape.as_slice(), [128, 128 | 256]));
+        debug_assert!(!paired || destination.shape[1] == 128);
 
         let height = self.integer(block, 32, rows as u64)?;
         let row = append(block, arith::muli(rank, height, self.location)?)?;
         let offset = self.slab_offset(block)?;
         let row_base = self.tmem_lane(block, tensor)?;
-        let first = self.shared_pointer_at(block, shared)?;
-        let second = self.add_offset(block, shared, Reduction::SPLIT_PRODUCT_SHARED_BYTES / 2)?;
-        let second = self.shared_pointer_at(block, second)?;
 
         // Each thread loads the columns of two consecutive slabs at a time. As soon as every warp has read the last two
         // slabs the next product can reuse tensor memory, even while these reductions are still in flight.
         let half = destination.shape[1] / 2;
         let mut loaded = None;
+        let mut staged = None;
         for &step in steps {
             match step {
                 SplitProductStep::Read(start) => {
@@ -1681,13 +1687,36 @@ impl<'c, 't> Lowering<'c, 't> {
                 SplitProductStep::Reduce(column) => {
                     let (start, words) = loaded.unwrap();
                     let offset_in_row = column - start;
-                    self.wait_split_product_reductions(block, issuer, true, barriers)?;
-                    self.stage_slab(block, shared, offset, words, offset_in_row..offset_in_row + columns)?;
+
+                    // The schedule can reverse the two steps. Stage the first pair at the base of the allocation
+                    // regardless of which columns it supplies, and keep the same order in the bulk group.
+                    let slot = if staged.is_some() {
+                        self.add_offset(block, shared, Reduction::SPLIT_PRODUCT_SHARED_BYTES)?
+                    } else {
+                        self.wait_split_product_reductions(block, issuer, true, barriers)?;
+                        shared
+                    };
+                    self.stage_slab(block, slot, offset, words, offset_in_row..offset_in_row + columns)?;
+                    let first = self.shared_pointer_at(block, slot)?;
+                    let second = self.add_offset(block, slot, Reduction::SPLIT_PRODUCT_SHARED_BYTES / 2)?;
+                    let second = self.shared_pointer_at(block, second)?;
+                    let pair = [(first, column), (second, column + half)];
+                    if paired && staged.is_none() {
+                        staged = Some(pair);
+                        continue;
+                    }
+
+                    let group;
+                    let slabs = if let Some([first, second]) = staged.take() {
+                        group = [first, second, pair[0], pair[1]];
+                        group.as_slice()
+                    } else {
+                        pair.as_slice()
+                    };
                     self.fence_async_shared(block)?;
                     self.join_split_product_reductions(block, barriers)?;
                     self.when(block, issuer, |body| {
-                        let slabs = [(first, column), (second, column + half)];
-                        self.reduce_tile(body, reduction, destination, Some(row), &slabs)?;
+                        self.reduce_tile(body, reduction, destination, Some(row), slabs)?;
                         body.append_operation(nvvm::cp_async_bulk_commit_group(&[], &[], &[], false, self.location)?)?;
                         Ok(())
                     })?;
@@ -1700,7 +1729,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Waits in the issuing thread for every pending transfer of a split-product reduction, then joins the four
-    /// reduction warps. The caller sets `reads_only` to `true` to wait for the shared reads before reusing either slab,
+    /// reduction warps. The caller sets `reads_only` to `true` to wait for the shared reads before reusing the slabs,
     /// and to `false` to wait for the global writes at loop exit.
     pub(super) fn wait_split_product_reductions(
         &self,

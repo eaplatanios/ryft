@@ -164,7 +164,7 @@
 //!   | Ordinary         | No other schedule applies                                         | This one   |
 //!   | Copy Pipeline    | Two or more pipeline stages and tile loads that can run ahead     | `pipeline` |
 //!   | Product Ring     | Two or more pipeline stages and one explicit product of tiles     | `products` |
-//!   | Product Pipeline | 192 threads and projections that feed a product in tensor memory  | `products` |
+//!   | Product Pipeline | 192 or 320 threads and projections that feed an update            | `products` |
 //!   | Product Stream   | 192 threads per block and explicit products in product rings      | `streams`  |
 //!   | Dual Products    | 128 or 448 threads, two projections, two sums and a reduction     | `dual`     |
 //!
@@ -271,7 +271,7 @@ use crate::kernels::gpu::synchronization::{
     ClusterOrder, CtaSynchronization, GlobalAccesses, StoreAction, StoreSynchronization, SynchronizationEvent,
 };
 use crate::kernels::gpu::tmem::{Accumulation, TmemOperation};
-use crate::kernels::gpu::{Error, Launch, Options, SPECIALIZED_THREADS, Target, WGMMA_MAXIMUM_STAGES, tensor_issuer};
+use crate::kernels::gpu::{Error, Launch, Options, Target, WGMMA_MAXIMUM_STAGES, tensor_issuer};
 
 pub mod arrays;
 pub mod dimensions;
@@ -1642,7 +1642,9 @@ struct DeferredStore<'c, 't> {
 ///
 /// An ordinary block has 128 threads if it uses tensor memory. Otherwise it can have any admitted thread count. The
 /// blocks of a cluster only specialize their warps in a [product stream](Plan::stream), with the thread indices of the
-/// specialized block. Dual products choose their own threads and blocks with explicit predicates.
+/// specialized block. With paired rows, a second group of 128 threads computes rows before the two issuing
+/// warps, so the product warp starts at thread 256 and the copy warp at thread 288. Dual products choose
+/// their own threads and blocks with explicit predicates.
 ///
 /// [`Self::ProductWarp`] and [`Self::CopyWarp`] select the warps that issue the products and the copies of a
 /// [product ring](ProductRing) or a [product stream](Plan::stream). Prefer them to a single thread for code that waits
@@ -2121,7 +2123,8 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             Participants::Compute => (128, arith::IntegerComparisonPredicate::UnsignedLessThan),
             Participants::TensorIssuer if self.specialized => {
-                (tensor_issuer(SPECIALIZED_THREADS) as usize, arith::IntegerComparisonPredicate::Equal)
+                let threads = self.synchronization[0].participants().get();
+                (tensor_issuer(threads) as usize, arith::IntegerComparisonPredicate::Equal)
             }
             Participants::CopyIssuer => (self.copy_issuer() as usize, arith::IntegerComparisonPredicate::Equal),
             Participants::ProductWarp | Participants::CopyWarp => {
@@ -5584,11 +5587,13 @@ mod tests {
                         self.sites.push(Site::CopyScales { source, column: value(self, 0) });
                     }
                 }
-                name if name.starts_with("llvm.nvvm.tcgen05.mma.shared") => {
+                name if name.starts_with("llvm.nvvm.tcgen05.mma.shared") || name == "llvm.nvvm.tcgen05.mma.tensor" => {
                     let column = value(self, 0);
                     if !matches!(self.sites.last(), Some(Site::Product { column: last, .. }) if *last == column) {
-                        let inputs = [1, 2].map(|index| (value(self, index) & 0x3fff) << 4);
-                        self.sites.push(Site::Product { inputs, column });
+                        let left = value(self, 1);
+                        let left = if name == "llvm.nvvm.tcgen05.mma.tensor" { left } else { (left & 0x3fff) << 4 };
+                        let right = (value(self, 2) & 0x3fff) << 4;
+                        self.sites.push(Site::Product { inputs: [left, right], column });
                     }
                 }
                 "llvm.nvvm.barrier.cta.sync.count" => {

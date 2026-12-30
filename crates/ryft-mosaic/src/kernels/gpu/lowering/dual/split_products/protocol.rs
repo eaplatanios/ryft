@@ -25,7 +25,7 @@ use std::ops::Range;
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::dual::scaled::ScaledSources;
 use crate::kernels::gpu::lowering::dual::split_products::Protocol;
-use crate::kernels::gpu::lowering::dual::{DualProducts, Sources, TILE_BYTES};
+use crate::kernels::gpu::lowering::dual::{DualProducts, PACKED_OFFSET, Sources, TILE_BYTES};
 use crate::kernels::gpu::lowering::memory::Reduction;
 use crate::kernels::gpu::lowering::scaled::Tile;
 use crate::kernels::gpu::lowering::tmem::scale_width;
@@ -116,7 +116,7 @@ impl Protocol {
         self.products(&mut graph, products, layout);
         for rank in 0..2 {
             self.rows(&mut graph, products, layout, rank);
-            self.reductions(&mut graph, rank);
+            self.reductions(&mut graph, products, rank);
         }
 
         graph
@@ -164,8 +164,8 @@ impl Protocol {
         let width = products.channels.min(256) / 2;
         let halves = layout.map_or(1, |layout| layout.halves());
         for &issue in self.issues() {
-            if let Issue::Project { index, panel, advance: true, complete } = issue {
-                self.project(graph, layout.unwrap(), 0, index, panel, complete);
+            if matches!(issue, Issue::Project { advance: true, .. }) {
+                self.project(graph, products, layout.unwrap(), 0, issue);
             }
         }
 
@@ -173,10 +173,10 @@ impl Protocol {
             for &issue in self.issues() {
                 match issue {
                     Issue::Wait(wait) => graph.wait(Role::Matrix, generation, 0, wait),
-                    Issue::Project { index, panel, advance, complete } => {
+                    Issue::Project { advance, .. } => {
                         let next = generation + usize::from(advance);
                         if next < graph.count {
-                            self.project(graph, layout.unwrap(), next, index, panel, complete);
+                            self.project(graph, products, layout.unwrap(), next, issue);
                         }
                     }
                     Issue::Encoded { project, copied } => {
@@ -228,6 +228,8 @@ impl Protocol {
                             if self.split() { layout.changing(i ^ (generation % 2)) } else { layout.update(slot) };
                         let rows = if self.publishes_early() && slot == 0 {
                             Completion::Transformed
+                        } else if layout.wide() {
+                            Completion::Partial(1)
                         } else {
                             Completion::Ready
                         };
@@ -238,10 +240,16 @@ impl Protocol {
                             let end = graph.completion(start);
                             let [left, right] = layout.update_inputs(half);
                             for rank in 0..2 {
-                                let offset = layout.transformed(i).start + left.start;
-                                graph.read(start, end, rank, Storage::shared(offset, left.len()));
+                                if layout.wide() {
+                                    let column = products.projection_columns()[slot] + PACKED_OFFSET;
+                                    graph.read(start, end, rank, Storage::tensor(column, 64));
+                                } else {
+                                    let offset = layout.transformed(i).start + left.start;
+                                    graph.read(start, end, rank, Storage::shared(offset, left.len()));
+                                }
                                 graph.read(start, end, rank, Storage::shared(input + right.start, right.len()));
-                                graph.accumulate(start, end, rank, Storage::tensor(SUM_COLUMNS[i], width));
+                                let columns = if layout.wide() { products.channels } else { width };
+                                graph.accumulate(start, end, rank, Storage::tensor(SUM_COLUMNS[i], columns));
                             }
 
                             let signal =
@@ -258,7 +266,7 @@ impl Protocol {
                             for input in [layout.exchange(), layout.right()] {
                                 graph.read(start, end, rank, Storage::shared(input.start, input.len()));
                             }
-                            graph.write(start, end, rank, Storage::tensor(REDUCTION_COLUMN, width));
+                            graph.write(start, end, rank, Storage::tensor(products.reduction_column(), width));
                         }
                     }
                     Issue::Commit { complete } => graph.commit(generation, complete, 0b11),
@@ -268,15 +276,9 @@ impl Protocol {
     }
 
     /// Records every half separately. The first half may start before the transfer of the second half completes.
-    fn project(
-        &self,
-        graph: &mut Graph,
-        layout: &Layout,
-        generation: usize,
-        index: usize,
-        panel: usize,
-        complete: Completion,
-    ) {
+    fn project(&self, graph: &mut Graph, products: &DualProducts, layout: &Layout, generation: usize, issue: Issue) {
+        let Issue::Project { index, panel, complete, .. } = issue else { unreachable!() };
+        let column = products.projection_columns()[index];
         for half in 0..layout.halves() {
             graph.wait(Role::Matrix, generation, 0, CopyWait::Current(Completion::Load(panel + half, index)));
             let start = graph.step(Role::Matrix, generation);
@@ -284,11 +286,12 @@ impl Protocol {
             let slot = if self.split() { index ^ (generation % 2) } else { index };
             let input = layout.projection(index, half);
             for rank in 0..2 {
-                for base in [layout.fixed(index), layout.changing(slot)] {
-                    graph.read(start, end, rank, Storage::shared(base + input.start, input.len()));
-                }
+                let fixed = layout.fixed(index) + input.start;
+                let changing = layout.changing(slot) + input.start;
+                graph.read(start, end, rank, Storage::shared(fixed, layout.fixed_bytes(index) / layout.halves()));
+                graph.read(start, end, rank, Storage::shared(changing, input.len()));
 
-                let output = Storage::tensor(PROJECTION_COLUMNS[index], 64);
+                let output = Storage::tensor(column, if layout.wide() { 128 } else { 64 });
                 if panel + half == 0 {
                     graph.write(start, end, rank, output);
                 } else {
@@ -301,11 +304,14 @@ impl Protocol {
     }
 
     /// A publication ends at a join of all eight warps, after the shared memory fence. A peer copy completes on its
-    /// destination's barrier. Each issuer waits for the opposite direction before publishing the local tile.
+    /// destination's barrier. With 256 projection rows the reduction warp waits for that copy. Otherwise the
+    /// sending thread waits for it.
     fn rows(&self, graph: &mut Graph, products: &DualProducts, layout: Option<&Layout>, rank: usize) {
         let role = Role::Rows(rank);
         let packed = products.sources.scaled();
         let base = layout.map_or(0, |layout| layout.fixed(0));
+        let columns = products.projection_columns();
+        let wide = layout.is_some_and(Layout::wide);
         for generation in 0..graph.count {
             // With early publication, `Z` and its projection belong to the first of two passes.
             let mut early = self.publishes_early();
@@ -339,17 +345,25 @@ impl Protocol {
                     }
                     SplitProductStep::PublishRows if early => {
                         early = false;
-                        let rows = layout.unwrap().transformed(1);
-                        graph.read(node, node, rank, Storage::tensor(PROJECTION_COLUMNS[0], 64));
-                        graph.write(node, node, rank, Storage::shared(rows.start, rows.len()));
+                        if wide {
+                            graph.pack_rows(node, rank, columns[0]);
+                        } else {
+                            let rows = layout.unwrap().transformed(1);
+                            graph.read(node, node, rank, Storage::tensor(columns[0], 64));
+                            graph.write(node, node, rank, Storage::shared(rows.start, rows.len()));
+                        }
                     }
                     SplitProductStep::PublishRows => {
                         if !graph.rows.is_empty() {
                             graph.read(node, node, rank, Storage::shared(graph.rows.start, graph.rows.len()));
                         }
 
-                        for &column in &PROJECTION_COLUMNS[usize::from(self.publishes_early())..] {
-                            graph.read(node, node, rank, Storage::tensor(column, 64));
+                        for &column in &columns[usize::from(self.publishes_early())..] {
+                            if wide {
+                                graph.pack_rows(node, rank, column);
+                            } else {
+                                graph.read(node, node, rank, Storage::tensor(column, 64));
+                            }
                         }
 
                         let Some(layout) = layout else {
@@ -387,12 +401,25 @@ impl Protocol {
                         let peer = 1 - rank;
                         let end = graph.completion(node);
                         let [source, destination] = [peer, rank].map(|rank| layout.quadrant(rank));
-                        let offset = layout.transformed(0).start + source.start;
+                        let offset = layout.transformed(0).start + if wide { 0 } else { source.start };
                         graph.read(node, end, rank, Storage::shared(offset, source.len()));
                         let offset = layout.exchange().start + destination.start;
                         graph.write(node, end, peer, Storage::shared(offset, destination.len()));
-                        graph.arrive(end, peer, Completion::Received, 1);
-                        graph.wait(role, generation, rank, CopyWait::Current(Completion::Received));
+                        // The local thread contributes the arrival and the peer supplies the bytes.
+                        graph.arrive(node, rank, Completion::Received, 1);
+                        graph.arrive(end, peer, Completion::Received, 0);
+                        if !wide {
+                            graph.wait(role, generation, rank, CopyWait::Current(Completion::Received));
+                        }
+                    }
+                    SplitProductStep::Arrive(signal @ Completion::Partial(1)) if wide => {
+                        // Thread 0 signals the local update while thread 128 starts the peer copy. Neither
+                        // thread waits for the other after the row join.
+                        let local = graph.completion(node);
+                        graph.arrive(local, 0, signal, 1);
+                    }
+                    SplitProductStep::Arrive(Completion::Ready) if wide => {
+                        // The reduction warp signals this after receiving the peer's quadrant.
                     }
                     SplitProductStep::Arrive(signal) => graph.arrive(node, 0, signal, 1),
                     _ => unreachable!(),
@@ -401,30 +428,47 @@ impl Protocol {
         }
     }
 
-    /// Each pair of slabs shares one bulk group. The source can be reused after its reads finish. The final drain
-    /// also waits for the global writes. Releasing the tensor columns only requires the last tensor memory read.
-    fn reductions(&self, graph: &mut Graph, rank: usize) {
+    /// Each bulk group transfers one or two pairs of slabs. The source can be reused after its reads finish.
+    /// The final drain also waits for the global writes. Releasing the columns only requires the last tensor read.
+    fn reductions(&self, graph: &mut Graph, products: &DualProducts, rank: usize) {
+        let column = products.reduction_column();
+        let paired = products.sources.paired_reduction();
         let role = Role::Reduction(rank);
         let steps = self.reduction_steps();
-        let bytes = Reduction::SPLIT_PRODUCT_SHARED_BYTES;
+        let bytes = Reduction::split_product_shared_bytes(paired);
         let offset = graph.rows.start - bytes;
         let mut pending = None;
         let mut writes = Vec::new();
         for generation in 0..graph.count {
+            if matches!(&products.sources, Sources::SplitProducts(inputs) if inputs.wide()) {
+                graph.wait(role, generation, rank, CopyWait::Current(Completion::Received));
+                let node = graph.step(role, generation);
+                graph.arrive(node, 0, Completion::Ready, 1);
+            }
+
             graph.wait(role, generation, rank, CopyWait::Current(Completion::Reduced));
             let mut read = None;
+            let mut staged = false;
             for &step in steps {
                 match step {
                     SplitProductStep::Read(first) => {
                         let columns = 2 * REDUCTION_SLAB[1];
                         let start = graph.step(role, generation);
-                        graph.read(start, start, rank, Storage::tensor(REDUCTION_COLUMN + first, columns));
+                        graph.read(start, start, rank, Storage::tensor(column + first, columns));
                         read = Some(start);
                     }
                     SplitProductStep::Release => {
                         graph.arrive(read.unwrap(), 0, Completion::Released, 1);
                     }
                     SplitProductStep::Reduce(_) => {
+                        // The same warps stage both pairs. Reserve all four slabs when they submit the group.
+                        if paired {
+                            staged = !staged;
+                            if staged {
+                                continue;
+                            }
+                        }
+
                         let stage = graph.step(role, generation);
                         if let Some(end) = pending {
                             graph.order(end, stage);
@@ -437,7 +481,7 @@ impl Protocol {
                         graph.read(start, end, rank, Storage::shared(offset, bytes));
                         pending = Some(end);
 
-                        // A bulk read wait releases the two shared slabs. Global accumulation can still be
+                        // A bulk read wait releases the shared slabs. Global accumulation can still be
                         // pending until the issuing thread waits for all writes at the end of the loop.
                         writes.push(graph.completion(end));
                     }
@@ -535,8 +579,8 @@ impl Storage {
     }
 }
 
-/// Only a product accumulating into the same tensor columns may depend on an earlier product through issue order.
-/// Scale copies, overwrites and all accesses by another role require an explicit completion.
+/// Issue order protects an accumulator and a product's tensor memory input against a later product's writes.
+/// Accesses by another role require an explicit completion.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum AccessMode {
     /// Leaves the storage unchanged, so it can overlap other reads.
@@ -724,6 +768,13 @@ impl Graph {
         self.accesses.push(Access { start, end, rank, storage, mode: AccessMode::Read });
     }
 
+    /// Each row warp waits for its own reads before packing its part of the update into those columns.
+    fn pack_rows(&mut self, node: usize, rank: usize, column: usize) {
+        self.read(node, node, rank, Storage::tensor(column, 128));
+        let store = self.step(Role::Rows(rank), self.nodes[node].generation);
+        self.write(store, store, rank, Storage::tensor(column + PACKED_OFFSET, 64));
+    }
+
     /// Reserves a write through the last producer.
     fn write(&mut self, start: usize, end: usize, rank: usize, storage: Storage) {
         self.accesses.push(Access { start, end, rank, storage, mode: AccessMode::Write });
@@ -839,6 +890,7 @@ impl Graph {
         }
 
         let shared = self.rows.end;
+        let reduction = products.placement.column(products.reduction_column());
         for (index, access) in self.accesses.iter().enumerate() {
             let limit = if access.storage.tensor { TENSOR_COLUMNS } else { shared };
             if access.storage.range.is_empty() || access.storage.range.end > limit {
@@ -870,12 +922,19 @@ impl Graph {
                     if precedes(access.start, other.start) { (access, other) } else { (other, access) };
                 let ordered = precedes(first.end, second.start);
 
-                // A row or reduction warp must read the current product, even if it could read the old value
-                // without a race. Scale copies use the same columns on either side of this lifetime.
+                // The row warps read each projection before packing its middle columns. Only the reduction warps
+                // read the product that replaces the upper half of the second projection.
+                let reads_product = match self.nodes[first.start].role {
+                    Role::Rows(_) => {
+                        self.nodes[second.start].role == Role::Matrix && second.storage.range.start != reduction
+                    }
+                    Role::Reduction(_) => true,
+                    Role::Copy(_) | Role::Matrix => false,
+                };
                 if a.generation == b.generation
                     && first.storage.tensor
                     && first.mode == AccessMode::Read
-                    && matches!(self.nodes[first.start].role, Role::Rows(_) | Role::Reduction(_))
+                    && reads_product
                     && matches!(second.mode, AccessMode::Write | AccessMode::Accumulate)
                     && ordered
                 {
@@ -885,15 +944,21 @@ impl Graph {
                     )));
                 }
 
-                // Successive accumulations in the same matrix stream are ordered at issue. A different role
-                // must acquire their completion.
+                // The same warp issues both products. PTX orders a product's tensor memory A reads before later D
+                // writes, even when their shapes differ. Accumulation requires the same address and shape.
+                let reuse = first.mode == AccessMode::Read
+                    && second.mode == AccessMode::Write
+                    && first.storage.tensor
+                    && matches!(&products.sources, Sources::SplitProducts(inputs) if inputs.wide());
                 let accumulation = second.mode == AccessMode::Accumulate
                     && matches!(first.mode, AccessMode::Write | AccessMode::Accumulate)
-                    && a.role == Role::Matrix
-                    && b.role == Role::Matrix
-                    && access.storage.range == other.storage.range
-                    && precedes(first.start, second.start);
-                if ordered || accumulation {
+                    && access.storage.range == other.storage.range;
+                if ordered
+                    || (reuse || accumulation)
+                        && a.role == Role::Matrix
+                        && b.role == Role::Matrix
+                        && precedes(first.start, second.start)
+                {
                     continue;
                 }
 
@@ -963,7 +1028,8 @@ mod tests {
 
     use crate::kernels::gpu::lowering::dual::scaled::tests::scaled_definition;
     use crate::kernels::gpu::lowering::dual::tests::{
-        cluster_options, mixed_definition, project_definition, scaled_projection_definition, target,
+        cluster_options, mixed_definition, project_definition, project_rows_definition, scaled_projection_definition,
+        target,
     };
     use crate::kernels::gpu::lowering::tests::{Site, thread_sites};
     use crate::kernels::gpu::lowering::{EntrySchedule, Plan};
@@ -984,6 +1050,7 @@ mod tests {
             Sources::SplitProducts(inputs) => Some(inputs.layout()),
             _ => None,
         };
+        let wide = layout.as_ref().is_some_and(Layout::wide);
         let other = |name: &str| Site::Other(name.to_owned());
         let wait = |signal: Completion, generation: usize| Site::Wait {
             barrier: [rank, signal.index()],
@@ -1045,12 +1112,15 @@ mod tests {
                                 Site::Exchange {
                                     barrier: [peer, received],
                                     destination: [peer, layout.exchange().start + destination.start],
-                                    source: layout.transformed(0).start + source.start,
+                                    source: layout.transformed(0).start + if wide { 0 } else { source.start },
                                     bytes,
                                 },
-                                wait(Completion::Received, generation),
                             ]);
+                            if !wide {
+                                sites.push(wait(Completion::Received, generation));
+                            }
                         }
+                        SplitProductStep::Arrive(Completion::Ready) if wide => {}
                         SplitProductStep::Arrive(signal) => {
                             let sender = if layout.is_some() && signal == Completion::Ready { 128 } else { 0 };
                             if thread == sender {
@@ -1064,7 +1134,13 @@ mod tests {
         } else if thread < 384 {
             let issuer = thread == 256;
             for generation in 0..count {
+                if wide && issuer {
+                    sites.push(wait(Completion::Received, generation));
+                    sites.push(Site::Arrive { barrier: [0, Completion::Ready.index()] });
+                }
                 sites.extend([wait(Completion::Reduced, generation), Site::Fence(Tcgen05FenceKind::After)]);
+                let paired = products.sources.paired_reduction();
+                let mut staged = false;
                 for &step in protocol.reduction_steps() {
                     match step {
                         SplitProductStep::Release => {
@@ -1074,6 +1150,12 @@ mod tests {
                             }
                         }
                         SplitProductStep::Reduce(_) => {
+                            if paired {
+                                staged = !staged;
+                                if staged {
+                                    continue;
+                                }
+                            }
                             if issuer {
                                 sites.push(Site::WaitStores { reads_only: true });
                             }
@@ -1084,7 +1166,8 @@ mod tests {
                             ]);
                             if issuer {
                                 let reduce = other("llvm.nvvm.cp.async.bulk.tensor.reduce.tile.3d");
-                                sites.extend([reduce.clone(), reduce, other("nvvm.cp.async.bulk.commit.group")]);
+                                sites.extend(std::iter::repeat_n(reduce, if paired { 4 } else { 2 }));
+                                sites.push(other("nvvm.cp.async.bulk.commit.group"));
                             }
                         }
                         _ => {}
@@ -1163,10 +1246,11 @@ mod tests {
                     }
 
                     // An encoded product also reads its scales from tensor memory.
-                    let accesses = if first.storage.tensor { &accesses[1..] } else { &accesses };
+                    let accesses = if first.storage.tensor && !wide { &accesses[1..] } else { &accesses };
                     debug_assert!(!rest.is_empty());
                     for [left, right, output] in accesses.as_chunks::<3>().0 {
-                        sites.push(Site::Product { inputs: [start(left), start(right)], column: column(output) });
+                        let left = if left.storage.tensor { column(left) } else { start(left) };
+                        sites.push(Site::Product { inputs: [left, start(right)], column: column(output) });
                     }
                 }
             }
@@ -1250,6 +1334,7 @@ mod tests {
         assert_emits_verified_sites(&project_definition::<128>());
         assert_emits_verified_sites(&project_definition::<256>());
         assert_emits_verified_sites(&project_definition::<512>());
+        assert_emits_verified_sites(&project_rows_definition::<256, 128>());
         assert_emits_verified_sites(&mixed_definition::<bf16>());
         assert_emits_verified_sites(&scaled_projection_definition());
         assert_emits_verified_sites(&scaled_definition::<0>());
@@ -1428,6 +1513,44 @@ mod tests {
         issues_mut(&mut protocol).insert(0, Issue::Wait(CopyWait::Current(Completion::Ready)));
         let error = protocol.validate(&products, 1, true).unwrap_err();
         let expected = "split-product loop has a cyclic wait in `Copy(0)` at generation 0";
+        assert!(matches!(error, Error::Invalid { message } if message == expected));
+    }
+
+    #[test]
+    fn test_protocol_validate_wide_rows() {
+        let products = split_products(project_rows_definition::<256, 128>());
+        let mut protocol = products.protocol.as_ref().unwrap().clone();
+        protocol.validate(&products, i32::MAX as usize, true).unwrap();
+
+        // Acquiring the peer exchange does not acquire the local publication, even if the exchange finishes first.
+        let mut swapped = protocol.clone();
+        let issues = issues_mut(&mut swapped);
+        let wait = |signal| {
+            issues
+                .iter()
+                .position(|issue| matches!(issue, Issue::Wait(CopyWait::Current(s)) if *s == signal))
+                .unwrap()
+        };
+        let (local, exchange) = (wait(Completion::Partial(1)), wait(Completion::Ready));
+        issues.swap(local, exchange);
+        let error = swapped.validate(&products, 1, true).unwrap_err();
+        let expected = "split-product loop issues a matrix operation before acquiring `Partial(1)` in generation 0";
+        assert!(matches!(error, Error::Invalid { message } if message == expected));
+
+        // Signaling readiness without waiting for the incoming quadrant leaves the peer's copy in flight.
+        let mut graph = protocol.graph(&products, 1);
+        graph.phases[0][0][Completion::Received.index()].waits.clear();
+        let error = graph.validate(&protocol, &products, false).unwrap_err();
+        let expected = "split-product loop exits with a pending `Rows(1)` access";
+        assert!(matches!(error, Error::Invalid { message } if message == expected));
+
+        // The second projection overwrites the preceding reduction. The first iteration has no columns to reclaim.
+        issues_mut(&mut protocol)
+            .retain(|issue| !matches!(issue, Issue::Wait(CopyWait::Previous(Completion::Released))));
+        protocol.validate(&products, 1, true).unwrap();
+        let error = protocol.validate(&products, 2, true).unwrap_err();
+        let expected = "split-product loop has unordered `Matrix` and `Matrix` accesses to block 0 tensor columns \
+             `384..512` at generations 1 and 0";
         assert!(matches!(error, Error::Invalid { message } if message == expected));
     }
 

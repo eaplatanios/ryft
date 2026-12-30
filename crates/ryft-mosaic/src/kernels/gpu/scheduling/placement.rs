@@ -127,7 +127,8 @@ pub enum Completion {
     /// Staging of an update's input, or a group of scale copies for block-scaled products.
     Staged(usize),
 
-    /// First half of a split update or first panel of a projection.
+    /// First half of a split update or first panel of a projection. With 256 projection rows, the
+    /// second slot instead signals that both blocks have packed their local inputs for the second update.
     Partial(usize),
 
     /// Last panel of a projection.

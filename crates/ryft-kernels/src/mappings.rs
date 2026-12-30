@@ -593,8 +593,10 @@ impl BlockMapping {
     ///
     /// Each varying coordinate must occur once across the starts. Within one start the smallest element stride must
     /// equal the block extent. Each successive stride must equal the preceding stride times the corresponding grid
-    /// extent. The proof accepts sums and products by positive constants in either order and requires all instructions
-    /// to contribute. Use [`Self::tiling_axes`] for ordinary single-coordinate tilings.
+    /// extent. A coordinate `i` of extent `n` may run in reverse as `n - (i + 1)`. The proof accepts sums and products
+    /// by positive constants in either order and requires all instructions to contribute. A constant can also be a
+    /// quotient of two literal dimensions, e.g., the number of tiles along an axis. Use [`Self::tiling_axes`] for
+    /// ordinary single-coordinate tilings.
     ///
     /// Call this with the grid of the owning [kernel call](crate::KernelCallOperation) after specialization. Compilers
     /// can use this proof to rule out overlapping windows across iterations. Qualification must still check the array
@@ -622,12 +624,25 @@ impl BlockMapping {
             producers[output.index()] = Some(instruction);
         }
 
-        let constant = |atom: AtomId| match &self.program.atoms()[atom.index()] {
+        let literal = |atom: AtomId| match &self.program.atoms()[atom.index()] {
             Atom::Constant(ArrayIrValue::Dimension(value)) => Some(value.extent()),
-            _ => match producers[atom.index()]?.operation() {
+            _ => None,
+        };
+        let constant = |atom: AtomId| {
+            if let Some(value) = literal(atom) {
+                return Some(value);
+            }
+
+            let producer = producers[atom.index()]?;
+            match producer.operation() {
                 ArrayIrOperation::Dimension(DimensionOperation::Constant(value)) => Some(value.value().extent()),
+                // A tile count such as `rows / height` can remain a division of two literals in the mapping.
+                ArrayIrOperation::Dimension(DimensionOperation::Div(_)) => {
+                    let &[rows, height] = producer.inputs() else { return None };
+                    literal(rows)?.checked_div(literal(height)?)
+                }
                 _ => None,
-            },
+            }
         };
 
         // Walk each sum backwards, distributing scales. Only constants may be shared. Visiting another expression twice
@@ -663,6 +678,25 @@ impl BlockMapping {
                     ArrayIrOperation::Dimension(DimensionOperation::Add(_)) => {
                         stack.push((left, stride));
                         stack.push((right, stride));
+                    }
+                    ArrayIrOperation::Dimension(DimensionOperation::Sub(_)) => {
+                        // Reversing a digit preserves its range and stride. The exact extent proves that adding one to
+                        // the coordinate fits and that the subtraction cannot underflow.
+                        let Some(add) = producers[right.index()] else { return false };
+                        let &[input, one] = add.inputs() else { return false };
+                        let Some(extent) = inputs[input.index()] else { return false };
+                        if !matches!(add.operation(), ArrayIrOperation::Dimension(DimensionOperation::Add(_)))
+                            || constant(left) != Some(extent)
+                            || constant(one) != Some(1)
+                            || used[right.index()]
+                        {
+                            return false;
+                        }
+
+                        used[left.index()] = true;
+                        used[right.index()] = true;
+                        used[one.index()] = true;
+                        stack.push((input, stride));
                     }
                     ArrayIrOperation::Dimension(DimensionOperation::Mul(_)) => {
                         let (factor, value, scale) = match (constant(left), constant(right)) {
@@ -734,20 +768,28 @@ impl BlockMapping {
         }
 
         let outputs = self.program.interpret(inputs.iter().cloned().map(ArrayIrValue::Dimension).collect())?;
-        let mut starts = Vec::with_capacity(outputs.len());
-        let mut axes = Vec::with_capacity(outputs.len());
+        let starts = outputs
+            .into_iter()
+            .map(|output| {
+                let ArrayIrValue::Dimension(start) = output else {
+                    unreachable!("validated mapping outputs are dimensions");
+                };
+                start.extent()
+            })
+            .collect();
+        self.window(starts, array_shape)
+    }
+
+    /// Applies the boundary policy to evaluated or proven element starts in block axis order.
+    pub(crate) fn window(&self, starts: Vec<usize>, array_shape: &[usize]) -> Result<BlockWindow, BlockMappingError> {
+        let mut axes = Vec::with_capacity(starts.len());
         let mut requires_mask = false;
 
-        for (axis, ((output, &block_extent), &extent)) in
-            outputs.into_iter().zip(&self.block_shape).zip(array_shape).enumerate()
+        for (axis, ((&start, &block_extent), &extent)) in
+            starts.iter().zip(&self.block_shape).zip(array_shape).enumerate()
         {
-            let ArrayIrValue::Dimension(start) = output else {
-                unreachable!("validated mapping outputs are dimensions");
-            };
-            let start = start.extent();
             let valid_axis = self.boundary_policy.window_axis(axis, start, block_extent, extent)?;
             requires_mask |= valid_axis.start() != start || valid_axis.size() != block_extent;
-            starts.push(start);
             axes.push(valid_axis);
         }
 
@@ -2318,7 +2360,8 @@ mod tests {
         ])
         .unwrap();
 
-        let index = GridCoordinate(3) * Constant(12) + GridCoordinate(0) + Constant(3) * GridCoordinate(1);
+        let worker = Constant(3) - (GridCoordinate(0) + Constant(1));
+        let index = GridCoordinate(3) * Constant(12) + worker + Constant(3) * GridCoordinate(1);
         let mapping = indexed_mapping(&grid, vec![4, 1, 1], vec![index, GridCoordinate(2), Constant(0)]);
         assert!(mapping.has_mixed_radix_tiling(&grid));
         assert_eq!(mapping.tiling_axes(), None);
@@ -2351,6 +2394,9 @@ mod tests {
             GridCoordinate(0) + Constant(3) * GridCoordinate(0),
             index.clone() + Constant(1),
             index.clone() * Constant(2),
+            Constant(4) - (GridCoordinate(0) + Constant(1)) + GridCoordinate(1) * Constant(3),
+            Constant(2) - (GridCoordinate(0) + Constant(1)) + GridCoordinate(1) * Constant(3),
+            Constant(3) - (GridCoordinate(0) + Constant(2)) + GridCoordinate(1) * Constant(3),
         ] {
             let mapping = indexed_mapping(&grid, vec![2], vec![invalid]);
             assert!(!mapping.has_mixed_radix_tiling(&grid));

@@ -93,8 +93,8 @@ use crate::kernels::gpu::scheduling::explicit::{OrdinaryChoices, RowRole};
 use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, ProductSchedule, Schedule};
 use crate::kernels::gpu::tmem::{Accumulation, TmemAccess, TmemOperation};
 use crate::kernels::gpu::{
-    DEFERRED_STORE_THREADS, Error, Launch, LoopResources, MAXIMUM_COPY_GROUPS, Mma, Options, SPECIALIZED_THREADS,
-    Target, WGMMA_MAXIMUM_STAGES,
+    DEFERRED_STORE_THREADS, Error, Launch, LoopResources, MAXIMUM_COPY_GROUPS, Mma, Options, PAIRED_ROW_THREADS,
+    SPECIALIZED_THREADS, Target, WGMMA_MAXIMUM_STAGES,
 };
 
 /// Number of blocks whose packing buffers the shared memory limit of the target must hold before
@@ -159,7 +159,9 @@ impl Plan {
     ///   3. The alternative launch of [`OrdinaryLaunch::new`], if it has one and there is no pin.
     ///
     /// Kernels with a peer protocol use only the second step. A pin is a launch required by the options or by an
-    /// explicit schedule. It excludes every candidate with different dimensions.
+    /// explicit schedule. It excludes every candidate with different dimensions. A single-block pipeline adds a
+    /// second computation warpgroup only after matching both groups of rows. A pin with [`PAIRED_ROW_THREADS`]
+    /// threads therefore checks the final launch of the unpinned pipeline.
     ///
     /// An ordinary plan can then change in two ways. A store that a second warpgroup can perform raises the launch from
     /// 128 to [`DEFERRED_STORE_THREADS`] threads per block, and [`Self::automatic_stream`] can replace the result with
@@ -227,17 +229,18 @@ impl Plan {
             });
         }
 
-        // `Auto` reaches a product stream only from a deferred store with a different launch. Repeat that selection for
-        // a pin of the stream's launch. If it finds no stream, the pinned launch is planned and diagnosed as usual.
-        if matches!(options.loop_schedule(), LoopSchedule::Auto)
-            && let Some(pin) = pin
-            && ProductStream::applies(pin)
-            && target.compute_capability() == (10, 0)
-        {
-            let unpinned = Options { launch: None, ..options.clone() };
-            if let Ok(plan) = Self::new(kernel, target, &unpinned, schedule)
-                && plan.stream.is_some()
+        // Both a product stream and a second group of rows change the launch after placement. Repeat the
+        // selection for a pin of the final launch. Otherwise plan and diagnose the pinned launch as usual.
+        if let Some(pin) = options.launch() {
+            let stream = matches!(request, LoopSchedule::Auto)
+                && ProductStream::applies(pin)
+                && target.compute_capability() == (10, 0);
+            let paired = matches!(request, LoopSchedule::Auto | LoopSchedule::Products(ProductSchedule::SingleBlock))
+                && pin == Launch::new(PAIRED_ROW_THREADS)?;
+            if (stream || paired)
+                && let Ok(plan) = Self::new(kernel, target, &Options { launch: None, ..options.clone() }, schedule)
                 && plan.launch == pin
+                && (plan.stream.is_some() || paired && plan.pairs_products())
             {
                 return Ok(plan);
             }
@@ -359,13 +362,17 @@ impl Plan {
                 let launch = product.launch()?;
                 if pin.is_some_and(|pin| pin != launch) || options.mma() != Some(Mma::Tmem) {
                     let blocks = launch.blocks_per_cluster();
+                    let threads = if *product == ProductSchedule::SingleBlock {
+                        format!("{SPECIALIZED_THREADS} threads per block or {PAIRED_ROW_THREADS} for paired rows")
+                    } else {
+                        format!("{} threads per block", launch.threads_per_block())
+                    };
                     return Err(Error::Invalid {
                         message: format!(
-                            "`{:?}` requires `Mma::Tmem`, {} {} per cluster and {} threads per block",
+                            "`{:?}` requires `Mma::Tmem`, {} {} per cluster and {threads}",
                             request,
                             blocks,
                             if blocks == 1 { "block" } else { "blocks" },
-                            launch.threads_per_block(),
                         ),
                     });
                 }
@@ -734,6 +741,8 @@ impl Plan {
             }
         }
 
+        plan.matrix.placement.paired_rows =
+            candidate.product == Some(ProductSchedule::SingleBlock) && options.launch().is_none();
         let (reusable, inferred) = plan.plan_body(kernel, target, options, schedule, narrow, ring_limit)?;
 
         if options.tma() {
@@ -825,7 +834,7 @@ impl Plan {
             }
         }
 
-        if let EntrySchedule::Dual(products) = plan.entry {
+        if let EntrySchedule::Dual(mut products) = plan.entry {
             // Assignment replaces the ordinary buffers. Reattach the schedule once it owns the new allocation.
             plan.entry = EntrySchedule::Ordinary;
             products.assign(kernel, &mut plan, maximum)?;
@@ -1837,7 +1846,7 @@ impl Plan {
 
     /// Returns whether a single block uses separate computation, matrix and copy warps.
     pub(super) fn specialized(&self) -> bool {
-        self.uses_tmem && self.launch.threads_per_block() == SPECIALIZED_THREADS
+        self.uses_tmem && matches!(self.launch.threads_per_block(), SPECIALIZED_THREADS | PAIRED_ROW_THREADS)
     }
 
     /// Returns whether every thread can wait for the tensor memory operation that the instruction at `index` completes,
@@ -2837,12 +2846,12 @@ impl Plan {
 
     /// Checks the physical participants and returns the logical row count of a managed tensor memory product.
     ///
-    /// [`DualProducts`] accounts for every product in its loop body. Each has 128 rows, whether a block computes the
-    /// whole product or the blocks split those rows. Outside that body, each block contributes 128 rows.
+    /// Within a [`DualProducts`] body the projections and updates can have twice as many rows as the reduction.
+    /// Outside that body, each block contributes 128 rows.
     fn product_rows(&self, target: &Target, id: InstructionId) -> Result<usize, Error> {
-        if self.entry.dual().is_some_and(|products| products.body() == id.region()) {
+        if let Some(products) = self.entry.dual().filter(|products| products.body() == id.region()) {
             tmem::admit_target(target)?;
-            Ok(128)
+            Ok(products.product_rows(id))
         } else {
             tmem::admit(target, self.launch)?;
             Ok(128 * self.launch.blocks_per_program() as usize)

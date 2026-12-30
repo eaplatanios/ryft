@@ -5,9 +5,9 @@
 //! compiler checks the resulting dependencies before [lowering](crate::kernels::gpu::lowering).
 //!
 //! Each projection produces a tile of rows. The row warps transform these tiles into the left inputs of two updates.
-//! The blocks also exchange quadrants of `W` to form the reduction input `Wᵀ`. With 128 channels, the matrix warp
-//! can start both projections of the next iteration before the reduction. The row warps can then compute the next
-//! `Z` while the reduction reads `Wᵀ`. They must wait for that read to finish before overwriting the exchange tile.
+//! The blocks also exchange quadrants of `W` to form the reduction input `Wᵀ`. With 128 rows and 128 channels, the
+//! matrix warp can start both projections of the next iteration before the reduction. The row warps can then compute
+//! the next `Z` while the reduction reads `Wᵀ`. They wait for that read to finish before reusing the exchange tile.
 //!
 //! ```text
 //!   row warps      publish Z ─── publish W ── exchange ────── publish next Z ──┐
@@ -15,6 +15,10 @@
 //!                      ▼                         ▼                             ▼
 //!   matrix warp    Q += Z S ── next U ────── P += W R ── next V ── D = Wᵀ F ── next Q
 //! ```
+//!
+//! With 256 projection rows, `D` reuses the upper half of `V` after the matrix warp reads `W` for `P`.
+//! The matrix warp can still start the next `U` after `Q`. It issues the next `V` only after both blocks have read `D`.
+//! The completion of `V` then covers the preceding reduction, so the row warps need no separate wait for it.
 //!
 //! If computing `Z` needs both projections, wait for both before either update. If all five products are encoded,
 //! the two updates share their scale transfer and commit with the reduction. The copy warp stays idle.
@@ -34,9 +38,10 @@
 //!
 //! Some row threads have additional roles. Threads 0 to 127 clear the sums, copy the tiles with one value per row and
 //! pack block-scaled matrices. Thread 0 initializes the barriers and signals the matrix warp except after a peer
-//! exchange. Thread 128 handles that exchange and signals its completion so the first four warps can start loading
-//! the next rows. Thread 256 issues the reductions. The copy warp has no work if all products are block-scaled,
-//! and the matrix warp of the second block never has any.
+//! exchange. Thread 128 sends the outgoing quadrant. With 128 projection rows it also waits for the incoming
+//! quadrant and signals the matrix warp. With 256 rows, thread 256 takes over that wait and signal so all eight row
+//! warps can start the next iteration. Thread 256 issues the reductions in both cases. The copy warp has no work
+//! if all products are block-scaled, and the matrix warp of the second block never has any.
 //!
 //! # Timeline
 //!
@@ -70,8 +75,8 @@
 //!   - If `Z` depends only on `U`, the row warps publish `Z` before they wait for `V`. The `transformed` barrier then
 //!     lets the matrix warp issue `Q` without waiting for `W`.
 //!   - With early publication and two dense projections of 128 or 256 channels, the matrix warp issues the next `U`
-//!     right after `Q` if the copy order permits it. With 128 channels it also issues the next `V` right after `P`.
-//!     The row warps then acquire the preceding `reduced` completion before publishing `W` again.
+//!     right after `Q` if the copy order permits it. With 128 rows and 128 channels it also issues the next `V`
+//!     right after `P`. The row warps then acquire the preceding `reduced` completion before publishing `W` again.
 //!   - With `BF16` rows, `S` and `R` reuse the slots of the projection inputs. The copy warp waits for the projections
 //!     before it starts these copies. With `F8E4M3FN` rows they have dedicated slots, so it waits only for the updates
 //!     of the previous iteration.
@@ -105,7 +110,7 @@ pub(crate) const ISSUER_WARPS: Range<usize> = REDUCTION_THREADS.end / 32..REDUCT
 pub(crate) const SPLIT_PRODUCT_THREADS: u32 = (ISSUER_WARPS.end * 32) as u32;
 
 /// A pair of reduction warps stages 64 rows of 32 columns. The other pair stages the corresponding columns
-/// from the second half of the output, so one commit credits two slabs.
+/// from the second half of the output. One bulk group transfers one or two such pairs.
 pub(crate) const REDUCTION_SLAB: [usize; 2] = [64, 32];
 
 /// Shared memory layout of one block when the updates are dense. Both blocks use the same layout. All fields are in
@@ -141,16 +146,19 @@ pub(crate) struct Layout {
     /// the `changing` slots for `BF16` rows and dedicated slots for all other row types.
     updates: [usize; 2],
 
-    /// Offset of the 64 transformed rows of `W`. The 64 rows of `Z` and then the exchange tile follow them directly.
+    /// Start of the transformed rows. With 256 rows only the quadrant sent to the peer needs its own slot.
     transformed: usize,
 
     /// Size of one 64-row panel of each projection input, which is zero for a block-scaled projection.
     panels: [usize; 2],
 
-    /// Size of this block's columns of `F`, which start at offset zero. Each update input has the same size.
+    /// Size of this block's columns of `F`, which start at offset zero.
     right: usize,
 
-    /// Size of 64 transformed rows with 128 columns, which is half of a complete tile of 128 rows.
+    /// Whether each block computes 128 rows and packs both update inputs in tensor memory.
+    wide: bool,
+
+    /// Size of the exchange tile, which contains one quadrant from each block.
     half: usize,
 
     /// Whether two products consume the two halves of each changing tile, as for `BF16` rows with 256 channels.
@@ -186,7 +194,36 @@ impl Layout {
         }
         let (updates, transformed) =
             if rows == DataType::BF16 { (changing, end) } else { ([end, end + right], end + 2 * right) };
-        Self { fixed, changing, updates, transformed, panels, right, half: 64 * 128 * (rows.bit_width() / 8), split }
+        let half = 64 * 128 * (rows.bit_width() / 8);
+        Self { fixed, changing, updates, transformed, panels, right, half, split, wide: false }
+    }
+
+    /// A 256-row projection doubles the fixed inputs and the right-hand side of the reduction. Each changing
+    /// panel still holds 64 rows, and an update reuses that slot once the projection completes.
+    pub(crate) fn wide_rows() -> Self {
+        let panel = 64 * 128 * 2;
+        let changing = [4 * panel, 5 * panel];
+        Self {
+            fixed: [6 * panel, 2 * panel],
+            changing,
+            updates: changing,
+            transformed: 8 * panel,
+            panels: [panel; 2],
+            right: 2 * panel,
+            half: 2 * panel,
+            split: false,
+            wide: true,
+        }
+    }
+
+    /// Returns whether each block computes 128 rows of each projection.
+    pub(crate) fn wide(&self) -> bool {
+        self.wide
+    }
+
+    /// Returns the size in bytes of the invariant panel supplied by each block.
+    pub(crate) fn fixed_bytes(&self, projection: usize) -> usize {
+        self.panels[projection] * if self.wide { 2 } else { 1 }
     }
 
     /// The two changing panels occupy the interval before the first fixed panel. A slot can serve
@@ -196,7 +233,7 @@ impl Layout {
         a.abs_diff(b) == self.fixed[0] - a.max(b)
     }
 
-    /// Returns the byte offset of a projection's left-hand side input. Each slot holds one panel with 64 rows.
+    /// Returns the byte offset of a projection's left-hand side input.
     /// If the first projection is block-scaled, the first offset is the base of its packed tiles.
     pub(crate) fn fixed(&self, projection: usize) -> usize {
         self.fixed[projection]
@@ -232,7 +269,8 @@ impl Layout {
     /// Returns the bytes that one product of an update reads from its 64 transformed rows and from the slot of its
     /// changing input, each relative to the start of that input.
     pub(crate) fn update_inputs(&self, half: usize) -> [Range<usize>; 2] {
-        [self.half, self.right].map(|bytes| {
+        let right = if self.wide { self.right / 2 } else { self.right };
+        [self.half, right].map(|bytes| {
             let bytes = bytes / self.halves();
             half * bytes..(half + 1) * bytes
         })
@@ -243,8 +281,14 @@ impl Layout {
         0..self.right
     }
 
-    /// Returns the bytes of this block's 64 rows of `W` if `sum` is zero and of `Z` if it is one.
+    /// Returns this block's shared rows of `W` or `Z`, in sum order. With wide rows only the outgoing
+    /// quadrant of `W` needs storage here. The local quadrant goes directly into the exchange tile.
     pub(crate) fn transformed(&self, sum: usize) -> Range<usize> {
+        if self.wide {
+            let end = self.transformed + self.half / 2;
+            return if sum == 0 { self.transformed..end } else { end..end };
+        }
+
         let start = self.transformed + sum * self.half;
         start..start + self.half
     }
@@ -255,7 +299,7 @@ impl Layout {
         start..start + self.half
     }
 
-    /// Returns the bytes of one quadrant with 64 rows and 64 columns, relative to the start of a tile. In the rows of
+    /// Returns the bytes of one quadrant with 64 columns, relative to the start of a tile. In the rows of
     /// `W`, `rank` is that of the block that reduces the columns. In the exchange tile, it is that of the block that
     /// computed them.
     pub(crate) fn quadrant(&self, rank: usize) -> Range<usize> {
@@ -281,14 +325,19 @@ impl Layout {
 ///   | 8, 9   | `projected`   | 1        | Last panel of a projection                           | Row and copy warps |
 ///   | 10, 11 | `updated`     | 1        | Last product of an update                            | Copy warps         |
 ///   | 12     | `transformed` | 2        | Thread 0 of each block after it publishes `Z` early  | Matrix warp        |
-///   | 13     | `ready`       | 2        | Thread 128 after exchange, otherwise thread 0        | Matrix warp        |
+///   | 13     | `ready`       | 2        | After exchange, or after both direct stores         | Matrix warp        |
 ///   | 14     | `reduced`     | 1        | Product `D`                                          | Reduction and rows |
 ///   | 15     | `released`    | 2        | Thread 256 of each block after the last read of `D`  | Matrix warp        |
-///   | 16     | `received`    | 1        | Quadrant of `W` that the peer sends                  | Thread 128         |
+///   | 16     | `received`    | 1        | Quadrant of `W` that the peer sends                  | Thread 128 or 256  |
 ///
 /// The matrix warp waits only on the barriers in the first block. For `load0`, `load1` and `staged`, the copy warp of
 /// that block contributes the arrival together with the byte count of both blocks. Every product that completes a
 /// barrier signals the copies of that barrier in both blocks, so all other waits are local.
+///
+/// With 256 projection rows, thread 0 of each block signals the second `partial` barrier after packing `W`.
+/// The matrix warp can then start the second update while thread 128 sends its quadrant. Thread 256 waits
+/// for `received` and signals `ready` so the row warps can continue during the exchange. With 128 projection
+/// rows, thread 128 both sends and waits. Only the reduction needs both quadrants with 256 projection rows.
 ///
 /// Block-scaled products use some barriers differently. Commits of scale copies signal only the first block, because no
 /// thread of its peer waits for them.
@@ -415,8 +464,9 @@ pub enum SplitProductStep {
     /// Join all four reduction warps after the last read and signal that the tensor columns can be reused.
     Release,
 
-    /// Stage and commit a pair of 32-column slabs, one from each half of the output. The offset is relative
-    /// to the first half. Both slabs wait for any preceding transfers to finish reading the shared buffer.
+    /// Stage a pair of 32-column slabs, one from each half of the output. The offset is relative to the first
+    /// half. With 256 projection rows and enough shared memory, both pairs from a read share a single commit.
+    /// Otherwise each pair waits for the preceding transfer to finish reading the shared buffer.
     Reduce(usize),
 
     /// Wait for all global accumulations issued by this block.
@@ -449,7 +499,7 @@ pub struct SplitProductOrder {
 impl SplitProductOrder {
     /// Records the [steps](SplitProductStep) of one loop. Start from the [library order](Self::from_products)
     /// or specify all steps directly. The order can change which matrices are staged first, the order of the
-    /// transactions, the two slab transfers of a read and the final stores. Dense projections let the row warps
+    /// transactions, the two slab pairs of a read and the final stores. Dense projections let the row warps
     /// [stage their inputs](SplitProductStep::StageRows) just before or after acquiring their first projection.
     ///
     /// # Errors
@@ -501,6 +551,8 @@ impl SplitProductOrder {
     /// the publication selected by `schedule`. Attach it to the same schedule with
     /// [`Schedule::with_split_product_order`].
     ///
+    /// Projections with 256 rows require the default order and placement.
+    ///
     /// # Errors
     ///
     /// Rejects a schedule that is not a split-product schedule of `step`, a missing or ambiguous reduction, an
@@ -523,7 +575,7 @@ impl SplitProductOrder {
         let (channels, panels) = dimensions(step, projections, &reduction)?;
         let input = reduction.lhs();
         let rows = if input.scale().is_some() { None } else { Some(input.r#type().as_array_type()?.data_type()) };
-        let steps = timeline(channels, panels, rows, publication == RowPublication::Early);
+        let steps = timeline(channels, panels, rows, publication == RowPublication::Early, false);
         Self::new(step, &steps)
     }
 
@@ -559,6 +611,9 @@ pub(super) fn dimensions(
     // as a group and have no dense panels.
     let mut panels = [0; 2];
     for (i, product) in projections.iter().enumerate() {
+        if let Some([256, _]) = product.output().r#type().as_array_type()?.static_dimensions().as_deref() {
+            return Err(step.invalid("256 projection rows require the default split-product order and placement"));
+        }
         let input = product.lhs();
         if input.scale().is_none() {
             let data_type = input.r#type().as_array_type()?.data_type();
@@ -785,12 +840,17 @@ impl<Matrix> SplitProductProtocol<Matrix> {
         panels: [usize; 2],
         rows: Option<DataType>,
         early: bool,
+        wide: bool,
         order: Option<&SplitProductOrder>,
         mut bind: impl FnMut(MatrixSource, [usize; 2]) -> (Matrix, usize),
     ) -> Self {
         let split = rows == Some(DataType::BF16) && channels == 256;
-        let steps = timeline(channels, panels, rows, early);
+        let steps = timeline(channels, panels, rows, early, wide);
         let mut arrivals = ARRIVALS;
+        if wide {
+            arrivals[Completion::Partial(1).index()] = 2;
+        }
+
         let packed = match panels {
             [0, 0] => Some(Completion::Transformed),
             [0, _] => {
@@ -844,7 +904,7 @@ impl<Matrix> SplitProductProtocol<Matrix> {
             copy_order: [ProjectionCopyOrder::default(); 2],
             updates,
             drain,
-            issues: issues(channels, panels, early, order),
+            issues: issues(channels, panels, early, wide, order),
             steps,
             custom_roles: false,
             packed,
@@ -868,8 +928,8 @@ impl<Matrix> SplitProductProtocol<Matrix> {
     }
 
     /// Groups adjacent steps that share an instruction sequence. Packing and staging use one join. An early
-    /// publication keeps the intermediate values live across the wait for the second projection. The exchange
-    /// and the arrival that follows it use the same elected thread.
+    /// publication keeps the intermediate values live across the wait for the second projection. An exchange
+    /// defers the arrival until the incoming quadrant is ready.
     pub(crate) fn row_actions(&self) -> impl Iterator<Item = RowAction> {
         let mut steps = self.row_steps();
         std::iter::from_fn(move || {
@@ -970,8 +1030,8 @@ impl<Matrix> SplitProductProtocol<Matrix> {
     }
 
     /// Checks the roles against the bound tiles before the dependency proof. The staging barrier is shared
-    /// with the loop, so it must be idle when the leader initializes it. A read keeps exactly two slabs live
-    /// in registers. Each pair can be reduced in either order before the next read overwrites those registers.
+    /// with the loop, so it must be idle when the leader initializes it. A read keeps two pairs of slabs live
+    /// in registers. Both pairs must be reduced before the next read overwrites those registers.
     pub(crate) fn order_roles(&mut self, order: &SplitProductOrder) -> Result<(), &'static str> {
         let steps = order.steps();
         if steps.len() != self.steps.len() {
@@ -1324,6 +1384,7 @@ pub(crate) fn issues(
     channels: usize,
     panels: [usize; 2],
     early: bool,
+    wide: bool,
     order: Option<&SplitProductOrder>,
 ) -> Vec<Issue> {
     let mut issues = Vec::with_capacity(16);
@@ -1361,7 +1422,13 @@ pub(crate) fn issues(
         });
         let waits_for_second = first_copy == Some(CopyWait::Previous(Completion::Updated(1)));
         let first = early && !mixed && (channels == 256 || channels == 128 && !waits_for_second);
-        let advance = [first, first && channels == 128];
+        let advance = [first, first && channels == 128 && !wide];
+
+        // With 256 rows, the second projection reuses the preceding reduction's tensor columns.
+        // Waiting here lets the copy warp refill its input while the reduction is in flight.
+        if wide {
+            issues.push(Issue::Wait(CopyWait::Previous(Completion::Released)));
+        }
 
         // The row warps can start on the first result alone or wait for the second commit to acquire both.
         for pass in (0..channels.div_ceil(256)).rev() {
@@ -1379,7 +1446,8 @@ pub(crate) fn issues(
         for (slot, advance) in advance.into_iter().enumerate() {
             issues.push(Issue::Wait(CopyWait::Current(Completion::Staged(slot))));
             if early {
-                issues.push(Issue::Wait(CopyWait::Current([Completion::Transformed, Completion::Ready][slot])));
+                let second = if wide { Completion::Partial(1) } else { Completion::Ready };
+                issues.push(Issue::Wait(CopyWait::Current([Completion::Transformed, second][slot])));
             }
             issues.push(Issue::Update { slot });
             if advance {
@@ -1392,7 +1460,9 @@ pub(crate) fn issues(
             }
         }
 
-        if !mixed {
+        if wide {
+            issues.push(Issue::Wait(CopyWait::Current(Completion::Ready)));
+        } else if !mixed {
             issues.push(Issue::Wait(CopyWait::Previous(Completion::Released)));
         }
         issues.push(Issue::Reduce);
@@ -1404,7 +1474,13 @@ pub(crate) fn issues(
 
 /// Builds one iteration of each role between the two cluster rendezvous. Only the setup and final stores
 /// run even if the loop is empty. The matrix warp expands `Issue` independently of the other three roles.
-fn timeline(channels: usize, panels: [usize; 2], rows: Option<DataType>, early: bool) -> Vec<SplitProductStep> {
+fn timeline(
+    channels: usize,
+    panels: [usize; 2],
+    rows: Option<DataType>,
+    early: bool,
+    wide: bool,
+) -> Vec<SplitProductStep> {
     let mut steps = Vec::with_capacity(40);
 
     if rows.is_some() {
@@ -1454,6 +1530,11 @@ fn timeline(channels: usize, panels: [usize; 2], rows: Option<DataType>, early: 
     }
 
     steps.push(SplitProductStep::PublishRows);
+    if wide {
+        // The second update reads the local packed rows. Only the reduction needs the peer's quadrant.
+        // A single-panel projection leaves its partial completion available for the local publication.
+        steps.push(SplitProductStep::Arrive(Completion::Partial(1)));
+    }
 
     if rows.is_some() {
         steps.push(SplitProductStep::Exchange);
