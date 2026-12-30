@@ -38,6 +38,7 @@ archive_override(
         "//patches:xla-eigh-rotation-threshold.patch",
         "//patches:xla-embedded-constants-target.patch",
         "//patches:xla-llvm-sharded-op-defs.patch",
+        "//patches:xla-pjrt-swap-scratch.patch",
         "//patches:xla-shardy-unreduced-axes.patch",
         "//patches:xla-triton-nvidia-llvm-bit-cast.patch",
         "//patches:xla-xnnpack-integer-min-max.patch",

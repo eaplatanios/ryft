@@ -1,0 +1,14 @@
+diff --git a/xla/pjrt/common_pjrt_client.cc b/xla/pjrt/common_pjrt_client.cc
+--- a/xla/pjrt/common_pjrt_client.cc
++++ b/xla/pjrt/common_pjrt_client.cc
+@@ -477,8 +477,8 @@
+         if (direct.has_value()) {
+           device_ptr = direct->data();
+         } else {
+-          scratch =
+-              std::make_unique_for_overwrite<uint8_t[]>(num_planes_ * bytes);
++          // The Linux sysroot lacks make_unique_for_overwrite. Keep the scratch buffer uninitialized.
++          scratch.reset(new uint8_t[num_planes_ * bytes]);
+           device_ptr = scratch.get();
+           if (!is_h2d_) {
+             for (int p = 0; p < num_planes_; ++p) {
