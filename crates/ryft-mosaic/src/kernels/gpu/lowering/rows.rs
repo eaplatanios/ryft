@@ -63,9 +63,9 @@
 //! All three load the staged inputs, load the projections and evaluate the instructions. None of them makes its results
 //! visible to other threads at the end. The caller fences the stores and then signals or joins the consumers.
 //!
-//! During attention weight reconstruction, a thread can subtract two maxima from two scores at once. It also rounds
-//! adjacent weights to `BF16` together for a matrix product. Each column remains available in `F32` to other consumers,
-//! including the gradient computation. Pairing never changes the order of a row reduction.
+//! A thread subtracts the row maximum from two scores at a time. In the backward pass, adjacent scores can belong
+//! to different queries and have different maxima. The thread rounds adjacent weights to `BF16` together for a matrix
+//! product and keeps the `F32` weights for the gradient computation. Pairing preserves the order of reductions.
 //!
 //! # Selections
 //!
@@ -1698,18 +1698,18 @@ impl<'c, 't> Lowering<'c, 't> {
                         ArrayOperation::Compare(compare) if rows.relative[output.index()] => {
                             self.compare_columns(block, input(0), input(1)[0], compare.direction())?
                         }
-                        ArrayOperation::Sub(_)
-                            if data_type == DataType::F32
-                                && width.is_multiple_of(2)
-                                && input(0).len() == width
-                                && input(1).len() == width =>
-                        {
+                        ArrayOperation::Sub(_) if data_type == DataType::F32 && width.is_multiple_of(2) => {
                             let element = self.mlir_context.float32_type().as_ref();
                             let mut row = Vec::with_capacity(width);
-                            let (left, right) = (input(0).as_chunks::<2>().0, input(1).as_chunks::<2>().0);
-                            for (left, right) in left.iter().zip(right) {
-                                let left = self.register_vector(block, left, data_type)?;
-                                let right = self.register_vector(block, right, data_type)?;
+
+                            let columns = |operand: usize, column: usize| match input(operand).as_slice() {
+                                [scalar] => [*scalar; 2],
+                                values => [values[column], values[column + 1]],
+                            };
+
+                            for column in (0..width).step_by(2) {
+                                let left = self.register_vector(block, &columns(0, column), data_type)?;
+                                let right = self.register_vector(block, &columns(1, column), data_type)?;
                                 let pair = append(block, arith::subf(left, right, location)?)?;
                                 self.unpack_row_pair(block, pair, element, &mut row)?;
                             }
@@ -2260,9 +2260,12 @@ mod tests {
         let converted = producer(last.operand_value(0).unwrap());
         assert_eq!(converted.name().as_str(), Ok("arith.truncf"));
         let pair = producer(converted.operand_value(0).unwrap());
-        let difference = producer(pair.operand_value(1).unwrap());
+        let column = producer(pair.operand_value(1).unwrap());
+        let difference = producer(column.operand_value(0).unwrap());
         assert_eq!(difference.name().as_str(), Ok("arith.subf"));
-        assert_eq!(difference.operand_value(1).unwrap(), values.factor().unwrap());
+        let sums = producer(difference.operand_value(1).unwrap());
+        assert_eq!(sums.operand_value(1).unwrap(), values.factor().unwrap());
+        assert_eq!(producer(sums.operand_value(0).unwrap()).operand_value(1).unwrap(), values.factor().unwrap());
 
         // Follow the carried value back to the identity. A tree reduction would round different partial sums.
         let mut total = values.factor().unwrap();

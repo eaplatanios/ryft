@@ -407,11 +407,12 @@ mod tests {
         let tall = forward::definition::<256, 64, 128, 2, 2>(&queries, &shared, &shared)?;
         let full = forward::definition::<256, 128, 128, 2, 2>(&queries, &shared, &shared)?;
 
-        // Both ranges must fit the same pipeline, including a range with no visible keys. With 128 keys
-        // and two groups of rows, the query moves to shared memory and leaves room for two stages.
+        // Both ranges must fit the same pipeline, including a range with no visible keys. The two groups of 128 queries
+        // share a ring of keys and values. Four stages of 64 keys take the same space for the tiles as two stages of
+        // 128 keys.
         let target = Target::new(10, 0)?.with_maximum_shared_memory_bytes(227 * 1024)?;
         let options = Options::default().with_mma(Mma::Tmem);
-        for (definition, threads, stages) in [(wide, 192, 3), (tall, 320, 3), (full, 320, 2)] {
+        for (definition, threads, stages) in [(wide, 192, 3), (tall, 320, 4), (full, 320, 2)] {
             let kernel = definition.verify_with_limit(0)?;
             let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
             let compiled = kernel.compile(&Compiler, &target, &options, &schedule)?;
@@ -427,7 +428,9 @@ mod tests {
             let pinned = options.clone().with_launch(compiled.launch());
             for choice in [LoopSchedule::Auto, LoopSchedule::Products(ProductSchedule::SingleBlock)] {
                 let options = pinned.clone().with_loop_schedule(choice);
-                Compiler.report(&kernel, &target, &options, &schedule).require_applied("product_pipeline")?;
+                let report = Compiler.report(&kernel, &target, &options, &schedule);
+                report.require_applied("product_pipeline")?;
+                assert_eq!(report.effective_schedule().pipeline_stages(), schedule.pipeline_stages());
             }
         }
 
