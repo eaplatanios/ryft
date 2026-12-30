@@ -28,6 +28,23 @@ pub type FfiRunId = i64;
 /// device has not been set.
 pub type FfiDeviceId = i32;
 
+/// Position of an XLA FFI invocation in the executable's device assignment. Replicas form the rows of the
+/// assignment and partitions form the columns. These coordinates are independent of local device ordinals.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FfiLogicalDeviceInfo {
+    /// Zero-based index of the replica executing this invocation.
+    pub replica_id: i32,
+
+    /// Zero-based index of the partition within the replica.
+    pub partition_id: i32,
+
+    /// Number of replicas in the assignment.
+    pub replica_count: i32,
+
+    /// Number of partitions per replica.
+    pub partition_count: i32,
+}
+
 /// Represents a platform-specific stream (e.g., for CUDA this would be a `CUstream`).
 pub type FfiStream = *mut std::ffi::c_void;
 
@@ -334,7 +351,6 @@ impl<'o> FfiExecutionContext<'o> {
         Ok(thread_count)
     }
 
-    // // Returns a unique identifier for the current logical execution.
     /// Returns the [`FfiRunId`] for the current _logical execution_.
     pub fn run_id(&self) -> Result<FfiRunId, FfiError> {
         use ffi::XLA_FFI_RunId_Get_Args;
@@ -345,6 +361,19 @@ impl<'o> FfiExecutionContext<'o> {
     pub fn device_ordinal(&self) -> Result<FfiDeviceId, FfiError> {
         use ffi::XLA_FFI_DeviceOrdinal_Get_Args;
         invoke_xla_ffi_api_error_fn!(self.api, XLA_FFI_DeviceOrdinal_Get, { context = self.handle }, { device_ordinal })
+    }
+
+    /// Returns the replica and partition executing this invocation and the dimensions of the device assignment.
+    /// XLA returns [`FfiError::FailedPrecondition`] when no assignment is available, for example during instantiation.
+    pub fn logical_device_info(&self) -> Result<FfiLogicalDeviceInfo, FfiError> {
+        use ffi::XLA_FFI_LogicalDeviceInfo_Get_Args;
+        let (replica_id, partition_id, replica_count, partition_count) = invoke_xla_ffi_api_error_fn!(
+            self.api,
+            XLA_FFI_LogicalDeviceInfo_Get,
+            { ctx = self.handle },
+            { replica_id, partition_id, replica_count, partition_count },
+        )?;
+        Ok(FfiLogicalDeviceInfo { replica_id, partition_id, replica_count, partition_count })
     }
 }
 
@@ -641,6 +670,34 @@ pub(crate) mod ffi {
 
     pub type XLA_FFI_DeviceOrdinal_Get =
         unsafe extern "C" fn(args: *mut XLA_FFI_DeviceOrdinal_Get_Args) -> *mut XLA_FFI_Error;
+
+    #[repr(C)]
+    pub struct XLA_FFI_LogicalDeviceInfo_Get_Args {
+        pub struct_size: usize,
+        pub extension_start: *mut XLA_FFI_InternalExtension,
+        pub ctx: *mut XLA_FFI_InvokeContext,
+        pub replica_id: i32,
+        pub partition_id: i32,
+        pub replica_count: i32,
+        pub partition_count: i32,
+    }
+
+    impl XLA_FFI_LogicalDeviceInfo_Get_Args {
+        pub fn new(ctx: *mut XLA_FFI_InvokeContext) -> Self {
+            Self {
+                struct_size: size_of::<Self>(),
+                extension_start: std::ptr::null_mut(),
+                ctx,
+                replica_id: 0,
+                partition_id: 0,
+                replica_count: 0,
+                partition_count: 0,
+            }
+        }
+    }
+
+    pub type XLA_FFI_LogicalDeviceInfo_Get =
+        unsafe extern "C" fn(args: *mut XLA_FFI_LogicalDeviceInfo_Get_Args) -> *mut XLA_FFI_Error;
 }
 
 #[cfg(test)]
@@ -886,6 +943,10 @@ mod tests {
             assert!(matches!(context.thread_count(), Ok(thread_count) if thread_count >= 1));
             assert!(context.run_id().is_ok());
             assert!(matches!(context.device_ordinal(), Ok(0)));
+            assert_eq!(
+                context.logical_device_info().unwrap(),
+                FfiLogicalDeviceInfo { replica_id: 0, partition_id: 0, replica_count: 1, partition_count: 1 },
+            );
         });
     }
 }

@@ -65,6 +65,8 @@ bool mlirAttributeIsAMosaicGpuEnumAttr(MlirAttribute attribute, enum MlirMosaicG
       return isAttribute<mosaic_gpu::AtomicOpTypeAttr>(attribute);
     case RYFT_MLIR_MOSAIC_GPU_ENUM_ATTRIBUTE_TMEM_LOAD_REDUCTION:
       return isAttribute<mosaic_gpu::TMEMLoadReductionAttr>(attribute);
+    case RYFT_MLIR_MOSAIC_GPU_ENUM_ATTRIBUTE_CUMULATIVE_REDUCTION_KIND:
+      return isAttribute<mosaic_gpu::CumulativeReductionKindAttr>(attribute);
   }
   return false;
 }
@@ -90,6 +92,10 @@ MlirAttribute mlirMosaicGpuEnumAttrGet(
       return getEnumAttribute<mosaic_gpu::AtomicOpType, mosaic_gpu::AtomicOpTypeAttr>(context, value);
     case RYFT_MLIR_MOSAIC_GPU_ENUM_ATTRIBUTE_TMEM_LOAD_REDUCTION:
       return getEnumAttribute<mosaic_gpu::TMEMLoadReduction, mosaic_gpu::TMEMLoadReductionAttr>(context, value);
+    case RYFT_MLIR_MOSAIC_GPU_ENUM_ATTRIBUTE_CUMULATIVE_REDUCTION_KIND:
+      return getEnumAttribute<mosaic_gpu::CumulativeReductionKind, mosaic_gpu::CumulativeReductionKindAttr>(
+          context,
+          value);
   }
   return {nullptr};
 }
@@ -110,6 +116,8 @@ MlirStringRef mlirMosaicGpuEnumAttrGetValue(MlirAttribute attribute, enum MlirMo
       return getEnumAttributeValue<mosaic_gpu::AtomicOpTypeAttr>(attribute);
     case RYFT_MLIR_MOSAIC_GPU_ENUM_ATTRIBUTE_TMEM_LOAD_REDUCTION:
       return getEnumAttributeValue<mosaic_gpu::TMEMLoadReductionAttr>(attribute);
+    case RYFT_MLIR_MOSAIC_GPU_ENUM_ATTRIBUTE_CUMULATIVE_REDUCTION_KIND:
+      return getEnumAttributeValue<mosaic_gpu::CumulativeReductionKindAttr>(attribute);
   }
   return {nullptr, 0};
 }

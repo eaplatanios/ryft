@@ -11,6 +11,7 @@ use ryft::cuda::xla::{CuTileCustomCallAdapter, runtime_provider};
 use ryft::kernels::KernelSchedule;
 use ryft::mosaic::kernels::gpu;
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
+use ryft::pjrt::{Device, Value as PjrtValue};
 use ryft::xla::{CompilationOptions, KernelCompilerBinding, Platform, RuntimeExtensions, Session, Type, Value};
 use ryft::{ArrayType, ParameterProjection, StagedFunction, Typed};
 
@@ -79,21 +80,31 @@ impl Case {
         if self.size == 256 { 32 } else { 16 }
     }
 
-    fn binding(&self) -> Result<KernelCompilerBinding> {
+    fn binding(&self, device: &Device<'_>) -> Result<KernelCompilerBinding> {
         let schedule = KernelSchedule::new();
         if self.backend.is_mosaic() {
+            let mut target = gpu::Target::new(10, 0)?;
+            if let Some(PjrtValue::I64(bytes)) = device.attributes()?.get("shared_memory_per_block_optin")
+                && *bytes > 0
+            {
+                target = target.with_maximum_shared_memory_bytes(usize::try_from(*bytes)?)?;
+            }
+
             let stages = if self.size == 256 { 3 } else { 2 };
             let binding = KernelCompilerBinding::new(
                 gpu::Compiler,
-                gpu::Target::new(10, 0)?.with_threads_per_block(192)?.with_maximum_shared_memory_bytes(227 * 1024)?,
-                gpu::Options::default().with_mma(gpu::Mma::Tmem).with_approximate_exp(true),
+                target.clone(),
+                gpu::Options::default()
+                    .with_launch(gpu::Launch::new(192)?)
+                    .with_mma(gpu::Mma::Tmem)
+                    .with_approximate_exp(true),
                 schedule.with_pipeline_stages(NonZeroUsize::new(stages).unwrap()),
                 MosaicGpuCustomCallAdapter,
                 1024,
             )?;
             match (self.backend, self.size) {
-                (Backend::Fused, 256) => fused::with_backward::<256, 2>(binding, self.tokens, HEADS),
-                (Backend::Fused, 512) => fused::with_backward::<512, 8>(binding, self.tokens, HEADS),
+                (Backend::Fused, 256) => fused::with_backward::<256, 2>(binding, target, self.tokens, HEADS),
+                (Backend::Fused, 512) => fused::with_backward::<512, 8>(binding, target, self.tokens, HEADS),
                 _ => Ok(binding),
             }
         } else {
@@ -110,7 +121,7 @@ impl Case {
         }
     }
 
-    fn run(&self, session: &Session, pass: Pass, inputs: &[Value]) -> Result<()> {
+    fn run(&self, session: &Session, pass: Pass, inputs: &[Value], binding: KernelCompilerBinding) -> Result<()> {
         let calls = env::var("TREE_CALLS").unwrap_or_else(|_| "7".into()).parse::<usize>()?;
         let queued = env::var("TREE_QUEUED").unwrap_or_else(|_| "4".into()).parse::<usize>()?;
         let repeats = if matches!(pass, Pass::Backward | Pass::Joint | Pass::Dq) {
@@ -122,7 +133,7 @@ impl Case {
             return Err("TREE_QUEUED must be zero or at least two".into());
         }
 
-        let options = CompilationOptions::new(session.mesh([])?).with_kernel_compiler_binding(self.binding()?);
+        let options = CompilationOptions::new(session.mesh([])?).with_kernel_compiler_binding(binding);
         let types = inputs.iter().map(|value| value.r#type().into_owned()).collect();
         let start = Instant::now();
         let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
@@ -234,7 +245,7 @@ fn main() -> Result<()> {
         input.as_array().unwrap().block_until_ready()?;
     }
     for pass in passes {
-        case.run(&session, pass, &inputs)?;
+        case.run(&session, pass, &inputs, case.binding(device)?)?;
     }
     println!("device_memory={:?}", device.memory_statistics()?);
     Ok(())

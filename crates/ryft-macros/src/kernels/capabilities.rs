@@ -10,9 +10,9 @@ use super::{
     identifier, is_reserved, is_scalar_literal, unparen, unparen_type,
 };
 
-/// Elementwise unary capability functions of kernel body values (e.g., `value.exp()`), each paired with the
-/// corresponding value capability in `ryft-core`.
-const UNARY_FUNCTIONS: [(&str, &str); 19] = [
+/// Unary capability functions of kernel body values (e.g., `value.exp()`), each paired with the corresponding value
+/// capability in `ryft-core`.
+const UNARY_FUNCTIONS: [(&str, &str); 20] = [
     ("abs", "Abs"),
     ("ceil", "Ceil"),
     ("conjugate", "Conjugate"),
@@ -30,6 +30,7 @@ const UNARY_FUNCTIONS: [(&str, &str); 19] = [
     ("sign", "Sign"),
     ("sin", "Sin"),
     ("sqrt", "Sqrt"),
+    ("stop_gradient", "StopGradient"),
     ("tan", "Tan"),
     ("tanh", "Tanh"),
 ];
@@ -70,6 +71,7 @@ impl KernelCodeGenerator {
         &self,
         call: &syn::ExprMethodCall,
         scope: &Scope,
+        dimension: bool,
     ) -> syn::Result<GeneratedValue> {
         let name = call.method.to_string();
         if let Some(view) = identifier(&call.receiver).and_then(|name| scope.tile(&name)) {
@@ -123,7 +125,7 @@ impl KernelCodeGenerator {
             }
             (KernelMethod::View, _) | (_, true) => return Err(syn::Error::new_spanned(call, VIEW_ACCESSES_ERROR)),
             (KernelMethod::Binary(function), false) => {
-                return self.generate_binary((&name, function), &call.receiver, &call.args[0], scope);
+                return self.generate_binary((&name, function), &call.receiver, &call.args[0], scope, dimension);
             }
             (KernelMethod::Capability(capability), false) => {
                 let receiver = self.generate_value(&call.receiver, scope)?;
@@ -417,7 +419,7 @@ impl KernelCodeGenerator {
     }
 
     /// Lowers `dot` and `scaled_dot`. Both accept an optional accumulation type and paired axes. Only `dot`
-    /// accepts an explicit precision. Core validates the configuration against the traced input types.
+    /// accepts an explicit precision or cotangent type. Core validates the configuration against the traced inputs.
     fn generate_dot(
         &self,
         call: &syn::ExprMethodCall,
@@ -488,6 +490,7 @@ impl KernelCodeGenerator {
         let mut contracting = None;
         let mut batch = None;
         let mut precision = None;
+        let mut cotangent = None;
         for option in arguments {
             let syn::Expr::Assign(option) = unparen(option) else {
                 return Err(syn::Error::new_spanned(
@@ -504,6 +507,7 @@ impl KernelCodeGenerator {
                 "contracting" => &mut contracting,
                 "batch" => &mut batch,
                 "precision" if !scaled => &mut precision,
+                "cotangent" if !scaled => &mut cotangent,
                 _ => return Err(syn::Error::new_spanned(&name, format!("unknown kernel `{method}` option `{name}`"))),
             };
 
@@ -567,9 +571,28 @@ impl KernelCodeGenerator {
             Some(value) => return Err(syn::Error::new_spanned(value, "kernel `dot` precision requires a path")),
         };
 
+        let cotangent_type = match cotangent {
+            None => quote!(::core::option::Option::None),
+            Some(syn::Expr::Path(path)) => {
+                let element = self.generate_option_path(path, scope)?;
+                let element =
+                    if path.qself.is_none() && path.path.is_ident("bf16") { quote!(#core::bf16) } else { element };
+                quote!(::core::option::Option::Some(<#element as #core::ArrayElement>::data_type()))
+            }
+            Some(value) => {
+                return Err(syn::Error::new_spanned(value, "kernel `dot` cotangent requires an element type path"));
+            }
+        };
+
         Ok(quote! {
             #core::Dot::dot_with_configuration(
-                &(#left), &(#right), &#dimensions, #precision, #accumulation_type, ::core::option::Option::None,
+                &(#left),
+                &(#right),
+                &#dimensions,
+                #precision,
+                #accumulation_type,
+                #cotangent_type,
+                ::core::option::Option::None,
             )?
         })
     }
@@ -652,7 +675,7 @@ impl KernelCodeGenerator {
 }
 
 /// Classification of a kernel method by the receiver and argument handling its lowering requires.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum KernelMethod {
     Reference(ReferenceAccess),
     View,
@@ -707,7 +730,7 @@ impl KernelMethod {
 }
 
 /// Methods that apply to both whole references and composed views.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum ReferenceAccess {
     Load,
     LoadOr,
@@ -724,7 +747,7 @@ enum ReferenceAccess {
 }
 
 /// Methods on staged values whose receivers are evaluated before their arguments.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Capability {
     Wait,
     Dot { scaled: bool },
@@ -846,25 +869,6 @@ mod tests {
             error(parse_quote!(left.reduce_max([axis]))),
             "kernel reduction axes require integer literals or const parameters"
         );
-    }
-
-    #[test]
-    fn test_kernel_code_generator_generate_option_path() {
-        let generator = generator();
-        let mut scope = scope();
-        generator.generate_statement(&parse_quote!(let MODE = left.slice([.., ..]);), &mut scope).unwrap();
-        for expression in [
-            parse_quote!(accumulator.round_with_method(MODE)),
-            parse_quote!(accumulator.dot(accumulator, precision = MODE)),
-        ] {
-            let error = generator.generate_unscoped_value(&expression, &scope).unwrap_err();
-            assert_eq!(error.to_string(), "staged kernel binding cannot be used as an operation option");
-        }
-        let option = |path| generator.generate_option_path(&path, &scope).unwrap().to_string();
-        assert_eq!(option(parse_quote!(self::MODE)), quote!(self::MODE).to_string());
-        assert_eq!(option(parse_quote!(prepare)), quote!(super::prepare).to_string());
-        assert_eq!(option(parse_quote!(definition)), quote!(super::definition).to_string());
-        assert_eq!(option(parse_quote!(<T>::definition)), quote!(<T>::definition).to_string());
     }
 
     #[test]
@@ -1247,6 +1251,25 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_code_generator_generate_option_path() {
+        let generator = generator();
+        let mut scope = scope();
+        generator.generate_statement(&parse_quote!(let MODE = left.slice([.., ..]);), &mut scope).unwrap();
+        for expression in [
+            parse_quote!(accumulator.round_with_method(MODE)),
+            parse_quote!(accumulator.dot(accumulator, precision = MODE)),
+        ] {
+            let error = generator.generate_unscoped_value(&expression, &scope).unwrap_err();
+            assert_eq!(error.to_string(), "staged kernel binding cannot be used as an operation option");
+        }
+        let option = |path| generator.generate_option_path(&path, &scope).unwrap().to_string();
+        assert_eq!(option(parse_quote!(self::MODE)), quote!(self::MODE).to_string());
+        assert_eq!(option(parse_quote!(prepare)), quote!(super::prepare).to_string());
+        assert_eq!(option(parse_quote!(definition)), quote!(super::definition).to_string());
+        assert_eq!(option(parse_quote!(<T>::definition)), quote!(<T>::definition).to_string());
+    }
+
+    #[test]
     fn test_kernel_code_generator_generate_dot() {
         let left = scoped(quote!(left.clone()));
         let state = scoped(quote!(state.clone()));
@@ -1273,6 +1296,7 @@ mod tests {
                     ::core::convert::Into::<#core::DotPrecision>::into(policy::HIGH),
                     ::core::option::Option::Some(<Element as #core::ArrayElement>::data_type()),
                     ::core::option::Option::None,
+                    ::core::option::Option::None,
                 )?
             }
             .to_string()),
@@ -1289,6 +1313,7 @@ mod tests {
                     &(#state),
                     &#core::DotDimensionNumbers::new(::std::vec![], ::std::vec![], ::std::vec![], ::std::vec![],),
                     #core::DotPrecision::default(),
+                    ::core::option::Option::None,
                     ::core::option::Option::None,
                     ::core::option::Option::None,
                 )?
@@ -1317,6 +1342,10 @@ mod tests {
             error(parse_quote!(left.scaled_dot(state, left, state, precision = HIGH))),
             "unknown kernel `scaled_dot` option `precision`",
         );
+        assert_eq!(
+            error(parse_quote!(left.scaled_dot(state, left, state, cotangent = bf16))),
+            "unknown kernel `scaled_dot` option `cotangent`",
+        );
         assert_eq!(error(parse_quote!(left.dot(state, HIGH))), "kernel `dot` options require `name = value`");
         assert_eq!(
             error(parse_quote!(left.dot(state, config.precision = HIGH))),
@@ -1325,6 +1354,10 @@ mod tests {
         assert_eq!(
             error(parse_quote!(left.dot(state, precision = choose()))),
             "kernel `dot` precision requires a path",
+        );
+        assert_eq!(
+            error(parse_quote!(left.dot(state, cotangent = choose()))),
+            "kernel `dot` cotangent requires an element type path",
         );
         assert_eq!(
             error(parse_quote!(left.dot(state, precision = __kernel_context))),

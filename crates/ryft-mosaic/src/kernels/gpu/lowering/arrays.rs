@@ -47,17 +47,18 @@
 //! product by itself in a fixed order. The warp reduction is the exception. Every complete warp reduces the same short
 //! vector of unsigned integers, so all threads obtain the common minimum or maximum without a shared result.
 //!
-//! _Bit-preserving_ operations (i.e., constants, fills, selections, rearrangements and gradient stops) move elements
-//! without interpreting them, so they can handle storage formats that have no scalar arithmetic.
+//! _Bit-preserving_ operations (i.e., zeros, constants, fills, selections, rearrangements and gradient stops) produce
+//! or move elements without interpreting them, so they can handle storage formats that have no scalar arithmetic.
 //!
-//!   | Element Types                    | Admitted Operations                                                         |
-//!   | -------------------------------- | --------------------------------------------------------------------------- |
-//!   | Boolean, 32-bit and 64-bit types | Every supported operation that accepts the type                             |
-//!   | `F16`, `BF16`                    | Bit-preserving and conversions, plus `BF16` dot products in `F32`           |
-//!   | `I8`                             | Bit-preserving, plus conversion to `F32`                                    |
-//!   | `U8`                             | Bit-preserving, plus rank-0 integer addition, multiplication and conversion |
-//!   | `F8E4M3FN`                       | Bit-preserving, plus conversion from `F32`                                  |
-//!   | `F8E5M2`, `F8E8M0FNU`            | Bit-preserving                                                              |
+//!   | Element Types                    | Admitted Operations                                                        |
+//!   | -------------------------------- | -------------------------------------------------------------------------- |
+//!   | Boolean, 32-bit and 64-bit types | Every supported operation that accepts the type                            |
+//!   | `F16`, `BF16`                    | Bit-preserving and conversions, plus `BF16` dot products in `F32`          |
+//!   | `I8`                             | Bit-preserving, plus conversions from floating point and to `F32`          |
+//!   | `U8`                             | Bit-preserving, conversion from floating point and rank-0 index arithmetic |
+//!   | `F8E4M3FN`                       | Bit-preserving, plus conversion from `F32`                                 |
+//!   | `F8E5M2`                         | Bit-preserving                                                             |
+//!   | `F8E5M3FNU`, `F8E8M0FNU`         | Bit-preserving                                                             |
 //!
 //! The conversion to `F8E4M3FN` requires a tensor memory target and an input clamped to `[-448, 448]`, because the
 //! native instruction saturates where an ordinary conversion produces NaN.
@@ -69,11 +70,14 @@
 //!     because that would change the rounding of floating-point results. The warp reduction applies only to integer
 //!     extrema, whose result does not depend on the order.
 //!   - **Precision:** A dot product with `BF16` inputs widens both elements to `F32` before multiplying and accumulates
-//!     in `F32`. Literals keep their exact encoding, including NaN payloads and signed zeros.
+//!     in `F32`. A power promotes floating-point inputs to their common type and rounds an integer exponent to the
+//!     base type before evaluation. Literals keep their exact encoding, including NaN payloads and signed zeros.
 //!   - **Extrema:** Floating-point minima and maxima propagate NaNs and order negative zero below positive zero.
 //!     A clamp applies its lower bound first.
 //!   - **Signs and Rounding:** The sign of a zero or NaN is that value itself. Rounding to an integer is exact and
 //!     keeps the sign of zero.
+//!   - **Integer Conversions:** Floating-point inputs truncate toward zero and saturate at the destination bounds.
+//!     NaNs convert to zero.
 //!   - **Integers:** Arithmetic wraps, so the absolute value of the signed minimum is the minimum. A shift by a
 //!     negative amount or by at least the bit width returns zero, or copies of the most significant bit for an
 //!     arithmetic shift to the right. The leading zero count of zero is the bit width.
@@ -88,9 +92,12 @@
 //!     [`Options::with_approximate_exp`](crate::kernels::gpu::Options::with_approximate_exp) replaces only
 //!     default-accuracy `F32` exponentials with a hardware approximation.
 
+use std::rc::Rc;
+
 use ryft_core::{
     Accuracy, Array, ArrayAddressing, ArrayIrOperation, ArrayMemberType, ArrayOperation, ArrayType,
-    ComparisonDirection, DataType, Operation, ReduceOperation, ReductionKind, RoundingMethod, ShiftKind, Typed,
+    ComparisonDirection, DataType, Operation, ReduceOperation, ReductionKind, ReferenceAccessMode, RoundingMethod,
+    ShiftKind, Typed,
 };
 use ryft_kernels::{KernelExtension, KernelOperation, VerifiedKernel};
 use ryft_mlir::dialects::arith::{FloatingPointComparisonPredicate, IntegerComparisonPredicate};
@@ -104,15 +111,25 @@ use ryft_mlir::{
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::{
-    Buffer, KernelValue, Lowering, Participants, Storage, append, element_count, shape,
+    Buffer, KernelValue, Lowering, Participants, ScalarView, Storage, append, element_count, shape,
 };
+
+/// Returns the inputs whose elements the scalar lowering reads. An exemplar contributes only its shape, which the
+/// output type already carries. Its element type and storage are immaterial to the operation.
+pub(super) fn value_inputs<'a, T>(operation: &ArrayOperation<Array>, inputs: &'a [T]) -> &'a [T] {
+    match operation {
+        ArrayOperation::FillLike(_) | ArrayOperation::IotaLike(_) => &inputs[..0],
+        ArrayOperation::BroadcastLike(_) => &inputs[..inputs.len().min(1)],
+        _ => inputs,
+    }
+}
 
 /// Checks that the scalar lowering implements `operation` exactly for these input and output types.
 ///
 /// Planning calls this function before any native operation is constructed. [`Lowering::array`] calls it again before
 /// it emits a materialized output. It checks, in order, that every loop extent fits the signed native index range, that
 /// each element type has an implementation for this operation, that `output` equals the canonically inferred type and
-/// that the inputs share one element type. The last step checks the metadata of the individual operation.
+/// that the input types agree where required. The last step checks the metadata of the individual operation.
 ///
 /// A conversion to `F8E4M3FN` also needs a target with a saturating conversion and a bounded input. This depends on
 /// more than the types, so the planner checks it separately.
@@ -126,22 +143,18 @@ pub(super) fn validate(
     inputs: &[ArrayType],
     output: &ArrayType,
 ) -> Result<(), Error> {
-    // The exemplar inputs of the like operations contribute only their shape, which the output type already carries,
-    // so their element types never reach the scalar implementation and must not restrict which operations lower.
-    let value_inputs = match operation {
-        ArrayOperation::FillLike(_) | ArrayOperation::IotaLike(_) => &inputs[..0],
-        ArrayOperation::BroadcastLike(_) => &inputs[..inputs.len().min(1)],
-        _ => inputs,
-    };
-
+    let value_inputs = value_inputs(operation, inputs);
     for input in inputs {
         checked_count(operation, &shape(input)?)?;
     }
     let output_count = checked_count(operation, &shape(output)?)?;
 
+    // The encoding of zero has no set bits in any type that can represent it. The encoding of one depends on the type.
     let bit_preserving = matches!(
         operation,
-        ArrayOperation::Constant(_)
+        ArrayOperation::Zero(_)
+            | ArrayOperation::ZeroLike(_)
+            | ArrayOperation::Constant(_)
             | ArrayOperation::FillLike(_)
             | ArrayOperation::Select(_)
             | ArrayOperation::Transpose(_)
@@ -158,8 +171,11 @@ pub(super) fn validate(
     let widened_dot = matches!(operation, ArrayOperation::Dot(dot) if dot.accumulation_type() == Some(DataType::F32))
         && matches!(inputs, [left, right] if left.data_type() == DataType::BF16 && right.data_type() == DataType::BF16);
 
-    // The planner checks that the target supports a saturating conversion and that every input is bounded.
     let numeric_cast = matches!(operation, ArrayOperation::ConvertElementType(conversion) if !conversion.bitcast());
+    let float_to_integer =
+        numeric_cast && matches!(inputs, [input] if is_float(input.data_type())) && output.data_type().is_integer();
+
+    // The planner checks that the target supports a saturating conversion and that every input is bounded.
     let e4m3_cast = numeric_cast
         && matches!(inputs, [input] if input.data_type() == DataType::F32)
         && output.data_type() == DataType::F8E4M3FN;
@@ -172,17 +188,18 @@ pub(super) fn validate(
     for r#type in value_inputs.iter().chain(std::iter::once(output)) {
         match r#type.data_type() {
             DataType::Boolean | DataType::I32 | DataType::I64 | DataType::U32 | DataType::U64 => {}
+            DataType::I8 | DataType::U8 if float_to_integer => {}
             DataType::I8 => {
                 if !(bit_preserving || numeric_cast && output.data_type() == DataType::F32) {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
-                        reason: "`I8` supports only bit-preserving operations and conversion to `F32`".to_owned(),
+                        reason: "`I8` inputs support only bit-preserving operations and conversion to `F32`".to_owned(),
                     });
                 }
             }
             DataType::U8 if byte_index => {}
             DataType::F8E4M3FN if e4m3_cast => {}
-            DataType::U8 | DataType::F8E4M3FN | DataType::F8E5M2 | DataType::F8E8M0FNU => {
+            DataType::U8 | DataType::F8E4M3FN | DataType::F8E5M2 | DataType::F8E5M3FNU | DataType::F8E8M0FNU => {
                 if !bit_preserving {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
@@ -219,7 +236,9 @@ pub(super) fn validate(
     }
 
     let data_inputs = if matches!(operation, ArrayOperation::Select(_)) { &inputs[1..] } else { value_inputs };
-    if data_inputs.windows(2).any(|pair| pair[0].data_type() != pair[1].data_type()) {
+    if !matches!(operation, ArrayOperation::Pow(_))
+        && data_inputs.windows(2).any(|pair| pair[0].data_type() != pair[1].data_type())
+    {
         return Err(Error::Unsupported {
             operation: operation.name(),
             reason: "arithmetic inputs must have the same element type".to_owned(),
@@ -344,8 +363,11 @@ pub(super) fn validate(
                     });
                 }
             } else if !(e4m3_cast
+                || float_to_integer
                 || is_float(source) && is_float(target)
-                || source.is_integer() && (target.is_integer() || matches!(target, DataType::F32 | DataType::F64)))
+                || source.is_integer() && target.is_integer()
+                || (source.is_integer() || source == DataType::Boolean)
+                    && matches!(target, DataType::F32 | DataType::F64))
             {
                 return Err(Error::Unsupported {
                     operation: operation.name(),
@@ -451,10 +473,10 @@ pub(super) fn integer_predicate(direction: ComparisonDirection, signed: bool) ->
 impl<'c, 't> Lowering<'c, 't> {
     /// Validates `operation` and emits the code that writes its complete result to the physical storage of `output`.
     ///
-    /// Each computation thread owns a disjoint set of output elements, which [`Self::distributed`] assigns. The one
-    /// exception is a constant with differing elements, which the first thread writes alone. Nothing is emitted for
-    /// an empty output. This function emits no barrier, so the caller must synchronize the threads before any of them
-    /// consumes another thread's elements.
+    /// Each computation thread owns a disjoint set of output elements, which [`Self::distributed_groups`] assigns, or
+    /// [`Self::distributed`] for a constant with equal elements. A constant with differing elements is the one
+    /// exception, which the first thread writes alone. Nothing is emitted for an empty output. This function emits no
+    /// barrier, so the caller must synchronize the threads before any of them consumes another thread's elements.
     ///
     /// Every operation except a constant goes through [`Self::view_element`], which also evaluates deferred outputs and
     /// individual elements assigned to selected warps.
@@ -495,19 +517,25 @@ impl<'c, 't> Lowering<'c, 't> {
             return Ok(());
         }
 
-        self.distributed(block, count, |lowering, body, index| {
-            let result = lowering.view_element(body, operation, inputs, &output.r#type, index)?;
-            lowering.store(body, output, index, result)
-        })
+        let view = ScalarView::Array { operation: operation.clone(), inputs: inputs.to_vec() };
+        let source =
+            Buffer { owner: output.owner, storage: Storage::View(Rc::new(view)), r#type: output.r#type.clone() };
+
+        self.distributed_groups(
+            block,
+            count,
+            &source,
+            |lowering, body, index| lowering.load(body, &source, index),
+            |lowering, body, index, result| lowering.store(body, output, index, result),
+        )
     }
 
     /// Computes the element at flat row-major `index` of a validated array expression and returns it in a register.
     ///
-    /// [`Self::array`] calls this function for each element that a thread owns. [`Self::load`] calls it for a deferred
-    /// output (i.e., [`ScalarView::Array`](crate::kernels::gpu::lowering::ScalarView::Array)), so a consumer may load
-    /// the element directly when all of its sources remain available. That avoids a shared allocation and a barrier for
-    /// the entire result. Inputs can themselves be deferred, in which case their loads recurse. `index` must lie within
-    /// `output`.
+    /// [`Self::load`] calls this function for the elements that a thread owns in [`Self::array`] and for a deferred
+    /// output (i.e., [`ScalarView::Array`]), so a consumer may load the element directly when all of its sources remain
+    /// available. That avoids a shared allocation and a barrier for the entire result. Inputs can themselves be
+    /// deferred, in which case their loads recurse. `index` must lie within `output`.
     pub(super) fn view_element(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -957,6 +985,7 @@ impl<'c, 't> Lowering<'c, 't> {
             self.accumulate(block, count / 4, data_type, initial, |body, index, mut accumulator| {
                 let column = append(body, arith::muli(index, width, location)?)?;
                 let offset = append(body, arith::addi(start, column, location)?)?;
+                self.record_access(input, ReferenceAccessMode::Read);
                 let values = append(
                     body,
                     vector::load(
@@ -1273,7 +1302,7 @@ impl<'c, 't> Lowering<'c, 't> {
             values.push(value);
         }
 
-        self.scalar(block, operation, inputs[0].r#type.data_type(), output.data_type(), &values)
+        self.scalar(block, operation, inputs.last().unwrap().r#type.data_type(), output.data_type(), &values)
     }
 
     /// Applies a pointwise operation to scalars that the caller has already loaded, and returns the output scalar.
@@ -1287,7 +1316,8 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     ///   - `block`: Block that receives the scalar operations.
     ///   - `operation`: Operation for which [`is_pointwise`] returns `true`.
-    ///   - `source`: Element type of the first input, which determines the comparison predicate and the conversion.
+    ///   - `source`: Element type of the last input. This determines the signedness of an exponent, a conversion
+    ///     input or the two inputs to a comparison.
     ///   - `data_type`: Element type of the output.
     ///   - `values`: One scalar per input, in input order.
     ///
@@ -1330,16 +1360,22 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
             }
             ArrayOperation::Neg(_) if is_float(data_type) => append(block, arith::negf(values[0], location)?)?,
+            ArrayOperation::Neg(_) if data_type == DataType::I32 => {
+                // If a value and its negation reach the same maximum or minimum of three values, `ptxas` combines them
+                // and drops the negation of `neg.s32` (seen with versions 12.8 through 13.2 for `sm_100a`). LLVM turns
+                // equivalent operations back into `neg.s32`, so this needs explicit instructions.
+                let assembly = "not.b32 $0, $1;\nadd.s32 $0, $0, 1;";
+                self.inline_assembly(block, assembly, "=&r,r", &values[..1], values[0].r#type()?)?
+            }
             ArrayOperation::Neg(_) => {
                 let zero = self.literal(block, data_type, 0)?;
                 append(block, arith::subi(zero, values[0], location)?)?
             }
             ArrayOperation::Abs(_) if is_float(data_type) => append(block, math::absf(values[0], location)?)?,
             ArrayOperation::Abs(_) => {
-                // The native instruction is undefined for the minimum, which must wrap to itself.
-                let zero = self.literal(block, data_type, 0)?;
-                let negated = append(block, arith::subi(zero, values[0], location)?)?;
-                self.maximum(block, data_type, values[0], negated)?
+                // The signed minimum wraps to itself. A maximum with the negated input would do the same, but `ptxas`
+                // can drop that negation, as described above.
+                append(block, math::absi(values[0], location)?)?
             }
             ArrayOperation::Add(_) => self.add(block, data_type, values[0], values[1])?,
             ArrayOperation::Sub(_) if is_float(data_type) => {
@@ -1355,7 +1391,24 @@ impl<'c, 't> Lowering<'c, 't> {
             ArrayOperation::Mul(_) => self.multiply(block, data_type, values[0], values[1])?,
             ArrayOperation::Div(_) => self.divide(block, data_type, false, values[0], values[1])?,
             ArrayOperation::Rem(_) => self.divide(block, data_type, true, values[0], values[1])?,
-            ArrayOperation::Pow(_) => append(block, math::powf(values[0], values[1], location)?)?,
+            ArrayOperation::Pow(_) => {
+                // A large odd exponent can round to an even one. Convert before evaluating the power, even for
+                // a negative base whose sign would be different with an exact integer exponent.
+                let target = element_type(self.mlir_context, data_type)?;
+                let base = if values[0].r#type()? == target {
+                    values[0]
+                } else {
+                    append(block, arith::extf(values[0], target, location)?)?
+                };
+                let exponent = if source.is_integer() {
+                    self.integer_to_float(block, values[1], source, target)?
+                } else if source == data_type {
+                    values[1]
+                } else {
+                    append(block, arith::extf(values[1], target, location)?)?
+                };
+                append(block, math::powf(base, exponent, location)?)?
+            }
             ArrayOperation::Sqrt(_) => append(block, math::sqrt(values[0], location)?)?,
             ArrayOperation::Rsqrt(_) => append(block, math::rsqrt(values[0], location)?)?,
             ArrayOperation::Sin(_) => append(block, math::sin(values[0], location)?)?,
@@ -1453,12 +1506,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 } else if data_type == DataType::F8E4M3FN {
                     let pair = self.e4m3_pair(block, values[0], values[0])?;
                     append(block, arith::trunci(pair, target_type, location)?)?
-                } else if source.is_integer() && is_float(data_type) {
-                    if source.is_signed() {
-                        append(block, arith::sitofp(values[0], target_type, location)?)?
-                    } else {
-                        append(block, arith::uitofp(values[0], target_type, location)?)?
-                    }
+                } else if (source.is_integer() || source == DataType::Boolean) && is_float(data_type) {
+                    self.integer_to_float(block, values[0], source, target_type)?
                 } else if source.is_integer() {
                     // Integer narrowing keeps the low bits. Widening follows the source's signedness, including when
                     // an index changes signedness on its way from a loop counter to an unsigned tile coordinate.
@@ -1469,6 +1518,16 @@ impl<'c, 't> Lowering<'c, 't> {
                     } else {
                         append(block, arith::extui(values[0], target_type, location)?)?
                     }
+                } else if data_type.is_integer() {
+                    // Ordinary floating-point casts produce poison on NaNs and overflow. The saturating intrinsics
+                    // also define those cases. Widen half-precision inputs exactly to a native conversion input.
+                    let value = if source_width < 32 {
+                        append(block, arith::extf(values[0], self.mlir_context.float32_type(), location)?)?
+                    } else {
+                        values[0]
+                    };
+                    let name = if data_type.is_signed() { "llvm.fptosi.sat" } else { "llvm.fptoui.sat" };
+                    self.intrinsic(block, name, &[value], target_type)?
                 } else if source_width < target_width {
                     append(block, arith::extf(values[0], target_type, location)?)?
                 } else if source_width > target_width {
@@ -1487,6 +1546,22 @@ impl<'c, 't> Lowering<'c, 't> {
                 });
             }
         })
+    }
+
+    /// Converts an integer or Boolean element to a floating-point type. The array type supplies the signedness because
+    /// the native integer type is signless. A Boolean is unsigned, so `true` becomes 1.
+    fn integer_to_float(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        value: KernelValue<'c, 't>,
+        source: DataType,
+        target: TypeRef<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        if source.is_signed() {
+            append(block, arith::sitofp(value, target, self.location)?)
+        } else {
+            append(block, arith::uitofp(value, target, self.location)?)
+        }
     }
 }
 
@@ -1649,21 +1724,32 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::{Context as MlirContext, Region, ValueRef};
 
+    #[cfg(feature = "xla")]
+    use ryft_xla::KernelCompilerBinding;
+
     use crate::kernels::gpu::lowering::tests::{
         assert_serializes, integer_constant, lower_module, producer, rejection,
     };
     use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Compiler, Mma, Options, Target};
+    use crate::kernels::gpu::{Compiler, Launch, Mma, Options, Target};
+
+    #[cfg(feature = "xla")]
+    use crate::kernels::gpu::GpuOperation;
+    #[cfg(feature = "xla")]
+    use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel_outputs};
+    #[cfg(feature = "xla")]
+    use crate::xla::MosaicGpuCustomCallAdapter;
 
     use super::*;
 
     /// Traces an array operation that consumes only the first `used` inputs. Reading all inputs keeps the kernel
-    /// parameters and reads identical when comparing operations with different numbers of inputs.
+    /// parameters and reads identical when comparing operations with different numbers of inputs. Mutable inputs
+    /// keep the snapshots materialized so the tests can inspect each scalar operation independently of its store.
     fn definition(operation: ArrayOperation<Array>, input_types: Vec<ArrayType>, used: usize) -> KernelDefinition {
         let output_type = operation.infer_output_types(&input_types[..used], &[]).unwrap().remove(0);
         let mut parameters = input_types
             .into_iter()
-            .map(|r#type| KernelParameter::whole_array(r#type, KernelParameterAccess::ReadOnly).unwrap())
+            .map(|r#type| KernelParameter::whole_array(r#type, KernelParameterAccess::ReadWrite).unwrap())
             .collect::<Vec<_>>();
         parameters.push(KernelParameter::whole_array(output_type, KernelParameterAccess::WriteOnly).unwrap());
         let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
@@ -1675,6 +1761,11 @@ mod tests {
             output.write(&result[0])
         })
         .unwrap()
+    }
+
+    /// Returns the operation's output after the unchanged inputs of [`definition`].
+    fn operation_output(definition: &KernelDefinition, inputs: Vec<Array>) -> Array {
+        definition.interpret(inputs, 1).unwrap().pop().unwrap()
     }
 
     /// Traces an integer `operation` that replaces a scalar with its quotient or remainder by a constant.
@@ -1770,7 +1861,7 @@ mod tests {
     fn test_validate_element_types() {
         let operation = ArrayOperation::Add(AddOperation::new());
         for (data_type, expected) in [
-            (DataType::I8, "`I8` supports only bit-preserving operations and conversion to `F32`"),
+            (DataType::I8, "`I8` inputs support only bit-preserving operations and conversion to `F32`"),
             (DataType::U8, "packed data and scales support only bit-preserving array operations"),
             (DataType::I16, "element type has no baseline scalar implementation"),
         ] {
@@ -1815,6 +1906,42 @@ mod tests {
                 if reason == "half-precision storage supports only bit-preserving operations, numeric conversion, \
                               and `BF16` dots with `F32` accumulation",
         ));
+    }
+
+    #[test]
+    fn test_validate_zero_and_one_storage_types() {
+        // Zero has the same bits in every storage type. The encoding of one is known only for arithmetic types.
+        let half = "half-precision storage supports only bit-preserving operations, numeric conversion, and `BF16` \
+                    dots with `F32` accumulation";
+        let packed = "packed data and scales support only bit-preserving array operations";
+        for (data_type, expected) in [
+            (DataType::BF16, half),
+            (DataType::F16, half),
+            (DataType::I8, "`I8` inputs support only bit-preserving operations and conversion to `F32`"),
+            (DataType::U8, packed),
+            (DataType::F8E4M3FN, packed),
+            (DataType::F8E5M2, packed),
+            (DataType::F8E5M3FNU, packed),
+        ] {
+            let r#type = ArrayType::new_static(data_type, [2, 3]);
+            let exemplar = std::slice::from_ref(&r#type);
+
+            let zero = ArrayOperation::Zero(ZeroOperation::new(r#type.clone()));
+            let zero_like = ArrayOperation::ZeroLike(ZeroLikeOperation::new());
+            assert!(matches!(validate(&zero, &[], &r#type), Ok(())));
+            assert!(matches!(validate(&zero_like, exemplar, &r#type), Ok(())));
+
+            let one = ArrayOperation::One(OneOperation::new(r#type.clone()));
+            let one_like = ArrayOperation::OneLike(OneLikeOperation::new());
+            assert!(matches!(
+                validate(&one, &[], &r#type),
+                Err(Error::Unsupported { operation: "one", reason }) if reason == expected,
+            ));
+            assert!(matches!(
+                validate(&one_like, exemplar, &r#type),
+                Err(Error::Unsupported { operation: "one_like", reason }) if reason == expected,
+            ));
+        }
     }
 
     #[test]
@@ -2006,12 +2133,12 @@ mod tests {
 
     #[test]
     fn test_validate_convert_element_type() {
-        // Only the signed widening to `F32` is available for byte inputs.
+        // Only the signed widening to `F32` is available for signed byte inputs.
         let operation = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::F16, false));
         assert!(matches!(
             validate(&operation, &[ArrayType::scalar(DataType::I8)], &ArrayType::scalar(DataType::F16)),
             Err(Error::Unsupported { operation: "convert_element_type", reason })
-                if reason == "`I8` supports only bit-preserving operations and conversion to `F32`",
+                if reason == "`I8` inputs support only bit-preserving operations and conversion to `F32`",
         ));
 
         let input = ArrayType::scalar(DataType::F64);
@@ -2022,13 +2149,26 @@ mod tests {
                 if reason == "bitcasts require equal element widths",
         ));
 
-        // A raw floating-point to integer cast would leave NaN and out-of-range inputs undefined.
-        let operation = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::I32, false));
+        let operation = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::Boolean, false));
         assert!(matches!(
-            validate(&operation, &[input], &ArrayType::scalar(DataType::I32)),
+            validate(&operation, &[input], &ArrayType::scalar(DataType::Boolean)),
             Err(Error::Unsupported { operation: "convert_element_type", reason })
                 if reason == "numeric conversion has no baseline scalar implementation",
         ));
+
+        // Booleans convert to the same floating-point types as integers.
+        let predicate = [ArrayType::scalar(DataType::Boolean)];
+        let operation = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::F64, false));
+        assert!(matches!(validate(&operation, &predicate, &ArrayType::scalar(DataType::F64)), Ok(())));
+
+        for data_type in [DataType::BF16, DataType::I32] {
+            let operation = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(data_type, false));
+            assert!(matches!(
+                validate(&operation, &predicate, &ArrayType::scalar(data_type)),
+                Err(Error::Unsupported { operation: "convert_element_type", reason })
+                    if reason == "numeric conversion has no baseline scalar implementation",
+            ));
+        }
     }
 
     #[test]
@@ -2122,6 +2262,12 @@ mod tests {
         ] {
             assert_eq!(lowered(operation, vec![scalar.clone()]).1, [0, expected]);
         }
+
+        // Half-precision elements need a bitcast. Packed elements are stored as integers.
+        let half = ArrayOperation::Zero(ZeroOperation::new(ArrayType::new_static(DataType::BF16, [2, 3])));
+        assert_eq!(lowered(half, vec![]).1, [0]);
+        let packed = ArrayOperation::Zero(ZeroOperation::new(ArrayType::new_static(DataType::F8E4M3FN, [2, 3])));
+        assert_eq!(lowered(packed, vec![]).2, [0]);
     }
 
     #[test]
@@ -2203,7 +2349,7 @@ mod tests {
             {
                 let types = inputs.iter().map(|value| value.r#type().into_owned()).collect();
                 let definition = definition(operation, types, inputs.len());
-                let result = definition.interpret(inputs, 1).unwrap()[0].elements::<f32>().unwrap();
+                let result = operation_output(&definition, inputs).elements::<f32>().unwrap();
                 assert!(result[..4].iter().all(|value| value.is_nan()));
                 assert_eq!([result[4].to_bits(), result[5].to_bits()], [zero.to_bits(); 2]);
 
@@ -2288,10 +2434,17 @@ mod tests {
         let mlir_context = MlirContext::new();
         let negate = ArrayOperation::Neg(NegOperation::new());
         let module =
-            verified_module(&mlir_context, &definition(negate.clone(), vec![ArrayType::scalar(DataType::I32)], 1));
+            verified_module(&mlir_context, &definition(negate.clone(), vec![ArrayType::scalar(DataType::I64)], 1));
         let [difference] = named_operations(&module, "arith.subi");
         assert_eq!(integer_constant(difference.operand_value(0).unwrap()), 0);
         assert_eq!(producer(difference.operand_value(1).unwrap()).name().as_str(), Ok("memref.load"));
+
+        // The device compiler can drop the negation of `neg.s32` in `max(max(x, -x), y)`.
+        let module =
+            verified_module(&mlir_context, &definition(negate.clone(), vec![ArrayType::scalar(DataType::I32)], 1));
+        assert!(named_operations::<0>(&module, "arith.subi").is_empty());
+        let [negative] = named_operations(&module, "llvm.inline_asm");
+        assert_eq!(producer(negative.operand_value(0).unwrap()).name().as_str(), Ok("memref.load"));
 
         let module = verified_module(&mlir_context, &definition(negate, vec![ArrayType::scalar(DataType::F32)], 1));
         let [negative] = named_operations(&module, "arith.negf");
@@ -2300,18 +2453,52 @@ mod tests {
 
     #[test]
     fn test_lowering_array_abs() {
-        // The negated minimum wraps to itself, so the maximum keeps it.
+        // The device compiler can drop the negation in `max(max(x, -x), y)`, so the absolute value must be native.
         let mlir_context = MlirContext::new();
         let absolute = ArrayOperation::Abs(AbsOperation::new());
         let module = verified_module(&mlir_context, &definition(absolute, vec![ArrayType::scalar(DataType::I64)], 1));
-        let [maximum] = named_operations(&module, "arith.maxsi");
-        let [difference] = named_operations(&module, "arith.subi");
-        let input = maximum.operand_value(0).unwrap();
-        assert_eq!(producer(input).name().as_str(), Ok("memref.load"));
-        assert_eq!(maximum.operand_value(1).unwrap(), difference.result(0).unwrap().as_ref());
-        assert_eq!(integer_constant(difference.operand_value(0).unwrap()), 0);
-        assert_eq!(difference.operand_value(1).unwrap(), input);
+        let [absolute] = named_operations(&module, "math.absi");
+        assert_eq!(producer(absolute.operand_value(0).unwrap()).name().as_str(), Ok("memref.load"));
         assert_serializes(&module);
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_array_abs_gpu() {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn extrema(
+            #[input(data_type = I32, rank = 1)] x: &Array,
+            #[input(data_type = I32, rank = 1)] y: &Array,
+            #[output(data_type = I32, shape = [64])] first: &mut Array,
+            #[output(data_type = I32, shape = [64])] second: &mut Array,
+            #[output(data_type = I32, shape = [64])] third: &mut Array,
+            #[output(data_type = I32, shape = [64])] fourth: &mut Array,
+        ) {
+            let left = x.load();
+            let right = y.load();
+            first.store(left.abs().maximum(right));
+            second.store(left.maximum(-right).maximum(right));
+            third.store(left.minimum(-left).minimum(right));
+            fourth.store(left.maximum(-left.abs()).maximum(right));
+        }
+
+        // Each output takes an extremum of three values, of which one is the negation of another.
+        let x = Array::vector((0..64).map(|index| 37 * index - 999).collect::<Vec<i32>>()).unwrap();
+        let y = Array::vector((0..64).map(|index| 29 * index - 923).collect::<Vec<i32>>()).unwrap();
+        let definition = extrema::definition(&x.r#type(), &y.r#type()).unwrap();
+        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+            Compiler,
+            Target::new(10, 0).unwrap(),
+            Options::default(),
+            KernelSchedule::new(),
+            MosaicGpuCustomCallAdapter,
+            1,
+        )
+        .unwrap();
+        let expected = definition.interpret(vec![x.clone(), y.clone()], 1).unwrap();
+        let expected = expected.iter().map(|output| output.logical_bytes()).collect::<Vec<_>>();
+        assert_eq!(run_gpu_kernel_outputs(&gpu_session(), &definition, binding, &[x, y]), expected);
     }
 
     #[test]
@@ -2338,6 +2525,25 @@ mod tests {
                 assert_eq!(load.operand_value(0).unwrap(), store.operand_value(1).unwrap());
             }
             assert_eq!(output.operand_value(0).unwrap(), result.result(0).unwrap().as_ref());
+            assert_serializes(&module);
+        }
+    }
+
+    #[test]
+    fn test_lowering_array_pow_promotion() {
+        let context = MlirContext::new();
+        for (base, exponent, position, cast) in [
+            (DataType::F32, DataType::I64, 1, "arith.sitofp"),
+            (DataType::F64, DataType::U32, 1, "arith.uitofp"),
+            (DataType::F32, DataType::F64, 0, "arith.extf"),
+            (DataType::F64, DataType::F32, 1, "arith.extf"),
+        ] {
+            let inputs = vec![ArrayType::new_static(base, [2, 1]), ArrayType::new_static(exponent, [1, 3])];
+            let definition = definition(ArrayOperation::Pow(PowOperation::new()), inputs, 2);
+            let module = verified_module(&context, &definition);
+            let [power] = named_operations(&module, "math.powf");
+            let [conversion] = named_operations(&module, cast);
+            assert_eq!(power.operand_value(position).unwrap(), conversion.result(0).unwrap().as_ref());
             assert_serializes(&module);
         }
     }
@@ -2434,10 +2640,10 @@ mod tests {
                     for left in &values {
                         for right in &values {
                             let inputs = [left, right].map(|value| element_bits(value.storage_bytes()));
-                            let expected = scalars.interpret(vec![left.clone(), right.clone()], 1).unwrap();
+                            let expected = operation_output(&scalars, vec![left.clone(), right.clone()]);
                             assert_eq!(
                                 evaluate(result, data_type.bit_width(), sources, inputs),
-                                element_bits(expected[0].storage_bytes()),
+                                element_bits(expected.storage_bytes()),
                                 "{operation:?} of {inputs:?} as {data_type}",
                             );
                         }
@@ -2730,13 +2936,12 @@ mod tests {
             (ReductionKind::Max, 127, 64, None),
             (ReductionKind::Max, 128, 63, None),
         ] {
-            let target = Target::new(9, 0).unwrap().with_threads_per_block(threads).unwrap();
+            let target = Target::new(9, 0).unwrap();
+            let options = Options::default().with_launch(Launch::new(threads).unwrap());
             let reduction = ArrayOperation::Reduce(ReduceOperation::new(vec![0], kind));
             let definition = definition(reduction, vec![ArrayType::new_static(DataType::U32, [count])], 1);
             let kernel = definition.verify().unwrap();
-            let module = Compiler
-                .module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
-                .unwrap();
+            let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
             if let Some(expected) = expected {
                 let [operation] = named_operations(&module, "llvm.call_intrinsic");
                 assert_eq!(operation.string_attribute("intrin").unwrap().string().as_str(), Ok(expected));
@@ -2906,7 +3111,7 @@ mod tests {
         let mlir_context = MlirContext::new();
         let operation = ArrayOperation::Select(SelectOperation::new());
         let module = verified_module(&mlir_context, &definition(operation, vec![mask, page, scalar], 3));
-        let [select] = named_operations(&module, "arith.select");
+        let [select, ..] = named_operations::<16>(&module, "arith.select");
         let index = select.parent_block().unwrap().unwrap().argument(0).unwrap().as_ref();
 
         // Both full pages use the same flat index. The scalar load is always at zero.
@@ -2972,10 +3177,33 @@ mod tests {
             (DataType::I8, DataType::F32, &["arith.sitofp"]),
             (DataType::I64, DataType::F32, &["arith.sitofp"]),
             (DataType::U32, DataType::F64, &["arith.uitofp"]),
+            (DataType::Boolean, DataType::F32, &["arith.uitofp"]),
         ] {
             let operation = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(target, false));
             let input = ArrayType::new_static(source, [2, 3]);
             assert_eq!(lowered_arithmetic(operation, vec![input]), expected);
+        }
+    }
+
+    #[test]
+    fn test_lowering_array_convert_element_type_integer() {
+        let context = MlirContext::new();
+        for (source, target, input, name) in [
+            (DataType::F64, DataType::I32, DataType::F64, "llvm.fptosi.sat"),
+            (DataType::F64, DataType::U64, DataType::F64, "llvm.fptoui.sat"),
+            (DataType::F32, DataType::I64, DataType::F32, "llvm.fptosi.sat"),
+            (DataType::F32, DataType::U32, DataType::F32, "llvm.fptoui.sat"),
+            (DataType::BF16, DataType::I8, DataType::F32, "llvm.fptosi.sat"),
+            (DataType::F16, DataType::U8, DataType::F32, "llvm.fptoui.sat"),
+        ] {
+            let operation = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(target, false));
+            let definition = definition(operation, vec![ArrayType::new_static(source, [2, 3])], 1);
+            let module = verified_module(&context, &definition);
+            let [cast] = named_operations(&module, "llvm.call_intrinsic");
+            assert_eq!(cast.string_attribute("intrin").unwrap().string().as_str(), Ok(name));
+            assert_eq!(cast.operand_value(0).unwrap().r#type().unwrap(), element_type(&context, input).unwrap());
+            assert_eq!(cast.result(0).unwrap().r#type().unwrap(), element_type(&context, target).unwrap());
+            assert_serializes(&module);
         }
     }
 
@@ -3051,14 +3279,15 @@ mod tests {
                 .collect::<Vec<_>>();
             let types = inputs.iter().map(|input| input.r#type().into_owned()).collect();
             let definition = definition(operation, types, inputs.len());
-            let expected = definition.interpret(inputs, 1).unwrap()[0].elements::<u32>().unwrap();
+            let expected = operation_output(&definition, inputs).elements::<u32>().unwrap();
 
             let mlir_context = MlirContext::new();
             let module = verified_module(&mlir_context, &definition);
-            let stores = operations(&module)
-                .into_iter()
-                .filter(|operation| operation.name().as_str() == Ok("memref.store"))
-                .collect::<Vec<_>>();
+
+            // The first store to each buffer belongs to the element at the loop index.
+            let mut stores = operations(&module);
+            stores.retain(|operation| operation.name().as_str() == Ok("memref.store"));
+            stores.dedup_by_key(|store| store.operand_value(1).unwrap());
             let result = stores[shapes.len()];
             for (index, expected) in expected.into_iter().enumerate() {
                 let index = index as i64;
@@ -3099,7 +3328,7 @@ mod tests {
         let mlir_context = MlirContext::new();
         let definition = join::definition(&ArrayType::new_static(DataType::F32, [12, 8])).unwrap();
         let module = verified_module(&mlir_context, &definition);
-        let [sum] = named_operations(&module, "arith.addf");
+        let [sum, _] = named_operations(&module, "arith.addf");
         let element = producer(sum.operand_value(1).unwrap());
         assert_eq!(element.name().as_str(), Ok("scf.if"));
         for branch in [0, 1] {
@@ -3140,13 +3369,13 @@ mod tests {
         )
         .unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
         let context = MlirContext::new();
         let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
 
         // The conversion consumes the full matrix expression directly. The denominator is shared across 128 rows.
-        let [conversion] = named_operations(&module, "arith.truncf");
+        let [conversion, ..] = named_operations::<16>(&module, "arith.truncf");
         let division = producer(conversion.operand_value(0).unwrap());
         assert_eq!(division.name().as_str(), Ok("arith.divf"));
         let numerator = producer(division.operand_value(0).unwrap());

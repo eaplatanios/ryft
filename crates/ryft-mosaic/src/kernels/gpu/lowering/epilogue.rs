@@ -24,8 +24,9 @@
 //! [`dual`](crate::kernels::gpu::lowering::dual) use the same types for their sums and row inputs, and the ordinary
 //! placement uses them for a block-scaled sum that stays in tensor memory. In every case, planning builds both types.
 //! Emission then calls [`Lowering::initialize_matrix`] for matrices and [`Lowering::initialize_row`] for row values
-//! before the loop, and [`Lowering::store_outputs`] after it. The collective schedule instead uses
-//! [`Lowering::initialize_collective_row`] for row values and [`Lowering::store_collective_output`] after the loop.
+//! before the loop, and [`Lowering::store_outputs`] after it. The split-product schedule instead uses
+//! [`Lowering::initialize_split_product_row`] for row values and [`Lowering::store_split_product_output`] after the
+//! loop.
 //!
 //! # Complete Windows
 //!
@@ -59,8 +60,8 @@ use crate::kernels::gpu::lowering::pipeline::{array_literal, capture_starts};
 use crate::kernels::gpu::lowering::rows::tile_elements;
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, Reference, append};
 
-/// The value of one 128-row array before the first loop. The array is either a matrix whose rows go to tensor memory
-/// or an array with one scalar per row, which each computation thread keeps in a register.
+/// The value of one array before the first loop. The array is either a matrix whose rows go to tensor memory or an
+/// array with one scalar per row, which each computation thread keeps in a register.
 ///
 /// Planning builds an initializer for each such value that enters a loop. Emission reads it to load or generate the
 /// value, one row per computation thread. The entry region still computes any scalar that a broadcast repeats, so that
@@ -82,10 +83,18 @@ pub(super) struct Initializer {
 }
 
 impl Initializer {
+    /// Recognizes an initial value with 128 rows. See [`Self::for_rows`] for the supported sources.
+    pub(super) fn new<Extension: KernelExtension>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        atom: AtomId,
+    ) -> Option<Self> {
+        Self::for_rows(kernel, atom, 128)
+    }
+
     /// Recognizes the entry value `atom` as an initial value, or returns `None` so that the caller declines the
     /// schedule that needs it.
     ///
-    /// The value must have shape `[128]`, `[128, 1]` or `[128, width]`, where `width` is a positive multiple of 32.
+    /// The value must have shape `[rows]`, `[rows, 1]` or `[rows, width]`, where `width` is a positive multiple of 32.
     /// A matrix with more than one column must hold `F32`, `F16` or `BF16` elements. The value must come from one of
     /// the following sources, and no loop may precede the instruction that produces it:
     ///
@@ -94,9 +103,10 @@ impl Initializer {
     ///   - A read of a complete window of a read-only parameter. A row scalar can also come from a reshape of such
     ///     a read, because the reshape keeps the flat order of the elements.
     ///   - A matrix that rearranges one tile of a read-only parameter, as described on [`TileSource`].
-    pub(super) fn new<Extension: KernelExtension>(
+    pub(super) fn for_rows<Extension: KernelExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
         atom: AtomId,
+        rows: usize,
     ) -> Option<Self> {
         let entry = kernel.definition().body().entry_region_ref();
         let value = &entry.atoms()[atom.index()];
@@ -104,8 +114,8 @@ impl Initializer {
         let array = r#type.as_array_type().ok()?;
         let data_type = array.data_type();
         let width = match array.static_shape()?.dimensions() {
-            [128] | [128, 1] => 1,
-            [128, width] if *width != 0 && width.is_multiple_of(32) => *width,
+            [height] | [height, 1] if *height == rows => 1,
+            [height, width] if *height == rows && *width != 0 && width.is_multiple_of(32) => *width,
             _ => return None,
         };
         if width > 1 && !matches!(data_type, DataType::F32 | DataType::F16 | DataType::BF16) {
@@ -351,8 +361,8 @@ impl TileSource {
 /// and any number of row values or the final counter from registers.
 ///
 /// Planning builds an epilogue from the entry instructions after the loop. Emission passes it to
-/// [`Lowering::store_outputs`] or [`Lowering::store_collective_output`]. The matrix goes through the following steps,
-/// and each step before the store is optional.
+/// [`Lowering::store_outputs`] or [`Lowering::store_split_product_output`]. The matrix goes through the following
+/// steps, and each step before the store is optional.
 ///
 /// ```text
 /// `F32` sum ──▶ divide each row ──▶ multiply by a scalar ──▶ convert to `F16` or `BF16` ──▶ store
@@ -415,9 +425,10 @@ impl Epilogue {
         Self::from_range(kernel, last + 1..instructions.len(), sum, rows)
     }
 
-    /// Matches two independent conversions and stores after one loop with two `F32` sums, as the two-block schedules
-    /// require. Each sum can have its own constant multiplier. The kernel can store the sums in either order. The
-    /// result follows the order of `sums`, so each epilogue stays paired with the tensor memory columns of its sum.
+    /// Matches the two independent stores of a two-block loop. Each `F32` sum can be stored directly, scaled by
+    /// a constant or converted to half precision after optional scaling. Preserving `F32` lets the caller add
+    /// partial sums from several programs before rounding. The stores may appear in either order. The result
+    /// follows `sums` so each epilogue stays paired with its tensor memory columns.
     ///
     /// Returns `None` if `id` is not the first loop of the entry region, if both stores use the same parameter or any
     /// other instruction follows the loop.
@@ -439,7 +450,10 @@ impl Epilogue {
         let mut start = loop_index + 1;
         for _ in 0..2 {
             let first = instructions.get(start)?;
-            let sum = *first.inputs().first()?;
+            let store = matches!(first.operation(), KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_)));
+
+            // A store takes its destination before the value. Arithmetic takes the sum first.
+            let sum = if store { *first.inputs().get(1)? } else { *first.inputs().first()? };
             let position = sums.iter().position(|&value| value == sum)?;
             if !instructions[loop_index].outputs().contains(&sum)
                 || entry.atoms()[sum.index()].r#type().as_array_type().ok()?.data_type() != DataType::F32
@@ -450,13 +464,12 @@ impl Epilogue {
             let scaled =
                 matches!(first.operation(), KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Mul(_))));
             let conversion = start + usize::from(scaled);
-            let end = conversion + 2;
-            if end > instructions.len()
-                || !matches!(
-                    instructions[conversion].operation(),
-                    KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::ConvertElementType(_)))
-                )
-            {
+            let converted = matches!(
+                instructions.get(conversion)?.operation(),
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::ConvertElementType(_)))
+            );
+            let end = conversion + usize::from(converted) + 1;
+            if end > instructions.len() {
                 return None;
             }
             outputs[position] = Some(Self::from_range(kernel, start..end, Some(sum), &[])?);
@@ -504,7 +517,7 @@ impl Epilogue {
             match operation {
                 ArrayIrOperation::Array(ArrayOperation::Div(_)) if arithmetic && divisor.is_none() => {
                     let factor = entry.atoms()[inputs[1].index()].r#type();
-                    if factor.as_array_type().ok()?.static_shape()?.dimensions() != [128, 1] {
+                    if !matches!(factor.as_array_type().ok()?.static_shape()?.dimensions(), [128 | 256, 1]) {
                         return None;
                     }
                     divisor = Some(positions[inputs[1].index()]?);
@@ -524,7 +537,7 @@ impl Epilogue {
                     let array = numerator.as_array_type().ok()?;
                     if numerator != entry.atoms()[inputs[1].index()].r#type()
                         || array.data_type() != DataType::F32
-                        || !matches!(array.static_shape()?.dimensions(), [128] | [128, 1])
+                        || !matches!(array.static_shape()?.dimensions(), [128 | 256] | [128 | 256, 1])
                     {
                         return None;
                     }
@@ -699,9 +712,9 @@ impl<'c, 't> Lowering<'c, 't> {
         self.row_value(block, initial, None, values)
     }
 
-    /// Returns the calling thread's scalar of an initial row value in the collective schedule, where the block with
-    /// cluster rank `rank` owns 64 rows. All threads that share a row read the same scalar.
-    pub(super) fn initialize_collective_row(
+    /// Returns the calling thread's scalar of an initial row value in the split-product schedule, where the block with
+    /// cluster rank `rank` owns half the rows. All threads that share a row read the same scalar.
+    pub(super) fn initialize_split_product_row(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         initial: &Initializer,
@@ -712,7 +725,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Returns the scalar of the row that the calling thread owns. Only a value from a parameter depends on the row. A
-    /// `rank` selects the row distribution of the collective schedule, and `None` gives thread `t` row `t`.
+    /// `rank` selects the row distribution of the split-product schedule, and `None` gives thread `t` row `t`.
     fn row_value(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -729,7 +742,7 @@ impl<'c, 't> Lowering<'c, 't> {
             Source::Parameter(input) => {
                 let window = values[input.index()].as_ref().unwrap().reference();
                 let row = match rank {
-                    Some(rank) => self.collective_row(block, rank)?,
+                    Some(rank) => self.split_product_row(block, rank, window.shape.iter().product::<usize>() / 2)?,
                     None => self.thread,
                 };
                 let (index, _) = self.address(block, window, row)?;
@@ -739,15 +752,16 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Returns the logical row `64 * rank + thread % 64` of the calling thread in the collective schedule. Each block
-    /// owns 64 consecutive rows, and each further pair of warps repeats those rows at a column offset.
-    fn collective_row(
+    /// Returns the logical row of the calling thread in the split-product schedule. Each block owns `rows`
+    /// consecutive rows, which successive groups of `rows` threads repeat at different column offsets.
+    fn split_product_row(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         rank: KernelValue<'c, 't>,
+        rows: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
         let rank = append(block, arith::index_castui(rank, self.mlir_context.index_type(), self.location)?)?;
-        let rows = self.index(block, 64)?;
+        let rows = self.index(block, rows)?;
         let local = append(block, arith::remui(self.thread, rows, self.location)?)?;
         self.row_major_index(block, rank, rows, local)
     }
@@ -836,10 +850,10 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Emits the matrix store of an [`Epilogue`] in the collective schedule. The eight pointwise warps of a block store
-    /// the block's 64 logical rows, and each pair of warps stores a quarter of their columns.
+    /// Emits the matrix store of an [`Epilogue`] in the split-product schedule. For 256 logical rows each block owns
+    /// 128 complete rows. Warps 0 to 3 store the first 64 columns and warps 4 to 7 store the remaining 64 columns.
     ///
-    /// Tensor memory holds each logical row in two physical rows. Physical rows 0 to 63 hold the first half of the
+    /// For 128 logical rows, tensor memory holds each row in two physical rows. Rows 0 to 63 hold the first half of the
     /// output columns and physical rows 64 to 127 hold the second half. Warps 4 to 7 access the same physical rows as
     /// warps 0 to 3, so they read the remaining tensor memory columns of each row. With `C` for a quarter of the output
     /// columns of the cluster, the distribution is as follows. The output columns are relative to `first_channel`.
@@ -859,7 +873,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `first_channel`: First output column that the cluster owns. A cluster owns at most 256 columns.
     ///   - `epilogue`: Stores to emit. It must have a matrix and no row values.
     ///   - `values`: Entry values indexed by atom.
-    pub(super) fn store_collective_output(
+    pub(super) fn store_split_product_output(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         lane: KernelValue<'c, 't>,
@@ -869,20 +883,25 @@ impl<'c, 't> Lowering<'c, 't> {
         values: &[Option<Lowered<'c, 't>>],
     ) -> Result<(), Error> {
         let window = values[epilogue.output.unwrap().index()].as_ref().unwrap().reference();
-        debug_assert!(matches!(window.shape.as_slice(), [128, 128 | 256 | 512]));
+        debug_assert!(matches!(window.shape.as_slice(), [128, 128 | 256 | 512] | [256, 128]));
 
-        let columns = window.shape[1].min(256) / 4;
-        let row = self.collective_row(block, rank)?;
-        let rows = self.index(block, 64)?;
-        let pair = append(block, arith::divui(self.thread, rows, self.location)?)?;
-        let two = self.index(block, 2)?;
-        let half = append(block, arith::remui(pair, two, self.location)?)?;
-        let group = append(block, arith::divui(pair, two, self.location)?)?;
+        let rows = window.shape[0] / 2;
+        let columns = if rows == 128 { 64 } else { window.shape[1].min(256) / 4 };
+        let row = self.split_product_row(block, rank, rows)?;
+        let threads = self.index(block, 128)?;
+        let group = append(block, arith::divui(self.thread, threads, self.location)?)?;
         let step = self.index(block, columns)?;
         let offset = append(block, arith::muli(group, step, self.location)?)?;
-        let base = append(block, arith::addi(first_channel, offset, self.location)?)?;
-        let width = self.index(block, 2 * columns)?;
-        let column = self.row_major_index(block, half, width, base)?;
+        let mut column = append(block, arith::addi(first_channel, offset, self.location)?)?;
+        if rows == 64 {
+            let rows = self.index(block, rows)?;
+            let pair = append(block, arith::divui(self.thread, rows, self.location)?)?;
+            let two = self.index(block, 2)?;
+            let half = append(block, arith::remui(pair, two, self.location)?)?;
+            let width = self.index(block, 2 * columns)?;
+            column = self.row_major_index(block, half, width, column)?;
+        }
+
         let stride = self.index(block, window.strides[0])?;
         let start = self.row_major_index(block, row, stride, window.offset)?;
         let start = append(block, arith::addi(start, column, self.location)?)?;
@@ -893,8 +912,8 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Streams `channels` adjacent columns of the calling thread's row from tensor memory to global memory. It applies
-    /// the divisor, the multiplier and the conversion of `epilogue` on the way. Each step handles up to 64 `F32` values
-    /// to limit live registers across the conversion and packed stores.
+    /// the divisor, the multiplier and the conversion of `epilogue` on the way. Each step stores up to 32 packed words
+    /// to limit register pressure when a split product writes both running sums in `F32`.
     ///
     /// # Parameters
     ///
@@ -917,8 +936,9 @@ impl<'c, 't> Lowering<'c, 't> {
         rows: &[KernelValue<'c, 't>],
     ) -> Result<(), Error> {
         let data_type = window.buffer.r#type.data_type();
-        let width = channels.min(64);
-        let columns = width / (32 / data_type.bit_width());
+        let elements = 32 / data_type.bit_width();
+        let width = channels.min(32 * elements);
+        let columns = width / elements;
         let divisor = epilogue.divisor.map(|index| self.broadcast_vector(block, rows[index], width)).transpose()?;
         let multiplier = epilogue
             .multiplier
@@ -963,7 +983,7 @@ impl<'c, 't> Lowering<'c, 't> {
 /// Returns the parameter behind the entry input `reference` if generated code can access its window without masking.
 /// The parameter must have the given access and a complete window at every grid point.
 ///
-/// For a matrix with 128 rows, the row stride of the array must also be a multiple of 16 bytes, which preserves the
+/// For a matrix with 128 or 256 rows, the row stride of the array must be a multiple of 16 bytes, which preserves the
 /// 16-byte alignment of every vector access. The tile width and the vector length are already multiples of 16 bytes.
 fn complete_parameter<'a, Extension: KernelExtension>(
     kernel: &'a VerifiedKernel<'_, Extension>,
@@ -972,7 +992,7 @@ fn complete_parameter<'a, Extension: KernelExtension>(
 ) -> Option<&'a KernelParameter> {
     let parameter = parameter_window(kernel, reference, access)?;
     let array = parameter.r#type();
-    if let [128, width] = parameter.mapping().block_shape()
+    if let [128 | 256, width] = parameter.mapping().block_shape()
         && *width > 1
         && !(array.static_shape()?.dimensions()[1] * array.data_type().bit_width()).is_multiple_of(128)
     {
@@ -1053,13 +1073,13 @@ mod tests {
         #[kernel(crate = "ryft_kernels")]
         fn normalize(
             #[input(data_type = U32, rank = 0)] limit: &Array,
-            #[output(data_type = BF16, shape = [128, 32])] output: &mut Array,
-            #[output(data_type = F32, shape = [1, 128])] scales: &mut Array,
+            #[output(data_type = BF16, shape = [256, 32])] output: &mut Array,
+            #[output(data_type = F32, shape = [1, 256])] scales: &mut Array,
             #[output(data_type = U32, shape = [])] count: &mut Array,
         ) {
             let end = limit.load();
-            let mut total = zeros::<f32>([128, 32]);
-            let mut scale = full::<f32>([128, 1], 1.0);
+            let mut total = zeros::<f32>([256, 32]);
+            let mut scale = full::<f32>([256, 1], 1.0);
             let mut index = 0u32;
             #[bound(2)]
             while index < end {
@@ -1069,7 +1089,7 @@ mod tests {
             }
 
             output.store(((total / scale) * 0.25) as bf16);
-            scales.store(scale.reshape([1, 128]));
+            scales.store(scale.reshape([1, 256]));
             count.store(index);
         }
 
@@ -1094,18 +1114,18 @@ mod tests {
         /// Stores the divisor separately before using it to normalize the other row value.
         #[kernel(crate = "ryft_kernels")]
         fn normalize(
-            #[output(data_type = F32, shape = [1, 128])] scales: &mut Array,
-            #[output(data_type = F32, shape = [1, 128])] normalized: &mut Array,
+            #[output(data_type = F32, shape = [1, 256])] scales: &mut Array,
+            #[output(data_type = F32, shape = [1, 256])] normalized: &mut Array,
         ) {
-            let mut total = zeros::<f32>([128, 1]);
-            let mut scale = zeros::<f32>([128, 1]);
+            let mut total = zeros::<f32>([256, 1]);
+            let mut scale = zeros::<f32>([256, 1]);
             for _index in 0..2 {
                 total += 1.0;
                 scale += 2.0;
             }
 
-            scales.store(scale.reshape([1, 128]));
-            normalized.store((total / scale).reshape([1, 128]));
+            scales.store(scale.reshape([1, 256]));
+            normalized.store((total / scale).reshape([1, 256]));
         }
 
         let definition = normalize::definition().unwrap();
@@ -1150,7 +1170,7 @@ mod tests {
         /// Reverse the stores so that a gain must follow its sum, even when both matrices have the same shape.
         #[kernel(crate = "ryft_kernels")]
         fn sums<const COUPLED: usize>(
-            #[output(data_type = BF16, shape = [128, 64])] first: &mut Array,
+            #[output(data_type = F32, shape = [128, 64])] first: &mut Array,
             #[output(data_type = BF16, shape = [128, 64])] second: &mut Array,
         ) {
             let mut left = zeros::<f32>([128, 64]);
@@ -1163,14 +1183,14 @@ mod tests {
             second.store((right * 0.25) as bf16);
             #[specialize]
             let scaled = if COUPLED == 0 { left * 0.5 } else { left * right };
-            first.store(scaled as bf16);
+            first.store(scaled);
         }
 
         let pair = |definition: &KernelDefinition| {
             let kernel = definition.verify().unwrap();
             let entry = definition.body().entry_region();
             let id = loop_id(definition);
-            let [.., right, _, _, left, _, _] = entry.instructions() else { unreachable!() };
+            let [.., right, _, _, left, _] = entry.instructions() else { unreachable!() };
             let sums = [left.inputs()[0], right.inputs()[0]];
             assert!(Epilogue::pair(&kernel, id, [sums[0]; 2]).is_none());
             Epilogue::pair(&kernel, id, sums)
@@ -1190,16 +1210,18 @@ mod tests {
     fn test_complete_parameter() {
         /// Each program reads one column group using the full input row stride.
         #[kernel(crate = "ryft_kernels", grid(tile = 2))]
-        fn copy(
-            #[input(data_type = F32, rank = 2, block = [128, 32], index = [0, tile], boundary = masked)] input: &Array,
-            #[output(data_type = F32, shape = [128, 64], block = [128, 32], index = [0, tile])] output: &mut Array,
+        fn copy<const ROWS: usize>(
+            #[input(data_type = F32, rank = 2, block = [ROWS, 32], index = [0, tile], boundary = masked)] input: &Array,
+            #[output(data_type = F32, shape = [ROWS, 64], block = [ROWS, 32], index = [0, tile])] output: &mut Array,
         ) {
             output.store(input.load_or(0.0));
         }
 
         // Short rows require padding. An odd row stride leaves the second row misaligned.
-        for (width, accepted) in [(64, true), (60, false), (65, false)] {
-            let definition = copy::definition(&ArrayType::new_static(DataType::F32, [128, width])).unwrap();
+        for (rows, width, accepted) in [(128, 64, true), (128, 60, false), (128, 65, false), (256, 65, false)] {
+            let array = ArrayType::new_static(DataType::F32, [rows, width]);
+            let definition = if rows == 128 { copy::definition::<128> } else { copy::definition::<256> };
+            let definition = definition(&array).unwrap();
             let kernel = definition.verify().unwrap();
             let input = definition.body().input_ids()[0];
             assert_eq!(complete_parameter(&kernel, input, KernelParameterAccess::ReadOnly).is_some(), accepted);

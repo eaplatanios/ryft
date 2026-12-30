@@ -361,6 +361,45 @@ The planner groups rows of similar cost into the same step, because devices wait
 `with_order` to shuffle the examples. Pass `Remainder::Drop` to leave out examples that do not fill a batch, or
 `Remainder::Pad` to keep them and allow empty rows. To repeat the batches of an earlier run, use `RecordedPlanner`.
 
+## Bucketing Batches
+
+Your training step is compiled again for each new shape of a batch. One shape for all batches compiles only once, but
+short batches then carry padding up to the longest one. Call `bucket` on a planner to select one of a few shapes for
+each batch. In the following example, a batch has space for either four or eight tokens per row:
+
+```rust
+use std::error::Error;
+
+use ryft::datasets::{BatchPlanner, DataLoader, ExampleSize, ExampleStatistics, FixedPlanner, Remainder};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let examples = vec![vec![1, 2, 3], vec![4], vec![5, 6, 7, 8, 9], vec![10, 11]];
+    let sizes = examples.iter().map(|tokens| ExampleSize::new([tokens.len() as u64], 1)).collect::<Vec<_>>();
+
+    let planner =
+        FixedPlanner::new(&examples, 1, 2, Remainder::Drop)?.bucket(ExampleStatistics::new(sizes), [[4], [8]])?;
+    let loader = DataLoader::new(examples, planner, |context, examples| {
+        let mut tokens = examples.concat();
+        tokens.resize(context.plan().capacities()[0] as usize, 0);
+        Ok(tokens)
+    })?;
+
+    let batches = loader.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(batches[0].value(), &[[1, 2, 3, 0], [4, 0, 0, 0]]);
+    assert_eq!(batches[1].value(), &[[5, 6, 7, 8, 9, 0, 0, 0], [10, 11, 0, 0, 0, 0, 0, 0]]);
+
+    Ok(())
+}
+```
+
+The second row of the last batch has only two tokens. It still receives eight places, because all rows of a batch need
+the same shape. The function reads that shape from the plan of the whole batch. In a distributed run, all processes
+compute the same plan and therefore agree on the shape. Remove the bucket `[4]` and both batches have eight places per
+row.
+
+Every planner has this method. To pack the examples as well, call it on a `PackedPlanner` and use its capacities as the
+last bucket. Before you train, compare the `padding_fractions` of the plans for different buckets.
+
 ## Loading Batches
 
 A `DataLoader` loads the examples of the planned batches on worker threads. You pass it a function that combines the
@@ -518,7 +557,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 With one example per row and `Remainder::Drop`, the function can always read `examples[0]`. It returns a pair of host
 arrays. The loader accepts any parameterized structure of host arrays with matching paths, shapes and data types across
 rows. The rows become the leading dimension of each array. A thread uploads the next batch while your training step
-runs. A `PlacedDataLoader` also accepts a `StreamLoader`.
+runs. A `PlacedDataLoader` also accepts a `StreamLoader`. With [buckets](#bucketing-batches), the shapes can differ
+between batches, and each bucket has its own.
 
 In a distributed run, create the same loader on every process. Each process loads only the rows of its own devices.
 Before the first batch, the distributed runtime compares the settings and the next step across processes. For streams,

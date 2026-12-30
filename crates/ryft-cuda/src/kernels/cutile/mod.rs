@@ -17,10 +17,11 @@
 //! With the `xla` feature, `CuTileCustomCallAdapter` embeds a compiled kernel in an XLA program. For repeated
 //! standalone launches, `CuTileBinding` pins resident XLA inputs and returns each result as a fresh XLA array.
 //!
-//! [Peer kernels](PeerKernel) use [unicast pointers] for immutable inputs and exclusive outputs on the other GPU.
-//! Compile them separately with [`Compiler::compile_peer`] on CUDA 13.5 or newer. Parameter positions count all inputs
-//! and outputs in declaration order. Restoring a [`CompiledPeerKernel`] checks every [`PeerBinding`], including the
-//! source of each peer input and the destination of each output. The binary and manifest contain no device addresses.
+//! [Peer kernels](PeerKernel) use [unicast pointers] for immutable inputs on the previous GPU and exclusive outputs on
+//! the next GPU in [rank order](PeerKernel::peer_permutation). Compile them separately with [`Compiler::compile_peer`]
+//! on CUDA 13.5 or newer. Parameter positions count all inputs and outputs in declaration order. Restoring a
+//! [`CompiledPeerKernel`] checks every [`PeerBinding`], including the source of each peer input and the destination
+//! of each output. The binary and manifest contain no device addresses.
 //!
 //! The launcher makes inputs available before any rank starts and waits for all ranks before publishing outputs. Each
 //! output element has only one writer rank. Ordinary loads and stores use [weak ordering]. With
@@ -38,7 +39,7 @@
 //! corresponding elements across all ranks with wrapping 32-bit integer addition. A
 //! [multicast output](PeerBinding::MulticastOutput) gives each rank a write-only shard. Each [multicast store] writes
 //! that shard's tile to every device. The full result concatenates the shards along the first axis in rank order.
-//! Groups of three to eight devices support one summed input, multicast output or unchunked gather.
+//! Groups of three to eight devices support direct bindings or one summed input, multicast output or unchunked gather.
 //!
 //! Every manifest records the SHA-256 digest of the Tile IR bytecode or PTX from which its cubin was compiled.
 //! Restoration via [`CompiledKernel::from_manifest`] lowers the [`VerifiedKernel`] again with the [`Target`], code
@@ -492,7 +493,8 @@ impl Options {
     }
 
     /// Controls whether the assembler may use the Tensor Memory Accelerator (TMA) for stores through partition views.
-    /// The default allows TMA. Disabling it can free shared memory for input tiles when a kernel also copies large
+    /// The default allows TMA except for stores to an array that a later load can read, whose result could otherwise
+    /// miss the stored elements. Disabling it can free shared memory for input tiles when a kernel also copies large
     /// tiles to an output. Loads, multicast stores, pointer stores, atomics and publication flags keep their original
     /// lowering.
     pub fn with_tma_stores(mut self, enabled: bool) -> Self {

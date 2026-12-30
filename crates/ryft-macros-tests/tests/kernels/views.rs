@@ -40,6 +40,27 @@ fn test_view_shape_scope() {
 }
 
 #[test]
+fn test_kernel_peer_ring() {
+    /// Each rank keeps its predecessor's value and forwards a copy to its successor.
+    #[kernel(crate = "kernels_alias")]
+    fn relay<const RANKS: usize>(
+        #[input(data_type = I32, rank = 0)] local: &Array,
+        #[input(peer = local)] previous: &Array,
+        #[output(data_type = I32, shape = [])] received: &mut Array,
+        #[output(peer, ranks = RANKS, data_type = I32, shape = [])] forwarded: &mut Array,
+    ) {
+        let value = previous.load();
+        received.store(value);
+        forwarded.store(value);
+    }
+
+    let kernel = relay::definition::<3>(&ArrayType::new_static(DataType::I32, [])).unwrap();
+    let inputs = [1i32, 2, 3].map(|value| [Array::scalar(value).unwrap()]);
+    let expected = [[3i32, 2], [1, 3], [2, 1]].map(|pair| Vec::from(pair.map(|value| Array::scalar(value).unwrap())));
+    assert_eq!(kernel.interpret(inputs.each_ref().map(|rank| rank.as_slice()), 1), Ok(expected));
+}
+
+#[test]
 fn test_kernel_staged_inputs() {
     /// The output separates the sources from the staged inputs, which use different chunk sizes in reverse order.
     #[kernel(crate = "kernels_alias", grid(row = 2, column = 2))]

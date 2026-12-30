@@ -78,8 +78,8 @@ PJRT platform = cpu
 
 ### From the Build to a Running Program
 
-Look for the `cargo::rustc-link-search=native=` line from `ryft-xla-sys`. On a Mac with Apple silicon, the path ends
-like this, with the source revisions and checksum abbreviated.
+Look for the `cargo::rustc-link-search=native=` line from `ryft-xla-sys` that points to the extracted archive.
+On a Mac with Apple Silicon, the path ends like this, with the source revisions and checksum abbreviated:
 
 ```text
 …/ryft/xla/extracted/ryft-xla-sys-macos-arm64-cpu-…/lib
@@ -88,6 +88,9 @@ like this, with the source revisions and checksum abbreviated.
 The `lib` directory contains `libryft-xla-sys.a`. The directive
 `cargo::rustc-link-lib=static:+whole-archive=ryft-xla-sys` tells the linker to retain even the objects whose only job is
 to register a compiler, including the CPU compiler.
+
+On Apple Silicon, the build script also asks Clang for its runtime directory and links `libclang_rt.osx.a`.
+XNNPACK's Arm SME kernels use routines from that library. Rust disables Clang's default libraries when linking.
 
 Cargo links Zstandard through `zstd-sys`, which also supplies it to crates such as Parquet. The static archive
 contains references to Zstandard but omits its implementation. This keeps the whole-archive link from pulling
@@ -284,7 +287,7 @@ combined check once per CPU platform and tests the checker with `python -m unitt
 
 The portable archive exposes the Mosaic GPU dialect C API and the `mosaic_gpu-serde` pass. Programs cross the compiler
 boundary as MLIR bytecode. The [Rust constants][mosaic-gpu] specify serde version 9, `MosaicGpuKernelProto` resource
-version 4, and the `mosaic_gpu_v2` XLA FFI target. The private wheel functions `MosaicGpuCompile`, `MosaicGpuUnload`,
+version 6, and the `mosaic_gpu_v2` XLA FFI target. The private wheel functions `MosaicGpuCompile`, `MosaicGpuUnload`,
 and `MosaicGpuClearKernelCache` are outside the supported ABI.
 
 Only the Linux CUDA PJRT plugin links JAX's Mosaic GPU runtime, passes, target support, and custom call registration.

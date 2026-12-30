@@ -1539,7 +1539,7 @@ impl EinsumPlan {
                  dimensions: &DotDimensionNumbers,
                  accumulation_type: Option<DataType>,
                  output_sharding: Option<&Sharding>| {
-                    lhs.dot_with_configuration(rhs, dimensions, precision, accumulation_type, output_sharding)
+                    lhs.dot_with_configuration(rhs, dimensions, precision, accumulation_type, None, output_sharding)
                 },
             ),
         };
@@ -6144,7 +6144,7 @@ mod tests {
         let product_output = product
             .execute_with(&inputs[..2], |lhs: &Array, rhs: &Array, dimensions, output_sharding| {
                 product_shardings.push(output_sharding.cloned());
-                lhs.dot_with_configuration(rhs, dimensions, DotPrecision::default(), None, output_sharding)
+                lhs.dot_with_configuration(rhs, dimensions, DotPrecision::default(), None, None, output_sharding)
             })
             .unwrap();
         assert_eq!(product_shardings, vec![Some(sharding.clone())]);
@@ -6154,7 +6154,7 @@ mod tests {
         let chain_output = chain
             .execute_with(&inputs, |lhs: &Array, rhs: &Array, dimensions, output_sharding| {
                 chain_shardings.push(output_sharding.cloned());
-                lhs.dot_with_configuration(rhs, dimensions, DotPrecision::default(), None, output_sharding)
+                lhs.dot_with_configuration(rhs, dimensions, DotPrecision::default(), None, None, output_sharding)
             })
             .unwrap();
         assert_eq!(chain_shardings, vec![None, None]);

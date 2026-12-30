@@ -10,10 +10,11 @@
 //! [Mosaic GPU definitions]: https://github.com/jax-ml/jax/blob/main/jaxlib/mosaic/dialect/gpu/mosaic_gpu.td
 
 use crate::dialects::mosaic::gpu::attributes::{
-    AtomicOpType, AtomicOpTypeAttributeRef, CopyPartitionAttributeRef, Dimension, DimensionAttributeRef,
-    MultimemLoadReductionType, MultimemLoadReductionTypeAttributeRef, OobFillMode, OobFillModeAttributeRef,
-    SmemAllocAttributeRef, TiledLayoutAttributeRef, TmaReduction, TmaReductionAttributeRef, TmemLoadReduction,
-    TmemLoadReductionAttributeRef, WgStridedFragLayoutAttributeRef,
+    AtomicOpType, AtomicOpTypeAttributeRef, CopyPartitionAttributeRef, CumulativeReductionKind,
+    CumulativeReductionKindAttributeRef, Dimension, DimensionAttributeRef, MultimemLoadReductionType,
+    MultimemLoadReductionTypeAttributeRef, OobFillMode, OobFillModeAttributeRef, SmemAllocAttributeRef,
+    TiledLayoutAttributeRef, TmaReduction, TmaReductionAttributeRef, TmemLoadReduction, TmemLoadReductionAttributeRef,
+    WgStridedFragLayoutAttributeRef,
 };
 use crate::macros::{mlir_op, mlir_op_trait};
 use crate::{
@@ -974,43 +975,6 @@ pub fn broadcast_in_dim<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
         })
 }
 
-/// Mosaic GPU [`Operation`] that reinterprets a memref with a new shape or layout.
-pub trait ReinterpretCastOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
-    /// Returns the source memref.
-    fn source(&self) -> Result<ValueRef<'o, 'c, 't>, Error> {
-        self.operand_value(0)
-    }
-
-    /// Returns the reinterpreted memref.
-    fn result(&self) -> Result<OperationResultRef<'o, 'c, 't>, Error> {
-        self.as_ref().result(0)
-    }
-}
-
-mlir_op!(ReinterpretCast);
-mlir_op_trait!(ReinterpretCast, OneOperand);
-mlir_op_trait!(ReinterpretCast, OneResult);
-mlir_op_trait!(ReinterpretCast, ZeroRegions);
-mlir_op_trait!(ReinterpretCast, ZeroSuccessors);
-
-/// Constructs a new detached/owned [`ReinterpretCastOperation`] at the specified [`Location`].
-pub fn reinterpret_cast<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
-    source: ValueRef<'v, 'c, 't>,
-    result_type: TypeRef<'c, 't>,
-    location: L,
-) -> Result<DetachedReinterpretCastOperation<'c, 't>, Error> {
-    location.context().load_dialect(DialectHandle::mosaic_gpu()?)?;
-    OperationBuilder::new("mosaic_gpu.reinterpret_cast", location)
-        .add_operand(source)?
-        .add_result(result_type)?
-        .build()
-        .and_then(|operation| unsafe {
-            operation
-                .cast()
-                .ok_or_else(|| Error::invalid_argument("invalid arguments to `mosaic_gpu::reinterpret_cast`"))
-        })
-}
-
 /// Name of the [`Attribute`] that stores a byte or tensor-memory column offset.
 pub const OFFSET_ATTRIBUTE: &str = "offset";
 
@@ -1883,6 +1847,9 @@ pub fn slice_tmem<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
     })
 }
 
+/// Name of the attribute that limits a commit to shared memory reads of operand A.
+pub const COMMIT_A_READ_ONLY_ATTRIBUTE: &str = "commit_a_read_only";
+
 /// Mosaic GPU [`Operation`] that makes a barrier track prior async `tcgen05` operations.
 pub trait TcGen05CommitArriveOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
     /// Returns the barrier memref.
@@ -1899,6 +1866,11 @@ pub trait TcGen05CommitArriveOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't
     fn collective(&self) -> Result<BooleanAttributeRef<'c, 't>, Error> {
         self.boolean_attribute(COLLECTIVE_TMEM_ATTRIBUTE)
     }
+
+    /// Returns whether the barrier tracks only the reads of operand A by preceding matrix multiplications.
+    fn commit_a_read_only(&self) -> Result<BooleanAttributeRef<'c, 't>, Error> {
+        self.boolean_attribute(COMMIT_A_READ_ONLY_ATTRIBUTE)
+    }
 }
 
 mlir_op!(TcGen05CommitArrive);
@@ -1910,6 +1882,7 @@ pub fn tcgen05_commit_arrive<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
     barrier: ValueRef<'v, 'c, 't>,
     collective: bool,
     predicate: ValueRef<'v, 'c, 't>,
+    commit_a_read_only: bool,
     location: L,
 ) -> Result<DetachedTcGen05CommitArriveOperation<'c, 't>, Error> {
     let context = location.context();
@@ -1918,6 +1891,7 @@ pub fn tcgen05_commit_arrive<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
         .add_operand(barrier)?
         .add_operand(predicate)?
         .add_attribute(COLLECTIVE_TMEM_ATTRIBUTE, context.boolean_attribute(collective))?
+        .add_attribute(COMMIT_A_READ_ONLY_ATTRIBUTE, context.boolean_attribute(commit_a_read_only))?
         .build()
         .and_then(|operation| unsafe {
             operation
@@ -2001,8 +1975,90 @@ pub fn print_layout<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
         })
 }
 
-/// Name of the [`Attribute`] that stores an iota dimension.
+/// Name of the [`Attribute`] that selects a vector dimension.
 pub const DIMENSION_ATTRIBUTE: &str = "dimension";
+
+/// Name of the [`Attribute`] that selects the combining operation of a cumulative reduction.
+pub const KIND_ATTRIBUTE: &str = "kind";
+
+/// Name of the [`Attribute`] that selects the direction of a cumulative reduction.
+pub const REVERSE_ATTRIBUTE: &str = "reverse";
+
+/// Mosaic GPU [`Operation`] that computes an inclusive cumulative reduction along a vector dimension. Each result
+/// includes the element at its position and all preceding elements along that dimension. In reverse order it includes
+/// the element itself and all following elements. For example, a reverse sum maps `[1, 2, 3]` to `[6, 5, 3]`.
+///
+/// # Example
+///
+/// ```mlir
+/// %0 = "mosaic_gpu.cumulative_reduction"(%arg0) <{dimension = 0 : i64, kind = 0 : i32, reverse = true}>
+///     : (vector<3xf32>) -> vector<3xf32>
+/// ```
+///
+/// See the [Mosaic GPU definitions] for the supported reductions.
+///
+/// [Mosaic GPU definitions]: https://github.com/jax-ml/jax/blob/main/jaxlib/mosaic/dialect/gpu/mosaic_gpu.td
+pub trait CumulativeReductionOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
+    /// Returns the source vector.
+    fn source(&self) -> Result<ValueRef<'o, 'c, 't>, Error> {
+        self.operand_value(0)
+    }
+
+    /// Returns the operation used to combine elements.
+    fn kind(&self) -> Result<CumulativeReductionKindAttributeRef<'c, 't>, Error> {
+        self.attribute(KIND_ATTRIBUTE)?.and_then(|attribute| attribute.cast()).ok_or_else(|| {
+            Error::invalid_argument("missing or invalid `kind` attribute in `mosaic_gpu.cumulative_reduction`")
+        })
+    }
+
+    /// Returns the dimension along which elements accumulate.
+    fn dimension(&self) -> Result<IntegerAttributeRef<'c, 't>, Error> {
+        self.integer_attribute(DIMENSION_ATTRIBUTE)
+    }
+
+    /// Returns whether the reduction starts at the last element.
+    fn reverse(&self) -> Result<BooleanAttributeRef<'c, 't>, Error> {
+        self.boolean_attribute(REVERSE_ATTRIBUTE)
+    }
+
+    /// Returns the vector of accumulated values.
+    fn result(&self) -> Result<OperationResultRef<'o, 'c, 't>, Error> {
+        self.as_ref().result(0)
+    }
+}
+
+mlir_op!(CumulativeReduction);
+mlir_op_trait!(CumulativeReduction, OneOperand);
+mlir_op_trait!(CumulativeReduction, OneResult);
+mlir_op_trait!(CumulativeReduction, ZeroRegions);
+mlir_op_trait!(CumulativeReduction, ZeroSuccessors);
+
+/// Constructs a new detached/owned [`CumulativeReductionOperation`] at the specified [`Location`].
+pub fn cumulative_reduction<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
+    source: ValueRef<'v, 'c, 't>,
+    kind: CumulativeReductionKind,
+    dimension: i64,
+    reverse: bool,
+    location: L,
+) -> Result<DetachedCumulativeReductionOperation<'c, 't>, Error> {
+    let context = location.context();
+    context.load_dialect(DialectHandle::mosaic_gpu()?)?;
+    if dimension < 0 {
+        return Err(Error::invalid_argument("expected non-negative `dimension` for `mosaic_gpu.cumulative_reduction`"));
+    }
+    OperationBuilder::new("mosaic_gpu.cumulative_reduction", location)
+        .add_operand(source)?
+        .add_attribute(KIND_ATTRIBUTE, context.mosaic_gpu_cumulative_reduction_kind_attribute(kind)?)?
+        .add_attribute(DIMENSION_ATTRIBUTE, context.integer_attribute(context.signless_integer_type(64), dimension))?
+        .add_attribute(REVERSE_ATTRIBUTE, context.boolean_attribute(reverse))?
+        .add_result(source.r#type()?)?
+        .build()
+        .and_then(|operation| unsafe {
+            operation
+                .cast()
+                .ok_or_else(|| Error::invalid_argument("invalid arguments to `mosaic_gpu::cumulative_reduction`"))
+        })
+}
 
 /// Mosaic GPU [`Operation`] that creates a broadcasted iota vector.
 pub trait BroadcastedIotaOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
@@ -3327,36 +3383,6 @@ mod tests {
     }
 
     #[test]
-    fn test_reinterpret_cast_operation() {
-        let context = Context::new();
-        context.load_dialect(DialectHandle::mosaic_gpu().unwrap()).unwrap();
-        context.load_dialect(DialectHandle::gpu().unwrap()).unwrap();
-        let location = context.unknown_location();
-        let module = context.module(location).unwrap();
-        let source_type = memref_type(&context, context.float32_type().as_ref(), &[2, 8], None, location);
-        let result_type = memref_type(&context, context.float32_type().as_ref(), &[4, 4], None, location);
-        let mut block = context.block(&[(source_type, location)]);
-        let source = block.argument(0).unwrap().as_ref();
-        let operation = reinterpret_cast(source, result_type, location).unwrap();
-        assert_eq!(operation.source().unwrap(), source);
-        assert_eq!(ReinterpretCastOperation::result(&operation).unwrap().r#type().unwrap(), result_type);
-        block.append_operation(operation).unwrap();
-        append_void_function(&module, "reinterpret_cast", &[source_type], block, location);
-        assert!(module.verify().unwrap());
-        assert_eq!(
-            module.to_string(),
-            indoc! {"
-                module {
-                  func.func @reinterpret_cast(%arg0: memref<2x8xf32>) {
-                    %0 = \"mosaic_gpu.reinterpret_cast\"(%arg0) : (memref<2x8xf32>) -> memref<4x4xf32>
-                    return
-                  }
-                }
-            "},
-        );
-    }
-
-    #[test]
     fn test_slice_smem_operation() {
         let context = Context::new();
         context.load_dialect(DialectHandle::mosaic_gpu().unwrap()).unwrap();
@@ -4005,9 +4031,10 @@ mod tests {
         let mut block = context.block(&[(barrier_type, location), (predicate_type, location)]);
         let barrier = block.argument(0).unwrap().as_ref();
         let predicate = block.argument(1).unwrap().as_ref();
-        let operation = tcgen05_commit_arrive(barrier, true, predicate, location).unwrap();
+        let operation = tcgen05_commit_arrive(barrier, true, predicate, true, location).unwrap();
         assert_eq!(operation.barrier().unwrap(), barrier);
         assert!(operation.collective().unwrap().value());
+        assert!(operation.commit_a_read_only().unwrap().value());
         assert_eq!(operation.predicate().unwrap(), predicate);
         block.append_operation(operation).unwrap();
         append_void_function(&module, "tcgen05_commit_arrive", &[barrier_type, predicate_type], block, location);
@@ -4018,7 +4045,7 @@ mod tests {
                 module {
                   func.func @tcgen05_commit_arrive(%arg0: memref<!mosaic_gpu.barrier, \
                 #gpu.address_space<workgroup>>, %arg1: i1) {
-                    \"mosaic_gpu.tcgen05_commit_arrive\"(%arg0, %arg1) <{collective = true}> : \
+                    \"mosaic_gpu.tcgen05_commit_arrive\"(%arg0, %arg1) <{collective = true, commit_a_read_only = true}> : \
                 (memref<!mosaic_gpu.barrier, #gpu.address_space<workgroup>>, i1) -> ()
                     return
                   }
@@ -4078,6 +4105,37 @@ mod tests {
                 module {
                   func.func @print_layout(%arg0: vector<4xf32>) {
                     \"mosaic_gpu.print_layout\"(%arg0) <{format = \"layout = {}\"}> : (vector<4xf32>) -> ()
+                    return
+                  }
+                }
+            "},
+        );
+    }
+
+    #[test]
+    fn test_cumulative_reduction_operation() {
+        let context = Context::new();
+        let location = context.unknown_location();
+        let module = context.module(location).unwrap();
+        let vector = vector_type(&context, context.float32_type().as_ref(), &[4, 8], location);
+        let mut block = context.block(&[(vector, location)]);
+        let source = block.argument(0).unwrap().as_ref();
+        let operation = cumulative_reduction(source, CumulativeReductionKind::Add, 1, true, location).unwrap();
+        assert_eq!(operation.source().unwrap(), source);
+        assert_eq!(operation.kind().unwrap().value(), Ok(CumulativeReductionKind::Add));
+        assert_eq!(operation.dimension().unwrap().signless_value(), 1);
+        assert!(operation.reverse().unwrap().value());
+        assert_eq!(CumulativeReductionOperation::result(&operation).unwrap().r#type().unwrap(), vector);
+        block.append_operation(operation).unwrap();
+        append_void_function(&module, "cumulative_reduction", &[vector], block, location);
+        assert!(module.verify().unwrap());
+        assert_eq!(
+            module.to_string(),
+            indoc! {"
+                module {
+                  func.func @cumulative_reduction(%arg0: vector<4x8xf32>) {
+                    %0 = \"mosaic_gpu.cumulative_reduction\"(%arg0) <{dimension = 1 : i64, kind = 0 : i32, \
+                reverse = true}> : (vector<4x8xf32>) -> vector<4x8xf32>
                     return
                   }
                 }

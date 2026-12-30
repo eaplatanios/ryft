@@ -81,11 +81,11 @@ operation, here by replacing every $x \le 1$ with 1 before the square root, and 
 Derivatives](../differentiation/custom-derivatives.md) shows the same NaN in `softplus` at 100 and a custom rule that
 avoids it.
 
-### Reverse Mode Does Not Pass Through an Unbounded Traced `while`
+### Reverse Mode Through a Traced `while` Can Require a Bound
 
-Differentiating the unbounded `r#while` in the square root example fails inside `trace` or `jit` with
-`` `while` does not support transposition ``, although the same function differentiates eagerly. The tracer does not
-know how many iterations to run backward over. Give the loop `WhileOptions::new().with_iteration_bound(20)` to stage it
+The square root example differentiates eagerly. Inside `trace` or `jit`, each step changes the cotangent of the
+estimate, so the backward pass needs the earlier estimates. A loop that only adds to its changing tangent state can
+avoid saving this history. For Newton's method, give the loop `WhileOptions::new().with_iteration_bound(20)` to stage it
 as a `scan` that reverse mode can pass through. The loop stops at the bound even if its condition still holds. Check for
 convergence before using it. [Control Flow](../operations/control-flow.md#reverse-mode-in-a-traced-loop) shows both
 versions.
@@ -151,11 +151,12 @@ The misspelled policy saves exactly what `NothingSavable` saves, which the asser
 
 ### A Correct Derivative Can Hide an Incorrect Kernel
 
-The derivative of the square kernel with a pure fallback prints the right values, yet contains no `kernel_call` at all.
-Ryft differentiates the fallback, an ordinary program with the same inputs and outputs, in place of the kernel. Changing
-the kernel from `tile * tile` to `tile + tile` leaves that derivative unchanged. Check the kernel separately with the
-host interpreter and run the compiled kernel on its target device. [Using Kernels in
-Programs](../kernels/using-kernels-in-programs.md#derivative-rules-and-pure-fallbacks) shows the comparison.
+The derivative of the square kernel with a pure fallback returns the right values, yet contains no `kernel_call`. Ryft
+differentiates the fallback, an ordinary program with the same inputs and outputs, in place of the kernel. Changing the
+kernel from `tile * tile` to `tile + tile` leaves that derivative unchanged. Check the kernel separately with the host
+interpreter and run the compiled kernel on its target device.
+["Using Kernels in Programs"](../kernels/using-kernels-in-programs.md#derivative-rules-and-pure-fallbacks)
+shows the comparison.
 
 ## Batching
 
@@ -164,8 +165,8 @@ Programs](../kernels/using-kernels-in-programs.md#derivative-rules-and-pure-fall
 `batch` over a function whose `condition` prints in one branch, with a predicate that differs between batch items, fails
 with ``cannot batch a `condition` with a batch-varying predicate and branches that have effects or deferred work``. A
 batched condition runs both branches for every batch item, so the print would fire for items that did not take that
-branch. Move the effect out of the branches, for example by printing after the condition. [Batching Rules and
-Limits](../batching/batching-rules-and-limits.md#rejected-effects) shows the error.
+branch. Move the effect out of the branches, for example by printing after the condition.
+["Batching Rules and Limits"](../batching/batching-rules-and-limits.md#rejected-effects) shows the error.
 
 ## Compilation
 

@@ -1,10 +1,10 @@
 //! Virtual memory shared by a group of CUDA devices.
 //!
 //! All contexts use one address for each allocation. Only the owner can write its local inputs. For an unchunked gather
-//! the owner copies each remote shard into a disjoint region of its own allocation. All peers can read it. With two
-//! devices the sender can instead write a remote output or staged copy. The owner initializes any staging flags before
-//! launch and only the sender can set them during execution. Uploads finish before any launch and readback starts after
-//! all kernels complete. Unknown completion leaves the mapping intact until process exit.
+//! the owner copies each remote shard into a disjoint region of its own allocation. All peers can read it. Only the
+//! preceding rank can write a peer output. On a pair, the owner initializes staging flags before launch and only
+//! the sender can set them during execution. Uploads finish before any launch and readback starts after all kernels
+//! complete. Unknown completion leaves the mapping intact until process exit.
 //!
 //! A [multicast object](Multicast) maps one address across all devices. A reduction reads contributions uploaded
 //! through the local mappings. An output writes disjoint shards through the multicast address and each device reads
@@ -30,8 +30,8 @@ pub(super) struct Storage {
 }
 
 impl Storage {
-    /// Allocates on the given owner rank and grants access to all peers. Only a pair can grant write access to the
-    /// peer. Retain every context until release.
+    /// Allocates on the given owner rank. Inputs are readable on every rank. Only the preceding rank can write an
+    /// output, and the owner reads it after all launches complete. Retain every context until release.
     pub(super) fn new(
         driver: &CudaDriver,
         devices: &[i32],
@@ -39,17 +39,20 @@ impl Storage {
         bytes: usize,
         access: KernelParameterAccess,
     ) -> Result<Self, Error> {
-        let permissions = match access {
-            KernelParameterAccess::ReadOnly => [ffi::MEMORY_ACCESS_READ_WRITE, ffi::MEMORY_ACCESS_READ],
-            KernelParameterAccess::WriteOnly if devices.len() == 2 => {
-                [ffi::MEMORY_ACCESS_READ, ffi::MEMORY_ACCESS_READ_WRITE]
+        match access {
+            KernelParameterAccess::ReadOnly => {
+                let permissions = [ffi::MEMORY_ACCESS_READ_WRITE, ffi::MEMORY_ACCESS_READ];
+                Self::allocate(driver, devices, owner, bytes, 1, permissions)
+            }
+            KernelParameterAccess::WriteOnly if devices.len() >= 2 => {
+                let writer = (owner + devices.len() - 1) % devices.len();
+                let permissions = [ffi::MEMORY_ACCESS_READ, ffi::MEMORY_ACCESS_READ_WRITE];
+                Self::allocate(driver, &[devices[owner], devices[writer]], 0, bytes, 1, permissions)
             }
             KernelParameterAccess::WriteOnly | KernelParameterAccess::ReadWrite => {
-                return Err(Error::invalid_argument("a peer mapping requires one writer"));
+                Err(Error::invalid_argument("a peer mapping requires one writer"))
             }
-        };
-
-        Self::allocate(driver, devices, owner, bytes, 1, permissions)
+        }
     }
 
     /// Both devices can write. The owner and peer write disjoint shards of a gathered input and update publication
@@ -710,8 +713,6 @@ pub(crate) mod tests {
     fn test_storage_new_group() {
         let driver = test_driver();
         let devices = [7, 6, 2, 5];
-        assert!(matches!(Storage::new(&driver, &devices, 2, 4097, KernelParameterAccess::WriteOnly),
-            Err(Error::InvalidArgument { message, .. }) if message == "a peer mapping requires one writer"));
         assert!(matches!(Storage::bidirectional(&driver, &devices, 2, 4097),
             Err(Error::InvalidArgument { message, .. }) if message == "staged peer mappings require two devices"));
         assert!(calls().is_empty());
@@ -723,9 +724,14 @@ pub(crate) mod tests {
 
     #[test]
     fn test_storage_new_output() {
+        // In each ordering the driver must grant device 2 read access and device 6 exclusive write access.
+        for (devices, owner) in [(&[2, 6][..], 0), (&[7, 6, 2, 5], 2), (&[2, 5, 6], 0)] {
+            let driver = test_driver();
+            let mut output = Storage::new(&driver, devices, owner, 4097, KernelParameterAccess::WriteOnly).unwrap();
+            assert_eq!(output.release(&driver), Ok(()));
+        }
+
         let driver = test_driver();
-        let mut output = Storage::new(&driver, &[2, 6], 0, 4097, KernelParameterAccess::WriteOnly).unwrap();
-        assert_eq!(output.release(&driver), Ok(()));
         assert!(matches!(Storage::new(&driver, &[2, 6], 0, 4097, KernelParameterAccess::ReadWrite),
             Err(Error::InvalidArgument { message, .. }) if message == "a peer mapping requires one writer"));
     }

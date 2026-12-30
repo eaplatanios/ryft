@@ -154,6 +154,12 @@ impl<P> RowContext<P> {
 }
 
 impl RowContext {
+    /// Returns the plan of the whole batch. Use it for values that all rows of the batch must agree on, such as their
+    /// [capacities](BatchPlan::capacities). It is the same on every process of a distributed run.
+    pub fn plan(&self) -> &BatchPlan {
+        &self.metadata
+    }
+
     /// Returns the epoch that the row belongs to.
     pub fn epoch(&self) -> u64 {
         self.metadata.epoch()
@@ -268,8 +274,10 @@ impl<B: 'static + Send> DataLoader<B> {
     /// epoch by default.
     ///
     /// `collate` receives the examples of one row and combines them into a value, which usually consists of arrays with
-    /// a fixed shape. A row without examples results from [`Remainder::Pad`](crate::Remainder::Pad), and `collate`
-    /// returns only padding for it. Pass an [`Arc`] of a dataset or of a planner to keep using the original.
+    /// a fixed shape. If the planner selects the [capacities](BatchPlan::capacities) of each batch, `collate` pads the
+    /// row to those of [`RowContext::plan`] instead. A row without examples results from
+    /// [`Remainder::Pad`](crate::Remainder::Pad), and `collate` returns only padding for it.
+    /// Pass an [`Arc`] of a dataset or of a planner to keep using the original.
     ///
     /// # Errors
     ///
@@ -943,6 +951,12 @@ mod tests {
         assert_eq!(batch.metadata(), &plan);
         assert_eq!(batch.value(), &[7]);
         assert_eq!(batch.into_parts(), (plan, [7]));
+    }
+
+    #[test]
+    fn test_row_context_plan() {
+        let plan = BatchPlan::new(2, 3, vec![vec![4], vec![5, 6]]).with_capacities([8]);
+        assert_eq!(RowContext::new(Arc::new(plan.clone()), 1).plan(), &plan);
     }
 
     #[test]

@@ -41,15 +41,15 @@ use crate::operations::{
     ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, Rem, RemOperation, RematerializeOperation,
     ReshapeOperation, ReshardOperation, ReverseOperation, RngBitGenerator, RngBitGeneratorOperation, RoundOperation,
     RoundingOperations, RsqrtOperation, SaturatingSub, SaturatingSubOperation, ScaledDotOperation, ScanOperation,
-    ScatterOperation, Select, SelectOperation, SerializedBroadcastOperation, SerializedCastOperation,
-    SerializedGatherOperation, SerializedIotaOperation, SerializedReshapeOperation, SerializedRngBitGeneratorOperation,
-    SerializedScanOperation, SerializedShardMapOperation, SerializedSliceOperation, ShardMapOperation,
-    ShardingOperations, ShiftOperation, SignOperation, SinOperation, SingularValueDecompositionOperation,
-    SliceOperation, Softmax, Sort, SortOperation, SqrtOperation, StopGradient, StopGradientOperation, Sub,
-    SubOperation, Tag, TagOperation, TanOperation, TanhOperation, TransferToMemoryOperation, TransposeOperation,
-    TriangularSolveOperation, TrigonometricOperations, UpdateSliceOperation, WhileOperation, XorOperation,
-    ZeroLikeOperation, ZeroOperation, decode_dimension_arithmetic, encode_dimension_arithmetic,
-    encode_dimension_arithmetic_key,
+    ScatterOperation, Select, SelectOperation, SerializedArrayIrDynamicSliceOperation, SerializedBroadcastOperation,
+    SerializedCastOperation, SerializedDynamicSliceOperation, SerializedGatherOperation, SerializedIotaOperation,
+    SerializedReshapeOperation, SerializedRngBitGeneratorOperation, SerializedScanOperation,
+    SerializedShardMapOperation, SerializedSliceOperation, ShardMapOperation, ShardingOperations, ShiftOperation,
+    SignOperation, SinOperation, SingularValueDecompositionOperation, SliceOperation, Softmax, Sort, SortOperation,
+    SqrtOperation, StopGradient, StopGradientOperation, Sub, SubOperation, Tag, TagOperation, TanOperation,
+    TanhOperation, TransferToMemoryOperation, TransposeOperation, TriangularSolveOperation, TrigonometricOperations,
+    UpdateSliceOperation, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation, decode_dimension_arithmetic,
+    encode_dimension_arithmetic, encode_dimension_arithmetic_key,
 };
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
@@ -405,10 +405,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
                 encoder.reserve_records(inner.start_indices().len())?;
                 SerializedArrayOperation::UpdateSlice(inner.clone())
             }
-            Self::DynamicSlice(inner) => {
-                encoder.reserve_records(inner.sizes().len())?;
-                SerializedArrayOperation::DynamicSlice(inner.clone())
-            }
+            Self::DynamicSlice(inner) => SerializedArrayOperation::DynamicSlice(inner.encode(encoder)?),
             Self::DynamicUpdateSlice(inner) => SerializedArrayOperation::DynamicUpdateSlice(*inner),
             Self::ConvertElementType(inner) => SerializedArrayOperation::ConvertElementType(*inner),
             Self::ReducePrecision(inner) => SerializedArrayOperation::ReducePrecision(*inner),
@@ -646,11 +643,8 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
                 decoder.reserve_records(operation.start_indices().len())?;
                 Self::UpdateSlice(operation)
             }
-            SerializedArrayOperation::DynamicSlice(operation) => {
-                // The strides of a homogeneous record are not charged, because type inference rejects a record
-                // that has any.
-                decoder.reserve_records(operation.sizes().len())?;
-                Self::DynamicSlice(operation)
+            SerializedArrayOperation::DynamicSlice(wire) => {
+                Self::DynamicSlice(DynamicSliceOperation::<ArrayType>::decode(wire, decoder)?)
             }
             SerializedArrayOperation::DynamicUpdateSlice(operation) => Self::DynamicUpdateSlice(operation),
             SerializedArrayOperation::ConvertElementType(operation) => Self::ConvertElementType(operation),
@@ -817,7 +811,7 @@ pub enum SerializedArrayOperation {
     Scatter(Box<ScatterOperation>),
     Slice(SerializedSliceOperation),
     UpdateSlice(UpdateSliceOperation),
-    DynamicSlice(DynamicSliceOperation<ArrayType>),
+    DynamicSlice(SerializedDynamicSliceOperation),
     DynamicUpdateSlice(DynamicUpdateSliceOperation),
     ConvertElementType(ConvertElementTypeOperation<ArrayType>),
     ReducePrecision(ReducePrecisionOperation<ArrayType>),
@@ -1805,10 +1799,7 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
                 SerializedArrayIrOperation::Pad(inner.clone())
             }
             Self::Concatenate(inner) => SerializedArrayIrOperation::Concatenate(inner.clone()),
-            Self::DynamicSlice(inner) => {
-                encoder.reserve_records(inner.strides().len())?;
-                SerializedArrayIrOperation::DynamicSlice(inner.clone())
-            }
+            Self::DynamicSlice(inner) => SerializedArrayIrOperation::DynamicSlice(inner.encode(encoder)?),
             Self::ShardMap(inner) => SerializedArrayIrOperation::ShardMap(Box::new(inner.encode(encoder)?)),
             Self::Condition(_) => SerializedArrayIrOperation::Condition,
             Self::While(inner) => SerializedArrayIrOperation::While(inner.encode(encoder)),
@@ -1924,10 +1915,8 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
                 Self::Pad(operation)
             }
             SerializedArrayIrOperation::Concatenate(operation) => Self::Concatenate(operation),
-            SerializedArrayIrOperation::DynamicSlice(operation) => {
-                // The sizes of a mixed record are not charged, because type inference rejects a record that has any.
-                decoder.reserve_records(operation.strides().len())?;
-                Self::DynamicSlice(operation)
+            SerializedArrayIrOperation::DynamicSlice(wire) => {
+                Self::DynamicSlice(DynamicSliceOperation::<ArrayIrType>::decode(wire, decoder)?)
             }
             SerializedArrayIrOperation::ShardMap(wire) => Self::ShardMap(ShardMapOperation::decode(*wire, decoder)?),
             SerializedArrayIrOperation::Condition => Self::Condition(ConditionOperation::new()),
@@ -2043,7 +2032,7 @@ pub enum SerializedArrayIrOperation {
     Broadcast(Box<DynamicBroadcastOperation>),
     Pad(PadOperation<ArrayIrType>),
     Concatenate(ConcatenateOperation<ArrayIrType>),
-    DynamicSlice(DynamicSliceOperation<ArrayIrType>),
+    DynamicSlice(SerializedArrayIrDynamicSliceOperation),
     ShardMap(Box<SerializedShardMapOperation>),
     Condition,
     While(WhileOperation<ArrayIrType>),
@@ -2782,11 +2771,8 @@ mod tests {
                 ArrayOperation::DynamicSlice(DynamicSliceOperation::new(vec![1, 2])),
                 serde_json::json!({
                     "DynamicSlice": {
-                        "sizes": [1, 2],
-                        "strides": [],
-                        "bounds": "Clamp",
+                        "sizes": [{ "Static": 1 }, { "Static": 2 }],
                         "allow_negative_indices": true,
-                        "requires_runtime_assertion": false,
                     },
                 }),
             ),
@@ -3154,10 +3140,8 @@ mod tests {
                 vec![],
                 serde_json::json!({
                     "DynamicSlice": {
-                        "sizes": [],
                         "strides": [1],
                         "bounds": "Checked",
-                        "allow_negative_indices": true,
                         "requires_runtime_assertion": true,
                     },
                 }),
@@ -3443,6 +3427,7 @@ mod tests {
             (ArrayOperation::Reverse(ReverseOperation::new([-1, 0])), 2),
             (ArrayOperation::BroadcastLike(BroadcastLikeOperation::new(vec![1, 3])), 2),
             (ArrayOperation::UpdateSlice(UpdateSliceOperation::new(vec![1, 2])), 2),
+            (ArrayOperation::DynamicSlice(DynamicSliceOperation::new(vec![1, 2])), 2),
             (ArrayOperation::Reshard(ReshardOperation::new(target)), 5),
             (ArrayOperation::ConstrainSharding(ConstrainShardingOperation::new(constraint)), 5),
             (
@@ -6286,19 +6271,15 @@ mod tests {
                 slice_inputs,
                 serde_json::json!({
                     "DynamicSlice": {
-                        "sizes": [],
                         "strides": [1],
                         "bounds": "Checked",
-                        "allow_negative_indices": true,
                         "requires_runtime_assertion": false,
                     }
                 }),
                 serde_json::json!({
                     "DynamicSlice": {
-                        "sizes": [],
                         "strides": [1],
                         "bounds": "Checked",
-                        "allow_negative_indices": true,
                         "requires_runtime_assertion": true,
                     }
                 }),
@@ -6401,10 +6382,8 @@ mod tests {
             serde_json::json!({
                 "Wire": {
                     "DynamicSlice": {
-                        "sizes": [],
                         "strides": [1],
                         "bounds": "Checked",
-                        "allow_negative_indices": true,
                         "requires_runtime_assertion": true,
                     },
                 },

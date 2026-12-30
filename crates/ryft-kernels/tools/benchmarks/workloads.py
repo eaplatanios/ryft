@@ -50,7 +50,7 @@ def protocol(workloads, adapters, profile):
                                reference="exact F32, original and padded tail, unchanged inputs",
                                warmup=matrix.WARMUP, samples=matrix.SAMPLES, poll_ns=None)
         elif name == "tensor_memory":
-            variants = {"1": ["tmem", "xla"], "2": ["tmem", "shared", "specialized", "xla"]}
+            variants = {"1": ["tmem", "xla"], "2": ["tmem", "default", "shared", "specialized", "xla"]}
             cases[name] = dict(adapters=["Mosaic"], variants=variants, products=[1, 2],
                                rows=128, contraction=16, columns=32, inputs="BF16",
                                reference="exact F32 from integer products, two input sets, unchanged inputs",

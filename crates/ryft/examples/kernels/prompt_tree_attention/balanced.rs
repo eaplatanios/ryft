@@ -4,21 +4,25 @@
 #[cfg(feature = "mosaic")]
 use std::error::Error;
 
-#[cfg(feature = "mosaic")]
-use ryft::ArrayType;
 use ryft::kernels::KernelCall;
-#[cfg(feature = "mosaic")]
-use ryft::kernels::{KernelDefinition, KernelError};
-#[cfg(feature = "mosaic")]
-use ryft::xla::KernelCompilerBinding;
 use ryft::{
     And, Clamp, ConvertElementType, DataType, Div, FillLike, Mul, OneLike, ProgramError, Reshape, Transpose, ZeroLike,
     kernel,
 };
 
 #[cfg(feature = "mosaic")]
-use super::fused;
+use ryft::ArrayType;
+#[cfg(feature = "mosaic")]
+use ryft::kernels::{KernelDefinition, KernelError};
+#[cfg(feature = "mosaic")]
+use ryft::mosaic::kernels::gpu::Target;
+#[cfg(feature = "mosaic")]
+use ryft::xla::KernelCompilerBinding;
+
 use super::kernels::{ROWS, gradient_weights, query_visits, reverse_mask};
+
+#[cfg(feature = "mosaic")]
+use super::fused;
 
 /// The example draws Q, K, V and dO from `[-0.125, 0.125]`. Their fixed gain maps that interval to `[-64, 64]`.
 pub(super) const INPUT_GAIN: f32 = 512.0;
@@ -32,7 +36,7 @@ pub(super) const OUTPUT_SCALE: f32 = 1.0 / (INPUT_GAIN * WEIGHT_GAIN);
 /// Replay the probabilities in `F32`. The two score gradients share one rounded tile, which the query gradient reads
 /// transposed. The value gradient needs the probability even at roots where the score derivative is zero.
 #[kernel(
-    inline_helpers(query_visits, reverse_mask, gradient_weights),
+    inline(query_visits, reverse_mask, gradient_weights),
     grid(
         group = grouped(keys.shape()[1] / SIZE, 2 - (keys.shape()[1] / SIZE) % 2),
         tile = keys.shape()[0] / ROWS,
@@ -189,15 +193,16 @@ where
     Ok((query, key, value))
 }
 
-/// Assign the same two-block schedule as the fused `BF16` backward pass.
+/// Split products across blocks in the same way as the fused `BF16` backward pass.
 #[cfg(feature = "mosaic")]
 pub(super) fn with_backward<const SIZE: usize, const MEMBERS: usize>(
     binding: KernelCompilerBinding,
+    target: Target,
     tokens: usize,
     heads: usize,
 ) -> Result<KernelCompilerBinding, Box<dyn Error>> {
     let definition = gradients_definition::<SIZE, MEMBERS>(tokens, heads)?;
-    fused::attach(binding, &definition)
+    fused::attach(binding, target, &definition)
 }
 
 /// The saved reciprocal is the largest probability in its row. Strip its significand to choose the smallest power of
@@ -267,7 +272,8 @@ mod tests {
     #[cfg(feature = "mosaic")]
     #[test]
     fn test_gradients_definition() -> Result<(), Box<dyn Error>> {
-        let (target, options, schedule) = fused::configuration()?;
+        let target = Target::new(10, 0)?.with_maximum_shared_memory_bytes(227 * 1024)?;
+        let (options, schedule) = fused::configuration();
         for definition in [gradients_definition::<256, 2>(60032, 32)?, gradients_definition::<512, 8>(60032, 32)?] {
             let kernel = definition.verify_with_limit(0)?;
             kernel.compile(&Compiler, &target, &options, &schedule)?;

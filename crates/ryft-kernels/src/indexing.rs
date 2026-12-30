@@ -107,12 +107,16 @@ use ryft_core::{
 use crate::mappings::BoundaryPolicy;
 use crate::memory::masked_atomic_add;
 
-/// Failure to prove that a [`TileLoadOperation`] or [`TileStoreOperation`] can run without a runtime window check.
+/// Failure to prove that a tile access can run without a runtime window check. Both
+/// [loads](TileLoadOperation::validate_total_windows) and [stores](TileStoreOperation::validate_total_windows)
+/// use this error.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum TileLoadWindowError {
+    /// The operation's input types are invalid.
     #[error(transparent)]
     Type(#[from] TypeError),
 
+    /// The input types are valid but their bounds do not prove that every window satisfies its boundary policy.
     #[error("{reason}")]
     Unproven { reason: &'static str },
 }
@@ -633,10 +637,6 @@ pub struct TileStoreOperation {
     /// Whether coordinates outside the destination are rejected or clipped.
     boundary_policy: BoundaryPolicy,
 
-    /// How each selected element is updated.
-    #[serde(default)]
-    mode: TileStoreMode,
-
     /// Ordered selections applied to the destination before selecting the tile window.
     #[serde(skip)]
     transforms: Vec<ArrayReferenceTransform>,
@@ -644,6 +644,10 @@ pub struct TileStoreOperation {
     /// Whether execution must check the window of each axis. Initialized conservatively to `true` and refined by
     /// [`TileStoreOperation::with_input_types`].
     requires_runtime_assertion: bool,
+
+    /// How each selected element is updated. Positional records store this after the window check.
+    #[serde(default)]
+    mode: TileStoreMode,
 }
 
 impl TileStoreOperation {
@@ -663,9 +667,9 @@ impl TileStoreOperation {
         Ok(Self {
             block_shape,
             boundary_policy,
-            mode: TileStoreMode::Store,
             transforms: Vec::new(),
             requires_runtime_assertion: true,
+            mode: TileStoreMode::Store,
         })
     }
 
@@ -3049,6 +3053,25 @@ mod tests {
                 "`{TILE_STORE_OPERATION_NAME}` block shape exceeds the canonical dimension width",
             ))),
         );
+    }
+
+    #[test]
+    fn test_tile_store_operation_serialization_positional() {
+        let store = TileStoreOperation::new(vec![2], BoundaryPolicy::Masked).unwrap();
+        let inputs = [
+            ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::F32, [4]))),
+            ArrayIrType::Dimension(DimensionType::from(Dimension::Static(2))),
+            ArrayIrType::Array(ArrayType::new_static(DataType::F32, [2])),
+        ];
+
+        // A sequence exercises positional decoding even for the ordinary mode omitted from keyed JSON.
+        for operation in [store.clone(), store.clone().with_atomic_add(), store.with_reduce_sum()] {
+            let proved = operation.clone().with_input_types(&inputs).unwrap();
+            for (operation, assertion) in [(operation, true), (proved, false)] {
+                let record = serde_json::to_string(&([2], BoundaryPolicy::Masked, assertion, operation.mode)).unwrap();
+                assert_eq!(serde_json::from_str::<TileStoreOperation>(&record).unwrap(), operation);
+            }
+        }
     }
 
     #[test]

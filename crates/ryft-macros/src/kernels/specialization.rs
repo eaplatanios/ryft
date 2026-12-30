@@ -1,7 +1,11 @@
+//! Control flow evaluated while tracing a kernel. `#[specialize]` traces only the selected branch, and `#[unroll]`
+//! traces the body once per static index. Both emit instructions in the surrounding region. Runtime conditions and
+//! loops, including loops with an explicit unroll factor, use [separate regions](super::control_flow).
+
 use proc_macro2::TokenStream;
 use quote::quote;
 
-use super::{GeneratedValue, KernelCodeGenerator, Scope, ValueKind};
+use super::{BranchResult, GeneratedValue, KernelCodeGenerator, Scope, ValueKind};
 
 /// Recognizes the single directive allowed on a static branch or a `for` loop. A `while` loop can carry two directives
 /// in either order, so the body validator handles its attributes together.
@@ -38,25 +42,23 @@ impl KernelCodeGenerator {
         &self,
         condition: &syn::ExprIf,
         scope: &mut Scope,
-        returns_value: bool,
+        result: Option<BranchResult>,
     ) -> syn::Result<GeneratedValue> {
         let predicate = self.generate_predicate(&condition.cond, Some(scope))?;
         let mut then_scope = scope.specialized();
         let mut else_scope = scope.specialized();
-        let then_body = self.generate_specialized_block(&condition.then_branch, &mut then_scope, returns_value)?;
+        let then_body = self.generate_specialized_block(&condition.then_branch, &mut then_scope, result)?;
         let (otherwise, kind) = match &condition.else_branch {
-            None if returns_value => {
+            None if result.is_some() => {
                 return Err(syn::Error::new_spanned(condition, "kernel `if` expressions require an `else` branch"));
             }
             None => (TokenStream::new(), then_body.kind),
             Some((_, branch)) => {
                 let body = match branch.as_ref() {
                     syn::Expr::Block(block) => {
-                        self.generate_specialized_block(&block.block, &mut else_scope, returns_value)?
+                        self.generate_specialized_block(&block.block, &mut else_scope, result)?
                     }
-                    syn::Expr::If(nested) => {
-                        self.generate_specialized_condition(nested, &mut else_scope, returns_value)?
-                    }
+                    syn::Expr::If(nested) => self.generate_specialized_condition(nested, &mut else_scope, result)?,
                     _ => {
                         return Err(syn::Error::new_spanned(
                             branch,
@@ -82,17 +84,17 @@ impl KernelCodeGenerator {
         &self,
         block: &syn::Block,
         scope: &mut Scope,
-        returns_value: bool,
+        result: Option<BranchResult>,
     ) -> syn::Result<GeneratedValue> {
-        if !returns_value {
+        let Some(result) = result else {
             let tokens = self.generate_statements(&block.stmts, scope)?;
             return Ok(GeneratedValue { tokens, kind: ValueKind::Unknown });
-        }
+        };
         let Some((syn::Stmt::Expr(tail, None), statements)) = block.stmts.split_last() else {
             return Err(syn::Error::new_spanned(block, "kernel `if` expression branches must end with a value"));
         };
         let statements = self.generate_statements(statements, scope)?;
-        let result = self.generate_static_output(tail, scope)?;
+        let result = result(self, tail, scope)?;
         Ok(GeneratedValue { tokens: quote!(#statements #result), kind: result.kind })
     }
 

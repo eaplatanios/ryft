@@ -132,4 +132,11 @@ fn escaped_reference(
     output.store(value);
 }
 
+#[kernel(crate = "ryft_kernels")]
+fn tuple_local(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    #[specialize]
+    let (x, y) = if true { (1, 2) } else { (2, 1) };
+    output.store(x);
+}
+
 fn main() {}

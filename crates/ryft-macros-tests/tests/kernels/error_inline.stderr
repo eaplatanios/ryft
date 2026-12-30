@@ -110,22 +110,22 @@ error: inline kernel results declared as `Array` must be arrays
    |     ^^^^^^^^^^^^^^^^
 
 error: duplicate kernel inline helper path
-  --> tests/kernels/error_inline.rs:87:50
+  --> tests/kernels/error_inline.rs:87:42
    |
-87 | #[kernel(inline, inline_helpers(scale, extension(r#scale)))]
-   |                                                  ^^^^^^^
+87 | #[kernel(inline, inline(scale, extension(r#scale)))]
+   |                                          ^^^^^^^
 
-error: duplicate ryft attribute `inline_helpers`
-  --> tests/kernels/error_inline.rs:92:41
+error: duplicate ryft attribute `inline(...)`
+  --> tests/kernels/error_inline.rs:92:33
    |
-92 | #[kernel(inline, inline_helpers(scale), inline_helpers(shift))]
-   |                                         ^^^^^^^^^^^^^^
+92 | #[kernel(inline, inline(scale), inline(shift))]
+   |                                 ^^^^^^
 
 error: kernel inline helper paths cannot use reserved `__kernel_` names
-  --> tests/kernels/error_inline.rs:97:39
+  --> tests/kernels/error_inline.rs:97:31
    |
-97 | #[kernel(inline, inline_helpers(math::__kernel_scale))]
-   |                                       ^^^^^^^^^^^^^^
+97 | #[kernel(inline, inline(math::__kernel_scale))]
+   |                               ^^^^^^^^^^^^^^
 
 error: inline kernel results declared as `Array` must be arrays
    --> tests/kernels/error_inline.rs:119:5

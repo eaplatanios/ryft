@@ -255,6 +255,8 @@ Integers are `I32`, `I64` and `U32`. `Abs` is defined only for signed element ty
 | Integers | `SaturatingSub`, `Shift`, `CountLeadingZeros` |
 | Integers and Boolean | `Not`, `And`, `Or`, `Xor` |
 
+- `value.stop_gradient()` treats the tile as a constant during differentiation. Triton reuses the tile without emitting
+  an instruction.
 - Division, `Exp`, `Rsqrt` and the functions derived from exponentials and logarithms use the target's default `F32`
   accuracy, so their last bits can differ from the host interpreter. Division does not guarantee correctly rounded
   results. `Sqrt` is correctly rounded and also accepts the highest accuracy. The compiler rejects every error
@@ -279,10 +281,13 @@ Integers are `I32`, `I64` and `U32`. `Abs` is defined only for signed element ty
   lowest index of a maximum, treating positive and negative zero as equal. Padding never wins.
 - `F16` tiles support masked loads and stores, comparisons, conversions to and from `F32`, sums and maxima. Reductions
   widen to `F32` and narrow once after reducing all requested axes. To keep an `F32` sum, cast the tile to `F32` first.
-- Rank-2 matrix products with matching `F16`, `BF16` or `F32` inputs accumulate in `F32`. `F32` products use IEEE
-  precision. For `F16` and `BF16`, the physical extent of the contracting dimension and the output width must each be at
-  least 16. The [paged decoder][decoder] multiplies four query rows at a time. The compiler repeats those rows to make a
-  16-row tile, computes the product and selects the four result rows. The extra rows contribute nothing to those sums.
+- Converting a Boolean tile to `F32` gives 1 for `true` and 0 for `false`.
+- Rank-2 matrix products with matching `F16`, `BF16` or `F32` inputs accumulate in `F32`. Each input can contract either
+  axis, as in the products that differentiating a matrix multiplication creates. The compiler transposes inputs where
+  needed. `F32` products use IEEE precision. For `F16` and `BF16`, the physical extent of the contracting dimension and
+  the output width must each be at least 16. The [paged decoder][decoder] multiplies four query rows at a time. The
+  compiler repeats those rows to make a 16-row tile, computes the product and selects the four result rows. The extra
+  rows contribute nothing to those sums.
 
 ### Windows and Copies
 

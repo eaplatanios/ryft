@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Exposed `Region::instruction_by_output` for looking up the producers of values in nested regions.
 - Added `Triangle` for keeping the lower or upper triangle of each matrix, with an optional diagonal offset.
 - Added `TriangularSolve` and `TriangularSolveOperation` for solving batches of `f32` and `f64` triangular systems,
   with derivative and batching rules.
@@ -60,6 +61,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `BlockGlobalScale` and prepare both orientations together. A quantizer that supports `bf16` inputs can widen their
   values during packing. It can also specialize each contraction, whose result must preserve the placement inferred by
   `BlockQuantizedValue::scaled_dot_output_type`. A declined contraction uses the portable implementation directly.
+- `UpdateSlice` now accepts a dynamic update dimension when it matches the input dimension and starts at zero.
+  For example, an update of shape `[n, 2]` can replace two columns across all `n` rows.
+- `DynamicSlice` and `DynamicUpdateSlice` now accept windows that span whole dynamic axes. Starts along those
+  axes always clamp to zero. The single-axis helpers also preserve dynamic dimensions on the other axes.
+- Added `DotOperation::with_cotangent_type` to opt into rounding the output cotangent to `BF16` before both adjoint
+  products of a `BF16` contraction with `F32` accumulation and default precision.
+- Added reverse mode differentiation through traced `r#while` loops without an iteration bound when their changing
+  tangents accumulate sums and their predicate is scalar.
 
 ### Changed
 
@@ -79,6 +88,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - With linear `f8e4m3fn` block scales, the portable `f32` recipe now uses `f64` division to preserve rounding
   at the global and block scales. Combining both divisors could change the packed elements at a midpoint.
 - `ScaledDotOperation` now accounts for the placement of block scales even when only a scale carries a mesh.
+- `DynamicSliceOperation::new` now accepts sizes that convert into `Dimension`, and `DynamicSliceOperation::sizes`
+  returns `&[Dimension]`. For a scalar slice, use `DynamicSliceOperation::new(Vec::<usize>::new())`.
+- `DynamicSliceOperation` no longer implements Serde's `Serialize` and `Deserialize` directly. Array programs store
+  each size as a `SerializedDimension` in `SerializedDynamicSliceOperation`. Mixed array IR programs supply sizes as
+  operands, so `SerializedArrayIrDynamicSliceOperation` stores only strides, bounds and the runtime assertion flag.
+  Regenerate programs serialized with either previous dynamic slice format.
+- Added `cotangent_type` between `accumulation_type` and `output_sharding` in `Dot::dot_with_configuration`.
+  Pass `None` to keep the original output cotangent type or `Some(DataType::BF16)` to round it in reverse mode.
+
+### Fixed
+
+- Cumulative products, maxima, minima, and logarithmic sums of exponentials now have derivatives in programs over
+  `ArrayIrType`, which include all programs of `ryft-xla` and the bodies of kernels. Differentiating them returned an
+  error before.
+- Programs over `ArrayIrType` can now differentiate slices that keep dynamically sized axes whole, including slices that
+  take a fixed or strided window along another dynamically sized axis.
 
 ## [0.0.4] - 2026-12-21
 

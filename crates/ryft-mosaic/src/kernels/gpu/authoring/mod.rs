@@ -1,7 +1,7 @@
 //! Explicit kernels, matrix views and array helpers that stage Mosaic operations.
 //!
 //! [`ExplicitKernel`] assigns instructions to warps while it traces a kernel. [`MatrixRef`] selects and transforms the
-//! matrices of explicit products.
+//! matrices of explicit products. Use [`trace_event`] to record when a program reaches a point in the kernel.
 //!
 //! Each product helper uses the caller's [`StagingContext`] to stage a [`GpuOperation`]. A kernel can stage a product
 //! in its entry region or a nested trace. The compiler checks the target and region when it admits the kernel. It can
@@ -27,6 +27,40 @@ mod matrices;
 
 pub use explicit::ExplicitKernel;
 pub use matrices::MatrixRef;
+
+/// Records `id` and the device time at the current point in a single-block program.
+///
+/// Pass a read-write parameter that maps each program to a disjoint, in-bounds `U64` vector. Its first word counts
+/// events and each remaining pair holds one identifier and timestamp. For example, a five-word window records two
+/// events. Initialize the count to zero before the first launch.
+///
+/// ```text
+///   count | id₀ | time₀ | id₁ | time₁
+/// ```
+///
+/// The count stops at one past capacity to signal overflow. A full window keeps its earliest events. A one-word
+/// window therefore reports overflow on the first event. Only the count and the appended pairs change.
+///
+/// All threads in the block synchronize around the update. One thread samples the GPU global timer in nanoseconds.
+/// To measure completion of asynchronous work, wait for it before recording the event. Host interpretation records
+/// the same identifiers with zero timestamps. Omit the calls and their buffer when timing an uninstrumented kernel.
+///
+/// The compiler neither moves the read of a matrix past an event nor overlaps the product loops of a kernel that
+/// records one, so such a kernel can need more shared memory and run slower than without events.
+///
+/// # Errors
+///
+/// Returns a [`ProgramError`] if `buffer` is not a reference to a static `U64` vector of odd length or staging fails.
+/// The compiler checks the mapping and requires an ordinary single-block schedule without peer transfers or
+/// pipelined loops.
+pub fn trace_event<C>(buffer: &Tracer<C>, id: u32) -> Result<(), ProgramError>
+where
+    C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
+{
+    let operation = KernelOperation::Extension(GpuOperation::Trace { id });
+    buffer.context().bind(operation, vec![], std::slice::from_ref(buffer))?;
+    Ok(())
+}
 
 /// Stages a dense [`GpuOperation::Nvfp4`] product with a tensor scale and an `F32` addend. Pack the `E2M1` inputs into
 /// `U8` arrays of shape `[M, K / 2]` and `[N, K / 2]`. Store the `F8E4M3FN` scales in arrays of shape `[M, K / 16]` and
@@ -99,8 +133,11 @@ where
 /// enclosing trace. Use [`with_tmem_accumulator`] to sum several products in the same allocation.
 ///
 /// Use this helper in the kernel entry region or in a bounded loop body. Each iteration gets its own accumulator.
-/// Native lowering requires compute capability 10.0, 10.1 or 11.0 and one block of 128 threads per 64 or 128 rows in
-/// each cluster. A single block can also use 192 threads to dedicate separate warps to matrix instructions and copies.
+/// Native lowering requires compute capability 10.0, 10.1, 10.3, 10.7 or 11.0. Only 10.0, 10.1 and 11.0 support
+/// `I8` products. Each cluster needs one block of 128 threads per 64 or 128 rows, or 256 threads per block when a
+/// second warpgroup stores the preceding result. A single block can also use 192 threads to dedicate separate warps to
+/// matrix instructions and copies. Two blocks with 192 threads each reject this helper, because they only admit sums
+/// of several products that a loop adds to one accumulator.
 ///
 /// # Errors
 ///
@@ -299,7 +336,7 @@ where
     /// if the callback catches the error.
     pub fn wait(&mut self) -> Result<(), ProgramError> {
         let Some(token) = self.pending.as_ref().map_err(Clone::clone)? else { return Ok(()) };
-        let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Wait));
+        let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Wait.into()));
         self.pending = token.context().bind(operation, vec![], std::slice::from_ref(token)).map(|_| None);
         self.pending.as_ref().map(|_| ()).map_err(Clone::clone)
     }
@@ -317,7 +354,7 @@ where
 {
     /// Allocates one uninitialized destination.
     fn allocate(context: &C, rows: u16, columns: u16, data_type: DataType) -> Result<Self, ProgramError> {
-        let operation = GpuOperation::Tmem(TmemOperation::Allocate { rows, columns, data_type });
+        let operation = GpuOperation::Tmem(TmemOperation::Allocate { rows, columns, data_type }.into());
         let root = context.bind(KernelOperation::Extension(operation), vec![], &[])?.remove(0);
         Ok(Self { root })
     }
@@ -325,23 +362,24 @@ where
     /// Reserves the allocation and commits the product. Its token remains private until the next wait.
     fn issue(&self, left: &Tracer<C>, right: &Tracer<C>, accumulate: bool) -> Result<Tracer<C>, ProgramError> {
         let inputs = [left.clone(), right.clone(), self.root.clone()];
-        let operation = GpuOperation::Tmem(TmemOperation::Mma { accumulate, left_in_tmem: false });
+        let operation =
+            GpuOperation::Tmem(TmemOperation::Mma { accumulate: accumulate.into(), left_in_tmem: false }.into());
         let token = self.root.context().bind(KernelOperation::Extension(operation), vec![], &inputs)?.remove(0);
-        let commit = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Commit));
+        let commit = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Commit.into()));
         self.root.context().bind(commit, vec![], std::slice::from_ref(&token))?;
         Ok(token)
     }
 
     /// Loads an immutable result independent of the allocation's subsequent release.
     fn load(&self) -> Result<ProjectedValue<ArrayType, Tracer<C>>, ProgramError> {
-        let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Load));
+        let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Load.into()));
         let value = self.root.context().bind(operation, vec![], std::slice::from_ref(&self.root))?.remove(0);
         Ok(ValueProjection::<ArrayType>::into_projected(value)?)
     }
 
     /// Consumes the handle explicitly so a failed release propagates to the trace.
     fn release(self) -> Result<(), ProgramError> {
-        let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Release));
+        let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Release.into()));
         self.root.context().bind(operation, vec![], std::slice::from_ref(&self.root))?;
         Ok(())
     }
@@ -368,16 +406,16 @@ mod tests {
 
     use ryft_core::{
         Add, And, Array, ArrayIrValue, Broadcast, Compare, Context, ConvertElementType, DataType, DimensionToScalar,
-        Div, Exp, Log, Maximum, Minimum, Mul, Reduce, ReferenceRead, ReferenceWrite, Reshape, Select, Sub,
-        TracingContext, Transpose, bf16, f16,
+        Div, Exp, InstructionId, Log, Maximum, Minimum, Mul, Reduce, ReferenceRead, ReferenceRoot, ReferenceWrite,
+        Reshape, Select, Sub, TracingContext, Transpose, bf16, f16,
     };
     use ryft_kernels::KernelParameterAccess::{ReadOnly, WriteOnly};
     use ryft_kernels::MappingExpression::{Constant, GridCoordinate};
     use ryft_kernels::authoring::references::KernelReference;
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelDefinition,
-        KernelError, KernelParameter, KernelParameterAccess, KernelReferenceTarget, KernelSchedule, MappingExpression,
-        ParameterWindow,
+        KernelError, KernelInitializationError, KernelParameter, KernelParameterAccess, KernelReferenceTarget,
+        KernelSchedule, KernelValidationError, MappingExpression, ParameterWindow,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::nvvm::WgmmaType;
@@ -385,7 +423,7 @@ mod tests {
 
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
     use crate::kernels::gpu::tests::{dense_definition, operations};
-    use crate::kernels::gpu::{Compiler, Options, Target};
+    use crate::kernels::gpu::{Compiler, Launch, Options, Target};
 
     use super::*;
 
@@ -479,8 +517,8 @@ mod tests {
     //   - `test_ragged_dot` ports `ragged_dot_mgpu.py` for both layouts of the right matrix.
     //   - `test_transposed_ragged_dot` ports `transposed_ragged_dot_mgpu.py`.
     //
-    // Every kernel contracts 64 elements per step and carries an `F32` sum from one step to the next. In all but the
-    // last port, the tiles of the next step arrive in one slot while the warpgroup multiplies those in the other.
+    // Every kernel contracts 64 elements per step and carries an `F32` sum from one step to the next. The tiles of the
+    // next step arrive in one slot while the warpgroup multiplies those in the other.
     //
     // ```text
     // left tile  ─▶ slot 0 or 1 ─┐
@@ -566,14 +604,9 @@ mod tests {
         KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap()
     }
 
-    /// Returns an SM90 target with one warpgroup per block.
+    /// Returns an SM90 target with enough shared memory for the warpgroup products.
     fn hopper_target() -> Target {
-        Target::new(9, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap()
+        Target::new(9, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap()
     }
 
     /// Stages a warpgroup product of two matrices with 16-bit elements, optionally added to an `F32` accumulator.
@@ -596,12 +629,13 @@ mod tests {
 
     /// Interprets each case and checks its output. Then checks the element types and the wait bound of the only
     /// warpgroup product in the generated module. Returns the numbers of product instructions, product commits, product
-    /// waits, asynchronous copies, signed conversions and floating-point additions.
+    /// waits, asynchronous copies, signed conversions, floating-point additions, tensor map copies for one block and
+    /// tensor map copies for two blocks.
     fn check_hopper_kernel(
         (definition, schedule): &(KernelDefinition<GpuOperation>, Schedule),
         data_type: WgmmaType,
         cases: Vec<(Vec<Array>, Array)>,
-    ) -> [usize; 6] {
+    ) -> [usize; 8] {
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
         let mut region = work.entry();
@@ -634,7 +668,7 @@ mod tests {
         assert!(module.verify().unwrap());
 
         let data_type = context.nvvm_wgmma_type_attribute(data_type).unwrap();
-        let mut counts = [0; 6];
+        let mut counts = [0; 8];
         for operation in operations(&module) {
             let position = match operation.name().as_str().unwrap() {
                 "nvvm.wgmma.mma_async" => {
@@ -652,6 +686,10 @@ mod tests {
                 "nvgpu.device_async_copy" => 3,
                 "arith.sitofp" => 4,
                 "arith.addf" => 5,
+                "nvvm.cp.async.bulk.tensor.shared.cluster.global" => {
+                    // Only a copy for both blocks has a seventh operand, which is the mask of its destinations.
+                    6 + usize::from(operation.operand_count() == 7)
+                }
                 _ => continue,
             };
             counts[position] += 1;
@@ -662,15 +700,20 @@ mod tests {
 
     /// Multiplies two matrices and adds the optional addend, whose type is then also the type of the output. Pallas
     /// gives each block one warpgroup for the copies and two for the products. Here, a single warpgroup does both,
-    /// since a product requires a block of exactly 128 threads.
+    /// since a product requires a block of exactly 128 threads. As in Pallas, two blocks can compute neighboring output
+    /// tiles and share the copies of the input that both of them read. The `launch` requests this with one block per
+    /// program. The grid axes for the rows and the columns of the output then select the shared input. It is the left
+    /// one if the columns vary along the last axis and the right one if the rows do.
     fn matmul(
         left_type: DataType,
         right_type: DataType,
         addend_type: Option<DataType>,
+        launch: Launch,
+        [row_axis, column_axis]: [usize; 2],
     ) -> (KernelDefinition<GpuOperation>, Schedule) {
         let output_type = addend_type.unwrap_or(right_type);
         let output = |access| {
-            let indices = [GridCoordinate(0), GridCoordinate(1)];
+            let indices = [GridCoordinate(row_axis), GridCoordinate(column_axis)];
             block_parameter(output_type, [ROWS, COLUMNS], access, [SIZE, WIDTH], indices)
         };
         let mut parameters = vec![
@@ -679,14 +722,14 @@ mod tests {
                 [ROWS, CONTRACTED],
                 ReadOnly,
                 [SIZE, CONTRACTED],
-                [GridCoordinate(0), Constant(0)],
+                [GridCoordinate(row_axis), Constant(0)],
             ),
             block_parameter(
                 right_type,
                 [CONTRACTED, COLUMNS],
                 ReadOnly,
                 [CONTRACTED, WIDTH],
-                [Constant(0), GridCoordinate(1)],
+                [Constant(0), GridCoordinate(column_axis)],
             ),
             output(WriteOnly),
         ];
@@ -694,7 +737,7 @@ mod tests {
             parameters.push(output(ReadOnly));
         }
 
-        ExplicitKernel::trace(output_tile_call([2, 2], parameters), &hopper_target(), |_, references, _| {
+        ExplicitKernel::trace(output_tile_call([2, 2], parameters), launch, |_, references, _| {
             let context = references[0].context();
             let mut state = vec![context.scalar::<i64>(0)?, context.zeros::<f32>([SIZE, WIDTH])?];
             state.extend_from_slice(&references[..2]);
@@ -752,6 +795,14 @@ mod tests {
         .unwrap()
     }
 
+    /// Returns the launches and grid axes for [`matmul`] and the numbers of input copies with copy groups, with tensor
+    /// maps for one block and with tensor maps for two blocks.
+    fn hopper_launches() -> [(Launch, [usize; 2], [usize; 3]); 3] {
+        let block = Launch::new(128).unwrap();
+        let cluster = block.with_blocks_per_cluster(2).unwrap().with_blocks_per_program(1).unwrap();
+        [(block, [0, 1], [4, 0, 0]), (cluster, [0, 1], [0, 2, 2]), (cluster, [1, 0], [0, 2, 2])]
+    }
+
     /// Multiplies the rows of each group with the matrix of that group. The transposed right matrix stores its columns
     /// before the contracted elements. Pallas distributes the pairs of a group and a row tile over the blocks. Here,
     /// one program owns each output tile and visits its groups in order, since concurrent programs must write disjoint
@@ -773,7 +824,8 @@ mod tests {
             block_parameter(DataType::BF16, [ROWS, COLUMNS], WriteOnly, [SIZE, WIDTH], output_indices),
         ];
 
-        ExplicitKernel::trace(output_tile_call([2, 2], parameters), &hopper_target(), |_, references, coordinates| {
+        let launch = Launch::new(128).unwrap();
+        ExplicitKernel::trace(output_tile_call([2, 2], parameters), launch, |_, references, coordinates| {
             let context = references[0].context();
             let size = context.scalar::<u32>(SIZE)?;
             let first_row = coordinates[0].to_scalar()?.convert_element_type(DataType::U32)?.mul(&size)?;
@@ -1059,7 +1111,10 @@ mod tests {
                 })
                 .unwrap();
         }
-        let options = Options::default().with_loop_schedule(choice).with_approximate_exp(true);
+        let options = Options::default()
+            .with_launch(Launch::new(128).unwrap())
+            .with_loop_schedule(choice)
+            .with_approximate_exp(true);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
 
         let context = MlirContext::new();
@@ -1111,6 +1166,35 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap();
         Compiler.compile(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+    }
+
+    #[test]
+    fn test_trace_event() {
+        // Each event reads the count before it updates the buffer, so the buffer must be writable and initialized.
+        let trace = |access| {
+            let buffer = ArrayType::new_static(DataType::U64, [5]);
+            let parameter = KernelParameter::whole_array(buffer, access).unwrap();
+            let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+            KernelDefinition::trace(call, |(references, _)| trace_event(&references[0], 3))
+        };
+        assert!(matches!(
+            trace(ReadOnly),
+            Err(KernelError::Validation(KernelValidationError::DisallowedAccess {
+                input_index: 0,
+                operation: "mosaic_gpu.trace",
+                ..
+            }))
+        ));
+
+        let definition = trace(WriteOnly).unwrap();
+        let region = definition.body().entry_region_ref().id();
+        assert_eq!(
+            definition.verify().unwrap_err(),
+            KernelInitializationError::UninitializedRead {
+                instruction: InstructionId::new(region, 0),
+                root: ReferenceRoot::RegionInput { region, input_index: 0 },
+            },
+        );
     }
 
     #[test]
@@ -1347,8 +1431,8 @@ mod tests {
             references[2].write(&tmem_matmul(&left, &right)?.into_value())
         })
         .unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         Compiler
             .compile(&definition.verify().unwrap(), &target, &options, &KernelSchedule::default())
             .unwrap();
@@ -1623,12 +1707,13 @@ mod tests {
     fn test_hopper_matmul() {
         // Adding -256 to the first element gives 0 if the kernel first rounds its product of 257 to `BF16`, and 1 for
         // the `F32` output. Each addend tile has one copy, while each streamed input has one before and one inside the
-        // loop.
-        for (data_type, addend_type, product_type, counts) in [
-            (DataType::F16, None, WgmmaType::F16, [4, 1, 1, 4, 0, 0]),
-            (DataType::BF16, None, WgmmaType::Bf16, [4, 1, 1, 4, 0, 0]),
-            (DataType::BF16, Some(DataType::BF16), WgmmaType::Bf16, [4, 1, 1, 6, 0, 2]),
-            (DataType::BF16, Some(DataType::F32), WgmmaType::Bf16, [4, 1, 1, 6, 0, 2]),
+        // loop. Two blocks with separate programs share the copies of one input. The loop that adds the tile covers
+        // four elements per iteration.
+        for (data_type, addend_type, product_type, addends) in [
+            (DataType::F16, None, WgmmaType::F16, 0),
+            (DataType::BF16, None, WgmmaType::Bf16, 0),
+            (DataType::BF16, Some(DataType::BF16), WgmmaType::Bf16, 2),
+            (DataType::BF16, Some(DataType::F32), WgmmaType::Bf16, 2),
         ] {
             let mut inputs = vec![
                 matrix_from_fn(ROWS, CONTRACTED, data_type, left_element),
@@ -1644,14 +1729,19 @@ mod tests {
                 }
             });
 
-            let kernel = matmul(data_type, data_type, addend_type);
-            assert_eq!(check_hopper_kernel(&kernel, product_type, vec![(inputs, expected)]), counts);
+            for (launch, axes, [copies, private, shared]) in hopper_launches() {
+                let kernel = matmul(data_type, data_type, addend_type, launch, axes);
+                assert_eq!(
+                    check_hopper_kernel(&kernel, product_type, vec![(inputs.clone(), expected.clone())]),
+                    [4, 1, 1, copies + addends, 0, 4 * addends, private, shared],
+                );
+            }
         }
     }
 
     #[test]
     fn test_hopper_mixed_matmul() {
-        // Every contracted tile contains all signed 8-bit values.
+        // Every contracted tile contains all signed 8-bit values. The loop that converts them covers 16 per iteration.
         let left_element = |row: usize, index: usize| ((row * CONTRACTED + index) % 256) as f32 - 128.0;
         for (data_type, product_type) in [(DataType::F16, WgmmaType::F16), (DataType::BF16, WgmmaType::Bf16)] {
             let inputs = vec![
@@ -1662,8 +1752,13 @@ mod tests {
                 (0..CONTRACTED).map(|index| left_element(row, index) * right_element(0, index, column)).sum()
             });
 
-            let kernel = matmul(DataType::I8, data_type, None);
-            assert_eq!(check_hopper_kernel(&kernel, product_type, vec![(inputs, expected)]), [4, 1, 1, 4, 1, 0]);
+            for (launch, axes, [copies, private, shared]) in hopper_launches() {
+                let kernel = matmul(DataType::I8, data_type, None, launch, axes);
+                assert_eq!(
+                    check_hopper_kernel(&kernel, product_type, vec![(inputs.clone(), expected.clone())]),
+                    [4, 1, 1, copies, 16, 0, private, shared],
+                );
+            }
         }
     }
 
@@ -1695,7 +1790,7 @@ mod tests {
 
             assert_eq!(
                 check_hopper_kernel(&ragged_dot(right_transposed), WgmmaType::Bf16, cases.into()),
-                [4, 1, 1, 4, 0, 0]
+                [4, 1, 1, 4, 0, 0, 0, 0]
             );
         }
     }
@@ -1726,7 +1821,7 @@ mod tests {
         ];
         let trace = ExplicitKernel::trace(
             output_tile_call([GROUPS, 2], parameters),
-            &hopper_target(),
+            Launch::new(128).unwrap(),
             |_, references, coordinates| {
                 let context = references[0].context();
                 let zero = context.scalar::<u32>(0)?;
@@ -1737,34 +1832,35 @@ mod tests {
                 let length = context.tile_load(&references[2], [1], &[group], None::<u32>)?.reshape([])?;
                 let end = start.add(&length)?;
 
-                let first_tile = start.div(&size)?;
-                let last_tile = end.add(&context.scalar::<u32>(SIZE - 1)?)?.div(&size)?;
-                let steps = length.greater_than(&zero)?.select(&last_tile.sub(&first_tile)?, &zero)?;
-                let mut state = vec![zero, steps, first_tile, start, end, context.zeros::<f32>([SIZE, WIDTH])?];
+                // The compiler cannot see that the lengths add up to the number of rows. The minimum proves that a copy
+                // for a later step stays inside both matrices. An empty group has no tiles.
+                let end_tile = end.add(&context.scalar::<u32>(SIZE - 1)?)?.div(&size)?;
+                let end_tile = length.greater_than(&zero)?.select(&end_tile, &zero)?;
+                let end_tile = end_tile.minimum(&context.scalar::<u32>(STEPS)?)?;
+                let mut state = vec![start.div(&size)?, end_tile, start, end, context.zeros::<f32>([SIZE, WIDTH])?];
                 state.extend_from_slice(&references[..2]);
                 let state = context.while_loop(
                     STEPS,
-                    None,
+                    Some(2),
                     state,
                     |_, state| state[0].less_than(&state[1]),
                     |context, state| {
-                        let [step, steps, first_tile, start, end, sum, left, right]: [_; 8] = state.try_into().unwrap();
-                        let zero = context.scalar::<u32>(0)?;
-                        let indices = [first_tile.add(&step)?, zero];
+                        let [tile, end_tile, start, end, sum, left, right]: [_; 7] = state.try_into().unwrap();
+                        let indices = [tile.clone(), context.scalar::<u32>(0)?];
                         let left_tile = context.tile_load(&left, [SIZE, SIZE], &indices, None::<bf16>)?;
                         let right_tile = context.tile_load(&right, [SIZE, WIDTH], &indices, None::<bf16>)?;
 
-                        let offset = indices[0].mul(&context.scalar::<u32>(SIZE)?)?;
+                        let offset = tile.mul(&context.scalar::<u32>(SIZE)?)?;
                         let positions = context.iota::<u32>([SIZE, 1], 0)?.add(&offset)?;
                         let owned = positions.greater_than_or_equal(&start)?.and(&positions.less_than(&end)?)?;
                         let left_tile = owned.select(&left_tile, &context.scalar::<bf16>(0)?)?.transpose([1, 0])?;
 
                         let sum = multiply(Some(&sum), &left_tile, &right_tile)?;
-                        Ok(vec![step.add(&context.scalar::<u32>(1)?)?, steps, first_tile, start, end, sum, left, right])
+                        Ok(vec![tile.add(&context.scalar::<u32>(1)?)?, end_tile, start, end, sum, left, right])
                     },
                 )?;
 
-                references[3].write(&state[5].convert_element_type(DataType::BF16)?.reshape([1, SIZE, WIDTH])?)
+                references[3].write(&state[4].convert_element_type(DataType::BF16)?.reshape([1, SIZE, WIDTH])?)
             },
         );
 
@@ -1785,8 +1881,9 @@ mod tests {
             (inputs, expected.reshape([GROUPS, SIZE, COLUMNS]).unwrap())
         });
 
-        // The starting tile is a runtime value, so the loop cannot copy a tile before the step that uses it.
-        assert_eq!(check_hopper_kernel(&trace.unwrap(), WgmmaType::Bf16, cases.into()), [4, 1, 1, 0, 0, 0]);
+        // The loop starts at the first tile of the group. As in the other ports, each matrix has one copy before and
+        // one inside the loop.
+        assert_eq!(check_hopper_kernel(&trace.unwrap(), WgmmaType::Bf16, cases.into()), [4, 1, 1, 4, 0, 0, 0, 0]);
     }
 
     #[test]

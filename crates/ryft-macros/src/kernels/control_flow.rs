@@ -4,7 +4,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::spanned::Spanned;
 
-use super::{Binding, GeneratedValue, KernelCodeGenerator, PipelineArguments, Scope, ValueKind, unparen};
+use super::{Binding, BranchResult, GeneratedValue, KernelCodeGenerator, PipelineArguments, Scope, ValueKind, unparen};
 
 impl KernelCodeGenerator {
     /// Validates a staged or unrolled range and generates its checked static bounds.
@@ -450,6 +450,7 @@ impl KernelCodeGenerator {
         &self,
         condition: &syn::ExprIf,
         scope: &Scope,
+        result: BranchResult,
     ) -> syn::Result<GeneratedValue> {
         let core = &self.core;
         let Some((_, else_branch)) = &condition.else_branch else {
@@ -463,11 +464,11 @@ impl KernelCodeGenerator {
             binding.mutable = false;
         }
 
-        let then_body = self.generate_value_block(&condition.then_branch, &branch_base)?;
+        let then_body = self.generate_value_block(&condition.then_branch, &branch_base, result)?;
         let else_body = match else_branch.as_ref() {
-            syn::Expr::Block(block) => self.generate_value_block(&block.block, &branch_base)?,
+            syn::Expr::Block(block) => self.generate_value_block(&block.block, &branch_base, result)?,
             syn::Expr::If(nested) => {
-                let nested = self.generate_value_condition(nested, &branch_base)?;
+                let nested = self.generate_value_condition(nested, &branch_base, result)?;
                 let tokens = quote! {
                     let __kernel_result = #nested;
                     ::core::result::Result::Ok(::std::vec![__kernel_result])
@@ -508,13 +509,18 @@ impl KernelCodeGenerator {
 
     /// Generates the lowering of one branch block of a value-producing `if` expression, which may declare local
     /// bindings and must end with a trailing value expression.
-    fn generate_value_block(&self, block: &syn::Block, scope: &Scope) -> syn::Result<GeneratedValue> {
+    fn generate_value_block(
+        &self,
+        block: &syn::Block,
+        scope: &Scope,
+        result: BranchResult,
+    ) -> syn::Result<GeneratedValue> {
         let Some((syn::Stmt::Expr(tail, None), statements)) = block.stmts.split_last() else {
             return Err(syn::Error::new_spanned(block, "kernel `if` expression branches must end with a value"));
         };
         let mut branch_scope = scope.clone();
         let statements = self.generate_statements(statements, &mut branch_scope)?;
-        let result = self.generate_value(tail, &branch_scope)?;
+        let result = result(self, tail, &branch_scope)?;
         let tokens = quote! {
             #statements
             let __kernel_result = #result;
@@ -896,8 +902,7 @@ mod tests {
                     output.store(row);
                 }
             }),
-            "unrolled kernel indices are only staged in dimension arithmetic and tile indices, so use \
-             `scalar::<T>(index)` in array arithmetic",
+            "use `scalar::<T>(index)` to materialize an unrolled kernel index as an array",
         );
         assert_eq!(
             error(parse_quote! {

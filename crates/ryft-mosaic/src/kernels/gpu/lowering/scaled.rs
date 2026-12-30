@@ -10,7 +10,7 @@
 //! `placement.rs`. During emission, the product pipeline calls [`Lowering::pack_scaled_inputs`] before the loop,
 //! [`Lowering::issue_scaled_products`] for each step of the matrix warp and [`Lowering::encode_product_row`] for each
 //! row of a block-scaled update. The two-block schedule in `dual/scaled.rs` plans its own storage, but it shares
-//! [`Input`], [`Tile`], [`Lowering::copy_collective_scales`] and [`Lowering::issue_scaled_collective_product`].
+//! [`Input`], [`Tile`], [`Lowering::copy_split_product_scales`] and [`Lowering::issue_scaled_split_product`].
 //!
 //! # Shared Memory
 //!
@@ -84,7 +84,7 @@ use crate::kernels::gpu::lowering::tmem::{
     ProductInput, ProductScales, SCALE_DESCRIPTOR, ScaleCopy, matrix_descriptor, scale_width,
 };
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, MatrixPlan, append};
-use crate::kernels::gpu::scheduling::pipelines::barrier_bytes;
+use crate::kernels::gpu::scheduling::single_block::barrier_bytes;
 use crate::kernels::gpu::synchronization::ProductBarrier;
 
 /// A complete, contiguous parameter window that the kernel reads before the loop and passes to it as a loop input. One
@@ -637,7 +637,8 @@ impl<'c, 't> Lowering<'c, 't> {
                     (!project).into(),
                     Some(ProductScales::new(
                         scales,
-                        product.data_type == DataType::U8,
+                        if product.data_type == DataType::U8 { DataType::F8E4M3FN } else { DataType::F8E8M0FNU },
+                        ScaleCopy::Replicated,
                         [product.right.rows, product.left.blocks],
                     )),
                 )?;
@@ -657,14 +658,14 @@ impl<'c, 't> Lowering<'c, 't> {
     /// `source` is the byte address of the scale groups in shared memory, and `destination` is the address of their
     /// first tensor memory column. A warp pair consumes the scales of at most 128 output columns, so even a product
     /// with 256 output columns only needs the width of 128 rows. Both pairs use the same tensor memory addresses.
-    pub(super) fn copy_collective_scales(
+    pub(super) fn copy_split_product_scales(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         source: KernelValue<'c, 't>,
         destination: KernelValue<'c, 't>,
         tile: Tile,
     ) -> Result<(), Error> {
-        debug_assert!(self.cluster_rank.is_some());
+        debug_assert!(self.pair_rank.is_some());
         let source = self.product_address(block, source)?;
         let descriptor = self.tmem_descriptor_at(block, source, SCALE_DESCRIPTOR)?;
         let destination = self.tmem_address(block, destination, 0)?;
@@ -687,7 +688,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `packed`: Whether the matrices use `NVFP4`. Otherwise, they use `MXFP8`.
     ///   - `accumulate`: Whether the product adds to the output instead of overwriting it.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn issue_scaled_collective_product(
+    pub(super) fn issue_scaled_split_product(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         inputs: [KernelValue<'c, 't>; 2],
@@ -698,7 +699,7 @@ impl<'c, 't> Lowering<'c, 't> {
         packed: bool,
         accumulate: bool,
     ) -> Result<(), Error> {
-        debug_assert!(self.cluster_rank.is_some() && matches!(columns, 128 | 256));
+        debug_assert!(self.pair_rank.is_some() && matches!(columns, 128 | 256));
         let fields = matrix_descriptor(bytes, 32);
         let left = self.product_address(block, inputs[0])?;
         let right = self.product_address(block, inputs[1])?;
@@ -707,7 +708,8 @@ impl<'c, 't> Lowering<'c, 't> {
         let right = self.tmem_descriptor_at(block, right, fields)?;
         let destination = self.tmem_address(block, destination, 0)?;
         let scales = [self.tmem_address(block, scales[0], 0)?, self.tmem_address(block, scales[1], 0)?];
-        let scales = ProductScales::new(scales, packed, [columns, bytes / if packed { 8 } else { 32 }]);
+        let (scale_type, group) = if packed { (DataType::F8E4M3FN, 8) } else { (DataType::F8E8M0FNU, 32) };
+        let scales = ProductScales::new(scales, scale_type, ScaleCopy::Replicated, [columns, bytes / group]);
         let data_type = if packed { DataType::U8 } else { DataType::F8E4M3FN };
         self.tmem_issue(
             block,
@@ -765,8 +767,9 @@ mod tests {
     use crate::kernels::gpu::lowering::tests::{
         assert_serializes, integer_constant, loop_id, lowering, producer, scaled_projection_definition,
     };
+    use crate::kernels::gpu::scheduling::LoopSchedule;
     use crate::kernels::gpu::tests::operations;
-    use crate::kernels::gpu::{Compiler, GpuOperation, Mma, Options, Target};
+    use crate::kernels::gpu::{Compiler, GpuOperation, Launch, Mma, Options, Target};
 
     use super::*;
 
@@ -774,13 +777,8 @@ mod tests {
     fn test_scaled_products_new() {
         let definition = scaled_projection_definition::<0>();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
         assert!(plan.pairs_products());
@@ -811,8 +809,9 @@ mod tests {
         assert!(ScaledProducts::new(&kernel, id, pair, &copies, &plan.matrix).is_none());
 
         // If the second slot cannot fit, the ordinary plan must remain available.
-        let mut fallback = Plan::new(&kernel, &target, &options, &KernelSchedule::new()).unwrap();
-        fallback.plan_product_pipeline(&kernel, 2, plan.shared_memory.bytes - 1, &options).unwrap();
+        let ordinary = options.clone().with_loop_schedule(LoopSchedule::Ordinary);
+        let mut fallback = Plan::new(&kernel, &target, &ordinary, &schedule).unwrap();
+        fallback.plan_product_pipeline(&kernel, plan.shared_memory.bytes - 1, &options).unwrap();
         assert!(!fallback.pairs_products());
         assert_eq!(
             fallback.product_fallback.map(|(_, reason)| reason),
@@ -851,13 +850,8 @@ mod tests {
         let scales = ArrayType::new_static(DataType::F8E8M0FNU, [128, 8]);
         let definition = project::definition(&elements, &scales, &elements, &scales).unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
 
         // The update needs a swizzled tile, while the projection reads complete contiguous rows.
@@ -865,8 +859,8 @@ mod tests {
         assert!(matches!(
             result,
             Err(Error::Unsupported { operation: "dot", reason })
-                if reason == "ordinary `F8E4M3FN` products require a collective schedule or a block-scaled projection \
-                              (requires compatible block-scaled inputs, scales and matrix layouts)",
+                if reason == "ordinary `F8E4M3FN` products require a split-product schedule or a block-scaled \
+                              projection (requires compatible block-scaled inputs, scales and matrix layouts)",
         ));
     }
 
@@ -874,8 +868,8 @@ mod tests {
     fn test_lowering_encode_product_row() {
         let definition = scaled_projection_definition::<1>();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
 
         // Each lane encodes one row in pairs. The update must retain its row scale across encoding.
@@ -935,13 +929,8 @@ mod tests {
         )
         .unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
         assert!(plan.pairs_products());
@@ -967,16 +956,16 @@ mod tests {
     }
 
     #[test]
-    fn test_lowering_copy_collective_scales() {
+    fn test_lowering_copy_split_product_scales() {
         let context = Context::new();
         let mut block = context.block(&[(context.index_type().as_ref(), context.unknown_location())]);
         let thread = block.argument(0).unwrap().as_ref();
         let mut lowering = lowering(&context, thread, thread);
-        lowering.cluster_rank = Some(thread);
+        lowering.pair_rank = Some(thread);
         let base = lowering.integer(&mut block, 32, 0).unwrap();
         let mut cursor = 0;
         let tile = Tile::partition(&mut cursor, 128, 256, 8, false);
-        lowering.copy_collective_scales(&mut block, base, base, tile).unwrap();
+        lowering.copy_split_product_scales(&mut block, base, base, tile).unwrap();
 
         // Both halves use the same columns. Warps 0 and 1 read the first half and warps 2 and 3 the second.
         let shape = context.nvvm_tcgen05_cp_shape_attribute(nvvm::Tcgen05CpShape::Shape64x128b).unwrap();
@@ -995,7 +984,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lowering_issue_scaled_collective_product() {
+    fn test_lowering_issue_scaled_split_product() {
         let context = Context::new();
         for (packed, columns, descriptor, offsets) in
             [(false, 128, 0x28a0_0010, [4, 4]), (true, 256, 0x0840_0480, [20, 20])]
@@ -1003,10 +992,10 @@ mod tests {
             let mut block = context.block(&[(context.index_type().as_ref(), context.unknown_location())]);
             let thread = block.argument(0).unwrap().as_ref();
             let mut lowering = lowering(&context, thread, thread);
-            lowering.cluster_rank = Some(thread);
+            lowering.pair_rank = Some(thread);
             let base = lowering.integer(&mut block, 32, 0).unwrap();
             lowering
-                .issue_scaled_collective_product(&mut block, [base; 2], [base; 2], base, 256, columns, packed, false)
+                .issue_scaled_split_product(&mut block, [base; 2], [base; 2], base, 256, columns, packed, false)
                 .unwrap();
 
             // The sixth issue selects the second byte of the next MXFP8 group or the sixth full NVFP4 group.

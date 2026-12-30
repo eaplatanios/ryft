@@ -3,7 +3,7 @@
 
 use pretty_assertions::assert_eq;
 
-use ryft::kernels::{KernelCallContext, KernelDefinition, KernelInputBatch, KernelSchedule};
+use ryft::kernels::{KernelCallContext, KernelDefinition, KernelInputBatch};
 use ryft::xla::Session;
 use ryft::{
     ArrayIrType, ArrayType, BroadcastLike, CompilationTracer, Concatenate, Mul, ProgramError, Typed, ValueProjection,
@@ -18,7 +18,7 @@ use super::qualification::Sample;
 /// Keeps the whole-pool append and decode calls unchanged and replaces their seven host transfers with one.
 pub(super) fn batched(runner: &DeviceRunner, sample: &Sample) -> (Program, KernelInputBatch) {
     let (append, decode) = cache::definitions();
-    let binding = runner.binding_for(&[&append, &decode], KernelSchedule::default()).unwrap();
+    let binding = runner.page_binding(&[&append, &decode]).unwrap();
     let fields = sample.inputs()[2..9].iter().map(|input| input.r#type().into_owned()).collect();
     let batch = KernelInputBatch::new(fields).unwrap();
     let types = vec![
@@ -47,7 +47,7 @@ pub(super) fn paged(runner: &DeviceRunner, mask: usize, sample: &Sample) -> (Pro
     types.push(ArrayIrType::Array(sample.inputs()[9].r#type().into_owned()));
 
     let calls = definitions.iter().collect::<Vec<_>>();
-    let binding = runner.binding_for(&calls, KernelSchedule::default()).unwrap();
+    let binding = runner.page_binding(&calls).unwrap();
     let program = runner
         .compile_inputs("traffic_paged", types, binding, |inputs| stage_pages(mask, &definitions, &binder, inputs))
         .unwrap();

@@ -694,6 +694,7 @@ impl<A: Value<Type = ArrayType>> ArrayOperation<A> {
             Self::Gather(operation) => rule.apply_member(operation, context, driver, inputs)?,
             Self::Scatter(operation) => rule.apply_member(operation, context, driver, inputs)?,
             Self::Reduce(operation) => rule.apply_member(operation, context, driver, inputs)?,
+            Self::Cumulative(operation) => rule.apply_member(operation, context, driver, inputs)?,
             operation @ (Self::Add(_)
             | Self::Sub(_)
             | Self::Mul(_)

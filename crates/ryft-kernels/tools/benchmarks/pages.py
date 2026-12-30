@@ -123,9 +123,9 @@ def device_work(record, lower, upper, kernels, moves, steps):
         if actual != [(symbol, grid, 1, 1) for grid in grids]:
             raise ValueError(f"kernel choice mismatch at step {i}")
 
-        writes = [m for m in transfers if m["kind"] == 1 and m["bytes"] != 64]
+        upload_end = max(m["end"] for m in transfers if m["kind"] == 1 and m["bytes"] != 64)
         start = launches[0]["start"]
-        if start < max(m["end"] for m in writes):
+        if start < upload_end:
             raise ValueError(f"incomplete input upload at step {i}")
         end = max(k["end"] for k in launches)
         if reads and reads[0]["start"] < (start if mode == "Readback" else end):
@@ -133,7 +133,7 @@ def device_work(record, lower, upper, kernels, moves, steps):
         step.update(metrics(launches, transfers))
 
         step["kernel_gap_ns"] = end - start - step["kernel_ns"]
-        step["upload_to_kernel_ns"] = start - writes[0]["end"]
+        step["upload_to_kernel_ns"] = start - upload_end
         step["kernel_to_readback_ns"] = reads[0]["start"] - end if reads else None
 
         # A queued copy can also start in an idle gap before an independent kernel runs.

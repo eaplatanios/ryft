@@ -35,6 +35,49 @@
 //! # }
 //! ```
 //!
+//! # Batches With Several Shapes
+//!
+//! A training step is compiled again for every new shape of its inputs. By default, all batches must therefore
+//! have the shapes of the first one. Call [`BatchPlanner::bucket`](crate::BatchPlanner::bucket) on the planner
+//! of a [`DataLoader`] to use a few shapes instead. The `collate` function pads its row to the
+//! [capacities](BatchPlan::capacities) of the batch.
+//!
+//! ```rust
+//! # use ryft_core::{Array, MeshAxis, MeshAxisType, Typed};
+//! # use ryft_datasets::{BatchPlanner, DataLoader, ExampleSize, ExampleStatistics, FixedPlanner};
+//! # use ryft_datasets::{PlacedDataLoader, Remainder};
+//! # use ryft_pjrt::{ClientOptions, CpuClientOptions};
+//! # use ryft_xla::{Platform, Session};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let options = ClientOptions::CPU(CpuClientOptions { device_count: Some(2), ..Default::default() });
+//! # let session = Session::builder().platform(Platform::Cpu).client_options(options).build()?;
+//! # let mesh = session.mesh([MeshAxis::new("data", 2, MeshAxisType::Auto)?])?;
+//! let documents = vec![vec![1, 2, 3], vec![4], vec![5, 6, 7, 8, 9], vec![10, 11]];
+//! let sizes = documents.iter().map(|tokens| ExampleSize::new([tokens.len() as u64], 1)).collect::<Vec<_>>();
+//!
+//! // Each row has space for four or for eight tokens.
+//! let planner = FixedPlanner::new(&documents, 1, 2, Remainder::Drop)?
+//!     .bucket(ExampleStatistics::new(sizes), [[4], [8]])?;
+//! let loader = DataLoader::new(documents, planner, |context, documents| {
+//!     let mut tokens = documents.concat();
+//!     tokens.resize(context.plan().capacities()[0] as usize, 0);
+//!     Ok(Array::vector(tokens).unwrap())
+//! })?;
+//!
+//! let loader = PlacedDataLoader::new(loader, &session, mesh, "data")?;
+//! let shapes = loader.map(|batch| Ok(batch?.value().r#type().static_dimensions().unwrap()));
+//! assert_eq!(shapes.collect::<Result<Vec<_>, ryft_datasets::DatasetError>>()?, [[2, 4], [2, 8]]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Batches with the same capacities must have the same shapes. A mistake in `collate` can therefore not cause a
+//! compilation in every step. The capacities come from the plan of the whole batch, so all processes of a distributed
+//! run use the same ones. Each row of a [`StreamLoader`] takes examples on its own, without knowing those of the other
+//! rows, so all of its batches have the same shapes.
+//!
+//! # Mesh Axes
+//!
 //! The mesh axis can be automatic or explicit. An automatic one fits most training steps. The gradient of a matrix
 //! product contracts the rows, so with an explicit axis the step has to name the sharding of the result.
 //!
@@ -54,7 +97,7 @@
 //! the rows of all of them, which `StreamLoaderHandler` of the `checkpoints` feature saves and restores.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::iter;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -89,10 +132,12 @@ const AGREEMENT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// host arrays. Each [`Batch`] holds the same structure with global XLA arrays, whose leading dimension consists of the
 /// rows. Refer to the [module documentation](self) for an example and for more information on distributed runs.
 ///
-/// The arrays of all rows must have the same paths, data types and shapes as those of the first row. The loader ignores
-/// their layouts and shardings. It copies any fields outside the arrays from the first local row of each batch, so keep
-/// these fields the same across rows and processes. See how [`DataLoader`](crate::loaders#failures) and
-/// [`StreamLoader`](crate::streams#failures) report failures.
+/// The arrays of all rows must have the same paths, data types and shapes as those of the first row. If the
+/// planner selects the [capacities](BatchPlan::capacities) of each batch, this only applies to batches with the same
+/// capacities. Refer to ["Batches With Several Shapes"](self#batches-with-several-shapes) for more information. The
+/// loader ignores the layouts and shardings of the arrays. It copies any fields outside the arrays from the first local
+/// row of each batch, so keep these fields the same across rows and processes. See how
+/// [`DataLoader`](crate::loaders#failures) and [`StreamLoader`](crate::streams#failures) report failures.
 pub struct PlacedDataLoader<L: BatchLoader> {
     /// Loader of the local rows. The placement thread locks it for as long as it runs.
     loader: Arc<Mutex<L>>,
@@ -398,6 +443,10 @@ impl<B: 'static + Send + Parameterized<HostArray, Family: ParameterizedFamily<Ar
         self.start_for_placement()
     }
 
+    fn capacities(metadata: &Arc<BatchPlan>) -> &[u64] {
+        metadata.capacities()
+    }
+
     fn row_error(metadata: Arc<BatchPlan>, row: usize, source: DatasetError) -> DatasetError {
         RowContext::new(metadata, row).error(source)
     }
@@ -441,6 +490,10 @@ impl<B: 'static + Send + Parameterized<HostArray, Family: ParameterizedFamily<Ar
         self.start_for_placement()
     }
 
+    fn capacities(_metadata: &StreamStep) -> &[u64] {
+        &[]
+    }
+
     fn row_error(metadata: StreamStep, row: usize, source: DatasetError) -> DatasetError {
         RowContext::new(metadata, row).error(source)
     }
@@ -475,6 +528,10 @@ mod sealed {
         /// Starts the threads of this loader unless they are running. Calling the returned function stops them, so that
         /// another thread that waits for a batch does not wait any longer.
         fn start(&mut self) -> Result<Box<dyn Fn() + Send>, DatasetError>;
+
+        /// Returns the capacities that determine the shapes of the batch with the given `metadata`.
+        /// They are empty if all batches have the same shapes.
+        fn capacities(metadata: &M) -> &[u64];
 
         /// Returns the error for a failure in `row` of the batch with the given `metadata`.
         fn row_error(metadata: M, row: usize, source: DatasetError) -> DatasetError;
@@ -597,7 +654,7 @@ impl RowPlacement {
 
     /// Places the batches of `loader` and sends them to `sender` until there are no more or nobody receives them.
     fn run<L: BatchLoader>(&self, loader: &mut L, sender: SyncSender<PlacedBatch<L>>) {
-        let mut types = None;
+        let mut types = HashMap::new();
         while let Some(batch) = loader.next() {
             let batch = batch.and_then(|batch| self.place::<L>(batch, &mut types));
             let has_failed = batch.is_err();
@@ -607,18 +664,18 @@ impl RowPlacement {
         }
     }
 
-    /// Combines the rows of `batch`, which belong to this process, into global arrays. All arrays must have the given
-    /// `types`, which this function sets to those of the first row if they are not known yet.
+    /// Combines the rows of `batch`, which belong to this process, into global arrays. All arrays must have the `types`
+    /// for the capacities of the batch, which this function sets to those of the first row if they are not known yet.
     fn place<L: BatchLoader>(
         &self,
         batch: Batch<Vec<L::Row>, L::Metadata>,
-        types: &mut Option<Vec<(ParameterPath, ArrayType)>>,
+        types: &mut HashMap<Vec<u64>, Vec<(ParameterPath, ArrayType)>>,
     ) -> Result<Batch<PlacedRows<L>, L::Metadata>, DatasetError> {
         let (metadata, values) = batch.into_parts();
         let structure = values[0].parameter_structure();
 
         // Remember the paths and logical types once. Later rows can have different physical layouts.
-        let types = types.get_or_insert_with(|| {
+        let types = types.entry(L::capacities(&metadata).to_vec()).or_insert_with(|| {
             values[0]
                 .named_parameters()
                 .map(|(path, array)| {
@@ -747,7 +804,7 @@ pub(crate) mod tests {
     use ryft_xla::{DistributedRuntime, Platform};
 
     use crate::streams::tests::Shards;
-    use crate::{FixedPlanner, Order, Remainder};
+    use crate::{BatchPlanner, ExampleSize, ExampleStatistics, FixedPlanner, Order, Remainder};
 
     use super::*;
 
@@ -924,6 +981,51 @@ pub(crate) mod tests {
         assert_eq!(
             load(|index| vec![HostArray::scalar(0i32).unwrap(); if index == 3 { 2 } else { 1 }]),
             DatasetError::InvalidArgument { message: "found 2 parameters but the first row has 1".to_string() },
+        );
+    }
+
+    #[test]
+    fn test_placed_data_loader_new_with_several_shapes() {
+        // The first batch has a row with three tokens and the second one a row with five. The third batch has the same
+        // capacities as the first one. The last row has the wrong length for its capacities.
+        let lengths = vec![3, 1, 5, 2, 4, 4, 1, 2];
+        let loader = |has_error: bool| {
+            let sizes = lengths.iter().map(|length| ExampleSize::new([*length], 1)).collect::<Vec<_>>();
+            let planner = FixedPlanner::new(&lengths, 1, 2, Remainder::Drop).unwrap();
+            let planner = planner.bucket(ExampleStatistics::new(sizes), [[4], [8]]).unwrap();
+            DataLoader::new(lengths.clone(), planner, move |context, examples| {
+                let capacity = context.plan().capacities()[0] as usize;
+                let is_last = (context.step(), context.row()) == (3, 1);
+                Ok(HostArray::vector(vec![examples[0]; if has_error && is_last { 8 } else { capacity }]).unwrap())
+            })
+            .unwrap()
+        };
+
+        let session = cpu_session(2, None);
+        let loader_without_error =
+            PlacedDataLoader::new(loader(false), &session, mesh(&session, 2, 1), "data").unwrap();
+        let batches = loader_without_error.map(Result::unwrap).collect::<Vec<_>>();
+        let shapes = batches.iter().map(|batch| batch.value().r#type().static_dimensions().unwrap());
+        assert_eq!(shapes.collect::<Vec<_>>(), [[2, 4], [2, 8], [2, 4], [2, 4]]);
+        for (batch, expected) in batches.iter().zip([[3u64, 1], [5, 2], [4, 4], [1, 2]]) {
+            let capacity = batch.plan().capacities()[0] as usize;
+            let bytes = expected.iter().flat_map(|value| vec![*value; capacity]).flat_map(u64::to_ne_bytes);
+            assert_eq!(batch.value().copy_to_host_bytes().unwrap(), bytes.collect::<Vec<_>>());
+        }
+
+        // Batches with the same capacities must have the same shapes, even if other batches came between them.
+        let mut loader = PlacedDataLoader::new(loader(true), &session, mesh(&session, 2, 1), "data").unwrap();
+        assert_eq!(loader.by_ref().take(3).filter(Result::is_ok).count(), 3);
+        assert_eq!(
+            loader.next().unwrap().unwrap_err(),
+            DatasetError::Row {
+                epoch: 0,
+                step: 3,
+                row: 1,
+                source: Box::new(DatasetError::InvalidArgument {
+                    message: "parameter `$` has the type `u64[8]` but the first row has `u64[4]`".to_string(),
+                }),
+            },
         );
     }
 
@@ -1114,6 +1216,33 @@ pub(crate) mod tests {
             batches.iter().for_each(check_batch);
             assert_eq!(batches.iter().map(Batch::plan).collect::<Vec<_>>(), [&expected[3]]);
         }
+    }
+
+    #[test]
+    fn test_placed_data_loader_next_on_two_processes_with_several_shapes() {
+        with_two_processes(|runtime| {
+            // Only the first process loads the long row of the second batch, but both must use the larger shape.
+            let session = cpu_session(1, Some(runtime));
+            let lengths = vec![3, 1, 5, 2];
+            let sizes = lengths.iter().map(|length| ExampleSize::new([*length], 1)).collect::<Vec<_>>();
+            let planner = FixedPlanner::new(&lengths, 1, 2, Remainder::Drop).unwrap();
+            let planner = planner.bucket(ExampleStatistics::new(sizes), [[4], [8]]).unwrap();
+            let loader = DataLoader::new(lengths, planner, |context, examples| {
+                Ok(HostArray::vector(vec![examples[0]; context.plan().capacities()[0] as usize]).unwrap())
+            })
+            .unwrap();
+
+            let mesh = mesh(&session, 2, 1);
+            let loader = PlacedDataLoader::new(loader, &session, mesh, "data").unwrap();
+            for (batch, (rows, capacity)) in loader.zip([([3u64, 1], 4), ([5, 2], 8)]) {
+                let batch = batch.unwrap().into_value();
+                assert_eq!(batch.r#type().static_dimensions(), Some(vec![2, capacity]));
+
+                let bytes = vec![rows[runtime.process_index()]; capacity].into_iter().flat_map(u64::to_ne_bytes);
+                let shard = batch.addressable_shards().next().unwrap();
+                assert_eq!(shard.copy_to_host_bytes().unwrap(), bytes.collect::<Vec<_>>());
+            }
+        });
     }
 
     #[test]

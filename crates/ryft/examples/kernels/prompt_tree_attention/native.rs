@@ -7,7 +7,7 @@
 use std::error::Error;
 
 use ryft::kernels::{KernelCallContext, KernelDefinition, KernelError};
-use ryft::mosaic::kernels::gpu::{GpuOperation, mxfp8_quantize, nvfp4_quantize, tmem_scaled_matmul};
+use ryft::mosaic::kernels::gpu::{GpuOperation, Target, mxfp8_quantize, nvfp4_quantize, tmem_scaled_matmul};
 use ryft::xla::{ArrayCompilationTracer, KernelCompilerBinding};
 use ryft::{
     Add, ArrayElement, ArrayType, Clamp, ConvertElementType, DataType, Div, FillLike, Mul, Nvfp4GlobalScaling,
@@ -139,7 +139,7 @@ fn product<const SHARING: usize>(
 /// for a query with just one visible key.
 #[kernel(
     extension = GpuOperation,
-    inline_helpers(tree_mask),
+    inline(tree_mask),
     grid(tile = ROW_TILES, head = HEADS),
 )]
 fn statistics<
@@ -299,7 +299,7 @@ fn statistics<
 /// numerator and denominator together. Encoding before the final division changes the rounding of the weights.
 #[kernel(
     extension = GpuOperation,
-    inline_helpers(tree_mask),
+    inline(tree_mask),
     grid(tile = ROW_TILES, head = HEADS),
 )]
 fn online<
@@ -423,7 +423,7 @@ fn online<
 /// softmax derivative. `SHARING` is one when each program owns query rows and `MEMBERS` when it owns key rows.
 #[kernel(
     extension = GpuOperation,
-    inline_helpers(tree_mask, reverse_mask),
+    inline(tree_mask, reverse_mask),
     grid(block = HEADS / SHARING * ROW_TILES, member = SHARING),
     requires = MEMBERS > 1,
 )]
@@ -630,7 +630,7 @@ fn weighted_sum<
 /// needs its own encoding along the tokens that it contracts.
 #[kernel(
     extension = GpuOperation,
-    inline_helpers(query_visits, reverse_mask),
+    inline(query_visits, reverse_mask),
     grid(group = grouped(GROUPS, 2 - GROUPS % 2), tile = ROW_TILES),
     requires = MEMBERS == 2 || MEMBERS == 8,
 )]
@@ -756,7 +756,7 @@ fn gradients<Score: ArrayElement, Scale: ArrayElement, Outer: ArrayElement, cons
 /// serves both orientations. Only the output cotangent needs the exponent range of `E5M2`.
 #[kernel(
     extension = GpuOperation,
-    inline_helpers(query_visits, reverse_mask, gradient_weights),
+    inline(query_visits, reverse_mask, gradient_weights),
     grid(group = grouped(GROUPS, 2 - GROUPS % 2), tile = ROW_TILES),
     requires = MEMBERS == 2 || MEMBERS == 8,
 )]
@@ -1141,10 +1141,11 @@ fn gradients_definition(precision: Precision) -> Result<KernelDefinition<GpuOper
 /// Assign the cluster to the fused gradients alone. All packing and forward kernels run on individual blocks.
 pub(super) fn with_backward(
     binding: KernelCompilerBinding,
+    target: Target,
     precision: Precision,
 ) -> Result<KernelCompilerBinding, Box<dyn Error>> {
     let definition = gradients_definition(precision)?;
-    fused::attach(binding, &definition)
+    fused::attach(binding, target, &definition)
 }
 
 /// Pack only the elements of a staged MXFP8 projection. Invariant inputs and saved encodings keep their row layout.
@@ -1504,14 +1505,14 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use ryft::kernels::{KernelCompiler, KernelSchedule};
-    use ryft::mosaic::kernels::gpu::{Compiler, Mma, Options, Target};
+    use ryft::mosaic::kernels::gpu::{Compiler, Launch, Mma, Options};
 
     use super::*;
 
     #[test]
     fn test_attention() -> Result<(), Box<dyn Error>> {
-        let target = Target::new(10, 0)?.with_threads_per_block(192)?.with_maximum_shared_memory_bytes(227 * 1024)?;
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0)?.with_maximum_shared_memory_bytes(227 * 1024)?;
+        let options = Options::default().with_launch(Launch::new(192)?).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
 
         // Match the packer outputs to the parameters used by both traversals. MXFP8 has no outer factor.
@@ -1557,7 +1558,8 @@ mod tests {
 
     #[test]
     fn test_gradients_definition() -> Result<(), Box<dyn Error>> {
-        let (target, options, schedule) = fused::configuration()?;
+        let target = Target::new(10, 0)?.with_maximum_shared_memory_bytes(227 * 1024)?;
+        let (options, schedule) = fused::configuration();
         for precision in [Precision::Mxfp8, Precision::Nvfp4Fp8, Precision::Hybrid] {
             let definition = gradients_definition(precision)?;
             let kernel = definition.verify_with_limit(0)?;

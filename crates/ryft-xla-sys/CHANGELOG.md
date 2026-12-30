@@ -12,9 +12,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Added `XLA_BUILD`, the number of the native build for `XLA_COMMIT`. Native archives are now released as
   `ryft-xla-sys-<XLA_COMMIT>-<XLA_BUILD>`, so a commit can be rebuilt without replacing published archives.
+- Added Protobuf fields for the GPU compilation target, memory bus width, tiling, collective operations and graph
+  splitting. The compilation target can select CUDA feature extensions independently of the physical device.
+- Added bindings for `XLA_FFI_LogicalDeviceInfo_Get`, `mlirRegionGetParentOperation` and the MLIR PDL functions that
+  read and return blocks and regions.
+
+### Changed
+
+- Updated OpenXLA to `4bc010d082a216b3ff04aad7b22fb94312f26b4c` and Triton to
+  `7b35e54aea340b84b74a02c2cbf010e385bea89e`. Both CUDA builds use NCCL 2.32.7.
+- Updated JAX to `0b6c3c1920bbb531972484e135636c0bf6dd0c19` for Mosaic GPU resource version 6. The handler accepts
+  a memory mode for each buffer and can reuse the collective address table across launches.
+- Updated the TPU and Neuron PJRT plugins to `libtpu` version `0.0.55` and `libneuronxla` version
+  `3.0.14080.0+c36166a1`, respectively.
+- Regenerated the bindings with `bindgen` 0.73.2. The opaque XLA FFI and LLVM types no longer implement `Copy`
+  or `Clone`.
 
 ### Fixed
 
+- Fixed linking on Apple Silicon when XNNPACK's Arm SME kernels require Clang runtime support.
+- Preserved pending reductions when importing XLA shardings and exporting Shardy conversions at call boundaries.
+- Fixed deserialization of the NVVM barrier phase in Mosaic GPU kernels.
 - The Triton compiler accepts accelerated CUDA targets such as `9.0a` and `10.3a` and rejects architectures that XLA
   would downgrade for the selected PTX version.
 - Fixed duplicate Zstandard symbols on Linux by linking XLA and other Rust dependencies to the same `zstd-sys` library.

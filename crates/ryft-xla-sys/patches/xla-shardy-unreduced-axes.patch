@@ -1,0 +1,566 @@
+diff --git a/third_party/shardy/workspace.bzl b/third_party/shardy/workspace.bzl
+--- a/third_party/shardy/workspace.bzl
++++ b/third_party/shardy/workspace.bzl
+@@ -18,8 +18,8 @@
+ load("//third_party:repo.bzl", "tf_http_archive", "tf_mirror_urls")
+ 
+ def repo():
+-    SHARDY_COMMIT = "b5c10910718c6b9f3d908a4b0affaac0745d483c"
+-    SHARDY_SHA256 = "fbcadddbb0b56a39caa183d315584367a1ac77cd3bfa9ec14249bf5aa631029c"
++    SHARDY_COMMIT = "1e396b93ce874103b3c0d80d9c88b3e0e4d2f153"
++    SHARDY_SHA256 = "fdfa78bd52d1688d60e9babf81c7191c915d19b7039e6e79059ea338747dccb8"
+ 
+     tf_http_archive(
+         name = "shardy",
+diff --git a/xla/service/spmd/shardy/sdy_round_trip/export_ops.cc b/xla/service/spmd/shardy/sdy_round_trip/export_ops.cc
+--- a/xla/service/spmd/shardy/sdy_round_trip/export_ops.cc
++++ b/xla/service/spmd/shardy/sdy_round_trip/export_ops.cc
+@@ -99,4 +99,7 @@
+
+     customCallOp.setCallTargetName(kShardingCustomCallTargetName);
++    if (sharding && !sharding.getUnreducedAxes().empty()) {
++      customCallOp.setHasSideEffect(true);
++    }
+     // Copy over any existing attrs other than the sharding.
+     for (mlir::NamedAttribute attr : op->getDiscardableAttrs()) {
+diff --git a/xla/service/spmd/shardy/sdy_round_trip/import_shardy_attrs.cc b/xla/service/spmd/shardy/sdy_round_trip/import_shardy_attrs.cc
+--- a/xla/service/spmd/shardy/sdy_round_trip/import_shardy_attrs.cc
++++ b/xla/service/spmd/shardy/sdy_round_trip/import_shardy_attrs.cc
+@@ -671,9 +671,11 @@
+         }
+       }
+ 
+-      if (shouldInsertBarrier) {
++      if (shouldInsertBarrier &&
++          (!calleeSharding || calleeSharding.getUnreducedAxes().empty())) {
+         // Insert the barrier on the argument itself (before the constraint, if
+-        // any).
++        // any). We only do this when there's no unreduced sharding, to avoid
++        // altering JAX's decision for unreduced boundary shardings.
+         auto barrierOp = PropagationBarrierOp::create(
+             rewriter, funcOp.getLoc(), arg, PropagationDirection::FORWARD);
+         rewriter.replaceAllUsesExcept(arg, barrierOp.getResult(), barrierOp);
+diff --git a/xla/service/spmd/shardy/stablehlo_round_trip/BUILD b/xla/service/spmd/shardy/stablehlo_round_trip/BUILD
+--- a/xla/service/spmd/shardy/stablehlo_round_trip/BUILD
++++ b/xla/service/spmd/shardy/stablehlo_round_trip/BUILD
+@@ -194,4 +194,7 @@
+     hdrs = ["export_manual_reduction_collectives.h"],
+     deps = [
++        "//xla/mlir_hlo",
++        "//xla/service/spmd/shardy:utils",
++        "@com_google_absl//absl/log",
+         "@com_google_absl//absl/log:check",
+         "@com_google_absl//absl/strings:string_view",
+diff --git a/xla/service/spmd/shardy/stablehlo_round_trip/export_manual_reduction_collectives.cc b/xla/service/spmd/shardy/stablehlo_round_trip/export_manual_reduction_collectives.cc
+--- a/xla/service/spmd/shardy/stablehlo_round_trip/export_manual_reduction_collectives.cc
++++ b/xla/service/spmd/shardy/stablehlo_round_trip/export_manual_reduction_collectives.cc
+@@ -20,9 +20,13 @@
+ #include <functional>
+ #include <memory>
++#include <utility>
+
+ #include "absl/log/check.h"
++#include "absl/log/log.h"
+ #include "absl/strings/string_view.h"
++#include "llvm/ADT/DenseSet.h"
+ #include "llvm/ADT/STLExtras.h"
+ #include "llvm/ADT/SmallVector.h"
++#include "llvm/ADT/StringMap.h"
+ #include "llvm/ADT/StringRef.h"
+ #include "llvm/Support/CommandLine.h"
+@@ -33,4 +37,5 @@
+ #include "mlir/IR/BuiltinTypeInterfaces.h"
+ #include "mlir/IR/BuiltinTypes.h"
++#include "mlir/IR/Iterators.h"
+ #include "mlir/IR/MLIRContext.h"
+ #include "mlir/IR/OpDefinition.h"
+@@ -38,4 +43,5 @@
+ #include "mlir/IR/PatternMatch.h"
+ #include "mlir/IR/Value.h"
++#include "mlir/IR/Visitors.h"
+ #include "mlir/Pass/Pass.h"
+ #include "mlir/Pass/PassRegistry.h"
+@@ -46,4 +52,6 @@
+ #include "shardy/dialect/sdy/transforms/export/utils.h"
+ #include "stablehlo/dialect/StablehloOps.h"
++#include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"  // for CopyOp
++#include "xla/service/spmd/shardy/utils.h"
+
+ namespace xla {
+@@ -108,5 +116,6 @@
+     MeshAttr mesh, OpBuilder& builder, ArrayRef<AxisRefAttr> unreducedAxes,
+     sdy::ReductionOp reductionOp,
+-    std::function<Value(mlir::BlockArgument arg, OpBuilder& blockBuilder)>
++    std::function<Value(mlir::BlockArgument arg, OpBuilder& blockBuilder,
++                        RankedTensorType paddedGlobalType)>
+         bodyPopulator) {
+   SmallVector<AxisRefAttr> allMeshAxes;
+@@ -162,6 +171,6 @@
+   sdy::ReturnOp::create(
+       blockBuilder, loc,
+-      bodyPopulator(block.addArgument(localType, input.getLoc()),
+-                    blockBuilder));
++      bodyPopulator(block.addArgument(localType, input.getLoc()), blockBuilder,
++                    paddedGlobalType));
+
+   return sdy::sliceHighSideToType(loc, op.getResult(0), globalType, outSharding,
+@@ -176,5 +185,6 @@
+       op.getLoc(), op.getTensor(), op.getOutSharding(), mesh, rewriter,
+       /*unreducedAxes=*/{}, op.getReductionOp(),
+-      [&](mlir::BlockArgument arg, OpBuilder& blockBuilder) {
++      [&](mlir::BlockArgument arg, OpBuilder& blockBuilder,
++          RankedTensorType /*paddedGlobalType*/) {
+         // Channel type is DEVICE_TO_DEVICE.
+         auto channelHandle = stablehlo::ChannelHandleAttr::get(
+@@ -225,5 +235,6 @@
+       op.getLoc(), op.getTensor(), op.getOutSharding(), mesh, rewriter,
+       unreducedAxes, op.getReductionOp(),
+-      [&](mlir::BlockArgument arg, OpBuilder& blockBuilder) {
++      [&](mlir::BlockArgument arg, OpBuilder& blockBuilder,
++          RankedTensorType /*paddedGlobalType*/) {
+         Value curInput = arg;
+         auto inputType = mlir::cast<RankedTensorType>(curInput.getType());
+@@ -276,4 +287,183 @@
+ }
+
++std::pair<llvm::StringMap<Value>, llvm::StringMap<Value>>
++getAxesCoordinateAndSize(OpBuilder& builder, mlir::Location loc,
++                         MeshAttr mesh) {
++  Value partitionId = stablehlo::PartitionIdOp::create(builder, loc);
++  Value currentRem = stablehlo::ConvertOp::create(
++      builder, loc, RankedTensorType::get({}, builder.getIntegerType(32)),
++      partitionId);
++  llvm::StringMap<Value> axisSizes, axisCoordinates;
++  for (sdy::MeshAxisAttr axis : llvm::reverse(mesh.getAxes())) {
++    Value axisSize = stablehlo::ConstantOp::create(
++        builder, loc, builder.getI32IntegerAttr(axis.getSize()));
++    axisSizes[axis.getName()] = axisSize;
++    axisCoordinates[axis.getName()] =
++        stablehlo::RemOp::create(builder, loc, currentRem, axisSize);
++    currentRem = stablehlo::DivOp::create(builder, loc, currentRem, axisSize);
++  }
++  return {axisCoordinates, axisSizes};
++}
++
++void convertShardedToUnreduced(sdy::ShardedToUnreducedOp op,
++                               mlir::IRRewriter& rewriter) {
++  TensorShardingAttr outSharding = op.getOutSharding();
++  // We intentionally do not support non-sum reductions (e.g. `MAX`, `MIN`)
++  // because the operation semantics are specific to `SUM` and are not intended
++  // to be used with other reduction ops without an explicit use case.
++  CHECK_EQ(outSharding.getReductionOp(), sdy::ReductionOp::SUM);
++  MeshAttr mesh = outSharding.getMesh(op);
++  // If the mesh does not have iota device ids, we need an extra step to convert
++  // partition id to logical device id. We do not support this case for now.
++  CHECK(mesh.getDeviceIds().empty());
++
++  mlir::Location loc = op.getLoc();
++  rewriter.setInsertionPoint(op);
++
++  Value manualComputation = createFullyManualComputation(
++      loc, op.getTensor(), outSharding, mesh, rewriter,
++      /*unreducedAxes=*/{}, sdy::ReductionOp::SUM,
++      [&](mlir::BlockArgument arg, OpBuilder& blockBuilder,
++          RankedTensorType paddedGlobalType) {
++        RankedTensorType inputType =
++            mlir::cast<RankedTensorType>(arg.getType());
++        RankedTensorType outputType =
++            outSharding.getLocalTensorType(paddedGlobalType, mesh);
++
++        Value zero = sdy::createZeroConstant(
++            loc, RankedTensorType::get({}, outputType.getElementType()),
++            blockBuilder);
++        Value broadcast = stablehlo::BroadcastOp::create(
++            blockBuilder, loc, outputType, zero, outputType.getShape());
++
++        auto [axisCoordinates, axisSizes] =
++            getAxesCoordinateAndSize(blockBuilder, loc, mesh);
++
++        bool useI64 = sdy::requires64BitIndex(outputType);
++        RankedTensorType offsetType = RankedTensorType::get(
++            {}, sdy::getIndexOrOffsetType(blockBuilder, useI64));
++        SmallVector<Value> offsets;
++        offsets.reserve(outputType.getRank());
++        Value zeroOffset =
++            sdy::createScalarIntConstant(loc, offsetType, 0, blockBuilder);
++        for (int64_t dim = 0; dim < outputType.getRank(); ++dim) {
++          if (op.getAxes()[dim].empty()) {
++            offsets.push_back(zeroOffset);
++            continue;
++          }
++
++          Value offset;
++          for (AxisRefAttr axis : op.getAxes()[dim].getValue()) {
++            CHECK(!axis.getSubAxisInfo()) << "Sub-axes not supported in "
++                                             "ShardedToUnreducedOp.";
++            StringRef axisName = axis.getName();
++            if (offset == nullptr) {
++              offset = axisCoordinates[axisName];
++            } else {
++              offset = stablehlo::MulOp::create(blockBuilder, loc, offset,
++                                                axisSizes[axisName]);
++              offset = stablehlo::AddOp::create(blockBuilder, loc, offset,
++                                                axisCoordinates[axisName]);
++            }
++          }
++
++          if (useI64) {
++            offset = stablehlo::ConvertOp::create(blockBuilder, loc, offsetType,
++                                                  offset);
++          }
++          Value localDimSize = sdy::createScalarIntConstant(
++              loc, offsetType, inputType.getDimSize(dim), blockBuilder);
++          offset =
++              stablehlo::MulOp::create(blockBuilder, loc, offset, localDimSize);
++          offsets.push_back(offset);
++        }
++
++        return stablehlo::DynamicUpdateSliceOp::create(
++            blockBuilder, loc, outputType, broadcast, arg, offsets);
++      });
++  rewriter.replaceOp(op, manualComputation);
++}
++
++void convertReplicatedToUnreduced(sdy::ReplicatedToUnreducedOp op,
++                                  mlir::IRRewriter& rewriter) {
++  TensorShardingAttr outSharding = op.getOutSharding();
++  // We intentionally do not support non-sum reductions (e.g. `MAX`, `MIN`)
++  // because the operation semantics are specific to `SUM` and are not intended
++  // to be used with other reduction ops without an explicit use case.
++  CHECK_EQ(outSharding.getReductionOp(), sdy::ReductionOp::SUM);
++  MeshAttr mesh = outSharding.getMesh(op);
++
++  mlir::Location loc = op.getLoc();
++  rewriter.setInsertionPoint(op);
++
++  Value manualComputation = createFullyManualComputation(
++      loc, op.getTensor(), outSharding, mesh, rewriter,
++      /*unreducedAxes=*/{}, sdy::ReductionOp::SUM,
++      [&](mlir::BlockArgument arg, OpBuilder& blockBuilder,
++          RankedTensorType /*paddedGlobalType*/) {
++        auto [axisCoordinates, axisSizes] =
++            getAxesCoordinateAndSize(blockBuilder, loc, mesh);
++        (void)axisSizes;
++
++        Value i32Zero = stablehlo::ConstantOp::create(
++            blockBuilder, loc, blockBuilder.getI32IntegerAttr(0));
++        Value pred = nullptr;
++        for (AxisRefAttr axis : op.getAxes()) {
++          CHECK(!axis.getSubAxisInfo()) << "Sub-axes not supported in "
++                                           "ReplicatedToUnreducedOp.";
++          Value coord = axisCoordinates[axis.getName()];
++          Value isZero =
++              stablehlo::CompareOp::create(blockBuilder, loc, coord, i32Zero,
++                                           stablehlo::ComparisonDirection::EQ);
++          pred = pred
++                     ? stablehlo::AndOp::create(blockBuilder, loc, pred, isZero)
++                     : isZero;
++        }
++        CHECK(pred != nullptr) << "No replicated-to-unreduced axes.";
++
++        RankedTensorType type = mlir::cast<RankedTensorType>(arg.getType());
++        Value zeroVal = sdy::createZeroConstant(
++            loc, RankedTensorType::get({}, type.getElementType()),
++            blockBuilder);
++        Value zeroBroadcast = stablehlo::BroadcastOp::create(
++            blockBuilder, loc, type, zeroVal, type.getShape());
++        return stablehlo::SelectOp::create(blockBuilder, loc, pred, arg,
++                                           zeroBroadcast);
++      });
++  rewriter.replaceOp(op, manualComputation);
++}
++
++void syncInOutUnreducedAxes(mlir::Operation* op) {
++  Value input = op->getOperand(0);
++  TensorShardingAttr outSharding = sdy::getSharding(op->getResult(0));
++  if (mlir::isa<mlir::BlockArgument>(input) || !outSharding ||
++      outSharding.getUnreducedAxes().empty()) {
++    return;
++  }
++
++  TensorShardingAttr inSharding = sdy::getOrCreateSharding(
++      input, outSharding.getMeshOrRef(), /*closedIfMissing=*/true);
++  if (inSharding.getUnreducedAxes() == outSharding.getUnreducedAxes()) {
++    return;
++  }
++
++  if (inSharding.anyOfDimShardingOrReplicatedAxis([&](AxisRefAttr inAxis) {
++        return llvm::any_of(outSharding.getUnreducedAxes(),
++                            [&](AxisRefAttr unreducedAxis) {
++                              return inAxis.overlaps(unreducedAxis);
++                            });
++      })) {
++    LOG(WARNING) << toStringView(op->getName().getStringRef())
++                 << " has unreduced axes, but input is sharded along one of "
++                    "those axes, this can lead to undefined behavior. Please "
++                    "contact the Shardy team.";
++    return;
++  }
++
++  sdy::setSharding(
++      input, inSharding.replaceUnreducedAxes(outSharding.getUnreducedAxes(),
++                                             outSharding.getReductionOp()));
++}
++
+ class StablehloExportManualReductionCollectivesPass
+     : public mlir::PassWrapper<StablehloExportManualReductionCollectivesPass,
+@@ -306,4 +496,34 @@
+     mlir::IRRewriter rewriter(moduleOp.getContext());
+
++    moduleOp.walk([&](mlir::Operation* op) {
++      if (auto constant = mlir::dyn_cast<sdy::ConstantOp>(op)) {
++        TensorShardingAttr oldSharding = sdy::getSharding(constant);
++        if (!oldSharding || oldSharding.getUnreducedAxes().empty()) {
++          return;
++        }
++
++        TensorShardingAttr newSharding = oldSharding.replaceUnreducedAxes({});
++        sdy::setSharding(constant, newSharding);
++
++        rewriter.setInsertionPointAfter(constant);
++        sdy::ReplicatedToUnreducedOp replicatedToUnreduced =
++            sdy::ReplicatedToUnreducedOp::create(
++                rewriter, constant.getLoc(), constant,
++                oldSharding.getUnreducedAxes(), oldSharding);
++        rewriter.replaceAllUsesExcept(constant, replicatedToUnreduced,
++                                      replicatedToUnreduced);
++      }
++    });
++
++    // Do very restricted backward propagation of unreduced axes along specific
++    // ops that don't modify the data.
++    moduleOp.walk<mlir::WalkOrder::PostOrder, mlir::ReverseIterator>(
++        [&](mlir::Operation* op) {
++          if (mlir::isa<stablehlo::TransposeOp, stablehlo::ReshapeOp,
++                        mlir::mhlo::CopyOp>(op)) {
++            syncInOutUnreducedAxes(op);
++          }
++        });
++
+     int64_t nextChannelId = getNextChannelId(moduleOp);
+     moduleOp.walk([&](mlir::Operation* op) {
+@@ -318,4 +538,10 @@
+               convertReduceScatter(reduceScatter, nextChannelId, rewriter);
+         }
++      } else if (auto shardedToUnreduced =
++                     mlir::dyn_cast<sdy::ShardedToUnreducedOp>(op)) {
++        convertShardedToUnreduced(shardedToUnreduced, rewriter);
++      } else if (auto replicatedToUnreduced =
++                     mlir::dyn_cast<sdy::ReplicatedToUnreducedOp>(op)) {
++        convertReplicatedToUnreduced(replicatedToUnreduced, rewriter);
+       }
+     });
+@@ -328,8 +554,10 @@
+
+   StringRef getDescription() const override {
+-    return "Exports sdy.all_reduce and sdy.reduce_scatter ops whose inputs "
+-           "carry unreduced axes (sdy.reduce_scatter can also be optionally "
+-           "exported unconditionally). The exported ops are placed inside a "
+-           "full manual sdy.manual_computation.";
++    return "Exports `sdy.all_reduce`, `sdy.reduce_scatter`, "
++           "`sdy.sharded_to_unreduced` and `sdy.replicated_to_unreduced` "
++           "that originate from user-defined shardings with unreduced axes "
++           "(sdy.reduce_scatter can also be optionally exported "
++           "unconditionally). The exported ops are inside a full manual "
++           "`sdy.manual_computation`.";
+   }
+
+diff --git a/xla/service/spmd/shardy/stablehlo_round_trip/export_manual_reduction_collectives.h b/xla/service/spmd/shardy/stablehlo_round_trip/export_manual_reduction_collectives.h
+--- a/xla/service/spmd/shardy/stablehlo_round_trip/export_manual_reduction_collectives.h
++++ b/xla/service/spmd/shardy/stablehlo_round_trip/export_manual_reduction_collectives.h
+@@ -24,8 +24,9 @@
+ namespace sdy {
+
+-// Exports sdy.all_reduce and sdy.reduce_scatter ops whose inputs carry
+-// unreduced axes (or all sdy.reduce_scatter ops when exportAllReduceScatter is
+-// true). The exported ops are placed inside a full manual
+-// sdy.manual_computation.
++// Exports `sdy.all_reduce`, `sdy.sharded_to_unreduced`, and
++// `sdy.replicated_to_unreduced` that originate from user-defined shardings
++// with unreduced axes. Also exports `sdy.reduce_scatter` if it has unreduced
++// axes or if `exportAllReduceScatter` is true. The exported ops are inside a
++// full manual `sdy.manual_computation`.
+ std::unique_ptr<mlir::Pass> createStablehloExportManualReductionCollectivesPass(
+     bool exportAllReduceScatter = false);
+diff --git a/xla/service/spmd/shardy/stablehlo_round_trip/stablehlo_import.cc b/xla/service/spmd/shardy/stablehlo_round_trip/stablehlo_import.cc
+--- a/xla/service/spmd/shardy/stablehlo_round_trip/stablehlo_import.cc
++++ b/xla/service/spmd/shardy/stablehlo_round_trip/stablehlo_import.cc
+@@ -189,10 +189,4 @@
+     }
+
+-    CHECK(!hloSharding.IsTuple());
+-    CHECK(!hloSharding.IsUnreduced() && !hloSharding.IsUnreducedSubgroup())
+-        << "Unreduced axes are not supported when importing shardings into "
+-           "Shardy: "
+-        << hloSharding.ToString();
+-
+     if (hloSharding.UseNamedShardingLeaf()) {
+       const xla::Mesh& mesh = hloSharding.named_sharding().mesh();
+@@ -206,4 +200,5 @@
+     }
+
++    CHECK(!hloSharding.IsTuple());
+     if (hloSharding.IsReplicated() || hloSharding.IsManual() ||
+         hloSharding.IsUnknown()) {
+@@ -250,4 +245,16 @@
+ }
+
++mlir::sdy::ReductionOp toSdyReductionOp(xla::ReductionOp reductionOp) {
++  switch (reductionOp) {
++    case xla::ReductionOp::kSum:
++      return mlir::sdy::ReductionOp::SUM;
++    case xla::ReductionOp::kMax:
++      return mlir::sdy::ReductionOp::MAX;
++    case xla::ReductionOp::kMin:
++      return mlir::sdy::ReductionOp::MIN;
++  }
++  return mlir::sdy::ReductionOp::SUM;
++}
++
+ TensorShardingAttr convertToSdyShardingImpl(
+     const xla::HloSharding& hloSharding, MeshAttr globalMesh,
+@@ -256,9 +263,4 @@
+     int64_t rank, bool openDims, bool inlineMesh) {
+   mlir::MLIRContext* ctx = globalMesh.getContext();
+-  CHECK(!hloSharding.IsTuple());
+-  CHECK(!hloSharding.IsUnreduced() && !hloSharding.IsUnreducedSubgroup())
+-      << "Unreduced axes are not supported when importing shardings into "
+-         "Shardy: "
+-      << hloSharding.ToString();
+
+   // If the sharding is a single-device sharding, return a fully closed
+@@ -275,4 +277,5 @@
+         deviceIdToSingleDeviceMeshName.lookup(hloSharding.GetUniqueDevice()));
+   }
++  CHECK(!hloSharding.IsTuple());
+
+   if (hloSharding.UseNamedShardingLeaf()) {
+@@ -282,5 +285,6 @@
+     SmallVector<DimensionShardingAttr, 4> dimShardings;
+     if (namedSharding.dim_shardings().empty() &&
+-        (namedSharding.IsReplicated() || namedSharding.IsManual())) {
++        (namedSharding.IsReplicated() || namedSharding.IsManual() ||
++         namedSharding.IsUnreduced())) {
+       dimShardings.assign(
+           rank, DimensionShardingAttr::get(ctx, {}, /*isClosed=*/!openDims));
+@@ -298,9 +302,16 @@
+     }
+
+-    SmallVector<AxisRefAttr, 4> replicatedAxes;
+-    replicatedAxes.reserve(namedSharding.replicated_axes().size());
+-    for (const xla::AxisRef& axis : namedSharding.replicated_axes()) {
+-      replicatedAxes.push_back(toSdyAxisRefAttr(axis, mesh, ctx));
+-    }
++    auto convertAxes = [&](absl::Span<const xla::AxisRef> axisRefs) {
++      SmallVector<AxisRefAttr, 4> sdyAxes;
++      sdyAxes.reserve(axisRefs.size());
++      for (const xla::AxisRef& axis : axisRefs) {
++        sdyAxes.push_back(toSdyAxisRefAttr(axis, mesh, ctx));
++      }
++      return sdyAxes;
++    };
++    SmallVector<AxisRefAttr, 4> replicatedAxes =
++        convertAxes(namedSharding.replicated_axes());
++    SmallVector<AxisRefAttr, 4> unreducedAxes =
++        convertAxes(namedSharding.unreduced_axes());
+
+     mlir::Attribute meshOrRef;
+@@ -321,6 +332,7 @@
+     }
+
+-    return TensorShardingAttr::get(ctx, meshOrRef, dimShardings, replicatedAxes,
+-                                   /*unreducedAxes=*/{});
++    return TensorShardingAttr::get(
++        ctx, meshOrRef, dimShardings, replicatedAxes, unreducedAxes,
++        toSdyReductionOp(namedSharding.reduction_op()));
+   }
+
+@@ -334,7 +346,8 @@
+                    : mlir::Attribute(
+                          mlir::FlatSymbolRefAttr::get(ctx, kGlobalMeshName));
+-    return TensorShardingAttr::get(ctx, meshOrRef, dimShardings,
+-                                   /*replicatedAxes=*/{},
+-                                   /*unreducedAxes=*/{});
++    return TensorShardingAttr::get(
++        ctx, meshOrRef, dimShardings,
++        /*replicatedAxes=*/{},
++        /*unreducedAxes=*/{}, toSdyReductionOp(hloSharding.reduction_op()));
+   }
+
+@@ -357,4 +370,5 @@
+
+   SmallVector<AxisRefAttr> replicatedAxes;
++  SmallVector<AxisRefAttr> unreducedAxes;
+   for (auto [localAxisIndex, subDimInfo] : llvm::enumerate(result->sub_dims)) {
+     if (subDimInfo.tile_dim_index >= rank) {
+@@ -365,16 +379,23 @@
+           absl::c_copy(factorized->localAxisIndexToGlobalAxes[localAxisIndex],
+                        std::back_inserter(replicatedAxes));
++        } else if (subgroupType == xla::OpSharding::UNREDUCED) {
++          absl::c_copy(factorized->localAxisIndexToGlobalAxes[localAxisIndex],
++                       std::back_inserter(unreducedAxes));
+         }
+       }
+     }
+   }
++
++  mlir::sdy::ReductionOp reductionOp =
++      unreducedAxes.empty() ? mlir::sdy::ReductionOp::SUM
++                            : toSdyReductionOp(hloSharding.reduction_op());
+
+   if (inlineMesh) {
+     return TensorShardingAttr::get(ctx, globalMesh, factorized->dimShardings,
+-                                   replicatedAxes, /*unreducedAxes=*/{});
++                                   replicatedAxes, unreducedAxes, reductionOp);
+   }
+   return TensorShardingAttr::get(ctx, StringAttr::get(ctx, kGlobalMeshName),
+                                  factorized->dimShardings, replicatedAxes,
+-                                 /*unreducedAxes=*/{});
++                                 unreducedAxes, reductionOp);
+ }
+
+diff --git a/xla/service/spmd/shardy/utils.cc b/xla/service/spmd/shardy/utils.cc
+--- a/xla/service/spmd/shardy/utils.cc
++++ b/xla/service/spmd/shardy/utils.cc
+@@ -468,10 +468,6 @@
+   }
+ 
+   const NamedSharding& namedSharding = hloSharding.named_sharding();
+-  CHECK(namedSharding.unreduced_axes().empty())
+-      << "Unreduced axes are not supported when importing shardings into "
+-         "Shardy: "
+-      << hloSharding.ToString();
+   if (namedSharding.IsSingleDevice()) {
+     return mlir::sdy::TensorShardingAttr::getFullyClosed(
+         context, /*rank=*/0,
+@@ -506,9 +502,28 @@
+         toSdyAxisRefAttr(axisRef, namedSharding.mesh(), context));
+   }
+ 
++  SmallVector<mlir::sdy::AxisRefAttr> unreducedAxes;
++  for (const auto& axisRef : namedSharding.unreduced_axes()) {
++    unreducedAxes.push_back(
++        toSdyAxisRefAttr(axisRef, namedSharding.mesh(), context));
++  }
++
++  mlir::sdy::ReductionOp reductionOp = mlir::sdy::ReductionOp::SUM;
++  switch (namedSharding.reduction_op()) {
++    case xla::ReductionOp::kSum:
++      reductionOp = mlir::sdy::ReductionOp::SUM;
++      break;
++    case xla::ReductionOp::kMax:
++      reductionOp = mlir::sdy::ReductionOp::MAX;
++      break;
++    case xla::ReductionOp::kMin:
++      reductionOp = mlir::sdy::ReductionOp::MIN;
++      break;
++  }
++
+   return mlir::sdy::TensorShardingAttr::get(context, meshAttr, dimShardings,
+-                                            replicatedAxes,
+-                                            /*unreducedAxes=*/{});
++                                            replicatedAxes, unreducedAxes,
++                                            reductionOp);
+ }
+ 
+ mlir::sdy::TensorShardingPerValueAttr convertToSdySharding(

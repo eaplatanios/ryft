@@ -85,6 +85,13 @@
 //! validity mask with the elements whose indices lie inside the runtime extents. `TileIr::accesses` tells which
 //! parameters have such accesses.
 //!
+//! A program that loads a tile through element pointers and later stores to the same elements can need a barrier inside
+//! its block, since one thread can store an element that another thread has yet to load. `tileiras` 13.3 omits that
+//! barrier for some rearranged tiles (e.g., for a transposed 8x8 tile) and for some small tiles that are combined with
+//! row or column reductions. The lowering therefore also loads each window of a parameter that the kernel can store to
+//! through a view that starts at the window. The passes in [`tiles`](crate::kernels::cutile::tiles) keep this second
+//! load only for these two uses.
+//!
 //! # Loops and Conditions
 //!
 //! An exact counted loop uses the native loop counter and the trip count proved by [`VerifiedKernel::counted_loop`].
@@ -115,7 +122,7 @@ use std::collections::HashSet;
 use std::iter::repeat_n;
 use std::ops::RangeInclusive;
 
-use cutile_ir::ir::{MemoryOrdering, PointerAttribute, ScalarType, Signedness};
+use cutile_ir::ir::{MemoryOrdering, PaddingValue, PointerAttribute, ScalarType, Signedness};
 
 use ryft_core::{
     Accuracy, ArgMaxOperation, Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
@@ -126,8 +133,8 @@ use ryft_core::{
 };
 use ryft_kernels::{
     BlockMapping, BoundaryPolicy, GridExecution, KERNEL_CALL_OPERATION_NAME, KernelExtensionMemorySemantics,
-    KernelInstructionLocation, KernelOperation, KernelSchedule, KernelSwapLowering, PeerBinding, PeerKernel,
-    TileLoadWindowError, VerifiedKernel,
+    KernelInstructionLocation, KernelOperation, KernelParameterAccess, KernelSchedule, KernelSwapLowering, PeerBinding,
+    PeerKernel, TileLoadWindowError, VerifiedKernel,
 };
 
 use crate::kernels::CUTILE_BLOCK_ELEMENTS;
@@ -381,7 +388,9 @@ pub(super) fn lower_with_peers<E: CuTileExtension>(
 
     let mut divisible = divisible.into_iter();
     let mut globals = Vec::new();
-    for ((parameter, base), data_type) in parameters.iter().zip(bases).zip(data_types) {
+    for (((parameter, base), data_type), declaration) in
+        parameters.iter().zip(bases).zip(data_types).zip(call.parameters())
+    {
         let mut assumed = Vec::new();
         for &extent in &parameter.shape {
             if options.static_shapes {
@@ -405,7 +414,8 @@ pub(super) fn lower_with_peers<E: CuTileExtension>(
             function.tensor_view(pointer, &assumed, &strides)?
         };
 
-        globals.push(Global { pointer, extents: assumed, strides, view, data_type, access: None });
+        let stored = declaration.access() != KernelParameterAccess::ReadOnly;
+        globals.push(Global { pointer, extents: assumed, strides, view, data_type, stored, access: None });
     }
 
     let function = function.with_tma_stores(options.tma_stores()).with_cluster_size(options.cluster_size);
@@ -744,6 +754,9 @@ struct Global {
     /// Element data type of the parameter.
     data_type: DataType,
 
+    /// Whether the kernel can store to the parameter.
+    stored: bool,
+
     /// Accesses that were lowered so far, as in [`TileIr::accesses`].
     access: Option<Result<(), PointerAccess>>,
 }
@@ -994,6 +1007,103 @@ impl Lowering {
         }
         self.depth += 1;
         Ok(())
+    }
+
+    /// Appends the load of a window as [`Self::read`] does. If the load uses element pointers and the kernel can store
+    /// to the parameter, the function also receives the equivalent load through a view.
+    fn read_window(
+        &mut self,
+        operation: &'static str,
+        reference: &Value,
+        other: Option<&Expression>,
+    ) -> Result<TileValue, Error> {
+        let loaded = self.read(operation, reference, other)?;
+        if self.function.is_pointer_load(loaded)
+            && let Some((mut view, valid)) = self.window_view(reference)?
+        {
+            if let Some(other) = other {
+                let other = self.emit(other)?;
+                view = self.function.select(valid, view, other)?;
+            }
+            self.function.add_window_view(loaded, view)?;
+        }
+        Ok(loaded)
+    }
+
+    /// Appends the load of the window of `reference` through a view that starts at the window and ends with its last
+    /// valid element. Returns the loaded tile, whose invalid elements are zero, and the mask of its valid elements.
+    /// Returns [`None`] if the kernel cannot store to the parameter or if the window has at most one element, which no
+    /// operation can rearrange.
+    fn window_view(&mut self, reference: &Value) -> Result<Option<(TileValue, TileValue)>, Error> {
+        let Value::Reference { parameter, starts, shape, limits, axes, fixed, validity, .. } = reference else {
+            unreachable!()
+        };
+        if !self.globals[*parameter].stored || shape.iter().product::<usize>() <= 1 {
+            return Ok(None);
+        }
+
+        let mut valid = None;
+        for condition in validity {
+            let condition = self.emit(condition)?;
+            valid = Some(match valid {
+                Some(valid) => self.function.and(valid, condition)?,
+                None => condition,
+            });
+        }
+
+        // The starts are not negative, so an invalid element can only follow the valid ones along an axis. A window
+        // without valid elements has a view without elements, whose base is never accessed.
+        let physical = physical_shape(shape);
+        let zero = self.function.scalar(ScalarType::I64, 0)?;
+        let mut coordinates = fixed.clone();
+        let mut extents = Vec::with_capacity(shape.len());
+        let mut mask = None;
+        for (axis, ((start, limit), &extent)) in starts.iter().zip(limits).zip(shape).enumerate() {
+            let size = self.globals[*parameter].extents[axes[axis]];
+            let size = self.function.extend(size, ScalarType::I64, Signedness::Signed)?;
+            let limit = self.emit(limit)?;
+            let end = self.function.minimum(limit, size, Signedness::Signed)?;
+            let start = self.emit(start)?;
+            let remaining = self.function.subtract(end, start)?;
+            let extent = self.function.scalar(ScalarType::I64, extent as u64)?;
+            let remaining = self.function.minimum(remaining, extent, Signedness::Signed)?;
+            let mut remaining = self.function.maximum(remaining, zero, Signedness::Signed)?;
+            if let Some(valid) = valid {
+                remaining = self.function.select(valid, remaining, zero)?;
+            }
+
+            let remaining = self.function.truncate(remaining, ScalarType::I32)?;
+            extents.push(remaining);
+            coordinates[axes[axis]] = Some(Expression::Tile(start));
+
+            let mut dimensions = vec![1; shape.len()];
+            dimensions[axis] = physical[axis];
+            let index = self.function.iota(physical[axis], ScalarType::I32)?;
+            let index = self.function.reshape(index, &dimensions)?;
+            let inside = self.function.compare(ComparisonDirection::LessThan, index, remaining, Signedness::Signed)?;
+            mask = Some(match mask {
+                Some(mask) => self.function.and(mask, inside)?,
+                None => inside,
+            });
+        }
+
+        let mut offset = zero;
+        for (axis, coordinate) in coordinates.into_iter().enumerate() {
+            let coordinate = self.emit(&coordinate.unwrap())?;
+            let stride = self.function.scalar(ScalarType::I64, self.globals[*parameter].strides[axis] as u64)?;
+            let scaled = self.function.multiply(coordinate, stride)?;
+            offset = self.function.add(offset, scaled)?;
+        }
+
+        let global = &self.globals[*parameter];
+        let strides = axes.iter().map(|&axis| global.strides[axis]).collect::<Vec<_>>();
+        let base = self.function.offset(global.pointer, offset)?;
+        let view = self.function.tensor_view(base, &extents, &strides)?;
+        let dimensions = physical.iter().map(|&extent| extent as i32).collect::<Vec<_>>();
+        let view = self.function.partition_view(view, &dimensions, Some(PaddingValue::Zero))?;
+        let index = self.function.scalar(ScalarType::I32, 0)?;
+        let loaded = self.function.load(view, &vec![index; physical.len()])?;
+        Ok(Some((loaded, mask.unwrap())))
     }
 
     /// Appends the bounds of a loop over `0..extent` and returns its start, its end, and its step.
@@ -1420,7 +1530,7 @@ impl Lowering {
                         let tile = if let Value::Scratch(slot) = inputs[0] {
                             slot.ok_or_else(|| unsupported(operation.name(), "uninitialized scratch"))?
                         } else {
-                            self.read(operation.name(), &inputs[0], None)?
+                            self.read_window(operation.name(), &inputs[0], None)?
                         };
                         vec![Value::computed(tile)]
                     }
@@ -1437,7 +1547,7 @@ impl Lowering {
                         let previous = if references.swap_lowering(id) == Some(KernelSwapLowering::Store) {
                             vec![]
                         } else {
-                            vec![Value::computed(self.read(operation.name(), &inputs[0], None)?)]
+                            vec![Value::computed(self.read_window(operation.name(), &inputs[0], None)?)]
                         };
                         self.write(operation.name(), &inputs[0], inputs[1].expression()?)?;
                         previous
@@ -1537,7 +1647,7 @@ impl Lowering {
                     KernelOperation::TileLoad(operation) => {
                         let (reference, padding) =
                             tile_window(operation.block_shape(), operation.validate_total_windows(&types))?;
-                        vec![Value::computed(self.read(operation.name(), &reference, Some(padding))?)]
+                        vec![Value::computed(self.read_window(operation.name(), &reference, Some(padding))?)]
                     }
                     KernelOperation::TileStore(operation) => {
                         let (reference, value) =
@@ -1563,7 +1673,7 @@ impl Lowering {
                     KernelOperation::AsyncCopy(operation) if matches!(inputs[1], Value::Scratch(_)) => {
                         // Read the projected window with its original strides at issue. Only the matching wait makes
                         // this program's snapshot visible to reads of its private scratch slot.
-                        let snapshot = self.read(operation.name(), &inputs[0], None)?;
+                        let snapshot = self.read_window(operation.name(), &inputs[0], None)?;
                         vec![Value::PendingCopy { destination: instruction.inputs()[1], snapshot }]
                     }
                     KernelOperation::Wait(_) => {
@@ -1576,13 +1686,14 @@ impl Lowering {
                     KernelOperation::MaskedLoad(operation) => {
                         let (parameter, indices, mask) =
                             self.masked_window(operation.name(), &inputs[0], inputs[1].expression()?)?;
-                        vec![Value::computed(self.masked_gather(
-                            operation.name(),
-                            parameter,
-                            &indices,
-                            mask,
-                            inputs[2].expression()?,
-                        )?)]
+                        let other = inputs[2].expression()?;
+                        let loaded = self.masked_gather(operation.name(), parameter, &indices, mask, other)?;
+                        if let Some((view, _)) = self.window_view(&inputs[0])? {
+                            let other = self.emit(other)?;
+                            let view = self.function.select(mask, view, other)?;
+                            self.function.add_window_view(loaded, view)?;
+                        }
+                        vec![Value::computed(loaded)]
                     }
                     KernelOperation::MaskedStore(operation) => {
                         let (parameter, indices, mask) =
@@ -1610,6 +1721,10 @@ impl Lowering {
                                 .scalar(element(operation.name(), self.globals[parameter].data_type)?, 0)?;
 
                             let loaded = self.function.load_pointers(pointers, bounded_mask, padding)?;
+                            if let Some((view, _)) = self.window_view(&inputs[0])? {
+                                self.function.add_window_view(loaded, view)?;
+                            }
+
                             let other = self.emit(inputs[3].expression()?)?;
                             let previous = self.function.select(logical_mask, loaded, other)?;
                             let value = self.emit(inputs[1].expression()?)?;
@@ -4221,7 +4336,8 @@ mod tests {
                     %19 = constant <i32: 0> : tile<i32>
                     %20 = reshape %18 : tile<f32> -> tile<1xf32>
                     %21 = make_partition_view %12 : partition_view<tile=(1), tensor_view<?xf32, strides=[1]>>
-                    %22 = store_view_tko weak %20, %21[%19] token = %17 : \
+                    %22 = store_view_tko weak %20, %21[%19] token = %17 \
+                        optimization_hints = #cuda_tile.optimization_hints<default = {allow_tma = false}> : \
                         tile<1xf32>, partition_view<tile=(1), tensor_view<?xf32, strides=[1]>>, tile<i32> -> token
                     %23 = constant <i32: 0> : tile<i32>
                     %24 = make_partition_view %12 : partition_view<tile=(1), tensor_view<?xf32, strides=[1]>>
@@ -4409,7 +4525,8 @@ mod tests {
                   %24 = constant <i32: 0> : tile<i32>
                   %25 = reshape %23 : tile<f32> -> tile<1xf32>
                   %26 = make_partition_view %12 : partition_view<tile=(1), tensor_view<?xf32, strides=[1]>>
-                  %27 = store_view_tko weak %25, %26[%24] token = %22 : \
+                  %27 = store_view_tko weak %25, %26[%24] token = %22 \
+                      optimization_hints = #cuda_tile.optimization_hints<default = {allow_tma = false}> : \
                       tile<1xf32>, partition_view<tile=(1), tensor_view<?xf32, strides=[1]>>, tile<i32> -> token
                   %28 = constant <i32: 0> : tile<i32>
                   %29 = make_partition_view %12 : partition_view<tile=(1), tensor_view<?xf32, strides=[1]>>
@@ -4766,8 +4883,10 @@ mod tests {
                         %163 = trunci %82 : tile<i64> -> tile<i32>
                         %164 = constant <i32: 2> : tile<i32>
                         %165 = divi %163, %164 unsigned : tile<i32>
-                        %166 = store_view_tko weak %158, %159[%162, %165] token = %152 : tile<2x2xf32>, \
-                            partition_view<tile=(2x2), tensor_view<?x?xf32, strides=[2,1]>>, tile<i32> -> token
+                        %166 = store_view_tko weak %158, %159[%162, %165] token = %152 \
+                            optimization_hints = #cuda_tile.optimization_hints<default = {allow_tma = false}> : \
+                            tile<2x2xf32>, partition_view<tile=(2x2), tensor_view<?x?xf32, strides=[2,1]>>, \
+                            tile<i32> -> token
                         yield %166, %166 : token, token
                       } else {
                         yield %152, %153 : token, token
@@ -5524,6 +5643,86 @@ mod tests {
     }
 
     #[test]
+    fn test_lower_rearranged_windows() {
+        // Every kernel first initializes an output window of 16x16 elements. The window may end outside of the array,
+        // so its loads use element pointers.
+        macro_rules! window_kernel {
+            ($name:ident, |$input:ident, $output:ident| { $($body:tt)* }) => {
+                #[kernel(crate = "ryft_kernels", grid(i = 2, j = 2))]
+                fn $name(
+                    #[input(data_type = F32, rank = 2, block = [16, 16], index = [i, j])] $input: &Array,
+                    #[output(data_type = F32, shape = [28, 28], block = [16, 16], index = [i, j], boundary = masked)]
+                    $output: &mut Array,
+                ) {
+                    $output.store(zeros::<f32>([16, 16]));
+                    $($body)*
+                }
+            };
+        }
+
+        window_kernel!(sliced, |input, output| {
+            let window = output.slice([4..12, 5..13]);
+            window.store(window.load_or(1.0).transpose([1, 0]));
+        });
+        window_kernel!(regrouped, |input, output| {
+            output.store(output.load_or(1.0).reshape([8, 32]).transpose([1, 0]).reshape([16, 16]));
+        });
+        window_kernel!(selected, |input, output| {
+            let values = input.load();
+            output.store(output.load_where(values >= values, 1.0).transpose([1, 0]));
+        });
+        window_kernel!(swapped, |input, output| {
+            let values = input.load();
+            let previous = output.swap_where(values, values >= values, 1.0);
+            output.store(previous.transpose([1, 0]));
+        });
+        window_kernel!(normalized, |input, output| {
+            let window = output.slice([4..12, 5..13]);
+            let values = window.load_or(1.0);
+            window.store(values / values.sum([0]).broadcast([8, 8], [1]));
+        });
+        window_kernel!(shifted, |input, output| {
+            let window = output.slice([4..12, 5..13]);
+            let sums = input.slice([0..8, 0..8]).load().sum([0]);
+            window.store(window.load_or(1.0) + sums.broadcast([8, 8], [1]));
+        });
+        window_kernel!(shifted_blocks, |input, output| {
+            let sums = input.load().sum([0]);
+            output.store(output.load_or(1.0) + sums.broadcast([16, 16], [1]));
+        });
+        window_kernel!(updated, |input, output| {
+            output.store(output.load_or(1.0) + input.load());
+        });
+        window_kernel!(multiplied, |input, output| {
+            output.store(output.load_or(1.0).dot(input.load()));
+        });
+        window_kernel!(summed, |input, output| {
+            output.store(output.load_or(1.0).sum([1]).broadcast([16, 16], [0]));
+        });
+
+        // Every rearranged output window uses a view, and so does every output window with fewer elements than the
+        // block has threads if it is combined with column sums. The other output windows keep element pointers. Every
+        // load of the input uses a view.
+        let input = ArrayType::new_static(DataType::F32, [32, 32]);
+        for (definition, views, pointers) in [
+            (sliced::definition(&input).unwrap(), 1, 0),
+            (regrouped::definition(&input).unwrap(), 1, 0),
+            (selected::definition(&input).unwrap(), 2, 0),
+            (swapped::definition(&input).unwrap(), 2, 0),
+            (normalized::definition(&input).unwrap(), 1, 0),
+            (shifted::definition(&input).unwrap(), 2, 0),
+            (shifted_blocks::definition(&input).unwrap(), 1, 1),
+            (updated::definition(&input).unwrap(), 1, 1),
+            (multiplied::definition(&input).unwrap(), 1, 1),
+            (summed::definition(&input).unwrap(), 0, 1),
+        ] {
+            let module = lowered(&definition);
+            assert_eq!(module.text().matches(" = load_view_tko ").count(), views);
+            assert_eq!(module.text().matches(" = load_ptr_tko ").count(), pointers);
+        }
+    }
+
+    #[test]
     fn test_lower_dead_swap() {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
@@ -5957,8 +6156,9 @@ mod tests {
                       %48 = trunci %47 : tile<i64> -> tile<i32>
                       %49 = constant <i32: 4> : tile<i32>
                       %50 = divi %48, %49 unsigned : tile<i32>
-                      %51 = store_view_tko weak %45, %46[%50] token = %44 : tile<4xf32>, partition_view<tile=(4), \
-                          tensor_view<?xf32, strides=[1]>>, tile<i32> -> token
+                      %51 = store_view_tko weak %45, %46[%50] token = %44 \
+                          optimization_hints = #cuda_tile.optimization_hints<default = {allow_tma = false}> : \
+                          tile<4xf32>, partition_view<tile=(4), tensor_view<?xf32, strides=[1]>>, tile<i32> -> token
                       yield %51, %51 : token, token
                     } else {
                       %52 = make_partition_view %26 : partition_view<tile=(4), tensor_view<?xf32, strides=[1]>>
@@ -5966,8 +6166,9 @@ mod tests {
                       %54 = trunci %53 : tile<i64> -> tile<i32>
                       %55 = constant <i32: 4> : tile<i32>
                       %56 = divi %54, %55 unsigned : tile<i32>
-                      %57 = store_view_tko weak %42, %52[%56] token = %44 : tile<4xf32>, partition_view<tile=(4), \
-                          tensor_view<?xf32, strides=[1]>>, tile<i32> -> token
+                      %57 = store_view_tko weak %42, %52[%56] token = %44 \
+                          optimization_hints = #cuda_tile.optimization_hints<default = {allow_tma = false}> : \
+                          tile<4xf32>, partition_view<tile=(4), tensor_view<?xf32, strides=[1]>>, tile<i32> -> token
                       yield %57, %57 : token, token
                     }
                     %60 = make_partition_view %26 : partition_view<tile=(4), tensor_view<?xf32, strides=[1]>>
@@ -6410,8 +6611,9 @@ mod tests {
                     %72, %73, %74, %75 = for %62 in (%50 to %49, step %51) : tile<i32> iter_values(%63 = %30, %64 = \
                         %38, %65 = %46, %66 = %48) -> (tile<4xf32>, tile<4xf32>, tile<4xf32>, token) {
                       %67 = fma %63, %64, %65 : tile<4xf32>
-                      %68 = store_view_tko weak %67, %52[%56] token = %66 : tile<4xf32>, partition_view<tile=(4), \
-                          tensor_view<?xf32, strides=[1]>>, tile<i32> -> token
+                      %68 = store_view_tko weak %67, %52[%56] token = %66 \
+                          optimization_hints = #cuda_tile.optimization_hints<default = {allow_tma = false}> : \
+                          tile<4xf32>, partition_view<tile=(4), tensor_view<?xf32, strides=[1]>>, tile<i32> -> token
                       %69, %70 = load_view_tko weak %57[%61] token = %68 : partition_view<tile=(4), tensor_view<?xf32, \
                           strides=[1]>>, tile<i32> -> tile<4xf32>, token
                       %71 = join_tokens %68, %70 : token
@@ -10155,14 +10357,20 @@ mod tests {
         }
     }
 
-    // Compares composed lowerings with the host interpreter on special values, ties and out-of-range shift amounts.
-    #[test]
-    #[ignore = "requires a CUDA device and tileiras"]
-    fn test_lowering_array_gpu() {
-        let context = TestContext::new().expect("CUDA device required for the array operation test");
+    /// Compiles `definition` for the device of `context`, runs it with `inputs` followed by zero-filled `outputs` and
+    /// copies the results into `outputs`.
+    fn launch(
+        context: &TestContext,
+        launcher: &mut CudaKernelLauncher,
+        definition: &KernelDefinition,
+        inputs: &[Array],
+        outputs: &mut [Array],
+    ) {
         let target = Target::new(context.capability() / 10, context.capability() % 10).unwrap();
-        let compiler = Compiler::from_env();
-        let mut launcher = CudaKernelLauncher::new(CudaVersion::CUDA_12_0).unwrap();
+        let kernel = definition.verify().unwrap();
+        let kernel = kernel
+            .compile(&Compiler::from_env(), &target, &Options::default(), &KernelSchedule::default())
+            .unwrap();
 
         // SAFETY: Every type matches the CUDA Driver API declaration, and the context outlives every use.
         let (allocate, upload, download, wait) = unsafe {
@@ -10173,6 +10381,43 @@ mod tests {
                 context.load::<unsafe extern "C" fn(*mut c_void) -> i32>(c"cuStreamSynchronize"),
             )
         };
+
+        for output in outputs.iter_mut() {
+            output.storage_bytes_mut().fill(0);
+        }
+
+        // Destroying the context frees the allocations.
+        let mut addresses = Vec::new();
+        for array in inputs.iter().chain(&*outputs) {
+            let bytes = array.storage_bytes();
+            let mut address = 0;
+            assert_eq!(unsafe { allocate(&mut address, bytes.len()) }, 0);
+            assert_eq!(unsafe { upload(address, bytes.as_ptr().cast(), bytes.len()) }, 0);
+            addresses.push(address);
+        }
+        assert_eq!(unsafe { wait(std::ptr::null_mut()) }, 0);
+
+        // SAFETY: The allocations match the verified parameters and outlive the completed launch.
+        unsafe {
+            let pointers = addresses
+                .iter()
+                .map(|&address| CudaDevicePointer::from_c_api(address as usize as *mut c_void).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(launcher.launch(kernel.artifact(), &context.frame(&kernel, &pointers)), Ok(()));
+            assert_eq!(wait(context.stream().to_c_api()), 0);
+            for (output, &address) in outputs.iter_mut().zip(&addresses[inputs.len()..]) {
+                let bytes = output.storage_bytes_mut();
+                assert_eq!(download(bytes.as_mut_ptr().cast(), address, bytes.len()), 0);
+            }
+        }
+    }
+
+    // Compares composed lowerings with the host interpreter on special values, ties and out-of-range shift amounts.
+    #[test]
+    #[ignore = "requires a CUDA device and tileiras"]
+    fn test_lowering_array_gpu() {
+        let context = TestContext::new().expect("CUDA device required for the array operation test");
+        let mut launcher = CudaKernelLauncher::new(CudaVersion::CUDA_12_0).unwrap();
 
         let convert = |array: &Array, data_type| array.convert_element_type(data_type).unwrap();
         let below_half = 0.5f64.next_down();
@@ -10253,34 +10498,8 @@ mod tests {
             let output = operation.infer_output_types(&types, &[]).unwrap().remove(0);
             let definition = fragment_definition(&operation, &types, &output);
             let expected = definition.interpret(inputs.clone(), 1).unwrap().remove(0);
-            let kernel = definition.verify().unwrap();
-            let kernel = kernel.compile(&compiler, &target, &Options::default(), &KernelSchedule::default()).unwrap();
-
             let mut actual = expected.clone();
-            actual.storage_bytes_mut().fill(0);
-
-            // Destroying the context frees the allocations.
-            let mut addresses = Vec::new();
-            for array in inputs.iter().chain([&actual]) {
-                let bytes = array.storage_bytes();
-                let mut address = 0;
-                assert_eq!(unsafe { allocate(&mut address, bytes.len()) }, 0);
-                assert_eq!(unsafe { upload(address, bytes.as_ptr().cast(), bytes.len()) }, 0);
-                addresses.push(address);
-            }
-            assert_eq!(unsafe { wait(std::ptr::null_mut()) }, 0);
-
-            // SAFETY: The allocations match the verified parameters and outlive the completed launch.
-            unsafe {
-                let pointers = addresses
-                    .iter()
-                    .map(|&address| CudaDevicePointer::from_c_api(address as usize as *mut c_void).unwrap())
-                    .collect::<Vec<_>>();
-                assert_eq!(launcher.launch(kernel.artifact(), &context.frame(&kernel, &pointers)), Ok(()));
-                assert_eq!(wait(context.stream().to_c_api()), 0);
-                let bytes = actual.storage_bytes_mut();
-                assert_eq!(download(bytes.as_mut_ptr().cast(), *addresses.last().unwrap(), bytes.len()), 0);
-            }
+            launch(&context, &mut launcher, &definition, &inputs, std::slice::from_mut(&mut actual));
 
             if !output.data_type().is_floating_point() {
                 assert_eq!(actual, expected, "{operation} over {types:?}");
@@ -10305,6 +10524,205 @@ mod tests {
                 );
             }
         }
+        assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
+    }
+
+    // Each step loads what the preceding step stored, either through element pointers under a mask that depends on the
+    // data or through views of single columns. Both loads read stale elements after a TMA store.
+    #[test]
+    #[ignore = "requires a CUDA device and tileiras"]
+    fn test_lowering_stored_tiles_gpu() {
+        #[kernel(crate = "ryft_kernels", grid(
+            i = left.shape()[0].div_ceil(16),
+            j = right.shape()[1].div_ceil(16),
+            k = sequential(left.shape()[1].div_ceil(16)),
+        ))]
+        fn product(
+            #[input(data_type = F32, rank = 2, block = [16, 16], index = [i, k], boundary = in_bounds)] left: &Array,
+            #[input(data_type = F32, rank = 2, block = [16, 16], index = [k, j], boundary = in_bounds)] right: &Array,
+            #[output(
+                data_type = F32,
+                shape = [left.shape()[0], right.shape()[1]],
+                block = [16, 16],
+                index = [i, j],
+                boundary = in_bounds,
+            )]
+            output: &mut Array,
+        ) {
+            if k == 0 {
+                output.store(zeros::<f32>([16, 16]));
+            }
+            let product = left.load().dot(right.load());
+            let selected = product >= product;
+            output.store(output.load_where(selected, 0.0) + product);
+        }
+
+        #[kernel(crate = "ryft_kernels", grid(
+            i = left.shape()[0].div_ceil(16),
+            j = right.shape()[1].div_ceil(16),
+            k = sequential(left.shape()[1].div_ceil(16)),
+        ))]
+        fn row_sums(
+            #[input(data_type = F32, rank = 2, block = [16, 16], index = [i, k], boundary = in_bounds)] left: &Array,
+            #[input(data_type = F32, rank = 2, block = [16, 16], index = [k, j], boundary = in_bounds)] right: &Array,
+            #[output(
+                data_type = F32,
+                shape = [left.shape()[0], right.shape()[1]],
+                block = [16, 16],
+                index = [i, j],
+                boundary = in_bounds,
+            )]
+            terms: &mut Array,
+            #[output(
+                data_type = F32,
+                shape = [left.shape()[0], right.shape()[1].div_ceil(16)],
+                block = [16, 1],
+                index = [i, j],
+                boundary = in_bounds,
+            )]
+            sums: &mut Array,
+        ) {
+            if k == 0 {
+                sums.store(zeros::<f32>([16, 1]));
+            }
+            terms.store(left.load().dot(right.load()));
+            let columns = terms.tiles([16, 1]);
+            let mut total = sums.load();
+            for column in 0..16 {
+                total += columns.load([0, column]);
+            }
+            sums.store(total);
+        }
+
+        const SIDE: usize = 256;
+
+        // Small integers keep every sum exact.
+        let left = (0..SIDE * SIDE).map(|index| ((index * 7 + index / 13) % 9) as f32 - 4.0).collect::<Vec<_>>();
+        let right = (0..SIDE * SIDE).map(|index| ((index * 5 + index / 11) % 7) as f32 - 3.0).collect::<Vec<_>>();
+        let mut products = vec![0f32; SIDE * SIDE];
+        let mut last_terms = vec![0f32; SIDE * SIDE];
+        let mut sums = vec![0f32; SIDE * SIDE / 16];
+        for (index, product) in products.iter_mut().enumerate() {
+            let (row, column) = (index / SIDE, index % SIDE);
+            let term = |step: usize| left[row * SIDE + step] * right[step * SIDE + column];
+            *product = (0..SIDE).map(term).sum();
+            last_terms[index] = (SIDE - 16..SIDE).map(term).sum();
+            sums[index / 16] += *product;
+        }
+
+        let matrix = |columns, values| Array::matrix(SIDE, columns, values).unwrap();
+        let inputs = [matrix(SIDE, left), matrix(SIDE, right)];
+        let r#type = inputs[0].r#type().into_owned();
+        let context = TestContext::new().expect("CUDA device required for the stored tile test");
+        let mut launcher = CudaKernelLauncher::new(CudaVersion::CUDA_12_0).unwrap();
+        for (name, definition, expected) in [
+            ("product", product::definition(&r#type, &r#type).unwrap(), vec![matrix(SIDE, products)]),
+            (
+                "row_sums",
+                row_sums::definition(&r#type, &r#type).unwrap(),
+                vec![matrix(SIDE, last_terms), matrix(SIDE / 16, sums)],
+            ),
+        ] {
+            let mut actual = expected.clone();
+            launch(&context, &mut launcher, &definition, &inputs, &mut actual);
+            let wrong = actual.iter().zip(&expected).map(|(actual, expected)| {
+                let [actual, expected] = [actual, expected].map(|array| array.elements::<f32>().unwrap());
+                actual.iter().zip(&expected).filter(|(actual, expected)| actual != expected).count()
+            });
+            assert_eq!(wrong.sum::<usize>(), 0, "wrong elements in `{name}`");
+        }
+        assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
+    }
+
+    // Each step loads a tile of the output, updates it and stores it back. With element pointers, `tileiras` 13.3 omits
+    // the barrier between the load and the store in the first three kernels. The inputs of the first two kernels also
+    // use element pointers because a load through a view would add a barrier to the same loop.
+    // Loading the input first and repeating the step makes it likely that one thread overtakes another.
+    #[test]
+    #[ignore = "requires a CUDA device and tileiras"]
+    fn test_lowering_rearranged_windows_gpu() {
+        #[kernel(crate = "ryft_kernels", grid(i = 16, j = 16, k = sequential(8)))]
+        fn sliced(
+            #[input(data_type = F32, rank = 2, block = [16, 16], index = [i, j], boundary = in_bounds)] input: &Array,
+            #[output(
+                data_type = F32,
+                shape = [256, 256],
+                block = [16, 16],
+                index = [i, j],
+                boundary = in_bounds,
+            )]
+            output: &mut Array,
+        ) {
+            if k == 0 {
+                output.store(zeros::<f32>([16, 16]));
+            }
+            let values = input.slice([4..12, 4..12]).load();
+            let window = output.slice([4..12, 4..12]);
+            window.store((window.load() + values).transpose([1, 0]));
+        }
+
+        #[kernel(crate = "ryft_kernels", grid(i = 16, j = 64, k = sequential(4)))]
+        fn regrouped(
+            #[input(data_type = F32, rank = 2, block = [16, 4], index = [i, j], boundary = masked)] input: &Array,
+            #[output(data_type = F32, shape = [256, 256], block = [16, 4], index = [i, j], boundary = masked)]
+            output: &mut Array,
+        ) {
+            if k == 0 {
+                output.store(zeros::<f32>([16, 4]));
+            }
+            let sum = output.load_or(0.0) + input.load_or(0.0);
+            output.store(sum.transpose([1, 0]).reshape([16, 4]));
+        }
+
+        // No element moves here, but the threads load the output in the layout of the column sums.
+        #[kernel(crate = "ryft_kernels", grid(i = 16, j = 128, k = sequential(16)))]
+        fn shifted(
+            #[input(data_type = F32, rank = 2, block = [16, 2], index = [i, j], boundary = masked)] input: &Array,
+            #[output(data_type = F32, shape = [256, 256], block = [16, 2], index = [i, j], boundary = masked)]
+            output: &mut Array,
+        ) {
+            if k == 0 {
+                output.store(zeros::<f32>([16, 2]));
+            }
+            let sums = input.load_or(0.0).sum([0]);
+            output.store(output.load_or(0.0) + sums.broadcast([16, 2], [1]));
+        }
+
+        // The last row and column of blocks end outside of the array. The view has to end there as well, and the
+        // missing elements take the fallback value.
+        #[kernel(crate = "ryft_kernels", grid(i = 32, j = 32, k = sequential(4)))]
+        fn clipped(
+            #[input(data_type = F32, rank = 2, block = [8, 8], index = [i, j], boundary = masked)] input: &Array,
+            #[output(data_type = F32, shape = [251, 251], block = [8, 8], index = [i, j], boundary = masked)]
+            output: &mut Array,
+        ) {
+            if k == 0 {
+                output.store(zeros::<f32>([8, 8]));
+            }
+            let sum = output.load_or(2.0) + input.load_or(0.0);
+            output.store(sum.transpose([1, 0]));
+        }
+
+        const SIDE: usize = 256;
+
+        let values = (0..SIDE * SIDE).map(|index| (index % 251) as f32).collect::<Vec<_>>();
+        let input = Array::matrix(SIDE, SIDE, values).unwrap();
+        let context = TestContext::new().expect("CUDA device required for the rearranged window test");
+        let mut launcher = CudaKernelLauncher::new(CudaVersion::CUDA_12_0).unwrap();
+        let mut wrong = Vec::new();
+        for (name, definition) in [
+            ("sliced", sliced::definition(&input.r#type()).unwrap()),
+            ("regrouped", regrouped::definition(&input.r#type()).unwrap()),
+            ("shifted", shifted::definition(&input.r#type()).unwrap()),
+            ("clipped", clipped::definition(&input.r#type()).unwrap()),
+        ] {
+            let expected = definition.interpret(vec![input.clone()], 1 << 16).unwrap();
+            let mut actual = expected.clone();
+            launch(&context, &mut launcher, &definition, std::slice::from_ref(&input), &mut actual);
+            let [actual, expected] = [&actual, &expected].map(|arrays| arrays[0].elements::<f32>().unwrap());
+            wrong.push((name, actual.iter().zip(&expected).filter(|(actual, expected)| actual != expected).count()));
+        }
+        assert_eq!(wrong, [("sliced", 0), ("regrouped", 0), ("shifted", 0), ("clipped", 0)]);
         assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
     }
 

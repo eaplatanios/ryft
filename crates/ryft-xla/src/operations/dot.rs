@@ -2257,9 +2257,16 @@ mod tests {
                 DotPrecision::default(),
                 accumulation_type,
                 None,
+                None,
             )?;
-            let product =
-                left.dot_with_configuration(&right, &dimensions, DotPrecision::default(), accumulation_type, None)?;
+            let product = left.dot_with_configuration(
+                &right,
+                &dimensions,
+                DotPrecision::default(),
+                accumulation_type,
+                None,
+                None,
+            )?;
             assert_eq!(product.copy_to_host_bytes()?, reference_product.logical_bytes(), "{data_type}");
         }
         assert_eq!(

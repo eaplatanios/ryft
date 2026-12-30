@@ -1,3 +1,7 @@
+//! Expansion of the [`kernel`](crate::kernel) attribute. [`KernelParser`] checks the function signature, parameter
+//! annotations and grid. [`KernelCodeGenerator`] translates the body into tracing calls for a kernel definition or an
+//! inline helper. Each [`Scope`] tracks the bindings visible in its region and the assignments that leave it.
+
 use std::cell::Cell;
 use std::fmt::Display;
 use std::rc::Rc;
@@ -32,7 +36,6 @@ mod views;
 
 const CRATE_ARGUMENT: Symbol = Symbol::new("crate");
 const INLINE_ARGUMENT: Symbol = Symbol::new("inline");
-const INLINE_HELPERS_ARGUMENT: Symbol = Symbol::new("inline_helpers");
 const BATCH_ARGUMENT: Symbol = Symbol::new("batch");
 const EXTENSION_ARGUMENT: Symbol = Symbol::new("extension");
 const REQUIRES_ARGUMENT: Symbol = Symbol::new("requires");
@@ -349,7 +352,7 @@ impl KernelCodeGenerator {
         }
 
         for helper in &mut self.inline_helpers {
-            paths.visit_path_mut(&mut helper.path);
+            helper.rebase_path(&mut paths);
         }
 
         if let Some(requirement) = requirement {
@@ -358,7 +361,9 @@ impl KernelCodeGenerator {
 
         for axis in grid.iter_mut().flatten() {
             match &mut axis.extent {
-                GridExtent::Static(extent) => paths.visit_expr_mut(extent),
+                GridExtent::Static(extent) | GridExtent::Prefetch { maximum: extent, .. } => {
+                    paths.visit_expr_mut(extent)
+                }
                 GridExtent::Cyclic(call) | GridExtent::Grouped(call) => paths.visit_expr_call_mut(call),
                 GridExtent::Symbolic(_) => {}
             }
@@ -373,12 +378,7 @@ impl KernelCodeGenerator {
                 paths.visit_expr_mut(elements);
             }
 
-            if let Some(
-                Peer::GatheredInput { ranks: Some(ranks), .. }
-                | Peer::SummedInput { ranks: Some(ranks), .. }
-                | Peer::MulticastOutput { ranks: Some(ranks) },
-            ) = &mut parameter.peer
-            {
+            if let Some(ranks) = &mut parameter.peer_ranks {
                 paths.visit_expr_mut(ranks);
             }
 
@@ -433,7 +433,7 @@ impl KernelCodeGenerator {
         if self.has_expanded_axis() { format_ident!("__kernel_axis_{index}").to_token_stream() } else { quote!(#index) }
     }
 
-    /// The portable callable accepts only local kernels with concrete grids and the portable operation family.
+    /// A local, portable kernel can be called directly when its arguments determine every grid extent.
     fn definition_only(&self) -> bool {
         self.extension.is_some()
             || self.axes().iter().any(|axis| matches!(axis.extent, GridExtent::Symbolic(_)))
@@ -948,21 +948,19 @@ impl KernelCodeGenerator {
             .filter(|attribute| self.definition_only() || attribute.path().is_ident("cfg"))
             .partition(|attribute| attribute.path().is_ident("cfg") || attribute.path().is_ident("doc"));
 
-        let mut peers = Vec::new();
         let mut rank_count = None;
+        for ranks in self.parameters.iter().filter_map(|parameter| parameter.peer_ranks.as_deref()) {
+            if rank_count.is_some() {
+                return Err(syn::Error::new_spanned(ranks, "only one kernel parameter can specify `ranks`"));
+            }
+            let ranks = self.generate_peer_ranks(ranks)?;
+            rank_count = Some(quote!(let __kernel_ranks = #ranks;));
+        }
+
+        let mut peers = Vec::new();
         let mut gathered_type = TokenStream::new();
         for (index, parameter) in self.parameters.iter().enumerate() {
             let Some(peer) = &parameter.peer else { continue };
-            if let Peer::GatheredInput { ranks: Some(ranks), .. }
-            | Peer::SummedInput { ranks: Some(ranks), .. }
-            | Peer::MulticastOutput { ranks: Some(ranks) } = peer
-            {
-                if rank_count.is_some() {
-                    return Err(syn::Error::new_spanned(ranks, "only one kernel parameter can specify `ranks`"));
-                }
-                let ranks = self.generate_peer_ranks(ranks)?;
-                rank_count = Some(quote!(let __kernel_ranks = #ranks;));
-            }
             peers.push(match peer {
                 Peer::Input { source, chunk_elements: None } => {
                     quote!(#kernels::PeerBinding::Input { parameter: #index, source: #source })
@@ -973,10 +971,10 @@ impl KernelCodeGenerator {
                         parameter: #index, source: #source, chunk_elements: #elements,
                     })
                 }
-                Peer::GatheredInput { source, ranks, chunk_elements } => {
+                Peer::GatheredInput { source, chunk_elements } => {
                     let name = &parameter.name;
                     let local = &self.parameters[*source].name;
-                    gathered_type = if ranks.is_some() {
+                    gathered_type = if rank_count.is_some() {
                         quote!(let #name = &#kernels::PeerKernel::gathered_type_for_ranks(#local, __kernel_ranks)?;)
                     } else {
                         quote!(let #name = &#kernels::PeerKernel::gathered_type(#local)?;)
@@ -991,11 +989,11 @@ impl KernelCodeGenerator {
                         parameter: #index, source: #source, chunk_elements: #elements,
                     })
                 }
-                Peer::SummedInput { source, .. } => {
+                Peer::SummedInput { source } => {
                     quote!(#kernels::PeerBinding::SummedInput { parameter: #index, source: #source })
                 }
                 Peer::Output => quote!(#kernels::PeerBinding::Output { parameter: #index }),
-                Peer::MulticastOutput { .. } => quote!(#kernels::PeerBinding::MulticastOutput { parameter: #index }),
+                Peer::MulticastOutput => quote!(#kernels::PeerBinding::MulticastOutput { parameter: #index }),
             });
         }
 
@@ -1064,12 +1062,12 @@ impl KernelCodeGenerator {
         let checks = self.arguments().map(|parameter| {
             let Parameter { name, access, data_type, shape, .. } = parameter;
             match &parameter.peer {
-                Some(Peer::Input { source, .. } | Peer::SummedInput { source, .. }) => {
+                Some(Peer::Input { source, .. } | Peer::SummedInput { source }) => {
                     let source = &self.parameters[*source].name;
                     return quote!(let #name = #source;);
                 }
                 Some(Peer::GatheredInput { .. }) => return TokenStream::new(),
-                Some(Peer::Output | Peer::MulticastOutput { .. }) => unreachable!(),
+                Some(Peer::Output | Peer::MulticastOutput) => unreachable!(),
                 None => {}
             }
             let ShapeAnnotation::Rank(rank) = shape else { unreachable!() };
@@ -1169,6 +1167,7 @@ impl KernelCodeGenerator {
         let metadata = self.generate_metadata_bindings(&scope);
         let context_import = scope.context_import(core);
         let companion = (!self.definition_only()).then(|| self.generate_callable(function, true));
+
         Ok(quote! {
             #[doc = #module_documentation]
             #(#module_attributes)*
@@ -1237,12 +1236,33 @@ impl KernelCodeGenerator {
             .map(|(index, GridAxis { name, extent, sequential })| {
                 let binding = self.axis_binding(index);
                 let name = name.unraw().to_string();
+                let mut prefetch = TokenStream::new();
                 let extent = match extent {
                     GridExtent::Static(shape) => {
                         let shape = self.generate_size(shape, None)?;
                         quote!(#core::Dimension::Static(#shape))
                     }
                     GridExtent::Symbolic(name) => quote!(#core::Dimension::Dynamic(::core::clone::Clone::clone(#name))),
+                    GridExtent::Prefetch { parameter, maximum } => {
+                        let Some(index) = self.prefetches().position(|input| same_name(&input.name, parameter)) else {
+                            return Err(syn::Error::new_spanned(
+                                parameter,
+                                "kernel grid `prefetch` requires a `#[prefetch]` parameter",
+                            ));
+                        };
+                        prefetch = quote!(.with_prefetch(#index));
+
+                        // Dimension bounds have an exclusive upper endpoint. Use the same checked addition as shapes.
+                        let upper = self.generate_size(&syn::parse_quote!((#maximum) + 1), None)?;
+                        let parameter = parameter.unraw().to_string();
+                        quote! {
+                            #core::DimensionVariable::new(
+                                #parameter,
+                                #core::DimensionBounds::non_negative(::core::option::Option::Some(#upper))
+                                    .map_err(#kernels::GridError::from)?,
+                            )
+                        }
+                    }
                     GridExtent::Cyclic(call) => {
                         let workers = self.generate_size(&call.args[0], None)?;
                         let rounds = self.generate_size(&call.args[1], None)?;
@@ -1274,6 +1294,7 @@ impl KernelCodeGenerator {
                         #kernels::GridExecution::#execution,
                     )
                     .with_name(#name)?
+                    #prefetch
                 };
                 if expanded {
                     Ok(quote! {
@@ -1435,7 +1456,7 @@ impl KernelCodeGenerator {
             syn::Expr::ForLoop(loop_expression) => return self.generate_loop(loop_expression, scope),
             syn::Expr::While(loop_expression) => return self.generate_while_loop(loop_expression, scope),
             syn::Expr::If(condition) if !condition.attrs.is_empty() => {
-                return Ok(self.generate_specialized_condition(condition, scope, false)?.tokens);
+                return Ok(self.generate_specialized_condition(condition, scope, None)?.tokens);
             }
             syn::Expr::If(condition) => return self.generate_condition(condition, scope),
             syn::Expr::Binary(binary) => {
@@ -1536,23 +1557,6 @@ impl KernelCodeGenerator {
             return Err(syn::Error::new_spanned(local, "kernel `let else` is unsupported"));
         }
 
-        if !local.attrs.is_empty() {
-            let (syn::Pat::Ident(pattern), syn::Expr::If(condition)) = (&local.pat, unparen(&initializer.expr)) else {
-                return Err(syn::Error::new_spanned(
-                    local,
-                    "`#[specialize]` requires a named local initialized by an `if` expression",
-                ));
-            };
-
-            let name = scope.validate_new_name(pattern, "locals", true)?.clone();
-            let value = self.generate_specialized_condition(condition, scope, true)?;
-            scope
-                .bindings
-                .push(Binding { kind: value.kind, ..Binding::local(name, pattern.mutability.is_some()) });
-
-            return Ok(quote!(let #pattern = #value;));
-        }
-
         let (pattern, is_dimension) = match &local.pat {
             syn::Pat::Ident(pattern) => (pattern, false),
             syn::Pat::Type(syn::PatType { pat: pattern, ty, .. })
@@ -1563,11 +1567,20 @@ impl KernelCodeGenerator {
                 }
                 (pattern, true)
             }
-            syn::Pat::Tuple(tuple) => return self.generate_tuple_local(tuple, &initializer.expr, scope),
+            syn::Pat::Tuple(tuple) if local.attrs.is_empty() => {
+                return self.generate_tuple_local(tuple, &initializer.expr, scope);
+            }
+            _ if !local.attrs.is_empty() => {
+                return Err(syn::Error::new_spanned(
+                    &local.pat,
+                    "`#[specialize]` requires a named local initialized by an `if` expression",
+                ));
+            }
             _ => return Err(syn::Error::new_spanned(&local.pat, "unsupported kernel local pattern")),
         };
 
-        if !is_dimension
+        if local.attrs.is_empty()
+            && !is_dimension
             && let syn::Expr::MethodCall(call) = unparen(&initializer.expr)
             && (call.method == "pad" || call.method == "tiles" || is_view(&initializer.expr))
         {
@@ -1575,14 +1588,26 @@ impl KernelCodeGenerator {
         }
 
         let name = scope.validate_new_name(pattern, "locals", true)?.clone();
-        let value = if is_dimension {
+        let value = if !local.attrs.is_empty() {
+            let syn::Expr::If(condition) = unparen(&initializer.expr) else {
+                return Err(syn::Error::new_spanned(
+                    &initializer.expr,
+                    "`#[specialize]` requires a named local initialized by an `if` expression",
+                ));
+            };
+            let result = if is_dimension { Self::generate_dimension } else { Self::generate_static_output };
+            self.generate_specialized_condition(condition, scope, Some(result))?
+        } else if is_dimension {
             self.generate_dimension(&initializer.expr, scope)?
         } else {
             self.generate_value(&initializer.expr, scope)?
         };
-        scope
-            .bindings
-            .push(Binding { name, mutable: pattern.mutability.is_some(), assigned: false, kind: value.kind });
+
+        scope.bindings.push(Binding {
+            declared_dimension: is_dimension,
+            kind: value.kind,
+            ..Binding::local(name, pattern.mutability.is_some())
+        });
 
         Ok(quote!(let #pattern = #value;))
     }
@@ -1597,14 +1622,19 @@ impl KernelCodeGenerator {
         if let syn::Expr::Tuple(tuple) = unparen(target) {
             return self.generate_tuple_assignment(tuple, value, scope);
         }
+
         let index = scope.assignment_index(target)?;
-        let value = if index < scope.static_boundary {
+        let value = if scope.bindings[index].declared_dimension {
+            self.generate_dimension(value, scope)?
+        } else if index < scope.static_boundary {
             self.generate_static_output(value, scope)?
         } else {
             self.generate_value(value, scope)?
         };
+
         scope.bindings[index].assigned = true;
         scope.bindings[index].kind = value.kind;
+
         let name = &scope.bindings[index].name;
         Ok(quote!(#name = #value;))
     }
@@ -1623,6 +1653,17 @@ impl KernelCodeGenerator {
     /// helper calls (e.g., `zeros::<T>(shape)` and `select(mask, on_true, on_false)`), arithmetic, logic, comparisons,
     /// negation, casts, and literals.
     fn generate_unscoped_value(&self, expression: &syn::Expr, scope: &Scope) -> syn::Result<GeneratedValue> {
+        self.generate_expression(expression, scope, false)
+    }
+
+    /// Propagates a declared dimension through arithmetic and branch results. Other subexpressions, including the
+    /// arguments of a helper returning a dimension, still determine their own types.
+    fn generate_expression(
+        &self,
+        expression: &syn::Expr,
+        scope: &Scope,
+        dimension: bool,
+    ) -> syn::Result<GeneratedValue> {
         let core = &self.core;
         let tokens = match unparen(expression) {
             syn::Expr::Path(path)
@@ -1632,19 +1673,22 @@ impl KernelCodeGenerator {
                 if is_reserved(name) {
                     return Err(syn::Error::new_spanned(name, "kernel bodies cannot use reserved `__kernel_` names"));
                 }
+
                 if scope.tile(name).is_some() {
                     return Err(syn::Error::new_spanned(name, "tile views require a load or store"));
                 }
+
                 if scope.view(name).is_some() {
                     return Err(syn::Error::new_spanned(name, VIEW_ACCESSES_ERROR));
                 }
+
                 if scope.static_indices.iter().any(|index| same_name(index, name)) {
                     return Err(syn::Error::new_spanned(
                         name,
-                        "unrolled kernel indices are only staged in dimension arithmetic and tile indices, so use \
-                         `scalar::<T>(index)` in array arithmetic",
+                        "use `scalar::<T>(index)` to materialize an unrolled kernel index as an array",
                     ));
                 }
+
                 let binding = scope.read_binding(name)?;
                 return Ok(GeneratedValue { tokens: quote!(#name.clone()), kind: binding.kind });
             }
@@ -1654,8 +1698,11 @@ impl KernelCodeGenerator {
                     "place `#[specialize]` on the `let` binding of a value-producing `if`",
                 ));
             }
-            syn::Expr::If(condition) => return self.generate_value_condition(condition, scope),
-            syn::Expr::MethodCall(call) => return self.generate_method_call(call, scope),
+            syn::Expr::If(condition) => {
+                let result = if dimension { Self::generate_dimension } else { Self::generate_value };
+                return self.generate_value_condition(condition, scope, result);
+            }
+            syn::Expr::MethodCall(call) => return self.generate_method_call(call, scope, dimension),
             syn::Expr::Call(call) => return self.generate_call(call, scope, CallResults::Single),
             syn::Expr::Binary(binary) => match binary.op {
                 syn::BinOp::Eq(_)
@@ -1664,7 +1711,7 @@ impl KernelCodeGenerator {
                 | syn::BinOp::Le(_)
                 | syn::BinOp::Gt(_)
                 | syn::BinOp::Ge(_) => self.generate_comparison(binary, scope)?,
-                _ => return self.generate_arithmetic(binary, scope),
+                _ => return self.generate_arithmetic(binary, scope, dimension),
             },
             syn::Expr::Unary(unary) => self.generate_unary(unary, scope)?,
             syn::Expr::Cast(cast) => self.generate_cast(cast, scope)?,
@@ -1900,7 +1947,12 @@ impl KernelCodeGenerator {
     /// and `>>`, into the corresponding elementwise array operation or checked dimension operation when an input is a
     /// first-class `Dimension`. `&&` and `||` are rejected, because both inputs of a staged predicate are always
     /// evaluated.
-    fn generate_arithmetic(&self, binary: &syn::ExprBinary, scope: &Scope) -> syn::Result<GeneratedValue> {
+    fn generate_arithmetic(
+        &self,
+        binary: &syn::ExprBinary,
+        scope: &Scope,
+        dimension: bool,
+    ) -> syn::Result<GeneratedValue> {
         let function = match binary.op {
             syn::BinOp::Add(_) => ("add", BinaryFunction::ArrayOrDimension("Add")),
             syn::BinOp::Sub(_) => ("sub", BinaryFunction::ArrayOrDimension("Sub")),
@@ -1926,7 +1978,7 @@ impl KernelCodeGenerator {
             }
             _ => return Err(syn::Error::new_spanned(binary.op, "unsupported kernel arithmetic operator")),
         };
-        self.generate_binary(function, &binary.left, &binary.right, scope)
+        self.generate_binary(function, &binary.left, &binary.right, scope, dimension)
     }
 
     /// Lowers a binary operator or math function. Grid and tile coordinates use checked dimension operations with other
@@ -1937,13 +1989,18 @@ impl KernelCodeGenerator {
         left: &syn::Expr,
         right: &syn::Expr,
         scope: &Scope,
+        dimension: bool,
     ) -> syn::Result<GeneratedValue> {
-        // A static expression becomes a constant dimension only if the other input is a dimension.
+        // A declared dimension fixes both inputs. Otherwise, a static expression becomes a constant dimension only if
+        // the other input is a dimension.
         let generate_static = |input: &syn::Expr, other: ValueKind| match (binary, other) {
             (BinaryFunction::ArrayOrDimension(_), ValueKind::Dimension) => self.generate_dimension(input, scope),
             _ => self.generate_value(input, scope),
         };
-        let (left_value, right_value) = if scope.static_dependency(right).is_some() {
+
+        let (left_value, right_value) = if dimension && matches!(binary, BinaryFunction::ArrayOrDimension(_)) {
+            (self.generate_dimension(left, scope)?, self.generate_dimension(right, scope)?)
+        } else if scope.static_dependency(right).is_some() {
             let left_value = self.generate_value(left, scope)?;
             let right_value = generate_static(right, left_value.kind)?;
             (left_value, right_value)
@@ -2000,14 +2057,13 @@ impl KernelCodeGenerator {
         let Self { kernels, core, .. } = self;
         let tokens = if scope.static_dependency(expression).is_some() {
             let constant = self.generate_static_dimension(expression, scope)?;
-            let value = quote! {
+            quote! {
                 __kernel_context.lift(#core::ArrayIrValue::Dimension(
                     #core::DimensionValue::constant(#constant)?,
                 ))?
-            };
-            self.generate_scoped_value(expression.span(), value, scope)
+            }
         } else {
-            let value = self.generate_value(expression, scope)?;
+            let value = self.generate_expression(expression, scope, true)?;
             match value.kind {
                 ValueKind::Dimension => value.tokens,
                 ValueKind::ArrayOrDimension | ValueKind::Unknown => {
@@ -2018,6 +2074,7 @@ impl KernelCodeGenerator {
                 }
             }
         };
+        let tokens = self.generate_scoped_value(expression.span(), tokens, scope);
         Ok(GeneratedValue { tokens, kind: ValueKind::Dimension })
     }
 
@@ -2044,9 +2101,9 @@ impl KernelCodeGenerator {
     }
 
     /// Generates the lowering of `left op right`, where `op` is one of `==`, `!=`, `<`, `<=`, `>`, and `>=`, into a
-    /// comparison through the `Compare` capability. A dimension expression compared with an integer literal on either
-    /// side is compared as a dimension with a constant through `compare_dimension` (e.g., `k == 0`), which is the form
-    /// of the first step predicates that kernel initialization recognizes.
+    /// comparison through the `Compare` capability. A dimension compared with a static expression on either side
+    /// uses `compare_dimension` with a constant. Kernel initialization recognizes first step predicates in this form
+    /// (e.g., `k == 0`).
     fn generate_comparison(&self, binary: &syn::ExprBinary, scope: &Scope) -> syn::Result<TokenStream> {
         let Self { kernels, core, .. } = self;
 
@@ -2060,30 +2117,32 @@ impl KernelCodeGenerator {
             _ => return Err(syn::Error::new_spanned(binary.op, "unsupported kernel comparison operator")),
         };
 
-        let left = self.generate_value(&binary.left, scope)?;
-        let right = self.generate_value(&binary.right, scope)?;
-
-        let dimension = match (integer_literal(&binary.left), integer_literal(&binary.right)) {
-            (None, Some(literal)) if left.kind == ValueKind::Dimension => {
-                Some((&left, direction, parse_integer(literal)?))
-            }
-            (Some(literal), None) if right.kind == ValueKind::Dimension => {
-                Some((&right, mirrored, parse_integer(literal)?))
-            }
-            _ => None,
-        };
-
-        if let Some((value, direction, constant)) = dimension {
+        let compare_dimension = |value: GeneratedValue, direction: &str, expression: &syn::Expr| {
             let direction = format_ident!("{}", direction);
-            return Ok(quote! {
+            let constant = self.generate_static_dimension(expression, scope)?;
+            Ok(quote! {
                 #kernels::KernelContextExtension::compare_dimension(
                     &__kernel_context,
                     &(#value),
                     #core::ComparisonDirection::#direction,
                     #constant,
                 )?
-            });
-        }
+            })
+        };
+
+        let (left, right) = if scope.static_dependency(&binary.left).is_some() {
+            let right = self.generate_value(&binary.right, scope)?;
+            if right.kind == ValueKind::Dimension {
+                return compare_dimension(right, mirrored, &binary.left);
+            }
+            (self.generate_value(&binary.left, scope)?, right)
+        } else {
+            let left = self.generate_value(&binary.left, scope)?;
+            if left.kind == ValueKind::Dimension && scope.static_dependency(&binary.right).is_some() {
+                return compare_dimension(left, direction, &binary.right);
+            }
+            (left, self.generate_value(&binary.right, scope)?)
+        };
 
         let direction = format_ident!("{}", direction);
 
@@ -2317,7 +2376,7 @@ struct KernelParser {
     /// Whether the function stages array operations directly in its caller's trace.
     inline: bool,
 
-    /// Complete paths listed in `inline_helpers(...)`.
+    /// Complete paths listed in `inline(...)`.
     inline_helpers: Vec<InlineHelper>,
 
     /// The `batch` option and its argument names, in packing order.
@@ -2339,10 +2398,10 @@ struct KernelParser {
 impl KernelParser {
     /// Creates a new [`KernelParser`] from the arguments of the [`kernel`](crate::kernel) attribute. The `crate`
     /// argument selects the kernel namespace (defaulting to `::ryft::kernels`), and `inline` selects helper generation.
-    /// Both modes support `inline_helpers(...)` and an explicit operation family in `extension`. For a launch,
+    /// Both modes support `inline(...)` and an explicit operation family in `extension`. For a launch,
     /// `batch(...)` selects read-only arguments, `requires` sets a shape constraint and `grid(...)` declares the grid
     /// axes. Each [`GridAxis`] has a unique name and is written as `name = extent`, `name = parallel(extent)`, or
-    /// `name = sequential(extent)`, where `extent` is shape metadata or `symbolic(name)`. Argument errors are collected
+    /// `name = sequential(extent)`, where [`GridExtent`] describes the allowed extents. Argument errors are collected
     /// for [`Self::extract_code_generator`] to report alongside errors in the function.
     fn new(attributes: TokenStream) -> Self {
         let mut kernels = Attribute::<syn::Path>::new(CRATE_ARGUMENT);
@@ -2354,16 +2413,17 @@ impl KernelParser {
         let mut grid = None::<Vec<GridAxis>>;
         let parser = syn::meta::parser(|meta| match &meta.path {
             path if path == &CRATE_ARGUMENT => kernels.set(&meta),
-            path if path == &INLINE_ARGUMENT => inline.set(&meta),
-            path if path == &INLINE_HELPERS_ARGUMENT => {
+            // A list names the helpers that this function calls. The bare argument makes the function itself a helper.
+            path if path == &INLINE_ARGUMENT && meta.input.peek(syn::token::Paren) => {
                 if inline_helpers.is_some() {
-                    return Err(syn::Error::new_spanned(path, "duplicate ryft attribute `inline_helpers`"));
+                    return Err(syn::Error::new_spanned(path, "duplicate ryft attribute `inline(...)`"));
                 }
 
                 inline_helpers = Some(InlineHelper::parse(&meta)?);
 
                 Ok(())
             }
+            path if path == &INLINE_ARGUMENT => inline.set(&meta),
             path if path == &BATCH_ARGUMENT => {
                 if batch.is_some() {
                     return Err(syn::Error::new_spanned(path, "duplicate ryft attribute `batch`"));
@@ -2456,7 +2516,7 @@ impl KernelParser {
                 Ok(())
             }
             _ => Err(meta.error(format_args!(
-                "unsupported `kernel` argument `{}` (expected `crate = \"...\"`, `inline`, `inline_helpers(...)`, \
+                "unsupported `kernel` argument `{}` (expected `crate = \"...\"`, `inline`, `inline(...)`, \
                 `batch(...)`, `extension = ...`, `requires = ...`, or `grid(...)`)",
                 meta.path.to_compact_string(),
             ))),
@@ -2880,18 +2940,16 @@ impl KernelParser {
                 Err(meta.error("`shape` and `tile` metadata are only supported for kernel outputs"))
             }
             _ => {
-                let supported = if multicast.is_set() {
+                let supported = if multicast.is_set() || peer_output.is_set() {
                     "`ranks`, `data_type`, `shape`, `tile`, `block`, `index`, `start`, or `boundary`"
-                } else if is_output && !peer_output.is_set() && !data_type.is_set() {
+                } else if is_output && !data_type.is_set() {
                     "`peer`, `multicast`, `data_type`, `shape`, `tile`, `block`, `index`, `start`, or `boundary`"
                 } else if is_output {
                     "`data_type`, `shape`, `tile`, `block`, `index`, `start`, or `boundary`"
-                } else if gather.is_set() {
+                } else if gather.is_set() || peer_input.is_set() {
                     "`ranks`, `chunk_elements`, `block`, `index`, `start`, or `boundary`"
                 } else if sum.is_set() {
                     "`ranks`, `block`, `index`, `start`, or `boundary`"
-                } else if peer_input.is_set() {
-                    "`chunk_elements`, `block`, `index`, `start`, or `boundary`"
                 } else if access == Access::Input && !data_type.is_set() && !rank.is_set() {
                     "`data_type`, `rank`, `peer`, `gather`, `sum`, `block`, `index`, `start`, or `boundary`"
                 } else {
@@ -2925,11 +2983,11 @@ impl KernelParser {
         if peer_output.is_set() && multicast.is_set() {
             return Err(syn::Error::new_spanned(annotation, "a kernel output cannot combine `peer` and `multicast`"));
         }
-        if is_output && !multicast.is_set() && ranks.is_set() {
-            return Err(syn::Error::new_spanned(ranks.tokens(), "output `ranks` requires `multicast`"));
+        if is_output && !peer_output.is_set() && !multicast.is_set() && ranks.is_set() {
+            return Err(syn::Error::new_spanned(ranks.tokens(), "output `ranks` requires `peer` or `multicast`"));
         }
-        if !is_output && !gathered && !summed && ranks.is_set() {
-            return Err(syn::Error::new_spanned(ranks.tokens(), "`ranks` requires `gather` or `sum`"));
+        if !is_output && binding.is_none() && ranks.is_set() {
+            return Err(syn::Error::new_spanned(ranks.tokens(), "`ranks` requires `peer`, `gather`, or `sum`"));
         }
         if summed && chunk_elements.is_set() {
             return Err(syn::Error::new_spanned(chunk_elements.tokens(), "`sum` does not accept `chunk_elements`"));
@@ -2937,6 +2995,8 @@ impl KernelParser {
         if gathered && previous.iter().any(|input| matches!(input.peer, Some(Peer::GatheredInput { .. }))) {
             return Err(syn::Error::new_spanned(annotation, "only one kernel input can be gathered"));
         }
+
+        let peer_ranks = ranks.get().map(Box::new);
         if let Some((key, peer)) = binding {
             if data_type.is_set() || rank.is_set() {
                 return Err(syn::Error::new_spanned(
@@ -2950,12 +3010,11 @@ impl KernelParser {
                 .ok_or_else(|| syn::Error::new_spanned(peer, format!("`{key}` must name an earlier local `input`")))?;
             let input = &previous[source];
             let ShapeAnnotation::Rank(rank) = input.shape else { unreachable!() };
-            let ranks = ranks.get().map(Box::new);
             let chunk_elements = chunk_elements.get().map(Box::new);
             let peer = if gathered {
-                Peer::GatheredInput { source, ranks, chunk_elements }
+                Peer::GatheredInput { source, chunk_elements }
             } else if summed {
-                Peer::SummedInput { source, ranks }
+                Peer::SummedInput { source }
             } else {
                 Peer::Input { source, chunk_elements }
             };
@@ -2963,6 +3022,7 @@ impl KernelParser {
                 name,
                 access,
                 peer: Some(peer),
+                peer_ranks,
                 data_type: input.data_type.clone(),
                 generic_element: input.generic_element,
                 shape: ShapeAnnotation::Rank(rank),
@@ -2994,12 +3054,9 @@ impl KernelParser {
             }
         };
 
-        let peer = if multicast.is_set() {
-            Some(Peer::MulticastOutput { ranks: ranks.get().map(Box::new) })
-        } else {
-            peer_output.is_set().then_some(Peer::Output)
-        };
-        Ok(Parameter { name, access, peer, data_type, generic_element, shape, window })
+        let peer =
+            if multicast.is_set() { Some(Peer::MulticastOutput) } else { peer_output.is_set().then_some(Peer::Output) };
+        Ok(Parameter { name, access, peer, peer_ranks, data_type, generic_element, shape, window })
     }
 
     /// Extracts the [`Window`] of a kernel parameter from the `tile`, `block`, `index`, `start`, and `boundary`
@@ -3165,6 +3222,9 @@ struct Parameter {
     /// Binding to a group of devices, if present.
     peer: Option<Peer>,
 
+    /// Number of devices for all peer bindings, if this parameter declares it.
+    peer_ranks: Option<Box<syn::Expr>>,
+
     /// `DataType` variant (e.g., `F32`) or element type parameter (e.g., `T`).
     data_type: syn::Ident,
 
@@ -3232,20 +3292,20 @@ impl Parameter {
 
 /// A `peer`, `gather`, `sum`, or `multicast` annotation on a kernel [`Parameter`].
 enum Peer {
-    /// Read the other device's input. An optional chunk size requests staging.
+    /// Read the previous rank's input. A pair can stage the input in chunks.
     Input { source: usize, chunk_elements: Option<Box<syn::Expr>> },
 
     /// Concatenate the devices' inputs in rank order. A pair can stage the remote half in chunks.
-    GatheredInput { source: usize, ranks: Option<Box<syn::Expr>>, chunk_elements: Option<Box<syn::Expr>> },
+    GatheredInput { source: usize, chunk_elements: Option<Box<syn::Expr>> },
 
     /// Read the elementwise integer sum of the devices' inputs with the same type as the local source.
-    SummedInput { source: usize, ranks: Option<Box<syn::Expr>> },
+    SummedInput { source: usize },
 
-    /// Write an output for the other device.
+    /// Write an output for the next rank.
     Output,
 
     /// Write this device's shard of an output that every device receives in rank order.
-    MulticastOutput { ranks: Option<Box<syn::Expr>> },
+    MulticastOutput,
 }
 
 /// Access of a kernel [`Parameter`] that its annotation declares.
@@ -3350,7 +3410,7 @@ struct GridAxis {
     /// Name of the axis, which the kernel body binds to the coordinate of the current program along it.
     name: syn::Ident,
 
-    /// Static shape metadata or a symbolic input to the definition.
+    /// The axis extent, which can depend on static shapes, a symbolic input or a prefetched scalar.
     extent: GridExtent,
 
     /// Indicates whether the axis is sequential (i.e., `sequential(extent)`) rather than parallel.
@@ -3370,6 +3430,9 @@ enum GridExtent {
 
     /// A caller-supplied dimension variable whose identity can be shared across axes.
     Symbolic(syn::Ident),
+
+    /// A prefetched scalar supplies the extent up to an inclusive maximum given by shape metadata.
+    Prefetch { parameter: syn::Ident, maximum: syn::Expr },
 }
 
 impl GridExtent {
@@ -3386,6 +3449,7 @@ impl GridExtent {
             }
             return Ok(Self::Cyclic(call.clone()));
         }
+
         if let syn::Expr::Call(call) = unparen(&expression)
             && identifier(&call.func).is_some_and(|name| name == "grouped")
         {
@@ -3394,6 +3458,7 @@ impl GridExtent {
             }
             return Ok(Self::Grouped(call.clone()));
         }
+
         if let syn::Expr::Call(call) = unparen(&expression)
             && identifier(&call.func).is_some_and(|name| name == "symbolic")
         {
@@ -3408,6 +3473,22 @@ impl GridExtent {
             }
             return Ok(Self::Symbolic(name));
         }
+
+        if let syn::Expr::Call(call) = unparen(&expression)
+            && identifier(&call.func).is_some_and(|name| name == "prefetch")
+        {
+            if call.args.len() != 2 {
+                return Err(syn::Error::new_spanned(
+                    call,
+                    "kernel `prefetch` requires a parameter name and a maximum extent",
+                ));
+            }
+            let parameter = identifier(&call.args[0]).ok_or_else(|| {
+                syn::Error::new_spanned(&call.args[0], "expected the name of a `#[prefetch]` parameter")
+            })?;
+            return Ok(Self::Prefetch { parameter, maximum: call.args[1].clone() });
+        }
+
         Ok(Self::Static(expression))
     }
 }
@@ -3660,6 +3741,9 @@ struct Binding {
     /// Whether an assignment to this binding occurs in the current scope or one of its nested regions.
     assigned: bool,
 
+    /// A `Dimension` annotation constrains every assignment. An inferred dimension can later hold an array.
+    declared_dimension: bool,
+
     /// Information used when lowering accesses to this binding and operations on its value.
     kind: ValueKind,
 }
@@ -3667,19 +3751,22 @@ struct Binding {
 impl Binding {
     /// Creates a local [`Binding`] for an array or a checked helper result.
     fn local(name: syn::Ident, mutable: bool) -> Self {
-        Self { name, mutable, assigned: false, kind: ValueKind::ArrayOrDimension }
+        Self { name, mutable, assigned: false, declared_dimension: false, kind: ValueKind::ArrayOrDimension }
     }
 
     /// Creates an immutable [`Binding`] for the reference parameter at `index` in [`KernelCodeGenerator::parameters`].
     fn parameter(name: syn::Ident, index: usize) -> Self {
-        Self { name, mutable: false, assigned: false, kind: ValueKind::Parameter(index) }
+        Self { kind: ValueKind::Parameter(index), ..Self::local(name, false) }
     }
 
     /// Creates an immutable [`Binding`] for a grid or tile coordinate or a dimension input of an inline helper.
     fn dimension(name: syn::Ident) -> Self {
-        Self { name, mutable: false, assigned: false, kind: ValueKind::Dimension }
+        Self { kind: ValueKind::Dimension, ..Self::local(name, false) }
     }
 }
+
+/// Generates a branch's trailing expression under the result contract of the enclosing declaration or assignment.
+type BranchResult = fn(&KernelCodeGenerator, &syn::Expr, &Scope) -> syn::Result<GeneratedValue>;
 
 /// Code for one staged expression and the information its consumers need before tracing determines its type. Keeping
 /// these together lets a branch return a local alias without leaking the local into the enclosing scope.
@@ -4256,8 +4343,8 @@ mod tests {
             ),
             (
                 quote! {
-                    #[input(sum = local, ranks = 2)] combined: &Array,
-                    #[input(sum = local, ranks = 4)] extra: &Array
+                    #[input(peer = local, ranks = 2)] combined: &Array,
+                    #[output(peer, ranks = 4, data_type = I32, shape = [1])] extra: &mut Array
                 },
                 "only one kernel parameter can specify `ranks`",
             ),
@@ -5020,7 +5107,12 @@ mod tests {
         for (statement, message) in [
             (parse_quote!(let other: Array = accumulator;), "kernel locals only accept the type `Dimension`"),
             (parse_quote!(let (a, b): (Dimension, Dimension) = f(size);), "unsupported kernel local pattern"),
+            (
+                parse_quote!(#[specialize] let (a, b) = if true { f(size) } else { g(size) };),
+                "`#[specialize]` requires a named local initialized by an `if` expression",
+            ),
             (parse_quote!(let storage: Dimension = scratch::<i32>([]);), "expected a kernel dimension"),
+            (parse_quote!(size = left;), "expected a kernel dimension"),
         ] {
             assert_eq!(generator.generate_statement(&statement, &mut scope).unwrap_err().to_string(), message);
         }
@@ -5091,7 +5183,11 @@ mod tests {
         );
         assert_eq!(
             value(parse_quote!(left % accumulator)),
-            Ok(generator.generate_arithmetic(&parse_quote!(left % accumulator), &scope).unwrap().tokens.to_string()),
+            Ok(generator
+                .generate_arithmetic(&parse_quote!(left % accumulator), &scope, false)
+                .unwrap()
+                .tokens
+                .to_string()),
         );
         assert_eq!(
             value(parse_quote!(-left)),
@@ -5264,7 +5360,7 @@ mod tests {
         let arithmetic = |expression| {
             let syn::Expr::Binary(binary) = expression else { panic!("expected a binary expression") };
             generator
-                .generate_arithmetic(&binary, &scope())
+                .generate_arithmetic(&binary, &scope(), false)
                 .map(|arithmetic| arithmetic.tokens.to_string())
                 .map_err(|error| error.to_string())
         };
@@ -5385,8 +5481,8 @@ mod tests {
         assert_eq!(dimension(parse_quote!(1u8)), Ok((scoped_dimension(1).to_string(), ValueKind::Dimension)));
         assert_eq!(dimension(parse_quote!(i)), Ok((scoped(quote!(i.clone())).to_string(), ValueKind::Dimension)));
 
-        let offset = scoped(quote!(offset.clone()));
-        let checked = quote!(kernels::__private::kernel_dimension_input(&__kernel_context, #offset)?.into_value());
+        let checked =
+            scoped(quote!(kernels::__private::kernel_dimension_input(&__kernel_context, offset.clone())?.into_value()));
         assert_eq!(dimension(parse_quote!(offset)), Ok((checked.to_string(), ValueKind::Dimension)));
         assert_eq!(dimension(parse_quote!(left)), Err("expected a kernel dimension".to_owned()));
     }
@@ -5457,6 +5553,18 @@ mod tests {
         assert_eq!(comparison(parse_quote!(3 > k)), Ok(dimension(quote!(LessThan), 3)));
         assert_eq!(comparison(parse_quote!(3usize >= k)), Ok(dimension(quote!(LessThanOrEqual), 3)));
         assert_eq!(comparison(parse_quote!((0b1_1u8) >= k)), Ok(dimension(quote!(LessThanOrEqual), 3)));
+
+        let extent = input_extent("__kernel_left_metadata", 0);
+        let expected = quote! {
+            kernels::KernelContextExtension::compare_dimension(
+                &__kernel_context,
+                &(#k),
+                kernels::__private::core::ComparisonDirection::LessThan,
+                #extent.map_err(kernels::__private::core::ProgramError::custom)?,
+            )?
+        };
+        assert_eq!(comparison(parse_quote!(left.shape()[0] > k)), Ok(expected.to_string()));
+
         for expression in [parse_quote!(k == 1typo), parse_quote!(1typo < k)] {
             assert_eq!(comparison(expression).unwrap_err(), "invalid kernel integer suffix `typo`");
         }
@@ -5648,7 +5756,7 @@ mod tests {
         assert_eq!(error(quote!(batch(0))), "kernel `batch` requires argument names");
         assert_eq!(
             error(quote!(unknown = [1])),
-            "unsupported `kernel` argument `unknown` (expected `crate = \"...\"`, `inline`, `inline_helpers(...)`, \
+            "unsupported `kernel` argument `unknown` (expected `crate = \"...\"`, `inline`, `inline(...)`, \
             `batch(...)`, `extension = ...`, `requires = ...`, or `grid(...)`)",
         );
         assert_eq!(error(quote!(grid(i = 1), grid(j = 1))), "duplicate ryft attribute `grid`");
@@ -5685,6 +5793,12 @@ mod tests {
             let error = GridExtent::parse(expression).err().unwrap();
             assert_eq!(error.to_string(), "kernel `grouped` requires an extent and a group size");
         }
+        for expression in [parse_quote!(prefetch(count)), parse_quote!(prefetch(count, 1, 2))] {
+            let error = GridExtent::parse(expression).err().unwrap();
+            assert_eq!(error.to_string(), "kernel `prefetch` requires a parameter name and a maximum extent");
+        }
+        let error = GridExtent::parse(parse_quote!(prefetch(count + 1, 4))).err().unwrap();
+        assert_eq!(error.to_string(), "expected the name of a `#[prefetch]` parameter");
         for expression in [
             parse_quote!(symbolic()),
             parse_quote!(symbolic(x, y)),
@@ -6058,7 +6172,7 @@ mod tests {
         );
         assert_eq!(
             parameter_error(parse_quote!(#[input(peer = x, layout = row_major)] remote: &Array)),
-            "unsupported `input` metadata `layout` (expected `chunk_elements`, `block`, `index`, `start`, or \
+            "unsupported `input` metadata `layout` (expected `ranks`, `chunk_elements`, `block`, `index`, `start`, or \
              `boundary`)",
         );
 
@@ -6094,15 +6208,13 @@ mod tests {
             parameter_error(parse_quote!(#[input(chunk_elements = 8, sum = x)] total: &Array)),
             "`sum` does not accept `chunk_elements`",
         );
-        for parameter in [
-            parse_quote!(#[input(data_type = I32, rank = 1, ranks = 4)] local: &Array),
-            parse_quote!(#[input(peer = x, ranks = 4)] remote: &Array),
-        ] {
-            assert_eq!(parameter_error(parameter), "`ranks` requires `gather` or `sum`");
-        }
         assert_eq!(
-            parameter_error(parse_quote!(#[output(peer, ranks = 4)] output: &mut Array)),
-            "output `ranks` requires `multicast`",
+            parameter_error(parse_quote!(#[input(data_type = I32, rank = 1, ranks = 4)] local: &Array)),
+            "`ranks` requires `peer`, `gather`, or `sum`",
+        );
+        assert_eq!(
+            parameter_error(parse_quote!(#[output(data_type = I32, shape = [1], ranks = 4)] output: &mut Array)),
+            "output `ranks` requires `peer` or `multicast`",
         );
         assert_eq!(
             parameter_error(parse_quote!(#[output(peer, multicast)] output: &mut Array)),
@@ -6294,6 +6406,7 @@ mod tests {
             name: format_ident!("input"),
             access: Access::Input,
             peer: None,
+            peer_ranks: None,
             data_type: format_ident!("{data_type}"),
             generic_element: false,
             shape: ShapeAnnotation::Rank(1),

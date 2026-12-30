@@ -84,17 +84,17 @@ fn token(x: &Array) -> Array {
     from.copy_to(to)
 }
 
-#[kernel(inline, inline_helpers(scale, extension(r#scale)))]
+#[kernel(inline, inline(scale, extension(r#scale)))]
 fn conflicting(x: &Array) -> Array {
     x
 }
 
-#[kernel(inline, inline_helpers(scale), inline_helpers(shift))]
+#[kernel(inline, inline(scale), inline(shift))]
 fn duplicate_list(x: &Array) -> Array {
     x
 }
 
-#[kernel(inline, inline_helpers(math::__kernel_scale))]
+#[kernel(inline, inline(math::__kernel_scale))]
 fn reserved_path(x: &Array) -> Array {
     x
 }
@@ -104,12 +104,12 @@ fn scale<T: ryft_core::ArrayElement, const WIDTH: usize>(x: &Array) -> Array {
     x * scalar::<T>(WIDTH)
 }
 
-#[kernel(inline, crate = "ryft_kernels", inline_helpers(scale))]
+#[kernel(inline, crate = "ryft_kernels", inline(scale))]
 fn missing_size(x: &Array) -> Array {
     scale::<f32>(x)
 }
 
-#[kernel(inline, crate = "ryft_kernels", inline_helpers(scale))]
+#[kernel(inline, crate = "ryft_kernels", inline(scale))]
 fn extra_argument(x: &Array) -> Array {
     scale::<f32, 4, _>(x)
 }

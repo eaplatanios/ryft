@@ -9,7 +9,7 @@ use super::attention::attend_page;
 
 /// One worker owns a complete key/value head and its four query heads. The selected row is static so both row
 /// specializations can read the same token, weighted query and length arrays.
-#[kernel(batch(key, value, queries, lengths), grid(head = 8), requires = ROW < 2, inline_helpers(attend_page))]
+#[kernel(batch(key, value, queries, lengths), grid(head = 8), requires = ROW < 2, inline(attend_page))]
 pub(super) fn append_and_attend<const ROW: usize>(
     #[input(data_type = BF16, rank = 3, block = [1, 16, 128], index = [head, 0, 0])] prefix_keys: &Array,
     #[input(data_type = BF16, rank = 3, block = [1, 16, 128], index = [head, 0, 0])] prefix_values: &Array,

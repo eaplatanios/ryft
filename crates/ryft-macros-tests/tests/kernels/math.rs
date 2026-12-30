@@ -47,6 +47,7 @@ fn check_dot(
             precision,
             accumulation_type,
             None,
+            None,
         )?;
         references[2].write(&product)
     })
@@ -314,6 +315,32 @@ fn test_kernel_dot_batched() {
         Some(DataType::F32),
         expected,
     );
+}
+
+#[test]
+fn test_kernel_dot_with_cotangent_type() {
+    /// Rounds the output cotangent before computing the two input gradients.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn product(
+        #[input(data_type = BF16, rank = 2)] left: &Array,
+        #[input(data_type = BF16, rank = 2)] right: &Array,
+        #[output(data_type = F32, shape = [2, 2])] output: &mut Array,
+    ) {
+        output.store(left.load().dot::<f32>(right.load(), cotangent = bf16));
+    }
+
+    let values = [1., -1.].map(bf16::from_f32);
+    let left = Array::matrix(2, 1, values.to_vec()).unwrap();
+    let right = Array::matrix(1, 2, values.to_vec()).unwrap();
+    let definition = product::definition(&left.r#type(), &right.r#type()).unwrap();
+    let pullback = definition.verify().unwrap().pullback(&[0, 1], &[0]).unwrap();
+
+    // The first cotangent rounds to one. Without rounding, the first element of each gradient would be `2⁻⁸`.
+    let seed = Array::matrix(2, 2, vec![1f32 + 1. / 256., 1., 1., 2.]).unwrap();
+    let gradient = [0., -1.].map(bf16::from_f32);
+    let left_gradient = Array::matrix(2, 1, gradient.to_vec()).unwrap();
+    let right_gradient = Array::matrix(1, 2, gradient.to_vec()).unwrap();
+    assert_eq!(pullback.interpret(vec![left, right, seed], 1), Ok(vec![left_gradient, right_gradient]));
 }
 
 #[test]

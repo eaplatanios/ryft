@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added `mosaic_gpu.cumulative_reduction` and `CumulativeReductionKind` for inclusive scans in either direction.
+- Added `commit_a_read_only` to `mosaic_gpu.tcgen05_commit_arrive` to track completion of reads of operand A.
+
+### Changed
+
+- Updated StableHLO to 1.27.6. Shape refinement now handles bitcasts that change the element width, and the interpreter
+  preserves unsigned indices when evaluating slices, gathers and scatters.
+- The inline LLVM memory intrinsics now take the byte count as a constant operand. Mosaic TPU loads and stores take
+  their sublane mask as a vector operand.
+
+### Removed
+
+- Removed `mosaic_gpu.reinterpret_cast` from the Mosaic GPU wrappers following its removal from JAX.
+- Removed `bufferization.clone` following its removal from MLIR.
+
 ## [0.0.4] - 2026-12-21
 
 ### Added

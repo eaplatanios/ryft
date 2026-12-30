@@ -393,12 +393,15 @@ fn test_kernel_tile_pipeline_transforms() {
     assert!(unknown.known_program().instructions().is_empty());
     assert_eq!(unknown.residual_program().to_string(), program.to_string());
 
-    // The call has no implicit derivative.
+    // Forward mode reaches the pipeline's scratch allocation, which has no derivative rule.
     assert_eq!(
         program.jvp().unwrap_err(),
-        DifferentiationError::from(ProgramError::MalformedProgram(
-            "unselected kernel operation `kernel_call` has no differentiation rule".to_owned(),
-        )),
+        DifferentiationError::from(ProgramError::UnsupportedOperation {
+            message: format!(
+                "kernel pushforwards and transposes do not support `{SCRATCH_OPERATION_NAME}` (use an explicit kernel \
+                 derivative or a pure fallback instead)",
+            ),
+        }),
     );
 }
 

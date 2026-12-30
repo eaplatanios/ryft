@@ -1706,7 +1706,6 @@ mod tests {
                 assert_eq!(replicated_to_unreduced_op.input().unwrap(), input);
                 assert_eq!(replicated_to_unreduced_op.axes().unwrap(), axes);
                 assert_eq!(replicated_to_unreduced_op.out_sharding().unwrap(), output_sharding);
-                assert_eq!(replicated_to_unreduced_op.input().unwrap(), input);
                 let replicated_to_unreduced_block = block.append_operation(replicated_to_unreduced_op).unwrap();
                 block
                     .append_operation(
@@ -1849,7 +1848,6 @@ mod tests {
                 assert_eq!(sharded_to_unreduced_op.input().unwrap(), input);
                 assert_eq!(sharded_to_unreduced_op.axes().unwrap(), axes);
                 assert_eq!(sharded_to_unreduced_op.out_sharding().unwrap(), tensor_sharding);
-                assert_eq!(sharded_to_unreduced_op.input().unwrap(), input);
                 let sharded_to_unreduced_block = block.append_operation(sharded_to_unreduced_op).unwrap();
                 block
                     .append_operation(

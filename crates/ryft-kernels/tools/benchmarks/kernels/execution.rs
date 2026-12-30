@@ -58,6 +58,22 @@ impl DeviceRunner {
         gpu::Target::new(major, minor).unwrap()
     }
 
+    /// Allow large tiles up to the shared memory capacity common to all devices in the mesh.
+    #[cfg(feature = "benchmark-tensor-memory")]
+    pub(super) fn mosaic_target_with_opt_in_memory(&self) -> gpu::Target {
+        let target = self.mosaic_target();
+        let devices = self.client.addressable_devices().unwrap();
+        let bytes = devices
+            .iter()
+            .map(|device| match device.attributes().unwrap().get("shared_memory_per_block_optin") {
+                Some(PjrtValue::I64(bytes)) if *bytes > 0 => usize::try_from(*bytes).unwrap(),
+                _ => target.maximum_shared_memory_bytes(),
+            })
+            .min()
+            .unwrap();
+        target.with_maximum_shared_memory_bytes(bytes).unwrap()
+    }
+
     /// Use the same target when bypassing XLA for standalone cuTile calls.
     pub(super) fn cutile_target(&self) -> cutile::Target {
         let (major, minor) = self.capability;
@@ -101,6 +117,22 @@ impl DeviceRunner {
                 schedule,
                 MosaicGpuCustomCallAdapter,
             ),
+        }
+    }
+
+    /// The page programs multiply four query rows at a time with explicit `F32` accumulation.
+    pub(super) fn page_binding(&self, definitions: &[&KernelDefinition]) -> Result<KernelCompilerBinding, String> {
+        let schedule = KernelSchedule::default();
+        match self.backend {
+            Backend::Mosaic => binding(
+                definitions,
+                gpu::Compiler,
+                self.mosaic_target(),
+                gpu::Options::default().with_mma(gpu::Mma::Warp),
+                schedule,
+                MosaicGpuCustomCallAdapter,
+            ),
+            Backend::CuTile | Backend::Triton => self.binding_for(definitions, schedule),
         }
     }
 

@@ -11,7 +11,7 @@ use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch, ArrayIrBatchingPolicy,
     ArrayIrContext, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayReferenceTransform, ArraySliceAxis, ArrayType,
     DataType, Dimension, DimensionType, DimensionValue, LinearResiduals, MeshAxisType, SerializedDimension, Shape,
-    Sharding, ShardingDimension, StaticShape,
+    Sharding, ShardingDimension,
 };
 use crate::axes::Axis;
 use crate::batching::{
@@ -35,14 +35,14 @@ use crate::operations::constants::constant::{ConstantOperation, DimensionConstan
 use crate::operations::constants::iota::DynamicIota;
 use crate::operations::constants::one_like::OneLike;
 use crate::operations::constants::zero::{DynamicZero, Zero, ZeroOperation};
-use crate::operations::constants::zero_like::ZeroLike;
+use crate::operations::constants::zero_like::{ZeroLike, ZeroLikeOperation};
 use crate::operations::control_flow::select::Select;
 use crate::operations::differentiation::linear_call::LinearCallOperation;
 use crate::operations::dimensions::dimension_minimum::DimensionMinimum;
 use crate::operations::dimensions::dimension_size::{DimensionSize, DimensionSizeOperation};
 use crate::operations::dimensions::dimension_to_scalar::DimensionToScalar;
 use crate::operations::extrema::Clamp;
-use crate::operations::manipulation::broadcasting::Broadcast;
+use crate::operations::manipulation::broadcasting::{Broadcast, BroadcastOperation};
 use crate::operations::manipulation::concatenation::Concatenate;
 use crate::operations::manipulation::conversions::ConvertElementType;
 use crate::operations::manipulation::gathering::{
@@ -64,8 +64,8 @@ use crate::programs::serialization::{
 };
 use crate::programs::{
     Concretizable, EffectClass, EffectClasses, Effects, EmptyRegionDriver, MaybeZero, Operation, OperationFormatter,
-    OperationProjection, OperationProvider, ProgramError, RegionInterface, Type, TypeError, Typed, Value,
-    ValueDomainDispatch, ValueProjection,
+    OperationProjection, OperationProvider, ProgramError, RegionInterface, Type, TypeError, TypeIdentityRenaming,
+    Typed, Value, ValueDomainDispatch, ValueProjection,
 };
 use crate::tracing::{NestedTracingContext, Tracer, TracingContext};
 
@@ -213,6 +213,17 @@ impl Operation for SliceOperation {
         }
     }
 
+    fn rename_type_identities(
+        &self,
+        renaming: &TypeIdentityRenaming<<ArrayType as Type>::Identity>,
+    ) -> Result<Self, TypeError> {
+        Ok(Self {
+            start_indices: self.start_indices.clone(),
+            limits: self.limits.iter().map(|limit| limit.rename_type_identities(renaming)).collect(),
+            strides: self.strides.clone(),
+        })
+    }
+
     fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
         OperationFormatter::new(formatter, indentation, self.name())?.bracketed(|operation| {
             operation.field("start_indices", format_args!("{:?}", self.start_indices))?;
@@ -328,9 +339,8 @@ impl_differentiable_operation! {
             // cotangent type. The padding strategy below needs no such zero, though, and a dynamic axis that the slice
             // keeps whole (i.e., whose limit is its own dynamic extent) needs no padding at all, so it is transposed
             // there. Any other dynamic input axis is rejected with an exact diagnostic. Mixed `ArrayIrType` programs
-            // are unaffected as the `MemberDifferentiableOperation` rule routes a dynamically shaped slice into a
-            // residual-carrying `LinearCallOperation` whose transpose region rebuilds the same zero from the retained
-            // exact extents.
+            // are unaffected as the `MemberDifferentiableOperation` rule routes such a slice into a residual-carrying
+            // `LinearCallOperation` whose transpose region rebuilds the same zero from the retained exact extents.
             //
             // The forward map extracts a (possibly strided) block, so its pullback scatters the output cotangent back
             // into the positions the forward map read, with the strategy split on the strides:
@@ -460,13 +470,14 @@ where
         _driver: &D,
         inputs: &[DifferentiationDual<C::Value>],
     ) -> Result<Vec<DifferentiationDual<C::Value>>, DifferentiationError> {
-        // A dynamically shaped input retains its exact extents as ordinary residual values.
-        // A static input delegates to the homogeneous projected rule.
+        // An input with a static slice of a dynamic axis retains its exact extents as ordinary residual values.
+        // Any other input delegates to the homogeneous projected rule, whose transpose keeps whole dynamic axes.
         let [input] = inputs else {
             return Err(ProgramError::InvalidInputCount { expected: 1, actual: inputs.len() }.into());
         };
         let input_type = <&ArrayType>::try_from(input.primal().r#type().as_ref())?.clone();
-        if input_type.shape().dimensions().iter().all(|dimension| matches!(dimension, Dimension::Static(_))) {
+        let mut axes = input_type.shape().dimensions().iter().zip(self.limits());
+        if axes.all(|(dimension, limit)| dimension.value().is_some() || limit.value().is_none()) {
             let operation: <C::Operation as OperationProjection<ArrayType>>::Projected = self.clone().into();
             return context.jvp_projected_operation(&operation, inputs);
         }
@@ -926,6 +937,21 @@ impl UpdateSliceOperation {
     pub fn start_indices(&self) -> &[usize] {
         self.start_indices.as_slice()
     }
+
+    /// Returns the slice that reads back the validated update window. A dynamic dimension starts at zero and spans its
+    /// entire axis, so its extent is already the exclusive limit.
+    fn update_window(&self, update: &ArrayType) -> SliceOperation {
+        let limits = self
+            .start_indices
+            .iter()
+            .zip(update.shape().dimensions())
+            .map(|(start, dimension)| match dimension {
+                Dimension::Static(size) => Dimension::Static(start + size),
+                Dimension::Dynamic(_) => dimension.clone(),
+            })
+            .collect();
+        SliceOperation::new(self.start_indices.clone(), limits)
+    }
 }
 
 impl Display for UpdateSliceOperation {
@@ -1003,13 +1029,12 @@ where
         let Some(batch_axis) = inputs.iter().find_map(ArrayBatch::batch_axis_position) else {
             return self.interpret_with_batch_axes(context, inputs, &[BatchAxis::replicated()]);
         };
-        let input = P::match_axis(context, &inputs[0], Axis::from(batch_axis))?;
-        let update = P::match_axis(context, &inputs[1], Axis::from(batch_axis))?;
+        let aligned = align_update_inputs(context, self, inputs, batch_axis)?;
         let mut start_indices = self.start_indices().to_vec();
         start_indices.insert(batch_axis, 0);
         UpdateSliceOperation::new(start_indices).interpret_with_batch_axes(
             context,
-            &[input, update],
+            &aligned,
             &[BatchAxis::from_position(batch_axis)],
         )
     }
@@ -1020,8 +1045,8 @@ impl_differentiable_operation! {
     jvp<C>
     where
         C: Context<Type = ArrayType> + Zero<C::Value>,
-        C::Value: UpdateSlice,
-        C::Operation: From<UpdateSliceOperation>,
+        C::Value: Slice + UpdateSlice + ZeroLike,
+        C::Operation: From<UpdateSliceOperation> + From<ZeroLikeOperation<ArrayType>> + From<ZeroOperation<ArrayType>>,
     {
         |operation, context, _driver, inputs| {
             // The operation is jointly linear in its input and update, so the tangent updates the input tangent with
@@ -1034,8 +1059,16 @@ impl_differentiable_operation! {
             let tangent = if input.tangent().is_zero() && update.tangent().is_zero() {
                 MaybeZero::Zero(primal.r#type().tangent()?)
             } else {
-                let input_tangent = input.tangent().clone().materialize(context.tangent())?;
-                let update_tangent = update.tangent().clone().materialize(context.tangent())?;
+                let input_tangent = context.materialize_dual_tangent(input)?;
+                let update_tangent = match update.tangent() {
+                    // A whole dynamic axis has the same extent in the live tangent. Use its window as the zero's
+                    // exemplar so that the linearization need not save the primal update.
+                    MaybeZero::Zero(r#type) if r#type.shape().dimensions().iter().any(|size| size.value().is_none()) => {
+                        let window = operation.update_window(r#type);
+                        input_tangent.slice(window.start_indices(), window.limits(), window.strides())?.zero_like()?
+                    }
+                    tangent => tangent.clone().materialize(context.tangent())?,
+                };
                 MaybeZero::Value(input_tangent.update_slice(&update_tangent, operation.start_indices())?)
             };
             Ok(vec![DifferentiationDual::new(primal, tangent)?])
@@ -1047,16 +1080,13 @@ impl_differentiable_operation! {
         O: Operation<Type = ArrayType>
             + From<SliceOperation>
             + From<UpdateSliceOperation>
+            + From<ZeroLikeOperation<ArrayType>>
             + From<ZeroOperation<ArrayType>>,
         Tracer<TracingContext<V, O>>: ElementwiseDerivativeAlignment<ArrayType>,
     {
         |operation, context, _driver, inputs, outputs, accumulators| {
-            // The forward map overwrites a block of the input with the update, so its pullback splits the output
-            // cotangent into two contributions: (1) the input cotangent is the cotangent with the update window zeroed
-            // (i.e., `update_slice(cotangent, zeros(update_type), start_indices)`), and (2) the update cotangent is the
-            // static slice of the cotangent at the update window (i.e., `slice(cotangent, start_indices, start_indices
-            // + update_shape)`). A structural-zero output cotangent contributes nothing as untouched accumulators
-            // default to structural zeros when the transposition context collects its cotangents.
+            // The input cotangent is the output cotangent with the overwritten window zeroed. The update cotangent
+            // is exactly the slice of the output cotangent that was removed.
             check_count!("input", inputs, 2, ProgramError);
             check_count!("output", outputs, 1, ProgramError);
             check_count!("accumulator", accumulators, 2, DifferentiationError);
@@ -1069,48 +1099,43 @@ impl_differentiable_operation! {
                 return Ok(());
             }
 
-            // Both contributions need the update's static shape as the input cotangent zeroes a window of that shape
-            // and the update cotangent slices exactly that window.
+            // A dynamic window supplies the exact extents for its own zero, even when only the input cotangent
+            // is needed. A static window needs no exemplar and can skip the slice in that case.
             let update_type = inputs[1].r#type();
-            let update_sizes = update_type
-                .shape()
-                .dimensions()
-                .iter()
-                .enumerate()
-                .map(|(axis, size)| {
-                    size.value().ok_or_else(|| TypeError::invalid(format!(
-                        "`{UPDATE_SLICE_OPERATION_NAME}` transpose requires a static update shape \
-                         but axis {axis} has size {size}",
-                    )))
-                })
-                .collect::<Result<Vec<_>, TypeError>>()?;
+            let dynamic = update_type.shape().dimensions().iter().any(|size| size.value().is_none());
+            let window = if dynamic || accumulators[1].is_needed() {
+                let mut values = context.stage_operation(
+                    operation.update_window(&update_type),
+                    Vec::new(),
+                    std::slice::from_ref(cotangent),
+                )?;
+                check_count!("output", values, 1, ProgramError);
+                Some(values.remove(0))
+            } else {
+                None
+            };
 
             if accumulators[0].is_needed() {
-                let zeros = MaybeZero::Zero(update_type.cotangent()?).materialize(&**context)?;
+                let zeros = if dynamic {
+                    let mut zeros = context.stage_operation(ZeroLikeOperation::new(), Vec::new(), window.as_slice())?;
+                    check_count!("output", zeros, 1, ProgramError);
+                    zeros.remove(0)
+                } else {
+                    MaybeZero::Zero(update_type.cotangent()?).materialize(&**context)?
+                };
+
                 let input_cotangents = context.stage_operation(
-                    UpdateSliceOperation::new(operation.start_indices().to_vec()),
+                    operation.clone(),
                     Vec::new(),
                     &[cotangent.clone(), zeros],
                 )?;
+
                 check_count!("output", input_cotangents, 1, ProgramError);
                 accumulators[0].accumulate(context, MaybeZero::Value(input_cotangents.into_iter().next().unwrap()))?;
             }
 
             if accumulators[1].is_needed() {
-                let limits = operation
-                    .start_indices()
-                    .iter()
-                    .zip(update_sizes.iter())
-                    .map(|(start, size)| start + size)
-                    .collect::<Vec<_>>();
-                let update_cotangents = context.stage_operation(
-                    SliceOperation::new(operation.start_indices().to_vec(), limits),
-                    Vec::new(),
-                    std::slice::from_ref(cotangent),
-                )?;
-                check_count!("output", update_cotangents, 1, ProgramError);
-                let update_cotangent =
-                    update_cotangents.into_iter().next().unwrap().unalign_cotangent(&update_type.cotangent()?)?;
+                let update_cotangent = window.unwrap().unalign_cotangent(&update_type.cotangent()?)?;
                 accumulators[1].accumulate(context, MaybeZero::Value(update_cotangent))?;
             }
 
@@ -1140,8 +1165,12 @@ where
         inputs: &[DifferentiationDual<C::Value>],
     ) -> Result<Vec<DifferentiationDual<C::Value>>, DifferentiationError> {
         check_count!("input", inputs, 2, ProgramError);
-        let input_type = <&ArrayType>::try_from(inputs[0].primal().r#type().as_ref())?.clone();
-        if input_type.static_shape().is_some() || !inputs[0].tangent().is_zero() || inputs[1].tangent().is_zero() {
+        let input_type = inputs[0].primal().r#type();
+        let input_type = <&ArrayType>::try_from(input_type.as_ref())?;
+        if !inputs[0].tangent().is_zero()
+            || inputs[1].tangent().is_zero()
+            || input_type.shape().dimensions().iter().all(|size| size.value().is_some())
+        {
             let operation: <C::Operation as OperationProjection<ArrayType>>::Projected = self.clone().into();
             return context.jvp_projected_operation(&operation, inputs);
         }
@@ -1158,23 +1187,7 @@ where
         let input_shape = residuals.retain_shape(tangent_context, tangent_inputs[0].primal())?;
         let update_tangent = tangent_inputs[1].tangent().as_value().unwrap();
         let update_type = tangent_inputs[1].primal().r#type();
-        let update_sizes = <&ArrayType>::try_from(update_type.as_ref())?
-            .shape()
-            .dimensions()
-            .iter()
-            .enumerate()
-            .map(|(axis, size)| {
-                size.value().ok_or_else(|| {
-                    TypeError::invalid(format!(
-                        "`{UPDATE_SLICE_OPERATION_NAME}` transpose requires a static update shape \
-                         but axis {axis} has size {size}",
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>, TypeError>>()?;
-
-        let limits = self.start_indices.iter().zip(update_sizes).map(|(start, size)| start + size).collect();
-        let transpose_operation = SliceOperation::new(self.start_indices.clone(), limits);
+        let transpose_operation = self.update_window(<&ArrayType>::try_from(update_type.as_ref())?);
         let forward_operation = self.clone();
 
         let tangent_type = input_type.tangent()?;
@@ -1204,9 +1217,11 @@ where
 ///
 /// `input.update_slice(update, start_indices)` returns a value equal to `input` except that the block starting at
 /// `start_indices` is replaced by `update`. The update must have the same element data type and rank as the input,
-/// with static dimensions. Every axis must satisfy `start_indices[d] + update_dimension[d] <= input_dimension[d]`.
-/// A dynamic input axis is accepted when its declared lower bound proves that the update fits. Starts are checked
-/// during type inference and execution; they are never clamped.
+/// and must fit in the input at the specified starts. A static update size must fit even at the input dimension's
+/// lower bound. A dynamic update dimension must be the input's own dimension and start at zero, replacing that axis
+/// in full. For example, an update of shape `[n, 2]` at `[0, 1]` replaces columns `1` and `2` of every row of an
+/// input of shape `[n, 4]` for any runtime value of `n`. Starts are checked during type inference and execution
+/// and are never clamped.
 ///
 /// Input and update must share a memory space and reduction state, and their shardings must agree on explicit mesh
 /// axes. The output preserves the input shape, physical layout, and memory placement. Variation over manual mesh axes
@@ -1239,8 +1254,8 @@ pub trait UpdateSlice<T = <Self as Capability>::Universe>: Capability + Sized {
     ///
     /// # Parameters
     ///
-    ///   - `update`: Value written into `self`. Must have the same data type and rank as `self`, static dimensions,
-    ///     and fit within `self` at the provided start indices.
+    ///   - `update`: Value written into `self`. Must have the same data type and rank as `self`, fit at the provided
+    ///     start indices, and cover each of its dynamic axes in full.
     ///   - `start_indices`: Inclusive start index for each input axis at which `update` is written.
     fn update_slice(&self, update: &Self, start_indices: &[usize]) -> Result<Self, ProgramError>;
 }
@@ -1261,23 +1276,27 @@ impl UpdateSlice for ArrayType {
         }
 
         for (axis, &start) in start_indices.iter().enumerate() {
-            let update_dimension = update.dimension(axis);
+            let input_dimension = &self.shape().dimensions()[axis];
+            let update_dimension = &update.shape().dimensions()[axis];
             let Dimension::Static(update_size) = update_dimension else {
-                return Err(TypeError::invalid(format!(
-                    "`{UPDATE_SLICE_OPERATION_NAME}` does not support dynamic update axis {axis} with size \
-                     {update_dimension}; update shapes must be static",
-                ))
-                .into());
+                if start != 0 || update_dimension != input_dimension {
+                    return Err(TypeError::invalid(format!(
+                        "`{UPDATE_SLICE_OPERATION_NAME}` dynamic update axis {axis} must start at zero and have the \
+                         same dimension as the input",
+                    ))
+                    .into());
+                }
+                continue;
             };
 
-            let limit = start.checked_add(update_size).ok_or_else(|| {
+            let limit = start.checked_add(*update_size).ok_or_else(|| {
                 TypeError::invalid(format!(
                     "`{UPDATE_SLICE_OPERATION_NAME}` update limit overflows `usize` on axis {axis}",
                 ))
             })?;
 
-            match self.dimension(axis) {
-                Dimension::Static(input_size) if limit > input_size => {
+            match input_dimension {
+                Dimension::Static(input_size) if limit > *input_size => {
                     return Err(TypeError::invalid(format!(
                         "`{UPDATE_SLICE_OPERATION_NAME}` update axis {axis} with start index {start} and size \
                          {update_size} does not fit in input size {input_size}",
@@ -1355,6 +1374,11 @@ pub enum DynamicSliceBounds {
 /// Canonical operation name for [`DynamicSliceOperation`].
 pub const DYNAMIC_SLICE_OPERATION_NAME: &str = "dynamic_slice";
 
+// TODO(eaplatanios): Consider splitting `DynamicSliceOperation<T>` into `DynamicSliceOperation` for `ArrayType` and
+//  `DynamicSliceWithDimensionsOperation` for `ArrayIrType` so each stores only the fields it uses. The latter could
+//  derive `Serialize` and `Deserialize` directly, replacing `SerializedArrayIrDynamicSliceOperation` while preserving
+//  both wire formats.
+
 /// [`Operation`] that extracts a sub-array at runtime start indices. The [`ArrayType`] form stores its sizes
 /// and accepts scalar-array starts with unit strides, counting negative signed starts from the end of their axes
 /// under its [`allows_negative_indices`](DynamicSliceOperation::<ArrayType>::allows_negative_indices) policy and
@@ -1364,21 +1388,17 @@ pub const DYNAMIC_SLICE_OPERATION_NAME: &str = "dynamic_slice";
 /// complete referent, which may copy storage in eager execution. Value accumulators use the ordinary projected
 /// transpose rule. Refer to [`DynamicSlice`] for more information.
 ///
-/// Note that both forms share one wire record, and a deserialized [`DynamicSliceOperation`] is untrusted until type
-/// inference accepts it. The homogeneous form never reads the strides, the bounds policy, or the assertion requirement,
-/// and the mixed form never reads the sizes or the negative-index policy, so inference rejects an operation whose
-/// unread fields differ from what the constructors of its form produce. Inference also checks the sizes and the
-/// strides against the input rank before anything indexes them, rejects a zero stride, and rejects a mixed operation
-/// without a runtime assertion whose input types do not prove its window.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, bound = "")]
+/// Programs encode the homogeneous form as a [`SerializedDynamicSliceOperation`] so that its sizes share dimension
+/// identities with the input. Mixed slices take sizes as operands, so [`SerializedArrayIrDynamicSliceOperation`]
+/// stores only the strides, bounds policy, and runtime assertion requirement. Type inference checks the sizes or
+/// strides against the input rank, rejects zero strides, and verifies that the input types prove the window fits
+/// whenever a mixed slice omits its runtime assertion.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DynamicSliceOperation<T: Type = ArrayType> {
     /// Refer to the documentation of [`sizes`](DynamicSliceOperation::<ArrayType>::sizes) for more information.
-    #[serde(deserialize_with = "deserialize_bounded_records")]
-    sizes: Vec<usize>,
+    sizes: Vec<Dimension>,
 
     /// Refer to the documentation of [`strides`](DynamicSliceOperation::<ArrayIrType>::strides) for more information.
-    #[serde(deserialize_with = "deserialize_bounded_records")]
     strides: Vec<usize>,
 
     /// Refer to the documentation of [`bounds`](Self::bounds) for more information.
@@ -1392,7 +1412,6 @@ pub struct DynamicSliceOperation<T: Type = ArrayType> {
     requires_runtime_assertion: bool,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
-    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -1427,11 +1446,13 @@ impl<T: Type> DynamicSliceOperation<T> {
 }
 
 impl DynamicSliceOperation<ArrayType> {
-    /// Creates a new [`DynamicSliceOperation`] with the provided slice sizes.
+    /// Creates a new [`DynamicSliceOperation`] with the provided slice sizes. Each size is a [`Dimension`] or
+    /// converts into one (e.g., a `usize`, which becomes a static size). A dynamic size must be the input's own
+    /// dimension on that axis and keeps the axis whole. Refer to [`DynamicSlice::dynamic_slice`] for more information.
     #[inline]
-    pub fn new(sizes: Vec<usize>) -> Self {
+    pub fn new<S: Into<Dimension>>(sizes: Vec<S>) -> Self {
         Self {
-            sizes,
+            sizes: sizes.into_iter().map(Into::into).collect(),
             strides: Vec::new(),
             bounds: DynamicSliceBounds::Clamp,
             allow_negative_indices: true,
@@ -1449,10 +1470,44 @@ impl DynamicSliceOperation<ArrayType> {
         self
     }
 
-    /// Returns the size of the extracted slice along each input axis for this [`DynamicSliceOperation`].
+    /// Returns the size of the extracted slice along each input axis. A dynamic size keeps its axis whole.
     #[inline]
-    pub fn sizes(&self) -> &[usize] {
+    pub fn sizes(&self) -> &[Dimension] {
         self.sizes.as_slice()
+    }
+
+    /// Encodes this [`DynamicSliceOperation`] using the program's shared dimension identity table.
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedDynamicSliceOperation, SerializationError> {
+        encoder.reserve_records(self.sizes.len())?;
+        Ok(SerializedDynamicSliceOperation {
+            sizes: self.sizes.iter().map(|size| size.encode(encoder)).collect::<Result<_, _>>()?,
+            allow_negative_indices: self.allow_negative_indices,
+        })
+    }
+
+    /// Reconstructs a [`DynamicSliceOperation`] from its `wire` representation using `decoder`.
+    pub(crate) fn decode(
+        wire: SerializedDynamicSliceOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        decoder.reserve_records(wire.sizes.len())?;
+        let sizes = wire.sizes.into_iter().map(|size| Dimension::decode(size, decoder)).collect::<Result<_, _>>()?;
+        Ok(Self::new(sizes).with_allow_negative_indices(wire.allow_negative_indices))
+    }
+
+    /// Refines whole dynamic axes to their concrete extents during replay. The interpreter has already checked
+    /// the input signature, so each such extent is the value of the corresponding size variable.
+    fn refined_sizes(&self, input_type: &ArrayType) -> Cow<'_, [Dimension]> {
+        let mut sizes = Cow::Borrowed(self.sizes());
+        for (axis, (size, input)) in self.sizes.iter().zip(input_type.shape().dimensions()).enumerate() {
+            if let (Dimension::Dynamic(_), Dimension::Static(extent)) = (size, input) {
+                sizes.to_mut()[axis] = Dimension::Static(*extent);
+            }
+        }
+        sizes
     }
 }
 
@@ -1529,6 +1584,36 @@ impl DynamicSliceOperation<ArrayIrType> {
     #[inline]
     pub fn strides(&self) -> &[usize] {
         &self.strides
+    }
+
+    /// Encodes this [`DynamicSliceOperation`] as a [`SerializedArrayIrDynamicSliceOperation`] using `encoder`.
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedArrayIrDynamicSliceOperation, SerializationError> {
+        encoder.reserve_records(self.strides.len())?;
+        Ok(SerializedArrayIrDynamicSliceOperation {
+            strides: self.strides.clone(),
+            bounds: self.bounds,
+            requires_runtime_assertion: self.requires_runtime_assertion,
+        })
+    }
+
+    /// Reconstructs a [`DynamicSliceOperation`] from its `wire` representation using `decoder`. Type inference
+    /// validates the strides and rechecks any omitted window assertion against the actual input types.
+    pub(crate) fn decode(
+        wire: SerializedArrayIrDynamicSliceOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        decoder.reserve_records(wire.strides.len())?;
+        Ok(Self {
+            sizes: Vec::new(),
+            strides: wire.strides,
+            bounds: wire.bounds,
+            allow_negative_indices: true,
+            requires_runtime_assertion: wire.requires_runtime_assertion,
+            marker: PhantomData,
+        })
     }
 
     /// Returns whether all admitted starts and sizes fit the input's minimum extent, without assuming correlations
@@ -1736,15 +1821,6 @@ impl Operation for DynamicSliceOperation<ArrayType> {
     ) -> Result<Vec<ArrayType>, TypeError> {
         check_count!("region", region_interfaces, 0, TypeError);
 
-        // The homogeneous form never reads these fields and its constructor leaves them empty, clamping, and cleared,
-        // so only a forged record can change them.
-        if !self.strides.is_empty() || self.bounds != DynamicSliceBounds::Clamp || self.requires_runtime_assertion {
-            return Err(TypeError::invalid(format!(
-                "`{DYNAMIC_SLICE_OPERATION_NAME}` over arrays must have no strides, clamped bounds, and no runtime \
-                 assertion requirement",
-            )));
-        }
-
         if input_types.is_empty() {
             return Err(TypeError::invalid(format!(
                 "`{DYNAMIC_SLICE_OPERATION_NAME}` expects an array input followed by its start index inputs \
@@ -1759,9 +1835,20 @@ impl Operation for DynamicSliceOperation<ArrayType> {
         }
     }
 
+    fn rename_type_identities(
+        &self,
+        renaming: &TypeIdentityRenaming<<ArrayType as Type>::Identity>,
+    ) -> Result<Self, TypeError> {
+        let sizes = self.sizes.iter().map(|size| size.rename_type_identities(renaming)).collect();
+        Ok(Self::new(sizes).with_allow_negative_indices(self.allow_negative_indices))
+    }
+
     fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
         OperationFormatter::new(formatter, indentation, self.name())?.bracketed(|operation| {
-            operation.field("sizes", format_args!("{:?}", self.sizes))?;
+            operation.field(
+                "sizes",
+                format_args!("[{}]", self.sizes.iter().map(|size| size.to_string()).collect::<Vec<_>>().join(", ")),
+            )?;
             if !self.allow_negative_indices {
                 operation.field("allow_negative_indices", false)?;
             }
@@ -1786,7 +1873,7 @@ where
         let (input, start_indices) = inputs.split_first().unwrap();
         Ok(vec![input.dynamic_slice_with_negative_indices(
             start_indices,
-            self.sizes.as_slice(),
+            &self.refined_sizes(input.r#type().as_ref()),
             self.allow_negative_indices,
         )?])
     }
@@ -1823,26 +1910,15 @@ where
         _driver: &D,
         inputs: &[ArrayBatch<C::Value>],
     ) -> Result<Vec<ArrayBatch<C::Value>>, BatchingError> {
-        // Batched starts are packed into one gather index vector per item. Mapped sources use paired gather batch
-        // dimensions so each item reads only its own source. Explicit-layout inputs retain per-item expansion, which
-        // extracts each input/start tuple and stacks its slice along a leading batch axis. Both paths use existing
-        // capabilities in eager and tracing contexts.
-        //
-        // Replicated start indices keep the structural fast path: a batched input keeps its batch axis by slicing it
-        // fully, so the lifted operation inserts size `axis_size` at the batch axis position and a zero start index for
-        // it, derived from an existing index input via `ZeroLike` so the inserted index carries the same scalar integer
-        // type. Rank-0 inputs have no index inputs to donate a zero index, but a rank-0 dynamic slice is the identity
-        // map, so the batched input passes through unchanged.
         check_count!("input", inputs, 1 + self.sizes().len(), ProgramError);
 
-        let batch_axes = inputs.iter().map(|input| input.batch_axis_position()).collect::<Vec<_>>();
-        let axis_size = ArrayBatch::common_batch_size(inputs)?;
-        if batch_axes[1..].iter().any(Option::is_some) {
-            // Rectangular windows are one gather, independent of the number of mapped starts. Keep each integer index
-            // in its original type so clipping preserves unsigned extremes. Explicit layouts retain the existing
-            // expansion path, which owns their layout transformations.
+        // Batched starts are packed into one gather index vector per item. Mapped sources use paired gather batch
+        // dimensions so each item reads only its own source. Gather requires static window sizes. For a whole
+        // dynamic axis or an explicit layout, extract each input/start tuple and stack the slices instead.
+        if inputs[1..].iter().any(|input| !input.batch_axis().is_replicated()) {
+            let axis_size = ArrayBatch::common_batch_size(inputs)?.ok_or(BatchingError::EmptyBatch)?;
             if inputs[0].r#type().layout().is_none()
-                && let Some(axis_size) = axis_size
+                && let Some(mut sizes) = self.sizes().iter().map(Dimension::value).collect::<Option<Vec<_>>>()
             {
                 let input_types = inputs.iter().map(ArrayBatch::unbatched_type).collect::<Vec<_>>();
                 let output_type = self.infer_output_types(&input_types, &[])?[0].batched(
@@ -1855,7 +1931,7 @@ where
                 // to the integer indices. In particular, this does not narrow `u64` starts or require a batch extent to
                 // fit in the index element type. The batch axis contributes no output window dimension; the index batch
                 // axis supplies that leading output dimension.
-                let mapped_source = batch_axes[0].is_some();
+                let mapped_source = !inputs[0].batch_axis().is_replicated();
                 let source = if mapped_source {
                     P::match_axis(context, &inputs[0], Axis::from(0))?.value().clone()
                 } else {
@@ -1932,7 +2008,6 @@ where
                     .collect::<Result<Vec<_>, _>>()?;
                 let indices = C::Value::concatenate(&indices, 1)?;
 
-                let mut sizes = self.sizes.clone();
                 let dimensions = if mapped_source {
                     // Empty batches need a zero window to stay within the empty source batch axis.
                     sizes.insert(0, usize::from(axis_size != 0));
@@ -1957,20 +2032,10 @@ where
                 return Ok(vec![ArrayBatch::new(output, BatchAxis::new(0))?]);
             }
 
-            return batch_by_item_expansion(
-                context,
-                self,
-                inputs,
-                axis_size.ok_or_else(|| ProgramError::UnsupportedOperation {
-                    message: format!(
-                        "`{DYNAMIC_SLICE_OPERATION_NAME}` batching with mapped start indices requires a statically \
-                         known mapped extent",
-                    ),
-                })?,
-            );
+            return batch_by_item_expansion(context, self, inputs, axis_size);
         }
 
-        let Some(batch_axis) = batch_axes[0] else {
+        let Some(batch_axis) = inputs[0].batch_axis_position() else {
             return self.interpret_with_batch_axes(context, inputs, &[BatchAxis::replicated()]);
         };
 
@@ -1981,20 +2046,16 @@ where
             return Ok(vec![inputs[0].clone()]);
         }
 
-        let axis_size = axis_size.ok_or_else(|| ProgramError::UnsupportedOperation {
-            message: format!("`{DYNAMIC_SLICE_OPERATION_NAME}` batching requires a statically known mapped extent"),
-        })?;
-
+        // Shared starts select the same window in every item. Slice the batch axis whole, including when its
+        // extent is dynamic, and derive its zero start from an existing index to preserve type and placement.
         let mut sizes = self.sizes().to_vec();
-        sizes.insert(batch_axis, axis_size);
+        sizes.insert(batch_axis, inputs[0].r#type().dimension(batch_axis));
         let zero_index = ArrayBatch::replicated(inputs[1].value().zero_like()?);
         let mut lifted_inputs = inputs.to_vec();
         lifted_inputs.insert(1 + batch_axis, zero_index);
-        DynamicSliceOperation::new(sizes).interpret_with_batch_axes(
-            context,
-            lifted_inputs.as_slice(),
-            &[BatchAxis::from_position(batch_axis)],
-        )
+        DynamicSliceOperation::new(sizes)
+            .with_allow_negative_indices(self.allows_negative_indices())
+            .interpret_with_batch_axes(context, &lifted_inputs, &[BatchAxis::from_position(batch_axis)])
     }
 }
 
@@ -2014,9 +2075,10 @@ impl_differentiable_operation! {
                 inputs.split_first().ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?;
             let primal_starts = start_indices.iter().map(|dual| dual.primal().clone()).collect::<Vec<_>>();
             let allow_negative_indices = operation.allows_negative_indices();
+            let sizes = operation.refined_sizes(input.primal().r#type().as_ref());
             let primal = input.primal().dynamic_slice_with_negative_indices(
                 &primal_starts,
-                operation.sizes(),
+                sizes.as_ref(),
                 allow_negative_indices,
             )?;
             let tangent = match input.tangent() {
@@ -2028,7 +2090,7 @@ impl_differentiable_operation! {
                         .collect::<Result<Vec<_>, _>>()?;
                     MaybeZero::Value(tangent.dynamic_slice_with_negative_indices(
                         &tangent_starts,
-                        operation.sizes(),
+                        sizes.as_ref(),
                         allow_negative_indices,
                     )?)
                 }
@@ -2040,8 +2102,11 @@ impl_differentiable_operation! {
     where
         V: Value<Type = ArrayType>,
         O: Operation<Type = ArrayType>
-            + From<ZeroOperation<ArrayType>>
-            + From<DynamicUpdateSliceOperation>,
+            + From<DynamicUpdateSliceOperation>
+            + From<PadOperation<ArrayType>>
+            + From<ZeroLikeOperation<ArrayType>>
+            + From<ZeroOperation<ArrayType>>,
+        Tracer<TracingContext<V, O>>: ElementwiseDerivativeAlignment<ArrayType>,
     {
         |operation, context, _driver, inputs, outputs, accumulators| {
             // The scalar integer start indices (i.e., inputs 1 onward) have no tangent space, so in a valid pushforward
@@ -2053,13 +2118,8 @@ impl_differentiable_operation! {
             // (SSA) residuals. The start indices receive structural zeros, and a zero output cotangent stays a
             // structural zero.
             //
-            // **Contract:** This homogeneous rule requires a statically shaped input. The update target is a zero
-            // of the input's cotangent type, and the homogeneous `ArrayType` operation family owns no first-class
-            // dimension operations, so it has no constructor that can supply a runtime extent for that zero. A
-            // dynamically shaped input is therefore rejected here with an exact diagnostic. Mixed `ArrayIrType`
-            // programs are unaffected as the `MemberDifferentiableOperation` rule routes a dynamically shaped dynamic
-            // slice into a residual-carrying `LinearCallOperation` whose transpose region rebuilds the same zero from
-            // the retained exact extents.
+            // A whole dynamic axis has the same extent in the cotangent as in the input. For a partial dynamic
+            // axis, only the array IR rule can retain the missing extent as a first-class dimension.
             if inputs.is_empty() {
                 return Err(ProgramError::InvalidInputCount { expected: 1, actual: 0 }.into());
             }
@@ -2079,18 +2139,54 @@ impl_differentiable_operation! {
                     })
                     .collect::<Result<Vec<_>, ProgramError>>()?;
 
-                // Only the nullary zero is available in the homogeneous family, so enforce this rule's static-shape
-                // contract explicitly instead of letting a dynamic input surface the constructor's own diagnostic.
                 let input_cotangent_type = inputs[0].r#type().cotangent()?;
-                if input_cotangent_type.static_shape().is_none() {
-                    return Err(TypeError::invalid(format!(
-                        "`{DYNAMIC_SLICE_OPERATION_NAME}` transpose requires a statically shaped input but got \
-                         `{input_cotangent_type}`",
-                    ))
-                    .into());
-                }
+                let dimensions = input_cotangent_type.shape().dimensions();
+                let zeros = if dimensions.iter().all(|size| size.value().is_some()) {
+                    MaybeZero::Zero(input_cotangent_type.clone()).materialize(&**context)?
+                } else {
+                    // Only the shape matters for the zero target. Extend a zero of the window's shape at the high
+                    // end of each static axis. The update below places the actual values at the resolved starts.
+                    let mut high = Vec::with_capacity(dimensions.len());
+                    for (axis, (dimension, size)) in dimensions.iter().zip(operation.sizes()).enumerate() {
+                        let padding = match (dimension, size) {
+                            (Dimension::Static(extent), Dimension::Static(size)) => extent - size,
+                            (Dimension::Dynamic(_), Dimension::Dynamic(_)) => 0,
+                            _ => {
+                                return Err(TypeError::invalid(format!(
+                                    "`{DYNAMIC_SLICE_OPERATION_NAME}` transpose requires a static input extent or a \
+                                     whole-axis size but axis {axis} has size {dimension}",
+                                ))
+                                .into());
+                            }
+                        };
+                        high.push(i64::try_from(padding).map_err(|_| {
+                            TypeError::invalid(format!(
+                                "`{DYNAMIC_SLICE_OPERATION_NAME}` transpose high padding is too large on axis {axis}",
+                            ))
+                        })?);
+                    }
 
-                let zeros = MaybeZero::Zero(input_cotangent_type).materialize(&**context)?;
+                    let mut zeros = context.stage_operation(
+                        ZeroLikeOperation::new(),
+                        Vec::new(),
+                        std::slice::from_ref(cotangent),
+                    )?;
+                    check_count!("output", zeros, 1, ProgramError);
+                    if high.iter().any(|&padding| padding != 0) {
+                        let rank = dimensions.len();
+                        // This constant has no tangent, so it can inherit the cotangent's manual variation directly.
+                        let padding_value =
+                            MaybeZero::Zero(cotangent.r#type().scalar_like()?).materialize(&**context)?;
+                        zeros = context.stage_operation(
+                            PadOperation::<ArrayType>::new(vec![0; rank], high, vec![0; rank])?,
+                            Vec::new(),
+                            &[zeros.remove(0), padding_value],
+                        )?;
+                        check_count!("output", zeros, 1, ProgramError);
+                    }
+                    zeros.remove(0)
+                };
+
                 let mut inputs = Vec::with_capacity(2 + start_indices.len());
                 inputs.push(zeros);
                 inputs.push(cotangent.clone());
@@ -2101,8 +2197,10 @@ impl_differentiable_operation! {
                 let adjoint = DynamicUpdateSliceOperation::new().with_allow_negative_indices(allows_negative_indices);
                 let outputs = context.stage_operation(adjoint, Vec::new(), inputs.as_slice())?;
                 check_count!("output", outputs, 1, ProgramError);
-                accumulators[0].accumulate(context, MaybeZero::Value(outputs.into_iter().next().unwrap()))?;
+                let input_cotangent = outputs.into_iter().next().unwrap().unalign_cotangent(&input_cotangent_type)?;
+                accumulators[0].accumulate(context, MaybeZero::Value(input_cotangent))?;
             }
+
             Ok(())
         }
     },
@@ -2129,62 +2227,56 @@ where
         _driver: &D,
         inputs: &[DifferentiationDual<C::Value>],
     ) -> Result<Vec<DifferentiationDual<C::Value>>, DifferentiationError> {
-        // A dynamically shaped input retains its exact extents and scalar start indices as ordinary residual values.
-        // A static input delegates to the homogeneous projected rule.
+        // A static window along a dynamic axis loses the input's exact extent. Retain the dimensions alongside
+        // the scalar starts in that case. Otherwise the homogeneous rule can recover the shape from the cotangent.
         let (input, _) = inputs.split_first().ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?;
-        let input_type = <&ArrayType>::try_from(input.primal().r#type().as_ref())?.clone();
-        if input_type.shape().dimensions().iter().all(|dimension| matches!(dimension, Dimension::Static(_))) {
+        let input_type = input.primal().r#type();
+        let input_type = <&ArrayType>::try_from(input_type.as_ref())?;
+        let mut axes = input_type.shape().dimensions().iter().zip(self.sizes());
+        if input.tangent().is_zero()
+            || axes.all(|(dimension, size)| dimension.value().is_some() || size.value().is_none())
+        {
             let operation: <C::Operation as OperationProjection<ArrayType>>::Projected = self.clone().into();
             return context.jvp_projected_operation(&operation, inputs);
         }
 
         let primal_inputs = inputs.iter().map(|input| input.primal().clone()).collect::<Vec<_>>();
-        let output_primal = context.primal().bind_array(self.clone(), primal_inputs.as_slice())?;
-        let tangent_primal = context.primal_to_tangent(output_primal.clone())?;
+        let primal = context.primal().bind_array(self.clone(), &primal_inputs)?;
+
         let tangent_inputs = context.dual_primal_to_tangent(inputs)?;
-        let (input, start_indices) = tangent_inputs.split_first().unwrap();
         let tangent_context = context.tangent();
-        let tangent = match input.tangent() {
-            MaybeZero::Zero(_) => MaybeZero::Zero(tangent_primal.r#type().tangent()?),
-            MaybeZero::Value(input_tangent) => {
-                // Start indices have zero differential spaces but remain ordinary residual Single Static Assignment
-                // (SSA) values because both the forward slice and its transpose need their concrete runtime values.
-                let mut residuals = LinearResiduals::new();
-                let start_indices = residuals.retain_all(start_indices.iter().map(|index| index.primal().clone()));
-                let input_shape = residuals.retain_shape(tangent_context, input.primal())?;
-                let forward_operation = self.clone();
-                let forward_start_indices = start_indices.clone();
-                let transpose_shape = input_shape.clone();
-                let transpose_input_type = input_type.cotangent()?;
-                let transpose_operation =
-                    DynamicUpdateSliceOperation::new().with_allow_negative_indices(self.allows_negative_indices());
-                let tangent = LinearCallOperation::stage(
-                    tangent_context,
-                    residuals.into_values(),
-                    vec![input_tangent.clone()],
-                    move |residuals, linear_inputs| {
-                        let mut slice_inputs = Vec::with_capacity(1 + forward_start_indices.len());
-                        slice_inputs.push(linear_inputs[0].clone());
-                        slice_inputs.extend(forward_start_indices.iter().map(|index| residuals[*index].clone()));
-                        Ok(vec![linear_inputs[0].domain().bind_array(forward_operation, slice_inputs.as_slice())?])
-                    },
-                    move |residuals, output_cotangents| {
-                        let transpose_context = output_cotangents[0].domain();
-                        let zero_extents = transpose_shape.dynamic_dimensions(residuals);
-                        let zeros = transpose_context
-                            .bind_array(ZeroOperation::new(transpose_input_type.clone()), zero_extents.as_slice())?;
-                        let mut update_inputs = Vec::with_capacity(2 + start_indices.len());
-                        update_inputs.push(zeros);
-                        update_inputs.push(output_cotangents[0].clone());
-                        update_inputs.extend(start_indices.iter().map(|index| residuals[*index].clone()));
-                        Ok(vec![transpose_context.bind_array(transpose_operation, update_inputs.as_slice())?])
-                    },
-                )?
-                .remove(0);
-                MaybeZero::Value(tangent)
-            }
-        };
-        Ok(vec![DifferentiationDual::new(output_primal, tangent)?])
+        let mut residuals = LinearResiduals::new();
+        let starts = residuals.retain_all(tangent_inputs[1..].iter().map(|index| index.primal().clone()));
+        let input_shape = residuals.retain_shape(tangent_context, tangent_inputs[0].primal())?;
+        let input_tangent = tangent_inputs[0].tangent().as_value().unwrap();
+        let transpose_operation =
+            DynamicUpdateSliceOperation::new().with_allow_negative_indices(self.allows_negative_indices());
+        let forward_operation = self.clone();
+        let forward_starts = starts.clone();
+        let cotangent_type = input_type.cotangent()?;
+        let mut tangents = LinearCallOperation::stage(
+            tangent_context,
+            residuals.into_values(),
+            vec![input_tangent.clone()],
+            move |residuals, linear_inputs| {
+                let mut inputs = Vec::with_capacity(1 + forward_starts.len());
+                inputs.push(linear_inputs[0].clone());
+                inputs.extend(forward_starts.iter().map(|index| residuals[*index].clone()));
+                Ok(vec![linear_inputs[0].domain().bind_array(forward_operation, &inputs)?])
+            },
+            move |residuals, output_cotangents| {
+                let context = output_cotangents[0].domain();
+                let dimensions = input_shape.dynamic_dimensions(residuals);
+                let zeros = context.bind_array(ZeroOperation::new(cotangent_type), &dimensions)?;
+                let mut inputs = Vec::with_capacity(2 + starts.len());
+                inputs.extend([zeros, output_cotangents[0].clone()]);
+                inputs.extend(starts.iter().map(|index| residuals[*index].clone()));
+                Ok(vec![context.bind_array(transpose_operation, &inputs)?])
+            },
+        )?;
+
+        check_count!("output", tangents, 1, ProgramError);
+        Ok(vec![DifferentiationDual::new(primal, MaybeZero::Value(tangents.remove(0)))?])
     }
 }
 
@@ -2280,15 +2372,6 @@ impl Operation for DynamicSliceOperation<ArrayIrType> {
         region_interfaces: &[RegionInterface<ArrayIrType>],
     ) -> Result<Vec<ArrayIrType>, TypeError> {
         check_count!("region", region_interfaces, 0, TypeError);
-
-        // The mixed form takes its sizes as dimension inputs and never reads a negative-index policy, and its
-        // constructor leaves the stored sizes empty and the policy set, so only a forged record can change them.
-        if !self.sizes.is_empty() || !self.allow_negative_indices {
-            return Err(TypeError::invalid(format!(
-                "`{DYNAMIC_SLICE_OPERATION_NAME}` over array IR values must have no stored sizes and must keep its \
-                 negative-index policy",
-            )));
-        }
 
         let Some(input_type) = input_types.first() else {
             return Err(TypeError::invalid(format!("`{DYNAMIC_SLICE_OPERATION_NAME}` expects an array input")));
@@ -2680,7 +2763,37 @@ impl<O: Operation<Type = ArrayIrType> + OperationProjection<ArrayType, Projected
     }
 }
 
-/// Value capability for extracting a statically shaped sub-array at runtime start indices.
+/// Wire representation of a [`DynamicSliceOperation`] over [`ArrayType`]. Each dynamic size refers to the same
+/// [`DimensionVariable`](crate::DimensionVariable) as the corresponding input axis through the program's shared
+/// dimension identity table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedDynamicSliceOperation {
+    /// Window sizes in axis order. A dynamic size keeps its input axis whole.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    sizes: Vec<SerializedDimension>,
+
+    /// Whether negative signed starts count from the end of the axis before clamping.
+    allow_negative_indices: bool,
+}
+
+/// Wire representation of a [`DynamicSliceOperation`] over [`ArrayIrType`]. The instruction supplies both the
+/// start indices and the slice sizes as operands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedArrayIrDynamicSliceOperation {
+    /// Distance between consecutive selected indices along each axis.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    strides: Vec<usize>,
+
+    /// Whether to clamp the starts or check that the requested window fits.
+    bounds: DynamicSliceBounds,
+
+    /// Whether execution must check that the window fits the input's logical extents.
+    requires_runtime_assertion: bool,
+}
+
+/// Value capability for extracting a sub-array at runtime start indices.
 /// Refer to the documentation of [`dynamic_slice`](Self::dynamic_slice) for the wrapping and clamping semantics,
 /// and to [`DynamicSliceWithDimensions`] for windows whose starts and sizes are first-class dimension values.
 ///
@@ -2700,19 +2813,23 @@ impl<O: Operation<Type = ArrayIrType> + OperationProjection<ArrayType, Projected
 /// ```
 #[capability]
 pub trait DynamicSlice<T = <Self as Capability>::Universe>: Capability + Sized {
-    /// Extracts a statically shaped sub-array at runtime start indices, with the semantics of StableHLO's
-    /// [`dynamic_slice`](https://openxla.org/stablehlo/spec#dynamic_slice) operation. `t.dynamic_slice(start_indices,
-    /// sizes)` extracts the block of shape `sizes` whose origin is given by the scalar integer values in
-    /// `start_indices` (one per input axis). A negative signed start counts from the end of its axis (i.e., on an axis
-    /// of extent `d`, a start `i < 0` becomes `i + d` once). Every start is then clamped so that the extracted block
-    /// always lies in bounds: the effective start index along axis `d` is `clamp(0, start_indices[d],
-    /// input_dimension[d] - sizes[d])`, so `-1` names the last valid origin and a start that is still negative after
-    /// the single wrap clamps to zero. Unsigned starts never wrap. The output shape is exactly `sizes` and is fully
-    /// static even though the slice origin is not. Each static input axis must satisfy `sizes[d] <=
-    /// input_dimension[d]`. For a [`Dimension::Dynamic`] input axis, its declared lower bound must be at least the
-    /// requested size, proving that the block fits every admitted runtime extent. The input and start indices must
-    /// reside in the same memory space. A slice whose sizes equal the input shape passes it through unchanged because
-    /// every resolved origin is necessarily zero. Any other output preserves the input memory space and clears explicit
+    /// Extracts a sub-array at runtime start indices, with the semantics of StableHLO's
+    /// [`dynamic_slice`](https://openxla.org/stablehlo/spec#dynamic_slice) operation.
+    /// `t.dynamic_slice(start_indices, sizes)` extracts the block of shape `sizes` whose origin is given by the scalar
+    /// integer values in `start_indices` (one per input axis). A negative signed start counts from the end of its axis
+    /// (i.e., on an axis of extent `d`, a start `i < 0` becomes `i + d` once). Every start is then clamped so that the
+    /// extracted block always lies in bounds: the effective start index along axis `d` is
+    /// `clamp(0, start_indices[d], input_dimension[d] - sizes[d])`, so `-1` names the last valid origin and a start
+    /// that is still negative after the single wrap clamps to zero. Unsigned starts never wrap. The output shape is
+    /// exactly `sizes`.
+    ///
+    /// Each size is a [`Dimension`] or converts into one (e.g., a `usize`). A static size must fit every possible input
+    /// extent, including the declared lower bound of a dynamic axis. A dynamic size must be the corresponding input
+    /// dimension itself. It keeps that axis whole, so its start always clamps to zero. For example, slicing an input
+    /// of shape `[batch, 8]` with sizes `[batch, 2]` selects two columns across all rows.
+    ///
+    /// The input and start indices must share a memory space. A slice with the input's shape passes it through
+    /// unchanged because all starts resolve to zero. Other slices preserve the memory space and clear explicit
     /// physical layout metadata. An input carrying reduction state keeps it, provided the start indices are invariant
     /// over its reduction-state mesh axes: indexing with one routing on every device commutes with the pending sum of
     /// partial contributions.
@@ -2734,15 +2851,19 @@ pub trait DynamicSlice<T = <Self as Capability>::Universe>: Capability + Sized {
     /// # }
     /// ```
     #[inline]
-    fn dynamic_slice(&self, start_indices: &[Self], sizes: &[usize]) -> Result<Self, ProgramError> {
+    fn dynamic_slice<S: Clone + Into<Dimension>>(
+        &self,
+        start_indices: &[Self],
+        sizes: &[S],
+    ) -> Result<Self, ProgramError> {
         self.dynamic_slice_with_negative_indices(start_indices, sizes, true)
     }
 
-    /// Extracts a statically shaped sub-array at runtime start indices like [`dynamic_slice`](Self::dynamic_slice),
-    /// selecting how negative signed starts are treated. With `allow_negative_indices` set to `true`, a negative start
-    /// counts from the end of its axis exactly as [`dynamic_slice`](Self::dynamic_slice) describes; with `false`,
-    /// negative starts are out of bounds and clamp to zero, which is StableHLO's native rule. Unsigned starts are
-    /// unaffected either way.
+    /// Extracts a sub-array at runtime start indices like [`dynamic_slice`](Self::dynamic_slice), selecting how
+    /// negative signed starts are treated. With `allow_negative_indices` set to `true`, a negative start counts from
+    /// the end of its axis exactly as [`dynamic_slice`](Self::dynamic_slice) describes; with `false`, negative starts
+    /// are out of bounds and clamp to zero, which is StableHLO's native rule. Unsigned starts are unaffected either
+    /// way.
     ///
     /// # Example
     ///
@@ -2767,17 +2888,17 @@ pub trait DynamicSlice<T = <Self as Capability>::Universe>: Capability + Sized {
     /// # Ok(())
     /// # }
     /// ```
-    fn dynamic_slice_with_negative_indices(
+    fn dynamic_slice_with_negative_indices<S: Clone + Into<Dimension>>(
         &self,
         start_indices: &[Self],
-        sizes: &[usize],
+        sizes: &[S],
         allow_negative_indices: bool,
     ) -> Result<Self, ProgramError>;
 
     /// Extracts `size` elements along `axis` starting at the runtime scalar `start`, keeping every other axis in full.
     /// This is [`dynamic_slice`](Self::dynamic_slice) with a zero start on every other axis, so `start` counts from the
-    /// end of `axis` when negative and clamps so that the window fits, and it requires the other axes to have static
-    /// extents. Unlike [`dynamic_slice_axis`](DynamicSliceWithDimensions::dynamic_slice_axis), which takes host-known
+    /// end of `axis` when negative and clamps so that the window fits. Other axes can be dynamic. Unlike
+    /// [`dynamic_slice_axis`](DynamicSliceWithDimensions::dynamic_slice_axis), which takes host-known
     /// bounds proven from the declared extents, this function takes a traced start.
     ///
     /// # Example
@@ -2808,22 +2929,8 @@ pub trait DynamicSlice<T = <Self as Capability>::Universe>: Capability + Sized {
             .map(|input_axis| if input_axis == axis { Ok(start.clone()) } else { start.zero_like() })
             .collect::<Result<Vec<_>, _>>()?;
 
-        // The window spans every other axis in full, which requires their extents to be static.
-        let sizes = input_type
-            .shape()
-            .dimensions()
-            .iter()
-            .enumerate()
-            .map(|(input_axis, dimension)| match dimension {
-                _ if input_axis == axis => Ok(size),
-                Dimension::Static(extent) => Ok(*extent),
-                Dimension::Dynamic(_) => Err(TypeError::invalid(format!(
-                    "`{DYNAMIC_SLICE_OPERATION_NAME}` along axis {axis} requires static extents on the other axes but \
-                     axis {input_axis} of `{input_type}` is dynamic",
-                ))),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
+        let mut sizes = input_type.shape().dimensions().to_vec();
+        sizes[axis] = Dimension::Static(size);
         self.dynamic_slice(&starts, &sizes)
     }
 
@@ -2867,7 +2974,6 @@ pub trait DynamicSlice<T = <Self as Capability>::Universe>: Capability + Sized {
             return Ok(output);
         }
 
-        // The slice output is fully static, so squeezing the selected axis only needs its dimensions.
         let mut dimensions = output.r#type().shape().dimensions().to_vec();
         dimensions.remove(axis);
         output.reshape(Shape::new(dimensions))
@@ -2875,10 +2981,10 @@ pub trait DynamicSlice<T = <Self as Capability>::Universe>: Capability + Sized {
 }
 
 impl DynamicSlice for ArrayType {
-    fn dynamic_slice_with_negative_indices(
+    fn dynamic_slice_with_negative_indices<S: Clone + Into<Dimension>>(
         &self,
         start_indices: &[Self],
-        sizes: &[usize],
+        sizes: &[S],
         _allow_negative_indices: bool,
     ) -> Result<ArrayType, ProgramError> {
         let rank = self.rank();
@@ -2904,10 +3010,21 @@ impl DynamicSlice for ArrayType {
 
         validate_dynamic_slice_start_index_types(DYNAMIC_SLICE_OPERATION_NAME, self, start_indices.iter().enumerate())?;
 
-        for (axis, &size) in sizes.iter().enumerate() {
-            // Clamping can keep the window in bounds only if it fits every possible input extent. Static axes use
-            // their exact size; dynamic axes must have a lower bound at least as large as the requested window.
-            match self.dimension(axis) {
+        let output_dimensions = sizes.iter().cloned().map(Into::into).collect::<Vec<Dimension>>();
+        for (axis, size) in output_dimensions.iter().enumerate() {
+            let input_dimension = &self.shape().dimensions()[axis];
+            let Dimension::Static(size) = size else {
+                if size != input_dimension {
+                    return Err(TypeError::invalid(format!(
+                        "`{DYNAMIC_SLICE_OPERATION_NAME}` dynamic size {size} on axis {axis} must be the same \
+                         dimension as the input ({input_dimension})",
+                    ))
+                    .into());
+                }
+                continue;
+            };
+
+            match input_dimension {
                 Dimension::Static(input_size) if size > input_size => {
                     return Err(TypeError::invalid(format!(
                         "`{DYNAMIC_SLICE_OPERATION_NAME}` size {size} is out of bounds for axis {axis} \
@@ -2915,7 +3032,7 @@ impl DynamicSlice for ArrayType {
                     ))
                     .into());
                 }
-                Dimension::Dynamic(variable) if size > variable.bounds().lower() => {
+                Dimension::Dynamic(variable) if *size > variable.bounds().lower() => {
                     return Err(TypeError::invalid(format!(
                         "`{}` size {} exceeds the guaranteed minimum extent {} of dynamic axis {}",
                         DYNAMIC_SLICE_OPERATION_NAME,
@@ -2929,7 +3046,6 @@ impl DynamicSlice for ArrayType {
             }
         }
 
-        let output_dimensions = sizes.iter().map(|size| Dimension::Static(*size)).collect::<Vec<_>>();
         if output_dimensions.as_slice() == self.shape().dimensions() {
             return infer_dynamic_slice_output_type(DYNAMIC_SLICE_OPERATION_NAME, self.clone(), start_indices);
         }
@@ -2947,20 +3063,24 @@ impl DynamicSlice for ArrayType {
 }
 
 impl DynamicSlice for Array {
-    fn dynamic_slice_with_negative_indices(
+    fn dynamic_slice_with_negative_indices<S: Clone + Into<Dimension>>(
         &self,
         start_indices: &[Self],
-        sizes: &[usize],
+        sizes: &[S],
         allow_negative_indices: bool,
     ) -> Result<Self, ProgramError> {
         let index_types = start_indices.iter().map(|index| index.r#type().into_owned()).collect::<Vec<_>>();
-        let output_type = self.r#type().dynamic_slice(&index_types, sizes)?;
-        let input_shape = self.r#type().static_shape().unwrap();
-        let starts = Self::clamped_start_indices(start_indices, &input_shape, sizes, allow_negative_indices);
-        let axes = starts
+        let input_type = self.r#type();
+        let output_type = input_type.dynamic_slice(&index_types, sizes)?;
+        let axes = start_indices
             .iter()
-            .zip(sizes)
-            .map(|(start, size)| ArraySliceAxis::new(*start, *size, 1))
+            .enumerate()
+            .map(|(axis, index)| {
+                let extent = input_type.shape().dimensions()[axis].value().unwrap();
+                let size = output_type.shape().dimensions()[axis].value().unwrap();
+                let start = index.clamped_start_index(extent, size, allow_negative_indices);
+                ArraySliceAxis::new(start, size, 1)
+            })
             .collect::<Vec<_>>();
         self.copy_block(output_type, &axes)
     }
@@ -2969,10 +3089,10 @@ impl DynamicSlice for Array {
 impl<A: DimensionSize<Extent = usize> + Slice + DynamicSlice + Value<Type = ArrayType>> DynamicSlice
     for ArrayIrValue<A>
 {
-    fn dynamic_slice_with_negative_indices(
+    fn dynamic_slice_with_negative_indices<S: Clone + Into<Dimension>>(
         &self,
         start_indices: &[Self],
-        sizes: &[usize],
+        sizes: &[S],
         allow_negative_indices: bool,
     ) -> Result<Self, ProgramError> {
         let input = <Self as ValueProjection<ArrayType>>::projected(self)?;
@@ -2992,10 +3112,10 @@ where
                        + OperationProvider<T, DynamicSliceOperation, Operation = <V::Domain as Domain>::Operation>,
     >,
 {
-    fn dynamic_slice_with_negative_indices(
+    fn dynamic_slice_with_negative_indices<S: Clone + Into<Dimension>>(
         &self,
         start_indices: &[Self],
-        sizes: &[usize],
+        sizes: &[S],
         allow_negative_indices: bool,
     ) -> Result<Self, ProgramError> {
         let mut inputs = Vec::with_capacity(1 + start_indices.len());
@@ -3003,8 +3123,9 @@ where
         inputs.extend_from_slice(start_indices);
         let inputs = ManualVariationAlignment::align_manual_variation(&inputs)?;
         let input_types = inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>();
+        let sizes = sizes.iter().cloned().map(Into::into).collect::<Vec<Dimension>>();
         let operation = <V::Domain as Domain>::Operation::provide(
-            DynamicSliceOperation::new(sizes.to_vec()).with_allow_negative_indices(allow_negative_indices),
+            DynamicSliceOperation::new(sizes).with_allow_negative_indices(allow_negative_indices),
             &input_types.iter().collect::<Vec<_>>(),
         )?;
 
@@ -3474,6 +3595,39 @@ impl DynamicUpdateSliceOperation {
     pub fn allows_negative_indices(&self) -> bool {
         self.allow_negative_indices
     }
+
+    /// Reads the overwritten window for differentiation under the same indexing policy as the update.
+    fn update_window<V: Value<Type = ArrayType> + Broadcast + DynamicSlice>(
+        &self,
+        input: &V,
+        update_type: &ArrayType,
+        starts: &[V],
+    ) -> Result<V, ProgramError> {
+        // A window with unspecified placement can be narrower than an explicit partition of the input. Drop that
+        // placement before slicing so the window does not inherit an impossible divisibility requirement.
+        let input_type = input.r#type();
+        let input = if input_type.sharding().is_some() && update_type.sharding().is_none() {
+            let axes = (0..input_type.rank()).collect::<Vec<_>>();
+            let target = input_type.into_owned().with_layout(None).with_sharding_unchecked(None);
+            Cow::Owned(input.broadcast(target, &axes)?)
+        } else {
+            Cow::Borrowed(input)
+        };
+        let window = input.dynamic_slice_with_negative_indices(
+            starts,
+            update_type.shape().dimensions(),
+            self.allows_negative_indices(),
+        )?;
+
+        // The update may specify a placement that the input does not have. An axis-identity broadcast attaches the
+        // exact window type, including placements on manual mesh axes that a reshard cannot target.
+        if !update_type.is_interchangeable_with(window.r#type().as_ref()) {
+            let axes = (0..update_type.rank()).collect::<Vec<_>>();
+            return window.broadcast(update_type.clone(), &axes);
+        }
+
+        Ok(window)
+    }
 }
 
 impl Default for DynamicUpdateSliceOperation {
@@ -3568,44 +3722,39 @@ where
         _driver: &D,
         inputs: &[ArrayBatch<C::Value>],
     ) -> Result<Vec<ArrayBatch<C::Value>>, BatchingError> {
-        // Replicated start indices keep the structural fast path where the input and update inputs are aligned on one
-        // physical batch axis (replicated inputs are broadcast to gain it), and the lifted operation inserts a zero
-        // start index for that axis, derived from an existing index input via `ZeroLike` so the inserted index carries
-        // the same scalar integer type. Rank-0 inputs have no index inputs to donate a zero index, but a rank-0 dynamic
-        // update-slice replaces the input with the update entirely, so the update input passes through unchanged.
-        //
-        // Batch-varying (i.e., batched) start indices cannot ride along structurally as every batch item needs its own
-        // update origin while the lifted operation reads one origin for all batch items. So, for that case, the rule
-        // falls back to per-item expansion via `batch_by_item_expansion` where each batch item's input, update, and
-        // start indices are extracted (replicated inputs are used whole), updated per item, and restacked along a fresh
-        // leading batch axis (the result's batch axis is `0` even when the inputs carried their batch axes elsewhere).
-        // The expansion stages `O(batch_size)` operations and behaves identically in eager and tracing contexts because
-        // it only goes through the value capability traits.
-        //
-
         if inputs.len() < 2 {
             return Err(ProgramError::InvalidInputCount { expected: 2, actual: inputs.len() }.into());
         }
 
-        let batch_axes = inputs.iter().map(|input| input.batch_axis_position()).collect::<Vec<_>>();
-        let axis_size = ArrayBatch::common_batch_size(inputs)?;
-        if batch_axes[2..].iter().any(Option::is_some) {
-            return batch_by_item_expansion(
-                context,
-                self,
-                inputs,
-                axis_size.ok_or_else(|| ProgramError::UnsupportedOperation {
-                    message: format!(
-                        "`{DYNAMIC_UPDATE_SLICE_OPERATION_NAME}` batching with mapped start indices requires a \
-                         statically known mapped extent"
-                    ),
-                })?,
-            );
+        // Mapped starts select a different update origin per item. Expand only in this case, since the number
+        // of operations then depends on the batch size.
+        if inputs[2..].iter().any(|input| !input.batch_axis().is_replicated()) {
+            let axis_size = ArrayBatch::common_batch_size(inputs)?.ok_or(BatchingError::EmptyBatch)?;
+            return batch_by_item_expansion(context, self, inputs, axis_size);
         }
 
-        let Some(batch_axis) = batch_axes[..2].iter().copied().flatten().next() else {
+        let Some(batch_axis) = inputs[..2].iter().find_map(ArrayBatch::batch_axis_position) else {
             return self.interpret_with_batch_axes(context, inputs, &[BatchAxis::replicated()]);
         };
+
+        // The update must cover the entire batch axis, even when a smaller window would otherwise fit.
+        if let (Some(input_axis), Some(update_axis)) =
+            (inputs[0].batch_axis_position(), inputs[1].batch_axis_position())
+        {
+            let input = inputs[0].r#type().dimension(input_axis);
+            let update = inputs[1].r#type().dimension(update_axis);
+            if input != update {
+                if let (Some(expected), Some(actual)) = (input.value(), update.value()) {
+                    return Err(BatchingError::MismatchedBatchSizes { expected, actual });
+                }
+                return Err(BatchingError::MisalignedBatchAxes {
+                    message: format!(
+                        "`{DYNAMIC_UPDATE_SLICE_OPERATION_NAME}` mapped update extent {update} does not match mapped \
+                         input extent {input}",
+                    ),
+                });
+            }
+        }
 
         if inputs.len() == 2 {
             // No start indices means scalar replacement only after validating rank, data type, memory, and
@@ -3614,8 +3763,9 @@ where
             return Ok(vec![P::match_axis(context, &inputs[1], Axis::from(batch_axis))?]);
         }
 
-        let input = P::match_axis(context, &inputs[0], Axis::from(batch_axis))?;
-        let update = P::match_axis(context, &inputs[1], Axis::from(batch_axis))?;
+        // Shared starts lift to one update over the whole batch dimension. Derive its zero start from an existing
+        // index so it carries the same integer type and placement.
+        let [input, update] = align_update_inputs(context, self, inputs, batch_axis)?;
         let zero_index = ArrayBatch::replicated(inputs[2].value().zero_like()?);
         let mut lifted_inputs = vec![input, update];
         lifted_inputs.extend(inputs[2..].iter().cloned());
@@ -3629,13 +3779,12 @@ impl_differentiable_operation! {
     jvp<C>
     where
         C: Context<Type = ArrayType> + Zero<C::Value>,
-        C::Value: DynamicUpdateSlice,
+        C::Value: Broadcast + ConvertElementType + DynamicSlice + DynamicUpdateSlice + ZeroLike,
         C::Operation: From<DynamicUpdateSliceOperation>,
     {
         |operation, context, _driver, inputs| {
-            // `dynamic_update_slice` is jointly linear in the input and the update, while the scalar start indices are
-            // non-differentiated primal input edges, so the tangent updates the input tangent with the update tangent
-            // at the same primal start indices. A zero input and update tangent yields a typed zero output tangent.
+            // The update is jointly linear in the input and update arrays. The integer starts have no tangent space,
+            // but both the primal and the tangent must resolve the same raw starts under the same indexing policy.
             if inputs.len() < 2 {
                 return Err(ProgramError::InvalidInputCount { expected: 2, actual: inputs.len() }.into());
             }
@@ -3653,18 +3802,34 @@ impl_differentiable_operation! {
             let tangent = if input.tangent().is_zero() && update.tangent().is_zero() {
                 MaybeZero::Zero(primal.r#type().tangent()?)
             } else {
-                let input_tangent = input.tangent().clone().materialize(context.tangent())?;
-                let update_tangent = update.tangent().clone().materialize(context.tangent())?;
-                MaybeZero::Value(
-                    input_tangent.dynamic_update_slice_with_negative_indices(
-                        &update_tangent,
-                        &primal_starts
-                            .into_iter()
-                            .map(|value| context.primal_to_tangent(value))
-                            .collect::<Result<Vec<_>, _>>()?,
-                        allow_negative_indices,
-                    )?,
-                )
+                let starts = primal_starts
+                    .into_iter()
+                    .map(|value| context.primal_to_tangent(value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let input_tangent = match input.tangent() {
+                    // The primal supplies the exact extents, but may have an explicit layout or a narrower element
+                    // type. The tangent can inherit the layout. Convert before creating the zero in its element type.
+                    MaybeZero::Zero(r#type) if r#type.shape().dimensions().iter().any(|d| d.value().is_none()) => {
+                        context
+                            .primal_to_tangent(input.primal().clone())?
+                            .convert_element_type(r#type.data_type())?
+                            .zero_like()?
+                    }
+                    tangent => tangent.clone().materialize(context.tangent())?,
+                };
+                let update_tangent = match update.tangent() {
+                    // Each dynamic axis of the update spans the corresponding input axis. Read the window from
+                    // the live tangent to obtain the zero's exact shape without retaining the primal update.
+                    MaybeZero::Zero(r#type) if r#type.shape().dimensions().iter().any(|d| d.value().is_none()) => {
+                        operation.update_window(&input_tangent, r#type, &starts)?.zero_like()?
+                    }
+                    tangent => tangent.clone().materialize(context.tangent())?,
+                };
+                MaybeZero::Value(input_tangent.dynamic_update_slice_with_negative_indices(
+                    &update_tangent,
+                    &starts,
+                    allow_negative_indices,
+                )?)
             };
 
             Ok(vec![DifferentiationDual::new(primal, tangent)?])
@@ -3674,100 +3839,69 @@ impl_differentiable_operation! {
     where
         V: Value<Type = ArrayType>,
         O: Operation<Type = ArrayType>
-            + From<ZeroOperation<ArrayType>>
             + From<DynamicUpdateSliceOperation>
-            + From<DynamicSliceOperation>,
-        Tracer<TracingContext<V, O>>: ElementwiseDerivativeAlignment<ArrayType>,
+            + From<ZeroLikeOperation<ArrayType>>
+            + From<ZeroOperation<ArrayType>>,
+        Tracer<TracingContext<V, O>>: Broadcast + DynamicSlice,
     {
         |operation, context, _driver, inputs, outputs, accumulators| {
-            // The scalar integer start indices (i.e., inputs 2 onward) have no tangent space, so in a valid
-            // pushforward they are the known inputs and the input and update (i.e., inputs 0 and 1) are the linear
-            // ones. The forward map `(t, u) ↦ dynamic_update_slice(t, u, start_indices)` splits the output cotangent
-            // into two contributions at the same start indices: the input cotangent is the cotangent with the update
-            // window zeroed (a dynamic update-slice writing zeros at the indices) and the update cotangent is the
-            // dynamic slice of the cotangent at the update window. The transpose reads the known start indices from
-            // the pullback boundary and stages ordinary dynamic slicing operations, so linearization retains the
-            // indices as regular Single Static Assignment (SSA) residuals. The start indices receive structural zeros,
-            // and a zero output cotangent stays a structural zero.
+            // The input cotangent is the output cotangent with the overwritten window zeroed. The update cotangent
+            // is the removed window. Both use the same scalar starts retained by the forward rule.
             if inputs.len() < 2 {
                 return Err(ProgramError::InvalidInputCount { expected: 2, actual: inputs.len() }.into());
             }
 
             check_count!("output", outputs, 1, ProgramError);
             check_count!("accumulator", accumulators, inputs.len(), DifferentiationError);
-            if let MaybeZero::Value(cotangent) = &outputs[0] {
-                if !accumulators[0].is_needed() && !accumulators[1].is_needed() {
-                    return Ok(());
-                }
+            let MaybeZero::Value(cotangent) = &outputs[0] else {
+                return Ok(());
+            };
 
-                // Both contributions need the update's static shape as the input cotangent zeroes a window of that
-                // shape and the update cotangent slices exactly that window.
-                let update_sizes = inputs[1].r#type()
-                    .shape()
-                    .dimensions()
-                    .iter()
-                    .enumerate()
-                    .map(|(axis, size)| {
-                        size.value().ok_or_else(|| TypeError::invalid(format!(
-                            "`{DYNAMIC_UPDATE_SLICE_OPERATION_NAME}` transpose requires a static update shape \
-                             but axis {axis} has size {size}",
-                        )))
-                    })
-                    .collect::<Result<Vec<_>, TypeError>>()?;
+            if !accumulators[0].is_needed() && !accumulators[1].is_needed() {
+                return Ok(());
+            }
 
-                let start_indices = inputs[2..]
-                    .iter()
-                    .map(|input| {
-                        // Integer indices have no tangent space and must be retained as known primal inputs.
-                        input.as_known().cloned().ok_or_else(|| ProgramError::InvalidArgument {
-                            message: format!(
-                                "`{DYNAMIC_UPDATE_SLICE_OPERATION_NAME}` transpose requires known start indices",
-                            ),
-                        })
-                    })
-                    .collect::<Result<Vec<_>, ProgramError>>()?;
-
-                if accumulators[0].is_needed() {
-                    // The input cotangent is the output cotangent with the update window overwritten by zeros.
-                    let zeros = MaybeZero::Zero(inputs[1].r#type().cotangent()?).materialize(&**context)?;
-                    let mut input_cotangent_inputs = Vec::with_capacity(2 + start_indices.len());
-                    input_cotangent_inputs.push(cotangent.clone());
-                    input_cotangent_inputs.push(zeros);
-                    input_cotangent_inputs.extend(start_indices.iter().cloned());
-                    let input_cotangents = context.stage_operation(
-                        DynamicUpdateSliceOperation::new()
-                            .with_allow_negative_indices(operation.allows_negative_indices()),
-                        Vec::new(),
-                        input_cotangent_inputs.as_slice(),
-                    )?;
-                    check_count!("output", input_cotangents, 1, ProgramError);
-                    accumulators[0]
-                        .accumulate(context, MaybeZero::Value(input_cotangents.into_iter().next().unwrap()))?;
-                }
-
-                if accumulators[1].is_needed() {
-                    // The update cotangent is a dynamic slice of the output cotangent at the update window.
-                    let mut update_inputs = Vec::with_capacity(1 + start_indices.len());
-                    update_inputs.push(cotangent.clone());
-                    update_inputs.extend(start_indices);
-                    let update_cotangents = context.stage_operation(
-                        DynamicSliceOperation::new(update_sizes)
-                            .with_allow_negative_indices(operation.allows_negative_indices()),
-                        Vec::new(),
-                        update_inputs.as_slice(),
-                    )?;
-                    check_count!("output", update_cotangents, 1, ProgramError);
-                    accumulators[1].accumulate(
-                        context,
-                        MaybeZero::Value(
-                            update_cotangents
-                                .into_iter()
-                                .next()
-                                .unwrap()
-                                .unalign_cotangent(&inputs[1].r#type().cotangent()?)?,
+            let starts = inputs[2..]
+                .iter()
+                .map(|input| {
+                    input.as_known().cloned().ok_or_else(|| ProgramError::InvalidArgument {
+                        message: format!(
+                            "`{DYNAMIC_UPDATE_SLICE_OPERATION_NAME}` transpose requires known start indices",
                         ),
-                    )?;
-                }
+                    })
+                })
+                .collect::<Result<Vec<_>, ProgramError>>()?;
+
+            // A dynamic window supplies the exact extents for its own zero. Reuse the same slice for the update
+            // cotangent when both contributions are needed. Static zeros can be constructed without a slice.
+            let update_type = inputs[1].r#type().cotangent()?;
+            let sizes = update_type.shape().dimensions();
+            let dynamic = sizes.iter().any(|size| size.value().is_none());
+            let window = if dynamic || accumulators[1].is_needed() {
+                Some(operation.update_window(cotangent, &update_type, &starts)?)
+            } else {
+                None
+            };
+
+            if accumulators[0].is_needed() {
+                let zeros = if dynamic {
+                    let mut zeros = context.stage_operation(ZeroLikeOperation::new(), Vec::new(), window.as_slice())?;
+                    check_count!("output", zeros, 1, ProgramError);
+                    zeros.remove(0)
+                } else {
+                    MaybeZero::Zero(update_type).materialize(&**context)?
+                };
+
+                let mut update_inputs = Vec::with_capacity(2 + starts.len());
+                update_inputs.extend([cotangent.clone(), zeros]);
+                update_inputs.extend(starts);
+                let mut values = context.stage_operation(*operation, Vec::new(), &update_inputs)?;
+                check_count!("output", values, 1, ProgramError);
+                accumulators[0].accumulate(context, MaybeZero::Value(values.remove(0)))?;
+            }
+
+            if accumulators[1].is_needed() {
+                accumulators[1].accumulate(context, MaybeZero::Value(window.unwrap()))?;
             }
 
             Ok(())
@@ -3775,24 +3909,19 @@ impl_differentiable_operation! {
     },
 }
 
-impl<
-    C: ContextProjection<
-            ArrayType,
-            Type = ArrayIrType,
-            Value: ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
-            Constant: ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
-            Operation: From<DimensionSizeOperation>
-                           + From<LinearCallOperation<ArrayIrType>>
-                           + OperationProjection<
-                ArrayType,
-                Projected: DifferentiableOperation<ProjectedContext<C, ArrayType>>
-                               + From<DynamicSliceOperation>
-                               + From<DynamicUpdateSliceOperation>
-                               + From<ZeroOperation<ArrayType>>,
-            >,
-        >,
-> MemberDifferentiableOperation<C> for DynamicUpdateSliceOperation
+impl<C: ContextProjection<ArrayType, Type = ArrayIrType>> MemberDifferentiableOperation<C>
+    for DynamicUpdateSliceOperation
 where
+    C::Operation: From<DimensionSizeOperation>
+        + From<LinearCallOperation<ArrayIrType>>
+        + OperationProjection<
+            ArrayType,
+            Projected: DifferentiableOperation<ProjectedContext<C, ArrayType>>
+                           + From<BroadcastOperation>
+                           + From<DynamicSliceOperation>
+                           + From<DynamicUpdateSliceOperation>
+                           + From<ZeroOperation<ArrayType>>,
+        >,
     TracingContext<C::Constant, C::Operation>:
         StagingContext<Type = ArrayIrType, Constant = C::Constant, Operation = C::Operation>,
 {
@@ -3802,147 +3931,96 @@ where
         _driver: &D,
         inputs: &[DifferentiationDual<C::Value>],
     ) -> Result<Vec<DifferentiationDual<C::Value>>, DifferentiationError> {
-        // A dynamic input may need exact extents to materialize a missing tangent; scalar starts also become ordinary
-        // residuals. Updates have static shapes. Fully static inputs delegate to the homogeneous projected rule.
         if inputs.len() < 2 {
             return Err(ProgramError::InvalidInputCount { expected: 2, actual: inputs.len() }.into());
         }
 
-        let input = &inputs[0];
-        let input_type = <&ArrayType>::try_from(input.primal().r#type().as_ref())?.clone();
-        if input_type.shape().dimensions().iter().all(|dimension| matches!(dimension, Dimension::Static(_))) {
+        // The projected rule suffices when both tangents have the same liveness. A missing dynamic update
+        // also gets its exact shape from the live input tangent, so it needs no additional residuals.
+        let input_type = inputs[0].primal().r#type();
+        let input_type = <&ArrayType>::try_from(input_type.as_ref())?;
+        let update_type = inputs[1].primal().r#type();
+        let update_type = <&ArrayType>::try_from(update_type.as_ref())?;
+        let input_is_live = !inputs[0].tangent().is_zero();
+        let update_is_live = !inputs[1].tangent().is_zero();
+        if input_is_live == update_is_live
+            || input_type.shape().dimensions().iter().all(|size| size.value().is_some())
+            || (input_is_live && update_type.shape().dimensions().iter().any(|size| size.value().is_none()))
+        {
             let operation: <C::Operation as OperationProjection<ArrayType>>::Projected = (*self).into();
             return context.jvp_projected_operation(&operation, inputs);
         }
 
+        // Stage the missing zero inside the linear call. This avoids saving a zero array as a residual and lets
+        // the update-only pullback read its window without constructing a zero of the full input shape.
         let primal_inputs = inputs.iter().map(|input| input.primal().clone()).collect::<Vec<_>>();
-        let output_primal = context.primal().bind_array(*self, primal_inputs.as_slice())?;
-        let tangent_primal = context.primal_to_tangent(output_primal.clone())?;
-        let tangent_inputs = context.dual_primal_to_tangent(inputs)?;
-        let input = &tangent_inputs[0];
-        let update = &tangent_inputs[1];
-        let start_indices = &tangent_inputs[2..];
-        let tangent_context = context.tangent();
-        if input.tangent().is_zero() && update.tangent().is_zero() {
-            return Ok(vec![DifferentiationDual::new(
-                output_primal.clone(),
-                MaybeZero::Zero(tangent_primal.r#type().tangent()?),
-            )?]);
-        }
-
-        // The integer starts are the ordinary primal residuals shared by the forward update and its two transpose
-        // branches. Input extents are retained only when a missing input tangent must be materialized inside the
-        // forward region. Otherwise, the output cotangent itself supplies the base shape to the transpose.
+        let primal = context.primal().bind_array(*self, &primal_inputs)?;
         let mut residuals = LinearResiduals::new();
-        let start_indices = residuals.retain_all(start_indices.iter().map(|index| index.primal().clone()));
-        let input_is_live = !input.tangent().is_zero();
-        let update_is_live = !update.tangent().is_zero();
-
-        // The forward update and both transpose branches resolve the same raw starts under one policy.
-        let allow_negative_indices = self.allows_negative_indices();
-        let input_shape =
-            (!input_is_live).then(|| residuals.retain_shape(tangent_context, input.primal())).transpose()?;
-        let update_type = <&ArrayType>::try_from(update.primal().r#type().as_ref())?.clone();
-
-        // Update extents were validated as static by the primal binding, so only the input can need shape residuals.
-        let mut linear_values = Vec::with_capacity(usize::from(input_is_live) + usize::from(update_is_live));
-
-        if let MaybeZero::Value(tangent) = input.tangent() {
-            linear_values.push(tangent.clone());
-        }
-
-        if let MaybeZero::Value(tangent) = update.tangent() {
-            linear_values.push(tangent.clone());
-        }
-
-        let forward_input_type = input_type.tangent()?;
-        let forward_update_type = update_type.tangent()?;
-        let forward_start_indices = start_indices.clone();
-        let forward_input_shape = input_shape.clone();
-        let transpose_start_indices = start_indices.clone();
-        let transpose_update_type = update_type.cotangent()?;
-        let update_sizes = if update_is_live {
-            transpose_update_type
-                .shape()
-                .dimensions()
-                .iter()
-                .enumerate()
-                .map(|(axis, size)| {
-                    size.value().ok_or_else(|| {
-                        TypeError::invalid(format!(
-                            "`{DYNAMIC_UPDATE_SLICE_OPERATION_NAME}` transpose requires a static update shape \
-                             but axis {axis} has size {size}",
-                        ))
-                    })
-                })
-                .collect::<Result<Vec<_>, TypeError>>()?
+        let starts = inputs[2..]
+            .iter()
+            .map(|index| context.primal_to_tangent(index.primal().clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let starts = residuals.retain_all(starts);
+        let tangent_context = context.tangent();
+        let (tangent, zero_type, input_shape) = if input_is_live {
+            (inputs[0].tangent().as_value().unwrap(), update_type.tangent()?, None)
         } else {
-            Vec::new()
+            let input = context.primal_to_tangent(inputs[0].primal().clone())?;
+            let shape = residuals.retain_shape(tangent_context, &input)?;
+            (inputs[1].tangent().as_value().unwrap(), input_type.tangent()?, Some(shape))
         };
 
-        let tangent = LinearCallOperation::stage(
+        let operation = *self;
+        let forward_starts = starts.clone();
+        let input_cotangent = input_type.cotangent()?;
+        let update_cotangent = update_type.cotangent()?;
+        let mut tangents = LinearCallOperation::stage(
             tangent_context,
             residuals.into_values(),
-            linear_values,
+            vec![tangent.clone()],
             move |residuals, linear_inputs| {
-                let forward_context = linear_inputs[0].domain();
-                let mut linear_index = 0;
-
-                let input_tangent = if input_is_live {
-                    let tangent = linear_inputs[linear_index].clone();
-                    linear_index += 1;
-                    tangent
-                } else {
-                    let extents = forward_input_shape.as_ref().unwrap().dynamic_dimensions(residuals);
-                    forward_context.bind_array(ZeroOperation::new(forward_input_type.clone()), extents.as_slice())?
-                };
-
-                let update_tangent = if update_is_live {
-                    linear_inputs[linear_index].clone()
-                } else {
-                    forward_context.bind_array(ZeroOperation::new(forward_update_type.clone()), &[])?
-                };
-
-                let mut update_inputs = Vec::with_capacity(2 + forward_start_indices.len());
-                update_inputs.extend([input_tangent, update_tangent]);
-                update_inputs.extend(forward_start_indices.iter().map(|index| residuals[*index].clone()));
-                Ok(vec![forward_context.bind_array(
-                    DynamicUpdateSliceOperation::new().with_allow_negative_indices(allow_negative_indices),
-                    update_inputs.as_slice(),
-                )?])
+                let context = linear_inputs[0].domain();
+                let dimensions = input_shape.map(|shape| shape.dynamic_dimensions(residuals)).unwrap_or_default();
+                let zero = context.bind_array(ZeroOperation::new(zero_type), &dimensions)?;
+                let tangent = linear_inputs[0].clone();
+                let mut inputs = if input_is_live { vec![tangent, zero] } else { vec![zero, tangent] };
+                inputs.extend(forward_starts.iter().map(|index| residuals[*index].clone()));
+                Ok(vec![context.bind_array(operation, &inputs)?])
             },
-            move |residuals, output_cotangents| {
-                let transpose_context = output_cotangents[0].domain();
-                let mut cotangents = Vec::with_capacity(usize::from(input_is_live) + usize::from(update_is_live));
-
+            move |residuals, cotangents| {
+                let context = cotangents[0].domain();
+                let mut inputs = vec![cotangents[0].clone()];
                 if input_is_live {
-                    let update_zero =
-                        transpose_context.bind_array(ZeroOperation::new(transpose_update_type.clone()), &[])?;
-                    let mut input_cotangent_inputs = vec![output_cotangents[0].clone(), update_zero];
-                    input_cotangent_inputs
-                        .extend(transpose_start_indices.iter().map(|index| residuals[*index].clone()));
-                    cotangents.push(transpose_context.bind_array(
-                        DynamicUpdateSliceOperation::new().with_allow_negative_indices(allow_negative_indices),
-                        input_cotangent_inputs.as_slice(),
-                    )?);
+                    // Masking the overwritten block is self-adjoint.
+                    inputs.push(context.bind_array(ZeroOperation::new(update_cotangent), &[])?);
+                    inputs.extend(starts.iter().map(|index| residuals[*index].clone()));
+                    return Ok(vec![context.bind_array(operation, &inputs)?]);
                 }
 
-                if update_is_live {
-                    let mut update_cotangent_inputs = vec![output_cotangents[0].clone()];
-                    update_cotangent_inputs
-                        .extend(transpose_start_indices.iter().map(|index| residuals[*index].clone()));
-                    cotangents.push(transpose_context.bind_array(
-                        DynamicSliceOperation::new(update_sizes).with_allow_negative_indices(allow_negative_indices),
-                        update_cotangent_inputs.as_slice(),
-                    )?);
+                // An unsharded window can be narrower than an input partition. Remove that partition before
+                // slicing. Restore the update placement on the resulting window as in `update_window`.
+                if input_cotangent.sharding().is_some() && update_cotangent.sharding().is_none() {
+                    let axes = (0..input_cotangent.rank()).collect();
+                    let target = input_cotangent.with_sharding_unchecked(None);
+                    inputs[0] = context.bind_array(BroadcastOperation::new(target, axes), &inputs)?;
                 }
 
-                Ok(cotangents)
+                inputs.extend(starts.iter().map(|index| residuals[*index].clone()));
+                let slice = DynamicSliceOperation::new(update_cotangent.shape().dimensions().to_vec())
+                    .with_allow_negative_indices(operation.allows_negative_indices());
+
+                let mut window = context.bind_array(slice, &inputs)?;
+                if !update_cotangent.is_interchangeable_with(<&ArrayType>::try_from(window.r#type().as_ref())?) {
+                    let axes = (0..update_cotangent.rank()).collect();
+                    window = context.bind_array(BroadcastOperation::new(update_cotangent, axes), &[window])?;
+                }
+
+                Ok(vec![window])
             },
-        )?
-        .remove(0);
+        )?;
 
-        Ok(vec![DifferentiationDual::new(output_primal, MaybeZero::Value(tangent))?])
+        check_count!("output", tangents, 1, ProgramError);
+        Ok(vec![DifferentiationDual::new(primal, MaybeZero::Value(tangents.remove(0)))?])
     }
 }
 
@@ -3957,12 +4035,12 @@ where
 /// still negative after the single wrap clamps to zero. Unsigned starts never wrap. All starts must be scalar arrays
 /// with the same integer element data type, one per input axis.
 ///
-/// The update must have the input's element data type and rank, with static dimensions. A static input axis must be
-/// at least as large as its update axis. A dynamic input axis is accepted when its declared lower bound proves that
-/// the update fits every admitted extent. Input, update, and starts must share a memory space. As with [`UpdateSlice`],
-/// input and update must have compatible sharding and identical reduction state. The output preserves the input shape,
-/// layout, and memory placement, and includes variation over manual axes contributed by the update or start indices.
-/// Start indices cannot carry reduction state.
+/// The update must have the input's element data type and rank. A static update size must fit every admitted input
+/// extent. A dynamic update size must be the corresponding input dimension itself, in which case the update spans
+/// that entire axis and the start clamps to zero. Input, update, and starts must share a memory space. As with
+/// [`UpdateSlice`], the input and update must have compatible sharding and identical reduction state. The output
+/// preserves the input shape, layout, and memory placement, and includes variation over manual axes contributed
+/// by the update or start indices. Start indices cannot carry reduction state.
 ///
 /// The universe parameter `T` defaults to the [`Capability`] universe of the implementor, so that homogeneous array
 /// values implement this capability for [`ArrayType`] and array IR values implement it for [`ArrayIrType`].
@@ -4011,7 +4089,7 @@ pub trait DynamicUpdateSlice<T = <Self as Capability>::Universe>: Capability + S
     /// # Parameters
     ///
     ///   - `update`: Array written into the selected block. Its element data type and rank must match `self`; its
-    ///     dimensions must be static and fit within every possible input extent.
+    ///     dimensions must each be static and fit every possible input extent or match the input dimension itself.
     ///   - `start_indices`: Scalar integer arrays, one per input axis, all with the same element data type. Negative
     ///     signed values count from the end of their axis once and values beyond the last valid origin clamp to keep
     ///     the complete update in bounds.
@@ -4178,16 +4256,20 @@ impl DynamicUpdateSlice for ArrayType {
         )?;
 
         for axis in 0..rank {
-            let update_dimension = update.dimension(axis);
+            let input_dimension = &self.shape().dimensions()[axis];
+            let update_dimension = &update.shape().dimensions()[axis];
             let Dimension::Static(update_size) = update_dimension else {
-                return Err(TypeError::invalid(format!(
-                    "`{DYNAMIC_UPDATE_SLICE_OPERATION_NAME}` does not support dynamic update axis {axis} with size \
-                     {update_dimension}; update shapes must be static",
-                ))
-                .into());
+                if update_dimension != input_dimension {
+                    return Err(TypeError::invalid(format!(
+                        "`{DYNAMIC_UPDATE_SLICE_OPERATION_NAME}` dynamic update size {update_dimension} on axis {axis} \
+                         must be the same dimension as the input ({input_dimension})",
+                    ))
+                    .into());
+                }
+                continue;
             };
 
-            match self.dimension(axis) {
+            match input_dimension {
                 Dimension::Static(input_size) if update_size > input_size => {
                     return Err(TypeError::invalid(format!(
                         "`{DYNAMIC_UPDATE_SLICE_OPERATION_NAME}` update axis {axis} has size {update_size} which \
@@ -4195,7 +4277,7 @@ impl DynamicUpdateSlice for ArrayType {
                     ))
                     .into());
                 }
-                Dimension::Dynamic(variable) if update_size > variable.bounds().lower() => {
+                Dimension::Dynamic(variable) if *update_size > variable.bounds().lower() => {
                     return Err(TypeError::invalid(format!(
                         "`{}` update size {} exceeds the guaranteed minimum extent {} of dynamic axis {}",
                         DYNAMIC_UPDATE_SLICE_OPERATION_NAME,
@@ -4228,11 +4310,18 @@ impl DynamicUpdateSlice for Array {
         allow_negative_indices: bool,
     ) -> Result<Self, ProgramError> {
         let index_types = start_indices.iter().map(|index| index.r#type().into_owned()).collect::<Vec<_>>();
-        let output_type = self.r#type().dynamic_update_slice(update.r#type().as_ref(), &index_types)?;
-        let input_shape = self.r#type().static_shape().unwrap();
-        let update_shape = update.r#type().static_shape().unwrap();
-        let starts =
-            Self::clamped_start_indices(start_indices, &input_shape, update_shape.dimensions(), allow_negative_indices);
+        let input_type = self.r#type();
+        let update_type = update.r#type();
+        let output_type = input_type.dynamic_update_slice(update_type.as_ref(), &index_types)?;
+        let starts = start_indices
+            .iter()
+            .enumerate()
+            .map(|(axis, index)| {
+                let extent = input_type.shape().dimensions()[axis].value().unwrap();
+                let size = update_type.shape().dimensions()[axis].value().unwrap();
+                index.clamped_start_index(extent, size, allow_negative_indices)
+            })
+            .collect::<Vec<_>>();
         let output = self.clone().replace_block(update, starts.as_slice());
 
         // Type inference preserves the input's shape, element type, memory, and physical layout; only sharding
@@ -4270,30 +4359,20 @@ impl<
 }
 
 impl Array {
-    /// Extracts the in-band scalar start indices of a dynamic slicing operation and resolves them against the
-    /// input extents. With `allow_negative_indices`, a negative signed start on axis `d` is first replaced by
-    /// `start_indices[d] + input_dimension[d]`, and every start is then clamped to
-    /// `[0, input_dimension[d] - block_sizes[d]]`, same as StableHLO does.
-    fn clamped_start_indices(
-        start_indices: &[Array],
-        input_shape: &StaticShape,
-        block_sizes: &[usize],
-        allow_negative_indices: bool,
-    ) -> Vec<usize> {
-        start_indices
-            .iter()
-            .enumerate()
-            .map(|(axis, index)| {
-                // Input validation guarantees a scalar integer. Preserve unsigned extremes until after clamping.
-                // Only signed starts can be negative, so the sign test alone selects the starts that wrap.
-                let mut raw: i128 = index.concretize().unwrap();
-                let extent = input_shape[axis] as i128;
-                if allow_negative_indices && raw < 0 {
-                    raw += extent;
-                }
-                raw.clamp(0, extent - block_sizes[axis] as i128) as usize
-            })
-            .collect()
+    /// Resolves this scalar integer start to a valid origin for a window of `size` elements along an axis of
+    /// length `extent`. A whole axis has only one valid origin, regardless of the negative-index policy.
+    fn clamped_start_index(&self, extent: usize, size: usize, allow_negative_indices: bool) -> usize {
+        if size == extent {
+            return 0;
+        }
+
+        // Preserve unsigned extremes until after clamping. Only signed starts can be negative.
+        let mut start: i128 = self.concretize().unwrap();
+        if allow_negative_indices && start < 0 {
+            start += extent as i128;
+        }
+
+        start.clamp(0, (extent - size) as i128) as usize
     }
 }
 
@@ -4497,6 +4576,55 @@ fn validate_dynamic_slice_bound_counts(rank: usize, start_count: usize, size_cou
     Ok(())
 }
 
+/// Aligns a slice update and its destination on one batch axis, preserving the identity of whole dynamic axes when
+/// broadcasting a replicated input refines singleton bounds.
+fn align_update_inputs<C: Context<Type = ArrayType>, P: ArrayExtentBatchingPolicy<C>>(
+    context: &BatchingContext<C, ArrayBatchingPolicy<P>>,
+    operation: &impl Operation<Type = ArrayType>,
+    inputs: &[ArrayBatch<C::Value>],
+    batch_axis: usize,
+) -> Result<[ArrayBatch<C::Value>; 2], BatchingError>
+where
+    C::Value: Broadcast + Transpose,
+{
+    let input = P::match_axis(context, &inputs[0], Axis::from(batch_axis))?;
+    let mut update = P::match_axis(context, &inputs[1], Axis::from(batch_axis))?;
+
+    // Broadcasting a replicated input or update with a first-class batch extent folds singleton bounds to constants.
+    // Check the original identities before accepting that refinement, then fold the corresponding axes of a mapped
+    // update if the broadcast changed the input's representation.
+    if inputs[..2].iter().any(|input| input.batch_axis().is_replicated())
+        && inputs[1]
+            .r#type()
+            .shape()
+            .dimensions()
+            .iter()
+            .any(|dimension| dimension.variable().is_some_and(|variable| variable.bounds().extent().is_some()))
+    {
+        operation.infer_output_types(&inputs.iter().map(ArrayBatch::unbatched_type).collect::<Vec<_>>(), &[])?;
+        let input_type = input.r#type();
+        let update_type = update.r#type();
+        let mut axes = input_type.shape().dimensions().iter().zip(update_type.shape().dimensions());
+        if axes.any(|(input, update)| input.value().is_some() && update.value().is_none()) {
+            let dimensions = update_type
+                .shape()
+                .dimensions()
+                .iter()
+                .enumerate()
+                .map(|(axis, size)| match size {
+                    Dimension::Static(_) => size.clone(),
+                    Dimension::Dynamic(_) => input_type.dimension(axis),
+                })
+                .collect::<Vec<_>>();
+            let axes = (0..update_type.rank()).collect::<Vec<_>>();
+            let target = update_type.into_owned().with_shape(Shape::new(dimensions));
+            update = ArrayBatch::new(update.value().broadcast(target, &axes)?, update.batch_axis())?;
+        }
+    }
+
+    Ok([input, update])
+}
+
 /// Applies a single-output `operation` independently per batch item and restacks the results along a fresh leading
 /// batch axis. Every input is realigned so any mapped batch axis sits at the leading physical axis, item `item` of each
 /// batched input is selected with [`Slice::index_axis`] (replicated inputs are used whole), and the per-item outputs
@@ -4539,15 +4667,14 @@ where
             return Ok(vec![input]);
         }
 
-        let output_shape = output_type.static_shape().ok_or_else(|| {
-            TypeError::invalid(format!(
-                "`{}` batching over an empty batch requires a statically known result shape",
-                operation.name(),
-            ))
-        })?;
-
-        let mut limits = vec![0];
-        limits.extend_from_slice(output_shape.as_slice());
+        // The broadcast may have folded singleton bounds. Read whole axes from the aligned input and restore
+        // their declared identities along with the output placement below.
+        let input_type = input.r#type();
+        let mut limits = vec![Dimension::Static(0)];
+        limits.extend(output_type.shape().dimensions().iter().enumerate().map(|(axis, size)| match size {
+            Dimension::Static(_) => size.clone(),
+            Dimension::Dynamic(_) => input_type.dimension(axis + 1),
+        }));
         let output = input.value().slice(&vec![0; limits.len()], &limits, &vec![1; limits.len()])?;
         let batch_dimension = match (context.axis_sharding(), output_type.sharding()) {
             (ShardingDimension::Sharded(axes), Some(sharding)) => {
@@ -4608,16 +4735,7 @@ where
                         return Ok(input.value().clone());
                     }
 
-                    let input_type = input.r#type();
-                    if input_type.static_shape().is_none() {
-                        return Err(TypeError::invalid(format!(
-                            "`{}` per-item expansion requires static batched input types but got {}",
-                            operation.name(),
-                            input_type,
-                        ))
-                        .into());
-                    }
-
+                    // Only the batch axis is indexed. All remaining axes retain their dimension identities.
                     input.value().index_axis(0, item, false)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -4675,10 +4793,10 @@ mod tests {
         Array, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayReference,
         ArrayReferenceDischarge, DataType, DimensionBounds, DimensionType, DimensionValue, DimensionVariable,
         DynamicArrayExtentBatchingPolicy, Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType,
-        SerializedDimensionVariable, Sharding, ShardingDimension, StridedLayout, f8e8m0fnu, i4,
+        SerializedDimensionVariable, Sharding, ShardingDimension, StaticShape, StridedLayout, f8e8m0fnu, i4,
     };
     use crate::axes::{AxisError, NamedAxis};
-    use crate::batching::{BatchAxis, BatchingContext, batch};
+    use crate::batching::{BatchAxis, BatchedProgram, BatchingContext, ProgramBatchingOutputAxesPolicy, batch};
     use crate::contexts::EagerContext;
     use crate::differentiation::{
         CotangentDestination, CotangentDestinationKind, CotangentSeed, DifferentiationError, Linearization,
@@ -4700,7 +4818,7 @@ mod tests {
     use crate::programs::serialization::{MAXIMUM_SERIALIZED_RECORDS, SerializableOperation};
     use crate::programs::{
         EmptyRegionDriver, ProgramBuilder, ProgramError, ReferenceDischargeContext, ReferenceDischargeValue,
-        ReferenceDischargeableOperation, Typed, TypedProgram,
+        ReferenceDischargeableOperation, SemanticKeyEncoder, SemanticKeyOperation, Typed, TypedProgram,
     };
     use crate::tracing::{DomainTracingContext, Trace};
 
@@ -5326,24 +5444,45 @@ mod tests {
             linearization.pullback().unwrap().program().interpret(pullback_inputs),
             Ok(vec![ArrayIrValue::Array(Array::vector(vec![0.0_f64, 5.0, 7.0, 0.0]).unwrap())]),
         );
+
+        // A dynamic axis that the slice keeps whole needs no residual, because the transpose does not pad it.
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::new(1, Some(4)).unwrap()));
+        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), 3.into()]));
+        let operation = ArrayOperation::Slice(SliceOperation::new(vec![0, 1], vec![rows, 2.into()]));
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let input = builder.add_input(input_type.into());
+        let outputs = builder.add_instruction(operation, Vec::new(), vec![input], None).unwrap().to_vec();
+        let program = builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(outputs, vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let linearization = program.linearize().unwrap();
+        assert_eq!(linearization.residual_count(), 0);
+        let cotangent = Array::matrix(2, 1, vec![5.0_f64, 7.0]).unwrap();
+        assert_eq!(
+            linearization.pullback().unwrap().program().interpret(vec![ArrayIrValue::Array(cotangent)]),
+            Ok(vec![ArrayIrValue::Array(Array::matrix(2, 3, vec![0.0_f64, 5.0, 0.0, 0.0, 7.0, 0.0]).unwrap())]),
+        );
     }
 
     #[test]
     fn test_slice_differentiation_array_ir_strides() {
+        // The pullback inserts zeros between columns and writes the result across every row. Both the padded
+        // cotangent and the zero input must preserve the same dynamic row dimension and manual variation.
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::non_negative(Some(4)).unwrap()));
         let extent = DimensionVariable::new("strided_extent", DimensionBounds::new(4, Some(7)).unwrap());
         let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(extent)]))
+        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), extent.into()]))
             .with_memory(Memory::Host { pinned: true })
-            .with_sharding(Sharding::replicated(mesh, 1).with_varying_manual_axes(["m"]).unwrap())
+            .with_sharding(Sharding::replicated(mesh, 2).with_varying_manual_axes(["m"]).unwrap())
             .unwrap();
-        let concrete_type = input_type.clone().with_shape(Shape::new(vec![4.into()]));
-        let output_type = concrete_type.clone().with_shape(Shape::new(vec![2.into()]));
+        let concrete_type = input_type.clone().with_shape(Shape::new(vec![1.into(), 4.into()]));
+        let output_type = concrete_type.clone().with_shape(Shape::new(vec![1.into(), 2.into()]));
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
         let input = builder.add_input(input_type.into());
         let output = builder
             .add_instruction(
                 ArrayIrOperation::Array(ArrayOperation::Slice(
-                    SliceOperation::new(vec![0], vec![4]).with_strides(vec![2]).unwrap(),
+                    SliceOperation::new(vec![0, 0], vec![rows, 4.into()]).with_strides(vec![1, 2]).unwrap(),
                 )),
                 Vec::new(),
                 vec![input],
@@ -5814,19 +5953,14 @@ mod tests {
         // capability backs it without consuming the borrowed input type.
         let input_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(2), Dimension::Static(3)]));
         let update_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(1), Dimension::Static(2)]));
-        let dynamic_update_type = ArrayType::new(
-            DataType::F64,
-            Shape::new(vec![
-                Dimension::Dynamic(DimensionVariable::new("dynamic", DimensionBounds::unbounded())),
-                Dimension::Static(2),
-            ]),
-        );
-        let dynamic_input_type = ArrayType::new(
-            DataType::F64,
-            Shape::new(vec![
-                Dimension::Dynamic(DimensionVariable::new("dynamic", DimensionBounds::non_negative(Some(4)).unwrap())),
-                Dimension::Static(3),
-            ]),
+        let bounds = DimensionBounds::non_negative(Some(4)).unwrap();
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", bounds));
+        let other_rows = Dimension::Dynamic(DimensionVariable::new("rows", bounds));
+        let dynamic_input_type = ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), 3.into()]));
+        let dynamic_update_type = ArrayType::new(DataType::F64, Shape::new(vec![rows, 2.into()]));
+        let dynamic_axis_error = format!(
+            "`{UPDATE_SLICE_OPERATION_NAME}` dynamic update axis 0 must start at zero and have the same dimension \
+             as the input",
         );
         check_operation_type_inference!(
             operation = operation.clone(),
@@ -5834,6 +5968,10 @@ mod tests {
                 {
                     input_types = [input_type.clone(), update_type.clone()],
                     output_types = [input_type.clone()],
+                },
+                {
+                    input_types = [dynamic_input_type.clone(), dynamic_update_type.clone()],
+                    output_types = [dynamic_input_type.clone()],
                 },
                 {
                     input_types = [],
@@ -5853,14 +5991,19 @@ mod tests {
                     error = format!("`{UPDATE_SLICE_OPERATION_NAME}` update has rank 1 but input has rank 2"),
                 },
                 {
-                    input_types = [input_type.clone(), dynamic_update_type],
-                    error = format!(
-                        "`{UPDATE_SLICE_OPERATION_NAME}` does not support dynamic update axis 0 with size dynamic; \
-                         update shapes must be static",
-                    ),
+                    input_types = [input_type.clone(), dynamic_update_type.clone()],
+                    error = &dynamic_axis_error,
                 },
                 {
-                    input_types = [dynamic_input_type, update_type.clone()],
+                    // Two independent variables can have the same name and bounds but different runtime values.
+                    input_types = [
+                        dynamic_input_type.clone(),
+                        ArrayType::new(DataType::F64, Shape::new(vec![other_rows, 2.into()])),
+                    ],
+                    error = &dynamic_axis_error,
+                },
+                {
+                    input_types = [dynamic_input_type.clone(), update_type.clone()],
                     error = format!(
                         "`{UPDATE_SLICE_OPERATION_NAME}` update limit 1 exceeds the guaranteed minimum extent 0 of \
                          dynamic axis 0",
@@ -5871,6 +6014,13 @@ mod tests {
         assert_eq!(input_type.update_slice(&update_type, &[0, 1]), Ok(input_type.clone()));
 
         // Malformed start indices and windows that do not fit report precise operation errors.
+        check_operation_type_inference!(
+            operation = UpdateSliceOperation::new(vec![1, 1]),
+            cases = [{
+                input_types = [dynamic_input_type, dynamic_update_type],
+                error = dynamic_axis_error,
+            }],
+        );
         check_operation_type_inference!(
             operation = UpdateSliceOperation::new(vec![0, usize::MAX]),
             cases = [{
@@ -6047,6 +6197,49 @@ mod tests {
     }
 
     #[test]
+    fn test_update_slice_batching_dynamic_extent() {
+        // The replicated input's row count folds to a constant when it gains the batch axis. The mapped update
+        // must cover those same two rows even though its row count still names a variable.
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::new(2, Some(3)).unwrap()));
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let input = builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), 3.into()])).into());
+        let update = builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![rows, 1.into()])).into());
+        let operation = ArrayOperation::UpdateSlice(UpdateSliceOperation::new(vec![0, 1]));
+        let outputs = builder.add_instruction(operation, Vec::new(), vec![input, update], None).unwrap().to_vec();
+        let program = builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                outputs,
+                vec![Placeholder; 2],
+                vec![Placeholder],
+            )
+            .unwrap();
+        let batch = DimensionType::new("batch", DimensionBounds::non_negative(Some(4)).unwrap());
+        let (batched, axes) = program
+            .batched_with_threaded_extent(
+                batch.clone(),
+                ShardingDimension::Replicated,
+                &[BatchAxis::replicated(), BatchAxis::new(0)],
+                ProgramBatchingOutputAxesPolicy::Natural,
+            )
+            .unwrap()
+            .into_parts();
+        assert_eq!(axes, vec![BatchAxis::new(0)]);
+        let extent = ArrayIrValue::Dimension(DimensionValue::new(batch, 2).unwrap());
+        let input = ArrayIrValue::Array(Array::matrix(2, 3, vec![0f64; 6]).unwrap());
+        let update = ArrayIrValue::Array(
+            Array::from_elements(ArrayType::new_static(DataType::F64, [2, 2, 1]), &[1f64, 2., 3., 4.]).unwrap(),
+        );
+        let output = ArrayIrValue::Array(
+            Array::from_elements(
+                ArrayType::new_static(DataType::F64, [2, 2, 3]),
+                &[0f64, 1., 0., 0., 2., 0., 0., 3., 0., 0., 4., 0.],
+            )
+            .unwrap(),
+        );
+        assert_eq!(batched.interpret(vec![extent.clone(), input, update]), Ok(vec![extent, output]));
+    }
+
+    #[test]
     fn test_update_slice_batching_sharding() {
         // A mapped input sharded over an explicit mesh axis keeps its placement: the replicated update is aligned to
         // the mapped input before each item writes its own block.
@@ -6114,6 +6307,29 @@ mod tests {
                 primal_outputs = [Array::vector(vec![0.0, 8.0, 9.0, 3.0]).unwrap()],
                 tangent_outputs = [Array::vector(vec![1.0, 5.0, 6.0, 4.0]).unwrap()],
             }],
+        );
+    }
+
+    #[test]
+    fn test_update_slice_differentiation_dynamic_input() {
+        // In the homogeneous family the primal input supplies the runtime extent for its missing tangent.
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::unbounded()));
+        let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+        let input = builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), 3.into()])));
+        let update = builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![rows, 1.into()])));
+        let operation = UpdateSliceOperation::new(vec![0, 1]);
+        let outputs = builder.add_instruction(operation, Vec::new(), vec![input, update], None).unwrap().to_vec();
+        let program =
+            builder.build::<Vec<Array>, Vec<Array>>(outputs, vec![Placeholder; 2], vec![Placeholder]).unwrap();
+        let input = Array::matrix(2, 3, vec![1.0_f64; 6]).unwrap();
+        let update = Array::matrix(2, 1, vec![2.0_f64, 3.0]).unwrap();
+        let tangent = Array::matrix(2, 1, vec![4.0_f64, 5.0]).unwrap();
+        assert_eq!(
+            program.jvp_with_respect_to(&[1]).unwrap().interpret(vec![input, update, tangent]),
+            Ok(vec![
+                Array::matrix(2, 3, vec![1.0_f64, 2.0, 1.0, 1.0, 3.0, 1.0]).unwrap(),
+                Array::matrix(2, 3, vec![0.0_f64, 4.0, 0.0, 0.0, 5.0, 0.0]).unwrap(),
+            ]),
         );
     }
 
@@ -6239,6 +6455,92 @@ mod tests {
             pullback.interpret(cotangents),
             Ok(vec![ArrayIrValue::Array(Array::vector(vec![2.0_f64, 3.0]).unwrap())]),
         );
+    }
+
+    #[test]
+    fn test_update_slice_differentiation_array_ir_whole_dynamic_axis() {
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::non_negative(Some(4)).unwrap()));
+        let columns = DimensionVariable::new("columns", DimensionBounds::new(2, Some(6)).unwrap());
+        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), columns.into()]));
+        let update_type = ArrayType::new(DataType::F64, Shape::new(vec![rows, 1.into()]));
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let input = builder.add_input(input_type.into());
+        let update = builder.add_input(update_type.into());
+        let operation = ArrayOperation::UpdateSlice(UpdateSliceOperation::new(vec![0, 1]));
+        let outputs = builder.add_instruction(operation, Vec::new(), vec![input, update], None).unwrap().to_vec();
+        let program = builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                outputs,
+                vec![Placeholder; 2],
+                vec![Placeholder],
+            )
+            .unwrap();
+
+        // Both live tangents carry their own extents. The pullback can recover the update's row count from the seed.
+        let linearization = program.linearize().unwrap();
+        assert_eq!(linearization.residual_count(), 0);
+        assert_eq!(
+            linearization.tangent().to_string(),
+            indoc! {"
+                lambda %0:f64[rows, columns], %1:f64[rows, 1] .
+                let %2:f64[rows, columns] = update_slice [start_indices=[0, 1]] %0 %1
+                in (%2)
+            "}
+            .trim_end(),
+        );
+        let input = ArrayIrValue::Array(Array::matrix(2, 3, vec![1f64, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap());
+        let update = ArrayIrValue::Array(Array::matrix(2, 1, vec![7f64, 8.0]).unwrap());
+        let primal = vec![input.clone(), update.clone()];
+        let result = ArrayIrValue::Array(Array::matrix(2, 3, vec![1f64, 7.0, 3.0, 4.0, 8.0, 6.0]).unwrap());
+        let input_cotangent = ArrayIrValue::Array(Array::matrix(2, 3, vec![1f64, 0.0, 3.0, 4.0, 0.0, 6.0]).unwrap());
+        let update_cotangent = ArrayIrValue::Array(Array::matrix(2, 1, vec![2f64, 5.0]).unwrap());
+        assert_eq!(linearization.tangent().interpret(primal.clone()), Ok(vec![result.clone()]));
+        let pullback = linearization.pullback().unwrap().into_program();
+        assert_eq!(
+            pullback.interpret(vec![input.clone()]),
+            Ok(vec![input_cotangent.clone(), update_cotangent.clone()]),
+        );
+
+        // Instantiating the pullback for another caller also renames the whole-axis limit in its generated slice.
+        let direct = program.transpose_with_respect_to(&[0, 1], &[]).unwrap();
+        let height =
+            Dimension::Dynamic(DimensionVariable::new("height", DimensionBounds::non_negative(Some(4)).unwrap()));
+        let width = Dimension::Dynamic(DimensionVariable::new("width", DimensionBounds::new(2, Some(6)).unwrap()));
+        let seed = ArrayType::new(DataType::F64, Shape::new(vec![height.clone(), width]));
+        let direct = direct.with_instantiated_type_identities(&[seed.clone().into()]).unwrap();
+        assert_eq!(
+            direct.output_types(),
+            vec![
+                ArrayIrType::Array(seed),
+                ArrayIrType::Array(ArrayType::new(DataType::F64, Shape::new(vec![height, 1.into()]))),
+            ],
+        );
+        let empty_input = ArrayIrValue::Array(Array::matrix::<f64>(0, 4, vec![]).unwrap());
+        let empty_update = ArrayIrValue::Array(Array::matrix::<f64>(0, 1, vec![]).unwrap());
+        assert_eq!(direct.interpret(vec![empty_input.clone()]), Ok(vec![empty_input, empty_update]));
+
+        // A missing update tangent must zero the entire column, including rows beyond the guaranteed minimum.
+        let input_only = program.linearize_with_respect_to(&[0]).unwrap();
+        let mut outputs = input_only.primal().interpret(primal.clone()).unwrap();
+        assert_eq!(outputs.remove(0), result);
+        let mut inputs = vec![input.clone()];
+        inputs.extend(outputs);
+        assert_eq!(input_only.tangent().interpret(inputs.clone()), Ok(vec![input_cotangent.clone()]));
+        assert_eq!(input_only.pullback().unwrap().program().interpret(inputs), Ok(vec![input_cotangent]));
+
+        // The update alone cannot supply the input's column count. The zero input tangent needs that exact extent.
+        let update_only = program.linearize_with_respect_to(&[1]).unwrap();
+        let mut outputs = update_only.primal().interpret(primal).unwrap();
+        assert_eq!(outputs.remove(0), result);
+        let mut tangent_inputs = vec![update];
+        tangent_inputs.extend(outputs.clone());
+        assert_eq!(
+            update_only.tangent().interpret(tangent_inputs),
+            Ok(vec![ArrayIrValue::Array(Array::matrix(2, 3, vec![0f64, 7.0, 0.0, 0.0, 8.0, 0.0]).unwrap())]),
+        );
+        let mut pullback_inputs = vec![input];
+        pullback_inputs.extend(outputs);
+        assert_eq!(update_only.pullback().unwrap().program().interpret(pullback_inputs), Ok(vec![update_cotangent]));
     }
 
     #[test]
@@ -6508,7 +6810,7 @@ mod tests {
         // Operation identity and accessors.
         assert_eq!(operation.name(), DYNAMIC_SLICE_OPERATION_NAME);
         assert_eq!(format!("{operation}"), "dynamic_slice [sizes=[1, 2]]");
-        assert_eq!(operation.sizes(), &[1, 2]);
+        assert_eq!(operation.sizes(), &[Dimension::Static(1), Dimension::Static(2)]);
         assert!(operation.allows_negative_indices());
 
         // The default negative-index policy is implied by the rendering; only the clamp-only policy is shown.
@@ -6542,162 +6844,98 @@ mod tests {
     }
 
     #[test]
-    fn test_dynamic_slice_operation_serialization() {
-        // The homogeneous form encodes its sizes and its negative-index policy. The fields that only the mixed form
-        // reads keep the values that the homogeneous constructor produces.
-        for allow_negative_indices in [true, false] {
-            let operation = DynamicSliceOperation::new(vec![2, 3]).with_allow_negative_indices(allow_negative_indices);
-            let encoded = serde_json::to_value(&operation).unwrap();
-            assert_eq!(
-                encoded,
-                serde_json::json!({
-                    "sizes": [2, 3],
-                    "strides": [],
-                    "bounds": "Clamp",
-                    "allow_negative_indices": allow_negative_indices,
-                    "requires_runtime_assertion": false,
-                }),
-            );
-            let decoded = serde_json::from_value::<DynamicSliceOperation>(encoded).unwrap();
-            assert_eq!(decoded, operation);
+    fn test_dynamic_slice_operation_dimension_identities() {
+        let bounds = DimensionBounds::positive(Some(8)).unwrap();
+        let rows = DimensionVariable::new("rows", bounds);
+        let size = Dimension::Dynamic(rows.clone());
+        let operation = DynamicSliceOperation::new(vec![size.clone(), Dimension::Static(2), size])
+            .with_allow_negative_indices(false);
+
+        // Both whole axes share one entry in the program's dimension table.
+        let mut encoder = SerializationEncoder::new();
+        let slice = ArrayOperation::<Array>::DynamicSlice(operation.clone());
+        let wire = slice.encode(&[], &mut encoder).unwrap();
+        let encoded = serde_json::to_value(&wire).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "DynamicSlice": {
+                    "sizes": [{ "Dynamic": 0 }, { "Static": 2 }, { "Dynamic": 0 }],
+                    "allow_negative_indices": false,
+                },
+            }),
+        );
+        assert_eq!(encoder.into_variables(), vec![SerializedDimensionVariable::new("rows", 1, Some(8))]);
+        let key = slice.encode_operation_key(&[], &mut SemanticKeyEncoder::new()).unwrap();
+        assert_eq!(serde_json::to_value(key).unwrap(), serde_json::json!({ "Wire": encoded }));
+        assert!(ArrayOperation::<Array>::decode(wire, &[], &SerializationDecoder::new(Vec::new())).is_err());
+
+        // The homogeneous wire record only admits the two settings of a scalar-start slice.
+        let mut invalid = encoded["DynamicSlice"].clone();
+        invalid["strides"] = serde_json::json!([1, 1, 1]);
+        assert!(serde_json::from_value::<SerializedDynamicSliceOperation>(invalid).is_err());
+
+        // Decoding with a fresh variable and renaming the original operation must produce the same slice.
+        let fresh = DimensionVariable::new("n", bounds);
+        let mut renaming = TypeIdentityRenaming::new();
+        renaming.insert(rows, fresh.clone()).unwrap();
+        let renamed = operation.rename_type_identities(&renaming).unwrap();
+        assert_eq!(renamed.to_string(), "dynamic_slice [sizes=[n, 2, n], allow_negative_indices=false]");
+        let wire = serde_json::from_value(encoded).unwrap();
+        let decoder = SerializationDecoder::new(vec![fresh]);
+        assert_eq!(ArrayOperation::<Array>::decode(wire, &[], &decoder), Ok(ArrayOperation::DynamicSlice(renamed)));
+    }
+
+    #[test]
+    fn test_dynamic_slice_operation_encode_array_ir() {
+        let operation = DynamicSliceOperation::<ArrayIrType>::from_rank(2)
+            .with_strides(vec![2, 3])
+            .unwrap()
+            .with_bounds(DynamicSliceBounds::Clamp);
+        let mut encoder = SerializationEncoder::new().with_maximum_records(2);
+        let wire = operation.encode(&mut encoder).unwrap();
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            serde_json::json!({
+                "strides": [2, 3],
+                "bounds": "Clamp",
+                "requires_runtime_assertion": true,
+            }),
+        );
+        assert_eq!(encoder.reserve_records(1), Err(SerializationError::unsupported("record count exceeding 2")));
+
+        let decoder = SerializationDecoder::new(Vec::new()).with_maximum_records(2);
+        assert_eq!(DynamicSliceOperation::<ArrayIrType>::decode(wire, &decoder), Ok(operation));
+        assert_eq!(decoder.reserve_records(1), Err(SerializationError::invalid("record count exceeds 2")));
+    }
+
+    #[test]
+    fn test_dynamic_slice_operation_decode_array_ir() {
+        // Sizes are operands and the negative-index policy belongs to the homogeneous form.
+        let mut record = serde_json::json!({
+            "strides": [1],
+            "bounds": "Checked",
+            "requires_runtime_assertion": true,
+        });
+        for (field, value) in [("sizes", serde_json::json!([])), ("allow_negative_indices", serde_json::json!(true))] {
+            let mut invalid = record.clone();
+            invalid[field] = value;
+            assert!(serde_json::from_value::<SerializedArrayIrDynamicSliceOperation>(invalid).is_err());
         }
 
-        // A homogeneous record that changes a field which only the mixed form reads decodes, and type inference
-        // rejects it because no constructor produces it.
-        for (field, value) in [
-            ("strides", serde_json::json!([1, 1])),
-            ("bounds", serde_json::json!("Checked")),
-            ("requires_runtime_assertion", serde_json::json!(true)),
-        ] {
-            let mut record = serde_json::to_value(DynamicSliceOperation::new(vec![2, 3])).unwrap();
-            record[field] = value;
-            let forged = serde_json::from_value::<DynamicSliceOperation>(record).unwrap();
-            assert_eq!(
-                forged.infer_output_types(
-                    &[
-                        ArrayType::new_static(DataType::F32, [4, 4]),
-                        ArrayType::scalar(DataType::I32),
-                        ArrayType::scalar(DataType::I32),
-                    ],
-                    &[],
-                ),
-                Err(TypeError::invalid(format!(
-                    "`{DYNAMIC_SLICE_OPERATION_NAME}` over arrays must have no strides, clamped bounds, and no \
-                     runtime assertion requirement",
-                ))),
-            );
-        }
-
-        // The mixed form encodes its strides, its bounds policy, and its assertion requirement, both when the input
-        // types prove its window and when they do not.
-        let input_types: Vec<ArrayIrType> = vec![
+        // Type inference rejects a zero stride before any rule can divide by it.
+        record["strides"] = serde_json::json!([0]);
+        let wire = serde_json::from_value(record).unwrap();
+        let decoder = SerializationDecoder::new(Vec::new());
+        let operation = DynamicSliceOperation::<ArrayIrType>::decode(wire, &decoder).unwrap();
+        let input_types = [
             ArrayType::new_static(DataType::F32, [4]).into(),
             DimensionValue::constant(1).unwrap().r#type().into_owned().into(),
             DimensionValue::constant(2).unwrap().r#type().into_owned().into(),
         ];
-        let conservative = DynamicSliceOperation::<ArrayIrType>::from_rank(1).with_strides(vec![2]).unwrap();
-        let proven = conservative.clone().with_input_types(&input_types).unwrap();
-        assert!(!proven.requires_runtime_assertion());
-        for (operation, expected_assertion) in [(&proven, false), (&conservative, true)] {
-            let encoded = serde_json::to_value(operation).unwrap();
-            assert_eq!(
-                encoded,
-                serde_json::json!({
-                    "sizes": [],
-                    "strides": [2],
-                    "bounds": "Checked",
-                    "allow_negative_indices": true,
-                    "requires_runtime_assertion": expected_assertion,
-                }),
-            );
-            let decoded = serde_json::from_value::<DynamicSliceOperation<ArrayIrType>>(encoded).unwrap();
-            assert_eq!(&decoded, operation);
-            assert_eq!(
-                decoded.infer_output_types(&input_types, &[]),
-                Ok(vec![ArrayType::new_static(DataType::F32, [2]).into()]),
-            );
-        }
-        let clamped = conservative.clone().with_bounds(DynamicSliceBounds::Clamp);
-        assert_eq!(serde_json::to_value(&clamped).unwrap()["bounds"], serde_json::json!("Clamp"));
-
-        // A mixed record that changes a field which only the homogeneous form reads decodes, and type inference
-        // rejects it because no constructor produces it.
-        for (field, value) in [("sizes", serde_json::json!([2])), ("allow_negative_indices", serde_json::json!(false))]
-        {
-            let mut record = serde_json::to_value(&conservative).unwrap();
-            record[field] = value;
-            let forged = serde_json::from_value::<DynamicSliceOperation<ArrayIrType>>(record).unwrap();
-            assert_eq!(
-                forged.infer_output_types(&input_types, &[]),
-                Err(TypeError::invalid(format!(
-                    "`{DYNAMIC_SLICE_OPERATION_NAME}` over array IR values must have no stored sizes and must keep \
-                     its negative-index policy",
-                ))),
-            );
-        }
-
-        // A zero stride decodes, and type inference rejects it before any rule divides by it.
-        let mut record = serde_json::to_value(&conservative).unwrap();
-        record["strides"] = serde_json::json!([0]);
-        let forged = serde_json::from_value::<DynamicSliceOperation<ArrayIrType>>(record).unwrap();
         assert_eq!(
-            forged.infer_output_types(&input_types, &[]),
+            operation.infer_output_types(&input_types, &[]),
             Err(TypeError::invalid(format!("`{DYNAMIC_SLICE_OPERATION_NAME}` stride must be positive on axis 0"))),
-        );
-
-        // A forged mixed record without a runtime assertion decodes, and type inference rejects it for inputs that
-        // do not prove its window.
-        let mut unproven_input_types = input_types.clone();
-        unproven_input_types[1] = DimensionType::new("start", DimensionBounds::new(0, Some(4)).unwrap()).into();
-        let forged =
-            serde_json::from_value::<DynamicSliceOperation<ArrayIrType>>(serde_json::to_value(&proven).unwrap())
-                .unwrap();
-        assert_eq!(
-            forged.infer_output_types(&unproven_input_types, &[]),
-            Err(TypeError::invalid(format!(
-                "`{DYNAMIC_SLICE_OPERATION_NAME}` was constructed without a runtime window check but these input \
-                 types require one",
-            ))),
-        );
-
-        // Unknown fields are rejected during deserialization.
-        let mut record = serde_json::to_value(DynamicSliceOperation::new(vec![1])).unwrap();
-        record["extra"] = serde_json::json!(1);
-        assert!(serde_json::from_value::<DynamicSliceOperation>(record).is_err());
-
-        // Both directions charge the sizes of the homogeneous form against the record budget.
-        let operation = ArrayOperation::<Array>::DynamicSlice(DynamicSliceOperation::new(vec![2, 3]));
-        let mut encoder = SerializationEncoder::new();
-        encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 2).unwrap();
-        let wire = operation.encode(&[], &mut encoder).unwrap();
-        assert_eq!(
-            encoder.reserve_records(1),
-            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
-        );
-        let decoder = SerializationDecoder::new(Vec::new());
-        decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 2).unwrap();
-        assert_eq!(ArrayOperation::decode(wire, &[], &decoder), Ok(operation));
-        assert_eq!(
-            decoder.reserve_records(1),
-            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
-        );
-
-        // Both directions charge the strides of the mixed form against the record budget.
-        let stride_count = conservative.strides().len();
-        let operation = ArrayIrOperation::<Array>::DynamicSlice(conservative);
-        let mut encoder = SerializationEncoder::new();
-        encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - stride_count).unwrap();
-        let wire = operation.encode(&[], &mut encoder).unwrap();
-        assert_eq!(
-            encoder.reserve_records(1),
-            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
-        );
-        let decoder = SerializationDecoder::new(Vec::new());
-        decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - stride_count).unwrap();
-        assert_eq!(ArrayIrOperation::decode(wire, &[], &decoder), Ok(operation));
-        assert_eq!(
-            decoder.reserve_records(1),
-            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }
 
@@ -6730,7 +6968,7 @@ mod tests {
 
     #[test]
     fn test_dynamic_slice_type_inference() {
-        // Type inference validates the sizes and index input types and returns the statically shaped output.
+        // Type inference validates the sizes and index input types and returns the requested window.
         let operation = DynamicSliceOperation::new(vec![1, 2]);
         let input_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(2), Dimension::Static(3)]));
         let index_type = ArrayType::scalar(DataType::I32);
@@ -6738,7 +6976,7 @@ mod tests {
         let dynamic_input_type = |bounds: DimensionBounds| {
             ArrayType::new(
                 DataType::F64,
-                Shape::new(vec![Dimension::Dynamic(DimensionVariable::new("dynamic", bounds)), Dimension::Static(3)]),
+                Shape::new(vec![Dimension::Dynamic(DimensionVariable::new("rows", bounds)), Dimension::Static(3)]),
             )
         };
         check_operation_type_inference!(
@@ -6820,6 +7058,35 @@ mod tests {
             Ok(output_type.clone()),
         );
 
+        // Only the input dimension itself denotes a whole axis, even when another variable has the same name and
+        // bounds. The start on that axis still has to be a valid index.
+        let bounds = DimensionBounds::non_negative(Some(4)).unwrap();
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", bounds));
+        let input = ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), 3.into()]));
+        let output = ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), 2.into()]));
+        check_operation_type_inference!(
+            operation = DynamicSliceOperation::new(vec![rows, 2.into()]),
+            cases = [
+                {
+                    input_types = [input.clone(), index_type.clone(), index_type.clone()],
+                    output_types = [output],
+                },
+                {
+                    input_types = [dynamic_input_type(bounds), index_type.clone(), index_type.clone()],
+                    error = format!(
+                        "`{DYNAMIC_SLICE_OPERATION_NAME}` dynamic size rows on axis 0 must be the same dimension as \
+                         the input (rows)",
+                    ),
+                },
+                {
+                    input_types = [input, ArrayType::scalar(DataType::F64), index_type.clone()],
+                    error = format!(
+                        "`{DYNAMIC_SLICE_OPERATION_NAME}` start index 0 must be a scalar integer but has type `f64[]`",
+                    ),
+                },
+            ],
+        );
+
         // Malformed size lists and windows that do not fit report precise operation errors.
         check_operation_type_inference!(
             operation = DynamicSliceOperation::new(vec![1]),
@@ -6838,7 +7105,7 @@ mod tests {
 
         // A slice operation cannot own nested regions.
         assert_eq!(
-            DynamicSliceOperation::new(vec![])
+            DynamicSliceOperation::new(Vec::<usize>::new())
                 .infer_output_types(&[], &[RegionInterface::new(vec![], vec![], EffectClasses::NONE)]),
             Err(TypeError::invalid("expected 0 regions but got 1")),
         );
@@ -6910,6 +7177,29 @@ mod tests {
             )
             .unwrap();
         assert_eq!(clamped[0].to_f64s(), vec![4.0, 5.0]);
+
+        // Replay refines a whole axis to the actual row count, even for an empty input. The same unsigned start
+        // resolves to zero on that axis and to the last valid origin on the partial axis.
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::non_negative(Some(4)).unwrap()));
+        let whole_axis = DynamicSliceOperation::new(vec![rows, 2.into()]);
+        let start = Array::scalar(u64::MAX).unwrap();
+        assert_eq!(
+            whole_axis.interpret(
+                &EagerContext::<Array>::new(),
+                &EmptyRegionDriver,
+                &[input, start.clone(), start.clone()],
+            ),
+            Ok(vec![Array::matrix(2, 2, vec![2.0, 3.0, 5.0, 6.0]).unwrap()]),
+        );
+        assert_eq!(
+            whole_axis.interpret(
+                &EagerContext::<Array>::new(),
+                &EmptyRegionDriver,
+                &[Array::matrix(0, 3, Vec::<f64>::new()).unwrap(), start.clone(), start],
+            ),
+            Ok(vec![Array::matrix(0, 2, Vec::<f64>::new()).unwrap()]),
+        );
+
         assert_eq!(
             InterpretableOperation::<EagerContext<Array>>::interpret(
                 &operation,
@@ -6988,9 +7278,58 @@ mod tests {
     }
 
     #[test]
+    fn test_dynamic_slice_batching_whole_dynamic_axis() {
+        // Read and replace one column per item. A negative column wraps on the read and clamps to zero on the
+        // write. Both operations must preserve the row dimension, even when there are no items to extract.
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::non_negative(Some(4)).unwrap()));
+        let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+        let input = builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), 3.into()])));
+        let row = builder.add_input(ArrayType::scalar(DataType::I32));
+        let column = builder.add_input(ArrayType::scalar(DataType::I32));
+        let operation = DynamicSliceOperation::new(vec![rows, 1.into()]);
+        let slice = builder.add_instruction(operation, Vec::new(), vec![input, row, column], None).unwrap()[0];
+        let operation = DynamicUpdateSliceOperation::new().with_allow_negative_indices(false);
+        let updated = builder.add_instruction(operation, Vec::new(), vec![input, slice, row, column], None).unwrap()[0];
+        let program = builder
+            .build::<Vec<Array>, Vec<Array>>(vec![slice, updated], vec![Placeholder; 3], vec![Placeholder; 2])
+            .unwrap();
+        let axes = [BatchAxis::new(0), BatchAxis::replicated(), BatchAxis::new(0)];
+        let (batched, output_axes) = program
+            .batched(2, ShardingDimension::Replicated, &axes, ProgramBatchingOutputAxesPolicy::Natural)
+            .unwrap()
+            .into_parts();
+        assert_eq!(output_axes, vec![BatchAxis::new(0); 2]);
+        let input = Array::from_elements(
+            ArrayType::new_static(DataType::F64, [2, 2, 3]),
+            &[1f64, 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.],
+        )
+        .unwrap();
+        let row = Array::scalar(99i32).unwrap();
+        let columns = Array::vector(vec![1i32, -1]).unwrap();
+        let output =
+            Array::from_elements(ArrayType::new_static(DataType::F64, [2, 2, 1]), &[2f64, 5., 9., 12.]).unwrap();
+        let updated = Array::from_elements(
+            ArrayType::new_static(DataType::F64, [2, 2, 3]),
+            &[1f64, 2., 3., 4., 5., 6., 9., 8., 9., 12., 11., 12.],
+        )
+        .unwrap();
+        assert_eq!(batched.interpret(vec![input, row.clone(), columns]), Ok(vec![output, updated]));
+
+        let (empty, output_axes) = program
+            .batched(0, ShardingDimension::Replicated, &axes, ProgramBatchingOutputAxesPolicy::Natural)
+            .unwrap()
+            .into_parts();
+        assert_eq!(output_axes, vec![BatchAxis::new(0); 2]);
+        let input = Array::new(ArrayType::new_static(DataType::F64, [0, 2, 3]), vec![]).unwrap();
+        let columns = Array::vector(Vec::<i32>::new()).unwrap();
+        let output = Array::new(ArrayType::new_static(DataType::F64, [0, 2, 1]), vec![]).unwrap();
+        assert_eq!(empty.interpret(vec![input.clone(), row, columns]), Ok(vec![output, input]));
+    }
+
+    #[test]
     fn test_dynamic_slice_batching_scalar_shortcut() {
         let context = BatchingContext::new(EagerContext::<Array>::new(), 2);
-        let operation = DynamicSliceOperation::new(vec![]);
+        let operation = DynamicSliceOperation::new(Vec::<usize>::new());
         let scalars = ArrayBatch::new(Array::vector(vec![1.0, 2.0]).unwrap(), BatchAxis::new(0)).unwrap();
         let outputs = operation.batch(&context, &EmptyRegionDriver, std::slice::from_ref(&scalars)).unwrap();
         assert_eq!(outputs, vec![scalars]);
@@ -7689,6 +8028,60 @@ mod tests {
     }
 
     #[test]
+    fn test_dynamic_slice_differentiation_whole_dynamic_axis() {
+        // The sliced tangent carries the row count, so the pullback can restore the input by padding the other axis.
+        // Both the padding value and the reconstructed zero must vary on the same manual axis as the starts.
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::unbounded()));
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let sharding = Sharding::replicated(mesh.clone(), 2).with_varying_manual_axes(["m"]).unwrap();
+        let index_type = ArrayType::scalar(DataType::I32)
+            .with_sharding(Sharding::replicated(mesh, 0).with_varying_manual_axes(["m"]).unwrap())
+            .unwrap();
+        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), 3.into()]))
+            .with_sharding(sharding.clone())
+            .unwrap();
+        let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+        let input = builder.add_input(input_type);
+        let row = builder.add_input(index_type.clone());
+        let column = builder.add_input(index_type.clone());
+        let operation = DynamicSliceOperation::new(vec![rows, 1.into()]).with_allow_negative_indices(false);
+        let outputs = builder.add_instruction(operation, Vec::new(), vec![input, row, column], None).unwrap().to_vec();
+        let program =
+            builder.build::<Vec<Array>, Vec<Array>>(outputs, vec![Placeholder; 3], vec![Placeholder]).unwrap();
+        let linearization = program.linearize().unwrap();
+        assert_eq!(linearization.residual_count(), 2);
+        assert_eq!(
+            linearization.tangent().to_string(),
+            indoc! {"
+                lambda %0:f64[rows, 3][sharding={mesh<['m'=2:manual]>, [{}, {}], varying_manual={'m'}}], \
+                    %1:i32[][sharding={mesh<['m'=2:manual]>, [], varying_manual={'m'}}], \
+                    %2:i32[][sharding={mesh<['m'=2:manual]>, [], varying_manual={'m'}}] .
+                let %3:f64[rows, 1][sharding={mesh<['m'=2:manual]>, [{}, {}], varying_manual={'m'}}] = \
+                    dynamic_slice [sizes=[rows, 1], allow_negative_indices=false] %0 %1 %2
+                in (%3)
+            "}
+            .trim_end(),
+        );
+
+        // Disabling wrapping selects the first column for a negative start in both directions.
+        let input_type = ArrayType::new_static(DataType::F64, [2, 3]).with_sharding(sharding.clone()).unwrap();
+        let output_type = ArrayType::new_static(DataType::F64, [2, 1]).with_sharding(sharding).unwrap();
+        let input = Array::from_elements(input_type.clone(), &[1f64, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+        let output = Array::from_elements(output_type, &[1f64, 4.0]).unwrap();
+        let row = Array::from_elements(index_type.clone(), &[9i32]).unwrap();
+        let column = Array::from_elements(index_type, &[-1i32]).unwrap();
+        assert_eq!(
+            linearization.tangent().interpret(vec![input, row.clone(), column.clone()]),
+            Ok(vec![output.clone()]),
+        );
+        let pullback = linearization.pullback().unwrap();
+        assert_eq!(
+            pullback.program().interpret(vec![output, row, column]),
+            Ok(vec![Array::from_elements(input_type, &[1f64, 0.0, 0.0, 4.0, 0.0, 0.0]).unwrap()]),
+        );
+    }
+
+    #[test]
     fn test_dynamic_slice_differentiation_pullback_batching_orders() {
         // Batching a pullback and pulling back a batched function must preserve the same indexed linear map.
         let input = Array::matrix(2, 3, vec![1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
@@ -7972,7 +8365,8 @@ mod tests {
         assert_eq!(
             program.transpose_with_respect_to(&[0], &[]).unwrap_err(),
             TypeError::invalid(format!(
-                "`{DYNAMIC_SLICE_OPERATION_NAME}` transpose requires a statically shaped input but got `f64[elements]`",
+                "`{DYNAMIC_SLICE_OPERATION_NAME}` transpose requires a static input extent or a whole-axis size but \
+                 axis 0 has size elements",
             ))
             .into(),
         );
@@ -8306,42 +8700,28 @@ mod tests {
             Array::matrix(1, 3, vec![4.0, 5.0, 6.0]).unwrap(),
         );
 
-        // Tracing stages the zero starts from the traced start and one ordinary dynamic slice.
+        // Tracing keeps the entire row dimension and supplies its zero start without reading the row count.
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::unbounded()));
+        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![rows, 3.into()]));
         let (_, program) = TracingContext::<Array, ArrayOperation<Array>>::trace(
             |(input, start)| input.dynamic_slice_in_axis(&start, 2, 1),
-            (ArrayType::new_static(DataType::F32, [2, 3]), ArrayType::scalar(DataType::I32)),
+            (input_type, ArrayType::scalar(DataType::I32)),
         )
         .unwrap();
         assert_eq!(
             program.to_string(),
             indoc! {"
-                lambda %0:f32[2, 3], %1:i32[] .
+                lambda %0:f64[rows, 3], %1:i32[] .
                 let %2:i32[] = zero [type=i32[]]
-                    %3:f32[2, 2] = dynamic_slice [sizes=[2, 2]] %0 %2 %1
+                    %3:f64[rows, 2] = dynamic_slice [sizes=[rows, 2]] %0 %2 %1
                 in (%3)
             "}
             .trim_end(),
         );
 
-        // Every other axis must be static because the window spans it in full.
-        let dynamic_type = ArrayType::new(
-            DataType::F32,
-            Shape::new(vec![
-                Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::new(1, Some(4)).unwrap())),
-                Dimension::Static(3),
-            ]),
-        );
         assert_eq!(
-            TracingContext::<Array, ArrayOperation<Array>>::trace(
-                |(input, start)| input.dynamic_slice_in_axis(&start, 2, 1),
-                (dynamic_type.clone(), ArrayType::scalar(DataType::I32)),
-            )
-            .map(|_| ()),
-            Err(TypeError::invalid(format!(
-                "`dynamic_slice` along axis 1 requires static extents on the other axes but axis 0 of \
-                 `{dynamic_type}` is dynamic",
-            ))
-            .into()),
+            program.interpret((matrix, Array::scalar(-1_i32).unwrap())),
+            Ok(Array::matrix(2, 2, vec![2.0, 3.0, 5.0, 6.0]).unwrap()),
         );
     }
 
@@ -8362,6 +8742,7 @@ mod tests {
             Array::vector(vec![4.0, 5.0, 6.0]).unwrap(),
         );
     }
+
     #[test]
     fn test_dynamic_slice_array_ir() {
         let operation = DynamicSliceOperation::<ArrayIrType>::from_rank(2).with_strides(vec![1, 2]).unwrap();
@@ -9782,26 +10163,25 @@ mod tests {
         let input_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(2), Dimension::Static(3)]));
         let update_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(1), Dimension::Static(2)]));
         let index_type = ArrayType::scalar(DataType::I32);
-        let dynamic_update_type = ArrayType::new(
-            DataType::F64,
-            Shape::new(vec![
-                Dimension::Dynamic(DimensionVariable::new("dynamic", DimensionBounds::unbounded())),
-                Dimension::Static(2),
-            ]),
-        );
-        let dynamic_input_type = ArrayType::new(
-            DataType::F64,
-            Shape::new(vec![
-                Dimension::Dynamic(DimensionVariable::new("dynamic", DimensionBounds::unbounded())),
-                Dimension::Static(3),
-            ]),
-        );
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::unbounded()));
+        let other_rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::unbounded()));
+        let dynamic_input_type = ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), 3.into()]));
+        let dynamic_update_type = ArrayType::new(DataType::F64, Shape::new(vec![rows, 2.into()]));
         check_operation_type_inference!(
             operation = operation,
             cases = [
                 {
                     input_types = [input_type.clone(), update_type.clone(), index_type.clone(), index_type.clone()],
                     output_types = [input_type.clone()],
+                },
+                {
+                    input_types = [
+                        dynamic_input_type.clone(),
+                        dynamic_update_type.clone(),
+                        index_type.clone(),
+                        index_type.clone(),
+                    ],
+                    output_types = [dynamic_input_type.clone()],
                 },
                 {
                     input_types = [input_type.clone()],
@@ -9837,12 +10217,24 @@ mod tests {
                     ],
                     error = format!("`{DYNAMIC_UPDATE_SLICE_OPERATION_NAME}` update has rank 1 but input has rank 2"),
                 },
-                // Dynamic update extents stay a forward rejection: no transform rule accepts them either.
+                // A whole-axis update must share the input's dimension identity, including on an unbounded axis.
+                {
+                    input_types = [
+                        dynamic_input_type.clone(),
+                        ArrayType::new(DataType::F64, Shape::new(vec![other_rows, 2.into()])),
+                        index_type.clone(),
+                        index_type.clone(),
+                    ],
+                    error = format!(
+                        "`{DYNAMIC_UPDATE_SLICE_OPERATION_NAME}` dynamic update size rows on axis 0 must be the same \
+                         dimension as the input (rows)",
+                    ),
+                },
                 {
                     input_types = [input_type.clone(), dynamic_update_type, index_type.clone(), index_type.clone()],
                     error = format!(
-                        "`{DYNAMIC_UPDATE_SLICE_OPERATION_NAME}` does not support dynamic update axis 0 with size \
-                         dynamic; update shapes must be static",
+                        "`{DYNAMIC_UPDATE_SLICE_OPERATION_NAME}` dynamic update size rows on axis 0 must be the same \
+                         dimension as the input (2)",
                     ),
                 },
                 {
@@ -10069,6 +10461,66 @@ mod tests {
     }
 
     #[test]
+    fn test_dynamic_update_slice_batching_dynamic_extent() {
+        // Read the first column (clamp) and write it to the last column (wrap) with the same negative start.
+        // Both operations carry the runtime batch extent whole. Broadcasting the destination folds its singleton
+        // row bound to a constant, so the update must follow that refinement.
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::new(2, Some(3)).unwrap()));
+        let matrix = ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), 3.into()]));
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let source = builder.add_input(matrix.clone().into());
+        let input = builder.add_input(matrix.into());
+        let row = builder.add_input(ArrayType::scalar(DataType::I32).into());
+        let column = builder.add_input(ArrayType::scalar(DataType::I32).into());
+        let slice = DynamicSliceOperation::new(vec![rows, 1.into()]).with_allow_negative_indices(false);
+        let update = builder
+            .add_instruction(ArrayOperation::DynamicSlice(slice), Vec::new(), vec![source, row, column], None)
+            .unwrap()[0];
+        let operation = ArrayOperation::DynamicUpdateSlice(DynamicUpdateSliceOperation::new());
+        let outputs = builder
+            .add_instruction(operation, Vec::new(), vec![input, update, row, column], None)
+            .unwrap()
+            .to_vec();
+        let program = builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                outputs,
+                vec![Placeholder; 4],
+                vec![Placeholder],
+            )
+            .unwrap();
+        let batch = DimensionType::new("batch", DimensionBounds::non_negative(Some(4)).unwrap());
+        let (batched, axes) = program
+            .batched_with_threaded_extent(
+                batch.clone(),
+                ShardingDimension::Replicated,
+                &[BatchAxis::new(0), BatchAxis::replicated(), BatchAxis::replicated(), BatchAxis::replicated()],
+                ProgramBatchingOutputAxesPolicy::Natural,
+            )
+            .unwrap()
+            .into_parts();
+        assert_eq!(axes, vec![BatchAxis::new(0)]);
+        let extent = ArrayIrValue::Dimension(DimensionValue::new(batch, 2).unwrap());
+        let source = ArrayIrValue::Array(
+            Array::from_elements(
+                ArrayType::new_static(DataType::F64, [2, 2, 3]),
+                &[1f64, 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.],
+            )
+            .unwrap(),
+        );
+        let input = ArrayIrValue::Array(Array::matrix(2, 3, vec![0f64; 6]).unwrap());
+        let row = ArrayIrValue::Array(Array::scalar(99i32).unwrap());
+        let column = ArrayIrValue::Array(Array::scalar(-1i32).unwrap());
+        let output = ArrayIrValue::Array(
+            Array::from_elements(
+                ArrayType::new_static(DataType::F64, [2, 2, 3]),
+                &[0f64, 0., 1., 0., 0., 4., 0., 0., 7., 0., 0., 10.],
+            )
+            .unwrap(),
+        );
+        assert_eq!(batched.interpret(vec![extent.clone(), source, input, row, column]), Ok(vec![extent, output]));
+    }
+
+    #[test]
     fn test_dynamic_update_slice_batching_scalar_shortcut() {
         let context = BatchingContext::new(EagerContext::<Array>::new(), 2);
         let scalars = ArrayBatch::new(Array::vector(vec![1.0, 2.0]).unwrap(), BatchAxis::new(0)).unwrap();
@@ -10077,6 +10529,13 @@ mod tests {
             .batch(&context, &EmptyRegionDriver, &[scalars.clone(), updates.clone()])
             .unwrap();
         assert_eq!(outputs, vec![updates]);
+
+        // The update cannot replace just a prefix of the mapped axis.
+        let short = ArrayBatch::new(Array::vector(vec![7.0]).unwrap(), BatchAxis::new(0)).unwrap();
+        assert_eq!(
+            DynamicUpdateSliceOperation::new().batch(&context, &EmptyRegionDriver, &[scalars.clone(), short]),
+            Err(BatchingError::MismatchedBatchSizes { expected: 2, actual: 1 }),
+        );
 
         // A replicated scalar update is repeated across the mapped scalar inputs it replaces.
         let outputs = DynamicUpdateSliceOperation::new()
@@ -10328,6 +10787,66 @@ mod tests {
     }
 
     #[test]
+    fn test_dynamic_update_slice_differentiation_whole_dynamic_axis() {
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::unbounded()));
+        let layout = Layout::Strided(StridedLayout::new(vec![24, 8]));
+        let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
+        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), 3.into()]));
+        let input = builder.add_input(input_type.with_layout(layout.clone()));
+        let update = builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![rows, 1.into()])));
+        let row = builder.add_input(ArrayType::scalar(DataType::I32));
+        let column = builder.add_input(ArrayType::scalar(DataType::I32));
+        let operation = DynamicUpdateSliceOperation::new().with_allow_negative_indices(false);
+        let outputs = builder
+            .add_instruction(operation, Vec::new(), vec![input, update, row, column], None)
+            .unwrap()
+            .to_vec();
+        let program =
+            builder.build::<Vec<Array>, Vec<Array>>(outputs, vec![Placeholder; 4], vec![Placeholder]).unwrap();
+
+        // An inactive input supplies the runtime shape of its zero tangent even with an explicit storage layout.
+        let row = Array::scalar(1i32).unwrap();
+        let column = Array::scalar(-1i32).unwrap();
+        let input_type = ArrayType::new_static(DataType::F64, [2, 3]).with_layout(layout);
+        let input = Array::from_elements(input_type.clone(), &[1f64, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+        let update = Array::matrix(2, 1, vec![7f64, 8.0]).unwrap();
+        let tangent = Array::matrix(2, 1, vec![9f64, 10.0]).unwrap();
+        let forward = program.jvp_with_respect_to(&[1]).unwrap();
+        assert_eq!(
+            forward.interpret(vec![input, update, row.clone(), column.clone(), tangent]),
+            Ok(vec![
+                Array::from_elements(input_type.clone(), &[7f64, 2.0, 3.0, 8.0, 5.0, 6.0]).unwrap(),
+                Array::from_elements(input_type, &[9f64, 0.0, 0.0, 10.0, 0.0, 0.0]).unwrap(),
+            ]),
+        );
+
+        // The same slice supplies both the update cotangent and the zero that masks the input cotangent.
+        let cotangent = Array::matrix(2, 3, vec![1f64, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+        let transpose = program.transpose_with_respect_to(&[0, 1], &[]).unwrap();
+        assert_eq!(
+            transpose.to_string(),
+            indoc! {"
+                lambda %0:f64[rows, 3], %1:i32[], %2:i32[] .
+                let %3:f64[rows, 1] = dynamic_slice [sizes=[rows, 1], allow_negative_indices=false] %0 %1 %2
+                    %4:f64[rows, 1] = zero_like %3
+                    %5:f64[rows, 3] = dynamic_update_slice [allow_negative_indices=false] %0 %4 %1 %2
+                in (%5, %3)
+            "}
+            .trim_end(),
+        );
+        assert_eq!(
+            transpose.interpret(vec![cotangent, row.clone(), column.clone()]),
+            Ok(vec![
+                Array::matrix(2, 3, vec![0f64, 2.0, 3.0, 0.0, 5.0, 6.0]).unwrap(),
+                Array::matrix(2, 1, vec![1f64, 4.0]).unwrap(),
+            ]),
+        );
+        let empty_input = Array::matrix::<f64>(0, 3, vec![]).unwrap();
+        let empty_update = Array::matrix::<f64>(0, 1, vec![]).unwrap();
+        assert_eq!(transpose.interpret(vec![empty_input.clone(), row, column]), Ok(vec![empty_input, empty_update]));
+    }
+
+    #[test]
     fn test_dynamic_update_slice_differentiation_array_ir() {
         let extent = DimensionVariable::new("extent", DimensionBounds::new(2, Some(6)).unwrap());
         let input_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(extent)]));
@@ -10352,27 +10871,13 @@ mod tests {
             .unwrap();
         let linearization = program.linearize().unwrap();
 
-        // Both array tangents are live, so the only residual is the scalar start: the output cotangent itself supplies
-        // the base shape to the transpose region, and the static update shape needs no retained extent.
+        // Both array tangents are live, so the update needs only the scalar start as a residual.
         assert_eq!(linearization.residual_count(), 1);
         assert_eq!(
             linearization.tangent().to_string(),
             indoc! {"
                 lambda %0:f64[extent], %1:f64[2], %2:i32[] .
-                let %3:f64[extent] = linear_call [residual_count=1] %2 %0 %1 [
-                    forward={
-                        lambda %0:i32[], %1:f64[extent], %2:f64[2] .
-                        let %3:f64[extent] = dynamic_update_slice %1 %2 %0
-                        in (%3)
-                    },
-                    transpose={
-                        lambda %0:i32[], %1:f64[extent] .
-                        let %2:f64[2] = zero [type=f64[2]]
-                            %3:f64[extent] = dynamic_update_slice %1 %2 %0
-                            %4:f64[2] = dynamic_slice [sizes=[2]] %1 %0
-                        in (%3, %4)
-                    },
-                ]
+                let %3:f64[extent] = dynamic_update_slice %0 %1 %2
                 in (%3)
             "}
             .trim_end(),
@@ -10405,6 +10910,170 @@ mod tests {
                 ArrayIrValue::Array(Array::vector(vec![1.0_f64, 0.0, 0.0, 4.0]).unwrap()),
                 ArrayIrValue::Array(Array::vector(vec![2.0_f64, 3.0]).unwrap()),
             ]),
+        );
+    }
+
+    #[test]
+    fn test_dynamic_update_slice_differentiation_array_ir_whole_dynamic_axis() {
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::non_negative(Some(4)).unwrap()));
+        let columns = DimensionVariable::new("columns", DimensionBounds::new(1, Some(6)).unwrap());
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), columns.into()]));
+        let input = builder.add_input(input_type.into());
+        let update = builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![rows, 1.into()])).into());
+        let row = builder.add_input(ArrayType::scalar(DataType::I32).into());
+        let column = builder.add_input(ArrayType::scalar(DataType::I32).into());
+        let operation = ArrayOperation::DynamicUpdateSlice(DynamicUpdateSliceOperation::new());
+        let outputs = builder
+            .add_instruction(operation, Vec::new(), vec![input, update, row, column], None)
+            .unwrap()
+            .to_vec();
+        let program = builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                outputs,
+                vec![Placeholder; 4],
+                vec![Placeholder],
+            )
+            .unwrap();
+
+        // The starts are the only residuals when both tangents supply their own dimensions. A negative column
+        // selects the last column, and the row start clamps to zero because the update spans every row.
+        let linearization = program.linearize().unwrap();
+        assert_eq!(linearization.residual_count(), 2);
+        assert_eq!(
+            linearization.tangent().to_string(),
+            indoc! {"
+                lambda %0:f64[rows, columns], %1:f64[rows, 1], %2:i32[], %3:i32[] .
+                let %4:f64[rows, columns] = dynamic_update_slice %0 %1 %2 %3
+                in (%4)
+            "}
+            .trim_end(),
+        );
+        let input = ArrayIrValue::Array(Array::matrix(2, 3, vec![1f64, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap());
+        let update = ArrayIrValue::Array(Array::matrix(2, 1, vec![7f64, 8.0]).unwrap());
+        let row = ArrayIrValue::Array(Array::scalar(9i32).unwrap());
+        let column = ArrayIrValue::Array(Array::scalar(-1i32).unwrap());
+        let primal = vec![input.clone(), update.clone(), row.clone(), column.clone()];
+        let result = ArrayIrValue::Array(Array::matrix(2, 3, vec![1f64, 2.0, 7.0, 4.0, 5.0, 8.0]).unwrap());
+        let input_cotangent = ArrayIrValue::Array(Array::matrix(2, 3, vec![1f64, 2.0, 0.0, 4.0, 5.0, 0.0]).unwrap());
+        let update_cotangent = ArrayIrValue::Array(Array::matrix(2, 1, vec![3f64, 6.0]).unwrap());
+        assert_eq!(linearization.tangent().interpret(primal.clone()), Ok(vec![result.clone()]));
+        let pullback = linearization.pullback().unwrap().into_program();
+        let arguments = vec![input.clone(), row, column];
+        assert_eq!(pullback.interpret(arguments.clone()), Ok(vec![input_cotangent.clone(), update_cotangent.clone()]));
+
+        // Transposing the pullback again reconstructs the update. Its generated dynamic slice keeps all rows
+        // but loses the input column count, which the second pullback needs to scatter the update cotangent.
+        let second = pullback.linearize_with_respect_to(&[0]).unwrap();
+        let mut outputs = second.primal().interpret(arguments).unwrap();
+        let mut inputs = vec![input.clone(), update.clone()];
+        inputs.extend(outputs.split_off(2));
+        assert_eq!(second.pullback().unwrap().program().interpret(inputs), Ok(vec![result.clone()]));
+
+        // With an inactive update, the zero update tangent must cover every runtime row.
+        let input_only = program.linearize_with_respect_to(&[0]).unwrap();
+        let mut outputs = input_only.primal().interpret(primal.clone()).unwrap();
+        assert_eq!(outputs.remove(0), result);
+        let mut inputs = vec![input.clone()];
+        inputs.extend(outputs);
+        assert_eq!(input_only.tangent().interpret(inputs.clone()), Ok(vec![input_cotangent.clone()]));
+        assert_eq!(input_only.pullback().unwrap().program().interpret(inputs), Ok(vec![input_cotangent]));
+
+        // With an inactive input, its column count is absent from the update and must survive linearization.
+        let update_only = program.linearize_with_respect_to(&[1]).unwrap();
+        let mut outputs = update_only.primal().interpret(primal).unwrap();
+        assert_eq!(outputs.remove(0), result);
+        let mut tangent_inputs = vec![update];
+        tangent_inputs.extend(outputs.clone());
+        assert_eq!(
+            update_only.tangent().interpret(tangent_inputs),
+            Ok(vec![ArrayIrValue::Array(Array::matrix(2, 3, vec![0f64, 0.0, 7.0, 0.0, 0.0, 8.0]).unwrap())]),
+        );
+        let mut pullback_inputs = vec![input];
+        pullback_inputs.extend(outputs);
+        assert_eq!(update_only.pullback().unwrap().program().interpret(pullback_inputs), Ok(vec![update_cotangent]));
+    }
+
+    #[test]
+    fn test_dynamic_update_slice_differentiation_array_ir_sharding() {
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::unbounded()));
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), 4.into()]));
+        let update_type = ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), 1.into()]));
+        let program = |input_type: ArrayType, update_type: ArrayType| {
+            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+            let input = builder.add_input(input_type.into());
+            let update = builder.add_input(update_type.into());
+            let row = builder.add_input(ArrayType::scalar(DataType::I32).into());
+            let column = builder.add_input(ArrayType::scalar(DataType::I32).into());
+            let operation = ArrayOperation::DynamicUpdateSlice(DynamicUpdateSliceOperation::new());
+            let output =
+                builder.add_instruction(operation, Vec::new(), vec![input, update, row, column], None).unwrap()[0];
+            builder
+                .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                    vec![output],
+                    vec![Placeholder; 4],
+                    vec![Placeholder],
+                )
+                .unwrap()
+        };
+
+        // The single updated column cannot inherit the two-way partition of the input. Both the tangent and
+        // the pullback of the input mask that column while preserving the input's placement.
+        let sharding =
+            Sharding::new(mesh, vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"])]).unwrap();
+        let input_only = program(input_type.clone().with_sharding(sharding).unwrap(), update_type)
+            .linearize_with_respect_to(&[0])
+            .unwrap();
+        let expected = indoc! {"
+            lambda %0:f64[rows, 4][sharding={mesh<['x'=2:explicit]>, [{}, {'x'}]}], %1:i32[], %2:i32[] .
+            let %3:f64[rows, 4] = broadcast [output_type=f64[rows, 4], output_axes=[0, 1]] %0
+                %4:f64[rows, 1] = dynamic_slice [sizes=[rows, 1]] %3 %1 %2
+                %5:f64[rows, 1] = zero_like %4
+                %6:f64[rows, 4][sharding={mesh<['x'=2:explicit]>, [{}, {'x'}]}] = dynamic_update_slice %0 %5 %1 %2
+            in (%6)
+        "};
+        assert_eq!(input_only.tangent().to_string(), expected.trim_end());
+        assert_eq!(input_only.pullback().unwrap().program().to_string(), expected.trim_end());
+
+        // Conversely, both transpose paths must restore the update's manual placement on an unsharded input.
+        // An explicit reshard cannot target a manual mesh axis.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let sharding =
+            Sharding::new(mesh, vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"])]).unwrap();
+        let update_type =
+            ArrayType::new(DataType::F64, Shape::new(vec![rows, 2.into()])).with_sharding(sharding).unwrap();
+        let program = program(input_type.clone(), update_type.clone());
+        let both = program.linearize().unwrap().pullback().unwrap().into_program();
+        assert_eq!(both.output_types(), vec![ArrayIrType::from(input_type), ArrayIrType::from(update_type)]);
+
+        let update_only = program.linearize_with_respect_to(&[1]).unwrap();
+        assert_eq!(
+            update_only.pullback().unwrap().program().to_string(),
+            indoc! {"
+                lambda %0:f64[rows, 4], %1:i32[], %2:i32[], %3:dimension<rows ∈ [0, ∞)> .
+                let %4:f64[rows, 2][sharding={mesh<['x'=2:manual]>, [{}, {'x'}]}] = linear_call \
+                        [residual_count=3] %1 %2 %3 %0 [
+                    forward={
+                        lambda %0:i32[], %1:i32[], %2:dimension<rows ∈ [0, ∞)>, %3:f64[rows, 4] .
+                        let %4:f64[rows, 2] = dynamic_slice [sizes=[rows, 2]] %3 %0 %1
+                            %5:f64[rows, 2][sharding={mesh<['x'=2:manual]>, [{}, {'x'}]}] = broadcast [
+                                output_type=f64[rows, 2][sharding={mesh<['x'=2:manual]>, [{}, {'x'}]}],
+                                output_axes=[0, 1],
+                            ] %4
+                        in (%5)
+                    },
+                    transpose={
+                        lambda %0:i32[], %1:i32[], %2:dimension<rows ∈ [0, ∞)>, \
+                            %3:f64[rows, 2][sharding={mesh<['x'=2:manual]>, [{}, {'x'}]}] .
+                        let %4:f64[rows, 4] = zero [type=f64[rows, 4]] %2
+                            %5:f64[rows, 4] = dynamic_update_slice %4 %3 %0 %1
+                        in (%5)
+                    },
+                ]
+                in (%4)
+            "}
+            .trim_end(),
         );
     }
 
@@ -10502,32 +11171,13 @@ mod tests {
             .unwrap();
         assert!(context.builder().borrow().instructions().is_empty());
 
-        // A requested contribution requires known indices and statically sized update windows.
+        // A requested contribution requires known start indices.
         let needed = transpose.cotangent_accumulators(&unneeded_inputs, &[true, true, false]).unwrap();
         assert!(matches!(
             operation.transpose(&mut transpose, &EmptyRegionDriver, &unneeded_inputs, &outputs, &needed),
             Err(DifferentiationError::Program(ProgramError::InvalidArgument { message }))
                 if message == format!("`{DYNAMIC_UPDATE_SLICE_OPERATION_NAME}` transpose requires known start indices"),
         ));
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(4)).unwrap());
-        let dynamic_inputs = [
-            PartialValue::Unknown(input_type.clone()),
-            PartialValue::Unknown(ArrayType::new(DataType::F64, Shape::new(vec![extent.into()]))),
-            inputs[2].clone(),
-        ];
-        let needed = transpose.cotangent_accumulators(&dynamic_inputs, &[true, true, false]).unwrap();
-        assert_eq!(
-            operation
-                .transpose(&mut transpose, &EmptyRegionDriver, &dynamic_inputs, &outputs, &needed)
-                .unwrap_err(),
-            DifferentiationError::Program(
-                TypeError::invalid(format!(
-                    "`{DYNAMIC_UPDATE_SLICE_OPERATION_NAME}` transpose requires a static update shape but axis 0 has \
-                     size extent",
-                ))
-                .into()
-            ),
-        );
 
         // Each contribution is staged only when its accumulator is needed: the input cotangent zeroes the update
         // window at the known start and the update cotangent dynamically slices it.
@@ -10805,87 +11455,58 @@ mod tests {
     }
 
     #[test]
-    fn test_array_clamped_start_indices() {
-        // In-bounds starts pass through, and starts past the last valid origin clamp to `extent - size`, so the block
-        // always stays in bounds.
-        let input_shape = StaticShape::new(vec![4, 3]);
+    fn test_array_dynamic_update_index_in_axis_whole_dynamic_axis() {
+        // Copying a column squeezes and then restores its singleton axis without losing the row dimension.
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::unbounded()));
+        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![rows, 3.into()]));
+        let index_type = ArrayType::scalar(DataType::I32);
+        let (_, program) = TracingContext::<Array, ArrayOperation<Array>>::trace(
+            |(input, source, destination)| {
+                let column = input.dynamic_index_in_axis(&source, 1, false)?;
+                input.dynamic_update_index_in_axis(&column, &destination, 1)
+            },
+            (input_type, index_type.clone(), index_type),
+        )
+        .unwrap();
         assert_eq!(
-            Array::clamped_start_indices(
-                &[Array::scalar(1_i32).unwrap(), Array::scalar(0_i32).unwrap()],
-                &input_shape,
-                &[2, 3],
-                true,
-            ),
-            vec![1, 0],
+            program.to_string(),
+            indoc! {"
+                lambda %0:f64[rows, 3], %1:i32[], %2:i32[] .
+                let %3:i32[] = zero [type=i32[]]
+                    %4:f64[rows, 1] = dynamic_slice [sizes=[rows, 1]] %0 %3 %1
+                    %5:f64[rows] = reshape [shape=[rows]] %4
+                    %6:f64[rows, 1] = reshape [shape=[rows, 1]] %5
+                    %7:i32[] = zero [type=i32[]]
+                    %8:f64[rows, 3] = dynamic_update_slice %0 %6 %7 %2
+                in (%8)
+            "}
+            .trim_end(),
         );
+        let input = Array::matrix(2, 3, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
         assert_eq!(
-            Array::clamped_start_indices(
-                &[Array::scalar(3_i32).unwrap(), Array::scalar(9_i32).unwrap()],
-                &input_shape,
-                &[2, 1],
-                true,
-            ),
-            vec![2, 2],
+            program.interpret((input, Array::scalar(-1_i32).unwrap(), Array::scalar(0_i32).unwrap())),
+            Ok(Array::matrix(2, 3, vec![3.0, 2.0, 3.0, 6.0, 5.0, 6.0]).unwrap()),
         );
+    }
 
-        // A negative signed start counts from the end of its axis once and then clamps: `-1` on the extent-4 axis names
-        // origin 3, which the size-2 window clamps to 2, while `-7` stays negative after one wrap and clamps to zero.
-        assert_eq!(
-            Array::clamped_start_indices(
-                &[Array::scalar(-1_i32).unwrap(), Array::scalar(-7_i32).unwrap()],
-                &input_shape,
-                &[2, 1],
-                true,
-            ),
-            vec![2, 0],
-        );
-        assert_eq!(
-            Array::clamped_start_indices(
-                &[Array::scalar(-1_i32).unwrap(), Array::scalar(-1_i32).unwrap()],
-                &input_shape,
-                &[1, 3],
-                true,
-            ),
-            vec![3, 0],
-        );
+    #[test]
+    fn test_array_clamped_start_index() {
+        assert_eq!(Array::scalar(1_i32).unwrap().clamped_start_index(4, 2, true), 1);
+        assert_eq!(Array::scalar(3_i32).unwrap().clamped_start_index(4, 2, true), 2);
 
-        // Without the policy, negative starts are out of bounds and clamp to zero directly.
-        assert_eq!(
-            Array::clamped_start_indices(
-                &[Array::scalar(-1_i32).unwrap(), Array::scalar(-7_i32).unwrap()],
-                &input_shape,
-                &[2, 1],
-                false,
-            ),
-            vec![0, 0],
-        );
+        // A signed start wraps at most once, before clamping to the last valid origin.
+        let start = Array::scalar(-1_i32).unwrap();
+        assert_eq!(start.clamped_start_index(4, 1, true), 3);
+        assert_eq!(start.clamped_start_index(4, 2, true), 2);
+        assert_eq!(start.clamped_start_index(4, 2, false), 0);
+        assert_eq!(Array::scalar(-7_i32).unwrap().clamped_start_index(4, 1, true), 0);
 
-        // Signed and unsigned extremes are decoded exactly: the unsigned maximum clamps without any signed
-        // reinterpretation, and the signed minimum stays negative after one wrap and clamps to zero under either
-        // policy.
-        for allow_negative_indices in [true, false] {
-            assert_eq!(
-                Array::clamped_start_indices(
-                    &[Array::scalar(u64::MAX).unwrap(), Array::scalar(i64::MIN).unwrap()],
-                    &input_shape,
-                    &[1, 1],
-                    allow_negative_indices,
-                ),
-                vec![3, 0],
-            );
+        for wrap in [true, false] {
+            assert_eq!(Array::scalar(u64::MAX).unwrap().clamped_start_index(4, 1, wrap), 3);
+            assert_eq!(Array::scalar(i64::MIN).unwrap().clamped_start_index(4, 1, wrap), 0);
+            assert_eq!(start.clamped_start_index(4, 4, wrap), 0);
+            assert_eq!(start.clamped_start_index(0, 0, wrap), 0);
         }
-
-        // A full-extent window always starts at zero, and a rank-0 slice has no starts.
-        assert_eq!(
-            Array::clamped_start_indices(
-                &[Array::scalar(3_i32).unwrap(), Array::scalar(-3_i32).unwrap()],
-                &input_shape,
-                &[4, 3],
-                true,
-            ),
-            vec![0, 0],
-        );
-        assert_eq!(Array::clamped_start_indices(&[], &StaticShape::scalar(), &[], true), Vec::<usize>::new());
     }
 
     #[test]
@@ -11389,28 +12010,6 @@ mod tests {
                 in (%17)
             "}
             .trim(),
-        );
-
-        // A static output window does not make item extraction valid: slicing away the mapped axis still needs
-        // static extents for the remaining input axes. Reject that case before staging the item slice.
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(4)).unwrap());
-        let trace = TracingContext::<Array, ArrayOperation<Array>>::new();
-        let dynamic = ArrayBatch::new(
-            trace.input(ArrayType::new(DataType::F64, Shape::new(vec![2.into(), Dimension::Dynamic(extent)]))),
-            BatchAxis::new(0),
-        )
-        .unwrap();
-        let index = ArrayBatch::replicated(trace.input(ArrayType::scalar(DataType::I32)));
-        let context = BatchingContext::new(trace, 2);
-        assert_eq!(
-            batch_by_item_expansion(&context, &DynamicSliceOperation::new(vec![1]), &[dynamic, index], 2).unwrap_err(),
-            BatchingError::Program(
-                TypeError::invalid(format!(
-                    "`{DYNAMIC_SLICE_OPERATION_NAME}` per-item expansion requires static batched input types but got \
-                     f64[2, extent]",
-                ))
-                .into(),
-            ),
         );
     }
 }

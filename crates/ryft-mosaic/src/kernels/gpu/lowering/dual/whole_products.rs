@@ -1,8 +1,8 @@
-//! Independent schedule for [`DualProducts`]. Each block owns its copy and product barriers. The only shared
+//! Whole-product schedule for [`DualProducts`]. Each block owns its copy and product barriers. The only shared
 //! state between them is the pair of transformed tiles that the first block writes into the peer. The two cluster
 //! barriers of each iteration delimit the interval when the peer can read those tiles.
 //!
-//! The [schedule diagram](crate::kernels::gpu::lowering::dual#independent-schedule) shows how matrices map to slots.
+//! The [schedule diagram](crate::kernels::gpu::lowering::dual#whole-product-schedule) shows how matrices map to slots.
 
 use ryft_core::{Array, ArrayIrValue, ArrayMemberType, AtomId, DataType, RegionRef, Typed};
 use ryft_kernels::{KernelExtension, KernelOperation};
@@ -16,10 +16,10 @@ use crate::kernels::gpu::lowering::placement::slot;
 use crate::kernels::gpu::lowering::tiles::TileLayout;
 use crate::kernels::gpu::lowering::tmem::ProductInput;
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, append, element_type};
-use crate::kernels::gpu::scheduling::independent::{
-    INPUT_OFFSETS, IndependentDrain, IndependentSetup, IndependentStep,
-};
 use crate::kernels::gpu::scheduling::placement::TENSOR_COLUMNS;
+use crate::kernels::gpu::scheduling::whole_products::{
+    INPUT_OFFSETS, WholeProductDrain, WholeProductSetup, WholeProductStep,
+};
 
 /// The first block stages both changing inputs here, one at a time.
 const MATRIX: usize = INPUT_OFFSETS[0];
@@ -30,7 +30,7 @@ const TRANSPOSE: usize = INPUT_OFFSETS[1];
 /// Two reduction buffers follow the transpose in the first block.
 const REDUCTION: usize = TRANSPOSE + TILE_BYTES;
 
-/// Byte offset of the tiles with one value per row in the independent schedule. They follow the matrices and the
+/// Byte offset of the tiles with one value per row in the whole-product schedule. They follow the matrices and the
 /// reduction buffers.
 ///
 /// The first block needs four tiles for two full matrices (i.e., the invariant input and the current changing input),
@@ -50,7 +50,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// # Parameters
     ///
     ///   - `block`: MLIR block that receives the operations.
-    ///   - `products`: Plan of the loop, which must use the independent schedule.
+    ///   - `products`: Plan of the loop, which must use the whole-product schedule.
     ///   - `body`: Body region of the loop.
     ///   - `values`: Lowered values of the entry region, indexed by atom. It must contain the references to the kernel
     ///     parameters and the outputs of all retained setup instructions.
@@ -59,7 +59,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///     adds the inputs with one value per row and the counter.
     ///   - `count`: Number of iterations as a 32-bit integer, which must be equal in both blocks.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn independent_products<Extension: KernelExtension>(
+    pub(super) fn whole_products<Extension: KernelExtension>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         products: &DualProducts,
@@ -73,14 +73,16 @@ impl<'c, 't> Lowering<'c, 't> {
         let word = self.mlir_context.signless_integer_type(32);
         let copies = &products.copies;
         let channels = products.channels;
-        let Sources::Independent { invariant, additional, loads, plan, .. } = &products.sources else { unreachable!() };
+        let Sources::WholeProducts { invariant, additional, loads, plan, .. } = &products.sources else {
+            unreachable!()
+        };
 
         for (position, initial) in &products.row_inputs {
             inputs.push((body.input_ids()[*position], self.initialize_row(block, initial, values)?));
         }
 
         let columns = plan.columns();
-        let rank = self.cluster_rank.take().unwrap();
+        let rank = self.pair_rank.take().unwrap();
         let zero = self.index(block, 0)?;
         let producer = append(block, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::Equal, location)?)?;
         let consumer = append(block, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::NotEqual, location)?)?;
@@ -105,19 +107,19 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
         for setup in plan.setup() {
             match setup {
-                IndependentSetup::StageInvariants => self.when_active(block, producer, |this, block| {
+                WholeProductSetup::StageInvariants => self.when_active(block, producer, |this, block| {
                     let source = values[invariant.input().atom().index()].as_ref().unwrap().reference();
                     let pointer = this.shared_pointer_at(block, shared)?;
                     this.stage_matrices(block, &[(*invariant, source, pointer)], copy)?;
                     this.initialize_matrix(block, lane, 256, additional, values)
                 })?,
-                IndependentSetup::InitializeSums => self.when_active(block, consumer, |this, block| {
+                WholeProductSetup::InitializeSums => self.when_active(block, consumer, |this, block| {
                     for (i, update) in products.updates.iter().enumerate() {
                         this.initialize_matrix(block, lane, columns[i], &update.initial, values)?;
                     }
                     Ok(())
                 })?,
-                IndependentSetup::Join => {
+                WholeProductSetup::Join => {
                     self.tmem_complete(block, nvvm::Tcgen05WaitKind::Store)?;
                     self.publish_products(block, rank)?;
                 }
@@ -143,7 +145,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
             for &step in plan.steps() {
                 match step {
-                    IndependentStep::Project(order) => this.when_active(block, producer, |this, block| {
+                    WholeProductStep::Project(order) => this.when_active(block, producer, |this, block| {
                         let counter = body.input_ids()[copies.counter()];
                         let data_type = body.atoms()[counter.index()].r#type().as_array_type().unwrap().data_type();
                         let r#type = element_type(this.mlir_context, data_type)?;
@@ -185,15 +187,15 @@ impl<'c, 't> Lowering<'c, 't> {
                         this.publish_product_rows(block, body, &products.rows, &inputs, lane, transpose, shared)?;
                         this.fence_async_shared_space(block, nvvm::SharedSpace::Cluster)
                     })?,
-                    IndependentStep::StageUpdates(order) => this.when_active(block, consumer, |this, block| {
+                    WholeProductStep::StageUpdates(order) => this.when_active(block, consumer, |this, block| {
                         let pointers =
                             [this.shared_pointer_at(block, peer[0])?, this.shared_pointer_at(block, peer[1])?];
                         let tiles =
                             order.map(usize::from).map(|i| (loads[i].matrix().unwrap(), &windows[i], pointers[i]));
                         this.stage_matrices(block, &tiles, copy)
                     })?,
-                    IndependentStep::Publish => this.publish_products(block, rank)?,
-                    IndependentStep::Reduce => this.when_active(block, producer, |this, block| {
+                    WholeProductStep::Publish => this.publish_products(block, rank)?,
+                    WholeProductStep::Reduce => this.when_active(block, producer, |this, block| {
                         // The last of the three products has the same phase as the first. Reductions drain only
                         // before slot reuse or exit.
                         let input = this.tmem_packed_input(block, transpose, 128)?;
@@ -217,7 +219,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         )?;
                         this.reduce_product(block, products.reduction, &destination, tensor, slots)
                     })?,
-                    IndependentStep::Update(order) => this.when_active(block, consumer, |this, block| {
+                    WholeProductStep::Update(order) => this.when_active(block, consumer, |this, block| {
                         for (issue, i) in order.map(usize::from).into_iter().enumerate() {
                             let address = this.add_offset(block, shared, i * TILE_BYTES)?;
                             let input = this.tmem_packed_input(block, address, 128)?;
@@ -238,7 +240,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         }
                         Ok(())
                     })?,
-                    IndependentStep::Release => this.publish_products(block, rank)?,
+                    WholeProductStep::Release => this.publish_products(block, rank)?,
                 }
             }
 
@@ -247,17 +249,17 @@ impl<'c, 't> Lowering<'c, 't> {
 
         for drain in plan.drain() {
             match drain {
-                IndependentDrain::WaitReductions => {
+                WholeProductDrain::WaitReductions => {
                     self.when_active(block, producer, |this, block| this.wait_reductions(block))?;
                 }
-                IndependentDrain::StoreSums => self.when_active(block, consumer, |this, block| {
+                WholeProductDrain::StoreSums => self.when_active(block, consumer, |this, block| {
                     for (i, update) in products.updates.iter().enumerate() {
                         let base = this.add_offset(block, lane, columns[i])?;
                         this.store_outputs(block, base, None, &update.output, &[], values)?;
                     }
                     Ok(())
                 })?,
-                IndependentDrain::Retire => {
+                WholeProductDrain::Retire => {
                     self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
                     self.tmem_finish_products(block, barrier)?;
                     self.tmem_release_columns(block, tensor, TENSOR_COLUMNS)?;
@@ -268,15 +270,15 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Joins both blocks of the independent schedule with a block barrier followed by a cluster barrier.
+    /// Joins both blocks of the whole-product schedule with a block barrier followed by a cluster barrier.
     ///
-    /// Everywhere else in this schedule [`Self::cluster_rank`] is unset, so barriers stay local to a block and
+    /// Everywhere else in this schedule [`Self::pair_rank`] is unset, so barriers stay local to a block and
     /// transfers and products complete independently. This function restores `rank` only for the duration of the
     /// rendezvous. All threads of both blocks must reach it.
     fn publish_products(&mut self, block: &mut DetachedBlock<'c, 't>, rank: KernelValue<'c, 't>) -> Result<(), Error> {
-        self.cluster_rank = Some(rank);
-        self.barrier(block)?;
-        self.cluster_rank = None;
+        self.pair_rank = Some(rank);
+        self.global_barrier(block)?;
+        self.pair_rank = None;
         Ok(())
     }
 }
@@ -290,16 +292,16 @@ mod tests {
     use ryft_kernels::KernelSchedule;
     use ryft_mlir::{Context, Operation};
 
-    use crate::kernels::gpu::lowering::dual::tests::{dual_products, project_definition, target};
+    use crate::kernels::gpu::Compiler;
+    use crate::kernels::gpu::lowering::dual::tests::{cluster_options, lower, project_definition, target};
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, producer};
-    use crate::kernels::gpu::scheduling::{IndependentOrder, LoopSchedule, LoopWork, Schedule};
+    use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, ProductSchedule, Schedule, WholeProductOrder};
     use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Compiler, Mma, Options};
 
     #[test]
-    fn test_lowering_independent_products() {
+    fn test_lowering_whole_products() {
         let context = Context::new();
-        let module = dual_products::<256>(&context, 128);
+        let module = lower(&context, &project_definition::<256>(), ProductSchedule::WholeProducts);
 
         // Each CTA issues its own products. Both projections must be available before the updates begin.
         let mut products = Vec::new();
@@ -334,13 +336,13 @@ mod tests {
     }
 
     #[test]
-    fn test_lowering_independent_products_reversed() {
+    fn test_lowering_whole_products_reversed() {
         let definition = project_definition::<256>();
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
         let step = work.entry().only_loop().unwrap();
         let body = step.body();
-        let order = IndependentOrder::new(&step, |blocks| {
+        let order = WholeProductOrder::new(&step, |blocks| {
             blocks.stage_invariants()?;
             blocks.initialize_sums()?;
             blocks.join()?;
@@ -362,11 +364,11 @@ mod tests {
             blocks.retire()
         })
         .unwrap();
-        let plan = Schedule::independent(order);
-        let options = Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Explicit(plan));
+        let plan = Schedule::whole_products(order);
+        let options = cluster_options(128).with_loop_schedule(LoopSchedule::Explicit(plan));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let context = Context::new();
-        let module = Compiler.module(&context, &kernel, &target(128), &options, &schedule).unwrap();
+        let module = Compiler.module(&context, &kernel, &target(), &options, &schedule).unwrap();
 
         // Both projections trade places, so the first one now uses the resident tensor memory input.
         let issue = operations(&module)

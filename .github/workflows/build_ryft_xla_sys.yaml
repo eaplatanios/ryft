@@ -74,12 +74,12 @@ jobs:
             architecture: amd64
             device: cuda-12
             platform: linux_x86_64
-            runner: runs-on=${{ github.run_id }}/runner=64cpu-linux-x64/image=ubuntu24-gpu-x64/volume=120g/spot=true/extras=s3-cache
+            runner: runs-on=${{ github.run_id }}/runner=64cpu-linux-x64/image=ubuntu24-gpu-x64/volume=180g/spot=true/extras=s3-cache
           - os: linux
             architecture: amd64
             device: cuda-13
             platform: linux_x86_64
-            runner: runs-on=${{ github.run_id }}/runner=64cpu-linux-x64/image=ubuntu24-gpu-x64/volume=120g/spot=true/extras=s3-cache
+            runner: runs-on=${{ github.run_id }}/runner=64cpu-linux-x64/image=ubuntu24-gpu-x64/volume=180g/spot=true/extras=s3-cache
           - os: linux
             architecture: arm64
             device: cpu
@@ -104,7 +104,7 @@ jobs:
             architecture: arm64
             device: cpu
             platform: macos
-            runner: macos-26
+            runner: namespace-profile-ryft
           - os: windows
             architecture: amd64
             device: cpu
@@ -112,6 +112,7 @@ jobs:
             runner: runs-on=${{ github.run_id }}/image=windows22-base-x64/family=c7i-flex.16xlarge/volume=120g/spot=true/extras=s3-cache
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670 # v2.7.1
+        if: ${{ startsWith(matrix.config.runner, 'runs-on=') }}
 
       - name: Check Out Repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -426,7 +427,7 @@ jobs:
           - os: macos
             architecture: arm64
             device: cpu
-            runner: macos-26
+            runner: namespace-profile-ryft
           - os: windows
             architecture: amd64
             device: cpu

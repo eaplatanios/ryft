@@ -157,65 +157,6 @@ pub fn alloc_tensor<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
     })
 }
 
-/// Bufferization [`Operation`] that clones a memref view. A valid lowering may alias the source and result instead
-/// of copying the data. Mutating either after cloning has undefined behavior; this operation is not a promise of an
-/// independent writable allocation.
-///
-/// # Example
-///
-/// The following is an example of a [`CloneOperation`] represented using its
-/// [`Display`](std::fmt::Display) rendering:
-///
-/// ```mlir
-/// %result = bufferization.clone %input : memref<4xf32> to memref<4xf32>
-/// ```
-///
-/// Refer to the [official MLIR documentation](
-/// https://mlir.llvm.org/docs/Dialects/BufferizationOps/#bufferizationclone-bufferizationcloneop)
-/// for more information.
-pub trait CloneOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> + OneResult<'o, 'c, 't> {
-    /// Returns the source memref.
-    fn input(&self) -> Result<ValueRef<'o, 'c, 't>, Error> {
-        self.operand_value(0)
-    }
-
-    /// Returns the cloned memref.
-    fn output_memref(&self) -> Result<ValueRef<'o, 'c, 't>, Error> {
-        self.output()
-    }
-}
-
-mlir_op!(Clone);
-mlir_op_trait!(Clone, OneResult);
-mlir_op_trait!(Clone, ZeroRegions);
-mlir_op_trait!(Clone, ZeroSuccessors);
-
-/// Constructs a new detached/owned [`CloneOperation`] at the specified [`Location`]. Refer to the
-/// documentation of [`CloneOperation`] for more information on the operation semantics.
-///
-/// # Parameters
-///
-///   - `input`: Ranked memref to clone.
-///   - `output_type`: Ranked memref type of the cloned view.
-///   - `location`: Source location to attach to the operation.
-pub fn clone<'v, 'c: 'v, 't: 'c, L: Location<'c, 't>>(
-    input: ValueRef<'v, 'c, 't>,
-    output_type: MemRefTypeRef<'c, 't>,
-    location: L,
-) -> Result<DetachedCloneOperation<'c, 't>, Error> {
-    location.context().load_dialect(DialectHandle::bufferization()?)?;
-    validate_memref(input, "bufferization.clone")?;
-    OperationBuilder::new("bufferization.clone", location)
-        .add_operand(input)?
-        .add_result(output_type)?
-        .build()
-        .and_then(|operation| unsafe {
-            operation
-                .cast()
-                .ok_or_else(|| Error::invalid_argument("invalid arguments to `bufferization::clone`"))
-        })
-}
-
 /// Name of the unit [`Attribute`](crate::Attribute) that carries the aliasing restriction promise.
 pub const RESTRICT_ATTRIBUTE: &str = "restrict";
 
@@ -813,56 +754,6 @@ mod tests {
                   func.func @test_alloc_tensor(%arg0: index) -> tensor<?xf32> {
                     %0 = bufferization.alloc_tensor(%arg0) : tensor<?xf32>
                     return %0 : tensor<?xf32>
-                  }
-                }
-            "},
-        );
-    }
-
-    #[test]
-    fn test_clone() {
-        let context = Context::new();
-        let location = context.unknown_location();
-        let module = context.module(location).unwrap();
-        let memref_type =
-            context.mem_ref_type(context.float32_type(), &[Size::Static(4)], None, None, location).unwrap();
-        let mut block = context.block(&[(memref_type, location)]);
-        let operation = clone(block.argument(0).unwrap().into(), memref_type, location).unwrap();
-        assert_eq!(operation.input().unwrap(), block.argument(0).unwrap());
-        assert_eq!(operation.output_memref().unwrap().r#type().unwrap(), memref_type);
-        let invalid = context.block(&[(context.index_type(), location)]);
-        assert!(matches!(
-            clone(invalid.argument(0).unwrap().into(), memref_type, location),
-            Err(Error::InvalidArgument { message, .. })
-                if message == "expected ranked memref operand for `bufferization.clone`",
-        ));
-        let operation = block.append_operation(operation).unwrap();
-        block.append_operation(func::r#return(&[operation.result(0).unwrap()], location).unwrap()).unwrap();
-        module
-            .body()
-            .unwrap()
-            .append_operation(
-                func::func(
-                    "test_clone",
-                    func::FuncAttributes {
-                        arguments: vec![memref_type.into()],
-                        results: vec![memref_type.into()],
-                        ..Default::default()
-                    },
-                    block.try_into().unwrap(),
-                    location,
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        assert!(module.verify().unwrap());
-        assert_eq!(
-            module.to_string(),
-            indoc! {"
-                module {
-                  func.func @test_clone(%arg0: memref<4xf32>) -> memref<4xf32> {
-                    %0 = bufferization.clone %arg0 : memref<4xf32> to memref<4xf32>
-                    return %0 : memref<4xf32>
                   }
                 }
             "},
