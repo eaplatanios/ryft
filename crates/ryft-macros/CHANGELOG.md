@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.5] - 2026-12-30
+
 ### Added
 
 - Direct `peer` inputs and outputs now accept `ranks = N` to read from the previous rank and write to the next rank in a

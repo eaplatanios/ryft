@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.2] - 2026-12-30
+
 ### Added
 
 - Added CUDA compute capabilities `9.0`, `10.3`, `11.0` and `12.0`. Compute capability `11.0` requires CUDA 13.
