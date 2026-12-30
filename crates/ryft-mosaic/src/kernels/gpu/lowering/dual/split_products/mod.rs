@@ -519,23 +519,6 @@ impl Protocol {
                         for transfer in self.projections() {
                             wait(block, transfer.wait())?;
                             let i = transfer.index();
-                            if products.row_copy_bytes != 0 && i == 0 {
-                                // Each block credits only its own barrier. The first update releases the
-                                // barrier phase, while the second publication releases the older slot.
-                                let barrier = barriers.completion(Completion::Partial(0));
-                                this.expect_transfer(block, barrier, row_bytes)?;
-                                let base = this.row_major_index(block, phase, row_bytes, shared)?;
-                                let mut offset = products.sources.row_offset();
-                                for load in products.sources.row_loads(copies) {
-                                    let source =
-                                        this.pipeline_window(block, load, |p| captures[p].as_ref().unwrap(), index)?;
-                                    let address = this.add_offset(block, base, offset)?;
-                                    let pointer = this.shared_pointer_at(block, address)?;
-                                    this.bulk_copy(block, &source, pointer, barrier, load.bytes(), false)?;
-                                    offset += load.bytes();
-                                }
-                            }
-
                             let offset = this.index(block, transfer.panel() * inputs.columns(i))?;
                             let bytes = this.integer(block, 32, transfer.bytes() as u64)?;
                             let completion = transaction(this, block, transfer.completion(), bytes)?;
@@ -554,6 +537,25 @@ impl Protocol {
                                 }
                             } else {
                                 copy(changing)?;
+                            }
+
+                            // Issue the first panel before the row inputs. Only the row warps need those inputs,
+                            // so the matrix warp can start the next projection as soon as the panel arrives.
+                            if products.row_copy_bytes != 0 && i == 0 {
+                                // Each block credits only its own barrier. The first update releases the
+                                // barrier phase, while the second publication releases the older slot.
+                                let barrier = barriers.completion(Completion::Partial(0));
+                                this.expect_transfer(block, barrier, row_bytes)?;
+                                let base = this.row_major_index(block, phase, row_bytes, shared)?;
+                                let mut offset = products.sources.row_offset();
+                                for load in products.sources.row_loads(copies) {
+                                    let source =
+                                        this.pipeline_window(block, load, |p| captures[p].as_ref().unwrap(), index)?;
+                                    let address = this.add_offset(block, base, offset)?;
+                                    let pointer = this.shared_pointer_at(block, address)?;
+                                    this.bulk_copy(block, &source, pointer, barrier, load.bytes(), false)?;
+                                    offset += load.bytes();
+                                }
                             }
                         }
 

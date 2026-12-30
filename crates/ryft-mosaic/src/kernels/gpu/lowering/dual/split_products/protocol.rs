@@ -130,17 +130,6 @@ impl Protocol {
             for (update, transfers) in [(false, self.projections()), (true, self.updates())] {
                 for transfer in transfers {
                     graph.wait(role, generation, rank, transfer.wait());
-                    if products.row_copy_bytes != 0 && !update && transfer.index() == 0 {
-                        let start = graph.step(role, generation);
-                        let end = graph.completion(start);
-                        let mut offset = graph.rows.start + generation % 2 * products.row_copy_bytes;
-                        for load in products.sources.row_loads(&products.copies) {
-                            graph.write(start, end, rank, Storage::shared(offset, load.bytes()));
-                            offset += load.bytes();
-                        }
-                        graph.arrive(end, rank, Completion::Partial(0), 1);
-                    }
-
                     let start = graph.step(role, generation);
                     let end = graph.completion(start);
                     let index = transfer.index();
@@ -160,6 +149,17 @@ impl Protocol {
                     }
 
                     graph.arrive(end, 0, transfer.completion(), usize::from(rank == 0));
+
+                    if products.row_copy_bytes != 0 && !update && index == 0 {
+                        let start = graph.step(role, generation);
+                        let end = graph.completion(start);
+                        let mut offset = graph.rows.start + generation % 2 * products.row_copy_bytes;
+                        for load in products.sources.row_loads(&products.copies) {
+                            graph.write(start, end, rank, Storage::shared(offset, load.bytes()));
+                            offset += load.bytes();
+                        }
+                        graph.arrive(end, rank, Completion::Partial(0), 1);
+                    }
                 }
             }
         }
