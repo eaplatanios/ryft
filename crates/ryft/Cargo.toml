@@ -163,6 +163,11 @@ path = "examples/kernels/grouped.rs"
 required-features = ["models", "mosaic"]
 
 [[example]]
+name = "kernels_guided_attention"
+path = "examples/kernels/guided_attention/main.rs"
+required-features = ["mosaic"]
+
+[[example]]
 name = "kernels_loops"
 path = "examples/kernels/loops.rs"
 
