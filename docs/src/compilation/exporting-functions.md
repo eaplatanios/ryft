@@ -99,22 +99,22 @@ selects its platform when it runs. Change `["cuda"]` to `["cpu", "cuda"]` in the
 
 The other limits come from the format and from this version of Ryft:
 
-- **StableHLO versions.** The module is a [StableHLO portable artifact](https://openxla.org/stablehlo/compatibility)
-  for the version that consumers released within the last four weeks can read, which is `1.23.0` in the output.
+- **StableHLO Versions:** The module is a [StableHLO portable artifact](https://openxla.org/stablehlo/compatibility)
+  for the version that consumers released within the last four weeks can read, which is `1.27.0` in the output.
   Reading rejects a module whose version this build cannot read with `ExportError::UnsupportedStableHloVersion`.
-- **Shardy.** [Shardy](https://openxla.org/shardy) is the partitioner that splits a computation across devices.
+- **Shardy:** [Shardy](https://openxla.org/shardy) is the partitioner that splits a computation across devices.
   Whether Shardy partitions the module is decided by the plugin of the exporting session, not by the target platforms.
   A module that Shardy partitions loads only on platforms whose plugins compile with Shardy, and its Shardy parts need
   an MLIR context with the Shardy dialect to be read.
-- **Devices.** The mesh that loads an export must have the logical mesh and device count it was exported for. Exports
+- **Devices:** The mesh that loads an export must have the logical mesh and device count it was exported for. Exports
   are not polymorphic in the device count.
 - **Functions that cannot be exported.** Export rejects functions that capture values other than arrays, that bind
   external reference state, that embed kernels whose executables depend on the machine, and that have bounded dynamic
   shapes on several devices. Each case has its own
   [`ExportError`](../api/ryft_xla/export/enum.ExportError.html) variant.
-- **Settings that stay behind.** The compiler options and the feedback-directed profile of the exporting session are
+- **Settings that Stay Behind:** The compiler options and the feedback-directed profile of the exporting session are
   not recorded, so they do not apply when the export is loaded.
-- **Trust.** The module is compiled as it is, so load exports only from producers you trust, as you would run their
+- **Trust:** The module is compiled as it is, so load exports only from producers you trust, as you would run their
   executables.
 
 This guide ran the export and the round trip on the CPU only. It did not load an export on an accelerator or in a
