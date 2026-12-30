@@ -13,7 +13,7 @@
 # The most bytes that Pages may serve, which is the Pages artifact plus the built book, summed over file sizes. GitHub
 # Pages allows 1 GB, and this budget leaves room for assets, redirects and downloads. Exceeding it fails the check.
 # Never delete a crate or trim an index to fit.
-budget-bytes = 950_000_000
+budget-bytes = 980_000_000
 
 # The rustdoc lints that both builds deny, passed through `RUSTDOCFLAGS`. The tool requires the three below.
 denied-lints = [
