@@ -3153,6 +3153,13 @@ group = "host"
 check = "run"
 
 [[cases]]
+id = "example-kernels-attention-gradients"
+owner = "ryft"
+example = "kernels_attention_gradients"
+group = "host"
+check = "run"
+
+[[cases]]
 id = "example-kernels-cutile"
 owner = "ryft"
 example = "kernels_cutile"
