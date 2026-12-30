@@ -1,5 +1,5 @@
 platforms = ["cpu"]
-StableHLO version = 1.23.0
+StableHLO version = 1.27.0
 module {
   func.func @main(%arg0: tensor<8xf32>, %arg1: tensor<i32>) -> tensor<f32> {
     %0 = stablehlo.set_dimension_size %arg0, %arg1, dim = 0 : (tensor<8xf32>, tensor<i32>) -> tensor<?xf32, #stablehlo.bounds<8>>
