@@ -30,6 +30,7 @@
 //! accesses the buffers of other devices itself therefore needs a verified [`PeerProtocol`]. Bind it with
 //! [`MosaicGpuCustomCallAdapter::bind_peers`].
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -38,7 +39,7 @@ use ryft_core::{CustomCallOperation, EffectClass, ProgramError};
 use ryft_kernels::{KernelExtension, KernelSchedule, PeerProtocol, VerifiedKernel};
 use ryft_pjrt::{VERSION as PJRT_VERSION, Value as PjrtValue};
 use ryft_xla::{
-    KernelCallError, KernelCallOperationExtension, KernelCompilerBinding, KernelCustomCallAdapter,
+    KernelCallError, KernelCallOperationExtension, KernelCompilerBinding, KernelCustomCallAdapter, KernelDeviceFacts,
     KernelExecutionFacts, KernelExtension as XlaKernelExtension, KernelTarget, PeerKernelBinding,
 };
 use ryft_xla_sys::mlir::dialects::mosaic::gpu::{
@@ -378,11 +379,7 @@ impl KernelTarget for Target {
                 });
             }
 
-            // Use the default per-block limit when PJRT omits the device's opt-in capacity.
-            let available = match device.attributes().get("shared_memory_per_block_optin") {
-                Some(PjrtValue::I64(bytes)) if *bytes > 0 => *bytes as usize,
-                _ => DEFAULT_SHARED_MEMORY_BYTES,
-            };
+            let available = shared_memory_bytes(device);
             if requested > available {
                 return Err(KernelCallError::Invalid {
                     message: format!(
@@ -393,6 +390,42 @@ impl KernelTarget for Target {
         }
 
         Ok(())
+    }
+}
+
+impl TryFrom<&KernelExecutionFacts> for Target {
+    type Error = KernelCallError;
+
+    /// Derives a common target for the devices of an XLA kernel call. The least available shared memory limits the
+    /// entire mesh. A missing processor count leaves the scheduling hint unset. The CUDA version alone does not
+    /// establish which PTX instructions the code generator can emit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing or conflicting compute capabilities, incompatible CUDA or PJRT versions, or a
+    /// capacity that the compiler cannot represent.
+    fn try_from(facts: &KernelExecutionFacts) -> Result<Self, Self::Error> {
+        let devices = facts.devices();
+        let capability = devices.first().and_then(|device| {
+            let PjrtValue::String(version) = device.attributes().get("compute_capability")? else { return None };
+            let (major, minor) = version.split_once('.')?;
+            Some((major.parse().ok()?, minor.parse().ok()?))
+        });
+
+        let Some((major, minor)) = capability else {
+            return Err(KernelCallError::Invalid { message: "Mosaic GPU requires a device compute capability".into() });
+        };
+
+        let bytes = devices.iter().map(shared_memory_bytes).min().unwrap();
+        let mut target = Self::new(major, minor)
+            .and_then(|target| target.with_maximum_shared_memory_bytes(bytes))
+            .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
+        if let Some(Some(count)) = devices.iter().map(|device| capacity(device, "core_count")).min() {
+            target = target.with_multiprocessor_count(count);
+        }
+
+        target.admit_execution(facts)?;
+        Ok(target)
     }
 }
 
@@ -410,6 +443,16 @@ impl TryFrom<XlaKernelExtension> for GpuOperation {
     fn try_from(extension: XlaKernelExtension) -> Result<Self, Self::Error> {
         extension.downcast()
     }
+}
+
+/// Reads positive integer attributes without treating a missing device fact as unlimited capacity.
+fn capacity(device: &KernelDeviceFacts, name: &str) -> Option<NonZeroUsize> {
+    let PjrtValue::I64(value) = device.attributes().get(name)? else { return None };
+    NonZeroUsize::new(usize::try_from(*value).ok()?)
+}
+
+fn shared_memory_bytes(device: &KernelDeviceFacts) -> usize {
+    capacity(device, "shared_memory_per_block_optin").map_or(DEFAULT_SHARED_MEMORY_BYTES, NonZeroUsize::get)
 }
 
 #[cfg(test)]
@@ -1008,6 +1051,33 @@ mod tests {
             Err(KernelCallError::Invalid { message })
                 if message == "compute capability `10.1` requires the pinned CUDA 12.9 runtime",
         ));
+    }
+
+    #[test]
+    fn test_target_try_from() {
+        let cuda = execution_facts("cuda 13040", PJRT_VERSION, true, &["10.0"]);
+        let device = |kib: i64, cores: i64| {
+            let mut attributes = cuda.devices()[0].attributes().clone();
+            attributes.insert("shared_memory_per_block_optin".into(), PjrtValue::I64(kib * 1024));
+            attributes.insert("core_count".into(), PjrtValue::I64(cores));
+            KernelDeviceFacts::new("fixture GPU", attributes)
+        };
+        let facts =
+            |devices| KernelExecutionFacts::new("CUDA", "cuda 13040", PJRT_VERSION, true, BTreeMap::new(), devices);
+        let both = facts(vec![device(227, 144), device(225, 148)]);
+        let target = Target::try_from(&both).unwrap();
+        assert_eq!(target.compute_capability(), (10, 0));
+        assert_eq!(target.ptx_version(), None);
+        assert_eq!(target.multiprocessor_count(), NonZeroUsize::new(144));
+        assert_eq!(target.maximum_shared_memory_bytes(), 225 * 1024);
+
+        let partial = facts(vec![device(227, 148), cuda.devices()[0].clone()]);
+        let target = Target::try_from(&partial).unwrap();
+        assert_eq!(target.maximum_shared_memory_bytes(), 48 * 1024);
+        assert_eq!(target.multiprocessor_count(), None);
+        for capabilities in [&[][..], &[""], &["10.0", "9.0"]] {
+            assert!(Target::try_from(&execution_facts("cuda 13040", PJRT_VERSION, true, capabilities)).is_err());
+        }
     }
 
     #[test]

@@ -1718,8 +1718,8 @@ mod tests {
         ZeroOperation, f16,
     };
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelCompilationError, KernelCompiler, KernelDefinition, KernelParameter,
-        KernelParameterAccess, KernelSchedule,
+        Grid, KernelCallOperation, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration,
+        KernelDefinition, KernelParameter, KernelParameterAccess, KernelSchedule,
     };
     use ryft_macros::kernel;
     use ryft_mlir::{Context as MlirContext, Region, ValueRef};
@@ -2753,6 +2753,13 @@ mod tests {
             let kernel = definition.verify().unwrap();
             let report = Compiler.report(&kernel, &target, &options, &schedule);
             let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let alternative = options.clone().with_exponential(crate::kernels::gpu::Exponential::FusedDifferences);
+            let ignored = Compiler.report(&kernel, &target, &alternative, &schedule);
+            assert!(ignored.require_applied("fused_differences").is_err());
+            assert_eq!(
+                Compiler.code_generation_key(&target, &options, &report).unwrap(),
+                Compiler.code_generation_key(&target, &alternative, &ignored).unwrap(),
+            );
             if data_type == DataType::F32 && accuracy == Accuracy::Default {
                 report.require_applied("approximate_exp").unwrap();
                 let [exp] = named_operations(&module, "llvm.call_intrinsic");

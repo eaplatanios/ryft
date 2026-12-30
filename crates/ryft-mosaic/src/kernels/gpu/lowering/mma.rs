@@ -1395,7 +1395,7 @@ mod tests {
     use crate::kernels::gpu::lowering::tests::{assert_serializes, deserialize, evaluate, integer_constant, producer};
     use crate::kernels::gpu::lowering::{module, serialize};
     use crate::kernels::gpu::operations::GpuOperation;
-    use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
+    use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, Schedule};
     use crate::kernels::gpu::tests::{
         accumulator_call, named_operations, operations, warp_mma_definition, wgmma_accumulate_definition,
     };
@@ -1767,6 +1767,71 @@ mod tests {
             assert_eq!(stores, expected);
             assert_serializes(&module);
         }
+    }
+
+    #[test]
+    fn test_lowering_warp_matmul_scaled_accumulator() {
+        /// A read-only branch scales the old accumulator and adds a short product.
+        #[kernel(crate = "ryft_kernels")]
+        fn update(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = U32, rank = 0)] length: &Array,
+            #[inout(data_type = F32, rank = 2)] result: &mut Array,
+        ) {
+            let mut sum = result.load();
+            let count = length.load();
+            if count > 0u32 {
+                let tile = left.tiles([4, 16]).pad(0.0);
+                let masked = select(sum > 0.0, sum * (sum - 1.0).exp(), 0.0);
+                let scaled = masked * masked;
+                sum = scaled + tile.load([0u32, 0u32]).dot::<f32>(right.load());
+            }
+            result.store(sum);
+        }
+
+        let left = ArrayType::new_static(DataType::BF16, [4, 16]);
+        let right = ArrayType::new_static(DataType::BF16, [16, 8]);
+        let length = ArrayType::new_static(DataType::U32, []);
+        let sum = ArrayType::new_static(DataType::F32, [4, 8]);
+        let definition = update::definition(&left, &right, &length, &sum).unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_mma(Mma::Warp);
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
+
+        let [scale] = named_operations(&module, "math.exp");
+        assert_eq!(producer(scale.operand_value(0).unwrap()).name().as_str(), Ok("arith.subf"));
+        let selections = operations(&module)
+            .into_iter()
+            .filter(|op| op.name().as_str() == Ok("arith.select") && op.result_type(0).unwrap().to_string() == "f32")
+            .collect::<Vec<_>>();
+        assert_eq!(selections.len(), 1);
+        assert_eq!(producer(selections[0].operand_value(1).unwrap()).name().as_str(), Ok("arith.mulf"));
+
+        let [mma] = named_operations(&module, "llvm.nvvm.mma.m16n8k16.row.col.bf16");
+        let reduction = mma.parent_operation().unwrap().unwrap();
+        for (index, sum) in named_operations::<2>(&module, "arith.addf").into_iter().enumerate() {
+            let scaled = producer(sum.operand_value(0).unwrap());
+            assert_eq!(scaled.name().as_str(), Ok("arith.mulf"));
+            assert_eq!(scaled.parent_operation().unwrap(), sum.parent_operation().unwrap());
+            assert_eq!(sum.operand_value(1).unwrap(), reduction.result(index).unwrap().as_ref());
+        }
+        assert_serializes(&module);
+
+        // Giving the ordinary schedule no explicit assignments must preserve both placement and emitted code.
+        let work = LoopWork::new(&kernel).unwrap();
+        let schedule = KernelSchedule::default();
+        let lower = |options: Options| {
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            (report.settings()["shared_bytes"].clone(), serialize(&module).unwrap())
+        };
+        let ordinary = lower(options.clone().with_loop_schedule(LoopSchedule::Ordinary));
+        let explicit = lower(options.with_loop_schedule(Schedule::ordinary(&work)));
+        assert_eq!(ordinary.0, explicit.0);
+        assert_eq!(ordinary.1, explicit.1);
     }
 
     #[test]

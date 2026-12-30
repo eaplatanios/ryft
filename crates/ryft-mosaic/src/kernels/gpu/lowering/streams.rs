@@ -1106,6 +1106,15 @@ impl<'c, 't> Lowering<'c, 't> {
     /// kernels whose issuing threads need no barrier.
     pub(super) fn join_threads(&mut self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
         let Some(stream) = &mut self.stream else {
+            if let Some(threads) = self.drain_threads {
+                return self.warp_barrier(block, 0, threads);
+            }
+
+            if self.register_path.is_some() {
+                // All paths join at distinct instructions. An aligned barrier requires one shared site.
+                return self.warp_barrier(block, 0, self.synchronization[0].participants().get() as usize);
+            }
+
             block.append_operation(gpu::barrier(None, self.location)?)?;
             return Ok(());
         };
