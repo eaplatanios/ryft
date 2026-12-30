@@ -5569,6 +5569,10 @@ mod tests {
                     let mask = if operation.operand_count() == 1 { 1 << self.rank } else { value(self, 1) };
                     self.sites.push(Site::Commit { barrier, mask });
                 }
+                "nvvm.cp.async.bulk.shared.cluster.global" => {
+                    let [_, destination] = self.locate(operand(0));
+                    self.sites.push(Site::Copy { barrier: self.barrier(operand(2)), destination });
+                }
                 "nvvm.cp.async.bulk.tensor.shared.cluster.global" => {
                     let [_, destination] = self.locate(operand(0));
                     self.sites.push(Site::Copy { barrier: self.barrier(operand(5)), destination });

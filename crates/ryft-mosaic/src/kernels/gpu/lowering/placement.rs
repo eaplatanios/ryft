@@ -582,9 +582,20 @@ impl Pair {
         self.layout
     }
 
+    /// Returns whether each group of 128 rows alternates between two projections in its slot.
+    pub(super) fn double_buffers_rows(&self) -> bool {
+        self.layout.rows() == 256 && self.layout.stride() == 2 * self.width
+    }
+
     /// Returns whether computing the sum with twice as many blocks could reduce shared memory use.
     pub(super) fn can_partition(&self) -> bool {
         self.layout.can_partition(self.swizzle)
+    }
+
+    /// Places two projections per group if all four fit alongside the two running sums.
+    pub(super) fn with_double_buffered_rows(mut self) -> Option<Self> {
+        self.layout = self.layout.with_double_buffered_rows()?;
+        Some(self)
     }
 
     /// Applies the shared memory constraint of the current attempt and any partition requested by the caller.
@@ -1865,16 +1876,22 @@ impl Plan {
                 let offset = if pair.first() == Some(id) { 0 } else { pair.width() };
                 let first = layout.intermediate(0) + offset;
                 let second = layout.intermediate(1) + offset;
-                let order = if layout.rows() == 256 { "by row group in" } else { "alternating between" };
+                let (order, columns) = if pair.double_buffers_rows() {
+                    ("double buffered by row group in", layout.stride())
+                } else if layout.rows() == 256 {
+                    ("by row group in", pair.width())
+                } else {
+                    ("alternating between", pair.width())
+                };
                 let mut description = format!(
                     "{}, {}, {} channels {order} tensor memory columns {}..{} and {}..{}",
                     instruction,
                     rows,
                     pair.width(),
                     first,
-                    first + pair.width(),
+                    first + columns,
                     second,
-                    second + pair.width(),
+                    second + columns,
                 );
 
                 if pair.first() == Some(id) && layout.shared_suffix() > 0 {

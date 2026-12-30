@@ -36,9 +36,12 @@
 //!   | 384 to 415 | 12      | Copy warp, whose first thread copies dense matrices to shared memory                   |
 //!   | 416 to 447 | 13      | Matrix warp, in which one elected thread of the first block issues every product       |
 //!
-//! Some row threads have additional roles. Threads 0 to 127 clear the sums, copy the tiles with one value per row and
-//! pack block-scaled matrices. Thread 0 initializes the barriers and signals the matrix warp except after a peer
-//! exchange. Thread 128 sends the outgoing quadrant. With 128 projection rows it also waits for the incoming
+//! Threads 0 to 127 clear the sums and pack block-scaled matrices. They also stage the tiles with one value per
+//! row unless the copy warp prefetches them into alternating slots. With 256 projection rows, the copy warp can
+//! prefetch these tiles if both slots fit in shared memory.
+//!
+//! Thread 0 initializes the barriers and signals the matrix warp except after a peer exchange.
+//! Thread 128 sends the outgoing quadrant. With 128 projection rows it also waits for the incoming
 //! quadrant and signals the matrix warp. With 256 rows, thread 256 takes over that wait and signal so all eight row
 //! warps can start the next iteration. Thread 256 issues the reductions in both cases. The copy warp has no work
 //! if all products are block-scaled, and the matrix warp of the second block never has any.
@@ -313,8 +316,10 @@ impl Layout {
 /// Each active barrier advances once per iteration, so the parity of the iteration number selects the phase to wait
 /// for. A barrier with two arrivals joins both blocks at the matrix warp. The names refer to logical
 /// completions before placement. Barriers 0 to 11 form pairs. The position in a pair is that of a projection for
-/// `load0`, `load1` and `projected`, and that of an update in issue order for `staged` and `updated`. A `partial`
-/// barrier belongs to an update if tiles are split and to a projection otherwise.
+/// `load0`, `load1` and `projected`, and that of an update in issue order for `staged` and `updated`.
+///
+/// The table describes projections with 128 rows. A `partial` barrier belongs to an update if tiles are split
+/// and to a projection otherwise. Projections with 256 rows reuse both `partial` barriers as described below.
 ///
 ///   | Index  | Name          | Arrivals | Completed by                                         | Waiting threads    |
 ///   | ------ | ------------- | -------- | ---------------------------------------------------- | ------------------ |
@@ -334,10 +339,12 @@ impl Layout {
 /// that block contributes the arrival together with the byte count of both blocks. Every product that completes a
 /// barrier signals the copies of that barrier in both blocks, so all other waits are local.
 ///
-/// With 256 projection rows, thread 0 of each block signals the second `partial` barrier after packing `W`.
-/// The matrix warp can then start the second update while thread 128 sends its quadrant. Thread 256 waits
-/// for `received` and signals `ready` so the row warps can continue during the exchange. With 128 projection
-/// rows, thread 128 both sends and waits. Only the reduction needs both quadrants with 256 projection rows.
+/// With 256 projection rows, the first `partial` barrier is local to each block. When the copy warp stages the
+/// row inputs, the row warps wait on it before reading their slot. Thread 0 of each block signals the second
+/// `partial` barrier after packing `W`. The matrix warp can then start the second update while thread 128
+/// sends its quadrant. Thread 256 waits for `received` and signals `ready` so the row warps can continue
+/// during the exchange. Only the reduction needs both quadrants. With 128 projection rows, thread 128
+/// both sends and waits.
 ///
 /// Block-scaled products use some barriers differently. Commits of scale copies signal only the first block, because no
 /// thread of its peer waits for them.
@@ -438,7 +445,7 @@ pub enum SplitProductStep {
     /// Pack the changing projection inputs before staging the rows.
     PackProjections,
 
-    /// Stage the inputs with one element per row, then join all eight row warps.
+    /// Acquire the inputs with one element per row from the copy warp, or stage them and join all eight row warps.
     StageRows,
 
     /// Wait for the local copy of a product completion before reading its tensor columns or reusing its inputs.

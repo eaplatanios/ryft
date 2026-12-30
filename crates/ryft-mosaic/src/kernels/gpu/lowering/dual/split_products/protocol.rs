@@ -109,7 +109,7 @@ impl Protocol {
         let mut graph = Graph::new(count, products.sources.row_offset()..products.bytes() - 8 * SIGNALS);
         if let Some(layout) = layout {
             for rank in 0..2 {
-                self.copies(&mut graph, layout, rank);
+                self.copies(&mut graph, products, layout, rank);
             }
         }
 
@@ -122,14 +122,25 @@ impl Protocol {
         graph
     }
 
-    /// Records each transaction as a pair of asynchronous writes credited to the leader. The two blocks wait on
-    /// different copies of the preceding product's completion before overwriting their own input slots.
-    fn copies(&self, graph: &mut Graph, layout: &Layout, rank: usize) {
+    /// The matrix transfers credit the leader. Each block transfers its own row inputs to alternating
+    /// slots and credits a local barrier, so the proof tracks the two transfers independently.
+    fn copies(&self, graph: &mut Graph, products: &DualProducts, layout: &Layout, rank: usize) {
         let role = Role::Copy(rank);
         for generation in 0..graph.count {
             for (update, transfers) in [(false, self.projections()), (true, self.updates())] {
                 for transfer in transfers {
                     graph.wait(role, generation, rank, transfer.wait());
+                    if products.row_copy_bytes != 0 && !update && transfer.index() == 0 {
+                        let start = graph.step(role, generation);
+                        let end = graph.completion(start);
+                        let mut offset = graph.rows.start + generation % 2 * products.row_copy_bytes;
+                        for load in products.sources.row_loads(&products.copies) {
+                            graph.write(start, end, rank, Storage::shared(offset, load.bytes()));
+                            offset += load.bytes();
+                        }
+                        graph.arrive(end, rank, Completion::Partial(0), 1);
+                    }
+
                     let start = graph.step(role, generation);
                     let end = graph.completion(start);
                     let index = transfer.index();
@@ -325,6 +336,12 @@ impl Protocol {
                 }
 
                 let node = graph.step(role, generation);
+                if step == SplitProductStep::PublishRows && !graph.rows.is_empty() {
+                    let bytes = graph.rows.len() - products.row_copy_bytes;
+                    let offset = graph.rows.start + generation % 2 * products.row_copy_bytes;
+                    graph.read(node, node, rank, Storage::shared(offset, bytes));
+                }
+
                 match step {
                     SplitProductStep::PackProjections => {
                         for [_, tile] in packed.unwrap().tiles(true) {
@@ -333,7 +350,9 @@ impl Protocol {
                         }
                     }
                     SplitProductStep::StageRows => {
-                        if !graph.rows.is_empty() {
+                        if products.row_copy_bytes != 0 {
+                            graph.wait(role, generation, rank, CopyWait::Current(Completion::Partial(0)));
+                        } else if !graph.rows.is_empty() {
                             graph.write(node, node, rank, Storage::shared(graph.rows.start, graph.rows.len()));
                         }
                     }
@@ -354,10 +373,6 @@ impl Protocol {
                         }
                     }
                     SplitProductStep::PublishRows => {
-                        if !graph.rows.is_empty() {
-                            graph.read(node, node, rank, Storage::shared(graph.rows.start, graph.rows.len()));
-                        }
-
                         for &column in &columns[usize::from(self.publishes_early())..] {
                             if wide {
                                 graph.pack_rows(node, rank, column);
@@ -1080,6 +1095,9 @@ mod tests {
                         SplitProductStep::PackProjections if thread < 128 => {
                             sites.push(Site::Publish(SharedSpace::Cta))
                         }
+                        SplitProductStep::StageRows if products.row_copy_bytes != 0 => {
+                            sites.push(wait(Completion::Partial(0), generation));
+                        }
                         SplitProductStep::StageRows => sites.push(join(row_join, 256)),
                         SplitProductStep::Acquire(signal) => {
                             sites.extend([wait(signal, generation), Site::Fence(Tcgen05FenceKind::After)]);
@@ -1220,7 +1238,10 @@ mod tests {
                 let column = |access: &Access| placement.column(access.storage.range.start);
                 if copies {
                     if let &[barrier] = arrivals.as_slice() {
-                        if rank == 0 {
+                        if barrier[1] == Completion::Partial(0).index() {
+                            let bytes = accesses.iter().map(|access| access.storage.range.len()).sum();
+                            sites.push(Site::Expect { barrier, bytes });
+                        } else if rank == 0 {
                             let bytes = accesses.iter().map(|access| 2 * access.storage.range.len()).sum();
                             sites.push(Site::Expect { barrier, bytes });
                         }
@@ -1521,6 +1542,13 @@ mod tests {
         let products = split_products(project_rows_definition::<256, 128>());
         let mut protocol = products.protocol.as_ref().unwrap().clone();
         protocol.validate(&products, i32::MAX as usize, true).unwrap();
+
+        // The leader cannot acquire the peer's row inputs on its behalf.
+        let mut graph = protocol.graph(&products, 1);
+        graph.phases[0][1][Completion::Partial(0).index()].waits.clear();
+        let error = graph.validate(&protocol, &products, false).unwrap_err();
+        let expected = "split-product loop exits with a pending `Copy(1)` access";
+        assert!(matches!(error, Error::Invalid { message } if message == expected));
 
         // Acquiring the peer exchange does not acquire the local publication, even if the exchange finishes first.
         let mut swapped = protocol.clone();

@@ -3763,8 +3763,9 @@ impl ProductSynchronization {
         Ok(())
     }
 
-    /// Replay two row groups sharing one copy per iteration. Each group owns one projection slot and one
-    /// publication slot. The first update leaves the input live until the second update commits both reads.
+    /// Replays two row groups sharing one copy per iteration. A joint projection alternates its completion
+    /// barrier by iteration. Separate projections each keep their own barrier. In either case each group publishes
+    /// independently and the second update releases the shared input of both groups.
     fn simulate_paired_rows(&self, copy: ProductAction) -> Result<(), SynchronizationError> {
         use ProductAction::{
             Accumulate, Drain, Initialize, Multiply, Project, Publish, WaitForInitial, WaitForInput, WaitForProjection,
@@ -3774,25 +3775,20 @@ impl ProductSynchronization {
         let instruction = self.instruction;
         let initialize = Initialize { warps: 8 };
         let publish = Publish { warps: 4 };
-        if self.products
-            != [
-                WaitForInitial,
-                WaitForInput,
-                Project,
-                Project,
-                WaitForRows,
-                Multiply,
-                WaitForInput,
-                Project,
-                WaitForRows,
-                Accumulate,
-                Project,
-            ]
-            || self.rows != [initialize, WaitForProjection, publish, Drain]
+        let previous = ProductAction::WaitForPrevious { distance: 1 };
+        let project_first = self.rows == [initialize, WaitForProjection, previous, publish, Drain];
+        let issues: &[ProductAction] = if project_first {
+            &[WaitForInput, Project, WaitForRows, Multiply, WaitForRows, Accumulate]
+        } else {
+            &[Project, WaitForRows, Multiply, WaitForInput, Project, WaitForRows, Accumulate, Project]
+        };
+        if !self.products.starts_with(&[WaitForInitial, WaitForInput, Project])
+            || &self.products[3..] != issues
+            || !project_first && self.rows != [initialize, WaitForProjection, publish, Drain]
         {
             return Err(SynchronizationError::Barrier {
                 instruction,
-                reason: "requires alternating products and independent publication by both row groups",
+                reason: "requires the row waits and publications to match the paired projection order",
             });
         }
 
@@ -3804,7 +3800,7 @@ impl ProductSynchronization {
                 let width = barrier.slots(self.stages);
                 let index = barrier.offset(self.stages) + iteration % width;
                 let reused = action == Accumulate && iteration + self.stages < count;
-                let observed = action != Accumulate || iteration + 1 == count;
+                let observed = project_first || action != Accumulate || iteration + 1 == count;
                 slots[index].apply(instruction, action, iteration / width, observed, reused)
             };
 
@@ -3819,11 +3815,29 @@ impl ProductSynchronization {
 
             apply(WaitForInput, 0)?;
             apply(Project, 0)?;
-            apply(Project, 1)?;
+            if !project_first {
+                apply(Project, 1)?;
+            }
+
             for iteration in 0..count {
+                if project_first {
+                    if iteration + 1 < count {
+                        apply(WaitForInput, iteration + 1)?;
+                        apply(Project, iteration + 1)?;
+                    }
+
+                    // Both groups acquire the same projection and the previous update.
+                    apply(WaitForProjection, iteration)?;
+                    if iteration > 0 {
+                        apply(previous, iteration)?;
+                    }
+                }
+
                 for group in 0..2 {
                     let ordinal = 2 * iteration + group;
-                    apply(WaitForProjection, ordinal)?;
+                    if !project_first {
+                        apply(WaitForProjection, ordinal)?;
+                    }
                     apply(publish, ordinal)?;
                     apply(WaitForRows, ordinal + 1)?;
                     if group == 1 {
@@ -3833,7 +3847,7 @@ impl ProductSynchronization {
                             apply(copy, iteration + self.stages)?;
                         }
                     }
-                    if iteration + 1 < count {
+                    if !project_first && iteration + 1 < count {
                         if group == 0 {
                             apply(WaitForInput, iteration + 1)?;
                         }
@@ -8386,6 +8400,42 @@ mod tests {
         for stages in 2..=8 {
             assert_eq!(run(stages, &store), Ok(()));
         }
+    }
+
+    #[test]
+    fn test_product_synchronization_simulate_paired_rows() {
+        let mut pipeline = ProductSynchronization::new(instruction(1), 3);
+        for action in [
+            ProductAction::WaitForReuse,
+            ProductAction::Copy { expected: 128, transferred: 128 },
+            ProductAction::WaitForInitial,
+            ProductAction::WaitForInput,
+            ProductAction::Project,
+            ProductAction::WaitForInput,
+            ProductAction::Project,
+            ProductAction::WaitForRows,
+            ProductAction::Multiply,
+            ProductAction::WaitForRows,
+            ProductAction::Accumulate,
+            ProductAction::Initialize { warps: 8 },
+            ProductAction::WaitForProjection,
+            ProductAction::WaitForPrevious { distance: 1 },
+            ProductAction::Publish { warps: 4 },
+            ProductAction::Drain,
+        ] {
+            pipeline.record(action);
+        }
+        assert_eq!(pipeline.simulate(), Ok(()));
+
+        // Acquiring the next joint projection alone does not release the sum for rescaling.
+        pipeline.rows.remove(2);
+        assert_eq!(
+            pipeline.simulate(),
+            Err(SynchronizationError::Barrier {
+                instruction: instruction(1),
+                reason: "requires the row waits and publications to match the paired projection order",
+            }),
+        );
     }
 
     #[test]

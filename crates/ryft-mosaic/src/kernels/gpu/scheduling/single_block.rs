@@ -243,8 +243,9 @@ impl SingleBlockOrder {
 ///   | `invariant()..invariant() + invariant_columns()` | Packed input of the first projection, or block scales |
 ///
 /// With two groups of 128 rows the first slot always belongs to the first group and the second to the second
-/// group. The sums occupy two consecutive intervals in the same order. The invariant inputs follow
-/// the same order in shared memory when the sums and slots fill all tensor memory columns.
+/// group. With double buffering, each group alternates between the two halves of its slot. The sums
+/// occupy two consecutive intervals in the same order. The invariant inputs follow the same order in
+/// shared memory when the sums and slots fill all tensor memory columns.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SingleBlockLayout {
     /// Number of rows whose sums and invariant inputs live simultaneously in this block.
@@ -306,8 +307,7 @@ impl SingleBlockLayout {
         Some(layout)
     }
 
-    /// Gives each of two groups of 128 rows its own sum, invariant input and intermediate slot. The two
-    /// groups share a staged right matrix, so neither needs a second slot for the next iteration.
+    /// Gives each of two groups of 128 rows its own sum, invariant input and intermediate slot.
     pub(crate) fn with_paired_rows(mut self) -> Option<Self> {
         self.rows = 256;
         self.input *= 2;
@@ -315,6 +315,18 @@ impl SingleBlockLayout {
         // groups of the invariant input in shared memory in that case, keeping the same sum and slot offsets.
         self.split = self.invariant() == TENSOR_COLUMNS;
         (self.columns() <= TENSOR_COLUMNS).then_some(self)
+    }
+
+    /// Gives each group space for two projections by moving the invariant input to shared memory.
+    /// Both groups must move together because they share the descriptor of the first row.
+    pub(crate) fn with_double_buffered_rows(mut self) -> Option<Self> {
+        if self.rows != 256 {
+            return None;
+        }
+
+        self.stride *= 2;
+        self.split = true;
+        (self.invariant() == TENSOR_COLUMNS).then_some(self)
     }
 
     /// Returns the number of computation threads, one per row.

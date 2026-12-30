@@ -58,6 +58,10 @@
 //! the projection for the first group. Each block still supplies 64 rows of `X` and `Y`, computes 64
 //! rows of `D` and exchanges one quadrant of `W`. Each quadrant now holds 128 rows and 64 columns.
 //!
+//! When two slots fit, each copy warp stages the inputs with one element per row alongside `X`. The
+//! preceding first update guarantees that all row warps have acquired the previous phase. They can still
+//! be computing `W`, so the transfer overwrites the slot from two iterations ago.
+//!
 //! # Panels
 //!
 //! In this module a _panel_ is the part of a projection's contracted dimension that a block stages at a time. A slot of
@@ -424,6 +428,7 @@ impl Protocol {
 
         let one = lowering.integer(block, 32, 1)?;
         let start = lowering.integer(block, 32, 0)?;
+        let row_bytes = lowering.integer(block, 32, products.row_copy_bytes as u64)?;
         let index_type = lowering.mlir_context.index_type();
 
         // With split `BF16` panels the second projection feeds the first update. Alternate slots so the first completed
@@ -514,6 +519,23 @@ impl Protocol {
                         for transfer in self.projections() {
                             wait(block, transfer.wait())?;
                             let i = transfer.index();
+                            if products.row_copy_bytes != 0 && i == 0 {
+                                // Each block credits only its own barrier. The first update releases the
+                                // barrier phase, while the second publication releases the older slot.
+                                let barrier = barriers.completion(Completion::Partial(0));
+                                this.expect_transfer(block, barrier, row_bytes)?;
+                                let base = this.row_major_index(block, phase, row_bytes, shared)?;
+                                let mut offset = products.sources.row_offset();
+                                for load in products.sources.row_loads(copies) {
+                                    let source =
+                                        this.pipeline_window(block, load, |p| captures[p].as_ref().unwrap(), index)?;
+                                    let address = this.add_offset(block, base, offset)?;
+                                    let pointer = this.shared_pointer_at(block, address)?;
+                                    this.bulk_copy(block, &source, pointer, barrier, load.bytes(), false)?;
+                                    offset += load.bytes();
+                                }
+                            }
+
                             let offset = this.index(block, transfer.panel() * inputs.columns(i))?;
                             let bytes = this.integer(block, 32, transfer.bytes() as u64)?;
                             let completion = transaction(this, block, transfer.completion(), bytes)?;
@@ -741,16 +763,6 @@ impl Protocol {
                 inputs.push((body.input_ids()[*position], value));
             }
 
-            // Issue the row loads together so independent reads can overlap.
-            let mut offset = products.sources.row_offset();
-            let mut rows = Vec::new();
-            for load in products.sources.row_loads(copies) {
-                let address = this.add_offset(block, shared, offset)?;
-                inputs.push((load.output().atom(), address));
-                rows.push((load, this.shared_pointer_at(block, address)?));
-                offset += load.bytes();
-            }
-
             let projection = this.add_offset(block, lane, placement.column(projection_columns[0]))?;
             this.product_iterations(block, count, &[], |this, block, iteration, _| {
                 let phase = append(block, arith::andi(iteration, one, location)?)?;
@@ -762,6 +774,24 @@ impl Protocol {
                 for action in self.row_actions() {
                     match action {
                         RowAction::Stage { pack } => {
+                            let base = if products.row_copy_bytes != 0 {
+                                this.wait_cluster_barrier(block, barriers.completion(Completion::Partial(0)), phase)?;
+                                this.row_major_index(block, phase, row_bytes, shared)?
+                            } else {
+                                shared
+                            };
+                            let mut offset = products.sources.row_offset();
+                            let mut rows = Vec::new();
+                            for load in products.sources.row_loads(copies) {
+                                let address = this.add_offset(block, base, offset)?;
+                                inputs.push((load.output().atom(), address));
+                                rows.push((load, address));
+                                offset += load.bytes();
+                            }
+                            if products.row_copy_bytes != 0 {
+                                continue;
+                            }
+
                             this.when(block, writers, |block| {
                                 if pack {
                                     let scaled = packed.unwrap();
@@ -776,9 +806,10 @@ impl Protocol {
                                     )?;
                                     this.fence_async_shared(block)?;
                                 }
-                                for &(load, pointer) in &rows {
+                                for &(load, address) in &rows {
                                     let source =
                                         this.pipeline_window(block, load, |p| captures[p].as_ref().unwrap(), index)?;
+                                    let pointer = this.shared_pointer_at(block, address)?;
                                     this.stage_rows(block, &source, pointer)?;
                                 }
                                 Ok(())

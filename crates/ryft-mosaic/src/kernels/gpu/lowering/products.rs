@@ -20,7 +20,9 @@
 //!
 //! Usually 128 computation threads alternate between the two slots on successive iterations. With 256 rows,
 //! [two groups](Lowering::issue_paired_rows) of 128 threads each own a slot. Both groups reuse the same copies.
-//! The matrix warp alternates between them so one group can compute its rows while the other issues products.
+//! When two projections fit in each slot, the matrix warp projects the next iteration for both groups before
+//! consuming either update. Otherwise, it alternates between groups so one can compute rows while the
+//! other issues products.
 //!
 //! Two shorter forms use the same machinery. A loop without a projection computes the update input from staged tiles. A
 //! loop without an update carries row values or stores the transformed rows directly in global memory.
@@ -89,9 +91,11 @@
 //!
 //! The other forms of the loop change the steps of the matrix warp as follows:
 //!
-//!   - With two groups of 128 rows, eight warps signal `Initial`. Each group has a dedicated `Projection` and
-//!     `Rows` barrier. The four warps of a group acquire only its projection, which also completes its previous
-//!     update. Only the matrix warp reads staged inputs. It releases each slot after the second update.
+//!   - With two groups of 128 rows, eight warps signal `Initial`. Each group publishes to its own `Rows`
+//!     barrier. When both projections commit together, all eight warps wait on the same `Projection` barrier
+//!     and acquire `Release` before rescaling. Otherwise, each group acquires its own `Projection` barrier,
+//!     which also completes its previous update. Only the matrix warp reads staged inputs. It releases each
+//!     slot after the second update.
 //!   - With two projections, two ring slots and a sum split across blocks, the default order issues the update first.
 //!     See [`SingleBlockStep`].
 //!   - Without a projection, step `n` waits for `copy n` and `publish n` and then issues `update n`. There is no extra
@@ -705,7 +709,12 @@ impl ProductPipeline {
             .map(|step| {
                 let layout = step.pair.layout();
                 if layout.rows() == 256 {
-                    return format!("2 × 128 rows, {} channels, alternating projection and update", layout.channels());
+                    let order = if step.pair.double_buffers_rows() {
+                        "project both groups before updating either"
+                    } else {
+                        "alternating projection and update"
+                    };
+                    return format!("2 × 128 rows, {} channels, {order}", layout.channels());
                 }
                 let order = step.schedule.description();
                 format!("{} × {} channels, {}", layout.groups(), layout.channels(), order)
@@ -834,7 +843,7 @@ impl ProductPipeline {
 /// The copy ring of the loop has one slot per stage, and iteration `i` uses slot `i % stages`. A slot holds all tiles
 /// of one iteration in the order of [`Pipeline::loads`], followed by one 32-bit word per index table entry. The loop's
 /// barrier arrays follow the ring. A single group of rows uses intermediate slot `i % 2`, independently of the
-/// ring depth. With two groups, each uses its own slot throughout the loop.
+/// ring depth. With two groups, each owns a slot and can alternate between its halves.
 struct ProductLoop {
     /// Entry instruction that owns the condition and body regions.
     id: InstructionId,
@@ -895,7 +904,8 @@ impl Plan {
     /// The first attempt keeps the complete sum in one block, unless the sum is too wide for tensor memory. If the
     /// layout does not fit in shared memory, each further attempt doubles the number of blocks that own disjoint output
     /// columns of the sum, as long as that can shrink a transfer or the suffix of the first invariant input. All blocks
-    /// repeat the projections.
+    /// repeat the projections. Two groups of 128 rows cannot partition their sum. They can instead free
+    /// shared memory by keeping the invariant input in tensor memory and using one projection per group.
     ///
     /// On success, this function replaces the storage, the shared memory layout, the instruction scratch and the copy
     /// pipelines of the ordinary plan. It also records how each tile load runs ahead and multiplies the number of
@@ -956,6 +966,21 @@ impl Plan {
                             storage.push(self.storage[index].clone());
                         }
                     }
+                }
+            }
+
+            // A second projection per row group displaces the invariant input. If its shared copy
+            // does not fit beside the ring, keep the original tensor memory placement.
+            if let Some(buffered) = pair.with_double_buffered_rows() {
+                let captures = storage.len();
+                products.loops[0].pair = buffered;
+                match products.shared_memory(&mut storage, maximum, offset) {
+                    Ok(layout) => break (products, layout),
+                    Err(Error::SharedMemory { .. }) => {
+                        storage.truncate(captures);
+                        products.loops[0].pair = pair;
+                    }
+                    Err(error) => return Err(error),
                 }
             }
 
@@ -1642,6 +1667,7 @@ impl<'c, 't> Lowering<'c, 't> {
             // Check the issued projections and packed rows independently of the stride reserved by placement.
             let projections = pair.first().into_iter().chain(pair.additional()).count();
             let required = (projections * pair.width()).max(pair.width() / 2);
+            let required = if pair.double_buffers_rows() { 2 * required } else { required };
             synchronization.validate_columns(
                 columns,
                 pair.first().filter(|_| layout.invariant_columns() > 0).map(|_| {
@@ -2010,6 +2036,13 @@ impl<'c, 't> Lowering<'c, 't> {
                 let (iteration, tile, resident) = if layout.rows() == 128 {
                     let tile = self.product_slot(block, base, iteration, 2, layout.stride())?;
                     (iteration, tile, if project { invariant } else { run.tensor })
+                } else if pair.double_buffers_rows() {
+                    // Both projections commit together. Each group alternates its own two sets of columns.
+                    let group = usize::from(action == ProductAction::Accumulate);
+                    let base = self.add_offset(block, base, group * layout.stride())?;
+                    let tile = self.product_slot(block, base, iteration, 2, pair.width())?;
+                    let sum = self.add_offset(block, run.tensor, group * layout.channels())?;
+                    (iteration, tile, sum)
                 } else if project {
                     // Projection 2n + g uses the staged input of iteration n and the invariant of group g.
                     let tile = self.product_slot(block, base, iteration, 2, layout.stride())?;
@@ -2062,6 +2095,16 @@ impl<'c, 't> Lowering<'c, 't> {
 
                     self.tmem_product(block, left, right, output, layout, width, [data_type; 2], !project)
                 };
+
+                if project && pair.double_buffers_rows() {
+                    let descriptor = run.suffix.unwrap();
+                    issue(block, 0, ProductInput::Shared { descriptor, rows: 128 }, output)?;
+                    let stride = self.integer(block, 64, (128 * layout.shared_suffix() * 2 / 16) as u64)?;
+                    let descriptor = append(block, arith::addi(descriptor, stride, location)?)?;
+                    let output = self.add_offset(block, output, layout.stride())?;
+                    issue(block, 0, ProductInput::Shared { descriptor, rows: 128 }, output)?;
+                    return self.commit_product(block, pointer);
+                }
 
                 let pointer_type = self.mlir_context.llvm_pointer_type(6)?;
                 let tensor = append(block, llvm::inttoptr(left, pointer_type, self.location)?)?;
@@ -2240,10 +2283,12 @@ impl<'c, 't> Lowering<'c, 't> {
         let layout = pair.layout();
         let copies = &step.copies;
         let (rows, ordinal) = if let Some(group) = run.row_group {
-            // Slot g belongs to the same row group throughout the loop. Its phase advances on every iteration.
+            // Each group publishes independently. A joint projection instead uses the iteration to
+            // select its barrier, so both groups acquire the same completion.
             let first = append(block, arith::addi(iteration, iteration, location)?)?;
             let ordinal = append(block, arith::addi(first, group, location)?)?;
-            self.product_event(block, run, ProductAction::WaitForProjection, ordinal)?;
+            let projection = if pair.double_buffers_rows() { iteration } else { ordinal };
+            self.product_event(block, run, ProductAction::WaitForProjection, projection)?;
             (RowInputs::Projected, ordinal)
         } else {
             let rows = step.schedule.rows();
@@ -2253,13 +2298,16 @@ impl<'c, 't> Lowering<'c, 't> {
             (rows, iteration)
         };
 
-        // The projections complete together. Each slot has a power-of-two width and two 256-column slots would
-        // leave no room for the sum, so the entire slot fits in one load of at most 128 columns.
+        // Each warp loads at most 128 columns. With two projections per group, the iteration selects
+        // the half of the slot containing this projection and later its packed update input.
         let base = self.add_offset(block, row_base, layout.intermediate(0))?;
         let tile = self.product_slot(block, base, ordinal, 2, layout.stride())?;
+        let tile =
+            if pair.double_buffers_rows() { self.product_slot(block, tile, iteration, 2, pair.width())? } else { tile };
+        let width = if run.row_group.is_some() { pair.width() } else { layout.stride() };
         let project = |block: &mut DetachedBlock<'c, 't>| {
             self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
-            self.tmem_load_vector(block, tile, 0, layout.stride())
+            self.tmem_load_vector(block, tile, 0, width)
         };
         if rows == RowInputs::Projected {
             let projections = project(block)?;
@@ -2323,11 +2371,9 @@ impl<'c, 't> Lowering<'c, 't> {
             return Ok(values.into_updates());
         };
 
-        // A paired group's projection completes after the preceding update of its own sum. The ordinary
-        // schedule projects before issuing that update, so it needs a separate wait before rescaling the sum.
-        let row_base = if let Some(group) = run.row_group {
-            self.product_slot(block, row_base, group, 2, layout.channels())?
-        } else {
+        // Only groups with a single projection per slot know that their projection completed the
+        // previous update. Otherwise, acquire the release before reusing the packed input or sum.
+        if run.row_group.is_none() || pair.double_buffers_rows() {
             let wait = step.schedule.previous(values.factor().is_some());
             let first = self.integer(block, 32, wait.distance(copies.stages()) as u64)?;
             let initialized = append(
@@ -2338,12 +2384,17 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.product_event(body, run, wait, iteration)?;
                 self.tmem_fence(body, nvvm::Tcgen05FenceKind::After)
             })?;
+        }
+
+        let row_base = if let Some(group) = run.row_group {
+            self.product_slot(block, row_base, group, 2, layout.channels())?
+        } else {
             row_base
         };
 
         if let Some(scale) = values.factor() {
-            // Tensor memory loads and stores are warp split-product schedules. Skip the round trip only when every row
-            // has a factor of exactly one. The unordered comparison keeps NaNs on the multiplication path.
+            // All lanes of a warp must issue tensor memory loads and stores together. Skip rescaling only when
+            // every lane has a factor of one. The unordered comparison keeps NaNs on the multiplication path.
             let one = self.literal(block, DataType::F32, one_bits(DataType::F32))?;
             let changed =
                 append(block, arith::cmpf(scale, one, FloatingPointComparisonPredicate::NotEqual, location)?)?;
@@ -2503,19 +2554,22 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Issues products for two groups of rows that share each staged right-hand side. A group reads its projection,
-    /// rescales its sum and publishes its update input while the matrix warp works on the other group.
+    /// Issues products for two groups of rows that share each staged right-hand side. Each group reads
+    /// its projection, rescales its sum and publishes its update input independently.
     ///
     /// ```text
-    ///     warmup        project 0 for both groups
-    ///     iteration n   update n for group 0 → project n+1 for group 0
-    ///                   update n for group 1 → project n+1 for group 1
+    ///                 One projection per group             Two projections per group
+    ///     warmup      project 0 for both groups            project 0 for both groups
+    ///     step n      update n → project n+1 for group 0   project n+1 for both groups
+    ///                 update n → project n+1 for group 1   update n for both groups
     /// ```
     ///
     /// The issuer omits both projections at the end. PTX orders a matrix input read before a subsequent matrix
-    /// output write by the same warp with the same CTA group size. Each projection can therefore overwrite the
-    /// input of its preceding update. Its commit covers both products, so the row warps can rescale the sum as
-    /// soon as they acquire that projection.
+    /// output write by the same warp with the same CTA group size. With one projection per group, projection
+    /// `n+1` can therefore overwrite the input of update `n`. Its commit also covers that update.
+    ///
+    /// With double buffering, projection `n+1` overwrites the input of update `n-1`. Both groups can compute
+    /// their next rows during update `n`, but must acquire that update before rescaling either sum.
     fn issue_paired_rows(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -2523,12 +2577,18 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let zero = self.integer(block, 32, 0)?;
         let one = self.integer(block, 32, 1)?;
+        let buffered = run.step.pair.double_buffers_rows();
+
         self.product_event(block, run, ProductAction::WaitForInitial, zero)?;
         let active = append(block, arith::cmpi(run.count, zero, IntegerComparisonPredicate::NotEqual, self.location)?)?;
         self.when(block, active, |body| {
             self.product_event(body, run, ProductAction::WaitForInput, zero)?;
             self.product_event(body, run, ProductAction::Project, zero)?;
-            self.product_event(body, run, ProductAction::Project, one)
+            if !buffered {
+                self.product_event(body, run, ProductAction::Project, one)?;
+            }
+
+            Ok(())
         })?;
 
         self.product_iterations(block, run.count, &[], |this, block, iteration, _| {
@@ -2541,19 +2601,31 @@ impl<'c, 't> Lowering<'c, 't> {
             let second = this.add_offset(block, first, 1)?;
             let following = this.add_offset(block, first, 2)?;
 
+            if buffered {
+                this.when(block, more, |body| {
+                    this.product_event(body, run, ProductAction::WaitForInput, next)?;
+                    this.product_event(body, run, ProductAction::Project, next)
+                })?;
+            }
+
             this.product_event(block, run, ProductAction::WaitForRows, second)?;
             this.product_event(block, run, ProductAction::Multiply, iteration)?;
-            this.when(block, more, |body| {
-                this.product_event(body, run, ProductAction::WaitForInput, next)?;
-                this.product_event(body, run, ProductAction::Project, following)
-            })?;
+            if !buffered {
+                this.when(block, more, |body| {
+                    this.product_event(body, run, ProductAction::WaitForInput, next)?;
+                    this.product_event(body, run, ProductAction::Project, following)
+                })?;
+            }
 
             this.product_event(block, run, ProductAction::WaitForRows, following)?;
             this.product_event(block, run, ProductAction::Accumulate, next)?;
-            this.when(block, more, |body| {
-                let last = this.add_offset(body, following, 1)?;
-                this.product_event(body, run, ProductAction::Project, last)
-            })?;
+            if !buffered {
+                this.when(block, more, |body| {
+                    let last = this.add_offset(body, following, 1)?;
+                    this.product_event(body, run, ProductAction::Project, last)
+                })?;
+            }
+
             Ok(Vec::new())
         })?;
 
@@ -3353,6 +3425,30 @@ pub(super) mod tests {
             context.bind(Extension(Tmem(operation.into())), vec![], &token)?;
         }
         Ok(())
+    }
+
+    /// Each group rescales its own sum between projections of the same staged keys.
+    #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+    fn paired_rows<const KEYS: usize>(
+        #[input(data_type = BF16, rank = 2)] queries: &Array,
+        #[input(data_type = BF16, rank = 2)] keys: &Array,
+        #[input(data_type = BF16, rank = 2)] values: &Array,
+        #[output(data_type = F32, shape = [256, 128])] output: &mut Array,
+    ) {
+        let query = queries.load();
+        let key_tiles = keys.tiles([KEYS, 128]).pad(0.0);
+        let value_tiles = values.tiles([KEYS, 128]).pad(0.0);
+        let mut total = zeros::<f32>([256, 128]);
+        let mut scale = zeros::<f32>([256, 1]);
+        for index in 0..4 {
+            let key = key_tiles.load([index as u32, 0u32]);
+            let value = value_tiles.load([index as u32, 0u32]);
+            let weights = query.dot::<f32>(key.transpose([1, 0]));
+            let peak = weights.reduce_max_keep_dims([1]);
+            total = total * peak + (weights as bf16).dot::<f32>(value);
+            scale += peak;
+        }
+        output.store(total / scale);
     }
 
     /// The larger rings require the full shared memory budget of a Blackwell block.
@@ -4521,41 +4617,42 @@ pub(super) mod tests {
         assert_serializes(&module);
     }
 
+    #[test]
+    fn test_lowering_product_pipeline_paired_rows() {
+        let matrix = ArrayType::new_static(BF16, [256, 128]);
+        let definition = paired_rows::definition::<64>(&matrix, &matrix, &matrix).unwrap();
+        let kernel = definition.verify().unwrap();
+        let options = Options::default()
+            .with_mma(Mma::Tmem)
+            .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SingleBlock));
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let context = Context::new();
+
+        // Each pair of projections reads a shared input and commits together. Each update
+        // contracts 64 elements from tensor memory, using four instructions per group.
+        let target = ring_target();
+        let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+        assert_eq!(product_groups(&module), [[0, 16], [0, 16], [8, 0]]);
+        assert_serializes(&module);
+
+        // With space for the ring alone, both inputs stay in tensor memory. After warmup, the
+        // first update and the first group's next projection share one completion.
+        let limited = target.with_maximum_shared_memory_bytes(96 * 1024).unwrap();
+        let module = Compiler.module(&context, &kernel, &limited, &options, &schedule).unwrap();
+        assert_eq!(product_groups(&module), [[8, 0], [8, 0], [12, 0], [4, 0], [8, 0]]);
+        assert_serializes(&module);
+    }
+
     #[cfg(feature = "xla")]
     #[test]
     #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
     fn test_lowering_product_pipeline_paired_rows_gpu() {
-        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
-        fn project<const KEYS: usize>(
-            #[input(data_type = BF16, rank = 2)] queries: &Array,
-            #[input(data_type = BF16, rank = 2)] keys: &Array,
-            #[input(data_type = BF16, rank = 2)] values: &Array,
-            #[output(data_type = F32, shape = [256, 128])] output: &mut Array,
-        ) {
-            let query = queries.load();
-            let key_tiles = keys.tiles([KEYS, 128]).pad(0.0);
-            let value_tiles = values.tiles([KEYS, 128]).pad(0.0);
-            let mut total = zeros::<f32>([256, 128]);
-            let mut scale = zeros::<f32>([256, 1]);
-            for index in 0..4 {
-                let key = key_tiles.load([index as u32, 0u32]);
-                let value = value_tiles.load([index as u32, 0u32]);
-                let weights = query.dot::<f32>(key.transpose([1, 0]));
-                let peak = weights.reduce_max_keep_dims([1]);
-                total = total * peak + (weights as bf16).dot::<f32>(value);
-                scale += peak;
-            }
-            output.store(total / scale);
-        }
-
-        // The narrower projection keeps both query groups in tensor memory. The wider one reads
-        // them from separate halves of the same shared allocation.
         let session = gpu_session();
         let matrix = ArrayType::new_static(BF16, [256, 128]);
         let shared = ArrayType::new_static(BF16, [512, 128]);
         for (width, definition) in [
-            (64, project::definition::<64>(&matrix, &matrix, &matrix).unwrap()),
-            (128, project::definition::<128>(&matrix, &shared, &shared).unwrap()),
+            (64, paired_rows::definition::<64>(&matrix, &matrix, &matrix).unwrap()),
+            (128, paired_rows::definition::<128>(&matrix, &shared, &shared).unwrap()),
         ] {
             let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
                 Compiler,

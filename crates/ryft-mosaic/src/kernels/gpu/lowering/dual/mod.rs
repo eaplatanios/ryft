@@ -389,6 +389,9 @@ pub(super) struct DualProducts {
     /// Checked window coordinates of all tile loads and of the reduction, along with the loop bounds.
     copies: Pipeline,
 
+    /// Bytes that each copy warp stages for the row warps per iteration. Zero leaves staging to the row warps.
+    row_copy_bytes: usize,
+
     /// Invariant inputs of the row computation with one value per row, along with their positions in the loop inputs.
     row_inputs: Vec<(usize, Initializer)>,
 
@@ -755,12 +758,17 @@ impl DualProducts {
             }
         }
 
+        // The reducing pipeline admits only direct loads. For a load without a tensor map, bulk admission
+        // proves that the whole tile is contiguous and starts on a 16-byte boundary.
+        let row_copy_bytes = if height == 256 { sources.row_loads(&copies).map(PipelineLoad::bytes).sum() } else { 0 };
+
         let mut products = Self {
             id,
             setup,
             channels,
             sources,
             copies,
+            row_copy_bytes,
             row_inputs,
             rows,
             protocol: None,
@@ -907,6 +915,7 @@ impl DualProducts {
             Sources::WholeProducts { .. } => unreachable!(),
             Sources::SplitProducts(inputs) if inputs.split() => "split TMA copies",
             Sources::SplitProducts(inputs) if inputs.scaled().is_some() => "TMA copies and scale packing",
+            Sources::SplitProducts(_) if self.row_copy_bytes != 0 => "TMA copies and double-buffered row inputs",
             Sources::SplitProducts(_) => "TMA copies",
             Sources::Scaled(_) => "scale packing without a copy issuer",
         };
@@ -965,12 +974,12 @@ impl DualProducts {
 
     /// Returns the size in bytes of the shared allocation that holds the matrices, the reduction buffers, the tiles
     /// with one value per row and the completion barriers, in this order. Each of these tiles holds 128 values of 32
-    /// bits and each barrier occupies 8 bytes. The whole-product schedule needs one barrier for products and one for
-    /// copies.
+    /// bits and each barrier occupies 8 bytes. When the copy warp stages the row inputs, a second slot holds the
+    /// next iteration's tiles. The whole-product schedule needs one barrier for products and one for copies.
     fn bytes(&self) -> usize {
         let signals = if self.is_split_products() { SIGNALS } else { 2 };
         let rows = self.sources.row_loads(&self.copies).map(|load| load.bytes()).sum::<usize>();
-        self.sources.row_offset() + rows + signals * 8
+        self.sources.row_offset() + rows + self.row_copy_bytes + signals * 8
     }
 
     /// Returns the loop body and its resources for the compiler report. Both blocks allocate the same amount of shared
@@ -1022,6 +1031,13 @@ impl DualProducts {
             SharedMemory::new(buffers, maximum)
         };
         let mut memory = allocate(self.bytes());
+
+        // Drop the second row slot before giving up the paired reduction.
+        if matches!(memory, Err(Error::SharedMemory { .. })) && self.row_copy_bytes != 0 {
+            self.row_copy_bytes = 0;
+            memory = allocate(self.bytes());
+        }
+
         if matches!(memory, Err(Error::SharedMemory { .. }))
             && let Sources::SplitProducts(inputs) = &mut self.sources
             && inputs.paired_reduction
@@ -1195,6 +1211,7 @@ mod tests {
             #[input(data_type = BF16, rank = 2)] second: &Array,
             #[input(data_type = U32, rank = 0)] limit: &Array,
             #[inout(data_type = F32, rank = 2)] totals: &mut Array,
+            #[input(data_type = F32, rank = 2)] offsets: &Array,
             #[output(data_type = BF16, shape = [2 * ROWS, 2 * WIDTH], block = [ROWS, WIDTH], index = [tile, column])]
             x: &mut Array,
             #[output(data_type = BF16, shape = [2 * ROWS, 2 * WIDTH], block = [ROWS, WIDTH], index = [tile, column])]
@@ -1204,6 +1221,7 @@ mod tests {
             let right_matrix = right.load();
             let first_tiles = first.tiles([128, WIDTH]).pad(0.0);
             let second_tiles = second.tiles([128, WIDTH]).pad(0.0);
+            let offset_tiles = offsets.tiles([1, 128]).pad(0.0);
             let updates = totals.tiles([128, WIDTH]);
             let start = tile as u32;
             let index = column as u32;
@@ -1229,7 +1247,12 @@ mod tests {
                     left_matrix.dot::<f32>(a.transpose([1, 0]))
                 };
                 let other = right_matrix.dot::<f32>(b.transpose([1, 0]));
-                let weight = (projection * other) as bf16;
+                #[specialize]
+                let weight = if ROWS == 256 {
+                    (projection * (other + offset_tiles.load([index, row]))) as bf16
+                } else {
+                    (projection * other) as bf16
+                };
                 #[specialize]
                 let second_weight = if WIDTH == 512 { (projection + other) as bf16 } else { projection as bf16 };
 
@@ -1253,7 +1276,8 @@ mod tests {
         let changing = ArrayType::new_static(DataType::BF16, [256, 2 * WIDTH]);
         let limit = ArrayType::scalar(DataType::U32);
         let totals = ArrayType::new_static(DataType::F32, [256, 2 * WIDTH]);
-        project::definition::<ROWS, WIDTH>(&fixed, &fixed, &changing, &changing, &limit, &totals).unwrap()
+        let offsets = ArrayType::new_static(DataType::F32, [2, 256]);
+        project::definition::<ROWS, WIDTH>(&fixed, &fixed, &changing, &changing, &limit, &totals, &offsets).unwrap()
     }
 
     /// Checks that pinning the launch selects the same implementation as requiring the two-block schedule.
@@ -1490,11 +1514,14 @@ mod tests {
         let target = target();
         let schedule = KernelSchedule::new();
 
-        // Both pairs of slabs can share a bulk group. A smaller allocation keeps the two transfers separate.
+        // Keep both pairs of slabs in a single bulk group if only the extra row slot exceeds the budget.
         let options = cluster_options(448).with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
-        let paired = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        let prefetched = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        let limit = schedule.with_maximum_scratch_bytes(prefetched.shared_memory.bytes - 1);
+        let paired = Plan::new(&kernel, &target, &options, &limit).unwrap();
         let limited = schedule.with_maximum_scratch_bytes(200 * 1024);
         let compact = Plan::new(&kernel, &target, &options, &limited).unwrap();
+        assert_eq!(prefetched.shared_memory.bytes, paired.shared_memory.bytes + 128 * 4);
         assert_eq!(paired.shared_memory.bytes, compact.shared_memory.bytes + 16 * 1024);
 
         // A pin that is valid for 128 rows would put the second projection in the middle of the first one.
