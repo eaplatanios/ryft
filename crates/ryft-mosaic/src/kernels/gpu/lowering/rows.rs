@@ -1021,7 +1021,16 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             publish(block, &initial)?;
-            self.join_split_product_rows(block, barriers, Some(nvvm::SharedSpace::Cta))?;
+
+            // With 256 rows the first update reads the packed projection directly from tensor memory.
+            // Only the second publication also writes shared memory for the exchange between blocks.
+            if wide {
+                self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
+                self.join_split_product_rows(block, barriers, None)?;
+            } else {
+                self.join_split_product_rows(block, barriers, Some(nvvm::SharedSpace::Cta))?;
+            }
+
             let zero = self.index(block, 0)?;
             let leader = append(block, arith::cmpi(self.thread, zero, IntegerComparisonPredicate::Equal, location)?)?;
             self.when(block, leader, |block| self.signal_leader(block, barriers, Completion::Transformed))?;

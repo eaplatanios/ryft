@@ -314,9 +314,9 @@ impl Protocol {
         graph.commit(generation, complete, 0b11);
     }
 
-    /// A publication ends at a join of all eight warps, after the shared memory fence. A peer copy completes on its
-    /// destination's barrier. With 256 projection rows the reduction warp waits for that copy. Otherwise the
-    /// sending thread waits for it.
+    /// A publication ends at a join of all eight warps. With 256 projection rows the first publication only writes
+    /// tensor memory. The second also stages the quadrants in shared memory. The peer copy completes on the destination's
+    /// barrier, where the reduction warp waits for it. With 128 projection rows the sending thread waits instead.
     fn rows(&self, graph: &mut Graph, products: &DualProducts, layout: Option<&Layout>, rank: usize) {
         let role = Role::Rows(rank);
         let packed = products.sources.scaled();
@@ -444,7 +444,8 @@ impl Protocol {
     }
 
     /// Each bulk group transfers one or two pairs of slabs. The source can be reused after its reads finish.
-    /// The final drain also waits for the global writes. Releasing the columns only requires the last tensor read.
+    /// With paired slabs the warps join after both the last tensor read and the preceding group's shared reads.
+    /// The final drain also waits for the global writes.
     fn reductions(&self, graph: &mut Graph, products: &DualProducts, rank: usize) {
         let column = products.reduction_column();
         let paired = products.sources.paired_reduction();
@@ -462,7 +463,6 @@ impl Protocol {
             }
 
             graph.wait(role, generation, rank, CopyWait::Current(Completion::Reduced));
-            let mut read = None;
             let mut staged = false;
             for &step in steps {
                 match step {
@@ -470,10 +470,13 @@ impl Protocol {
                         let columns = 2 * REDUCTION_SLAB[1];
                         let start = graph.step(role, generation);
                         graph.read(start, start, rank, Storage::tensor(column + first, columns));
-                        read = Some(start);
                     }
                     SplitProductStep::Release => {
-                        graph.arrive(read.unwrap(), 0, Completion::Released, 1);
+                        let release = graph.step(role, generation);
+                        if paired && let Some(end) = pending.take() {
+                            graph.order(end, release);
+                        }
+                        graph.arrive(release, 0, Completion::Released, 1);
                     }
                     SplitProductStep::Reduce(_) => {
                         // The same warps stage both pairs. Reserve all four slabs when they submit the group.
@@ -1090,6 +1093,7 @@ mod tests {
 
         if thread < 256 {
             for generation in 0..count {
+                let mut early = protocol.publishes_early();
                 for &step in protocol.row_steps() {
                     match step {
                         SplitProductStep::PackProjections if thread < 128 => {
@@ -1112,12 +1116,13 @@ mod tests {
                             }
                         }
                         SplitProductStep::PublishRows => {
-                            let space = if layout.is_some() { SharedSpace::Cta } else { SharedSpace::Cluster };
-                            sites.extend([
-                                Site::Fence(Tcgen05FenceKind::Before),
-                                Site::Publish(space),
-                                join(row_join, 256),
-                            ]);
+                            sites.push(Site::Fence(Tcgen05FenceKind::Before));
+                            if !wide || !early {
+                                let space = if layout.is_some() { SharedSpace::Cta } else { SharedSpace::Cluster };
+                                sites.push(Site::Publish(space));
+                            }
+                            sites.push(join(row_join, 256));
+                            early = false;
                         }
                         SplitProductStep::Exchange if thread == 128 => {
                             let layout = layout.as_ref().unwrap();
@@ -1162,7 +1167,11 @@ mod tests {
                 for &step in protocol.reduction_steps() {
                     match step {
                         SplitProductStep::Release => {
-                            sites.extend([Site::Fence(Tcgen05FenceKind::Before), join(reduction_join, 128)]);
+                            sites.push(Site::Fence(Tcgen05FenceKind::Before));
+                            if paired && issuer {
+                                sites.push(Site::WaitStores { reads_only: true });
+                            }
+                            sites.push(join(reduction_join, 128));
                             if issuer {
                                 sites.push(Site::Arrive { barrier: [0, Completion::Released.index()] });
                             }
@@ -1173,15 +1182,13 @@ mod tests {
                                 if staged {
                                     continue;
                                 }
+                            } else {
+                                if issuer {
+                                    sites.push(Site::WaitStores { reads_only: true });
+                                }
+                                sites.push(join(reduction_join, 128));
                             }
-                            if issuer {
-                                sites.push(Site::WaitStores { reads_only: true });
-                            }
-                            sites.extend([
-                                join(reduction_join, 128),
-                                Site::Publish(SharedSpace::Cta),
-                                join(reduction_join, 128),
-                            ]);
+                            sites.extend([Site::Publish(SharedSpace::Cta), join(reduction_join, 128)]);
                             if issuer {
                                 let reduce = other("llvm.nvvm.cp.async.bulk.tensor.reduce.tile.3d");
                                 sites.extend(std::iter::repeat_n(reduce, if paired { 4 } else { 2 }));

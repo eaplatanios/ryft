@@ -1628,7 +1628,8 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     /// Both slabs go to the same global rows, which start at row zero in the first block and row 64 in the second.
     /// The issuer commits one or two pairs of slabs together and waits for their shared reads before the warps
-    /// refill the slabs. Pairing both steps of a tensor read saves a wait and a join between them.
+    /// refill the slabs. When both pairs fit together, the join that releases the tensor columns also makes
+    /// all four slabs available for the next transfer.
     /// The caller waits for the global writes with
     /// [`wait_split_product_reductions`](Self::wait_split_product_reductions) after the loop.
     ///
@@ -1667,8 +1668,8 @@ impl<'c, 't> Lowering<'c, 't> {
         let offset = self.slab_offset(block)?;
         let row_base = self.tmem_lane(block, tensor)?;
 
-        // Each thread loads the columns of two consecutive slabs at a time. As soon as every warp has read the last two
-        // slabs the next product can reuse tensor memory, even while these reductions are still in flight.
+        // Each thread loads two consecutive slabs at a time. Once the warps release the tensor columns, the next
+        // product can reuse them while the reduction is still in flight.
         let half = destination.shape[1] / 2;
         let mut loaded = None;
         let mut staged = None;
@@ -1681,7 +1682,11 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
                 SplitProductStep::Release => {
                     self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
-                    self.join_split_product_reductions(block, barriers)?;
+                    if paired {
+                        self.wait_split_product_reductions(block, issuer, true, barriers)?;
+                    } else {
+                        self.join_split_product_reductions(block, barriers)?;
+                    }
                     self.when(block, issuer, |body| self.signal_leader(body, barriers, Completion::Released))?;
                 }
                 SplitProductStep::Reduce(column) => {
@@ -1693,7 +1698,9 @@ impl<'c, 't> Lowering<'c, 't> {
                     let slot = if staged.is_some() {
                         self.add_offset(block, shared, Reduction::SPLIT_PRODUCT_SHARED_BYTES)?
                     } else {
-                        self.wait_split_product_reductions(block, issuer, true, barriers)?;
+                        if !paired {
+                            self.wait_split_product_reductions(block, issuer, true, barriers)?;
+                        }
                         shared
                     };
                     self.stage_slab(block, slot, offset, words, offset_in_row..offset_in_row + columns)?;
