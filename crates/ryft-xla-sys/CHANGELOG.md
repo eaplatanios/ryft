@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `ryft-xla-sys-<XLA_COMMIT>-<XLA_BUILD>`, so a commit can be rebuilt without replacing published archives.
 - Added Protobuf fields for the GPU compilation target, memory bus width, tiling, collective operations and graph
   splitting. The compilation target can select CUDA feature extensions independently of the physical device.
+- Added bindings for `XLA_FFI_LogicalDeviceInfo_Get`, `mlirRegionGetParentOperation` and the MLIR PDL functions that
+  read and return blocks and regions.
 
 ### Changed
 
@@ -23,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   a memory mode for each buffer and can reuse the collective address table across launches.
 - Updated the TPU and Neuron PJRT plugins to `libtpu` version `0.0.55` and `libneuronxla` version
   `3.0.14080.0+c36166a1`, respectively.
+- Regenerated the bindings with `bindgen` 0.73.2. The opaque XLA FFI and LLVM types no longer implement `Copy`
+  or `Clone`.
 
 ### Fixed
 
