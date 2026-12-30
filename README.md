@@ -198,8 +198,8 @@ save its state, run `cargo add ryft --features checkpoints,optimizers`.
 - **`models`** exposes [`ryft::models`][ryft-models] for training and running language models. Enable `mosaic` as well
   to select the Mosaic GPU kernels for grouped `NVFP4` expert projections.
 - **`optimizers`** exposes gradient transformations and optimizers through [`ryft::optimizers`][ryft-optimizers].
-- **`sequences`** exposes [`ryft::sequences`][ryft-sequences] for encoding and decoding text with the tokenizer of a
-  language model and for rendering conversations in the format that a model expects.
+- **`sequences`** exposes [`ryft::sequences`][ryft-sequences] for tokenizing text and rendering conversations.
+  [Tokenizing Text and Conversations][sequences-guide] shows how to keep a prompt separate from its completion.
 - **`zarr`** enables `checkpoints` and adds Zarr support. **`zstd`** enables `zarr` and adds optional Zstandard
   compression for individual chunks.
 - **`object-store`** exposes `ryft::ObjectStoreFileSystem` for S3, GCS, Azure Blob Storage and other object stores.
@@ -328,6 +328,7 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [ryft-triton]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md
 [ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
 [ryft-xla-sys]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md
+[sequences-guide]: https://platanios.ai/ryft/training/sequences.html
 [stablehlo-matmul]: https://docs.rs/crate/ryft/latest/source/examples/mlir/stable_hlo_matmul.rs
 [tile-sizes]: https://docs.rs/crate/ryft/latest/source/examples/kernels/tile_sizes.rs
 [tokenizer-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-sequences/README.md#tokenizer-example

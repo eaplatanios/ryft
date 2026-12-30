@@ -348,9 +348,8 @@ impl<T: Tokenizer> MuseRenderer<T> {
             if ended {
                 return Err(RendererError::InvalidConversation {
                     message: format!(
-                        "the `{}` message at index {} follows sampled tokens that end the conversation \
+                        "the `{}` message at index {index} follows sampled tokens that end the conversation \
                          with `<|end_of_text|>`",
-                        index,
                         message.role(),
                     ),
                 });

@@ -68,6 +68,9 @@ tempfile = { version = "3.27.0" }
 [dependency-sets.xla-datasets]
 ryft = { default-features = false, features = ["datasets", "xla"] }
 
+[dependency-sets.reference-sequences]
+ryft = { default-features = false, features = ["sequences"] }
+
 [dependency-sets.reference-cuda]
 ryft = { default-features = false, features = ["cuda"] }
 
@@ -1538,6 +1541,19 @@ group = "xla-cpu"
 check = "run"
 expected-output = "training_loop/masked_loss_output.txt"
 shown-in = ["training/complete-training-loop.md"]
+
+[[cases]]
+id = "sequences-completion"
+owner = "guide"
+sources = [
+  "sequences/completion.rs:imports",
+  "sequences/completion.rs:main",
+]
+dependencies = "reference-sequences"
+group = "host"
+check = "run"
+expected-output = "sequences/completion_output.txt"
+shown-in = ["training/sequences.md"]
 
 [[cases]]
 id = "datasets-loading"
@@ -3054,6 +3070,78 @@ type-check = false
 library = true
 
 [[cases]]
+id = "sequences-tokenizer-example"
+owner = "ryft-sequences"
+markdown = { path = "crates/ryft-sequences/README.md", heading = "Tokenizer Example", index = 1 }
+dependencies = "reference-sequences"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "sequences-rendering-a-conversation"
+owner = "ryft-sequences"
+markdown = { path = "crates/ryft-sequences/README.md", heading = "Rendering a Conversation", index = 1 }
+dependencies = "reference-sequences"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "sequences-declaring-and-calling-tools"
+owner = "ryft-sequences"
+markdown = { path = "crates/ryft-sequences/README.md", heading = "Declaring and Calling Tools", index = 1 }
+dependencies = "reference-sequences"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "sequences-renderer-example"
+owner = "ryft-sequences"
+markdown = { path = "crates/ryft-sequences/README.md", heading = "Renderer Example", index = 1 }
+dependencies = "reference-sequences"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "sequences-streaming-tool-calls"
+owner = "ryft-sequences"
+markdown = { path = "crates/ryft-sequences/README.md", heading = "Streaming Tool Calls", index = 1 }
+dependencies = "reference-sequences"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "sequences-tracing-deltas-to-their-sources"
+owner = "ryft-sequences"
+markdown = { path = "crates/ryft-sequences/README.md", heading = "Tracing Deltas to Their Sources", index = 1 }
+dependencies = "reference-sequences"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "sequences-tracing-tokens-to-messages"
+owner = "ryft-sequences"
+markdown = { path = "crates/ryft-sequences/README.md", heading = "Tracing Tokens to Messages", index = 1 }
+dependencies = "reference-sequences"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "sequences-tree-example"
+owner = "ryft-sequences"
+markdown = { path = "crates/ryft-sequences/README.md", heading = "Tree Example", index = 1 }
+dependencies = "reference-sequences"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "sequences-graph-example"
+owner = "ryft-sequences"
+markdown = { path = "crates/ryft-sequences/README.md", heading = "Graph Example", index = 1 }
+dependencies = "reference-sequences"
+group = "host"
+check = "run"
+
+[[cases]]
 id = "triton-compiling-a-kernel"
 owner = "ryft-triton"
 markdown = { path = "crates/ryft-triton/README.md", heading = "Compiling a Kernel", index = 1 }
@@ -3339,6 +3427,9 @@ path = "crates/ryft-pjrt/README.md"
 path = "crates/ryft-rocm/README.md"
 
 [[readmes]]
+path = "crates/ryft-sequences/README.md"
+
+[[readmes]]
 path = "crates/ryft-triton/README.md"
 
 [[readmes]]
@@ -3369,6 +3460,10 @@ group = "host"
 
 [[doctests]]
 package = "ryft-datasets"
+group = "host"
+
+[[doctests]]
+package = "ryft-sequences"
 group = "host"
 
 [[doctests]]

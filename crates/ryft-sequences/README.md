@@ -19,7 +19,7 @@
     src="https://img.shields.io/crates/v/ryft-sequences.svg" alt="Crates.io"></a>
   <a href="https://docs.rs/ryft-sequences"><img
     src="https://docs.rs/ryft-sequences/badge.svg" alt="API Reference"></a>
-  <a href="https://platanios.ai/ryft/"><img
+  <a href="https://platanios.ai/ryft/training/sequences.html"><img
     src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
 </p>
 
@@ -45,7 +45,7 @@ The crate runs on the host and depends on no other Ryft crate. Add it on its own
 import its types from `ryft_sequences`, or enable the `sequences` feature of `ryft` and import the same types from
 `ryft::sequences`. The examples below use `ryft`. Its default features include XLA, which they do not need, so run
 `cargo add ryft --no-default-features --features sequences` in a Cargo project, put one of the examples in `src/main.rs`
-and run `cargo run`.
+and run `cargo run`. The [sequence processing guide][guide] walks through a complete example that runs on the host.
 
 ## Encoding and Decoding Text
 
@@ -253,7 +253,9 @@ fn main() -> Result<(), RendererError> {
     let result = ToolResult::new("Rain").with_name("weather").with_call_id(id);
     let messages = [
         Message::text(Role::User, "Do I need an umbrella in Paris?"),
-        Message::new(Role::Assistant).with_reasoning("The weather decides that.").with_tool_call(verbatim.with_id(id)),
+        Message::new(Role::Assistant)
+            .with_reasoning("The weather decides that.")
+            .with_tool_call(verbatim.with_id(id)),
         Message::new(Role::Tool).with_tool_result(result),
         Message::text(Role::Assistant, "Yes."),
     ];
@@ -341,8 +343,8 @@ prompt.
 
 ```rust
 use ryft::sequences::{
-    ContentPart, Conversation, HuggingFaceTokenizer, Message, MistralRenderer, MistralTemplate, Renderer, ResponseDelta,
-    ResponsePartKind, ResponseTokens, Role, SpecialTokenDecoding, StreamingProcessor, Tokenizer,
+    ContentPart, Conversation, HuggingFaceTokenizer, Message, MistralRenderer, MistralTemplate, Renderer,
+    ResponseDelta, ResponsePartKind, ResponseTokens, Role, SpecialTokenDecoding, StreamingProcessor, Tokenizer,
 };
 
 const DEFINITION: &str = r#"{
@@ -789,9 +791,12 @@ for example.
 
 ### Training and Scoring
 
-`RenderedConversation::supervision` marks the tokens that a model learns to predict. The decoders in
-[`ryft-models`][ryft-models] pack rendered conversations into batches and weight the loss with that mask, as its
-[scoring example][scoring-example] shows.
+`RenderedConversation::supervision` marks the tokens that a model learns to predict. When training a next-token
+predictor, shift the mask along with the targets. In the example above, the predictions at positions 17 and 18
+contribute to the loss because the tokens at positions 18 and 19 are supervised.
+
+The decoders in [`ryft-models`][ryft-models] pack rendered conversations into batches and weight the loss with that
+mask, as its [scoring example][scoring-example] shows.
 
 ### Migrating Existing Conversations
 
@@ -914,6 +919,7 @@ function finds the node that each token comes from, cuts the tokens where that n
 If the paths share a long context, insert it once and add the rest of each path below it.
 The [`trees` documentation][trees-module] has an example.
 
+[guide]: https://platanios.ai/ryft/training/sequences.html
 [split-token-encoder]: https://docs.rs/ryft-sequences/latest/ryft_sequences/tokenizers/struct.SplitTokenEncoder.html
 [message-parts]: https://docs.rs/ryft-sequences/latest/ryft_sequences/renderers/index.html#message-parts
 [sampled-tokens]: https://docs.rs/ryft-sequences/latest/ryft_sequences/renderers/index.html#sampled-tokens

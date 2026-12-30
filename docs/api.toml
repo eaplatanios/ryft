@@ -52,9 +52,9 @@ denied-lints = [
 # The facade re-exports whole crates, which rustdoc lists on its index page instead of giving them pages of their own.
 # `cutile` enables `cuda`, so the index must link to `ryft_cuda`.
 #
-# The `models` and `sequences` features are left out, because their crates are not ready for release. Both also depend
-# on `tokenizers`, whose dependencies add blanket implementations to every page of the facade. These take about 70 MB,
-# which exceeds the budget, and contain links that lead nowhere.
+# The facade leaves out `models` and `sequences`. Both depend on `tokenizers`, whose dependencies add about 70 MB of
+# blanket implementations to the facade pages, exceeding the site budget. Some of their links lead nowhere. The
+# reference documents `ryft-sequences` directly.
 [[packages]]
 name = "ryft"
 features = [
@@ -123,8 +123,7 @@ reason = """
   Its pages are the largest part of the complete reference, and with them the site would exceed the size that GitHub \
   Pages serves."""
 
-# `ryft-models` and `ryft-sequences` are not ready for release. The guide does not cover them, so the Pages artifact
-# leaves out their pages as well. Give them pages again when they are released.
+# Give `ryft-models` pages again when it is released.
 [[packages]]
 name = "ryft-models"
 features = ["mosaic"]
@@ -165,8 +164,8 @@ gated-pages = ["ryft_rocm/xla/index.html"]
 [[packages]]
 name = "ryft-sequences"
 features = ["parallel"]
-pages = false
-reason = "It is not ready for release, and the guide does not cover it yet."
+pages = true
+gated-pages = ["ryft_sequences/tokenizers/batching/struct.ParallelBatchTokenEncoder.html"]
 
 [[packages]]
 name = "ryft-triton"

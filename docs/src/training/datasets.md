@@ -191,6 +191,8 @@ visible immediately, even if a later write fails.
 
 ## Further Examples
 
+- [Tokenizing Text and Conversations](sequences.md) shows how to turn text into token identifiers and keep the
+  supervision mask aligned with the tokens when you pack examples into rows.
 - [A Complete Training Loop](complete-training-loop.md) places the batches of a loader on a device and trains a compiled
   model with them.
 - The [`ryft-datasets` README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-datasets/README.md) shows how
