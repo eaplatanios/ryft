@@ -1,6 +1,6 @@
 # Crates
 
-The Ryft workspace contains 15 libraries and two unpublished crates that run from a checkout of the
+The Ryft workspace contains 16 libraries and two unpublished crates that run from a checkout of the
 [repository](https://github.com/eaplatanios/ryft). This page lists each crate with its purpose, Cargo features, README,
 the chapters that use it and its [API reference](api-reference.md). The details come from the manifests and READMEs at
 the commit that this guide documents.
@@ -21,6 +21,7 @@ entries.
 | `optimizers` | `ryft-optimizers` | `ryft::optimizers` |
 | `checkpoints` | `ryft-checkpoints` with Safetensors support | `ryft::checkpoints` |
 | `datasets` | `ryft-datasets` with support for Parquet, Arrow and compressed files | `ryft::datasets` |
+| `sequences` | `ryft-sequences` for tokenizing text and rendering conversations | `ryft::sequences` |
 | `zarr` and `zstd` | `checkpoints` with Zarr support and Zstandard compression | `ryft::checkpoints` |
 | `object-store` | The object store file system of `ryft-core`, which `checkpoints` and `datasets` can also use | `ryft::ObjectStoreFileSystem` |
 | `hugging-face` | The file system of `ryft-core` for repositories on the Hugging Face Hub, which `checkpoints` and `datasets` can also use | `ryft::HuggingFaceFileSystem` |
@@ -59,6 +60,7 @@ commit.
 
 | Crate | Version | Purpose | Features | Guide | API |
 |---|---|---|---|---|---|
+| [`ryft-sequences`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-sequences/README.md) | `0.0.1` | Sequence processors like tokenizers and renderers | `parallel`, `benchmark-allocations` | [Tokenizing Text and Conversations](../training/sequences.md) | [`ryft_sequences`](../api/ryft_sequences/index.html) |
 | [`ryft-optimizers`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md) | `0.0.1` | Composable gradient-based optimizers | | [Optimizers](../training/optimizers.md), [Training a Network on XOR](../training/xor.md) | [`ryft_optimizers`](../api/ryft_optimizers/index.html) |
 | [`ryft-checkpoints`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md) | `0.0.1` | Saving and restoring model parameters and training state | `safetensors` (default), `hugging-face`, `object-store`, `zarr`, `zstd`, `xla` and the accelerator features | [Checkpointing](../training/checkpointing.md), [A Complete Training Loop](../training/complete-training-loop.md) | [`ryft_checkpoints`](../api/ryft_checkpoints/index.html) |
 | [`ryft-datasets`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-datasets/README.md) | `0.0.1` | Datasets for training models | `checkpoints`, `compression`, `hugging-face`, `object-store`, `parquet`, `xla` and the accelerator features | [Datasets](../training/datasets.md), [A Complete Training Loop](../training/complete-training-loop.md) | [`ryft_datasets`](../api/ryft_datasets/index.html) |
@@ -118,6 +120,7 @@ enabled by the feature in parentheses. The dependencies point from the integrati
 | `ryft-core` | `ryft-macros` | None |
 | `ryft-kernels` | `ryft-core`, `ryft-macros` | None |
 | `ryft-optimizers` | `ryft-core`, `ryft-macros` | None |
+| `ryft-sequences` | None | None |
 | `ryft-checkpoints` | `ryft-core`, `ryft-macros` | `ryft-pjrt`, `ryft-xla` (`xla`) |
 | `ryft-datasets` | `ryft-core` | `ryft-checkpoints` (`checkpoints`), `ryft-pjrt`, `ryft-xla` (`xla`) |
 | `ryft-xla-sys` | None | None |

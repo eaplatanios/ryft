@@ -25,6 +25,9 @@
 //! Lines, Parquet and Arrow files. With `hugging-face`, it also opens datasets on the Hugging Face Hub by their names.
 //! With `xla`, it places batches on devices, and with `checkpoints`, it saves the position of a loader.
 //!
+//! The `sequences` feature exposes `ryft::sequences`, which encodes and decodes text with the tokenizer of a language
+//! model and renders conversations in the format that a chat model expects. It needs no native library.
+//!
 //! The `cuda` and `rocm` features expose the GPU launchers through `ryft::cuda` and `ryft::rocm`. Disable default
 //! features to use either launcher without XLA. The `xla` feature exposes `ryft::xla`, `ryft::mlir` and `ryft::pjrt`
 //! and adds the XLA adapters for the enabled launchers.
@@ -54,6 +57,9 @@ pub use ryft_checkpoints::{self as checkpoints, Checkpointable};
 
 #[cfg(feature = "datasets")]
 pub use ryft_datasets as datasets;
+
+#[cfg(feature = "sequences")]
+pub use ryft_sequences as sequences;
 
 #[cfg(feature = "optimizers")]
 pub use ryft_optimizers as optimizers;

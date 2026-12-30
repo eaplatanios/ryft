@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Hugging Face Hub. Enable `checkpoints` as well to load Safetensors files from a model repository.
 - Added the `datasets` feature, which exposes the new `ryft-datasets` crate through `ryft::datasets`. The `checkpoints`,
   `hugging-face`, `object-store`, and `xla` features extend it if they are enabled as well.
+- Added the `sequences` feature, which exposes the new `ryft-sequences` crate through `ryft::sequences`. The crate
+  contains tokenizers and conversation renderers for language models.
 - Added the `transformer-engine` feature, which enables the Transformer Engine quantizer of `ryft-cuda` for `NVFP4`
   training.
 - Added the `models_mixed_precision` example, which uses a custom reverse rule to quantize only the inputs of

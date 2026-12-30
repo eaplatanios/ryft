@@ -112,6 +112,8 @@ Start with [Installation](getting-started/installation.md) to set up a project f
   [Datasets](training/datasets.md) turns examples into batches. [Checkpointing](training/checkpointing.md) and
   [A Complete Training Loop](training/complete-training-loop.md) show how to save the state and verify the first
   update after a restart.
+- **Prepare text for training.** [Tokenizing Text and Conversations](training/sequences.md) shows how to turn a prompt
+  and its completion into tokens and mark which predictions count toward the loss.
 - **Understand how Ryft transforms a function.** Follow `energy` into [Backends and
   Contexts](concepts/backends-and-contexts.md). In [Transforms and Programs](concepts/transforms-and-programs.md), find
   the multiplication and sum in the trace and see which instructions differentiation adds. [Arrays and Array IR

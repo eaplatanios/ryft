@@ -151,6 +151,12 @@ pages = true
 gated-pages = ["ryft_rocm/xla/index.html"]
 
 [[packages]]
+name = "ryft-sequences"
+features = ["parallel"]
+pages = true
+gated-pages = ["ryft_sequences/tokenizers/batching/struct.ParallelBatchTokenEncoder.html"]
+
+[[packages]]
 name = "ryft-triton"
 features = ["xla", "cuda-13"]
 pages = true
