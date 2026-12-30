@@ -150,8 +150,9 @@
 //!
 //! With 256 projection rows, each block holds 128 complete rows of each projection and sum, but still only 64 rows of
 //! `D`. The sums occupy columns 0 to 255, `U` occupies 256 to 383 and `V` occupies 384 to 511. The row warps pack `Z`
-//! and `W` into the middle 64 columns of `U` and `V`, respectively, as `BF16`. The same matrix warp issues the
-//! update that reads `W` before writing `D` to the upper half of `V`. Both blocks must read `D` before the next `V`.
+//! and `W` into the middle 64 columns of `U` and `V`, respectively, as `BF16`. The matrix warp issues the update that
+//! reads the packed input before reusing the upper half of its projection for `D`. Both blocks must read `D` before
+//! the next issue of that projection. The default order reuses `V`. Issuing `V` before the release instead reuses `U`.
 
 use std::cell::OnceCell;
 use std::rc::Rc;
@@ -740,21 +741,18 @@ impl DualProducts {
             (early, placement)
         };
 
-        // The reduction overwrites the last 32 packed columns of the second update input. Its matrix warp
-        // must issue the read of those columns before the reduction writes them.
+        // The wide layout fixes the copy and row protocols. The matrix order determines which projection
+        // shares columns with the reduction.
         if height == 256 {
             if !early {
                 return Err((id, "256 projection rows require early row publication"));
             }
             if placement != SplitProductPlacement::default()
                 || choices.is_some_and(|choices| {
-                    choices.order().is_some()
-                        || choices.matrix_order().is_some()
-                        || !choices.slots().is_empty()
-                        || !choices.copy_orders().is_empty()
+                    choices.order().is_some() || !choices.slots().is_empty() || !choices.copy_orders().is_empty()
                 })
             {
-                return Err((id, "256 projection rows require the default split-product order and placement"));
+                return Err((id, "256 projection rows require the default split-product role order and placement"));
             }
         }
 
@@ -847,10 +845,13 @@ impl DualProducts {
         }
     }
 
-    /// Returns the first logical column of the reduction, which can reuse the upper half of the second projection.
+    /// Returns the first logical column of the reduction, which shares the upper half of one projection with wide rows.
     fn reduction_column(&self) -> usize {
         match &self.sources {
-            Sources::SplitProducts(inputs) if inputs.wide() => REDUCTION_COLUMN + 64,
+            Sources::SplitProducts(inputs) if inputs.wide() => {
+                let index = self.protocol.as_ref().unwrap().reduction_projection();
+                self.projection_columns()[index] + 64
+            }
             _ => REDUCTION_COLUMN,
         }
     }
@@ -1528,7 +1529,7 @@ mod tests {
         let placement =
             SplitProductPlacement::new(|pins| pins.tensor(TensorView::Projection(1), TensorColumn::new(320)?)).unwrap();
         let default = SplitProductPlacement::default();
-        let order = "256 projection rows require the default split-product order and placement";
+        let order = "256 projection rows require the default split-product role order and placement";
         let early = "256 projection rows require early row publication";
         for (publication, placement, reason) in
             [(RowPublication::Early, placement, order), (RowPublication::Together, default, early)]

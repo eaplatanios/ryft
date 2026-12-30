@@ -16,9 +16,11 @@
 //!   matrix warp    Q += Z S ── next U ────── P += W R ── next V ── D = Wᵀ F ── next Q
 //! ```
 //!
-//! With 256 projection rows, `D` reuses the upper half of `V` after the matrix warp reads `W` for `P`.
+//! With 256 projection rows, `D` normally reuses the upper half of `V` after the matrix warp reads `W` for `P`.
 //! The matrix warp can still start the next `U` after `Q`. It issues the next `V` only after both blocks have read `D`.
-//! The completion of `V` then covers the preceding reduction, so the row warps need no separate wait for it.
+//! An explicit [matrix order](MatrixOrder) can instead issue `V` before waiting for the release and then issue `U`.
+//! In that case `D` reuses the upper half of `U`. In both orders the row warps acquire both projections before
+//! writing the exchange tile, so they need no separate wait for the preceding reduction.
 //!
 //! If computing `Z` needs both projections, wait for both before either update. If all five products are encoded,
 //! the two updates share their scale transfer and commit with the reduction. The copy warp stays idle.
@@ -558,7 +560,7 @@ impl SplitProductOrder {
     /// the publication selected by `schedule`. Attach it to the same schedule with
     /// [`Schedule::with_split_product_order`].
     ///
-    /// Projections with 256 rows require the default order and placement.
+    /// Projections with 256 rows require the default role order and placement. Use [`MatrixOrder`] for product order.
     ///
     /// # Errors
     ///
@@ -579,7 +581,11 @@ impl SplitProductOrder {
             return Err(step.invalid("a split-product order requires all five products of the selected loop"));
         }
 
-        let (channels, panels) = dimensions(step, projections, &reduction)?;
+        let (channels, panels, wide) = dimensions(step, projections, &reduction)?;
+        if wide {
+            return Err(step.invalid("256 projection rows require the default split-product role order and placement"));
+        }
+
         let input = reduction.lhs();
         let rows = if input.scale().is_some() { None } else { Some(input.r#type().as_array_type()?.data_type()) };
         let steps = timeline(channels, panels, rows, publication == RowPublication::Early, false);
@@ -602,12 +608,12 @@ impl SplitProductOrder {
     }
 }
 
-/// Determines the split-product output width and projection panel counts for both public order builders.
+/// Determines the split-product output width, projection panel counts and row layout for both public order builders.
 pub(super) fn dimensions(
     step: &WorkLoop<'_>,
     projections: [&WorkProduct<'_>; 2],
     reduction: &WorkProduct<'_>,
-) -> Result<(usize, [usize; 2]), Error> {
+) -> Result<(usize, [usize; 2], bool), Error> {
     let output = reduction.output();
     let shape = output.r#type().as_array_type()?.static_dimensions();
     let Some([128, channels @ (128 | 256 | 512)]) = shape.as_deref() else {
@@ -616,11 +622,10 @@ pub(super) fn dimensions(
 
     // Each block supplies 64 rows of a dense panel, up to 32 KiB. Encoded products transfer their scales
     // as a group and have no dense panels.
+    let mut wide = false;
     let mut panels = [0; 2];
     for (i, product) in projections.iter().enumerate() {
-        if let Some([256, _]) = product.output().r#type().as_array_type()?.static_dimensions().as_deref() {
-            return Err(step.invalid("256 projection rows require the default split-product order and placement"));
-        }
+        wide |= matches!(product.output().r#type().as_array_type()?.static_dimensions().as_deref(), Some([256, _]));
         let input = product.lhs();
         if input.scale().is_none() {
             let data_type = input.r#type().as_array_type()?.data_type();
@@ -631,7 +636,7 @@ pub(super) fn dimensions(
         return Err(step.invalid("a single encoded projection must come first"));
     }
 
-    Ok((*channels, panels))
+    Ok((*channels, panels, wide))
 }
 
 /// One action of the elected matrix issuer. An advanced projection has a separate first issue and repeats only while
@@ -1014,6 +1019,18 @@ impl<Matrix> SplitProductProtocol<Matrix> {
     /// Returns one iteration of the matrix warp, including any advance into the next iteration.
     pub(crate) fn issues(&self) -> &[Issue] {
         &self.issues
+    }
+
+    /// Returns the projection that shares tensor columns with `D` for 256 rows. If the matrix warp issues `V`
+    /// before both blocks release the preceding `D`, only `U` can share those columns. The dependency proof then
+    /// checks that the wait precedes `U`.
+    pub(crate) fn reduction_projection(&self) -> usize {
+        let second_before_release = self
+            .issues
+            .iter()
+            .take_while(|issue| !matches!(issue, Issue::Wait(CopyWait::Previous(Completion::Released))))
+            .any(|issue| matches!(issue, Issue::Project { index: 1, .. }));
+        if second_before_release { 0 } else { 1 }
     }
 
     /// Returns the signal that publishes the packed projection inputs, if any.
@@ -1431,7 +1448,7 @@ pub(crate) fn issues(
         let first = early && !mixed && (channels == 256 || channels == 128 && !waits_for_second);
         let advance = [first, first && channels == 128 && !wide];
 
-        // With 256 rows, the second projection reuses the preceding reduction's tensor columns.
+        // With 256 rows, the default order lets the second projection reuse the preceding reduction's tensor columns.
         // Waiting here lets the copy warp refill its input while the reduction is in flight.
         if wide {
             issues.push(Issue::Wait(CopyWait::Previous(Completion::Released)));

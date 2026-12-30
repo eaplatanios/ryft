@@ -984,11 +984,15 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelSchedule};
+    use ryft_kernels::{
+        KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelSchedule, KernelSetting,
+    };
     use ryft_mlir::{Context, Operation};
 
     use crate::kernels::gpu::Compiler;
-    use crate::kernels::gpu::lowering::dual::tests::{cluster_options, project_definition, target};
+    use crate::kernels::gpu::lowering::dual::tests::{
+        cluster_options, project_definition, project_rows_definition, target,
+    };
     use crate::kernels::gpu::lowering::tests::{integer_constant, producer};
     use crate::kernels::gpu::scheduling::explicit::{RowPublication, Schedule};
     use crate::kernels::gpu::scheduling::placement::SplitProductPlacement;
@@ -1329,6 +1333,61 @@ mod tests {
             assert_eq!(location.instruction(), product.instruction());
             assert_eq!(requested, format!("cannot apply `Products(SplitProducts)` ({reason})"));
         }
+    }
+
+    #[test]
+    fn test_dual_products_apply_split_product_schedule_wide_matrices() {
+        let definition = project_rows_definition::<256, 128>();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        let projections = [&body.product(0).unwrap(), &body.product(1).unwrap()];
+        let updates = [&body.update(0).unwrap().product(), &body.update(1).unwrap().product()];
+        let reduction = body.only_reduction().unwrap().product().unwrap();
+        let default = MatrixOrder::from_products(&plan, &step, projections, updates).unwrap();
+        let order = |late: bool| {
+            MatrixOrder::new(&step, |issuer| {
+                issuer.product(projections[1], 0)?;
+                if !late {
+                    issuer.wait_previous(Completion::Released)?;
+                }
+                issuer.product(projections[0], 0)?;
+                if late {
+                    issuer.wait_previous(Completion::Released)?;
+                }
+                issuer.wait(Completion::Staged(0))?;
+                issuer.wait(Completion::Transformed)?;
+                issuer.product(updates[1], 0)?;
+                issuer.wait(Completion::Staged(1))?;
+                issuer.wait(Completion::Partial(1))?;
+                issuer.product(updates[0], 0)?;
+                issuer.wait(Completion::Ready)?;
+                issuer.product(&reduction, 0)?;
+                issuer.commit(Completion::Reduced)
+            })
+            .unwrap()
+        };
+        let options = |order| {
+            cluster_options(SPLIT_PRODUCT_THREADS).with_loop_schedule(plan.clone().with_matrix_order(order).unwrap())
+        };
+        let schedule = KernelSchedule::new();
+
+        // Only the projection issued after the wait can overwrite the previous reduction.
+        for (order, column) in [(default, 448), (order(false), 320)] {
+            let report = Compiler.report(&kernel, &target(), &options(order), &schedule);
+            report.require_applied("split_product_protocol").unwrap();
+            let KernelSetting::Applied(layout) = &report.settings()["product_placement"] else { panic!() };
+            assert!(layout.contains(&format!("reduction at {column},")));
+        }
+
+        let error = Compiler.admit(&kernel, &target(), &options(order(true)), &schedule).unwrap_err();
+        let KernelCompilationError::Compiler(Error::Instruction { location, source }) = error else { panic!() };
+        assert_eq!(location.instruction(), step.instruction());
+        let expected = "split-product loop has unordered `Matrix` and `Matrix` accesses to block 0 tensor columns \
+             `256..384` at generations 1 and 0";
+        assert!(matches!(*source, Error::Invalid { message } if message == expected));
     }
 
     #[test]

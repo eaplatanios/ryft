@@ -71,7 +71,10 @@ impl MatrixOrder {
     /// with [`Schedule::with_split_product_order`] before calling this function. Attach the result to the same
     /// schedule with [`Schedule::with_matrix_order`].
     ///
-    /// Projections with 256 rows require the default order and placement.
+    /// With 256 rows the library advances the first projection and waits for both blocks to release the preceding
+    /// reduction before issuing the second. To start the second projection independently, use [`Self::new`] to
+    /// issue it first, wait for the previous [`Completion::Released`] and then issue the first projection in
+    /// the current iteration. The reduction then shares tensor memory with the first projection.
     ///
     /// # Errors
     ///
@@ -87,9 +90,9 @@ impl MatrixOrder {
         let choices = schedule.split_product_settings(step)?;
         let early = choices.publication() == RowPublication::Early;
         let reduction = step.body().only_reduction()?.product()?;
-        let (channels, panels) = split_products::dimensions(step, projections, &reduction)?;
+        let (channels, panels, wide) = split_products::dimensions(step, projections, &reduction)?;
         Self::new(step, |issuer| {
-            for issue in split_products::issues(channels, panels, early, false, choices.order()) {
+            for issue in split_products::issues(channels, panels, early, wide, choices.order()) {
                 match issue {
                     Issue::Wait(CopyWait::Current(signal)) => issuer.wait(signal)?,
                     Issue::Wait(CopyWait::Previous(signal)) => issuer.wait_previous(signal)?,

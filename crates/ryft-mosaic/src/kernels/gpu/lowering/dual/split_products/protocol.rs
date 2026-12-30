@@ -941,7 +941,7 @@ impl Graph {
                 let ordered = precedes(first.end, second.start);
 
                 // The row warps read each projection before packing its middle columns. Only the reduction warps
-                // read the product that replaces the upper half of the second projection.
+                // read the product that replaces the upper half of one projection.
                 let reads_product = match self.nodes[first.start].role {
                     Role::Rows(_) => {
                         self.nodes[second.start].role == Role::Matrix && second.storage.range.start != reduction
