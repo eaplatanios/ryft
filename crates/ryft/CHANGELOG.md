@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added the `s3` feature, which enables `object-store` and lets `ryft::FileSystemPath::parse` open `s3://` URLs.
+
 ## [0.0.5] - 2026-12-30
 
 ### Added

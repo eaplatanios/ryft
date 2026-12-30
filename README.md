@@ -203,7 +203,8 @@ save its state, run `cargo add ryft --features checkpoints,optimizers`.
 - **`zarr`** enables `checkpoints` and adds Zarr support. **`zstd`** enables `zarr` and adds optional Zstandard
   compression for individual chunks.
 - **`object-store`** exposes `ryft::ObjectStoreFileSystem` for S3, GCS, Azure Blob Storage and other object stores.
-  Enable `checkpoints` as well to save checkpoints there.
+  Enable `checkpoints` as well to save checkpoints there. **`s3`** enables `object-store` and lets
+  `ryft::FileSystemPath::parse` open URLs such as `s3://bucket/path`.
 - **`hugging-face`** exposes `ryft::HuggingFaceFileSystem` for models and datasets on the Hugging Face Hub. Enable
   `checkpoints` as well to load and export the weights of a model, or `datasets` to open a dataset by its name and to
   upload one.

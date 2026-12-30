@@ -165,8 +165,9 @@ The program reports 7,473 problems and prints the first one. The checks behind t
 not run it, because it depends on a remote service.
 
 The result is a dataset with random access like the vector above, so you can pass it to a planner and a loader. Its
-`key` names the repository and the commit. Pass it to `with_key` of the loader, and a run cannot continue with other
-data by accident. Private datasets need an access token, which `with_token_from_environment` reads from `HF_TOKEN`.
+`key` names the repository and identifies the contents of its files. Pass it to `with_key` of the loader, and a run
+cannot continue with other data by accident. Private datasets need an access token, which `with_token_from_environment`
+reads from `HF_TOKEN`.
 
 ## Other Sources
 

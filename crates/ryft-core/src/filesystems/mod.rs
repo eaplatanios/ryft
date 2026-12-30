@@ -8,7 +8,8 @@
 //! the `object-store` feature and wrap a store from the [`object_store`](https://docs.rs/object_store) crate in an
 //! `ObjectStoreFileSystem`. The `hugging-face` feature adds `HuggingFaceFileSystem`, which reads and writes the
 //! files of a model or dataset repository on the [Hugging Face Hub](https://huggingface.co). Pass either file
-//! system in an [`Arc`] to [`FileSystemPath::new`].
+//! system in an [`Arc`] to [`FileSystemPath::new`]. If the location comes from a user or a configuration file,
+//! [`FileSystemPath::parse`] opens the file system that its URL names, such as `s3://bucket/runs`.
 //!
 //! ```rust
 //! # use ryft_core::{FileSystemError, FileSystemPath};
@@ -549,7 +550,7 @@ impl<W: FileWriter + Seek> SeekableFileWriter for W {}
 ///
 /// Clones share the same file system. Equality requires both equal paths and the same file system instance, even if two
 /// instances point at the same storage. Conversions from [`Path`], [`PathBuf`] and string slices all use the shared
-/// local instance.
+/// local instance, even if a string is a URL. Use [`Self::parse`] for URLs.
 #[derive(Clone)]
 pub struct FileSystemPath {
     /// File system that the path belongs to.
@@ -573,6 +574,61 @@ impl FileSystemPath {
     #[inline]
     pub fn local<P: Into<PathBuf>>(path: P) -> Self {
         Self::new(LOCAL_FILE_SYSTEM.clone(), path)
+    }
+
+    /// Opens the file system that `location` names and pairs it with the path in `location`. This only checks the form
+    /// of the location and does not send any requests. The supported forms are:
+    ///
+    ///   - **Local Path:** Any text without `://`, such as `data/statistics`.
+    ///   - **Hugging Face Hub:** `hf://owner/name@revision/path` for a model and
+    ///     `hf://datasets/owner/name@revision/path` for a dataset, with the `hugging-face` feature. The revision is
+    ///     optional and defaults to `main`. Write each `/` in its name as `%2F`. If the environment variable `HF_TOKEN`
+    ///     is not empty, its value is the access token.
+    ///   - **Amazon S3:** `s3://bucket/path`, with the `s3` feature. The environment variables of AWS determine the
+    ///     settings. For example, `AWS_REGION` is the region, which defaults to `us-east-1`. Without credentials in
+    ///     variables such as `AWS_ACCESS_KEY_ID`, the requests use the role of the machine. Profiles in the
+    ///     configuration files of AWS have no effect.
+    ///
+    /// Each call for a URL creates another file system, and paths on different ones are not equal. Use [`Self::join`]
+    /// for paths that belong together. For other stores and settings, create the file system and call [`Self::new`].
+    ///
+    /// ```rust
+    /// # use ryft_core::{FileSystemError, FileSystemPath};
+    /// # fn main() -> Result<(), FileSystemError> {
+    /// assert_eq!(FileSystemPath::parse("data/statistics")?, FileSystemPath::local("data/statistics"));
+    /// assert!(FileSystemPath::parse("ftp://host/statistics").is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileSystemError::InvalidArgument`] if `location` is a URL of another form, if it needs a feature that
+    /// is not enabled, or if an environment variable has an invalid value. Returns [`FileSystemError::Io`] if the
+    /// client for the requests cannot be created.
+    pub fn parse(location: &str) -> Result<Self, FileSystemError> {
+        #[cfg(feature = "hugging-face")]
+        if location.starts_with("hf://") {
+            let (filesystem, path) = HuggingFaceFileSystem::parse(location)?;
+            return Ok(Self::new(Arc::new(filesystem), path));
+        }
+
+        #[cfg(feature = "s3")]
+        if location.starts_with("s3://") {
+            let (filesystem, path) = ObjectStoreFileSystem::parse(location)?;
+            return Ok(Self::new(Arc::new(filesystem), path));
+        }
+
+        if location.contains("://") {
+            return Err(FileSystemError::InvalidArgument {
+                message: format!(
+                    "`{location}` is not a supported URL. Use `hf://` with the feature `hugging-face` or `s3://` with \
+                     the feature `s3`",
+                ),
+            });
+        }
+
+        Ok(Self::local(location))
     }
 
     /// Attaches this path, and all paths later derived from it, to the operation that owns `context`. Its memory
@@ -1736,6 +1792,20 @@ pub(crate) mod tests {
         assert_eq!(FileSystemPath::from(buffer.as_path()), path);
         assert_eq!(FileSystemPath::from(&buffer), path);
         assert_eq!(FileSystemPath::from(buffer), path);
+    }
+
+    #[test]
+    fn test_file_system_path_parse() {
+        assert_eq!(FileSystemPath::parse("root/1"), Ok(FileSystemPath::local("root/1")));
+        assert_eq!(FileSystemPath::parse("C:/root"), Ok(FileSystemPath::local("C:/root")));
+        assert_eq!(
+            FileSystemPath::parse("ftp://host/root"),
+            Err(FileSystemError::InvalidArgument {
+                message: "`ftp://host/root` is not a supported URL. Use `hf://` with the feature `hugging-face` or \
+                          `s3://` with the feature `s3`"
+                    .to_string(),
+            }),
+        );
     }
 
     #[test]

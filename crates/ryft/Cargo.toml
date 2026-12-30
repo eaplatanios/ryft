@@ -80,6 +80,7 @@ xla = [
 checkpoints = ["dep:ryft-checkpoints", "ryft-datasets?/checkpoints"]
 hugging-face = ["ryft-core/hugging-face", "ryft-checkpoints?/hugging-face", "ryft-datasets?/hugging-face"]
 object-store = ["ryft-core/object-store", "ryft-checkpoints?/object-store", "ryft-datasets?/object-store"]
+s3 = ["object-store", "ryft-core/s3"]
 zarr = ["checkpoints", "ryft-checkpoints/zarr"]
 zstd = ["zarr", "ryft-checkpoints/zstd"]
 datasets = ["dep:ryft-datasets"]

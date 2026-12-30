@@ -1,6 +1,7 @@
 //! Use [`ObjectStoreFileSystem`] to read and write files through an [`ObjectStore`]. Enable the `object-store` feature
 //! and the feature for your provider on [`object_store`] (e.g., `aws` for Amazon S3, `gcp` for Google Cloud Storage or
-//! `azure` for Azure Blob Storage).
+//! `azure` for Azure Blob Storage). With the `s3` feature of Ryft,
+//! [`FileSystemPath::parse`](crate::FileSystemPath::parse) opens URLs such as `s3://bucket/runs`.
 //!
 //! # Paths and Publication
 //!
@@ -75,6 +76,9 @@ use object_store::{
     PutPayloadMut, UpdateVersion,
 };
 
+#[cfg(feature = "s3")]
+use object_store::aws::AmazonS3Builder;
+
 use crate::filesystems::memory::{MemoryBudget, MemoryReservation};
 use crate::filesystems::runtimes::BlockingRuntime;
 use crate::filesystems::transfers::TransferContext;
@@ -124,6 +128,26 @@ impl ObjectStoreFileSystem {
             maximum_extra_read_bytes: 0,
             runtime,
         })
+    }
+
+    /// Opens the bucket in a `location` that starts with `s3://`. Also returns the path within the bucket. All file
+    /// systems for the same bucket have the same [storage identifier](Self::with_storage_id).
+    #[cfg(feature = "s3")]
+    pub(super) fn parse(location: &str) -> Result<(Self, PathBuf), FileSystemError> {
+        let invalid_location = |message: &str| FileSystemError::InvalidArgument {
+            message: format!("cannot open `{location}` on Amazon S3: {message}"),
+        };
+
+        let path = location.strip_prefix("s3://").unwrap_or(location);
+        let (bucket, path) = path.split_once('/').unwrap_or((path, ""));
+        if bucket.is_empty() {
+            return Err(invalid_location("the name of the bucket is missing"));
+        }
+
+        let store = AmazonS3Builder::from_env().with_bucket_name(bucket).build();
+        let store = store.map_err(|error| invalid_location(&error.to_string()))?;
+        let filesystem = Self::new(Arc::new(store))?.with_storage_id(format!("s3://{bucket}"));
+        Ok((filesystem, PathBuf::from(path)))
     }
 
     /// Lets Ryft recognize nested destinations across independently opened clients of the same store. Use a
@@ -798,6 +822,26 @@ pub(crate) mod tests {
                  maximum_extra_read_bytes: 0 }}",
                 ObjectPath::ROOT,
             ),
+        );
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn test_object_store_file_system_parse() {
+        let path = FileSystemPath::parse("s3://bucket/runs/1").unwrap();
+        assert_eq!(path.path(), Path::new("runs/1"));
+        assert_eq!(FileSystemPath::parse("s3://bucket").unwrap().path(), Path::new(""));
+
+        // Separate file systems recognize the same bucket.
+        let is_ancestor = |location| path.is_ancestor_of(&FileSystemPath::parse(location).unwrap());
+        assert_eq!(is_ancestor("s3://bucket/runs/1/state"), Ok(true));
+        assert_eq!(is_ancestor("s3://other/runs/1/state"), Ok(false));
+
+        assert_eq!(
+            FileSystemPath::parse("s3:///runs"),
+            Err(FileSystemError::InvalidArgument {
+                message: "cannot open `s3:///runs` on Amazon S3: the name of the bucket is missing".to_string(),
+            }),
         );
     }
 

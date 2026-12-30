@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added `FileSystemPath::parse`, which opens local paths and URLs. `hf://datasets/owner/name@revision/path` is a path on
+  the Hugging Face Hub, and `s3://bucket/path` is a path on Amazon S3. The new `s3` feature adds the client for S3.
+- Added `HuggingFaceFileSystem::blob_id`, which returns the Git hash of a file without downloading it.
+
+### Changed
+
+- `HuggingFaceFileSystem::compare_and_swap` no longer returns `FileSystemError::Conflict` if someone else has only
+  changed other files on the branch. It continues from the latest commit and compares the file again.
+
 ## [0.0.5] - 2026-12-30
 
 ### Added
