@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.5] - 2026-12-30
+
 ### Added
 
 - Added `Executable::try_clone` to acquire another reference to a compiled program on PJRT 0.121 or later.

@@ -1,6 +1,6 @@
 [package]
 name = "ryft-mosaic"
-version = "0.0.1"
+version = "0.0.2"
 readme = "README.md"
 documentation = "https://docs.rs/ryft-mosaic"
 description = "Mosaic kernel loading, compilation, and execution support for Ryft."

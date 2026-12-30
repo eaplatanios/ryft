@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.3] - 2026-12-30
+
 ### Added
 
 - Added the lowering of `TriangularSolveOperation` to `stablehlo.triangular_solve`.

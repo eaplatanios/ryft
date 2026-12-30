@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.5] - 2026-12-30
+
 ### Added
 
 - Exposed `Region::instruction_by_output` for looking up the producers of values in nested regions.

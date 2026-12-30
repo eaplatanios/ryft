@@ -47,32 +47,32 @@ commit.
 
 | Crate | Version | Purpose | Guide | API |
 |---|---|---|---|---|
-| [`ryft`](https://github.com/eaplatanios/ryft/blob/main/README.md) | `0.0.4` | A Rust framework for tracing, automatic differentiation, and just-in-time compilation | [Introduction](../index.md), [Installation](../getting-started/installation.md), [Quickstart](../getting-started/quickstart.md) | [`ryft`](../api/ryft/index.html) |
+| [`ryft`](https://github.com/eaplatanios/ryft/blob/main/README.md) | `0.0.5` | A Rust framework for tracing, automatic differentiation, and just-in-time compilation | [Introduction](../index.md), [Installation](../getting-started/installation.md), [Quickstart](../getting-started/quickstart.md) | [`ryft`](../api/ryft/index.html) |
 
 ### Transform a Function
 
 | Crate | Version | Purpose | Features | Guide | API |
 |---|---|---|---|---|---|
-| [`ryft-core`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md) | `0.0.4` | Arrays, tracing, composable program transformations, and file systems | `hugging-face`, `object-store` | [Backends and Contexts](../concepts/backends-and-contexts.md), [Transforms and Programs](../concepts/transforms-and-programs.md), [Differentiation](../differentiation/differentiation.md), [Batching](../batching/batching.md), [Built-In Operations](../operations/built-in-operations.md) | [`ryft_core`](../api/ryft_core/index.html) |
-| [`ryft-macros`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md) | `0.0.4` | Procedural macros for parameters, operations, and kernels | | [Parameter Structures](../concepts/parameter-structures.md), [Adding a New Operation](../operations/adding-a-new-operation.md), [The Kernel Language](../kernels/kernel-language.md) | [`ryft_macros`](../api/ryft_macros/index.html) |
+| [`ryft-core`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md) | `0.0.5` | Arrays, tracing, composable program transformations, and file systems | `hugging-face`, `object-store` | [Backends and Contexts](../concepts/backends-and-contexts.md), [Transforms and Programs](../concepts/transforms-and-programs.md), [Differentiation](../differentiation/differentiation.md), [Batching](../batching/batching.md), [Built-In Operations](../operations/built-in-operations.md) | [`ryft_core`](../api/ryft_core/index.html) |
+| [`ryft-macros`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md) | `0.0.5` | Procedural macros for parameters, operations, and kernels | | [Parameter Structures](../concepts/parameter-structures.md), [Adding a New Operation](../operations/adding-a-new-operation.md), [The Kernel Language](../kernels/kernel-language.md) | [`ryft_macros`](../api/ryft_macros/index.html) |
 
 ### Train and Run Models
 
 | Crate | Version | Purpose | Features | Guide | API |
 |---|---|---|---|---|---|
 | [`ryft-sequences`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-sequences/README.md) | `0.0.1` | Sequence processors like tokenizers and renderers | `parallel`, `benchmark-allocations` | [Tokenizing Text and Conversations](../training/sequences.md) | [`ryft_sequences`](../api/ryft_sequences/index.html) |
-| [`ryft-optimizers`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md) | `0.0.1` | Composable gradient-based optimizers | | [Optimizers](../training/optimizers.md), [Training a Network on XOR](../training/xor.md) | [`ryft_optimizers`](../api/ryft_optimizers/index.html) |
-| [`ryft-checkpoints`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md) | `0.0.1` | Saving and restoring model parameters and training state | `safetensors` (default), `hugging-face`, `object-store`, `zarr`, `zstd`, `xla` and the accelerator features | [Checkpointing](../training/checkpointing.md), [A Complete Training Loop](../training/complete-training-loop.md) | [`ryft_checkpoints`](../api/ryft_checkpoints/index.html) |
+| [`ryft-optimizers`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md) | `0.0.2` | Composable gradient-based optimizers | | [Optimizers](../training/optimizers.md), [Training a Network on XOR](../training/xor.md) | [`ryft_optimizers`](../api/ryft_optimizers/index.html) |
+| [`ryft-checkpoints`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md) | `0.0.2` | Saving and restoring model parameters and training state | `safetensors` (default), `hugging-face`, `object-store`, `zarr`, `zstd`, `xla` and the accelerator features | [Checkpointing](../training/checkpointing.md), [A Complete Training Loop](../training/complete-training-loop.md) | [`ryft_checkpoints`](../api/ryft_checkpoints/index.html) |
 | [`ryft-datasets`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-datasets/README.md) | `0.0.1` | Datasets for training models | `checkpoints`, `compression`, `hugging-face`, `object-store`, `parquet`, `xla` and the accelerator features | [Datasets](../training/datasets.md), [A Complete Training Loop](../training/complete-training-loop.md) | [`ryft_datasets`](../api/ryft_datasets/index.html) |
 
 ### Compile for CPUs, GPUs and Other Accelerators
 
 | Crate | Version | Purpose | Features | Guide | API |
 |---|---|---|---|---|---|
-| [`ryft-xla`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md) | `0.0.2` | Device arrays and just-in-time compilation with XLA | The accelerator features | [Sessions and Platforms](../xla/sessions-and-platforms.md), [Just-In-Time Compilation](../compilation/just-in-time-compilation.md), [Meshes and Sharded Arrays](../sharding/meshes-and-sharded-arrays.md) | [`ryft_xla`](../api/ryft_xla/index.html) |
-| [`ryft-mlir`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md) | `0.0.4` | Rust APIs for building and transforming MLIR programs | | [Low-Level Bindings](low-level-bindings.md) | Not on this site |
-| [`ryft-pjrt`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md) | `0.0.4` | Rust APIs for compiling and running programs with PJRT | The accelerator features | [Low-Level Bindings](low-level-bindings.md) | [`ryft_pjrt`](../api/ryft_pjrt/index.html) |
-| [`ryft-xla-sys`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md) | `0.0.4` | Native libraries and Rust bindings for XLA, MLIR, and PJRT | The accelerator features, `triton` and `generate-bindings` | [Installation](../getting-started/installation.md) | [`ryft_xla_sys`](../api/ryft_xla_sys/index.html) |
+| [`ryft-xla`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md) | `0.0.3` | Device arrays and just-in-time compilation with XLA | The accelerator features | [Sessions and Platforms](../xla/sessions-and-platforms.md), [Just-In-Time Compilation](../compilation/just-in-time-compilation.md), [Meshes and Sharded Arrays](../sharding/meshes-and-sharded-arrays.md) | [`ryft_xla`](../api/ryft_xla/index.html) |
+| [`ryft-mlir`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md) | `0.0.5` | Rust APIs for building and transforming MLIR programs | | [Low-Level Bindings](low-level-bindings.md) | Not on this site |
+| [`ryft-pjrt`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md) | `0.0.5` | Rust APIs for compiling and running programs with PJRT | The accelerator features | [Low-Level Bindings](low-level-bindings.md) | [`ryft_pjrt`](../api/ryft_pjrt/index.html) |
+| [`ryft-xla-sys`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md) | `0.0.5` | Native libraries and Rust bindings for XLA, MLIR, and PJRT | The accelerator features, `triton` and `generate-bindings` | [Installation](../getting-started/installation.md) | [`ryft_xla_sys`](../api/ryft_xla_sys/index.html) |
 
 The accelerator features are `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal` and `mps`. Each one asks
 `ryft-xla-sys` for the PJRT plugin of that accelerator. On Linux with a CUDA or ROCm feature, the `triton` feature of
@@ -84,11 +84,11 @@ that [API Reference](api-reference.md#coverage-and-features) gives.
 
 | Crate | Version | Purpose | Features | Guide | API |
 |---|---|---|---|---|---|
-| [`ryft-kernels`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md) | `0.0.2` | Writing and verifying portable compute kernels in Rust | | [The Kernel Language](../kernels/kernel-language.md), [Using Kernels in Programs](../kernels/using-kernels-in-programs.md) | [`ryft_kernels`](../api/ryft_kernels/index.html) |
-| [`ryft-cuda`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md) | `0.0.1` | CUDA kernel loading, compilation, and execution support | `collectives`, `cutile`, `xla`, `cuda-12` and `cuda-13` | [CUDA](../kernels/cuda.md), [Custom Calls and Native Code](../extending/custom-calls-and-native-code.md) | [`ryft_cuda`](../api/ryft_cuda/index.html) |
-| [`ryft-mosaic`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md) | `0.0.1` | Compiling and running Ryft kernels with Mosaic GPU | `xla` | [Mosaic GPU](../kernels/mosaic-gpu.md) | [`ryft_mosaic`](../api/ryft_mosaic/index.html) |
-| [`ryft-triton`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md) | `0.0.1` | Compiling and running Ryft kernels using Triton on NVIDIA and AMD GPUs | `cuda`, `rocm`, `xla`, `cuda-12`, `cuda-13` and `rocm-10` | [Triton](../kernels/triton.md) | [`ryft_triton`](../api/ryft_triton/index.html) |
-| [`ryft-rocm`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md) | `0.0.1` | ROCm kernel loading and execution support | `xla` and `rocm-10` | [Triton](../kernels/triton.md) | [`ryft_rocm`](../api/ryft_rocm/index.html) |
+| [`ryft-kernels`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md) | `0.0.3` | Writing and verifying portable compute kernels in Rust | | [The Kernel Language](../kernels/kernel-language.md), [Using Kernels in Programs](../kernels/using-kernels-in-programs.md) | [`ryft_kernels`](../api/ryft_kernels/index.html) |
+| [`ryft-cuda`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md) | `0.0.2` | CUDA kernel loading, compilation, and execution support | `collectives`, `cutile`, `xla`, `cuda-12` and `cuda-13` | [CUDA](../kernels/cuda.md), [Custom Calls and Native Code](../extending/custom-calls-and-native-code.md) | [`ryft_cuda`](../api/ryft_cuda/index.html) |
+| [`ryft-mosaic`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md) | `0.0.2` | Compiling and running Ryft kernels with Mosaic GPU | `xla` | [Mosaic GPU](../kernels/mosaic-gpu.md) | [`ryft_mosaic`](../api/ryft_mosaic/index.html) |
+| [`ryft-triton`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md) | `0.0.2` | Compiling and running Ryft kernels using Triton on NVIDIA and AMD GPUs | `cuda`, `rocm`, `xla`, `cuda-12`, `cuda-13` and `rocm-10` | [Triton](../kernels/triton.md) | [`ryft_triton`](../api/ryft_triton/index.html) |
+| [`ryft-rocm`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md) | `0.0.2` | ROCm kernel loading and execution support | `xla` and `rocm-10` | [Triton](../kernels/triton.md) | [`ryft_rocm`](../api/ryft_rocm/index.html) |
 
 `ryft-kernels` defines and verifies a kernel and runs it in the host interpreter. The other four compile a verified
 kernel for a GPU or launch a compiled one. In each of them the `xla` feature adds the adapter that embeds the kernel

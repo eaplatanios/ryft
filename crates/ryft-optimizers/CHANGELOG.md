@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.2] - 2026-12-30
+
 ### Added
 
 - Added `MuonPreconditioning::Spectral` for dividing each matrix by its largest singular value before the Newton–Schulz

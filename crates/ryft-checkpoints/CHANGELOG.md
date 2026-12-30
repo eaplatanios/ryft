@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.2] - 2026-12-30
+
 ### Added
 
 - Added the `CheckpointDirectory` trait with the methods of `CheckpointPath` that are specific to checkpoints (e.g.,
