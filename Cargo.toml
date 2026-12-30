@@ -15,6 +15,7 @@ members = [
     "crates/ryft-optimizers",
     "crates/ryft-pjrt",
     "crates/ryft-rocm",
+    "crates/ryft-sequences",
     "crates/ryft-triton",
     "crates/ryft-xla",
     "crates/ryft-xla-sys",
@@ -52,9 +53,11 @@ ryft-mosaic = { path = "crates/ryft-mosaic", version = "0.0.1", default-features
 ryft-optimizers = { path = "crates/ryft-optimizers", version = "0.0.1", default-features = false }
 ryft-pjrt = { path = "crates/ryft-pjrt", version = "0.0.4", default-features = false }
 ryft-rocm = { path = "crates/ryft-rocm", version = "0.0.1", default-features = false }
+ryft-sequences = { path = "crates/ryft-sequences", version = "0.0.1", default-features = false }
 ryft-triton = { path = "crates/ryft-triton", version = "0.0.1", default-features = false }
 ryft-xla = { path = "crates/ryft-xla", version = "0.0.2", default-features = false }
 ryft-xla-sys = { path = "crates/ryft-xla-sys", version = "0.0.4", default-features = false }
+aho-corasick = "1.1.4"
 anyhow = "1.0.105"
 approx = "0.7.0"
 arrow-array = { version = "60.2.0", default-features = false }
@@ -63,6 +66,7 @@ arrow-ipc = { version = "60.2.0", default-features = false, features = ["lz4", "
 arrow-schema = { version = "60.2.0", default-features = false }
 base64 = "0.23.1"
 bindgen = "0.73.2"
+bitcannon = "0.1.0"
 bytes = "1.12.2"
 cc = "1.2.53"
 convert_case = "0.12.0"
@@ -70,6 +74,7 @@ cutile-ir = "=0.5.1"
 dirs = "7.0.0"
 dyn-eq = "0.1.4"
 dyn-hash = "1.0.0"
+fancy-regex = "0.21.0"
 flate2 = "1.1.11"
 futures = "0.3.34"
 futures-util = "0.3.34"
@@ -103,6 +108,7 @@ prost = "0.14.6"
 prost-types = "0.14.6"
 quote = "1.0.47"
 ra-ap-rustc_lexer = "0.189.0"
+rayon = "1.12.0"
 reqwest = "0.13.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_arrow = { version = "0.15.1", features = ["arrow-60"] }
@@ -122,9 +128,12 @@ syn = { version = "3.0.10", features = [
 tar = "0.4.46"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+tk-convert = "0.1.0"
+tokenizers = { version = "1.0.0", default-features = false, features = ["bpe"] }
 tokio = { version = "1.54.2", default-features = false, features = ["rt"] }
 toml = { version = "1.0.3", features = ["preserve_order"] }
 trybuild = "1.0.127"
+unicode-normalization = "0.1.26"
 zip = "9.9.0"
 zstd = "0.14.5"
 # Riegeli uses Zstandard's static-only API. Keep the bundled version in sync with `ryft-xla-sys/MODULE.bazel`.

@@ -1,0 +1,57 @@
+[package]
+name = "ryft-sequences"
+version = "0.0.1"
+readme = "README.md"
+documentation = "https://docs.rs/ryft-sequences"
+description = "Sequence processors like tokenizers and renderers for Ryft."
+keywords = ["ryft", "tokenizers", "chat-templates", "language-models", "machine-learning"]
+categories = ["text-processing", "science"]
+
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+include.workspace = true
+
+[package.metadata.docs.rs]
+features = ["parallel"]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[package.metadata.release]
+pre-release-replacements = [
+    { file = "CHANGELOG.md", search = "Unreleased", replace = "{{version}}", min = 1 },
+    { file = "CHANGELOG.md", search = "Release Date", replace = "{{date}}", min = 1 },
+    { file = "CHANGELOG.md", search = "<!-- next-header -->", replace = "<!-- next-header -->\n## [Unreleased] - Release Date\n", exactly = 1 },
+]
+
+[dependencies]
+aho-corasick.workspace = true
+base64.workspace = true
+bitcannon.workspace = true
+fancy-regex.workspace = true
+lru.workspace = true
+rayon = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tk-convert.workspace = true
+tokenizers.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+indoc.workspace = true
+pretty_assertions.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+
+[features]
+default = []
+benchmark-allocations = []
+parallel = ["dep:rayon"]
+
+[[bench]]
+name = "sequences"
+path = "benchmarks/sequences.rs"
+harness = false

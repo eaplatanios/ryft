@@ -52,6 +52,7 @@ ryft-mosaic = { workspace = true, optional = true, features = ["xla"] }
 ryft-optimizers = { workspace = true, optional = true }
 ryft-pjrt = { workspace = true, optional = true }
 ryft-rocm = { workspace = true, optional = true }
+ryft-sequences = { workspace = true, optional = true }
 ryft-triton = { workspace = true, optional = true }
 ryft-xla = { workspace = true, optional = true }
 
@@ -81,6 +82,7 @@ zarr = ["checkpoints", "ryft-checkpoints/zarr"]
 zstd = ["zarr", "ryft-checkpoints/zstd"]
 datasets = ["dep:ryft-datasets"]
 optimizers = ["dep:ryft-optimizers"]
+sequences = ["dep:ryft-sequences"]
 
 cuda = ["dep:ryft-cuda", "ryft-triton?/cuda"]
 rocm = ["dep:ryft-rocm", "ryft-triton?/rocm"]
