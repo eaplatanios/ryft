@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter, Result as FormattingResult};
 use std::fs::read_to_string;
 use std::iter::once;
+use std::ops::Deref;
 use std::panic::catch_unwind;
 use std::path::Path;
 use std::slice::from_ref;
@@ -714,9 +715,30 @@ impl Tokenizer for HuggingFaceTokenizer {
 /// [`StreamingProcessor`] that decodes the tokens of a [`HuggingFaceTokenizer`]. With byte-level encoding, the decoder
 /// holds back an incomplete UTF-8 character. Unicode fallback holds back a run of byte tokens until its end because an
 /// invalid byte changes how the entire run decodes.
-struct HuggingFaceTokenDecoder<'o> {
-    /// Vocabulary and decoding rules.
-    tokenizer: &'o HuggingFaceTokenizer,
+///
+/// [`Tokenizer::decoder`] creates a decoder that borrows its tokenizer. Use [`Self::new`] with an [`Arc`] if the
+/// decoder has to outlive that borrow, such as when it is part of a request:
+///
+/// ```rust
+/// # use std::sync::Arc;
+/// # use ryft_sequences::{HuggingFaceTokenDecoder, HuggingFaceTokenizer, SpecialTokenDecoding, StreamingProcessor};
+/// # fn main() -> Result<(), ryft_sequences::TokenizerError> {
+/// let tokenizer = Arc::new(HuggingFaceTokenizer::from_json(r#"{
+///     "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+///     "decoder": {"type": "ByteLevel"},
+///     "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": []}
+/// }"#)?);
+///
+/// let mut decoder = HuggingFaceTokenDecoder::new(tokenizer, SpecialTokenDecoding::Keep);
+/// assert_eq!(decoder.process(&[0])?, "a");
+/// assert_eq!(decoder.finish(&[1])?, "b");
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Debug)]
+pub struct HuggingFaceTokenDecoder<T> {
+    /// Pointer to the tokenizer, which has the vocabulary and the decoding rules.
+    tokenizer: T,
 
     /// Whether to skip special tokens before decoding the remaining bytes.
     special_tokens: SpecialTokenDecoding,
@@ -725,21 +747,17 @@ struct HuggingFaceTokenDecoder<'o> {
     pending: PendingBytes,
 }
 
-impl<'o> HuggingFaceTokenDecoder<'o> {
+impl<T: Deref<Target = HuggingFaceTokenizer>> HuggingFaceTokenDecoder<T> {
     /// Creates a [`HuggingFaceTokenDecoder`] for a new stream.
-    fn new(tokenizer: &'o HuggingFaceTokenizer, special_tokens: SpecialTokenDecoding) -> Self {
+    ///
+    /// # Parameters
+    ///
+    ///   - `tokenizer`: Reference or other pointer, such as an [`Arc`], to the tokenizer of the stream.
+    ///   - `special_tokens`: Whether to include the strings of special tokens (i.e., [`SpecialTokenDecoding::Keep`])
+    ///     or omit them (i.e., [`SpecialTokenDecoding::Skip`]).
+    #[inline]
+    pub fn new(tokenizer: T, special_tokens: SpecialTokenDecoding) -> Self {
         Self { tokenizer, special_tokens, pending: PendingBytes::default() }
-    }
-
-    /// Appends the text of all pending bytes to `text` according to the decoder's invalid UTF-8 policy and adds its
-    /// origins to `alignment`, if present.
-    fn flush(&mut self, text: &mut String, mut alignment: Option<&mut AlignmentBuilder>) {
-        if matches!(self.tokenizer.encoding_scheme, EncodingScheme::Unicode(_))
-            && from_utf8(self.pending.bytes()).is_err()
-        {
-            self.pending.replace_bytes(text, alignment.as_deref_mut());
-        }
-        self.pending.decode_utf8(true, text, alignment);
     }
 
     /// Consumes the next chunk of `tokens` and returns the text determined so far. If `finish` is `true`, this is the
@@ -751,19 +769,20 @@ impl<'o> HuggingFaceTokenDecoder<'o> {
         finish: bool,
         mut alignment: Option<&mut AlignmentBuilder>,
     ) -> Result<String, TokenizerError> {
-        if let Some(id) = tokens.iter().find(|id| !self.tokenizer.entries.contains_key(id)) {
+        let Self { tokenizer, special_tokens, pending } = self;
+        if let Some(id) = tokens.iter().find(|id| !tokenizer.entries.contains_key(id)) {
             return Err(TokenizerError::Decoding { message: format!("unknown token identifier {id}") });
         }
 
         let mut text = String::new();
         for id in tokens {
-            let entry = &self.tokenizer.entries[id];
-            if self.special_tokens == SpecialTokenDecoding::Skip && entry.special {
-                self.pending.add_byte_token(&[], alignment.is_some());
+            let entry = &tokenizer.entries[id];
+            if *special_tokens == SpecialTokenDecoding::Skip && entry.special {
+                pending.add_byte_token(&[], alignment.is_some());
                 continue;
             }
 
-            match &self.tokenizer.encoding_scheme {
+            match &tokenizer.encoding_scheme {
                 EncodingScheme::ByteLevel(_) => {
                     // Added tokens can share model identifiers. Apply `ByteLevel` to both, falling back to the entire
                     // UTF-8 spelling if any character is outside the byte level alphabet.
@@ -771,7 +790,7 @@ impl<'o> HuggingFaceTokenDecoder<'o> {
                         .content
                         .chars()
                         .map(|character| CHARACTER_BYTES.get(character as usize).copied().flatten());
-                    self.pending.add_byte_token_with_fallback(bytes, entry.content.as_bytes(), alignment.is_some());
+                    pending.add_byte_token_with_fallback(bytes, entry.content.as_bytes(), alignment.is_some());
                 }
                 EncodingScheme::Unicode(unicode) => {
                     let space_marker = unicode.space_marker;
@@ -780,30 +799,30 @@ impl<'o> HuggingFaceTokenDecoder<'o> {
                     if let Some(byte) = fallback_byte(&entry.content)
                         && !entry.content.contains(space_marker)
                     {
-                        self.pending.add_byte_token(&[byte], alignment.is_some());
+                        pending.add_byte_token(&[byte], alignment.is_some());
                     } else {
-                        self.flush(&mut text, alignment.as_deref_mut());
+                        tokenizer.encoding_scheme.decode_pending(pending, &mut text, alignment.as_deref_mut());
                         let start = text.len();
                         for character in entry.content.chars() {
                             text.push(if character == space_marker { ' ' } else { character });
                         }
-                        self.pending.add_text_token(&text[start..], alignment.as_deref_mut());
+                        pending.add_text_token(&text[start..], alignment.as_deref_mut());
                     }
                 }
             }
         }
 
         if finish {
-            self.flush(&mut text, alignment);
-        } else if matches!(self.tokenizer.encoding_scheme, EncodingScheme::ByteLevel(_)) {
-            self.pending.decode_utf8(false, &mut text, alignment);
+            tokenizer.encoding_scheme.decode_pending(pending, &mut text, alignment);
+        } else if matches!(tokenizer.encoding_scheme, EncodingScheme::ByteLevel(_)) {
+            pending.decode_utf8(false, &mut text, alignment);
         }
 
         Ok(text)
     }
 }
 
-impl StreamingProcessor<[TokenId]> for HuggingFaceTokenDecoder<'_> {
+impl<T: Deref<Target = HuggingFaceTokenizer>> StreamingProcessor<[TokenId]> for HuggingFaceTokenDecoder<T> {
     type Output = String;
     type Error = TokenizerError;
 
@@ -849,6 +868,20 @@ impl EncodingScheme {
         } else {
             Ok(Self::Unicode(Box::new(UnicodeEncoding::from_definition(definition)?)))
         }
+    }
+
+    /// Appends the text of all `pending` bytes to `text`, replaces invalid UTF-8 as this scheme requires, and adds the
+    /// origins of the text to `alignment`, if present.
+    fn decode_pending(
+        &self,
+        pending: &mut PendingBytes,
+        text: &mut String,
+        mut alignment: Option<&mut AlignmentBuilder>,
+    ) {
+        if matches!(self, Self::Unicode(_)) && from_utf8(pending.bytes()).is_err() {
+            pending.replace_bytes(text, alignment.as_deref_mut());
+        }
+        pending.decode_utf8(true, text, alignment);
     }
 
     /// Builds the ordinary encoder, completes the Unicode tables and maps dense identifiers to the original vocabulary.
@@ -1755,6 +1788,7 @@ mod tests {
     use std::env::var;
     use std::fs::write;
     use std::ops::Range;
+    use std::thread::spawn;
 
     use bitcannon::classify::classify;
     use bitcannon::{Span, bitcannon_qwen};
@@ -3573,6 +3607,15 @@ mod tests {
         let text = "你好 👋 café\u{10ffff}";
         assert_eq!(tokenizer.encode(text, SpecialTokenEncoding::Literal), Ok(tokens.to_vec()));
         assert_eq!(tokenizer.decode(&tokens, SpecialTokenDecoding::Keep), Ok(text.to_string()));
+    }
+
+    #[test]
+    fn test_hugging_face_token_decoder_new() {
+        // A decoder that owns its tokenizer can move to another thread and be the last one to use it.
+        let tokenizer = Arc::new(HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap());
+        let mut decoder = HuggingFaceTokenDecoder::new(tokenizer, SpecialTokenDecoding::Skip);
+        assert_eq!(decoder.process(&[0, 10]), Ok("a".to_string()));
+        assert_eq!(spawn(move || decoder.finish(&[15, 11, 2])).join().unwrap(), Ok("éc".to_string()));
     }
 
     #[test]

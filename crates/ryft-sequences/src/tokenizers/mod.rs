@@ -128,7 +128,7 @@ mod normalization;
 
 pub use batching::{BatchEncodingError, BatchTokenEncoder, TokenBatch};
 pub use byte_pair_encoding::{BytePairEncodingError, BytePairEncodingTokenizer};
-pub use hugging_face::HuggingFaceTokenizer;
+pub use hugging_face::{HuggingFaceTokenDecoder, HuggingFaceTokenizer};
 pub use tekken::TekkenTokenizer;
 
 #[cfg(feature = "parallel")]

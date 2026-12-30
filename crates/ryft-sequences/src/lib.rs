@@ -61,8 +61,9 @@ pub use trees::{PathNodes, ProcessedTreeNode, Tree, TreeBlock, TreeError, TreeLa
 // The path starts with `self` because the external `tokenizers` crate has the same name as the module.
 pub use self::tokenizers::{
     BatchEncodingError, BatchTokenEncoder, BytePairEncodingError, BytePairEncodingTokenizer, Bytes,
-    HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, SplitTokenEncoder, TekkenTokenizer, TokenBatch,
-    TokenId, TokenizationDecodingProcessor, TokenizationEncodingProcessor, Tokenizer, TokenizerError, Tokens,
+    HuggingFaceTokenDecoder, HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, SplitTokenEncoder,
+    TekkenTokenizer, TokenBatch, TokenId, TokenizationDecodingProcessor, TokenizationEncodingProcessor, Tokenizer,
+    TokenizerError, Tokens,
 };
 
 #[cfg(feature = "parallel")]
