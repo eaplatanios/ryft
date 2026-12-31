@@ -41,8 +41,8 @@ use crate::sessions::synchronization::WorkReservation;
 use crate::types::DataTypeExtension;
 use crate::{
     Array, ArrayError, ArrayShard, BoundaryMapping, BoundaryPosition, BoundarySide, ClientKernelExtension,
-    CompilationError, CompiledProgram, Error, ExecutionResources, FromPjrt, InvocationMetadata, KernelCallError,
-    Session, ToPjrt, Type, Value,
+    CompilationError, CompiledProgram, Error, ExecutionResources, FromPjrt, InvocationMetadata, Session, ToPjrt, Type,
+    Value,
 };
 
 /// Represents errors produced while invoking a [`CompiledProgram`]. The failures of waiting for submitted work and of
@@ -949,16 +949,6 @@ impl Session {
         let invocation = program.invocation();
         if invocation.kernel_execution_key().is_some() {
             self.client().validate_kernel_participants(invocation.mesh())?;
-        }
-
-        // The kernel of a native peer call accesses the buffers of all devices directly.
-        if invocation.has_native_peer_call()
-            && !self.target()?.is_fully_addressable_single_process_mesh(invocation.mesh())
-        {
-            return Err(KernelCallError::Invalid {
-                message: "native peer calls require the submitting process to address every mesh device".to_string(),
-            }
-            .into());
         }
 
         let resources = self.runtimes().prepare(
@@ -2886,10 +2876,10 @@ pub(crate) mod tests {
         session_with_remote_devices, shard_values, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        ArrayCompilationTracer, CompilationOptions, Constant, KernelExecutionFacts, LogicalMeshExtension,
-        LoweredProgram, OpenDimensions, Operation, PRINT_CUSTOM_CALL_TARGET, Reference, RetainedArray, RuntimeError,
-        RuntimeExtension, RuntimeExtensions, RuntimeProvider, RuntimeRequirement, SessionError, ShardingExtension,
-        StatefulCompiledFunction, compile, compile_statefully, stage,
+        ArrayCompilationTracer, CompilationOptions, Constant, KernelCallError, KernelExecutionFacts,
+        LogicalMeshExtension, LoweredProgram, OpenDimensions, Operation, PRINT_CUSTOM_CALL_TARGET, Reference,
+        RetainedArray, RuntimeError, RuntimeExtension, RuntimeExtensions, RuntimeProvider, RuntimeRequirement,
+        SessionError, ShardingExtension, StatefulCompiledFunction, compile, compile_statefully, stage,
     };
 
     use super::*;
@@ -5895,21 +5885,12 @@ pub(crate) mod tests {
         let program = session.compile_program(&lowered).unwrap();
         let program = with_kernel_execution_marker(&session, &mesh, program);
 
-        // Kernels only access the buffers on their own device, so the mesh can have devices of other processes.
+        // Each process launches the kernels of its own devices, so the mesh can have devices of other processes.
         let axis = MeshAxis::new("device", 2, MeshAxisType::Auto).unwrap();
         let remote_device = Device::new(2048, client.process_index().unwrap() + 1);
         let devices = vec![mesh.devices()[0], remote_device];
         let shared_mesh = DeviceMesh::new(LogicalMesh::new(vec![axis]).unwrap(), devices).unwrap();
-        assert!(session.prepare_execution_resources(&program.clone().with_mesh(shared_mesh.clone())).is_ok());
-
-        // Native peer calls access the buffers of all devices, so this process must be able to address all of them.
-        let program = program.with_native_peer_call(true);
-        assert!(session.prepare_execution_resources(&program).is_ok());
-        let message = "native peer calls require the submitting process to address every mesh device";
-        assert!(matches!(
-            session.prepare_execution_resources(&program.with_mesh(shared_mesh)),
-            Err(Error::KernelCall(KernelCallError::Invalid { message: actual })) if actual == message,
-        ));
+        assert!(session.prepare_execution_resources(&program.with_mesh(shared_mesh)).is_ok());
     }
 
     #[test]

@@ -87,6 +87,8 @@ thresholds before trying the next experiment.
 | [`DiskCache::open(directory)`](../api/ryft/struct.DiskCache.html#method.open) | Creates the directory if needed. The cache has no size limit. |
 | [`DiskCache::with_max_bytes(directory, bytes)`](../api/ryft/struct.DiskCache.html#method.with_max_bytes) or `RYFT_COMPILATION_CACHE_MAX_BYTES` | Evicts the least recently used entries after a write that brings the cache above `bytes`. Reads and writes both count as uses. |
 | [`DiskCache::with_write_thresholds(duration, size)`](../api/ryft/struct.DiskCache.html#method.with_write_thresholds) | Writes only executables that took at least `duration` to compile and whose serialized size is at least `size` bytes. The defaults are one second and zero bytes. Reads are not affected. |
+| [`DiskCache::with_remote_directory(directory)`](../api/ryft/struct.DiskCache.html#method.with_remote_directory) or `RYFT_COMPILATION_CACHE_REMOTE_DIR` | Shares the entries through a second directory, such as `s3://bucket/compilations`. See [Sharing Entries Between Machines](#sharing-entries-between-machines). |
+| [`DiskCache::with_key_file(path)`](../api/ryft/struct.DiskCache.html#method.with_key_file) or `RYFT_COMPILATION_CACHE_KEY_FILE` | Signs and checks entries with the key in the file at `path` in place of `~/.ryft/cache.key`. See [Trusted Storage](#trusted-storage). |
 | [`SessionBuilder::compilation_cache(cache)`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.compilation_cache) | Replaces the in-memory cache, for example with one of another [capacity](../api/ryft/struct.CompilationCache.html#method.with_capacity) or with an [event reporter](../api/ryft/struct.CompilationCache.html#method.with_event_reporter) that receives every lookup, compilation and write. |
 
 Compiled Triton and cuTile kernels are stored in the same directory as auxiliary entries of at most 64 MiB, and a
@@ -147,6 +149,52 @@ The signature only proves that a process with your key wrote the entry. It does 
 cover tuning or profiling records. Keep the home directory and the key private, and put the cache in a directory that
 only you can write. Platforms other than Unix have no key store, so their sessions do not restore executables from a
 disk cache.
+
+To use one key on several machines or for several users, put the same 32 random bytes in a file on each machine and set
+`RYFT_COMPILATION_CACHE_KEY_FILE` to its path. The file must belong to you, no one else may have access to it, and it
+must not be in the directory of the cache. The session does not build with a key file that breaks one of these rules,
+or with any key file on platforms other than Unix. Everyone with the key can supply native code that your processes
+run, so treat it like a password. After a change of the key, the existing entries in the local directory are misses,
+and the session compiles those programs again.
+
+## Sharing Entries Between Machines
+
+A remote directory lets the nodes of a job, and jobs on later days, reuse each other's executables. It works behind the
+local directory. If the local directory has no entry, the session downloads the entry from the remote directory, checks
+it and keeps a copy. If neither has one, the session compiles the program, stores the entry locally and uploads it.
+Entries that were in the local directory before are not uploaded.
+
+For Amazon S3, enable the `s3` feature of `ryft` and build the session with `disk_cache_from_env()`. The bucket must
+exist. Create the key once and copy it to every machine:
+
+```bash
+(umask 077 && head -c 32 /dev/urandom > "$HOME/compilations.key")
+```
+
+Then start every process with these variables:
+
+```bash
+export RYFT_COMPILATION_CACHE_DIR="$HOME/.cache/compilations"
+export RYFT_COMPILATION_CACHE_REMOTE_DIR=s3://bucket/compilations
+export RYFT_COMPILATION_CACHE_KEY_FILE="$HOME/compilations.key"
+export AWS_REGION=us-east-1
+```
+
+[`FileSystemPath::parse`](../api/ryft/struct.FileSystemPath.html#method.parse) lists the supported locations and the
+credentials that they use. For S3, the credentials must allow `s3:GetObject`, `s3:PutObject` and `s3:ListBucket`.
+
+All machines need the same key. A machine with another key rejects the shared entries, compiles again and replaces them.
+[Compatibility Checks](#compatibility-checks) apply to remote entries as well, so a job on two nodes does not reuse an
+executable that was compiled for one node.
+
+Tuning and profiling records are shared as well. They have no signature, so only let people whom you trust write to the
+bucket.
+
+A failure of the remote directory never fails a compilation. For executables, the `persistent_errors` statistic counts
+it, and an [event reporter](../api/ryft/struct.CompilationCache.html#method.with_event_reporter) receives its message.
+After a lookup cannot reach the remote directory, the session sends no more requests, because each one can take minutes
+to fail. The time budget of kernel tuning includes the wait for these lookups. Size limits only apply to the local
+directory. Use a lifecycle rule of the bucket to delete old entries.
 
 ## Further Examples
 

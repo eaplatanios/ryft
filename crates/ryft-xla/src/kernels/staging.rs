@@ -1838,6 +1838,10 @@ impl<Extension: PortableKernelExtension + Into<KernelExtension>> PeerKernelBindi
     /// a signal. No device may return from the call while another one can still access its buffers. If the protocol
     /// does not ensure this by itself, it [requires a final rendezvous](PeerProtocol::requires_final_rendezvous).
     ///
+    /// If the devices of the mesh belong to several processes, one device cannot use the ordinary address of a buffer
+    /// on another one. The custom call must then only access outputs of other devices, which `collective_outputs`
+    /// lists together with the counters, and must return an error if a device cannot map the memory of another one.
+    ///
     /// # Parameters
     ///
     ///   - `protocol`: Verified protocol that the native compiler implements.
@@ -1850,8 +1854,7 @@ impl<Extension: PortableKernelExtension + Into<KernelExtension>> PeerKernelBindi
     /// # Errors
     ///
     /// Rejects unchecked protocols, unsupported bindings, empty counter allocations, collective outputs that are
-    /// repeated, unordered or out of range, and meshes other than a single manual axis in contiguous device order
-    /// on process zero.
+    /// repeated, unordered or out of range, and meshes other than a single manual axis in contiguous device order.
     pub unsafe fn new<const N: usize>(
         protocol: &PeerProtocol<'_, N, Extension>,
         mut binding: KernelCompilerBinding,
@@ -1867,14 +1870,10 @@ impl<Extension: PortableKernelExtension + Into<KernelExtension>> PeerKernelBindi
         }
 
         if !matches!(mesh.logical_mesh().axes(), [axis] if axis.r#type() == MeshAxisType::Manual)
-            || mesh
-                .devices()
-                .iter()
-                .enumerate()
-                .any(|(index, device)| device.id() != index || device.process_index() != 0)
+            || mesh.devices().iter().enumerate().any(|(index, device)| device.id() != index)
         {
             return Err(KernelCallError::Invalid {
-                message: "native peers require one manual axis in contiguous device order on process zero".into(),
+                message: "native peers require one manual axis in contiguous device order".into(),
             });
         }
 
@@ -1996,9 +1995,9 @@ impl PeerKernelCall {
     ) -> Result<(), KernelCallError> {
         let logical = self.mesh.logical_mesh();
         let axis = logical.axes()[0].name();
-        if facts.local_mesh.as_ref() != Some(&self.mesh) || definition.semantic_key()? != self.definition {
+        if facts.participating_mesh.as_ref() != Some(&self.mesh) || definition.semantic_key()? != self.definition {
             return Err(KernelCallError::Invalid {
-                message: "native peer call requires its original kernel and addressable device mesh".into(),
+                message: "native peer call requires its original kernel and participating device mesh".into(),
             });
         }
 
@@ -2095,9 +2094,9 @@ pub struct KernelExecutionFacts {
     /// Actual selected devices, preserving mesh order and multiplicity.
     devices: Vec<KernelDeviceFacts>,
 
-    /// Selected mesh when a live session owns all of its devices, or `None` for facts that were supplied by hand or
-    /// span processes.
-    local_mesh: Option<DeviceMesh>,
+    /// Selected mesh if the process of a live session [participates](Target::is_participating_mesh) in it, or `None`
+    /// otherwise and for facts that were supplied by hand.
+    participating_mesh: Option<DeviceMesh>,
 }
 
 impl KernelExecutionFacts {
@@ -2129,7 +2128,7 @@ impl KernelExecutionFacts {
             has_ffi_extension,
             attributes,
             devices,
-            local_mesh: None,
+            participating_mesh: None,
         }
     }
 
@@ -2157,7 +2156,7 @@ impl KernelExecutionFacts {
             has_ffi_extension: target.has_ffi_extension(),
             attributes: target.attributes().clone(),
             devices,
-            local_mesh: target.is_fully_addressable_single_process_mesh(mesh).then(|| mesh.clone()),
+            participating_mesh: target.is_participating_mesh(mesh).then(|| mesh.clone()),
         })
     }
 
@@ -3797,6 +3796,7 @@ pub(super) mod tests {
     use crate::lowering::rules::tests::DefaultLoweringRule;
     use crate::lowering::tests::test_manual_mesh;
     use crate::operations::composites::tests::SquareLoweringRule;
+    use crate::sessions::targets::tests::target;
     use crate::tests::{
         ADD_ONE_CUSTOM_CALL_TARGET, cpu_client, ensure_add_one_handler_registered, execution_client, hash_of,
     };
@@ -9222,11 +9222,16 @@ pub(super) mod tests {
         let unverified = unsafe { kernel.unverified_protocol(options.mesh(), [&steps, &steps]) }?;
         check(&unverified, compiler, 3, message);
 
-        // The handler maps ranks to consecutive local devices.
+        // The devices can belong to several processes, but the handler requires consecutive identifiers.
+        let devices = vec![Device::new(0, 0), Device::new(1, 1)];
+        let shared = DeviceMesh::new(options.mesh().logical_mesh().clone(), devices)?;
+        let protocol = kernel.verify_protocol(&shared, [&steps, &steps])?;
+        // SAFETY: Nothing submits this protocol for execution.
+        assert!(unsafe { PeerKernelBinding::new(&protocol, compiler.clone(), 3, &[0, 1]) }.is_ok());
         let devices = options.mesh().devices().iter().rev().cloned().collect();
         let reversed = DeviceMesh::new(options.mesh().logical_mesh().clone(), devices)?;
         let protocol = kernel.verify_protocol(&reversed, [&steps, &steps])?;
-        let message = "native peers require one manual axis in contiguous device order on process zero";
+        let message = "native peers require one manual axis in contiguous device order";
         check(&protocol, compiler, 3, message);
 
         #[kernel(crate = "ryft_kernels")]
@@ -9338,7 +9343,7 @@ pub(super) mod tests {
         let devices = options.mesh().devices().iter().rev().cloned().collect();
         let reversed = DeviceMesh::new(options.mesh().logical_mesh().clone(), devices)?;
         let reversed = CompilationOptions::new(reversed).with_kernel_compiler_binding(native.binding().clone());
-        check(&program, &reversed, "native peer call requires its original kernel and addressable device mesh");
+        check(&program, &reversed, "native peer call requires its original kernel and participating device mesh");
 
         // Two calls in one executable could rendezvous in different orders.
         let twice = trace_peer_call(&kernel, |context, inputs| {
@@ -10541,7 +10546,7 @@ pub(super) mod tests {
                 has_ffi_extension: true,
                 attributes: BTreeMap::from([("driver".to_owned(), PjrtValue::I64(570))]),
                 devices: vec![gpu_device(), KernelDeviceFacts::new("other", BTreeMap::new())],
-                local_mesh: None,
+                participating_mesh: None,
             },
         );
     }
@@ -10578,6 +10583,22 @@ pub(super) mod tests {
                 message: format!("kernel execution device {} is not visible to the live client", usize::MAX),
             },
         );
+    }
+
+    #[test]
+    fn test_kernel_execution_facts_from_target_several_processes() {
+        let target = target(&[(0, 0, "cpu"), (1, 0, "cpu"), (2, 1, "cpu"), (3, 1, "cpu")]);
+        let participating_mesh = |devices: [Device; 2]| {
+            let mesh = DeviceMesh::new(test_manual_mesh("device", 2), devices.to_vec()).unwrap();
+            let facts = KernelExecutionFacts::from_target(&target, &mesh).unwrap();
+            assert!(facts.participating_mesh.as_ref().is_none_or(|participating| participating == &mesh));
+            facts.participating_mesh.is_some()
+        };
+        let [first, second, third, fourth] =
+            [(0, 0), (1, 0), (2, 1), (3, 1)].map(|(id, process)| Device::new(id, process));
+        assert!(participating_mesh([first, second]));
+        assert!(participating_mesh([second, third]));
+        assert!(!participating_mesh([third, fourth]));
     }
 
     #[test]

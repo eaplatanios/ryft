@@ -1152,6 +1152,11 @@ fn flatten_device_assignment(assignment: &DeviceAssignment) -> Result<Vec<u64>, 
 mod tests {
     use std::sync::Arc;
 
+    #[cfg(unix)]
+    use std::fs::{Permissions, set_permissions, write};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
     use pretty_assertions::assert_eq;
     use tempfile::tempdir;
 
@@ -1165,6 +1170,9 @@ mod tests {
     };
     use ryft_pjrt::protos::{OptionOverride, OptionValue};
     use ryft_pjrt::{BufferSpecification, Error as PjrtError};
+
+    #[cfg(unix)]
+    use ryft_core::FileSystemPath;
 
     use crate::compilation::functions::{compile, stage};
     use crate::compilation::options::CompilationOptions;
@@ -2603,6 +2611,44 @@ mod tests {
         let statistics = cache.statistics();
         assert_eq!((statistics.persistent_hits, statistics.compilations), (1, 0));
         fixture.execute(&reader, &relative, true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_session_restore_compiled_program_from_remote_directory() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let remote = tempdir().unwrap();
+
+        // Compiles the same function in a session of a new machine, which has its own local directory and the key that
+        // consists of `byte`. Returns the numbers of persistent hits and compilations.
+        let compile_on_machine = |byte: u8| {
+            let home = tempdir().unwrap();
+            let key_file = home.path().join("shared.key");
+            write(&key_file, [byte; 32]).unwrap();
+            set_permissions(&key_file, Permissions::from_mode(0o600)).unwrap();
+            let disk_cache = DiskCache::open(home.path().join("cache"))
+                .unwrap()
+                .with_write_thresholds(Duration::ZERO, 0)
+                .with_remote_directory(FileSystemPath::local(remote.path()))
+                .with_key_file(key_file);
+            let session = Session::builder().client(client).disk_cache(disk_cache).build().unwrap();
+            compile::<ArrayType, ArrayType, _>(
+                |x| x.sin().unwrap(),
+                ArrayType::new_static(DataType::F32, [4]),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap();
+            let statistics = session.compilation_cache().statistics();
+            (statistics.persistent_hits, statistics.compilations)
+        };
+        assert_eq!(compile_on_machine(1), (0, 1));
+        assert_eq!(compile_on_machine(1), (1, 0));
+
+        // A machine with another key rejects the entry and replaces it with its own.
+        assert_eq!(compile_on_machine(2), (0, 1));
+        assert_eq!(compile_on_machine(2), (1, 0));
     }
 
     #[test]

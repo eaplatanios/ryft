@@ -225,6 +225,12 @@ a different key cause a cache miss. If private key storage is unavailable, Ryft 
 private and use a cache directory you control. Authentication does not encrypt code, limit the resources needed to read
 files, or cover tuning and profiling records. A peer cannot provide an executable to a private launcher.
 
+To reuse entries on other machines, call `cache.with_remote_directory(directory)` or set
+`RYFT_COMPILATION_CACHE_REMOTE_DIR` to a location such as `s3://bucket/compilations`, which needs the `s3` feature of
+`ryft`. Ryft looks for an entry in the local directory first and then in the remote one. Give all machines the same key
+with `cache.with_key_file(path)` or `RYFT_COMPILATION_CACHE_KEY_FILE`, because an entry from a different key is a miss.
+The [compilation cache guide][sharing-entries] describes the key file, the S3 permissions and the handling of failures.
+
 ## Kernel Rules
 
 Calling a [portable kernel][kernel-example] with XLA tracers stages its native computation. Ryft can add a batch axis to
@@ -532,6 +538,7 @@ check when the contract describes unplaced host inputs.
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [ryft-manifest]: https://docs.rs/crate/ryft/latest/source/Cargo.toml.orig
 [sessions]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/mod.rs
+[sharing-entries]: https://platanios.ai/ryft/compilation/compilation-cache.html#sharing-entries-between-machines
 [selection]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/selection.rs
 [selection-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/selection.rs
 [tuning]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/tuning.rs

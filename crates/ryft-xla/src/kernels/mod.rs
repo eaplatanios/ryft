@@ -128,10 +128,11 @@
 //!
 //! # Distributed Execution
 //!
-//! A program with native kernel calls can run on a mesh that spans several processes, which must all submit it. Each
-//! call only accesses buffers on its own device, and XLA collectives exchange data between devices. A
-//! [`PeerKernelBinding`] is the exception. Its kernel accesses the buffers of other devices directly, so the submitting
-//! process must be able to address every device of the mesh.
+//! A program with native kernel calls can run on a mesh that spans several processes, which must all submit it.
+//! Each call only accesses buffers on its own device, and XLA collectives exchange data between devices. A
+//! [`PeerKernelBinding`] is the exception. Its kernel accesses the buffers of other devices directly. If these
+//! belong to other processes, the kernel can only access their outputs, and the devices need a direct connection
+//! (e.g., NVLink).
 //!
 //! XLA uses [`ClientKernelExtension::validate_kernel_participants`] to check the mesh before resharding inputs,
 //! donating buffers, or submitting work, including for restored executables and stateful calls. The PJRT
@@ -641,9 +642,8 @@ impl KernelCallOperationExtension for KernelCallOperation {
 /// Extends the PJRT [`Client`] with validation of the devices participating in a kernel call.
 pub trait ClientKernelExtension {
     /// Checks that this client's process has at least one device in `mesh` and that this client can address all of its
-    /// process's devices in `mesh`. The other devices can belong to other processes, because a kernel only accesses
-    /// buffers on its own device. This does not check the additional requirement of a [`PeerKernelBinding`], whose
-    /// kernel also accesses the buffers of other devices.
+    /// process's devices in `mesh`. The other devices can belong to other processes, because each process launches only
+    /// the kernels of its own devices.
     ///
     /// # Errors
     ///

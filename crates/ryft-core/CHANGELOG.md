@@ -10,9 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Added `FileSystemPath::parse`, which opens local paths and URLs. `hf://datasets/owner/name@revision/path` is a path on
-  the Hugging Face Hub, and `s3://bucket/path` is a path on Amazon S3. The new `s3` feature adds the client for S3.
+- Added `FileSystemPath::parse`, which opens local paths and URLs. `hf://datasets/owner/name@revision/path` is a path
+  on the Hugging Face Hub, and `s3://bucket/path` is a path on Amazon S3. The new `s3` feature adds the client for S3.
 - Added `HuggingFaceFileSystem::blob_id`, which returns the Git hash of a file without downloading it.
+- Added `DiskCache::with_remote_directory`, which shares compiled programs between machines through a directory such
+  as `s3://bucket/compilations`. `DiskCache::from_env` reads it from `RYFT_COMPILATION_CACHE_REMOTE_DIR`.
+- Added `DiskCache::with_key_file`, which gives a backend the file with the secret that authenticates entries.
+  `DiskCache::from_env` reads its path from `RYFT_COMPILATION_CACHE_KEY_FILE`.
 
 ### Changed
 
