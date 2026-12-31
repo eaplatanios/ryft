@@ -11,9 +11,6 @@ use std::sync::OnceLock;
 
 use libloading::Library;
 
-#[cfg(feature = "cutile")]
-use ryft_core::DataType;
-
 use crate::{CudaVersion, Error};
 
 // We represent opaque C types as structs with a particular structure that is following the convention
@@ -116,14 +113,32 @@ pub(crate) const DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED: i32 = 132;
 #[cfg(feature = "cutile")]
 pub(crate) const MULTICAST_GRANULARITY_MINIMUM: u32 = 0;
 
+/// `CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK` from `CUfunction_attribute`.
+pub(crate) const FUNCTION_ATTRIBUTE_MAX_THREADS_PER_BLOCK: i32 = 0;
+
 /// `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES` from `CUfunction_attribute`.
 pub(crate) const FUNCTION_ATTRIBUTE_SHARED_SIZE_BYTES: i32 = 1;
 
 /// `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES` from `CUfunction_attribute`.
 pub(crate) const FUNCTION_ATTRIBUTE_LOCAL_SIZE_BYTES: i32 = 3;
 
+/// `CU_FUNC_ATTRIBUTE_NUM_REGS` from `CUfunction_attribute`.
+pub(crate) const FUNCTION_ATTRIBUTE_NUM_REGS: i32 = 4;
+
 /// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` from `CUfunction_attribute`.
 pub(crate) const FUNCTION_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
+
+/// `CU_FUNC_ATTRIBUTE_CLUSTER_SIZE_MUST_BE_SET` from `CUfunction_attribute`.
+pub(crate) const FUNCTION_ATTRIBUTE_CLUSTER_SIZE_MUST_BE_SET: i32 = 10;
+
+/// `CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH` from `CUfunction_attribute`.
+pub(crate) const FUNCTION_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH: i32 = 11;
+
+/// `CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT` from `CUfunction_attribute`.
+pub(crate) const FUNCTION_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT: i32 = 12;
+
+/// `CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH` from `CUfunction_attribute`.
+pub(crate) const FUNCTION_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH: i32 = 13;
 
 /// `CU_STREAM_CAPTURE_STATUS_NONE` from `CUstreamCaptureStatus`.
 pub(crate) const STREAM_CAPTURE_STATUS_NONE: i32 = 0;
@@ -278,15 +293,16 @@ pub(crate) type CuStreamBeginCapture = unsafe extern "C" fn(stream: *mut CUstrea
 /// Signature of `cuStreamEndCapture` at the selected CUDA ABI version.
 pub(crate) type CuStreamEndCapture = unsafe extern "C" fn(stream: *mut CUstream_st, graph: *mut *mut CUgraph_st) -> i32;
 
-/// Storage for one `CUtensorMap`. The driver requires at least 64-byte alignment when encoding its 128 bytes.
-#[cfg(feature = "cutile")]
-#[repr(C, align(128))]
-struct CudaTensorMap([u8; 128]);
+/// `CUtensorMap`, an opaque descriptor that only the driver can encode. `cuTensorMapEncodeTiled` and device code need
+/// an alignment of 64 bytes. The CUDA 12 headers declare exactly that, while the CUDA 13 headers declare 128 bytes even
+/// though the documented requirement of the function is still 64.
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CudaTensorMapDescriptor(pub(crate) [u64; 16]);
 
 /// Signature of `cuTensorMapEncodeTiled` at the selected CUDA ABI version.
-#[cfg(feature = "cutile")]
-type CuTensorMapEncodeTiled = unsafe extern "C" fn(
-    map: *mut CudaTensorMap,
+pub(crate) type CuTensorMapEncodeTiled = unsafe extern "C" fn(
+    map: *mut CudaTensorMapDescriptor,
     data_type: u32,
     rank: u32,
     address: *mut c_void,
@@ -724,6 +740,13 @@ driver_api! {
     graph_update_kernel: CuGraphExecKernelNodeSetParams = "cuGraphExecKernelNodeSetParams",
 }
 
+driver_api! {
+    @optional TensorMapApi, tensor_map_api, ENTRY_POINT_ABI_VERSION,
+
+    /// Encodes a descriptor of a tiled region without accessing the region.
+    encode_tiled: CuTensorMapEncodeTiled = "cuTensorMapEncodeTiled",
+}
+
 #[cfg(feature = "collectives")]
 driver_api! {
     @optional CollectiveApi, collective_api, ENTRY_POINT_ABI_VERSION,
@@ -834,65 +857,6 @@ impl Api {
         };
 
         Ok(self.section_graphs.get_or_init(|| api).as_deref())
-    }
-
-    /// Encodes a [tensor map] for a dense, row-major floating-point matrix. Transfer shapes use row and column
-    /// order. The map swizzles 128 bytes at a time in shared memory. Upload it unchanged to aligned device memory.
-    ///
-    /// # Safety
-    ///
-    /// The current context must own a 16-byte aligned mapping at `address` covering `[rows, columns]` with positive
-    /// `i32` extents and a row stride divisible by 16 bytes. Keep it readable through the last use of the map.
-    ///
-    /// [tensor map]: https://docs.nvidia.com/cuda/archive/12.0.1/cuda-driver-api/group__CUDA__TENSOR__MEMORY.html
-    #[cfg(feature = "cutile")]
-    pub(crate) unsafe fn encode_tensor_map(
-        &self,
-        address: u64,
-        data_type: DataType,
-        [rows, columns]: [usize; 2],
-        [height, width]: [u32; 2],
-    ) -> Result<[u8; 128], Error> {
-        const SWIZZLE_128B: u32 = 3;
-        const L2_PROMOTION_256B: u32 = 3;
-
-        // CUtensorMapDataType discriminant and element width in bytes.
-        let (element, bytes) = match data_type {
-            DataType::F16 => (6, 2),
-            DataType::F32 => (7, 4),
-            DataType::BF16 => (9, 2),
-            _ => return Err(Error::invalid_argument("unsupported tensor map data type")),
-        };
-        // SAFETY: The signature matches CUDA 12.0 and this API retains the driver through the call.
-        let encode = unsafe { self.bootstrap.resolve::<CuTensorMapEncodeTiled>("cuTensorMapEncodeTiled")? };
-
-        // CUDA lists the contiguous dimension first. Only the outer dimension has an explicit byte stride.
-        let dimensions = [columns as u64, rows as u64];
-        let strides = [bytes * columns as u64];
-        let mut map = CudaTensorMap([0; 128]);
-
-        // SAFETY: The caller supplies the live mapping. The aligned output and rank-2 arguments remain valid throughout
-        // encoding. Zero disables interleaving and selects zero fill outside the matrix.
-        let status = unsafe {
-            encode(
-                &mut map,
-                element,
-                2,
-                address as *mut c_void,
-                dimensions.as_ptr(),
-                strides.as_ptr(),
-                [width, height].as_ptr(),
-                [1, 1].as_ptr(),
-                0,
-                SWIZZLE_128B,
-                L2_PROMOTION_256B,
-                0,
-            )
-        };
-
-        self.validate_status(status, "cuTensorMapEncodeTiled")?;
-
-        Ok(map.0)
     }
 }
 
@@ -1277,6 +1241,12 @@ pub(crate) mod tests {
 
             state.diagnostic_result
         })
+    }
+
+    #[test]
+    fn test_cuda_tensor_map_descriptor_layout() {
+        assert_eq!(size_of::<CudaTensorMapDescriptor>(), 128);
+        assert_eq!(align_of::<CudaTensorMapDescriptor>(), 64);
     }
 
     #[cfg(all(feature = "cutile", target_pointer_width = "64"))]

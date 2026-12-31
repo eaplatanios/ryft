@@ -23,7 +23,7 @@ use crate::Error;
 use crate::kernels::CUTILE_BLOCK_ELEMENTS;
 
 #[cfg(any(feature = "cutile", feature = "xla"))]
-use crate::CudaScalarValue;
+use crate::{CudaScalarValue, CudaTensorMapLayout};
 
 /// Binary representation carried by a [`CudaKernelArtifact`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -125,6 +125,7 @@ impl FromStr for CudaComputeCapability {
 
 /// Scalar types accepted by CUDA kernel launch arguments.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(any(feature = "cutile", feature = "xla"), derive(Serialize, Deserialize))]
 pub enum CudaScalarType {
     /// 8-bit boolean value using `0` for `false` and `1` for `true`.
     Bool,
@@ -289,6 +290,11 @@ pub enum CudaKernelParameterType {
 
     /// One by-value scalar with the specified native representation.
     Scalar(CudaScalarType),
+
+    /// One by-value `CUtensorMap` of 128 bytes aligned to 64 bytes (i.e., `.param .align 64 .b8 name[128]` in PTX).
+    /// Entries that declare `.align 128`, like those compiled with the CUDA 13 headers, also match. A kernel that reads
+    /// a descriptor from device memory takes a [`Self::DevicePointer`] instead.
+    TensorMap,
 }
 
 impl Display for CudaKernelParameterType {
@@ -296,28 +302,43 @@ impl Display for CudaKernelParameterType {
         match self {
             Self::DevicePointer => formatter.write_str("device_pointer"),
             Self::Scalar(scalar_type) => Display::fmt(scalar_type, formatter),
+            Self::TensorMap => formatter.write_str("tensor_map"),
         }
     }
 }
 
-/// Supplies a physical CUDA kernel argument from a logical array or a static scalar value.
+/// Supplies a physical CUDA kernel argument from a logical array or a static scalar value. Several arguments can come
+/// from the same array.
 #[cfg(any(feature = "cutile", feature = "xla"))]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum CudaKernelParameterBinding {
     /// Device address of the logical array at this index in canonical kernel parameter order.
     Array(usize),
 
     /// Static scalar stored directly in the launch frame, including static shape and stride components.
     Scalar(CudaScalarValue),
+
+    /// Tensor map that is encoded for the address of a logical array on each launch and passed by value. Stores round
+    /// the end of the innermost dimension up to 16 bytes, so these bytes must also lie inside the array, even if the
+    /// kernel only loads.
+    TensorMap {
+        /// Index of the logical array in canonical kernel parameter order.
+        array: usize,
+
+        /// Description of the tiles, which has the element type and rank of the array and stays inside it.
+        layout: CudaTensorMapLayout,
+    },
 }
 
 #[cfg(any(feature = "cutile", feature = "xla"))]
 impl CudaKernelParameterBinding {
     /// Returns the immutable CUDA ABI type represented by this parameter binding.
-    pub const fn r#type(self) -> CudaKernelParameterType {
+    pub const fn r#type(&self) -> CudaKernelParameterType {
         match self {
             Self::Array(_) => CudaKernelParameterType::DevicePointer,
             Self::Scalar(value) => CudaKernelParameterType::Scalar(value.r#type()),
+            Self::TensorMap { .. } => CudaKernelParameterType::TensorMap,
         }
     }
 }
@@ -478,10 +499,10 @@ impl CudaKernelAbi {
 
 /// Immutable CUDA artifact and its backend-neutral launch metadata.
 ///
-/// Equality compares [`Self::format`], canonical image bytes (i.e., treating NUL-terminated and unterminated PTX text
-/// identically), [`Self::symbol`], [`Self::target_architecture`], [`Self::launch_dimensions`], [`Self::abi`],
-/// [`Self::pointer_alignment`] and any input snapshot requirements supplied by the compiler. Hashing uses a
-/// precomputed digest of the format, canonical image and symbol alongside the other metadata.
+/// Equality compares [`Self::format`], canonical image bytes (i.e., treating NUL-terminated and unterminated PTX
+/// text identically), [`Self::symbol`], [`Self::target_architecture`], [`Self::launch_dimensions`], [`Self::abi`],
+/// [`Self::pointer_alignment`], [`Self::cluster`] and any input snapshot requirements supplied by the compiler.
+/// Hashing uses a precomputed digest of the format, canonical image and symbol alongside the other metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CudaKernelArtifact {
     /// Shared immutable artifact payload, including the digest used to identify a loaded function.
@@ -492,6 +513,9 @@ pub struct CudaKernelArtifact {
 
     /// Power-of-two alignment in bytes that every device pointer of a launch must have.
     pointer_alignment: u64,
+
+    /// Blocks per cluster that the image requires, if the producer declared them.
+    cluster: Option<[u32; 3]>,
 
     /// Dense array spans for maps that require a snapshot when an input partially overlaps the output.
     snapshots: Option<Arc<CudaInputSnapshots>>,
@@ -605,6 +629,7 @@ impl CudaKernelArtifact {
         Ok(Self {
             launch_dimensions,
             pointer_alignment: 1,
+            cluster: None,
             snapshots: None,
             payload: Arc::new(CudaKernelArtifactPayload {
                 image_digest: image_digest(format, image, &symbol),
@@ -649,6 +674,28 @@ impl CudaKernelArtifact {
             )));
         }
         Ok(Self { pointer_alignment: alignment, ..self })
+    }
+
+    /// Declares the blocks per cluster that the image requires through the PTX `.reqnctapercluster` directive.
+    ///
+    /// The image fixes this shape and CUDA forms the clusters on every launch. The declaration makes launches fail,
+    /// before enqueueing any work, when the loaded function requires a different shape. Declare `[1, 1, 1]` to rule out
+    /// a requirement. A new artifact declares nothing and accepts the shape of its image.
+    ///
+    /// The declaration also states that the grid counts blocks, so launches fail unless the grid consists of whole
+    /// clusters. The grid of an image with the PTX `.blocksareclusters` directive counts clusters instead, and the
+    /// driver does not report which of the two applies. Do not declare a cluster for such an image. XLA custom calls
+    /// and cuTile kernels that are bound to a PTX entry preserve the declaration. The cuTile compiler never declares
+    /// a cluster for code that it generates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] when any dimension is zero.
+    pub fn with_cluster(self, cluster: [u32; 3]) -> Result<Self, Error> {
+        if cluster.contains(&0) {
+            return Err(Error::invalid_argument("CUDA cluster dimensions must be non-zero"));
+        }
+        Ok(Self { cluster: Some(cluster), ..self })
     }
 
     /// Binds the overlap checks for direct execution of a subdivided map.
@@ -720,6 +767,11 @@ impl CudaKernelArtifact {
         self.pointer_alignment
     }
 
+    /// Returns the blocks per cluster declared with [`Self::with_cluster`], if any.
+    pub fn cluster(&self) -> Option<[u32; 3]> {
+        self.cluster
+    }
+
     /// Returns the immutable flattened kernel ABI.
     pub fn abi(&self) -> &CudaKernelAbi {
         &self.payload.abi
@@ -781,6 +833,139 @@ impl CudaKernelArtifact {
             image_digest: self.payload.image_digest,
             dynamic_shared_memory_bytes: self.launch_dimensions.dynamic_shared_memory_bytes(),
         }
+    }
+}
+
+/// Resources that a kernel requests from its launch and those that the driver reports for the loaded function.
+///
+/// The artifact supplies [`Self::launch_dimensions`] and [`Self::requested_cluster`]. The other values come from
+/// the driver after it has loaded the image, so they also describe machine code that the driver compiled from PTX.
+/// A compiler can compare them with its own register and memory budgets. They describe the function as it starts
+/// and do not show how many registers its warps hold after they redistribute them.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CudaKernelResources {
+    /// Requested grid, thread block and dynamic shared memory.
+    launch_dimensions: CudaKernelLaunchDimensions,
+
+    /// Requested blocks per cluster, if the artifact declares them.
+    requested_cluster: Option<[u32; 3]>,
+
+    /// Reported registers per thread at launch.
+    registers_per_thread: u32,
+
+    /// Reported limit on the threads of one block, given the registers of the function and the device.
+    maximum_threads_per_block: u32,
+
+    /// Reported local memory of one thread, which holds its stack and spilled registers.
+    local_memory_bytes: u32,
+
+    /// Reported shared memory that the image allocates statically for each block.
+    static_shared_memory_bytes: u32,
+
+    /// Reported blocks per cluster that the image requires, if any.
+    required_cluster: Option<[u32; 3]>,
+}
+
+impl CudaKernelResources {
+    /// Combines the requests of `artifact` with the values that the driver reported for its function.
+    pub(crate) fn new(
+        artifact: &CudaKernelArtifact,
+        registers_per_thread: u32,
+        maximum_threads_per_block: u32,
+        local_memory_bytes: u32,
+        static_shared_memory_bytes: u32,
+        required_cluster: Option<[u32; 3]>,
+    ) -> Self {
+        Self {
+            launch_dimensions: artifact.launch_dimensions(),
+            requested_cluster: artifact.cluster(),
+            registers_per_thread,
+            maximum_threads_per_block,
+            local_memory_bytes,
+            static_shared_memory_bytes,
+            required_cluster,
+        }
+    }
+
+    /// Checks that the function supports the requests of `artifact`, another variant of the same image, and returns its
+    /// resources with those requests.
+    pub(crate) fn for_artifact(self, artifact: &CudaKernelArtifact) -> Result<Self, Error> {
+        let launch_dimensions = artifact.launch_dimensions();
+        let threads = launch_dimensions.block().into_iter().map(u128::from).product::<u128>();
+        if threads > u128::from(self.maximum_threads_per_block) {
+            return Err(Error::invalid_argument(format!(
+                "CUDA kernel `{}` requests {} threads per block, but its loaded function uses {} registers per \
+                 thread and supports at most {} threads",
+                artifact.symbol(),
+                threads,
+                self.registers_per_thread,
+                self.maximum_threads_per_block,
+            )));
+        }
+
+        // A function without a requirement runs every block as its own cluster.
+        let requested_cluster = artifact.cluster();
+        if let Some(requested) = requested_cluster {
+            let required = self.required_cluster.unwrap_or([1; 3]);
+            if requested != required {
+                return Err(Error::invalid_argument(format!(
+                    "CUDA kernel `{}` declares a cluster of {:?} blocks, but its loaded function requires {:?}",
+                    artifact.symbol(),
+                    requested,
+                    required,
+                )));
+            }
+
+            let grid = launch_dimensions.grid();
+            if grid.iter().zip(requested).any(|(blocks, extent)| !blocks.is_multiple_of(extent)) {
+                return Err(Error::invalid_argument(format!(
+                    "CUDA kernel `{}` declares a cluster of {:?} blocks, which does not divide its grid {:?}",
+                    artifact.symbol(),
+                    requested,
+                    grid,
+                )));
+            }
+        }
+
+        Ok(Self { launch_dimensions, requested_cluster, ..self })
+    }
+
+    /// Returns the requested grid, thread block and dynamic shared memory.
+    pub const fn launch_dimensions(self) -> CudaKernelLaunchDimensions {
+        self.launch_dimensions
+    }
+
+    /// Returns the blocks per cluster that the artifact [declares](CudaKernelArtifact::with_cluster), if any.
+    pub const fn requested_cluster(self) -> Option<[u32; 3]> {
+        self.requested_cluster
+    }
+
+    /// Returns the reported number of registers that each thread holds at launch.
+    pub const fn registers_per_thread(self) -> u32 {
+        self.registers_per_thread
+    }
+
+    /// Returns the reported limit on the threads of one block. It depends on the registers of the function and on the
+    /// device.
+    pub const fn maximum_threads_per_block(self) -> u32 {
+        self.maximum_threads_per_block
+    }
+
+    /// Returns the reported local memory of one thread. A kernel that declares no local variables and makes no calls
+    /// has a non-zero value only if the assembler spilled registers.
+    pub const fn local_memory_bytes(self) -> u32 {
+        self.local_memory_bytes
+    }
+
+    /// Returns the reported shared memory that the image allocates statically for each block. The requested dynamic
+    /// shared memory adds to it.
+    pub const fn static_shared_memory_bytes(self) -> u32 {
+        self.static_shared_memory_bytes
+    }
+
+    /// Returns the reported blocks per cluster that the image requires, or [`None`] without such a requirement.
+    pub const fn required_cluster(self) -> Option<[u32; 3]> {
+        self.required_cluster
     }
 }
 
@@ -859,6 +1044,9 @@ impl CudaInputSnapshots {
 
     /// Derives the physical argument positions and byte lengths for a subdivided whole-array map. Its single final
     /// write can read its own parameter in place. Only reads through other parameters can need snapshots.
+    ///
+    /// A snapshot or a section replaces the address in one pointer slot. The written array must therefore have a single
+    /// slot, and tensor maps are rejected because they contain an address that would keep its original value.
     #[cfg(any(feature = "cutile", feature = "xla"))]
     pub(crate) fn new<Extension: KernelExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
@@ -870,7 +1058,14 @@ impl CudaInputSnapshots {
         let mut has_read_write_parameter = false;
 
         for (slot, binding) in bindings.iter().enumerate() {
-            let CudaKernelParameterBinding::Array(index) = *binding else { continue };
+            let index = match binding {
+                CudaKernelParameterBinding::Array(index) => *index,
+                CudaKernelParameterBinding::Scalar(_) => continue,
+                CudaKernelParameterBinding::TensorMap { .. } => {
+                    return Err(Error::invalid_argument("CUDA snapshots do not support tensor maps"));
+                }
+            };
+
             let reference = definition
                 .references()
                 .parameter(index)
@@ -887,7 +1082,9 @@ impl CudaInputSnapshots {
             has_read_write_parameter |= reference.access() == KernelParameterAccess::ReadWrite;
             if reference.is_mutated() {
                 if output.replace((slot, bytes, addressing.element_count())).is_some() {
-                    return Err(Error::invalid_argument("CUDA snapshots require a single written parameter"));
+                    return Err(Error::invalid_argument(
+                        "CUDA snapshots require a single pointer to a written parameter",
+                    ));
                 }
             } else {
                 inputs.push((slot, bytes));
@@ -1214,7 +1411,12 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use crate::tests::{test_artifact, test_artifact_with_bytes, test_cubin, test_fatbin};
+    #[cfg(any(feature = "cutile", feature = "xla"))]
+    use ryft_core::{ArrayType, ReferenceRead, ReferenceWrite};
+    #[cfg(any(feature = "cutile", feature = "xla"))]
+    use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter};
+
+    use crate::tests::{test_artifact, test_artifact_with_bytes, test_cubin, test_fatbin, test_resources};
 
     use super::*;
 
@@ -1443,6 +1645,7 @@ mod tests {
     fn test_cuda_kernel_parameter_type_display_equality_and_hash() {
         assert_eq!(CudaKernelParameterType::DevicePointer.to_string(), "device_pointer");
         assert_eq!(CudaKernelParameterType::Scalar(CudaScalarType::Bool).to_string(), "bool");
+        assert_eq!(CudaKernelParameterType::TensorMap.to_string(), "tensor_map");
         let parameter = CudaKernelParameterType::Scalar(CudaScalarType::U64);
         assert_eq!(format!("{parameter:?}"), "Scalar(U64)");
         let parameters = HashMap::from([(parameter, 64)]);
@@ -1463,6 +1666,12 @@ mod tests {
         assert_eq!(
             CudaKernelParameterBinding::from(CudaScalarValue::Bool(true)).r#type(),
             CudaKernelParameterType::Scalar(CudaScalarType::Bool),
+        );
+
+        let layout = CudaTensorMapLayout::new(CudaScalarType::F32, [4], [], [4]);
+        assert_eq!(
+            CudaKernelParameterBinding::TensorMap { array: 1, layout }.r#type(),
+            CudaKernelParameterType::TensorMap,
         );
     }
 
@@ -1489,7 +1698,7 @@ mod tests {
         let binding = CudaKernelParameterBinding::Array(0);
         assert_eq!(format!("{binding:?}"), "Array(0)");
         let nan_binding = CudaKernelParameterBinding::from(f32::from_bits(0x7fc0_1234));
-        let bindings = HashMap::from([(binding, "array"), (nan_binding, "nan")]);
+        let bindings = HashMap::from([(binding.clone(), "array"), (nan_binding.clone(), "nan")]);
         assert_eq!(binding, CudaKernelParameterBinding::Array(0));
         assert_ne!(binding, CudaKernelParameterBinding::Array(1));
         assert_ne!(binding, CudaKernelParameterBinding::from(0i32));
@@ -1510,6 +1719,16 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<CudaKernelParameterBinding>(invalid).unwrap_err().to_string(),
             "CUDA `f4e2m1fn` scalar storage byte `0x10` has non-zero upper padding bits",
+        );
+
+        let layout = CudaTensorMapLayout::new(CudaScalarType::F32, [8], [], [4]);
+        let map_binding = CudaKernelParameterBinding::TensorMap { array: 1, layout };
+        let mut encoded = serde_json::to_value(&map_binding).unwrap();
+        assert_eq!(serde_json::from_value::<CudaKernelParameterBinding>(encoded.clone()).unwrap(), map_binding);
+        encoded["TensorMap"]["address"] = 16.into();
+        assert_eq!(
+            serde_json::from_value::<CudaKernelParameterBinding>(encoded).unwrap_err().to_string(),
+            "unknown field `address`, expected `array` or `layout`",
         );
     }
 
@@ -1887,6 +2106,20 @@ mod tests {
     }
 
     #[test]
+    fn test_cuda_kernel_artifact_with_cluster() {
+        let artifact = test_artifact(Vec::new());
+        let clustered = artifact.clone().with_cluster([2, 1, 1]).unwrap();
+        assert_eq!(clustered.cluster(), Some([2, 1, 1]));
+        assert_eq!(clustered.with_launch_dimensions(artifact.launch_dimensions()), clustered);
+        assert_ne!(clustered, artifact);
+        assert_eq!(clustered.content_address(), artifact.content_address());
+        assert!(matches!(
+            artifact.with_cluster([2, 0, 1]),
+            Err(Error::InvalidArgument { message, .. }) if message == "CUDA cluster dimensions must be non-zero",
+        ));
+    }
+
+    #[test]
     fn test_cuda_kernel_artifact_format() {
         assert_eq!(test_artifact(Vec::new()).format(), CudaArtifactFormat::Cubin);
     }
@@ -1958,6 +2191,11 @@ mod tests {
     #[test]
     fn test_cuda_kernel_artifact_pointer_alignment() {
         assert_eq!(test_artifact(Vec::new()).pointer_alignment(), 1);
+    }
+
+    #[test]
+    fn test_cuda_kernel_artifact_cluster() {
+        assert_eq!(test_artifact(Vec::new()).cluster(), None);
     }
 
     #[test]
@@ -2191,6 +2429,62 @@ mod tests {
     }
 
     #[test]
+    fn test_cuda_kernel_resources_for_artifact() {
+        let artifact = test_artifact(Vec::new());
+        let resources = test_resources(&artifact, None);
+        assert_eq!(resources.for_artifact(&artifact), Ok(resources));
+
+        let largest = artifact.with_launch_dimensions(CudaKernelLaunchDimensions::from_1d(3, 1_024).unwrap());
+        assert_eq!(resources.for_artifact(&largest), Ok(test_resources(&largest, None)));
+        let excessive = artifact.with_launch_dimensions(CudaKernelLaunchDimensions::from_1d(3, 1_025).unwrap());
+        assert!(matches!(
+            resources.for_artifact(&excessive),
+            Err(Error::InvalidArgument { message, .. })
+                if message ==
+                    "CUDA kernel `test_kernel` requests 1025 threads per block, but its loaded function uses 16 \
+                     registers per thread and supports at most 1024 threads",
+        ));
+
+        // Without a requirement every block forms its own cluster.
+        let single = artifact.clone().with_cluster([1; 3]).unwrap();
+        assert_eq!(resources.for_artifact(&single), Ok(test_resources(&single, None)));
+        let clustered = artifact.with_cluster([1, 2, 1]).unwrap();
+        assert!(matches!(
+            resources.for_artifact(&clustered),
+            Err(Error::InvalidArgument { message, .. })
+                if message ==
+                    "CUDA kernel `test_kernel` declares a cluster of [1, 2, 1] blocks, but its loaded function \
+                     requires [1, 1, 1]",
+        ));
+
+        let resources = test_resources(&largest, Some([1, 2, 1]));
+        assert_eq!(resources.for_artifact(&clustered), Ok(test_resources(&clustered, Some([1, 2, 1]))));
+        assert!(matches!(
+            resources.for_artifact(&largest.clone().with_cluster([1, 2, 1]).unwrap()),
+            Err(Error::InvalidArgument { message, .. })
+                if message ==
+                    "CUDA kernel `test_kernel` declares a cluster of [1, 2, 1] blocks, which does not divide its grid \
+                     [3, 1, 1]",
+        ));
+
+        // Without a declaration the grid may count clusters.
+        assert_eq!(resources.for_artifact(&largest), Ok(resources));
+    }
+
+    #[test]
+    fn test_cuda_kernel_resources_accessors() {
+        let artifact = test_artifact(Vec::new()).with_cluster([1, 2, 1]).unwrap();
+        let resources = CudaKernelResources::new(&artifact, 128, 512, 40, 1_024, Some([1, 2, 1]));
+        assert_eq!(resources.launch_dimensions(), artifact.launch_dimensions());
+        assert_eq!(resources.requested_cluster(), Some([1, 2, 1]));
+        assert_eq!(resources.registers_per_thread(), 128);
+        assert_eq!(resources.maximum_threads_per_block(), 512);
+        assert_eq!(resources.local_memory_bytes(), 40);
+        assert_eq!(resources.static_shared_memory_bytes(), 1_024);
+        assert_eq!(resources.required_cluster(), Some([1, 2, 1]));
+    }
+
+    #[test]
     fn test_cuda_target_architecture_parse() {
         assert_eq!(
             CudaTargetArchitecture::parse("sm_100"),
@@ -2215,6 +2509,42 @@ mod tests {
 
         for target in ["sm_", "compute_", "sm_90A", "sm_9_0", "gfx942", "sm_99999999999999"] {
             assert_eq!(CudaTargetArchitecture::parse(target), None);
+        }
+    }
+
+    #[cfg(any(feature = "cutile", feature = "xla"))]
+    #[test]
+    fn test_cuda_input_snapshots_new() {
+        let parameters = [KernelParameterAccess::ReadOnly, KernelParameterAccess::WriteOnly]
+            .map(|access| KernelParameter::whole_array(ArrayType::new_static(DataType::F32, [8]), access).unwrap());
+        let operation = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters.to_vec()).unwrap();
+        let definition: KernelDefinition =
+            KernelDefinition::trace(operation, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
+        let kernel = definition.verify().unwrap();
+        let [input, output] = [0, 1].map(CudaKernelParameterBinding::Array);
+
+        // Every pointer to an input needs its own snapshot.
+        let bindings = [input.clone(), 8i32.into(), output.clone(), input.clone()];
+        assert_eq!(
+            CudaInputSnapshots::new(&kernel, &bindings),
+            Ok(Some(CudaInputSnapshots { output: (2, 32), inputs: vec![(0, 32), (3, 32)], section_elements: None })),
+        );
+
+        // A second address of the output would miss a section, and an encoded address cannot be replaced.
+        let layout = CudaTensorMapLayout::new(CudaScalarType::F32, [8], [], [4]);
+        let map = |array| CudaKernelParameterBinding::TensorMap { array, layout: layout.clone() };
+        for (bindings, expected) in [
+            (
+                [input.clone(), output.clone(), output.clone()],
+                "CUDA snapshots require a single pointer to a written parameter",
+            ),
+            ([input.clone(), output.clone(), map(0)], "CUDA snapshots do not support tensor maps"),
+            ([input.clone(), output.clone(), map(1)], "CUDA snapshots do not support tensor maps"),
+        ] {
+            assert!(matches!(
+                CudaInputSnapshots::new(&kernel, &bindings),
+                Err(Error::InvalidArgument { message, .. }) if message == expected,
+            ));
         }
     }
 

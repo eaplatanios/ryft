@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::artifacts::CudaInputSnapshots;
 use crate::launches::CudaLaunchParameters;
 use crate::{
-    CudaArtifactFormat, CudaComputeCapability, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaVersion, Error, ffi,
+    CudaArtifactFormat, CudaComputeCapability, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelResources,
+    CudaTensorMapLayout, CudaVersion, Error, ffi,
 };
 
 /// Maximum local memory of a thread, which holds its stack and spilled registers. CUDA has no device attribute for this
@@ -134,8 +135,8 @@ pub(super) struct CudaLoadedKernel {
     /// Canonical image byte count charged to the cache, excluding a trailing PTX terminator.
     artifact_bytes: usize,
 
-    /// Dynamic shared memory configured when loading the function.
-    configured_dynamic_shared_memory_bytes: u32,
+    /// Function requirements reported by the driver, along with the launch that loading configured the function for.
+    resources: CudaKernelResources,
 
     /// Completion events for streams with module launches or graph uploads.
     state: Mutex<CudaLoadedKernelState>,
@@ -148,16 +149,9 @@ impl CudaLoadedKernel {
         module: *mut ffi::CUmod_st,
         function: *mut ffi::CUfunc_st,
         artifact_bytes: usize,
-        configured_dynamic_shared_memory_bytes: u32,
+        resources: CudaKernelResources,
     ) -> Self {
-        Self {
-            context,
-            module,
-            function,
-            artifact_bytes,
-            configured_dynamic_shared_memory_bytes,
-            state: Mutex::default(),
-        }
+        Self { context, module, function, artifact_bytes, resources, state: Mutex::default() }
     }
 
     /// Returns the context that owns the module.
@@ -168,6 +162,12 @@ impl CudaLoadedKernel {
     /// Returns the number of artifact bytes charged to the cache.
     pub(super) fn artifact_bytes(&self) -> usize {
         self.artifact_bytes
+    }
+
+    /// Returns the resources of a launch of `artifact`, which must share this kernel's content address. Launches with
+    /// different blocks or cluster declarations share one function, so check each of them against its requirements.
+    pub(super) fn resources(&self, artifact: &CudaKernelArtifact) -> Result<CudaKernelResources, Error> {
+        self.resources.for_artifact(artifact)
     }
 }
 
@@ -199,6 +199,13 @@ pub(super) trait CudaDriverApi: Send + Sync {
 
     /// Queries the compute capability used for artifact compatibility.
     fn device_compute_capability(&self, device: i32) -> Result<CudaComputeCapability, Error>;
+
+    /// Encodes a tensor map for the array at `address` in the current context without accessing the array.
+    fn encode_tensor_map(
+        &self,
+        address: u64,
+        layout: &CudaTensorMapLayout,
+    ) -> Result<ffi::CudaTensorMapDescriptor, Error>;
 
     /// Loads an image and configures its function in the supplied current context.
     ///
@@ -409,11 +416,12 @@ impl CudaDriver {
         dimensions: CudaKernelLaunchDimensions,
         stream: *mut ffi::CUstream_st,
     ) -> Result<Arc<Mutex<CudaCompletionEvent>>, Error> {
-        if dimensions.dynamic_shared_memory_bytes() > kernel.configured_dynamic_shared_memory_bytes {
+        let requested = dimensions.dynamic_shared_memory_bytes();
+        let configured = kernel.resources.launch_dimensions().dynamic_shared_memory_bytes();
+        if requested > configured {
             return Err(Error::invalid_argument(format!(
-                "CUDA kernel requests {} bytes of dynamic shared memory, exceeding its configured limit of {} bytes",
-                dimensions.dynamic_shared_memory_bytes(),
-                kernel.configured_dynamic_shared_memory_bytes,
+                "CUDA kernel requests {requested} bytes of dynamic shared memory, exceeding its configured limit of \
+                 {configured} bytes",
             )));
         }
 
@@ -693,6 +701,14 @@ impl CudaDriverApi for CudaDriver {
             .map_err(|_| Error::internal(format!("CUDA driver returned invalid compute capability `{major}.{minor}`")))
     }
 
+    fn encode_tensor_map(
+        &self,
+        address: u64,
+        layout: &CudaTensorMapLayout,
+    ) -> Result<ffi::CudaTensorMapDescriptor, Error> {
+        layout.encode(&self.api, address)
+    }
+
     unsafe fn load_kernel(
         &self,
         context: CudaContext,
@@ -857,11 +873,41 @@ impl CudaDriverApi for CudaDriver {
                 )?;
             }
 
-            Ok(requested)
+            let unsigned = |value: i32| {
+                u32::try_from(value)
+                    .map_err(|_| Error::internal(format!("CUDA driver returned negative function attribute {value}")))
+            };
+
+            // CUDA reports zero for every dimension when the function requires no cluster.
+            let cluster = [
+                unsigned(attribute(ffi::FUNCTION_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH)?)?,
+                unsigned(attribute(ffi::FUNCTION_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT)?)?,
+                unsigned(attribute(ffi::FUNCTION_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH)?)?,
+            ];
+            let required_cluster = (!cluster.contains(&0)).then_some(cluster);
+
+            // Every launch of such a kernel fails without running it. A captured graph would instead run each block as
+            // its own cluster, which the kernel does not expect either.
+            if required_cluster.is_none() && attribute(ffi::FUNCTION_ATTRIBUTE_CLUSTER_SIZE_MUST_BE_SET)? != 0 {
+                return Err(Error::invalid_argument(format!(
+                    "CUDA kernel `{}` must run in clusters but does not fix their shape. Set it with the PTX directive \
+                     `.reqnctapercluster`",
+                    artifact.symbol(),
+                )));
+            }
+
+            Ok(CudaKernelResources::new(
+                artifact,
+                unsigned(attribute(ffi::FUNCTION_ATTRIBUTE_NUM_REGS)?)?,
+                unsigned(attribute(ffi::FUNCTION_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?)?,
+                unsigned(local_memory_bytes)?,
+                unsigned(static_shared_memory_bytes)?,
+                required_cluster,
+            ))
         });
 
-        let configured_dynamic_shared_memory_bytes = match function_result {
-            Ok(bytes) => bytes,
+        let resources = match function_result {
+            Ok(resources) => resources,
             Err(error) => {
                 // SAFETY: `module` has never been published or launched and its load context is still current.
                 return Err(
@@ -873,13 +919,7 @@ impl CudaDriverApi for CudaDriver {
             }
         };
 
-        Ok(CudaLoadedKernel::new(
-            context,
-            module,
-            function,
-            artifact.image().len(),
-            configured_dynamic_shared_memory_bytes,
-        ))
+        Ok(CudaLoadedKernel::new(context, module, function, artifact.image().len(), resources))
     }
 
     unsafe fn prepare(
@@ -1437,8 +1477,11 @@ pub(super) mod tests {
 
     use crate::graphs::tests::resolve as resolve_graph;
     use crate::launches::tests::test_stream;
-    use crate::tests::{CLEANUP_ERROR_TEST_LOCK, test_artifact, test_fatbin};
-    use crate::{CudaKernelAbi, CudaKernelLaunch};
+    use crate::tests::{CLEANUP_ERROR_TEST_LOCK, test_artifact, test_fatbin, test_resources};
+    use crate::{
+        CudaKernelAbi, CudaKernelLaunch, CudaScalarType, CudaTensorMapFill, CudaTensorMapL2Promotion,
+        CudaTensorMapSwizzle,
+    };
 
     #[cfg(feature = "cutile")]
     use crate::collectives::storage::tests::resolve as resolve_storage;
@@ -1483,6 +1526,21 @@ pub(super) mod tests {
 
         /// Local memory bytes that the kernel needs per thread.
         local_memory: i32,
+
+        /// Registers per thread of the loaded function.
+        registers: i32,
+
+        /// Maximum threads per block of the loaded function.
+        maximum_threads: i32,
+
+        /// Blocks per cluster that the loaded function requires, or zeros without a requirement.
+        cluster: [i32; 3],
+
+        /// Whether the loaded function must run in clusters.
+        explicit_cluster: bool,
+
+        /// Scalar arguments of the last tensor map in declaration order, followed by its four arrays.
+        tensor_map: Option<([u64; 7], [Vec<u64>; 4])>,
 
         /// Context handles passed to the setter.
         selected_contexts: Vec<usize>,
@@ -1568,6 +1626,11 @@ pub(super) mod tests {
                 capability: [9, 0],
                 shared_memory: [49_152, 98_304, 1_024],
                 local_memory: 524_288,
+                registers: 24,
+                maximum_threads: 1_024,
+                cluster: [0; 3],
+                explicit_cluster: false,
+                tensor_map: None,
                 selected_contexts: Vec::new(),
                 image_length: None,
                 image_address: 0,
@@ -1682,6 +1745,7 @@ pub(super) mod tests {
             b"cuStreamIsCapturing" => stream_is_capturing as ffi::CuStreamIsCapturing as *mut c_void,
             b"cuFuncGetAttribute" => function_get_attribute as ffi::CuFuncGetAttribute as *mut c_void,
             b"cuFuncSetAttribute" => function_set_attribute as ffi::CuFuncSetAttribute as *mut c_void,
+            b"cuTensorMapEncodeTiled" => tensor_map_encode_tiled as ffi::CuTensorMapEncodeTiled as *mut c_void,
             b"cuModuleLoadDataEx" => module_load_data_ex as ffi::CuModuleLoadDataEx as *mut c_void,
             b"cuModuleUnload" => module_unload as ffi::CuModuleUnload as *mut c_void,
             b"cuModuleGetFunction" => module_get_function as ffi::CuModuleGetFunction as *mut c_void,
@@ -1732,12 +1796,14 @@ pub(super) mod tests {
 
     /// Returns a configured borrowed kernel with an explicit module handle.
     fn test_kernel_with_module(module: usize) -> CudaLoadedKernel {
+        let artifact = test_artifact(Vec::new())
+            .with_launch_dimensions(CudaKernelLaunchDimensions::new([1; 3], [1; 3], 97_280).unwrap());
         CudaLoadedKernel::new(
             CudaContext::new(11usize as *mut _, 123, 2),
             module as *mut _,
             33usize as *mut _,
             64,
-            97_280,
+            test_resources(&artifact, None),
         )
     }
 
@@ -1876,11 +1942,18 @@ pub(super) mod tests {
         }
         STATE.with_borrow_mut(|state| {
             state.function_attribute_queries.push((attribute, function as usize));
-            let bytes = match attribute {
+            let reported = match attribute {
+                ffi::FUNCTION_ATTRIBUTE_MAX_THREADS_PER_BLOCK => state.maximum_threads,
+                ffi::FUNCTION_ATTRIBUTE_SHARED_SIZE_BYTES => state.shared_memory[2],
                 ffi::FUNCTION_ATTRIBUTE_LOCAL_SIZE_BYTES => state.local_memory,
-                _ => state.shared_memory[2],
+                ffi::FUNCTION_ATTRIBUTE_NUM_REGS => state.registers,
+                ffi::FUNCTION_ATTRIBUTE_CLUSTER_SIZE_MUST_BE_SET => state.explicit_cluster.into(),
+                ffi::FUNCTION_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH => state.cluster[0],
+                ffi::FUNCTION_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT => state.cluster[1],
+                ffi::FUNCTION_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH => state.cluster[2],
+                attribute => panic!("unexpected function attribute {attribute}"),
             };
-            unsafe { *value = bytes };
+            unsafe { *value = reported };
         });
         result
     }
@@ -1892,6 +1965,49 @@ pub(super) mod tests {
             return 400;
         }
         STATE.with_borrow_mut(|state| state.function_attributes.push((function as usize, attribute, value)));
+        result
+    }
+
+    /// Records every argument and fills the descriptor with a recognizable byte.
+    unsafe extern "C" fn tensor_map_encode_tiled(
+        map: *mut ffi::CudaTensorMapDescriptor,
+        element_format: u32,
+        rank: u32,
+        address: *mut c_void,
+        dimensions: *const u64,
+        strides: *const u64,
+        tile: *const u32,
+        element_strides: *const u32,
+        interleave: u32,
+        swizzle: u32,
+        l2_promotion: u32,
+        fill: u32,
+    ) -> i32 {
+        let result = record("cuTensorMapEncodeTiled");
+        let scalars = [
+            element_format.into(),
+            rank.into(),
+            address.addr() as u64,
+            interleave.into(),
+            swizzle.into(),
+            l2_promotion.into(),
+            fill.into(),
+        ];
+
+        // SAFETY: The caller supplies one entry per dimension, and one fewer for the strides, with an aligned output.
+        unsafe {
+            let rank = rank as usize;
+            let widen =
+                |values: *const u32| std::slice::from_raw_parts(values, rank).iter().map(|&v| v.into()).collect();
+            let arrays = [
+                std::slice::from_raw_parts(dimensions, rank).to_vec(),
+                std::slice::from_raw_parts(strides, rank - 1).to_vec(),
+                widen(tile),
+                widen(element_strides),
+            ];
+            STATE.with_borrow_mut(|state| state.tensor_map = Some((scalars, arrays)));
+            map.write(ffi::CudaTensorMapDescriptor([7; 16]));
+        }
         result
     }
 
@@ -2437,6 +2553,34 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn test_cuda_driver_encode_tensor_map() {
+        let driver = test_driver();
+        let layout = CudaTensorMapLayout::new(CudaScalarType::BF16, [128, 64, 8], [256, 16_384], [64, 32, 1])
+            .with_swizzle(CudaTensorMapSwizzle::Bytes128)
+            .with_l2_promotion(CudaTensorMapL2Promotion::Bytes128)
+            .with_fill(CudaTensorMapFill::Nan);
+        assert_eq!(driver.encode_tensor_map(0x1000, &layout), Ok(ffi::CudaTensorMapDescriptor([7; 16])));
+        assert_eq!(
+            STATE.with_borrow(|state| state.tensor_map.clone()),
+            Some(([9, 3, 0x1000, 0, 3, 2, 1], [vec![128, 64, 8], vec![256, 16_384], vec![64, 32, 1], vec![1; 3]])),
+        );
+
+        fail("cuTensorMapEncodeTiled", [801]);
+        assert!(matches!(
+            driver.encode_tensor_map(0x1000, &layout),
+            Err(Error::Driver { operation, code: 801, .. }) if operation == "cuTensorMapEncodeTiled",
+        ));
+
+        // An invalid description never reaches the driver.
+        assert!(matches!(
+            driver.encode_tensor_map(0x1008, &layout),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "a CUDA tensor map requires an array aligned to 16 bytes",
+        ));
+        assert_eq!(calls(), ["cuTensorMapEncodeTiled"; 2]);
+    }
+
+    #[test]
     fn test_cuda_driver_load_kernel() {
         let driver = test_driver();
         let artifact = test_artifact(Vec::new());
@@ -2447,13 +2591,16 @@ pub(super) mod tests {
         assert_eq!(kernel.module, test_kernel().module);
         assert_eq!(kernel.function, test_kernel().function);
         assert_eq!(kernel.artifact_bytes, artifact.bytes().len());
-        assert_eq!(kernel.configured_dynamic_shared_memory_bytes, 128);
+        assert_eq!(kernel.resources, CudaKernelResources::new(&artifact, 24, 1_024, 524_288, 1_024, None));
         assert_eq!(STATE.with_borrow(|state| state.image.clone()), artifact.bytes());
         assert_eq!(STATE.with_borrow(|state| state.symbol.clone()), artifact.symbol().as_bytes());
         assert_eq!(STATE.with_borrow(|state| state.load_options), (0, 0, 0));
         assert_eq!(STATE.with_borrow(|state| state.function_attributes.clone()), Vec::<(usize, i32, i32)>::new());
         assert_eq!(STATE.with_borrow(|state| state.device_attributes.clone()), [(8, 2), (97, 2)]);
-        assert_eq!(STATE.with_borrow(|state| state.function_attribute_queries.clone()), [(3, 33), (1, 33)]);
+        assert_eq!(
+            STATE.with_borrow(|state| state.function_attribute_queries.clone()),
+            [3, 1, 11, 12, 13, 10, 4, 0].map(|attribute| (attribute, 33)),
+        );
         assert_eq!(STATE.with_borrow(|state| state.inspected_modules.clone()), [22]);
         assert_eq!(
             STATE.with_borrow(|state| state.calls.clone()),
@@ -2464,6 +2611,12 @@ pub(super) mod tests {
                 "cuFuncGetAttribute",
                 "cuDeviceGetAttribute",
                 "cuDeviceGetAttribute",
+                "cuFuncGetAttribute",
+                "cuFuncGetAttribute",
+                "cuFuncGetAttribute",
+                "cuFuncGetAttribute",
+                "cuFuncGetAttribute",
+                "cuFuncGetAttribute",
             ],
         );
 
@@ -2472,13 +2625,13 @@ pub(super) mod tests {
         let at_default =
             artifact.with_launch_dimensions(CudaKernelLaunchDimensions::new([1, 2, 3], [4, 5, 6], 48_128).unwrap());
         let kernel = unsafe { driver.load_kernel(test_kernel().context, &at_default) }.unwrap();
-        assert_eq!(kernel.configured_dynamic_shared_memory_bytes, 48_128);
+        assert_eq!(kernel.resources.launch_dimensions(), at_default.launch_dimensions());
         assert_eq!(STATE.with_borrow(|state| state.function_attributes.clone()), Vec::<(usize, i32, i32)>::new());
 
         let opt_in =
             artifact.with_launch_dimensions(CudaKernelLaunchDimensions::new([1, 2, 3], [4, 5, 6], 65_536).unwrap());
         let kernel = unsafe { driver.load_kernel(test_kernel().context, &opt_in) }.unwrap();
-        assert_eq!(kernel.configured_dynamic_shared_memory_bytes, 65_536);
+        assert_eq!(kernel.resources.launch_dimensions(), opt_in.launch_dimensions());
         assert_eq!(STATE.with_borrow(|state| state.function_attributes.clone()), [(33, 8, 65_536)]);
 
         let excessive =
@@ -2495,6 +2648,43 @@ pub(super) mod tests {
                 if message ==
                     "CUDA kernel `test_kernel` requests 97281 bytes of dynamic shared memory, exceeding the \
                      97280-byte limit on CUDA device 2",
+        ));
+        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
+    }
+
+    #[test]
+    fn test_cuda_driver_load_kernel_cluster() {
+        let driver = test_driver();
+        let artifact = test_artifact(Vec::new());
+        STATE.with_borrow_mut(|state| {
+            state.image_length = Some(artifact.bytes().len());
+            state.cluster = [2, 1, 1];
+            state.explicit_cluster = true;
+        });
+        let kernel = unsafe { driver.load_kernel(test_kernel().context, &artifact) }.unwrap();
+        assert_eq!(kernel.resources.required_cluster(), Some([2, 1, 1]));
+
+        STATE.with_borrow_mut(|state| {
+            state.unloaded_modules.clear();
+            state.cluster = [0; 3];
+        });
+        assert!(matches!(
+            unsafe { driver.load_kernel(test_kernel().context, &artifact) },
+            Err(CudaKernelLoadError::NoModule(Error::InvalidArgument { message, .. }))
+                if message ==
+                    "CUDA kernel `test_kernel` must run in clusters but does not fix their shape. Set it with the PTX \
+                     directive `.reqnctapercluster`",
+        ));
+        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
+
+        STATE.with_borrow_mut(|state| {
+            state.unloaded_modules.clear();
+            state.cluster = [-1, 1, 1];
+        });
+        assert!(matches!(
+            unsafe { driver.load_kernel(test_kernel().context, &artifact) },
+            Err(CudaKernelLoadError::NoModule(Error::Internal { message, .. }))
+                if message == "CUDA driver returned negative function attribute -1",
         ));
         assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
     }

@@ -10,26 +10,28 @@ use std::ptr::{self, NonNull};
 
 use crate::drivers::{CudaContext, CudaDriver, CudaDriverApi, CudaKernelLoadError, CudaLoadedKernel, CudaUnloadError};
 use crate::launches::CudaLaunchParameters;
-use crate::{
-    CudaDevicePointer, CudaKernelArgument, CudaKernelArtifact, CudaKernelLaunch, CudaStream, CudaVersion, Error, ffi,
-};
+use crate::{CudaDevicePointer, CudaKernelArtifact, CudaKernelLaunch, CudaStream, CudaVersion, Error, ffi};
 
 /// A fixed sequence of CUDA kernel launches captured on one externally owned stream.
 ///
 /// [`Self::capture`] checks the bindings, loads a private set of modules, records the launches and any input copies,
 /// instantiates the graph and waits for its upload. The [ordinary launcher](crate::CudaKernelLauncher) cannot evict
 /// these modules. Neither the launch frames nor the original artifact bytes need to outlive capture. The stream and
-/// caller-supplied device allocations are borrowed for `'o`. Keep the owning context current on this thread. The graph
-/// owns any temporary storage needed to preserve partially overlapping inputs.
+/// caller-supplied device allocations are borrowed for `'o`, including the arrays that
+/// [tensor maps](crate::CudaTensorMap) address. Keep the owning context current on this thread. The graph owns any
+/// temporary storage needed to preserve partially overlapping inputs.
 ///
-/// Each [`Self::launch`] enqueues the same commands, pointers and scalar arguments. You can update metadata, state and
-/// weights in place on the captured stream. To change a device address or a scalar passed by value, capture a
+/// Each [`Self::launch`] enqueues the same commands, pointers, scalars and tensor maps. You can update metadata, state
+/// and weights in place on the captured stream. To change a device address or an argument passed by value, capture a
 /// replacement graph. Stop submitting to the old graph and [shut it down](Self::shutdown) before reclaiming its
 /// resources. A failed replacement leaves the original graph intact.
 ///
 /// Replay is asynchronous. Wait with [`Self::synchronize`] before consuming results on the host. Prefer explicit
 /// shutdown, which drains outstanding work and reports errors directly. Dropping an open graph attempts the same
 /// cleanup and records failures for [`Error::take_cleanup_errors`]. A failed wait never permits early module unload.
+///
+/// Nsight Systems records a correlation identifier of zero for every kernel of an uploaded graph. To separate the
+/// kernels of a node-level trace, use the graph and node identifiers.
 pub struct CudaKernelGraph<'o> {
     /// Owns the driver library for every retained native handle.
     driver: CudaDriver,
@@ -84,22 +86,24 @@ impl<'o> CudaKernelGraph<'o> {
     /// # Errors
     ///
     /// Returns an error if the required driver or graph functions are unavailable, a launch has an invalid argument,
-    /// target, stream or device allocation, or the driver fails to prepare, capture or upload the graph. The ordinary
-    /// launcher and XLA provider still reject externally capturing streams.
+    /// target, stream or device allocation, or the driver fails to prepare, capture or upload the graph. Each loaded
+    /// function must also support its launch as described on
+    /// [`CudaKernelLauncher::resources`](crate::CudaKernelLauncher::resources).
+    /// The ordinary launcher and XLA provider still reject externally capturing streams.
     ///
     /// # Safety
     ///
     /// The caller supplies external CUDA resources. Uphold the image, ABI and argument requirements of
     /// [`CudaKernelLauncher::launch`](crate::CudaKernelLauncher::launch) for each command. Use a single live,
     /// exclusively controlled non-default stream and device allocations from its context. Exclude competing capture,
-    /// stream submissions and context teardown throughout capture. Do not use managed, peer or host-mapped memory. The
-    /// driver checks identities but cannot verify pointer bounds or kernel behavior.
+    /// stream submissions and context teardown throughout capture. Do not use managed, peer or host-mapped memory.
+    /// The driver checks identities but cannot verify pointer bounds or kernel behavior.
     ///
     /// Keep the context, stream and allocations alive until successful shutdown or successful destruction, including
     /// after any submission error. Keep the context current and exclude concurrent stream capture when releasing the
     /// graph, including on drop. If cleanup cannot establish completion or destroy a graph, retain the affected
-    /// resources until the external owner tears down the context. This includes failures reported during rollback or by
-    /// [`Error::take_cleanup_errors`].
+    /// resources until the external owner tears down the context. This includes failures reported during rollback
+    /// or by [`Error::take_cleanup_errors`].
     ///
     /// # Examples
     ///
@@ -183,13 +187,15 @@ impl<'o> CudaKernelGraph<'o> {
             artifact.validate_device_compatibility(context.device(), capability)?;
 
             for argument in launch.arguments() {
-                if let CudaKernelArgument::DevicePointer(pointer) = argument
-                    && let Entry::Vacant(entry) = bindings.entry(*pointer)
+                // A tensor map embeds the address of its array, so every replay also accesses that array.
+                if let Some(pointer) = argument.device_pointer()
+                    && let Entry::Vacant(entry) = bindings.entry(pointer)
                 {
-                    entry.insert(graph.allocation_id(*pointer)?);
+                    entry.insert(graph.allocation_id(pointer)?);
                 }
             }
         }
+
         graph.bindings = bindings.into_iter().collect();
 
         // SAFETY: All targets and bindings have been validated. The caller controls the stream and guarantees
@@ -346,6 +352,9 @@ impl<'o> CudaKernelGraph<'o> {
                     *entry.insert(self.kernels.len() - 1)
                 }
             };
+
+            // Variants of one image share its module but can request different blocks or clusters.
+            self.kernels[index].resources(artifact)?;
 
             let parameters = CudaLaunchParameters::new(artifact, launch)?;
             scratch_bytes = scratch_bytes.max(parameters.scratch_bytes());
@@ -552,7 +561,7 @@ pub(super) mod tests {
     use ryft_macros::kernel;
 
     use crate::drivers::tests::{calls, captured_scalars, fail, graph_driver, record, set_stream};
-    use crate::launches::tests::{test_device_pointer, test_stream};
+    use crate::launches::tests::{test_device_pointer, test_stream, test_tensor_map};
     use crate::tests::{CLEANUP_ERROR_TEST_LOCK, test_artifact};
     use crate::{CudaKernelParameterType, CudaScalarType};
 
@@ -565,7 +574,7 @@ pub(super) mod tests {
     #[cfg(feature = "cutile")]
     use crate::launches::tests::{shifted_copy, shifted_sum};
     #[cfg(feature = "cutile")]
-    use crate::{CudaKernelLauncher, CudaKernelParameterBinding};
+    use crate::{CudaKernelArgument, CudaKernelLauncher, CudaKernelParameterBinding};
 
     use super::*;
 
@@ -815,6 +824,7 @@ pub(super) mod tests {
             let arguments = kernel.arguments().iter().map(|binding| match *binding {
                 CudaKernelParameterBinding::Array(index) => CudaKernelArgument::from(arrays[index]),
                 CudaKernelParameterBinding::Scalar(value) => CudaKernelArgument::from(value),
+                CudaKernelParameterBinding::TensorMap { .. } => unreachable!(),
             });
             CudaKernelLaunch::new(self.stream(), arguments.collect::<Vec<_>>())
         }
@@ -923,6 +933,53 @@ pub(super) mod tests {
         assert!(!trace.contains(&"cuCtxSynchronize"));
 
         assert_eq!(graph.shutdown(), Ok(()));
+    }
+
+    #[test]
+    fn test_cuda_kernel_graph_capture_tensor_map() {
+        let artifact = test_artifact(vec![
+            CudaKernelParameterType::TensorMap,
+            CudaKernelParameterType::Scalar(CudaScalarType::U32),
+        ]);
+        let launch = CudaKernelLaunch::new(test_stream(42), [test_tensor_map(100).into(), 3u32.into()]);
+        let launches = [(&artifact, &launch)];
+        let stream = CudaKernelGraph::validate_launches(&launches).unwrap();
+        let driver = graph_driver(&artifact);
+        RESPONSES.with_borrow_mut(|responses| *responses = Responses { nodes: 1, ..Responses::default() });
+
+        // SAFETY: Only the mock driver receives this validated synthetic frame.
+        let mut graph = unsafe { CudaKernelGraph::capture_with_driver(driver, stream, &launches) }.unwrap();
+        assert_eq!(captured_scalars(), [3]);
+        assert_eq!(unsafe { graph.launch() }, Ok(()));
+
+        // Replacing the allocation that the descriptor addresses invalidates the graph.
+        RESPONSES.with_borrow_mut(|responses| responses.allocation += 1);
+        assert!(matches!(
+            unsafe { graph.launch() },
+            Err(Error::InvalidArgument { message, .. })
+                if message == "a captured CUDA graph allocation has been replaced",
+        ));
+        assert_eq!(graph.shutdown(), Ok(()));
+    }
+
+    #[test]
+    fn test_cuda_kernel_graph_capture_cluster() {
+        let artifact = test_artifact(Vec::new()).with_cluster([2, 1, 1]).unwrap();
+        let launch = CudaKernelLaunch::new(test_stream(42), []);
+        let launches = [(&artifact, &launch)];
+        let stream = CudaKernelGraph::validate_launches(&launches).unwrap();
+        let driver = graph_driver(&artifact);
+
+        // SAFETY: The mock driver loads a function without clusters, so nothing is ever enqueued.
+        assert!(matches!(
+            unsafe { CudaKernelGraph::capture_with_driver(driver, stream, &launches) },
+            Err(Error::InvalidArgument { message, .. })
+                if message ==
+                    "CUDA kernel `test_kernel` declares a cluster of [2, 1, 1] blocks, but its loaded function \
+                     requires [1, 1, 1]",
+        ));
+        assert!(!calls().contains(&"cuStreamBeginCapture"));
+        assert_eq!(calls().last(), Some(&"cuModuleUnload"));
     }
 
     #[cfg(feature = "cutile")]
