@@ -126,6 +126,7 @@ use crate::kernels::gpu::lowering::{
     append, element_count, is_whole_reference_transforms, is_whole_slice, shape,
 };
 use crate::kernels::gpu::operations::AtomicOperation;
+use crate::kernels::gpu::scheduling::WarpRole;
 use crate::kernels::gpu::scheduling::placement::Completion;
 use crate::kernels::gpu::scheduling::split_products::{REDUCTION_SLAB, SplitProductStep};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
@@ -565,6 +566,9 @@ impl<'c, 't> Lowering<'c, 't> {
     /// kernel has an [elected thread](Warp::elected), the one in the same warp issues the copies instead. The recorded
     /// events still name the first thread, because the election decides at run time.
     pub(super) fn copy_issuer(&self) -> u32 {
+        if let Some(threads) = self.warp_layout.as_ref().and_then(|layout| layout.threads(WarpRole::Copy)) {
+            return threads.start as u32;
+        }
         if self.specialized || self.explicit_copy_warp { self.synchronization[0].participants().get() - 32 } else { 0 }
     }
 
@@ -1347,7 +1351,10 @@ impl<'c, 't> Lowering<'c, 't> {
             TmaWindow::Whole => return emit(block, slabs[0].0, &[zero; 5][..destination.shape.len()]),
             TmaWindow::Rows([_, columns]) => columns.min(256),
             TmaWindow::Swizzled(_) | TmaWindow::Interleaved(_) => 32,
-            TmaWindow::Gather(_) | TmaWindow::Image(_) => unreachable!("a load cannot reduce"),
+            TmaWindow::Gather(_) | TmaWindow::Image(_) | TmaWindow::Folded { .. } => {
+                unreachable!("a load cannot reduce")
+            }
+            TmaWindow::PackedRows { .. } => unreachable!("a packed output cannot reduce"),
         };
 
         // A masked tile may have an offset that aliases the next row. Check both extents before decoding it.
@@ -1389,7 +1396,12 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Waits for all but the newest `remaining` bulk groups of the issuing thread. If `reads_only` is `true`, the wait
     /// only covers the reads of the shared source, which permits shared memory reuse while the global updates are still
     /// in flight. Bulk groups are separate from the `cp.async` groups of the same thread.
-    fn wait_stores(&self, block: &mut DetachedBlock<'c, 't>, remaining: usize, reads_only: bool) -> Result<(), Error> {
+    pub(super) fn wait_stores(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        remaining: usize,
+        reads_only: bool,
+    ) -> Result<(), Error> {
         let depth = self.mlir_context.integer_attribute(self.mlir_context.signless_integer_type(32), remaining as i64);
         let attributes = [("group", depth.as_ref()), ("read", self.mlir_context.unit_attribute().as_ref())];
         block.append_operation(nvvm::cp_async_bulk_wait_group(
@@ -1493,6 +1505,8 @@ impl<'c, 't> Lowering<'c, 't> {
             | Participants::CopyWarp
             | Participants::Thread(_)
             | Participants::FirstWarp
+            | Participants::Role(_)
+            | Participants::Issuer(_)
             | Participants::PairLeader => unreachable!(),
         }
     }
@@ -1592,17 +1606,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let column = lowering.index(body, column)?;
                 let start = append(body, arith::addi(start, column, lowering.location)?)?;
                 let [first, row, group] = lowering.matrix_coordinates(body, slab, &[row, start])?;
-                let descriptor = lowering.tma_descriptors[&(slab.input(), TmaWindow::Swizzled(slab.shape()))];
-                let source = lowering.shared_pointer_at(body, slot)?;
-                let segments = lowering.mlir_context.dense_i32_array_attribute(&[1, 1, 3, 0, 0])?;
-                body.append_operation(nvvm::cp_async_bulk_tensor_global_shared_cta(
-                    &[descriptor, source, first, row, group],
-                    &[],
-                    &[("operandSegmentSizes", segments.as_ref())],
-                    false,
-                    lowering.location,
-                )?)?;
-
+                lowering.store_panel(body, slab, slot, [first, row, group])?;
                 body.append_operation(nvvm::cp_async_bulk_commit_group(&[], &[], &[], false, lowering.location)?)?;
 
                 Ok(())
@@ -1611,6 +1615,30 @@ impl<'c, 't> Lowering<'c, 't> {
 
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
         self.with_participants(block, issuer, |lowering, body| lowering.wait_stores(body, 0, false))
+    }
+
+    /// Issues one rank-three store from the shared byte address `slot`. The caller commits the group after issuing
+    /// every panel that shares a completion. The coordinates run from the fastest to the slowest axis.
+    pub(super) fn store_panel(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        panel: MatrixCopy,
+        slot: KernelValue<'c, 't>,
+        [x, y, z]: [KernelValue<'c, 't>; 3],
+    ) -> Result<(), Error> {
+        let descriptor = self.tma_descriptors.get(&(panel.input(), panel.window())).ok_or_else(|| Error::Invalid {
+            message: "a matrix output requires a tensor map for each panel shape".to_owned(),
+        })?;
+        let source = self.shared_pointer_at(block, slot)?;
+        let segments = self.mlir_context.dense_i32_array_attribute(&[1, 1, 3, 0, 0])?;
+        block.append_operation(nvvm::cp_async_bulk_tensor_global_shared_cta(
+            &[*descriptor, source, x, y, z],
+            &[],
+            &[("operandSegmentSizes", segments.as_ref())],
+            false,
+            self.location,
+        )?)?;
+        Ok(())
     }
 
     /// Adds this block's 64 rows of a split product in tensor memory to a global window. The four reduction
@@ -1757,10 +1785,16 @@ impl<'c, 't> Lowering<'c, 't> {
     /// The offset is therefore `row * 128 ^ (row % 8) * 16`, where the row is the thread index modulo 128. The shared
     /// buffers of all reductions and stores that stage slabs start on a 1024-byte boundary.
     fn slab_offset(&self, block: &mut DetachedBlock<'c, 't>) -> Result<KernelValue<'c, 't>, Error> {
-        let row = append(
-            block,
-            arith::index_castui(self.thread, self.mlir_context.signless_integer_type(32), self.location)?,
-        )?;
+        self.slab_row_offset(block, self.thread)
+    }
+
+    /// Returns the swizzled byte offset of `row` modulo 128 within one slab.
+    pub(super) fn slab_row_offset(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        row: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let row = append(block, arith::index_castui(row, self.mlir_context.signless_integer_type(32), self.location)?)?;
         let mask = self.integer(block, 32, 127)?;
         let row = append(block, arith::andi(row, mask, self.location)?)?;
         let stride = self.integer(block, 32, 128)?;
@@ -1782,7 +1816,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `offset`: Swizzled byte offset of the row from [`slab_offset`](Self::slab_offset).
     ///   - `words`: Vector with the row's values as 32-bit words.
     ///   - `range`: Elements of `words` to store, in multiples of four. The first one goes to column zero of the slab.
-    fn stage_slab(
+    pub(super) fn stage_slab(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         slot: KernelValue<'c, 't>,
@@ -1901,7 +1935,8 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     /// # Parameters
     ///
-    ///   - `starts`: First row and column of the window in the source matrix, in elements.
+    ///   - `starts`: Physical row and column in the source matrix, in elements. For a folded matrix the column includes
+    ///     both the first member and its channel offset.
     ///   - `destination`: Shared pointer that receives the window.
     ///   - `load`: [`TmaLoad::Matrix`] with the number of cooperating blocks for a tensor memory product,
     ///     [`TmaLoad::Tile`] for a WGMMA product or a strided tile, and [`TmaLoad::Multicast`] for one half of a tile
@@ -1924,11 +1959,100 @@ impl<'c, 't> Lowering<'c, 't> {
                 vec![first, first, group, append(block, arith::divui(row, rows, self.location)?)?]
             }
             TmaWindow::Rows(_) => vec![first, group, row],
+            TmaWindow::Folded { channels, .. } => {
+                self.folded_coordinates(block, [first, row, group], channels / matrix.group())?.to_vec()
+            }
+            TmaWindow::PackedRows { .. } => unreachable!("packed inputs use copy_packed_input"),
             _ => vec![first, row, group],
         };
 
         let descriptor = self.tma_descriptors[&(matrix.input(), matrix.window())];
         self.issue_tma(block, descriptor, &coordinates, destination, barrier, load)
+    }
+
+    /// The physical column in swizzle groups splits into a member and a panel within that member. The native
+    /// instruction takes its coordinates fastest axis first.
+    fn folded_coordinates(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        [first, row, group]: [KernelValue<'c, 't>; 3],
+        groups_per_member: usize,
+    ) -> Result<[KernelValue<'c, 't>; 4], Error> {
+        let groups = self.integer(block, 32, groups_per_member as u64)?;
+        let member = append(block, arith::divui(group, groups, self.location)?)?;
+        let panel = append(block, arith::remui(group, groups, self.location)?)?;
+        Ok([first, member, row, panel])
+    }
+
+    /// Transfers the panels of one group of 128 logical rows. Global coordinates select the channel, member and
+    /// physical row in that order. Each 128-byte swizzled panel starts at a 16 KiB boundary relative to the group.
+    /// The same mapping serves the input and output directions.
+    pub(super) fn packed_panels(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        matrix: MatrixCopy,
+        window: &Reference<'c, 't>,
+        group: usize,
+        access: ReferenceAccessMode,
+        mut transfer: impl FnMut(&mut DetachedBlock<'c, 't>, usize, [KernelValue<'c, 't>; 3]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let TmaWindow::PackedRows { rows, members, channels } = matrix.window() else {
+            return Err(Error::Invalid { message: "a packed transfer requires a packed row tensor map".into() });
+        };
+
+        let groups = matrix.packed_groups().unwrap();
+        if group >= groups
+            || window.buffer.owner != matrix.input()
+            || window.shape != [groups * rows, members * channels]
+            || window.buffer.r#type.data_type() != matrix.data_type()
+        {
+            return Err(Error::Invalid {
+                message: "a packed transfer must select a complete group of its parameter window".into(),
+            });
+        }
+
+        self.record_access(&window.buffer, access);
+
+        let [row, column] = self.matrix_origin(block, window)?;
+        let start = self.index(block, group * rows)?;
+        let row = append(block, arith::addi(row, start, self.location)?)?;
+        let width = self.index(block, channels)?;
+        let member = append(block, arith::divui(column, width, self.location)?)?;
+        let word = self.mlir_context.signless_integer_type(32);
+        let row = append(block, arith::index_castui(row, word, self.location)?)?;
+        let member = append(block, arith::index_castui(member, word, self.location)?)?;
+
+        for (index, column) in (0..channels).step_by(matrix.group()).enumerate() {
+            let channel = self.integer(block, 32, column as u64)?;
+            transfer(block, index * matrix.bytes(), [channel, member, row])?;
+        }
+
+        Ok(())
+    }
+
+    /// Loads one complete group of a read-only packed matrix. The caller supplies the shared pointer to the start of
+    /// this group and charges its full byte count to the barrier before the first panel.
+    pub(super) fn copy_packed_input(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        matrix: MatrixCopy,
+        window: &Reference<'c, 't>,
+        group: usize,
+        destination: KernelValue<'c, 't>,
+        barrier: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        let descriptor = self
+            .tma_descriptors
+            .get(&(matrix.input(), matrix.window()))
+            .ok_or_else(|| Error::Invalid { message: "a packed matrix input requires its tensor map".into() })?;
+        let word = self.mlir_context.signless_integer_type(32);
+        let base = append(block, llvm::ptrtoint(destination, word, self.location)?)?;
+        let load = TmaLoad::Matrix(nvvm::CtaGroupKind::Cta1);
+        self.packed_panels(block, matrix, window, group, ReferenceAccessMode::Read, |block, offset, coordinates| {
+            let address = self.add_offset(block, base, offset)?;
+            let pointer = self.shared_pointer_at(block, address)?;
+            self.issue_tma(block, *descriptor, &coordinates, pointer, barrier, load)
+        })
     }
 
     /// Returns the column within a group, the row and the group of columns in which the window at `starts` begins. The
@@ -2491,14 +2615,36 @@ pub(super) fn plan_reduction<Extension: KernelExtension>(
 
 /// Plans the reduction store `id` of a split product partitioned across two blocks, which
 /// [`Lowering::reduce_split_product`] emits. Each transfer covers one swizzled slab of 64 rows and 32 columns.
-/// [`None`] has the same meaning as for [`plan_reduction`].
+/// A second form pairs this reduction with exactly two independent terminal sums. The dual-product planner must then
+/// prove their complete output layout before it accepts the loop.
 pub(super) fn plan_split_product_reduction<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
 ) -> Option<Reduction> {
-    if sole_atomic(kernel)? != id {
-        return None;
+    if sole_atomic(kernel) != Some(id) {
+        let definition = kernel.definition();
+        let accesses = definition.references().analysis().analysis().access_modes();
+        let mut body = 0;
+        let mut terminal = 0;
+        for access in accesses.iter().filter(|access| access.mode() == ReferenceAccessMode::AtomicAccumulate) {
+            if access.instruction() == id {
+                body += 1;
+            } else if access.instruction().region() == definition.body().entry() {
+                terminal += 1;
+            } else {
+                return None;
+            }
+
+            if accesses.iter().filter(|other| other.root() == access.root()).count() != 1 {
+                return None;
+            }
+        }
+
+        if (body, terminal) != (1, 2) {
+            return None;
+        }
     }
+
     matrix_reduction(kernel, id, TmaWindow::Swizzled(REDUCTION_SLAB))
 }
 
@@ -4808,6 +4954,95 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn test_lowering_folded_coordinates() {
+        let context = Context::new();
+        copy_module(&context, false, |this, block, _, _| {
+            let zero = this.integer(block, 32, 0)?;
+            let row = this.integer(block, 32, 73)?;
+            for groups in [1, 2, 3, 4] {
+                for member in [0, 1, 6] {
+                    for panel in 0..groups {
+                        let group = this.integer(block, 32, (member * groups + panel) as u64)?;
+                        let indices = this.folded_coordinates(block, [zero, row, group], groups)?;
+                        assert_eq!(indices.map(|index| evaluate(index, Vec::new())), [0, member, 73, panel]);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_lowering_copy_packed_input() {
+        let input = ArrayType::new_static(DataType::BF16, [128, 1024]);
+        let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::parallel(2)]).unwrap();
+        let window = ParameterWindow::BlockIndices {
+            block_shape: vec![64, 512],
+            boundary: BoundaryPolicy::Masked,
+            indices: vec![MappingExpression::GridCoordinate(0), MappingExpression::GridCoordinate(1)],
+        };
+        let parameters = vec![(input.clone(), KernelParameterAccess::ReadOnly, window)];
+        let call = KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
+        let entry = definition.body().entry_region_ref();
+        let owner = ValueId::new(entry.id(), entry.input_ids()[0]);
+        let panel = MatrixCopy::packed_input(&definition.verify().unwrap(), owner, 128).unwrap();
+        let buffers = vec![
+            (ArrayType::new_static(DataType::U8, [65536]), pipeline::MATRIX_ALIGNMENT),
+            (ArrayType::scalar(DataType::U64), 16),
+        ];
+        let context = Context::new();
+        let module = module::build(
+            &context,
+            &Target::new(10, 0).unwrap(),
+            Launch::new(128).unwrap(),
+            "packed_input",
+            &[(0, input.clone())],
+            &SharedMemory::new(buffers, 65536 + 8).unwrap(),
+            &[(0, panel.window())],
+            [1, 1, 1],
+            |block, globals, shared, maps| {
+                let mut this = lowering(&context, block.argument(3)?.as_ref(), block.argument(9)?.as_ref());
+                let buffer = Buffer { owner, storage: Storage::Global(globals[0]), r#type: input };
+                let root = this.reference(block, buffer)?;
+                let starts = [this.index(block, 64)?, this.index(block, 512)?];
+                let window = this.window(block, &root, &starts, &[64, 512])?;
+                let barrier = this.shared_pointer(block, shared[1])?;
+                let first = this.shared_pointer(block, shared[0])?;
+                assert!(this.copy_packed_input(block, panel, &window, 0, first, barrier).is_err());
+                this.tma_descriptors.insert((owner, panel.window()), maps[0]);
+                assert!(this.copy_packed_input(block, panel, &window, 2, first, barrier).is_err());
+                assert!(this.copy_packed_input(block, panel, &root, 0, first, barrier).is_err());
+                this.initialize_barrier(block, barrier)?;
+                this.with_participants(block, Participants::FirstThread, |this, body| {
+                    let expected = this.integer(body, 32, 65536)?;
+                    this.expect_transfer(body, barrier, expected)?;
+                    this.copy_packed_input(body, panel, &window, 0, first, barrier)?;
+                    let offset = this.index(body, 32768)?;
+                    let second = this.element_pointer(body, shared[0], offset, 1, 3)?;
+                    this.copy_packed_input(body, panel, &window, 1, second, barrier)?;
+                    let phase = this.integer(body, 32, 0)?;
+                    this.await_transfer(body, barrier, phase)?;
+                    body.append_operation(nvvm::mbarrier_inval(&[barrier], &[], &[], false, this.location)?)?;
+                    Ok(())
+                })
+            },
+        )
+        .unwrap();
+        assert!(module.verify().unwrap());
+        let loads = named_operations::<4>(&module, "nvvm.cp.async.bulk.tensor.shared.cluster.global");
+        let transfers = loads.map(|op| [0, 2, 3, 4, 5].map(|i| evaluate(op.operand_value(i).unwrap(), Vec::new())));
+        // Both physical origins are non-zero. The destination advances by one swizzled 128 × 64 panel, while the row
+        // coordinate advances by 32 physical rows only at the group boundary.
+        assert_eq!(
+            transfers,
+            [[0, 0, 4, 64, 65536], [16384, 64, 4, 64, 65536], [32768, 0, 4, 96, 65536], [49152, 64, 4, 96, 65536]],
+        );
+        assert_serializes(&module);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use ryft_mlir::DetachedBlock;
 use ryft_mlir::dialects::{arith, memref, nvvm};
 
 use crate::kernels::gpu::Error;
+use crate::kernels::gpu::lowering::dual::accumulation::SumOutput;
 use crate::kernels::gpu::lowering::dual::{DualProducts, Sources, TILE_BYTES};
 use crate::kernels::gpu::lowering::memory::Reduction;
 use crate::kernels::gpu::lowering::placement::slot;
@@ -255,7 +256,10 @@ impl<'c, 't> Lowering<'c, 't> {
                 WholeProductDrain::StoreSums => self.when_active(block, consumer, |this, block| {
                     for (i, update) in products.updates.iter().enumerate() {
                         let base = this.add_offset(block, lane, columns[i])?;
-                        this.store_outputs(block, base, None, &update.output, &[], values)?;
+                        let SumOutput::Store(output) = &update.output else {
+                            unreachable!("only split products accumulate terminal sums")
+                        };
+                        this.store_outputs(block, base, None, output, &[], values)?;
                     }
                     Ok(())
                 })?,
