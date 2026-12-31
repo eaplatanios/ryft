@@ -130,10 +130,6 @@ impl<'c, 't> PeerMemory<'c, 't> {
         globals: &[KernelValue<'c, 't>],
         outputs: &[usize],
     ) -> Result<(), Error> {
-        if outputs.is_empty() {
-            return Ok(());
-        }
-
         let location = lowering.location;
         let owner = append(block, arith::index_castui(rank, lowering.mlir_context.index_type(), location)?)?;
         // The ordinary arguments omit the counter input. Its local memref follows all the ordinary outputs.

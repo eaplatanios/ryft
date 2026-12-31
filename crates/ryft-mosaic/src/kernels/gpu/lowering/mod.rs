@@ -1329,7 +1329,7 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
 
     // The runtime checks multicast support before loading a module that uses symmetric addresses.
     #[cfg(feature = "xla")]
-    if options.peers.as_ref().is_some_and(|peers| !peers.symmetric_outputs().is_empty()) {
+    if options.peers.as_ref().is_some_and(|peers| peers.symmetric_counters()) {
         module.as_operation()?.set_attribute("mosaic_gpu.multimem_used", mlir_context.unit_attribute());
     }
 

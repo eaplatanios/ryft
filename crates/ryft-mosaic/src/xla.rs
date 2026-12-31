@@ -130,7 +130,8 @@ impl MosaicGpuCustomCallAdapter {
     /// other windows of 32- or 64-bit integers and floats. Reductions accept 32- or 64-bit integers in outputs, because
     /// the adapter leaves ordinary inputs outside collective memory. Other steps, including floating-point reductions,
     /// retain their order and ordinary peer accesses. So do multicasts shared by several blocks, for which ordinary
-    /// stores are faster.
+    /// stores are faster. For direct reductions of equal input shards with a single final rendezvous, only the private
+    /// counters need collective memory. The reduction retains its ordinary source order.
     ///
     /// This requires PTX 8.1 or later and a CUDA system with multicast memory. The pinned runtime checks the
     /// hardware and establishes the symmetric mappings when preparing the executable. Use [`Self::bind_peers`]
@@ -139,7 +140,7 @@ impl MosaicGpuCustomCallAdapter {
     /// # Errors
     ///
     /// Returns the errors of [`Self::bind_peers`] and rejects a target without `multimem` support or a protocol
-    /// with no eligible transfer.
+    /// with no eligible transfer or final rendezvous.
     pub fn bind_multimem_peers<const N: usize>(
         protocol: &PeerProtocol<'_, N, GpuOperation>,
         target: Target,
@@ -239,7 +240,7 @@ impl PeerAdapter {
             message: "Mosaic GPU peer counter count exceeds the supported range".into(),
         })?;
         let mut outputs = self.0.symmetric_outputs().to_vec();
-        if !outputs.is_empty() {
+        if self.0.symmetric_counters() {
             // The private counter result follows all the ordinary outputs.
             outputs.push(protocol.kernel().definition().operation().parameter_output_types().count());
         }
@@ -268,9 +269,11 @@ impl KernelCustomCallAdapter<CompiledKernel, GpuOperation> for PeerAdapter {
              resources {MOSAIC_GPU_RESOURCE_SCHEMA_VERSION}; inputs then counters then outputs then counters; \
              row-major; ordered local ranks; device barrier"
         );
-        if !self.0.symmetric_outputs().is_empty() {
+
+        if self.0.symmetric_counters() {
             key.push_str(&format!("; symmetric outputs {:?}", self.0.symmetric_outputs()));
         }
+
         Ok(key.into_bytes())
     }
 
@@ -300,7 +303,7 @@ impl KernelCustomCallAdapter<CompiledKernel, GpuOperation> for PeerAdapter {
             }
         }
 
-        if !self.0.symmetric_outputs().is_empty() {
+        if self.0.symmetric_counters() {
             modes[inputs] = "3";
             modes[buffers + 1] = "3";
             for &output in self.0.symmetric_outputs() {
@@ -807,6 +810,56 @@ mod tests {
             Err(KernelCallError::Invalid { message })
                 if message == "Mosaic GPU peer module differs from the verified protocol",
         ));
+    }
+
+    #[test]
+    fn test_mosaic_gpu_custom_call_adapter_symmetric_scatter_counters() {
+        let input =
+            KernelParameter::whole_array(ArrayType::new_static(DataType::U32, [8]), KernelParameterAccess::ReadOnly)
+                .unwrap();
+        let output =
+            KernelParameter::whole_array(ArrayType::new_static(DataType::U32, [4]), KernelParameterAccess::WriteOnly)
+                .unwrap();
+        let operation = KernelCallOperation::new(Grid::empty(), vec![input, output]).unwrap();
+        let launch = Launch::new(128).unwrap();
+        let (definition, choice) =
+            ExplicitKernel::trace(operation, launch, |kernel, references, _| kernel.exchange(&[], &[&references[1]]))
+                .unwrap();
+        let kernel = PeerKernel::new_with_ranks(definition, vec![], 2).unwrap();
+        let logical = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let mesh = DeviceMesh::new(logical, (0..2).map(|id| Device::new(id, 0)).collect()).unwrap();
+        let steps = [0, 4].map(|start| {
+            [
+                PeerStep::LoadReduce {
+                    source: PeerWindow::new(0, start),
+                    destination: PeerWindow::new(1, 0),
+                    elements: 4,
+                    reduction: PeerReduction::Sum,
+                },
+                PeerStep::Run,
+                PeerStep::Run,
+            ]
+        });
+        let protocol = kernel.verify_protocol(&mesh, steps.each_ref().map(|s| s.as_slice())).unwrap();
+        let options = Options::default().with_launch(launch).with_loop_schedule(choice);
+        let target = Target::new(10, 0).unwrap().with_ptx_version(9, 2);
+        let schedule = KernelSchedule::default();
+        let ordinary =
+            MosaicGpuCustomCallAdapter::bind_peers(&protocol, target.clone(), options.clone(), schedule).unwrap();
+        let symmetric =
+            MosaicGpuCustomCallAdapter::bind_multimem_peers(&protocol, target.clone(), options.clone(), schedule)
+                .unwrap();
+        assert_ne!(ordinary.binding().configuration(), symmetric.binding().configuration());
+        let plan = PeerPlan::new(&protocol).unwrap().with_multimem(&target).unwrap();
+        assert!(plan.symmetric_counters());
+        assert!(plan.symmetric_outputs().is_empty());
+        let verified = kernel.definition().verify().unwrap();
+        let compiled = verified.compile(&Compiler, &target, &options.with_peers(plan.clone()), &schedule).unwrap();
+        let call = PeerAdapter(plan).custom_call(&verified, &compiled).unwrap();
+        assert_eq!(
+            call.attributes().last(),
+            Some(&("parameter_memory_modes".into(), CustomCallAttribute::String("2,3,1,3".into()))),
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@
 //! One block of each rank follows the protocol. All of its threads join before thread zero publishes a signal.
 //! One release fence at system scope covers the stores to all receivers. A wait polls with relaxed loads, and one
 //! acquire fence on thread zero then makes the preceding writes visible before the rest of the block continues.
-//! Splitting a semaphore into one word per sender avoids cross-device atomic updates. A symmetric gather with a single
+//! Splitting a semaphore into one word per sender avoids cross-device atomic updates. A symmetric collective with one
 //! all-rank signal can instead add one arrival to every replica of the first counter word. The release reduction
 //! replaces the release fence and ordinary stores. An alias fence orders the multicast update before the same thread
 //! starts polling its local replica.
@@ -109,8 +109,9 @@ pub(crate) struct PeerPlan {
     /// Receiving a direct output at an exchange switches the remaining reads to this rank's buffer.
     bindings: Arc<[PeerBinding]>,
 
-    /// Ordinary result indices for which the handler must supply a symmetric memory mapping.
-    symmetric_outputs: Arc<[usize]>,
+    /// A symmetric mapping of the counters and the listed ordinary results. An empty list
+    /// requests only symmetric counters. With no mapping the counters use ordinary peer addresses.
+    symmetric_outputs: Option<Arc<[usize]>>,
 
     /// Steps of every participating device, indexed by rank.
     programs: Arc<[Program]>,
@@ -358,30 +359,34 @@ impl PeerPlan {
         Ok(Self {
             source: source_hash(&kernel.definition().verify()?)?,
             bindings: kernel.peers().into(),
-            symmetric_outputs: Arc::default(),
+            symmetric_outputs: None,
             programs: programs.into(),
             semaphores: count,
             blocks: kernel.definition().operation().grid().parallel_count().unwrap_or(0),
         })
     }
 
-    /// Requests a symmetric mapping only for outputs participating in a native multicast or reduction.
+    /// Requests a symmetric mapping of the counters and any eligible ordinary results.
+    /// A direct equal-shard reduction can multicast its final arrival without moving the inputs.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Unsupported`] when the target lacks multimem instructions or all transfers must
-    /// retain their original rank order.
+    /// Returns [`Error::Unsupported`] when the target lacks multimem instructions or no transfer
+    /// or final rendezvous can use them.
     pub(crate) fn with_multimem(mut self, target: &Target) -> Result<Self, Error> {
         target.require_ptx("peer protocol", "multimem", (8, 1))?;
         let outputs = self.multimem_outputs(false);
-        if outputs.is_empty() {
+        let collective = self.blocks == 1
+            && self.bindings.is_empty()
+            && Program::collective(&self.programs).is_some_and(|transfer| transfer.reduction().is_some());
+        if outputs.is_empty() && !collective {
             return Err(Error::Unsupported {
                 operation: "peer protocol",
                 reason: "no transfer can use a symmetric memory mapping".into(),
             });
         }
 
-        self.symmetric_outputs = outputs.into();
+        self.symmetric_outputs = Some(outputs.into());
         Ok(self)
     }
 
@@ -413,9 +418,14 @@ impl PeerPlan {
         peers
     }
 
+    /// Whether the adapter needs a symmetric mapping of the private counter buffer.
+    pub(crate) fn symmetric_counters(&self) -> bool {
+        self.symmetric_outputs.is_some()
+    }
+
     /// Result slots that need symmetric allocation, before the adapter appends the private counters.
     pub(crate) fn symmetric_outputs(&self) -> &[usize] {
-        &self.symmetric_outputs
+        self.symmetric_outputs.as_deref().unwrap_or_default()
     }
 
     /// Number of participating devices in manual mesh order.
@@ -518,7 +528,7 @@ impl PeerPlan {
         }
 
         let buffers = layout.len() + 2;
-        let multicast = usize::from(!self.symmetric_outputs.is_empty());
+        let multicast = usize::from(self.symmetric_counters());
         let words = HEADER_WORDS + buffers * (self.ranks() + multicast);
         if multicast != 0 {
             layout.push((inputs, ArrayType::new_static(DataType::U32, [self.counter_words()])));
@@ -574,7 +584,10 @@ impl PeerPlan {
         // The binding marks these outputs before the number of blocks is known. The runtime then expects their offsets
         // even when shared transfers use ordinary addresses. A multicast signal still needs an alias fence.
         let shared = self.blocks == 1 && blocks > 1;
-        memory.map_buffers(lowering, block, rank, arguments, self.symmetric_outputs())?;
+        if self.symmetric_counters() {
+            memory.map_buffers(lowering, block, rank, arguments, self.symmetric_outputs())?;
+        }
+
         memory.multicast = !self.symmetric_outputs().is_empty() && !self.multimem_outputs(shared).is_empty();
 
         // A direct input of rank r reads from r − 1, and a direct output writes to r + 1. Both name the
@@ -1085,13 +1098,11 @@ impl<'c, 't> PeerMemory<'c, 't> {
         let mut fenced = false;
 
         // The address table does not change during a launch. Reading the addresses of the counters before the first
-        // step keeps these loads out of the time between the last transfer and its signal. Only the verified one-shot
-        // gather signals all ranks exactly once, with one unit each. The counter offset exists only when the adapter
-        // supplied symmetric counter mappings. Shared transfers use unicast data addresses but retain the symmetric
-        // counter mapping.
-        let broadcast = matches!(rank, Rank::Collective { .. })
-            && matches!(program.phases[0].as_slice(), [Step::Transfer(_), Step::Signal(_)])
-            && self.offsets.iter().any(|&(slot, _)| slot == self.counters);
+        // step keeps these loads out of the time between the last transfer and its signal. The verified collective
+        // has one signal and one wait on semaphore zero. The counter offset exists only when the adapter supplied
+        // symmetric counter mappings. Shared transfers use unicast data addresses but retain the counter mapping.
+        let broadcast =
+            matches!(rank, Rank::Collective { .. }) && self.offsets.iter().any(|&(slot, _)| slot == self.counters);
         let recipients = if broadcast { 0 } else { self.ranks };
         let counters = (0..recipients)
             .map(|rank| self.address(lowering, block, self.counters, rank))
@@ -1109,7 +1120,7 @@ impl<'c, 't> PeerMemory<'c, 't> {
                         }
 
                         if broadcast {
-                            // Thread zero publishes the entire block with one system release. Only this gather uses
+                            // Thread zero publishes the entire block with one system release. Only this collective uses
                             // word zero, and XLA supplies zeroed counters on each invocation.
                             let slot = self.counters;
                             let index = lowering.index(first, HEADER_WORDS + self.buffers * self.ranks + slot)?;
@@ -1125,7 +1136,7 @@ impl<'c, 't> PeerMemory<'c, 't> {
                                 one.r#type()?,
                             )?;
 
-                            // The next phase polls this counter through the local unicast alias.
+                            // The wait polls this counter through the local unicast alias.
                             return lowering.fence_alias(first);
                         }
 
@@ -1174,7 +1185,11 @@ impl<'c, 't> PeerMemory<'c, 't> {
                         let words = (0..count)
                             .map(|sender| self.counter(lowering, first, local, *semaphore, sender))
                             .collect::<Result<Vec<_>, _>>()?;
-                        self.wait(lowering, first, &words, *threshold)
+
+                        // The scatter's final rendezvous normally skips the sender. Multicast includes the local
+                        // replica, so both collectives require all N arrivals.
+                        let required = if broadcast { self.ranks as u32 } else { *threshold };
+                        self.wait(lowering, first, &words, required)
                     })?;
 
                     block.append_operation(gpu::barrier(None, location)?)?;
@@ -2379,7 +2394,7 @@ mod tests {
 
     #[test]
     fn test_peer_plan_emit_collective() {
-        fn check<const N: usize>(size: usize, gather: bool) {
+        fn check<const N: usize>(size: usize, gather: bool, symmetric: bool) {
             let elements = size * size;
             let data_type = if gather { DataType::F32 } else { DataType::U32 };
             let array = |shards, access| {
@@ -2433,7 +2448,7 @@ mod tests {
             let options = Options::default().with_launch(launch).with_loop_schedule(choice);
             let verified = kernel.definition().verify().unwrap();
             let compile = |plan: PeerPlan| {
-                let plan = if gather { plan.with_multimem(&target).unwrap() } else { plan };
+                let plan = if symmetric { plan.with_multimem(&target).unwrap() } else { plan };
                 let options = options.clone().with_peers(plan);
                 Compiler.module(&context, &verified, &target, &options, &KernelSchedule::default()).unwrap()
             };
@@ -2441,7 +2456,11 @@ mod tests {
             // A cyclic permutation of the shards is valid but cannot use the rank as a shard number.
             let rotated = plan(1);
             assert!(Program::collective(&rotated.programs).is_none());
-            let _: [_; N] = named_operations(&compile(rotated), "scf.while");
+            if !gather && symmetric {
+                assert!(matches!(rotated.with_multimem(&target), Err(Error::Unsupported { .. })));
+            } else {
+                let _: [_; N] = named_operations(&compile(rotated), "scf.while");
+            }
 
             let mut invalid = plan(0);
             assert!(Program::collective(&invalid.programs).is_some());
@@ -2453,6 +2472,7 @@ mod tests {
             assert!(Program::collective(&invalid.programs).is_none());
 
             let module = compile(plan(0));
+            assert_eq!(module.as_operation().unwrap().has_attribute("mosaic_gpu.multimem_used"), symmetric);
             let operations = operations(&module);
             let count = |name: &str| operations.iter().filter(|op| op.name().as_str() == Ok(name)).count();
             let _: [_; 1] = named_operations(&module, "scf.while");
@@ -2469,8 +2489,8 @@ mod tests {
                             == Ok("multimem.red.release.sys.global.add.u32 [$1], $0;")
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(updates.len(), usize::from(gather));
-            if gather {
+            assert_eq!(updates.len(), usize::from(symmetric));
+            if symmetric {
                 assert_eq!(orderings, [ACQUIRE]);
                 let options = options.clone().with_peers(plan(0));
                 let ordinary =
@@ -2481,8 +2501,8 @@ mod tests {
                 assert_eq!(orderings, [RELEASE, ACQUIRE]);
             }
             assert_eq!(count("llvm.atomicrmw"), usize::from(size > 128));
-            assert_eq!(count("nvvm.fence.proxy"), usize::from(size == 128) + usize::from(gather));
-            assert_eq!(count("llvm.inline_asm"), if size == 128 { 9 } else { usize::from(gather) });
+            assert_eq!(count("nvvm.fence.proxy"), usize::from(size == 128) + usize::from(symmetric));
+            assert_eq!(count("llvm.inline_asm"), if size == 128 { 9 } else { usize::from(symmetric) });
 
             let atomics = |name: &str| {
                 operations
@@ -2494,11 +2514,25 @@ mod tests {
                     .copied()
                     .collect::<Vec<_>>()
             };
+            let pending = operations
+                .iter()
+                .find(|op| {
+                    op.name().as_str() == Ok("arith.cmpi")
+                        && op
+                            .parent_operation()
+                            .unwrap()
+                            .is_some_and(|parent| parent.name().as_str() == Ok("scf.while"))
+                        && op.integer_attribute("predicate").unwrap().signless_value()
+                            == IntegerComparisonPredicate::UnsignedLessThan as i64
+                })
+                .unwrap();
+            let required = if symmetric { N } else { N - 1 };
+            assert_eq!(integer_constant(pending.operand_value(1).unwrap()), required as i64);
             let stores = atomics("llvm.store");
             let polls = atomics("llvm.load");
-            assert_eq!(stores.len(), if gather { 0 } else { N - 1 });
-            assert_eq!(polls.len(), if gather { 1 } else { N });
-            if gather {
+            assert_eq!(stores.len(), if symmetric { 0 } else { N - 1 });
+            assert_eq!(polls.len(), if symmetric { 1 } else { N });
+            if symmetric {
                 // The multicast signal and local poll use distinct aliases of the counter. The issuing thread
                 // must order the two accesses before acquiring the transfers published by the other ranks.
                 let position = |op| operations.iter().position(|candidate| candidate == op).unwrap();
@@ -2512,7 +2546,7 @@ mod tests {
             // Evaluate generated addresses for every sender. Give the counters a nonzero allocation offset
             // whenever the caller uses a symmetric mapping.
             let base = |word: usize| (word + 1) << 24;
-            let counter = |rank: usize| base(HEADER_WORDS + N + rank) + if gather { 4096 } else { 0 };
+            let counter = |rank: usize| base(HEADER_WORDS + N + rank) + if symmetric { 4096 } else { 0 };
             for rank in 0..N {
                 let mut values = Vec::new();
                 for op in &operations {
@@ -2527,7 +2561,7 @@ mod tests {
                     }
                 }
 
-                if gather {
+                if symmetric {
                     let pointer = updates[0].operand_value(0).unwrap();
                     let increment = updates[0].operand_value(1).unwrap();
                     let slot = HEADER_WORDS + 4 * N + 1;
@@ -2562,11 +2596,14 @@ mod tests {
             assert_serializes(&module);
         }
 
-        check::<2>(128, true);
-        check::<4>(128, true);
-        check::<8>(128, true);
-        check::<8>(256, true);
-        check::<8>(384, false);
+        check::<2>(128, true, true);
+        check::<4>(128, true, true);
+        check::<8>(128, true, true);
+        check::<8>(256, true, true);
+        check::<8>(384, false, false);
+        check::<2>(384, false, true);
+        check::<3>(384, false, true);
+        check::<8>(384, false, true);
     }
 
     #[test]
@@ -2614,10 +2651,7 @@ mod tests {
                 .collect::<Vec<_>>();
 
             // The last offset belongs to the counters. Count only uses of the ordinary outputs.
-            assert_eq!(
-                offsets.len(),
-                plan.symmetric_outputs().len() + usize::from(!plan.symmetric_outputs().is_empty())
-            );
+            assert_eq!(offsets.len(), plan.symmetric_outputs().len() + usize::from(plan.symmetric_counters()));
             let offsets = &offsets[..plan.symmetric_outputs().len()];
             let uses = operations
                 .iter()

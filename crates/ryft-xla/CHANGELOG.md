@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Fixed
+
+- Creating a value through the `domain()` of an `Array` whose mesh spans several processes (e.g., the step counter that
+  an optimizer creates in `initialize`) no longer returns an error if the session of the array has no mesh. The value is
+  now placed on the mesh of the array.
+
 ## [0.0.3] - 2026-12-30
 
 ### Added
