@@ -141,6 +141,13 @@ use crate::kernels::gpu::{Error, Launch, Options, wgmma_issue_width};
 /// Largest representable stride in 16-byte units in the 14-bit field of a shared memory matrix descriptor.
 pub(super) const MAX_DESCRIPTOR_STRIDE: usize = (1 << 14) - 1;
 
+/// Each `mma.sync.m16n8k16` fragment spans this many rows. Only a partial fragment predicates row accesses.
+const WARP_ROWS: usize = 16;
+
+pub(super) fn partial_warp(output: &ArrayType) -> bool {
+    matches!(output.static_dimensions().as_deref(), Some([rows, _]) if (1..WARP_ROWS).contains(rows))
+}
+
 /// Returns the contracting axis of each matrix in an unbatched product. The caller checks both input ranks.
 pub(super) fn matrix_axes(operation: &DotOperation) -> Option<[usize; 2]> {
     let dimensions = operation.dimensions();
@@ -223,8 +230,8 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     /// A portable product takes two matrices and starts at zero. It can add `sum` after the contraction to consume a
     /// deferred product without materializing it. An explicit warp product takes an initial accumulator before the two
-    /// matrices. Its four registers start with the corresponding elements of that accumulator. A final block barrier
-    /// publishes `output`. Only the portable product can have fewer than 16 rows.
+    /// matrices. Its four registers start with the corresponding elements of that accumulator. The caller publishes
+    /// `output` with a block barrier. Only the portable product can have fewer than 16 rows.
     pub(super) fn warp_matmul(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -257,7 +264,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let two = self.index(block, 2)?;
         let pair = append(block, arith::muli(pair, two, location)?)?;
 
-        self.strided(block, warp, height.div_ceil(16) * (columns / 8), warps, |lowering, body, tile| {
+        self.strided(block, warp, height.div_ceil(WARP_ROWS) * (columns / 8), warps, |lowering, body, tile| {
             let tiles = lowering.index(body, columns / 8)?;
             let rows = append(body, arith::divui(tile, tiles, location)?)?;
             let cols = append(body, arith::remui(tile, tiles, location)?)?;
@@ -276,7 +283,7 @@ impl<'c, 't> Lowering<'c, 't> {
             // With eight rows or fewer, both halves can use the same registers.
             let mut top = row;
             let mut bottom = append(body, arith::addi(row, eight, location)?)?;
-            if height < 16 {
+            if height < WARP_ROWS {
                 let limit = lowering.index(body, height)?;
                 let partial = if height <= 8 { &mut top } else { &mut bottom };
                 *partial = append(body, arith::remui(*partial, limit, location)?)?;
@@ -416,9 +423,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             Ok(())
-        })?;
-
-        self.barrier(block)
+        })
     }
 }
 

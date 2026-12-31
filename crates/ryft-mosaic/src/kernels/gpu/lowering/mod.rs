@@ -491,6 +491,10 @@ pub(super) struct Plan {
     /// Stores without a join of their own, because the next instruction is an independent store that ends with one.
     unjoined_stores: HashSet<InstructionId>,
 
+    /// In an ordinary warp program with private, immutable tiles, lists the array writes that a later
+    /// instruction publishes. A condition can also publish all its result copies with one barrier.
+    unjoined_arrays: Option<HashSet<InstructionId>>,
+
     /// Stores of complete global windows that can transfer directly from shared memory instead of writing one element
     /// at a time. [`Lowering::region`] can pair adjacent stores. Each source needs a shared allocation.
     bulk_stores: HashMap<InstructionId, BulkStore>,
@@ -3692,8 +3696,8 @@ impl<'c, 't> Lowering<'c, 't> {
         self.barrier(block)
     }
 
-    /// Copies a complete array into `destination` and publishes it with a block barrier. This also evaluates a deferred
-    /// source.
+    /// Copies a complete array into `destination`, evaluating any deferred source. When `publish` is false,
+    /// the caller must publish all independent copies with one block barrier.
     ///
     /// Nothing is emitted if both already share the same buffer, which is the case for a sum that overwrote its own
     /// loop input.
@@ -3702,6 +3706,7 @@ impl<'c, 't> Lowering<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         source: &Buffer<'c, 't>,
         destination: &Buffer<'c, 't>,
+        publish: bool,
     ) -> Result<(), Error> {
         if matches!(source.storage, Storage::Shared(_)) && source.memref() == destination.memref() {
             return Ok(());
@@ -3716,7 +3721,7 @@ impl<'c, 't> Lowering<'c, 't> {
             |lowering, body, index, value| lowering.store(body, destination, index, value),
         )?;
 
-        self.barrier(block)
+        if publish { self.barrier(block) } else { Ok(()) }
     }
 
     /// Emits one region of the kernel into `block` and returns its outputs. This is the main walk of the emission.
@@ -4179,6 +4184,7 @@ impl<'c, 't> Lowering<'c, 't> {
             KernelOperation::Portable(ArrayIrOperation::Array(operation)) => {
                 let output = output.unwrap();
                 let arrays = inputs.iter().map(|input| input.array().clone()).collect::<Vec<_>>();
+                let publish = !plan.unjoined_arrays.as_ref().is_some_and(|arrays| arrays.contains(&id));
                 if plan.channel_groups.is_some() && matches!(operation, ArrayOperation::Zero(_)) {
                     let zero = ArrayOperation::Zero(ZeroOperation::new(output.r#type.clone()));
                     self.array(block, &zero, &[], output)?;
@@ -4187,11 +4193,17 @@ impl<'c, 't> Lowering<'c, 't> {
                     && let ArrayOperation::Dot(operation) = operation
                 {
                     self.warp_matmul(block, &arrays, mma::matrix_axes(operation).unwrap(), None, output)?;
+                    if publish {
+                        self.barrier(block)?;
+                    }
                 } else if plan.matrix.warp
                     && matches!(operation, ArrayOperation::Add(_))
                     && let Some((product, axes, sum)) = Buffer::accumulated_product(&arrays)
                 {
                     self.warp_matmul(block, product, axes, Some(sum), output)?;
+                    if publish {
+                        self.barrier(block)?;
+                    }
                 } else if self.instruction_scratch.contains_key(&self.current_instruction.unwrap()) {
                     let scales = if let ArrayOperation::ScaledDot(operation) = operation {
                         [
@@ -4209,7 +4221,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     *independent = Some(IndependentArray { operation, inputs: arrays, output: output.clone() });
                 } else {
                     self.array(block, operation, &arrays, output)?;
-                    if !validation::overlaps_tensor_memory(region.instructions(), instruction_index) {
+                    if publish && !validation::overlaps_tensor_memory(region.instructions(), instruction_index) {
                         self.barrier(block)?;
                     }
                 }
@@ -4782,6 +4794,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     let output = output.unwrap();
                     let arrays = inputs.iter().map(|input| input.array().clone()).collect::<Vec<_>>();
                     self.warp_matmul(block, &arrays, [1, 0], None, output)?;
+                    self.barrier(block)?;
                     vec![Lowered::Array(output.clone())]
                 }
                 GpuOperation::Wgmma { accumulate } => {
@@ -4865,9 +4878,18 @@ impl<'c, 't> Lowering<'c, 't> {
         for id in instruction.regions() {
             let mut branch = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
             let results = self.region(&mut branch, plan, region.with_id(*id)?, &inputs[1..])?;
+
+            // With fresh allocations the destinations are distinct from each other and all branch inputs.
+            let together = plan.unjoined_arrays.is_some();
+
             for (result, destination) in results.iter().zip(&output_buffers) {
-                self.copy(&mut branch, result.array(), destination.as_ref().unwrap())?;
+                self.copy(&mut branch, result.array(), destination.as_ref().unwrap(), !together)?;
             }
+
+            if together && !results.is_empty() {
+                self.barrier(&mut branch)?;
+            }
+
             branch.append_operation(scf::r#yield(&[], self.location)?)?;
             branches.push(branch.try_into()?);
         }
@@ -4944,7 +4966,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 && self.stream.is_none()
                 && let (Lowered::Array(source), Some(destination)) = (carry, destination)
             {
-                self.copy(block, source, destination)?;
+                self.copy(block, source, destination, true)?;
                 *source = destination.clone();
             }
         }
@@ -5196,7 +5218,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let results = self.region(block, plan, body, carries)?;
         for (&input, carry) in body.input_ids().iter().zip(carries) {
             if let Some(snapshot) = self.storage.get(&ValueId::new(body.id(), input)).cloned() {
-                self.copy(block, carry.array(), &snapshot)?;
+                self.copy(block, carry.array(), &snapshot, true)?;
             }
         }
 
@@ -5211,7 +5233,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 } else {
                     result.array().clone()
                 };
-                self.copy(block, &source, carry.array())?;
+                self.copy(block, &source, carry.array(), true)?;
             }
         }
 

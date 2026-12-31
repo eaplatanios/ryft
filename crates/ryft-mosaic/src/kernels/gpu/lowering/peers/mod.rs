@@ -14,7 +14,10 @@
 //! One block of each rank follows the protocol. All of its threads join before thread zero publishes a signal.
 //! One release fence at system scope covers the stores to all receivers. A wait polls with relaxed loads, and one
 //! acquire fence on thread zero then makes the preceding writes visible before the rest of the block continues.
-//! Splitting a semaphore into one word per sender avoids cross-device atomic updates.
+//! Splitting a semaphore into one word per sender avoids cross-device atomic updates. A symmetric gather with a single
+//! all-rank signal can instead add one arrival to every replica of the first counter word. The release reduction
+//! replaces the release fence and ordinary stores. An alias fence orders the multicast update before the same thread
+//! starts polling its local replica.
 //!
 //! ```text
 //!                      Rank 0                                 Rank 1
@@ -63,7 +66,8 @@ use std::sync::Arc;
 
 use ryft_core::{ArrayType, AtomId, DataType, EffectClass};
 use ryft_kernels::{
-    KernelExtension, KernelSchedule, PeerBinding, PeerProtocol, PeerSignal, PeerStep, PeerTransfer, VerifiedKernel,
+    KernelExtension, KernelSchedule, PeerBinding, PeerBuffer, PeerProtocol, PeerSignal, PeerStep, PeerTransfer,
+    VerifiedKernel,
 };
 use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::{arith, gpu, llvm, memref, scf};
@@ -131,6 +135,75 @@ struct Program {
 }
 
 impl Program {
+    /// Recognizes equal shards of one gather or reduce-scatter. Rank zero can stand for all ranks only when
+    /// substituting the rank in both the windows and the completion protocol gives exactly the other programs.
+    fn collective(programs: &[Self]) -> Option<&PeerTransfer> {
+        let ranks = programs.len();
+        if !(2..=8).contains(&ranks) {
+            return None;
+        }
+
+        let template = programs[0].leading().next()?;
+        let gather = template.reduction().is_none();
+        let bytes = template.source().bytes().len();
+        let owners = u8::MAX >> (8 - ranks);
+        if bytes == 0
+            || !bytes.is_multiple_of(16)
+            || bytes.checked_mul(ranks).is_none()
+            || !matches!(template.source().buffer(), PeerBuffer::Input(_))
+            || !matches!(template.destination().buffer(), PeerBuffer::Output(_))
+            || template.source().parameter() == template.destination().parameter()
+        {
+            return None;
+        }
+
+        for (rank, program) in programs.iter().enumerate() {
+            let [before, exchange, after] = &program.phases[..] else { return None };
+            let (transfer, releases, threshold) = match (&before[..], &exchange[..], &after[..]) {
+                ([Step::Transfer(t), Step::Signal(s)], [Step::Wait { semaphore: 0, threshold }], []) if gather => {
+                    (t, s, *threshold)
+                }
+                ([Step::Transfer(t)], [], [Step::Signal(s), Step::Wait { semaphore: 0, threshold }]) if !gather => {
+                    (t, s, *threshold)
+                }
+                _ => return None,
+            };
+
+            let targets = (0..ranks).filter(|&target| gather || target != rank);
+            let releases_sent = releases.iter().map(|r| (r.rank, r.semaphore, r.value));
+            if program.leading != 1
+                || transfer.position() != (rank, 0)
+                || transfer.reduction() != template.reduction()
+                || threshold as usize != releases.len()
+                || !releases_sent.eq(targets.map(|rank| (rank, 0, 1)))
+            {
+                return None;
+            }
+
+            let source = transfer.source();
+            let destination = transfer.destination();
+            for (access, first) in [(source, template.source()), (destination, template.destination())] {
+                if access.parameter() != first.parameter()
+                    || access.buffer() != first.buffer()
+                    || access.data_type() != first.data_type()
+                {
+                    return None;
+                }
+            }
+
+            let (local, remote) = if gather { (source, destination) } else { (destination, source) };
+            if local.owners() != (1 << rank)
+                || local.bytes() != (0..bytes)
+                || remote.owners() != owners
+                || remote.bytes() != (rank * bytes..(rank + 1) * bytes)
+            {
+                return None;
+            }
+        }
+
+        Some(template)
+    }
+
     /// Counts the transfers before the first run, signal or wait whose accesses need no order among each other.
     /// The blocks that share them do not synchronize until all of their copies are done, so the count ends at the
     /// first transfer that reads or writes a part of the destination of an earlier one. No transfer that counts writes
@@ -499,7 +572,7 @@ impl PeerPlan {
         let rank = append(block, arith::trunci(rank, context.signless_integer_type(32), location)?)?;
 
         // The binding marks these outputs before the number of blocks is known. The runtime then expects their offsets
-        // even if all multicasts are shared and use ordinary addresses, in which case no access needs an alias fence.
+        // even when shared transfers use ordinary addresses. A multicast signal still needs an alias fence.
         let shared = self.blocks == 1 && blocks > 1;
         memory.map_buffers(lowering, block, rank, arguments, self.symmetric_outputs())?;
         memory.multicast = !self.symmetric_outputs().is_empty() && !self.multimem_outputs(shared).is_empty();
@@ -543,9 +616,35 @@ impl PeerPlan {
             }
         }
 
+        // A local window of rank zero denotes the device's own argument in every instantiation. A table
+        // lookup of owner zero there would instead read or write the wrong rank.
+        let collective = Program::collective(&self.programs).filter(|transfer| {
+            let (source, destination) = (transfer.source(), transfer.destination());
+            let (local, remote) =
+                if transfer.reduction().is_none() { (source, destination) } else { (destination, source) };
+            self.blocks == 1
+                && self.bindings.is_empty()
+                && memory.local[memory.slot(local)].is_some()
+                && memory.local[memory.slot(remote)].is_none()
+        });
+
         if shared {
-            memory.leading_transfers(lowering, block, rank, &self.programs, (block_id, blocks))?;
+            if let Some(transfer) = collective {
+                // A single leading transfer starts at block zero.
+                memory.transfer(lowering, block, transfer, Some((block_id, blocks)), Some(rank))?;
+            } else {
+                memory.leading_transfers(lowering, block, rank, &self.programs, (block_id, blocks))?;
+            }
         }
+
+        let collective = if collective.is_some() {
+            let owner = append(block, arith::index_castui(rank, context.index_type(), location)?)?;
+            let local = memory.address_on(lowering, block, memory.counters, owner)?;
+            let sender = PeerMemory::rank_offset(lowering, block, rank, size_of::<u32>())?;
+            Some(Rank::Collective { id: rank, local, sender })
+        } else {
+            None
+        };
 
         lowering.peers = Some(PeerSteps {
             bindings: self.bindings.clone(),
@@ -554,6 +653,7 @@ impl PeerPlan {
             rank,
             phase: 0,
             shared,
+            collective,
         });
 
         // The body does not depend on which block runs it. A grid with a single point always runs at index zero.
@@ -706,6 +806,28 @@ pub(super) struct PeerSteps<'c, 't> {
 
     /// Whether all blocks have already executed the leading transfers of every [`Program`].
     shared: bool,
+
+    /// Dynamic rank when all devices can execute the same program.
+    collective: Option<Rank<'c, 't>>,
+}
+
+/// A fixed rank inside a branch or the rank of the device in a shared collective program.
+#[derive(Clone, Copy)]
+enum Rank<'c, 't> {
+    /// The rank selected by the enclosing branch, known at lowering time.
+    Fixed(usize),
+
+    /// The runtime rank and semaphore addressing information for a shared collective program.
+    Collective {
+        /// Zero-based rank in the device mesh.
+        id: KernelValue<'c, 't>,
+
+        /// Counter buffer on this device, used for waits.
+        local: KernelValue<'c, 't>,
+
+        /// Byte offset of the word this rank writes in each receiver's semaphore.
+        sender: KernelValue<'c, 't>,
+    },
 }
 
 impl<'c, 't> Lowering<'c, 't> {
@@ -745,14 +867,23 @@ impl<'c, 't> Lowering<'c, 't> {
     /// have different barrier counts.
     fn peer_steps(&mut self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
         let mut peers = self.peers.take().unwrap();
-        for (id, program) in peers.programs.iter().enumerate() {
+        if let Some(rank) = peers.collective {
+            let program = &peers.programs[0];
             if !program.phases[peers.phase].is_empty() {
-                let value = self.integer(block, 32, id as u64)?;
-                let active =
-                    append(block, arith::cmpi(peers.rank, value, IntegerComparisonPredicate::Equal, self.location)?)?;
-                self.when_active(block, active, |lowering, block| {
-                    peers.memory.steps(lowering, block, id, program, peers.phase, peers.shared)
-                })?;
+                peers.memory.steps(self, block, rank, program, peers.phase, peers.shared)?;
+            }
+        } else {
+            for (id, program) in peers.programs.iter().enumerate() {
+                if !program.phases[peers.phase].is_empty() {
+                    let value = self.integer(block, 32, id as u64)?;
+                    let active = append(
+                        block,
+                        arith::cmpi(peers.rank, value, IntegerComparisonPredicate::Equal, self.location)?,
+                    )?;
+                    self.when_active(block, active, |lowering, block| {
+                        peers.memory.steps(lowering, block, Rank::Fixed(id), program, peers.phase, peers.shared)
+                    })?;
+                }
             }
         }
 
@@ -855,7 +986,21 @@ impl<'c, 't> PeerMemory<'c, 't> {
         self.parameter_address(lowering, block, slot, base)
     }
 
-    /// Returns the address of the word that only `sender` writes in one semaphore of the counter buffer at `base`.
+    /// Computes the byte offset of one equal-sized shard or one sender word.
+    fn rank_offset(
+        lowering: &Lowering<'c, 't>,
+        block: &mut DetachedBlock<'c, 't>,
+        rank: KernelValue<'c, 't>,
+        bytes: usize,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let word = lowering.mlir_context.signless_integer_type(64);
+        let rank = append(block, arith::extui(rank, word, lowering.location)?)?;
+        let stride = lowering.integer(block, 64, bytes as u64)?;
+        append(block, arith::muli(rank, stride, lowering.location)?)
+    }
+
+    /// Returns the address of a sender's word in one semaphore of the counter buffer at `base`. The symmetric
+    /// one-shot gather combines all senders in word zero with a multicast reduction.
     fn counter(
         &self,
         lowering: &Lowering<'c, 't>,
@@ -902,7 +1047,7 @@ impl<'c, 't> PeerMemory<'c, 't> {
                     let size = lowering.index(block, blocks)?;
                     let index = append(block, arith::addi(block_id, shift, location)?)?;
                     let index = append(block, arith::remui(index, size, location)?)?;
-                    self.transfer(lowering, block, transfer, Some((index, blocks)))?;
+                    self.transfer(lowering, block, transfer, Some((index, blocks)), None)?;
                     assigned += transfers::groups(transfer, false, threads, blocks).1;
                 }
 
@@ -922,7 +1067,7 @@ impl<'c, 't> PeerMemory<'c, 't> {
         &self,
         lowering: &mut Lowering<'c, 't>,
         block: &mut DetachedBlock<'c, 't>,
-        rank: usize,
+        rank: Rank<'c, 't>,
         program: &Program,
         phase: usize,
         shared: bool,
@@ -940,8 +1085,15 @@ impl<'c, 't> PeerMemory<'c, 't> {
         let mut fenced = false;
 
         // The address table does not change during a launch. Reading the addresses of the counters before the first
-        // step keeps these loads out of the time between the last transfer and its signal.
-        let counters = (0..self.ranks)
+        // step keeps these loads out of the time between the last transfer and its signal. Only the verified one-shot
+        // gather signals all ranks exactly once, with one unit each. The counter offset exists only when the adapter
+        // supplied symmetric counter mappings. Shared transfers use unicast data addresses but retain the symmetric
+        // counter mapping.
+        let broadcast = matches!(rank, Rank::Collective { .. })
+            && matches!(program.phases[0].as_slice(), [Step::Transfer(_), Step::Signal(_)])
+            && self.offsets.iter().any(|&(slot, _)| slot == self.counters);
+        let recipients = if broadcast { 0 } else { self.ranks };
+        let counters = (0..recipients)
             .map(|rank| self.address(lowering, block, self.counters, rank))
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -956,13 +1108,53 @@ impl<'c, 't> PeerMemory<'c, 't> {
                             lowering.fence_alias(first)?;
                         }
 
+                        if broadcast {
+                            // Thread zero publishes the entire block with one system release. Only this gather uses
+                            // word zero, and XLA supplies zeroed counters on each invocation.
+                            let slot = self.counters;
+                            let index = lowering.index(first, HEADER_WORDS + self.buffers * self.ranks + slot)?;
+                            let allocation = self.word(lowering, first, index)?;
+                            let address = self.parameter_address(lowering, first, slot, allocation)?;
+                            let pointer = self.counter(lowering, first, address, 0, 0)?;
+                            let one = lowering.integer(first, 32, 1)?;
+                            lowering.inline_assembly(
+                                first,
+                                "multimem.red.release.sys.global.add.u32 [$1], $0;",
+                                "=r,l,0,~{memory}",
+                                &[pointer, one],
+                                one.r#type()?,
+                            )?;
+
+                            // The next phase polls this counter through the local unicast alias.
+                            return lowering.fence_alias(first);
+                        }
+
                         // One fence makes each of the following relaxed stores publish the preceding writes.
                         lowering.fence_system(first, RELEASE)?;
-                        for release in releases {
-                            let base = counters[release.rank];
-                            let address = self.counter(lowering, first, base, release.semaphore, rank)?;
+                        for (index, release) in releases.iter().enumerate() {
+                            let (base, sender) = match rank {
+                                Rank::Fixed(id) => (counters[release.rank], id),
+                                Rank::Collective { id, sender, .. } => {
+                                    // The final rendezvous skips this rank. Its i-th target is i before the skipped
+                                    // rank and i + 1 from there on, preserving release order.
+                                    let base = if releases.len() == self.ranks {
+                                        counters[index]
+                                    } else {
+                                        let i = lowering.integer(first, 32, index as u64)?;
+                                        let lt = IntegerComparisonPredicate::UnsignedLessThan;
+                                        let before = append(first, arith::cmpi(i, id, lt, location)?)?;
+                                        let select =
+                                            arith::select(before, counters[index], counters[index + 1], location)?;
+                                        append(first, select)?
+                                    };
+                                    (append(first, arith::addi(base, sender, location)?)?, 0)
+                                }
+                            };
+
+                            let address = self.counter(lowering, first, base, release.semaphore, sender)?;
                             let value = lowering.integer(first, 32, release.value as u64)?;
                             let mut store = llvm::store(value, address, Some(4), false, location)?;
+
                             store.set_attribute("ordering", lowering.atomic_attribute(RELAXED));
                             first.append_operation(store)?;
                         }
@@ -974,8 +1166,13 @@ impl<'c, 't> PeerMemory<'c, 't> {
                 }
                 Step::Wait { semaphore, threshold } => {
                     lowering.with_participants(block, Participants::FirstThread, |lowering, first| {
-                        let words = (0..self.ranks)
-                            .map(|sender| self.counter(lowering, first, counters[rank], *semaphore, sender))
+                        let local = match rank {
+                            Rank::Fixed(id) => counters[id],
+                            Rank::Collective { local, .. } => local,
+                        };
+                        let count = if broadcast { 1 } else { self.ranks };
+                        let words = (0..count)
+                            .map(|sender| self.counter(lowering, first, local, *semaphore, sender))
                             .collect::<Result<Vec<_>, _>>()?;
                         self.wait(lowering, first, &words, *threshold)
                     })?;
@@ -1001,7 +1198,12 @@ impl<'c, 't> PeerMemory<'c, 't> {
                         ordinary = false;
                     }
 
-                    self.transfer(lowering, block, transfer, None)?;
+                    let shard = match rank {
+                        Rank::Fixed(_) => None,
+                        Rank::Collective { id, .. } => Some(id),
+                    };
+
+                    self.transfer(lowering, block, transfer, None, shard)?;
                     block.append_operation(gpu::barrier(None, location)?)?;
                     unordered.push(transfer);
                     fenced = false;
@@ -2173,6 +2375,198 @@ mod tests {
         assert_eq!(integer_constant(last.operand_value(1).unwrap()), 15);
         let [_] = named_operations(&module, "llvm.atomicrmw");
         assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_peer_plan_emit_collective() {
+        fn check<const N: usize>(size: usize, gather: bool) {
+            let elements = size * size;
+            let data_type = if gather { DataType::F32 } else { DataType::U32 };
+            let array = |shards, access| {
+                let array = ArrayType::new_static(data_type, [size * shards, size]);
+                KernelParameter::whole_array(array, access).unwrap()
+            };
+            let input = array(if gather { 1 } else { N }, KernelParameterAccess::ReadOnly);
+            let output = array(if gather { N } else { 1 }, KernelParameterAccess::WriteOnly);
+            let operation = KernelCallOperation::new(Grid::empty(), vec![input, output]).unwrap();
+            let launch = Launch::new(128).unwrap();
+            let (definition, choice) = ExplicitKernel::trace(operation, launch, |kernel, references, _| {
+                kernel.exchange(&[], &[&references[1]])
+            })
+            .unwrap();
+            let kernel = PeerKernel::new_with_ranks(definition, vec![], N).unwrap();
+            let devices = mesh(N);
+            let plan = |skew: usize| {
+                let steps: [_; N] = std::array::from_fn(|rank| {
+                    let start = ((rank + skew) % N) * elements;
+                    if gather {
+                        vec![
+                            PeerStep::MulticastStore {
+                                source: PeerWindow::new(0, 0),
+                                destination: PeerWindow::new(1, start),
+                                elements,
+                            },
+                            PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]),
+                            PeerStep::Run,
+                            PeerStep::Wait { semaphore: 0, count: N as u32 },
+                            PeerStep::Run,
+                        ]
+                    } else {
+                        vec![
+                            PeerStep::LoadReduce {
+                                source: PeerWindow::new(0, start),
+                                destination: PeerWindow::new(1, 0),
+                                elements,
+                                reduction: PeerReduction::Sum,
+                            },
+                            PeerStep::Run,
+                            PeerStep::Run,
+                        ]
+                    }
+                });
+                let protocol = kernel.verify_protocol(&devices, steps.each_ref().map(Vec::as_slice)).unwrap();
+                PeerPlan::new(&protocol).unwrap()
+            };
+
+            let context = Context::new();
+            let target = Target::new(10, 0).unwrap().with_ptx_version(9, 2);
+            let options = Options::default().with_launch(launch).with_loop_schedule(choice);
+            let verified = kernel.definition().verify().unwrap();
+            let compile = |plan: PeerPlan| {
+                let plan = if gather { plan.with_multimem(&target).unwrap() } else { plan };
+                let options = options.clone().with_peers(plan);
+                Compiler.module(&context, &verified, &target, &options, &KernelSchedule::default()).unwrap()
+            };
+
+            // A cyclic permutation of the shards is valid but cannot use the rank as a shard number.
+            let rotated = plan(1);
+            assert!(Program::collective(&rotated.programs).is_none());
+            let _: [_; N] = named_operations(&compile(rotated), "scf.while");
+
+            let mut invalid = plan(0);
+            assert!(Program::collective(&invalid.programs).is_some());
+            let phases = &mut Arc::get_mut(&mut invalid.programs).unwrap()[N - 1].phases;
+            let Step::Signal(releases) = &mut phases[if gather { 0 } else { 2 }][usize::from(gather)] else {
+                unreachable!()
+            };
+            releases[0].value += 1;
+            assert!(Program::collective(&invalid.programs).is_none());
+
+            let module = compile(plan(0));
+            let operations = operations(&module);
+            let count = |name: &str| operations.iter().filter(|op| op.name().as_str() == Ok(name)).count();
+            let _: [_; 1] = named_operations(&module, "scf.while");
+            let orderings = operations
+                .iter()
+                .filter(|op| op.name().as_str() == Ok("llvm.fence"))
+                .map(|op| op.integer_attribute("ordering").unwrap().signless_value())
+                .collect::<Vec<_>>();
+            let updates = operations
+                .iter()
+                .filter(|op| {
+                    op.name().as_str() == Ok("llvm.inline_asm")
+                        && op.string_attribute("asm_string").unwrap().string().as_str()
+                            == Ok("multimem.red.release.sys.global.add.u32 [$1], $0;")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(updates.len(), usize::from(gather));
+            if gather {
+                assert_eq!(orderings, [ACQUIRE]);
+                let options = options.clone().with_peers(plan(0));
+                let ordinary =
+                    Compiler.module(&context, &verified, &target, &options, &KernelSchedule::default()).unwrap();
+                let _: [_; 0] = named_operations(&ordinary, "llvm.inline_asm");
+                let _: [_; 2] = named_operations(&ordinary, "llvm.fence");
+            } else {
+                assert_eq!(orderings, [RELEASE, ACQUIRE]);
+            }
+            assert_eq!(count("llvm.atomicrmw"), usize::from(size > 128));
+            assert_eq!(count("nvvm.fence.proxy"), usize::from(size == 128) + usize::from(gather));
+            assert_eq!(count("llvm.inline_asm"), if size == 128 { 9 } else { usize::from(gather) });
+
+            let atomics = |name: &str| {
+                operations
+                    .iter()
+                    .filter(|op| {
+                        op.name().as_str() == Ok(name)
+                            && op.integer_attribute("ordering").is_ok_and(|v| v.signless_value() == RELAXED)
+                    })
+                    .copied()
+                    .collect::<Vec<_>>()
+            };
+            let stores = atomics("llvm.store");
+            let polls = atomics("llvm.load");
+            assert_eq!(stores.len(), if gather { 0 } else { N - 1 });
+            assert_eq!(polls.len(), if gather { 1 } else { N });
+            if gather {
+                // The multicast signal and local poll use distinct aliases of the counter. The issuing thread
+                // must order the two accesses before acquiring the transfers published by the other ranks.
+                let position = |op| operations.iter().position(|candidate| candidate == op).unwrap();
+                let release = position(updates[0]);
+                let alias = operations.iter().rposition(|op| op.name().as_str() == Ok("nvvm.fence.proxy")).unwrap();
+                let poll = position(&polls[0]);
+                let acquire = operations.iter().position(|op| op.name().as_str() == Ok("llvm.fence")).unwrap();
+                assert!(release < alias && alias < poll && poll < acquire);
+            }
+
+            // Evaluate generated addresses for every sender. Give the counters a nonzero allocation offset
+            // whenever the caller uses a symmetric mapping.
+            let base = |word: usize| (word + 1) << 24;
+            let counter = |rank: usize| base(HEADER_WORDS + N + rank) + if gather { 4096 } else { 0 };
+            for rank in 0..N {
+                let mut values = Vec::new();
+                for op in &operations {
+                    if op.name().as_str() == Ok("memref.load") {
+                        let index = evaluate(op.operand_value(1).unwrap(), values.clone());
+                        let word = if index == 0 { rank } else { base(index) };
+                        values.push((op.result(0).unwrap().as_ref(), word));
+                    } else if op.name().as_str() == Ok("arith.subi")
+                        && op.result(0).unwrap().r#type().unwrap() == context.signless_integer_type(64)
+                    {
+                        values.push((op.result(0).unwrap().as_ref(), 4096));
+                    }
+                }
+
+                if gather {
+                    let pointer = updates[0].operand_value(0).unwrap();
+                    let increment = updates[0].operand_value(1).unwrap();
+                    let slot = HEADER_WORDS + 4 * N + 1;
+                    assert_eq!(evaluate(pointer, values.clone()), base(slot) + 4096);
+                    assert_eq!(evaluate(increment, values.clone()), 1);
+                }
+                let targets = (0..N).filter(|&target| gather || target != rank);
+                for (store, target) in stores.iter().zip(targets) {
+                    let address = evaluate(store.operand_value(1).unwrap(), values.clone());
+                    assert_eq!(address, counter(target) + 4 * rank);
+                }
+                for (sender, poll) in polls.iter().enumerate() {
+                    let address = evaluate(poll.operand_value(0).unwrap(), values.clone());
+                    assert_eq!(address, counter(rank) + 4 * sender);
+                }
+
+                let stride = 4 * elements;
+                let offsets = operations
+                    .iter()
+                    .filter(|op| {
+                        op.name().as_str() == Ok("arith.muli")
+                            && op.result(0).unwrap().r#type().unwrap() == context.signless_integer_type(64)
+                            && producer(op.operand_value(1).unwrap())
+                                .integer_attribute("value")
+                                .is_ok_and(|v| v.signless_value() == stride as i64)
+                    })
+                    .map(|op| evaluate(op.result(0).unwrap().as_ref(), values.clone()))
+                    .collect::<Vec<_>>();
+                assert_eq!(offsets, [rank * stride]);
+            }
+
+            assert_serializes(&module);
+        }
+
+        check::<2>(128, true);
+        check::<4>(128, true);
+        check::<8>(128, true);
+        check::<8>(256, true);
+        check::<8>(384, false);
     }
 
     #[test]

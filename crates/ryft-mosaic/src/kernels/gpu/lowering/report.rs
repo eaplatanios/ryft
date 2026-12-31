@@ -47,6 +47,13 @@ impl Plan {
         options: &Options,
         mut report: KernelCompilerReport,
     ) -> KernelCompilerReport {
+        if self.unjoined_arrays.is_some() {
+            report = report.with_setting(
+                "array_publication",
+                KernelSetting::Applied("independent writes share a block barrier".into()),
+            );
+        }
+
         if self.grid_claim.is_some()
             && self.entry.pipeline().is_some()
             && options.loop_schedule().independent_progress()
