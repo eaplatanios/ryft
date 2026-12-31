@@ -3482,7 +3482,8 @@ pub(crate) mod tests {
         assert!(matches!(
             runtime.validate(&foreign_mesh),
             Err(XlaError::KernelCall(KernelCallError::Invalid { message }))
-                if message == "kernel execution requires every mesh device to be addressable by the submitting client",
+                if message
+                    == "kernel execution requires the submitting client to address every mesh device of its process",
         ));
         Ok(())
     }

@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Creating a value through the `domain()` of an `Array` whose mesh spans several processes (e.g., the step counter that
   an optimizer creates in `initialize`) no longer returns an error if the session of the array has no mesh. The value is
   now placed on the mesh of the array.
+- Programs with native kernels can now run on a mesh that spans several processes. They returned an error before.
+  Programs with a `PeerKernelBinding` still require one process that can address all devices, because their kernels
+  access the memory of other devices directly.
 
 ## [0.0.3] - 2026-12-30
 
