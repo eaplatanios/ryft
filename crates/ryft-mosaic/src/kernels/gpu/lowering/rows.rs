@@ -74,7 +74,7 @@
 //! Masking a row repeats one comparison in every column. When the plan finds an ordered `U32` comparison that guards
 //! enough selections, [`Lowering::all_columns`] first tries to prove from the bounds of its inputs that the comparison
 //! is true in every column of every row that the warp owns. If the proof succeeds at run time, each selection takes its
-//! true input without evaluating the comparison. Otherwise a fallback block evaluates the comparison for every column.
+//! true input without evaluating the comparison. Otherwise, a fallback block evaluates the comparison for every column.
 //! Both paths produce the same values, because a selection with a true predicate returns its true input.
 
 use std::f32::consts::{LN_2, LOG2_E};
@@ -1527,11 +1527,24 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
             }
 
+            // Both fragments are resident. With a shared join, evaluate them together so the second fragment's
+            // arithmetic can overlap the first one's before the reader barrier and the destructive stores.
+            let shared_join = fragment_join == FragmentJoin::Shared;
+            if shared_join {
+                for (stage, values) in strips.iter_mut().enumerate() {
+                    evaluate(block, initial, values, stage * stage_columns, true)?;
+                }
+            }
+
             for (stage, values) in strips.iter_mut().enumerate() {
-                evaluate(block, initial, values, stage * stage_columns, true)?;
+                if !shared_join {
+                    evaluate(block, initial, values, stage * stage_columns, true)?;
+                }
+
                 if barriers.release_by_warp() && stage == 0 {
                     join_readers(block)?;
                 }
+
                 store_packed(block, 0, stage, &values[rows.stores[1].index()])?;
             }
 
@@ -1539,7 +1552,6 @@ impl<'c, 't> Lowering<'c, 't> {
 
             // A shared join orders both the first publication and every read that either late store can replace.
             // The issuer must be able to finish the second projection without this publication.
-            let shared_join = fragment_join == FragmentJoin::Shared;
             if shared_join {
                 self.acquire_split_product(block, barriers, Completion::Projected(1), phase)?;
                 self.load_projections(block, rows, source, |i| projections[i], 0, &widths, &mut strips[0])?;

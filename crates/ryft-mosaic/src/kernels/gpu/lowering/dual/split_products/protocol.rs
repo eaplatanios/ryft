@@ -3098,8 +3098,23 @@ mod tests {
             .unwrap();
         let released = plan.clone().with_row_releases().unwrap();
         let shared = released.clone().with_shared_fragment_join().unwrap();
-        let options = cluster_options(512).with_warp_layout(fragment_layout()).with_loop_schedule(plan);
         let schedule = KernelSchedule::new();
+
+        // Each fragment adds its own offsets before packing. Only the shared join moves the second fragment's
+        // additions ahead of the first packed store. The four initial stores clear the two sums.
+        for (choice, interleaved) in [(released.clone(), true), (shared.clone(), false)] {
+            let options = cluster_options(512).with_warp_layout(fragment_layout()).with_loop_schedule(choice);
+            let context = Context::new();
+            let module = Compiler.module(&context, &kernel, &target(), &options, &schedule).unwrap();
+            let stores = named_operations::<8>(&module, "nvvm.tcgen05.st");
+            let ops = operations(&module);
+            let index = |op| ops.iter().position(|&current| current == op).unwrap();
+            let adds = |slice: &[_]| slice.iter().any(|op| is_named(op, "arith.addf"));
+            assert!(adds(&ops[index(stores[3]) + 1..index(stores[4])]));
+            assert_eq!(adds(&ops[index(stores[4]) + 1..index(stores[5])]), interleaved);
+        }
+
+        let options = cluster_options(512).with_warp_layout(fragment_layout()).with_loop_schedule(plan);
         let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
         let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
         let protocol = products.protocol.as_ref().unwrap();
