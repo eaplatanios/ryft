@@ -881,15 +881,14 @@ Barriers, target extensions, and block-scaled dots remain outside this subset.
 
 #### Device Verification
 
-On December 13, 2026, the DGX Spark (`sm_121`) ran the experimental cuTile suite with `tileiras` 13.3.36 and the CUDA 13
-PJRT plugin. Device readback matched the host oracles, including the `FP8` overflow conversions, special values of
-`Pow`, `Logistic`, `I32` to Boolean conversion and atomic `F32` parallel sum. The three `F32` dot probes retained the
-`FP32` product at every position. The suite also covered partial tiles, read-write aliases, repeated inputs, a local
-manual shard map and execution after reloading a serialized program. Other admitted targets still need device
-qualification.
+On December 13, 2026, the DGX Spark (`sm_121`) ran the cuTile suite with `tileiras` 13.3.36 and the CUDA 13 PJRT plugin.
+Device readback matched the host oracles, including the `FP8` overflow conversions, special values of `Pow`, `Logistic`,
+`I32` to Boolean conversion and atomic `F32` parallel sum. The three `F32` dot probes retained the `FP32` product at
+every position. The suite also covered partial tiles, read-write aliases, repeated inputs, a local manual shard map and
+execution after reloading a serialized program. Other admitted targets still need device qualification.
 
-The physical ABI and indexing follow NVIDIA's [compilation and export documentation][export], [CUDA Tile launch
-contract][launch], and [cuTile data model][data].
+The physical ABI and indexing follow NVIDIA's [compilation and export documentation][export],
+[CUDA Tile launch contract][launch], and [cuTile data model][data].
 
 ## Verification
 
@@ -972,9 +971,9 @@ compiler for the real driver cubin test above.
 ```sh
 RYFT_TEST_EXECUTION_PLATFORM=cuda-13 \
   cargo test -p ryft-cuda --features cutile,cuda-13 --lib xla::
-RYFT_PJRT_RUN_CUTILE_KERNELS=1 \
+RYFT_TEST_EXECUTION_PLATFORM=cuda-13 RYFT_PJRT_RUN_CUTILE_KERNELS=1 \
   RYFT_CUTILE_TILEIRAS="$HOME/venvs/ryft-cutile/lib/python3.12/site-packages/nvidia/cu13/bin/tileiras" \
-  cargo test -p ryft-experimental --features cutile,cuda-13 --lib kernels::cutile:: -- --test-threads=1
+  cargo test -p ryft-cuda --features cutile,cuda-13 --lib kernels::cutile::xla:: -- --test-threads=1
 ```
 
 [guide]: https://platanios.ai/ryft/

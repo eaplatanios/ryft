@@ -3205,28 +3205,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ryft-experimental"
-version = "0.1.0"
-dependencies = [
- "hex",
- "indoc",
- "pretty_assertions",
- "ryft",
- "ryft-core",
- "ryft-cuda",
- "ryft-kernels",
- "ryft-mlir",
- "ryft-mosaic",
- "ryft-pjrt",
- "ryft-rocm",
- "ryft-triton",
- "ryft-xla",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
 name = "ryft-experiments"
 version = "0.0.1"
 dependencies = [

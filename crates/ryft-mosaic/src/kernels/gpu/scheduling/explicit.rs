@@ -14,7 +14,7 @@ use crate::kernels::gpu::scheduling::groups::{GroupOrder, ProductGroups};
 use crate::kernels::gpu::scheduling::issues::MatrixOrder;
 use crate::kernels::gpu::scheduling::placement::{SharedOffset, SplitProductOffset, SplitProductPlacement};
 use crate::kernels::gpu::scheduling::single_block::{ClaimProgress, SingleBlockOrder, SingleBlockProducts};
-use crate::kernels::gpu::scheduling::split_products::{ProjectionCopyOrder, SplitProductOrder};
+use crate::kernels::gpu::scheduling::split_products::{FragmentJoin, ProjectionCopyOrder, SplitProductOrder};
 use crate::kernels::gpu::scheduling::wgmma::{WgmmaGroups, WgmmaOrder};
 use crate::kernels::gpu::scheduling::whole_products::WholeProductOrder;
 use crate::kernels::gpu::scheduling::work::{
@@ -142,7 +142,7 @@ impl Schedule {
                 order: None,
                 matrix_order: None,
                 row_fragments: None,
-                fragment_read_joins: false,
+                fragment_join: FragmentJoin::AfterEvaluation,
                 projection_mask: false,
                 release_by_warp: false,
                 slots: Vec::new(),
@@ -648,16 +648,28 @@ impl Schedule {
     ///
     /// # Errors
     ///
-    /// Call once after [`Self::with_row_fragments`].
+    /// Call once after [`Self::with_row_fragments`]. Incompatible with [`Self::with_shared_fragment_join`].
     pub fn with_fragment_read_joins(mut self) -> Result<Self, Error> {
         let choices = Self::split_product_choices(&mut self.assignment, "fragment read joins")?;
         if choices.row_fragments.is_none() {
             return Err(Error::Invalid { message: "fragment read joins require row fragments".into() });
         }
-        if choices.fragment_read_joins {
-            return Err(Error::Invalid { message: "the schedule already specifies fragment read joins".into() });
+        choices.set_fragment_join(FragmentJoin::BeforeEvaluation)?;
+        Ok(self)
+    }
+
+    /// Reads the low half of the second projection before the first publication join. That join orders the reads before
+    /// packed stores. The high half needs no additional join. Each warp releases both stores together.
+    ///
+    /// # Errors
+    ///
+    /// Call once after [`Self::with_row_fragments`]. Incompatible with [`Self::with_fragment_read_joins`].
+    pub fn with_shared_fragment_join(mut self) -> Result<Self, Error> {
+        let choices = Self::split_product_choices(&mut self.assignment, "a shared fragment join")?;
+        if choices.row_fragments.is_none() {
+            return Err(Error::Invalid { message: "a shared fragment join requires row fragments".into() });
         }
-        choices.fragment_read_joins = true;
+        choices.set_fragment_join(FragmentJoin::Shared)?;
         Ok(self)
     }
 
@@ -1694,8 +1706,8 @@ pub(crate) struct SplitProductChoices {
     /// Projection instructions in publication order and the number of columns per thread in one fragment.
     row_fragments: Option<([InstructionId; 2], usize)>,
 
-    /// Whether the second projection's readers join before evaluating each fragment.
-    fragment_read_joins: bool,
+    /// Where the second projection's readers join before publication.
+    fragment_join: FragmentJoin,
 
     /// Whether the first projection receives the mask before subtracting the row shift.
     projection_mask: bool,
@@ -1759,9 +1771,22 @@ impl SplitProductChoices {
         self.row_fragments
     }
 
-    /// Returns whether to join readers before evaluating each fragment of the second projection.
-    pub(crate) fn fragment_read_joins(&self) -> bool {
-        self.fragment_read_joins
+    /// Preserves an explicit join choice across subsequent requests.
+    fn set_fragment_join(&mut self, join: FragmentJoin) -> Result<(), Error> {
+        let message = match self.fragment_join {
+            FragmentJoin::AfterEvaluation => {
+                self.fragment_join = join;
+                return Ok(());
+            }
+            FragmentJoin::BeforeEvaluation => "the schedule already specifies fragment read joins",
+            FragmentJoin::Shared => "the schedule already specifies a shared fragment join",
+        };
+        Err(Error::Invalid { message: message.into() })
+    }
+
+    /// Returns the join that protects the second projection's readers.
+    pub(crate) fn fragment_join(&self) -> FragmentJoin {
+        self.fragment_join
     }
 
     /// Returns whether to mask the first projection instead of its shift.
@@ -3807,10 +3832,20 @@ mod tests {
         let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
         assert_invalid(plan.clone().with_fragment_read_joins(), "fragment read joins require row fragments");
         let fragments = plan.with_row_fragments([&body.product(0).unwrap(), &body.product(1).unwrap()], 32).unwrap();
-        assert!(!fragments.split_product_settings(&step).unwrap().fragment_read_joins());
-        let joined = fragments.with_fragment_read_joins().unwrap();
-        assert!(joined.split_product_settings(&step).unwrap().fragment_read_joins());
-        assert_invalid(joined.with_fragment_read_joins(), "the schedule already specifies fragment read joins");
+        assert_eq!(fragments.split_product_settings(&step).unwrap().fragment_join(), FragmentJoin::AfterEvaluation);
+        let joined = fragments.clone().with_fragment_read_joins().unwrap();
+        assert_eq!(joined.split_product_settings(&step).unwrap().fragment_join(), FragmentJoin::BeforeEvaluation);
+        let reads = "the schedule already specifies fragment read joins";
+        assert_invalid(joined.clone().with_fragment_read_joins(), reads);
+        assert_invalid(joined.with_shared_fragment_join(), reads);
+
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        assert_invalid(plan.with_shared_fragment_join(), "a shared fragment join requires row fragments");
+        let shared = fragments.with_shared_fragment_join().unwrap();
+        assert_eq!(shared.split_product_settings(&step).unwrap().fragment_join(), FragmentJoin::Shared);
+        let duplicate = "the schedule already specifies a shared fragment join";
+        assert_invalid(shared.clone().with_shared_fragment_join(), duplicate);
+        assert_invalid(shared.with_fragment_read_joins(), duplicate);
     }
 
     #[test]

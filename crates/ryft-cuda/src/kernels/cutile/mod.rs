@@ -1735,7 +1735,7 @@ pub(crate) mod tests {
         KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap()
     }
 
-    /// The tiled product with partial rows, columns and contraction tiles from the experimental kernel suite.
+    /// The tiled product with partial rows, columns and contraction tiles.
     pub(super) fn partial_matmul() -> KernelDefinition {
         #[kernel(crate = "ryft_kernels", requires = left.shape()[1] == right.shape()[0])]
         fn matmul(

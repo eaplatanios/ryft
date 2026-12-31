@@ -99,13 +99,12 @@ in an XLA program. A platform feature of `ryft`, such as `cuda-13`, selects the 
 ## Tools in the Repository
 
 These crates are not published. Run them from the root of a checkout with `cargo run -p <crate>` or
-`cargo test -p <crate>`, as their READMEs describe. The first two are the tools that the root README lists. The other
-two check this guide and the macros.
+`cargo test -p <crate>`, as their READMEs describe. The root README lists the first one as a tool. The other two check
+this guide and the macros.
 
 | Crate | Directory | Purpose | Features |
 |---|---|---|---|
 | [`ryft-experiments`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/README.md) | `crates/ryft-experiments` | End-to-end training and evaluation with Ryft | `safetensors` (default), `zarr`, `performance-benchmarking`, `cutile` and the accelerator features |
-| [`ryft-experimental`](https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md) | `crates/experimental` | Integration tests and benchmarks for GPU kernels | `triton`, `cutile`, `mosaic-gpu`, `cuda-12`, `cuda-13` and `rocm-10` |
 | [`ryft-docs`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-docs/README.md) | `crates/ryft-docs` | Checks, builds, and previews the Ryft guide | |
 | [`ryft-macros-tests`](https://github.com/eaplatanios/ryft/tree/main/crates/ryft-macros-tests) | `crates/ryft-macros-tests` | Tests for Ryft macros | |
 

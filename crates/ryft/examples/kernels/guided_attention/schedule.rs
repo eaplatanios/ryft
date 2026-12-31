@@ -30,18 +30,23 @@ pub(super) fn forward_schedule(
     let schedule = Schedule::single_block(&work, |pipeline| {
         pipeline.update_at(operations.numerator(), TensorColumn::new(NUMERATOR)?)?;
         pipeline.project_at(operations.scores(), TensorColumn::new(SCORES)?)?;
+
         // Start the key transfer first, then stage both invariant query panels before issuing the first value transfer.
         // Each projection waits only for its panel.
         pipeline.stage_invariant(operations.scores())?;
         pipeline.publish_prefix(NonZeroUsize::new(96).unwrap())?;
+
         // Release each warp's factors as soon as its own 32 rows are ready.
         pipeline.pair_row_warps()?;
+
         // Finite scores keep the first scale finite. Each new tile starts with an empty numerator.
         pipeline.initialize_with_update(operations.numerator())?;
+
         if matches!(options.exponential(), Exponential::Mixed(_)) {
             // Put the rescaled denominator in the first pair before adding the current tile.
             pipeline.seed_row_sum()?;
         }
+
         forward_storage(pipeline)
     })?
     .with_dynamic_grid_after_inputs()?
@@ -49,6 +54,7 @@ pub(super) fn forward_schedule(
     .with_continuous_inputs()?
     // The correction warps can reuse the first panel while the store issuer reads the second.
     .with_output_panel_releases()?;
+
     // The first block and every successful work claim use the same X-fast ordinal. The logical program decodes that
     // ordinal in sections of nearby heads.
     let options = if options.native_grid().is_some() {
@@ -63,8 +69,10 @@ pub(super) fn forward_schedule(
         let heads = sections.checked_mul(groups).ok_or("too many query groups")?;
         options.with_native_grid([tiles, heads, 1])
     };
+
     let layout = placement.bind(ForwardRole::task)?;
     let options = options.with_loop_schedule(schedule).with_warp_layout(layout);
+
     Ok((options, KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap())))
 }
 
@@ -95,7 +103,9 @@ pub(super) fn backward_schedule(
         issuer.product(operations.query_gradient(), 0)?;
         issuer.commit(Completion::Reduced)
     })?;
+
     let plan = Schedule::split_products(&step, RowPublication::Early, backward_storage()?)?;
+
     // Stage K with the first Q, V with the first pair of dO views, and the transposed K separately. Both dO views share
     // a completion on every visit. Staged(0) for dV follows the dP acquisition.
     let plan = plan
@@ -106,6 +116,7 @@ pub(super) fn backward_schedule(
         .with_first_copy(operations.probability_gradient())?
         .with_joint_copy(operations.probability_gradient(), operations.value_gradient())?
         .with_first_copy(operations.query_gradient())?;
+
     // Each cluster spans two adjacent blocks along X. The logical axis order below determines which key tile and head a
     // cluster processes.
     let options = if options.native_grid().is_some() {
@@ -121,6 +132,7 @@ pub(super) fn backward_schedule(
         let heads = groups.checked_mul(subgroups).ok_or("too many subgroups")?;
         options.with_native_grid([blocks, heads, 1])
     };
+
     // Each group takes half of each 64-column stage. Signal the local packed update independently of the peer exchange
     // that supplies the query reduction. The shift is needed for P. Only dS needs the correction, so its copy can
     // finish later.
@@ -130,9 +142,8 @@ pub(super) fn backward_schedule(
         .with_row_releases()?
         .with_projection_read_release(operations.scores())?
         .with_projection_mask(operations.scores())?;
-    // At 32K the two row groups release each source before reading the correction. On shorter grids the packed heads
-    // increase register pressure across this join.
     let tiles = kernel.definition().operation().grid().axes().last().ok_or("missing key tiles")?;
+
     // Group long visits together on short grids. The innermost eight programs have distinct KV heads. At 32K keep
     // adjacent key tiles together for input reuse.
     let options = if options.grid_order().is_none() && matches!(tiles.extent().value(), Some(8 | 32)) {
@@ -140,8 +151,11 @@ pub(super) fn backward_schedule(
     } else {
         options
     };
-    let plan = if tiles.extent().value() == Some(128) { plan.with_fragment_read_joins()? } else { plan };
+
+    // The issuer advances dP before P is published. Its lower half can share the publication join.
+    let plan = if matches!(tiles.extent().value(), Some(32 | 128)) { plan.with_shared_fragment_join()? } else { plan };
     let layout = placement.bind(BackwardRole::task)?;
+
     // Each list orders just one participant. The waits and arrivals carry dependencies across lists. The two
     // first-visit copies and the joint copy above share the indicated transactions. A previous-generation wait is
     // inactive on the first visit.
@@ -171,6 +185,7 @@ pub(super) fn backward_schedule(
                     },
                 ],
             )?;
+
             program.set(
                 WarpPhase::Iteration(WarpRole::Rows),
                 &[
@@ -185,6 +200,7 @@ pub(super) fn backward_schedule(
                     SplitProductStep::Arrive(Completion::Ready),
                 ],
             )?;
+
             // The tensor columns can be reused as soon as both halves are in registers.
             program.set(
                 WarpPhase::Iteration(WarpRole::Reduction),
@@ -196,13 +212,16 @@ pub(super) fn backward_schedule(
                     SplitProductStep::Reduce(32),
                 ],
             )?;
+
             program.set(
                 WarpPhase::Drain(WarpRole::Copy),
                 &[SplitProductStep::Drain(Completion::Updated(0)), SplitProductStep::Drain(Completion::Updated(1))],
             )?;
+
             program.set(WarpPhase::Finish, &[SplitProductStep::StoreSum(1), SplitProductStep::StoreSum(0)])
         },
     )?;
+
     let options = options.with_loop_schedule(plan).with_warp_layout(layout);
     Ok((options, KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap())))
 }
@@ -346,6 +365,7 @@ mod tests {
                     ] {
                         assert!(order.contains(request), "{order}");
                     }
+                    assert_eq!(order.contains("shared fragment join"), tokens != 2048);
                     let experimental = matches!(registers, Registers::Warp104 | Registers::Warp24);
                     assert_eq!(report.settings().contains_key("experimental_warp_register_limits"), experimental);
                     assert_eq!(

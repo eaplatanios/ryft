@@ -30,6 +30,9 @@ use ryft::pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, load_cuda_
 
 use super::qualification::Sample;
 
+/// Keeps XLA from capturing any command. The Ryft CUDA launcher does not support capture by XLA.
+const NO_COMMAND_BUFFERS: &str = "--xla_gpu_enable_command_buffer=";
+
 /// A CUDA 13 adapter selected by its benchmark switch.
 #[derive(Copy, Clone, Debug)]
 pub(super) enum Backend {
@@ -354,22 +357,32 @@ pub(super) fn run(backend: Backend, test: impl FnOnce(&DeviceRunner)) {
     }
 }
 
+/// Run the selected adapter with the command buffer policy in `flags`. The caller must check that the adapter supports
+/// that policy.
+pub(super) fn run_with_flags(backend: Backend, flags: &str, test: impl FnOnce(&DeviceRunner)) {
+    let axis = MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap();
+    if let Some(runner) = create_runner(backend, axis, flags) {
+        test(&runner);
+    }
+}
+
 /// Only the standalone grouped projection measures submission with XLA's default command buffer policy.
 #[cfg(feature = "benchmark-tensor-memory")]
 pub(super) fn run_grouped(test: impl FnOnce(&DeviceRunner, &str)) {
     let defaults = env::var("XLA_FLAGS").as_deref() == Ok("") && env::var_os("RYFT_BENCHMARK_HLO").is_none();
     let axis = MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap();
-    let runner = create_runner(Backend::Mosaic, axis, defaults)
+    let runner = create_runner(Backend::Mosaic, axis, if defaults { "" } else { NO_COMMAND_BUFFERS })
         .expect("enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for the grouped projection");
     test(&runner, if defaults { "default" } else { "disabled" });
 }
 
 /// Check the visible device group before staging a program for its common target.
 pub(super) fn runner(backend: Backend, axis: MeshAxis) -> Option<DeviceRunner> {
-    create_runner(backend, axis, false)
+    create_runner(backend, axis, NO_COMMAND_BUFFERS)
 }
 
-fn create_runner(backend: Backend, axis: MeshAxis, default_command_buffers: bool) -> Option<DeviceRunner> {
+/// Require `XLA_FLAGS` to equal `flags`, followed by the dump directory if one is requested.
+fn create_runner(backend: Backend, axis: MeshAxis, flags: &str) -> Option<DeviceRunner> {
     let switch = match backend {
         Backend::Triton => "RYFT_PJRT_RUN_TRITON_KERNELS",
         Backend::CuTile => "RYFT_PJRT_RUN_CUTILE_KERNELS",
@@ -381,8 +394,7 @@ fn create_runner(backend: Backend, axis: MeshAxis, default_command_buffers: bool
     }
 
     // Profiling runs can also request an optimized HLO dump. Keep all other settings identical to timed runs.
-    let mut flags =
-        if default_command_buffers { String::new() } else { String::from("--xla_gpu_enable_command_buffer=") };
+    let mut flags = String::from(flags);
     if let Ok(directory) = env::var("RYFT_BENCHMARK_HLO") {
         assert!(!directory.is_empty() && !directory.contains(char::is_whitespace));
         flags.push_str(" --xla_dump_to=");

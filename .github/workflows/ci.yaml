@@ -58,7 +58,7 @@ jobs:
                   "ryft-cuda", "ryft-rocm", "ryft-docs", "ryft-models", "ryft-sequences",
               ],
               "Native Bindings": ["ryft-xla-sys", "ryft-mlir", "ryft-pjrt"],
-              "Backends": ["ryft-xla", "ryft-mosaic", "ryft-triton", "ryft-experimental"],
+              "Backends": ["ryft-xla", "ryft-mosaic", "ryft-triton"],
               "Facade": ["ryft", "ryft-checkpoints", "ryft-datasets", "ryft-experiments"],
               "Macro Integration": ["ryft-macros-tests"],
           }

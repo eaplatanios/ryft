@@ -40,7 +40,8 @@ use crate::kernels::gpu::scheduling::placement::{
     Completion, GROUP_COLUMNS, PROJECTION_COLUMNS, REDUCTION_COLUMN, SIGNALS, SUM_COLUMNS, TENSOR_COLUMNS,
 };
 use crate::kernels::gpu::scheduling::split_products::{
-    CopyAction, CopyWait, Issue, Layout, READERS_DONE, REDUCTION_SLAB, ROW_THREADS, SOURCE_RELEASED, SplitProductStep,
+    CopyAction, CopyWait, FragmentJoin, Issue, Layout, READERS_DONE, REDUCTION_SLAB, ROW_THREADS, SOURCE_RELEASED,
+    SplitProductStep,
 };
 use crate::kernels::gpu::synchronization::{MAXIMUM_EVENTS, SynchronizationError};
 
@@ -663,20 +664,27 @@ impl Protocol {
             let mut early = self.publishes_early();
             for &step in self.row_steps() {
                 if let SplitProductStep::Acquire(signal) = step {
-                    graph.wait(role, generation, rank, CopyWait::Current(signal));
+                    if self.fragment_join() != FragmentJoin::Shared || signal != Completion::Projected(1) {
+                        graph.wait(role, generation, rank, CopyWait::Current(signal));
+                    }
+
                     if self.row_copies().is_some() && signal == Completion::Projected(1) {
                         graph.wait_slot(role, generation, rank, generation, SECOND_ROW);
                     }
+
                     if self.fragment_columns().is_some() {
                         // The two previous-generation waits move to the actual shared writes.
                         continue;
                     }
+
                     if wide && rank == 0 && signal == Completion::Projected(1) {
                         graph.wait(role, generation, rank, CopyWait::Previous(SOURCE_RELEASED));
                     }
+
                     if signal == Completion::Projected(1) && self.advances_second_projection() {
                         graph.wait(role, generation, rank, CopyWait::Previous(Completion::Reduced));
                     }
+
                     continue;
                 }
 
@@ -685,15 +693,19 @@ impl Protocol {
                         SplitProductStep::PublishRows => {
                             let start = graph.step(role, generation);
                             graph.fragment_rows(start, products, layout.unwrap(), early, width, self);
+
                             if self.row_releases() {
                                 let release = graph.step(role, generation);
                                 graph.arrive_slot(release, rank, SECOND_ROW + 1 + usize::from(!early), 1);
                             }
+
                             early = false;
                             continue;
                         }
-                        // Each row warp signals inside the second publication, before the outgoing stores.
-                        SplitProductStep::Arrive(Completion::Partial(1)) => continue,
+                        SplitProductStep::Arrive(Completion::Partial(1)) => {
+                            // Each row warp signals inside the second publication, before the outgoing stores.
+                            continue;
+                        }
                         _ => {}
                     }
                 }
@@ -1275,7 +1287,8 @@ impl Graph {
     }
 
     /// Each group reads one fragment per stage. Both groups join before a packed write can replace either group's
-    /// columns. The first pass reads both stages together, the second joins each stage separately.
+    /// columns. With a shared join, the first publication covers the lower half of the second projection. Its upper
+    /// half stays live through the last packed store.
     fn fragment_rows(
         &mut self,
         start: usize,
@@ -1297,6 +1310,7 @@ impl Graph {
                 graph.order(end, join);
             }
         };
+
         // Either pass can load shared inputs after its tensor readers join. Reserve those inputs throughout each
         // publication, including the evaluation between the two stages.
         let inputs = |graph: &mut Self, end| {
@@ -1324,25 +1338,42 @@ impl Graph {
                     self.arrive(ready, 0, READERS_DONE, 1);
                 }
             }
+
             let store = self.step(role, generation);
-            inputs(self, store);
-            self.write(store, store, rank, Storage::tensor(column, 2 * width));
+            let published = if protocol.fragment_join() == FragmentJoin::Shared {
+                self.wait(role, generation, rank, CopyWait::Current(Completion::Projected(1)));
+                let load = self.step(role, generation);
+                let joined = self.step(role, generation);
+                self.read(load, joined, rank, Storage::tensor(products.projection_columns()[1], 2 * width));
+                joined
+            } else {
+                store
+            };
+
+            inputs(self, published);
+            self.write(store, published, rank, Storage::tensor(column, 2 * width));
+
             return;
         }
 
         // The first store covers only the first 32 columns. The second load still reads the high 64. Only the local
         // stage writes the exchange tile. Its previous reader is the reduction.
         let stores = [0, 1].map(|stage| {
-            reads(self, 2 * stage..2 * stage + 2);
+            if protocol.fragment_join() != FragmentJoin::Shared {
+                reads(self, 2 * stage..2 * stage + 2);
+            }
+
             if stage == 0 {
                 self.wait(role, generation, rank, CopyWait::Previous(Completion::Reduced));
             }
+
             let store = self.step(role, generation);
             if stage == rank {
                 let quadrant = layout.quadrant(rank);
                 let offset = layout.exchange().start + quadrant.start;
                 self.write(store, store, rank, Storage::shared(offset, quadrant.len()));
             }
+
             store
         });
 
@@ -1350,9 +1381,16 @@ impl Graph {
         // the outgoing writes or the join preceding the peer transfer.
         let packed = self.step(role, generation);
         inputs(self, packed);
+
+        if protocol.fragment_join() == FragmentJoin::Shared {
+            // No second cross-warp join. Keep the upper half live through the last packed store.
+            self.read(start, packed, rank, Storage::tensor(column + 2 * width, 2 * width));
+        }
+
         for (stage, store) in stores.into_iter().enumerate() {
             self.write(store, packed, rank, Storage::tensor(column + stage * width, width));
         }
+
         let arrivals = (0..products.roles().rows.len() / 32)
             .map(|_| {
                 let warp = self.completion(packed);
@@ -1364,6 +1402,7 @@ impl Graph {
         if rank == 0 {
             self.wait(role, generation, rank, CopyWait::Previous(SOURCE_RELEASED));
         }
+
         let outgoing = self.step(role, generation);
         let join = self.step(role, generation);
         let source = layout.transformed(0);
@@ -1956,7 +1995,10 @@ mod tests {
                         }
                         SplitProductStep::StageRows => sites.push(join(row_join, roles.rows.len())),
                         SplitProductStep::Acquire(signal) => {
-                            sites.extend([wait(signal, generation), Site::Fence(Tcgen05FenceKind::After)]);
+                            if protocol.fragment_join() != FragmentJoin::Shared || signal != Completion::Projected(1) {
+                                sites.extend([wait(signal, generation), Site::Fence(Tcgen05FenceKind::After)]);
+                            }
+
                             if protocol.row_copies().is_some() && signal == Completion::Projected(1) {
                                 sites.push(Site::Wait {
                                     barrier: [rank, SECOND_ROW],
@@ -1964,12 +2006,15 @@ mod tests {
                                     cluster: true,
                                 });
                             }
+
                             if protocol.fragment_columns().is_some() {
                                 continue;
                             }
+
                             if wide && rank == 0 && signal == Completion::Projected(1) && generation > 0 {
                                 sites.push(wait(SOURCE_RELEASED, generation - 1));
                             }
+
                             if signal == Completion::Projected(1)
                                 && protocol.advances_second_projection()
                                 && generation > 0
@@ -1982,7 +2027,13 @@ mod tests {
                         }
                         SplitProductStep::PublishRows if !early && protocol.fragment_columns().is_some() => {
                             for stage in 0..2 {
-                                sites.extend([Site::Fence(Tcgen05FenceKind::Before), join(row_join, roles.rows.len())]);
+                                if protocol.fragment_join() != FragmentJoin::Shared {
+                                    sites.extend([
+                                        Site::Fence(Tcgen05FenceKind::Before),
+                                        join(row_join, roles.rows.len()),
+                                    ]);
+                                }
+
                                 if stage == 0 && generation > 0 {
                                     sites.extend([
                                         wait(Completion::Reduced, generation - 1),
@@ -1990,20 +2041,25 @@ mod tests {
                                     ]);
                                 }
                             }
+
                             sites.push(Site::Fence(Tcgen05FenceKind::Before));
+
                             if row_thread.is_multiple_of(32) {
                                 sites.push(shared_release());
                                 sites
                                     .push(Site::Arrive { barrier: [0, Completion::Partial(1).index()], relaxed: true });
                             }
+
                             if rank == 0 && generation > 0 {
                                 sites.push(wait(SOURCE_RELEASED, generation - 1));
                             }
+
                             sites.extend([
                                 Site::Fence(Tcgen05FenceKind::Before),
                                 Site::Publish(SharedSpace::Cta),
                                 join(row_join, roles.rows.len()),
                             ]);
+
                             if protocol.row_releases() && row_thread == 0 {
                                 sites.push(Site::Arrive { barrier: [rank, SECOND_ROW + 2], relaxed: false });
                             }
@@ -2018,20 +2074,34 @@ mod tests {
                                         sites.push(Site::Arrive { barrier: [0, READERS_DONE.index()], relaxed: true });
                                     }
                                 }
+
                                 sites.extend([Site::Fence(Tcgen05FenceKind::Before), join(row_join, roles.rows.len())]);
+
                                 if release && !protocol.release_by_warp() && row_thread == 0 {
                                     sites.push(Site::Arrive { barrier: [0, READERS_DONE.index()], relaxed: false });
                                 }
                             }
+
+                            if early && protocol.fragment_join() == FragmentJoin::Shared {
+                                sites.extend([
+                                    wait(Completion::Projected(1), generation),
+                                    Site::Fence(Tcgen05FenceKind::After),
+                                ]);
+                            }
+
                             sites.push(Site::Fence(Tcgen05FenceKind::Before));
+
                             if !wide || !early {
                                 let space = if layout.is_some() { SharedSpace::Cta } else { SharedSpace::Cluster };
                                 sites.push(Site::Publish(space));
                             }
+
                             sites.push(join(row_join, roles.rows.len()));
+
                             if protocol.row_releases() && row_thread == 0 {
                                 sites.push(Site::Arrive { barrier: [rank, SECOND_ROW + 1], relaxed: false });
                             }
+
                             early = false;
                         }
                         SplitProductStep::Exchange if row_thread == 128 => {
@@ -2040,6 +2110,7 @@ mod tests {
                             let bytes = source.len();
                             let received = Completion::Received.index();
                             let peer = 1 - rank;
+
                             sites.extend([
                                 Site::Expect { barrier: [rank, received], bytes },
                                 Site::Exchange {
@@ -2049,6 +2120,7 @@ mod tests {
                                     bytes,
                                 },
                             ]);
+
                             if !wide {
                                 sites.push(wait(Completion::Received, generation));
                             }
@@ -2753,7 +2825,7 @@ mod tests {
         let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
         let protocol = products.protocol.as_ref().unwrap();
         assert_eq!(protocol.fragment_columns(), Some(32));
-        assert!(!protocol.fragment_read_joins());
+        assert_eq!(protocol.fragment_join(), FragmentJoin::AfterEvaluation);
         assert!(!protocol.release_by_warp());
         assert_eq!(protocol.arrivals()[READERS_DONE.index()], 2);
         assert!(protocol.order().contains("32-column row fragments"));
@@ -3025,6 +3097,7 @@ mod tests {
             .with_row_copies([&body.load(2).unwrap(), &body.load(3).unwrap()])
             .unwrap();
         let released = plan.clone().with_row_releases().unwrap();
+        let shared = released.clone().with_shared_fragment_join().unwrap();
         let options = cluster_options(512).with_warp_layout(fragment_layout()).with_loop_schedule(plan);
         let schedule = KernelSchedule::new();
         let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
@@ -3111,6 +3184,27 @@ mod tests {
             assert!(graph.validate(protocol, &released, false).is_err());
         }
         check_sites(&definition, &schedule, options, 7);
+
+        let options = cluster_options(512).with_warp_layout(fragment_layout()).with_loop_schedule(shared);
+        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
+        let EntrySchedule::Dual(shared) = plan.entry else { panic!("expected split products") };
+        let protocol = shared.protocol.as_ref().unwrap();
+        assert_eq!(protocol.fragment_join(), FragmentJoin::Shared);
+        for bound in [0, 1, i32::MAX as usize] {
+            protocol.validate(&shared, bound, true).unwrap();
+        }
+        check_sites(&definition, &schedule, options, 7);
+
+        // Neither a late statistic nor an earlier publication substitutes for the second projection's acquire.
+        for rank in 0..2 {
+            for generation in 0..3 {
+                for slot in [Completion::Projected(1).index(), SECOND_ROW] {
+                    let mut graph = protocol.graph(&shared, 3);
+                    graph.phases[generation][rank][slot].waits.retain(|&id| graph.nodes[id].role != Role::Rows(rank));
+                    assert!(graph.validate(protocol, &shared, false).is_err());
+                }
+            }
+        }
     }
 
     #[test]

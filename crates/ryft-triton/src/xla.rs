@@ -255,6 +255,96 @@ mod tests {
         assert!(rocm.runtime(TypeId::of::<()>()).is_none());
     }
 
+    #[cfg(feature = "rocm-10")]
+    mod rocm_execution {
+        use pretty_assertions::assert_eq;
+
+        use ryft_core::{Array, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType, Typed};
+        use ryft_kernels::{KernelCompilerConfiguration, KernelSchedule};
+        use ryft_macros::kernel;
+        use ryft_pjrt::Value as PjrtValue;
+        use ryft_rocm::xla::runtime_provider;
+        use ryft_xla::{
+            Array as XlaArray, CompilationOptions, CompiledKernel, CompiledKernelError, FromPjrt,
+            KernelCompilerBinding, Platform, RuntimeExtensions, Session,
+        };
+
+        use crate::kernels::{Compiler, Options as TritonOptions, Target};
+        use crate::xla::TritonCustomCallAdapter;
+
+        /// Adds tiles of 256 elements, of which the last one can be partial.
+        #[kernel(crate = "ryft_kernels", requires = left.shape()[0] == right.shape()[0])]
+        fn tiled_sum(
+            #[input(data_type = F32, rank = 1)] left: &Array,
+            #[input(data_type = F32, rank = 1)] right: &Array,
+            #[output(data_type = F32, shape = [left.shape()[0]], tile = [256], boundary = masked)] output: &mut Array,
+        ) {
+            let [block] = output.tile_index();
+            let left_tiles = left.tiles([256]).pad(0.0);
+            let right_tiles = right.tiles([256]).pad(0.0);
+            output.store(left_tiles.load([block]) + right_tiles.load([block]));
+        }
+
+        #[test]
+        #[ignore = "requires an AMD GPU and the ROCm 10 PJRT plugin, with XLA command buffers disabled"]
+        fn test_triton_custom_call_adapter_executes_reloaded_kernels_rocm() {
+            assert_eq!(std::env::var("XLA_FLAGS").as_deref(), Ok("--xla_gpu_enable_command_buffer="));
+            let client = Platform::Rocm.client(None).unwrap();
+            let device = client.addressable_devices().unwrap().remove(0);
+            let PjrtValue::String(architecture) = device.attribute("compute_capability").unwrap() else {
+                panic!("missing ROCm architecture")
+            };
+            let mesh = DeviceMesh::new(
+                LogicalMesh::new(vec![MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap(),
+                vec![Device::from_pjrt(&device).unwrap()],
+            )
+            .unwrap();
+
+            let (options, schedule) = (TritonOptions::default(), KernelSchedule::default());
+            let binding = |compiler, architecture: &str| {
+                let target = Target::Rocm { architecture: architecture.into() };
+                KernelCompilerBinding::new(compiler, target, options.clone(), schedule, TritonCustomCallAdapter, 1024)
+                    .unwrap()
+            };
+            let target = Target::Rocm { architecture: architecture.clone() };
+            let configuration = Compiler::new().configuration_key(&target, &options, &schedule).unwrap();
+            let deployment = binding(Compiler::from_configuration(&configuration).unwrap(), &architecture);
+            let other = if architecture == "gfx942" { "gfx90a" } else { "gfx942" };
+
+            let left = Array::vector((0..1003).map(|index| index as f32).collect()).unwrap();
+            let right = Array::vector((0..1003).map(|index| (index % 7) as f32 - 3.0).collect()).unwrap();
+            let expected = (0..1003).map(|index| index as f32 + (index % 7) as f32 - 3.0).collect();
+            let expected = Array::vector(expected).unwrap();
+            let definition = tiled_sum::definition(&left.r#type(), &right.r#type()).unwrap();
+            let session = Session::builder().client(client).build().unwrap();
+            let compilation = CompilationOptions::new(mesh.clone())
+                .with_kernel_compiler_binding(binding(Compiler::new(), &architecture));
+            let bytes = session.compile_kernel(&definition, compilation, 1024).unwrap().serialize().unwrap();
+
+            // SAFETY: The new session only runs the kernel that this test compiled, whose adapter describes its
+            // buffers. The process uses one HIP runtime, never captures graphs and awaits the execution.
+            let provider = unsafe { runtime_provider() };
+            let extensions = RuntimeExtensions::new().with_provider(provider).unwrap();
+            let runtime = Session::builder().client(client).runtime_extensions(extensions).build().unwrap();
+            let restored = CompiledKernel::deserialize(&bytes, 1024).unwrap();
+            assert!(matches!(
+                runtime.load_kernel(&restored, &binding(Compiler::new(), other), &mesh),
+                Err(CompiledKernelError::Invalid { message })
+                    if message == "compiler binding configuration mismatch",
+            ));
+
+            let loaded = runtime.load_kernel(&restored, &deployment, &mesh).unwrap();
+            let runtime = runtime.with_device_mesh(mesh);
+            let inputs = [left, right].map(|input| {
+                let input_type = input.r#type().into_owned();
+                XlaArray::from_host_buffer(&runtime, input_type, None, None, input.logical_bytes()).unwrap()
+            });
+            let outputs = loaded.execute(inputs.to_vec()).unwrap();
+            assert_eq!(outputs.len(), 1);
+            assert_eq!(outputs[0].copy_to_host().unwrap(), expected);
+        }
+    }
+
     #[cfg(feature = "cuda-13")]
     mod execution {
         use std::env::var;
@@ -263,14 +353,16 @@ mod tests {
         use pretty_assertions::assert_eq;
 
         use ryft_core::{
-            Array, ArrayOperation, ArrayType, CompilationTracer, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis,
-            MeshAxisType, StagedFunction, Typed,
+            Array, ArrayElement, ArrayOperation, ArrayType, CompilationTracer, DataType, Device, DeviceMesh,
+            DotInputPrecision, LogicalMesh, MeshAxis, MeshAxisType, StagedFunction, Typed, f16,
         };
-        use ryft_kernels::{KernelCallContext, KernelDefinition, KernelSchedule};
+        use ryft_cuda::xla::runtime_provider;
+        use ryft_kernels::{KernelCallContext, KernelCompilerConfiguration, KernelDefinition, KernelSchedule};
         use ryft_macros::kernel;
         use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform, Value as PjrtValue};
         use ryft_xla::{
-            Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, Session, Type, Value,
+            Array as XlaArray, CompilationOptions, CompiledKernel, CompiledKernelError, FromPjrt,
+            KernelCompilerBinding, Platform, RuntimeExtensions, Session, Type, Value,
         };
 
         use crate::kernels::tests::operation_cases;
@@ -286,6 +378,36 @@ mod tests {
         ) {
             intermediate.store(input.load());
             output.store(intermediate.slice([64..192]).load());
+        }
+
+        /// Adds tiles of 256 elements, of which the last one can be partial.
+        #[kernel(crate = "ryft_kernels", requires = left.shape()[0] == right.shape()[0])]
+        fn tiled_sum(
+            #[input(data_type = F32, rank = 1)] left: &Array,
+            #[input(data_type = F32, rank = 1)] right: &Array,
+            #[output(data_type = F32, shape = [left.shape()[0]], tile = [256], boundary = masked)] output: &mut Array,
+        ) {
+            let [block] = output.tile_index();
+            let left_tiles = left.tiles([256]).pad(0.0);
+            let right_tiles = right.tiles([256]).pad(0.0);
+            output.store(left_tiles.load([block]) + right_tiles.load([block]));
+        }
+
+        /// Multiplies one masked `F16` tile, whose rows, columns and contraction can all be partial.
+        #[kernel(crate = "ryft_kernels", grid(i = 1, j = 1))]
+        fn half_precision_product(
+            #[input(data_type = F16, rank = 2, block = [4, 32], index = [i, 0], boundary = masked)] left: &Array,
+            #[input(data_type = F16, rank = 2, block = [32, 16], index = [0, j], boundary = masked)] right: &Array,
+            #[output(
+                data_type = F32,
+                shape = [left.shape()[0], right.shape()[1]],
+                block = [4, 16],
+                index = [i, j],
+                boundary = masked,
+            )]
+            output: &mut Array,
+        ) {
+            output.store(left.load_or(0.0).dot::<f32>(right.load_or(0.0)));
         }
 
         /// Returns a session whose mesh is the first CUDA device, together with the compiler target of that device,
@@ -399,6 +521,320 @@ mod tests {
                             || approximate && (output - expected).abs() <= 1e-5 * expected.abs(),
                         "{operation}: {output:?} differs from {expected:?}",
                     );
+                }
+            }
+        }
+
+        #[test]
+        fn test_triton_custom_call_adapter_executes_tiles() {
+            /// Accumulates tiled products in a loop with partial tiles on every axis.
+            #[kernel(crate = "ryft_kernels", requires = left.shape()[1] == right.shape()[0])]
+            fn product(
+                #[input(data_type = F32, rank = 2)] left: &Array,
+                #[input(data_type = F32, rank = 2)] right: &Array,
+                #[output(
+                    data_type = F32,
+                    shape = [left.shape()[0], right.shape()[1]],
+                    tile = [32, 32],
+                    boundary = masked,
+                )]
+                output: &mut Array,
+            ) {
+                let [row, column] = output.tile_index();
+                let left_tiles = left.tiles([32, 32]).pad(0.0);
+                let right_tiles = right.tiles([32, 32]).pad(0.0);
+                let mut accumulator = zeros::<f32>([32, 32]);
+                for depth in 0..left.shape()[1].div_ceil(32) {
+                    accumulator += left_tiles.load([row, depth]).dot(right_tiles.load([depth, column]));
+                }
+                output.store(accumulator);
+            }
+
+            /// Copies the input into aligned scratch storage asynchronously and waits before reading the copy.
+            #[kernel(crate = "ryft_kernels")]
+            fn asynchronous_copy(
+                #[input(data_type = F32, rank = 1)] input: &Array,
+                #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
+            ) {
+                let staging = scratch_aligned::<f32>([input.shape()[0]], 16);
+                let token = input.copy_to(staging);
+                token.wait();
+                output.store(staging.load());
+            }
+
+            /// Multiplies whole matrices without rounding the inputs to a narrower format first.
+            #[kernel(crate = "ryft_kernels")]
+            fn highest_precision(
+                #[input(data_type = F32, rank = 2)] left: &Array,
+                #[input(data_type = F32, rank = 2)] right: &Array,
+                #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+            ) {
+                output.store(left.load().dot(right.load(), precision = DotInputPrecision::Highest));
+            }
+
+            let Some((session, target)) = session() else { return };
+            let check = |definition: &KernelDefinition, inputs: &[Array], expected: Array| {
+                let expected = vec![expected];
+                assert_eq!(definition.interpret(inputs.to_vec(), 1024), Ok(expected.clone()));
+                assert_eq!(execute(&session, &target, KernelSchedule::default(), definition, inputs), expected);
+            };
+
+            // The extents surround the warp and tile boundaries.
+            for extent in [1, 31, 32, 33, 255, 256, 257, 1003] {
+                let left = (0..extent).map(|index| ((index * 17) % 37) as f32 - 18.0).collect::<Vec<_>>();
+                let right = (0..extent).map(|index| ((index * 13 + 5) % 29) as f32 - 14.0).collect::<Vec<_>>();
+                let sum = left.iter().zip(&right).map(|(left, right)| left + right).collect::<Vec<_>>();
+                let inputs = [Array::vector(left).unwrap(), Array::vector(right).unwrap()];
+                let definition = tiled_sum::definition(&inputs[0].r#type(), &inputs[1].r#type()).unwrap();
+                check(&definition, &inputs, Array::vector(sum).unwrap());
+            }
+
+            // Batching adds a leading axis to every parameter.
+            let vector = ArrayType::new_static(DataType::F32, [300]);
+            let definition = tiled_sum::definition(&vector, &vector).unwrap();
+            let definition = definition.batched(2, &[Some(0), Some(0), Some(0)], 1024).unwrap();
+            let left = (0..600).map(|index| index as f32).collect::<Vec<_>>();
+            let right = (0..600).map(|index| (index % 7) as f32 - 3.0).collect::<Vec<_>>();
+            let sum = left.iter().zip(&right).map(|(left, right)| left + right).collect::<Vec<_>>();
+            let inputs = [Array::matrix(2, 300, left).unwrap(), Array::matrix(2, 300, right).unwrap()];
+            check(&definition, &inputs, Array::matrix(2, 300, sum).unwrap());
+
+            // Each of the three entries in the last contraction tile contributes a distinct weight.
+            let left = (0..33 * 35).map(|index| (1 + index / 35) as f32).collect::<Vec<_>>();
+            let right = (0..35 * 34)
+                .map(|index| (index % 34 + 1) as f32 * if index / 34 < 32 { 1.0 } else { (index / 34 - 30) as f32 })
+                .collect::<Vec<_>>();
+            let expected = (0..33 * 34).map(|index| (41 * (index / 34 + 1) * (index % 34 + 1)) as f32).collect();
+            let inputs = [Array::matrix(33, 35, left).unwrap(), Array::matrix(35, 34, right).unwrap()];
+            let definition = product::definition(&inputs[0].r#type(), &inputs[1].r#type()).unwrap();
+            check(&definition, &inputs, Array::matrix(33, 34, expected).unwrap());
+
+            let input = Array::vector((0..67).map(|index| index as f32 - 20.0).collect::<Vec<_>>()).unwrap();
+            let definition = asynchronous_copy::definition(&input.r#type()).unwrap();
+            check(&definition, &[input.clone()], input);
+
+            // Both factors round to one in TF32.
+            let (left, right) = (1.0f32 + 1.0 / 4096.0, 1.0f32 + 1.0 / 8192.0);
+            let inputs =
+                [Array::matrix(32, 1, vec![left; 32]).unwrap(), Array::matrix(1, 32, vec![right; 32]).unwrap()];
+            let definition = highest_precision::definition(&inputs[0].r#type(), &inputs[1].r#type()).unwrap();
+            assert_ne!(left * right, 1.0);
+            check(&definition, &inputs, Array::matrix(32, 32, vec![left * right; 32 * 32]).unwrap());
+        }
+
+        #[test]
+        fn test_triton_custom_call_adapter_executes_updates() {
+            /// Eight programs update the same window. The mask skips its first element and the window clips the last
+            /// two additions.
+            #[kernel(crate = "ryft_kernels", grid(i = 8))]
+            fn masked_addition<T: ArrayElement>(
+                #[input(data_type = T, rank = 1)] values: &Array,
+                #[inout(data_type = T, rank = 1, block = [5], index = [0], boundary = masked)] total: &mut Array,
+            ) {
+                total.atomic_accumulate_where(values.load(), iota::<u32>(5) > 0u32);
+            }
+
+            /// Replaces one row of `cache` in two tiles, of which the second is clipped at the end of the row.
+            #[kernel(crate = "ryft_kernels")]
+            fn replace_row(
+                #[input(data_type = I64, rank = 0)] row: &Array,
+                #[input(data_type = I64, rank = 1)] values: &Array,
+                #[inout(data_type = I64, rank = 2)] cache: &mut Array,
+            ) {
+                let destination = cache.dynamic_index(0, row.load()).tiles([4]);
+                let source = values.tiles([4]).pad(0);
+                destination.store([0i32], source.load([0i32]));
+                destination.store([1i32], source.load([1i32]));
+            }
+
+            /// Replaces negative elements with zero in place and returns the replaced elements.
+            #[kernel(crate = "ryft_kernels", grid(i = values.shape()[0].div_ceil(128)))]
+            fn extract_negatives(
+                #[inout(data_type = F32, rank = 1, block = [128], index = [i])] values: &mut Array,
+                #[output(data_type = F32, shape = [values.shape()[0]], block = [128], index = [i])]
+                negatives: &mut Array,
+            ) {
+                let value = values.load();
+                negatives.store(values.swap_where(zeros::<f32>([128]), value < 0.0f32, 0.0));
+            }
+
+            let Some((session, target)) = session() else { return };
+            let check = |definition: &KernelDefinition, inputs: &[Array], expected: &[Array]| {
+                assert_eq!(definition.interpret(inputs.to_vec(), 1024).as_deref(), Ok(expected));
+                assert_eq!(execute(&session, &target, KernelSchedule::default(), definition, inputs), expected);
+            };
+
+            // Preserve the masked negative zero and accumulate even the smallest subnormal exactly.
+            let values = Array::vector(vec![4.0, f32::from_bits(1), 1.0, 2.0, 3.0]).unwrap();
+            let total = Array::vector(vec![-0.0f32, 0.0, -8.0]).unwrap();
+            let definition = masked_addition::definition::<f32>(&values.r#type(), &total.r#type()).unwrap();
+            let expected = Array::vector(vec![-0.0, f32::from_bits(8), 0.0]).unwrap();
+            check(&definition, &[values, total], &[expected]);
+
+            // Every addition to the second element carries into its upper 32 bits.
+            let values = Array::vector(vec![4i64, i64::from(u32::MAX), 1, 2, 3]).unwrap();
+            let total = Array::vector(vec![i64::MIN, 1, -8]).unwrap();
+            let definition = masked_addition::definition::<i64>(&values.r#type(), &total.r#type()).unwrap();
+            let expected = Array::vector(vec![i64::MIN, 1 + 8 * i64::from(u32::MAX), 0]).unwrap();
+            check(&definition, &[values, total], &[expected]);
+
+            // Keeping only the lower 32 bits of the last two row indices would select the first row.
+            let replacement = (1..7i64).map(|value| (value << 40) + value).collect::<Vec<_>>();
+            let original = (0..18i64).map(|value| value - (1 << 33)).collect::<Vec<_>>();
+            for (row, selected) in [(i64::MIN, 0), (-2, 1), (1 << 32, 2), (i64::MAX - i64::from(u32::MAX), 2)] {
+                let mut expected = original.clone();
+                expected[6 * selected..6 * (selected + 1)].copy_from_slice(&replacement);
+                let inputs = [
+                    Array::scalar(row).unwrap(),
+                    Array::vector(replacement.clone()).unwrap(),
+                    Array::matrix(3, 6, original.clone()).unwrap(),
+                ];
+                let [row, values, cache] = inputs.each_ref().map(|input| input.r#type());
+                let definition = replace_row::definition(&row, &values, &cache).unwrap();
+                check(&definition, &inputs, &[Array::matrix(3, 6, expected).unwrap()]);
+            }
+
+            let definition = extract_negatives::definition(&ArrayType::new_static(DataType::F32, [256])).unwrap();
+            for values in
+                [(0..256).map(|index| (index % 9) as f32 - 4.0).collect::<Vec<_>>(), vec![-2.0; 256], vec![3.0; 256]]
+            {
+                let kept = values.iter().map(|value| f32::max(*value, 0.0)).collect::<Vec<_>>();
+                let negatives = values.iter().map(|value| f32::min(*value, 0.0)).collect::<Vec<_>>();
+                let expected = [Array::vector(kept).unwrap(), Array::vector(negatives).unwrap()];
+                check(&definition, &[Array::vector(values).unwrap()], &expected);
+            }
+        }
+
+        #[test]
+        fn test_triton_custom_call_adapter_executes_reductions() {
+            /// The first row selects the sum and the all-negative second row selects its maximum. Only the explicit
+            /// fill participates in the reduction. The additional physical padding must never win the maximum.
+            #[kernel(crate = "ryft_kernels", grid(i = 1))]
+            fn padded_reductions(
+                #[input(data_type = F16, rank = 2, block = [2, 3], index = [i, 0], boundary = masked)] input: &Array,
+                #[output(data_type = F16, shape = [2])] output: &mut Array,
+            ) {
+                let values = ((input.load_or(-1.0) as f32) + 0.5) as f16;
+                let maximum = values.reduce_max([1]);
+                output.store(select(maximum > zeros::<f16>([2]), values.sum([1]), maximum));
+            }
+
+            /// Sums the exponentials of the elements that are not positive in `F64` and rounds the result to `F32`.
+            #[kernel(crate = "ryft_kernels")]
+            fn non_positive_exp_sum(
+                #[input(data_type = F32, rank = 1)] input: &Array,
+                #[output(data_type = F32, shape = [])] output: &mut Array,
+            ) {
+                let value = input.load();
+                let exponentials = select(value <= 0.0f32, value.exp(), zeros::<f32>([input.shape()[0]]));
+                output.store((exponentials as f64).reduce_sum([0]) as f32);
+            }
+
+            let Some((session, target)) = session() else { return };
+            let input = Array::matrix(2, 2, [2048.0, 2.0, -2.0, -3.0].map(f16::from_f32).to_vec()).unwrap();
+            let definition = padded_reductions::definition(&input.r#type()).unwrap();
+            let expected = vec![Array::vector([2050.0, -0.5].map(f16::from_f32).to_vec()).unwrap()];
+            assert_eq!(definition.interpret(vec![input.clone()], 1024), Ok(expected.clone()));
+            assert_eq!(execute(&session, &target, KernelSchedule::default(), &definition, &[input]), expected);
+
+            for (values, expected, tolerance) in [
+                (vec![0.0f32, 1.5, f32::NEG_INFINITY, -0.0, 2.0], 2.0f32, 0.0),
+                // Both small addends together change the final rounded sum.
+                (vec![0.0, -17.0, -17.0], 1.0f32.next_up(), 0.0),
+                // Allow four relative epsilons for the exponential approximation and the final rounding.
+                (
+                    vec![f32::NAN, -1.0, f32::INFINITY, -2.0, -0.0, 3.0, f32::NEG_INFINITY, 0.0],
+                    (2.0 + (-1.0f64).exp() + (-2.0f64).exp()) as f32,
+                    4.0 * f32::EPSILON,
+                ),
+            ] {
+                let input = Array::vector(values).unwrap();
+                let definition = non_positive_exp_sum::definition(&input.r#type()).unwrap();
+                let output = execute(&session, &target, KernelSchedule::default(), &definition, &[input]).remove(0);
+                let output = output.elements::<f32>().unwrap()[0];
+                assert!((output - expected).abs() <= tolerance * expected, "{output} differs from {expected}");
+            }
+        }
+
+        #[test]
+        fn test_triton_custom_call_adapter_executes_reloaded_kernels() {
+            let Some((session, target)) = session() else { return };
+            let mesh = session.device_mesh().unwrap().clone();
+            let options = TritonOptions::default();
+            let schedule = KernelSchedule::default();
+            let binding = |compiler, target| {
+                KernelCompilerBinding::new(compiler, target, options.clone(), schedule, TritonCustomCallAdapter, 1024)
+                    .unwrap()
+            };
+
+            // The restored compiler carries only the recorded configuration and cannot compile new kernels.
+            let configuration = Compiler::new().configuration_key(&target, &options, &schedule).unwrap();
+            let deployment = binding(Compiler::from_configuration(&configuration).unwrap(), target.clone());
+            let other = match &target {
+                Target::Cuda { major: 8, .. } => Target::Cuda { major: 12, minor: 1 },
+                _ => Target::Cuda { major: 8, minor: 0 },
+            };
+            let mismatched = binding(Compiler::new(), other);
+
+            // SAFETY: The new sessions only run the kernels that this test compiles, whose adapter describes their
+            // buffers. The test never captures graphs and awaits every execution.
+            let provider = unsafe { runtime_provider() };
+            let extensions = RuntimeExtensions::new().with_provider(provider).unwrap();
+
+            // The product includes 2049, which `F32` represents exactly and `F16` rounds to 2048. Every term is an
+            // integer, so the result does not depend on the order of the additions.
+            let mut left = vec![f16::ZERO; 3 * 17];
+            left[0] = f16::from_f32(2048.0);
+            left[16] = f16::ONE;
+            left[17 + 8] = f16::NEG_ONE;
+            left[34 + 16] = f16::from_f32(3.0);
+            let right = (0..17 * 13).map(|index| f16::from_f32((index % 13 + 1) as f32)).collect::<Vec<_>>();
+            let expected = [2049.0f32, -1.0, 3.0]
+                .into_iter()
+                .flat_map(|scale| (1..=13).map(move |column| scale * column as f32))
+                .collect::<Vec<_>>();
+            let product_inputs = vec![Array::matrix(3, 17, left).unwrap(), Array::matrix(17, 13, right).unwrap()];
+            let product =
+                half_precision_product::definition(&product_inputs[0].r#type(), &product_inputs[1].r#type()).unwrap();
+            let product_expected = Array::matrix(3, 13, expected).unwrap();
+
+            let values = Array::vector((0..300).map(|index| index as f32).collect::<Vec<_>>()).unwrap();
+            let sum = tiled_sum::definition(&values.r#type(), &values.r#type()).unwrap();
+            let sum_expected = Array::vector((0..300).map(|index| 2.0 * index as f32).collect::<Vec<_>>()).unwrap();
+
+            for (definition, inputs, expected) in
+                [(product, product_inputs, product_expected), (sum, vec![values.clone(), values], sum_expected)]
+            {
+                assert_eq!(definition.interpret(inputs.clone(), 1024), Ok(vec![expected.clone()]));
+                let options = CompilationOptions::new(mesh.clone())
+                    .with_kernel_compiler_binding(binding(Compiler::new(), target.clone()));
+                let bytes = session.compile_kernel(&definition, options, 1024).unwrap().serialize().unwrap();
+
+                let restored = CompiledKernel::deserialize(&bytes, 1024).unwrap();
+                let runtime = Session::builder().client(session.client()).runtime_extensions(extensions.clone());
+                let runtime = runtime.build().unwrap();
+                assert!(matches!(
+                    runtime.load_kernel(&restored, &mismatched, &mesh),
+                    Err(CompiledKernelError::Invalid { message })
+                        if message == "compiler binding configuration mismatch",
+                ));
+
+                let loaded = runtime.load_kernel(&restored, &deployment, &mesh).unwrap();
+                let runtime = runtime.with_device_mesh(mesh.clone());
+                let arrays = inputs.iter().map(|input| {
+                    let input_type = input.r#type().into_owned();
+                    XlaArray::from_host_buffer(&runtime, input_type, None, None, input.logical_bytes()).unwrap()
+                });
+                let arrays = arrays.collect::<Vec<_>>();
+                for _ in 0..2 {
+                    let outputs = loaded.execute(arrays.clone()).unwrap();
+                    assert_eq!(outputs.len(), 1);
+                    assert_eq!(outputs[0].copy_to_host().unwrap(), expected);
+                }
+
+                // Repeated calls leave the inputs unchanged.
+                for (array, input) in arrays.iter().zip(&inputs) {
+                    assert_eq!(&array.copy_to_host().unwrap(), input);
                 }
             }
         }

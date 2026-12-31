@@ -459,7 +459,7 @@ impl DualProducts {
                 columns,
                 row_warps,
                 choices.release_by_warp(),
-                choices.fragment_read_joins(),
+                choices.fragment_join(),
             );
         }
 
@@ -1431,7 +1431,7 @@ impl Protocol {
                                 self.advances_second_projection(),
                                 scales,
                                 self.fragment_columns(),
-                                self.fragment_read_joins(),
+                                self.fragment_join(),
                                 &barriers,
                             )?;
 

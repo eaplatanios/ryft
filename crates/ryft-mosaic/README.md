@@ -1199,11 +1199,11 @@ a launch with more blocks than processors, compare schedules that use less of bo
 slower. A block that allocates tensor memory inside a loop keeps other blocks from allocating until it ends, so allocate
 before the loop if possible.
 
-The [schedule comparison][schedules] varies pipeline stages and scratch budgets. Pipeline stages also control warpgroup
-matrix products with automatic grouping. A `BF16` product with 32 contracting elements issues two groups of 16.
-Requesting more than two stages for that product leaves the generated waits unchanged, so the compiler reports two
-effective stages. To vary the launch itself, the comparison also tries `options.with_launch(Launch::new(64)?)`. The
-compiler still enforces each operation's thread requirements.
+When comparing schedules, vary the pipeline stages and scratch budgets. Pipeline stages also control warpgroup matrix
+products with automatic grouping. A `BF16` product with 32 contracting elements issues two groups of 16. Requesting more
+than two stages for that product leaves the generated waits unchanged, so the compiler reports two effective stages. To
+vary the launch itself, try `options.with_launch(Launch::new(64)?)`. The compiler still enforces each operation's thread
+requirements.
 
 ### Verification and Execution
 
@@ -1213,13 +1213,25 @@ Call `definition.verify()` to obtain a `VerifiedKernel`. Pass it to `Compiler::m
 calls.
 
 From a Ryft checkout, run `cargo test -p ryft-mosaic --lib --features xla` to check lowering, serialization and the XLA
-adapter without a GPU. The [GPU checks][results] cover native compilation and execution. The [earlier
-examples][experimental-kernels] include vector operations, reductions, matrix multiplication and copies.
+adapter without a GPU. The [earlier examples][experimental-kernels] include vector operations, reductions, matrix
+multiplication and copies.
 
-Lowering, MLIR verification and serialization on the host leave device code generation and execution untested, and
-so does enabling the `mosaic` feature. A compute capability counts as supported only after the GPU checks run with
-`RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` on a device of that capability, launch the kernels and reproduce the interpreter's
-results.
+On a machine with an NVIDIA GPU, set `PJRT_PLUGIN_CUDA_13_LIB` or `PJRT_PLUGIN_CUDA_12_LIB` to the path of the matching
+PJRT plugin and run the ignored tests by name. They compile kernels natively, execute them and compare the results with
+the host interpreter.
+
+```sh
+timeout 600 cargo test -p ryft-mosaic --lib --features xla -- --ignored --nocapture --test-threads=1 \
+  test_compiler_compile_gpu test_compiler_compile_cluster_gpu test_lowering_wait_tma_out_of_order_gpu
+```
+
+Add `test_lowering_wgmma_gpu` on compute capability `9.0` and `test_lowering_nvfp4_gpu` on `12.0` or `12.1`. The kernels
+of `test_compiler_compile_failed_assertion_gpu` and `test_lowering_nvfp4_sparse_invalid_metadata_gpu` trap on purpose
+and leave the device unusable for the rest of the process, so run each of these tests in a process of its own.
+
+Lowering, MLIR verification and serialization on the host leave device code generation and execution untested, and so
+does enabling the `mosaic` feature. A compute capability counts as supported only after the ignored tests launch the
+kernels on a device of that capability and reproduce the interpreter's results.
 
 ## Further Reading
 
@@ -1238,11 +1250,9 @@ upstream ABI remains experimental.
 [guide-mosaic-gpu]: https://platanios.ai/ryft/kernels/mosaic-gpu.html
 [native-example]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/native.rs
 [pallas]: https://docs.jax.dev/en/latest/pallas/index.html
-[results]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#checking-gpu-results
 [ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md
 [schedule-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/mosaic_schedule.rs
 [schedule-tests]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/scheduling/explicit.rs
-[schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#comparing-schedules
 [tile-streams]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#pipelining-a-few-tiles
 [tmem]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/tmem.rs
 [torch]: https://docs.rs/crate/ryft-mosaic/latest/source/examples/torch/

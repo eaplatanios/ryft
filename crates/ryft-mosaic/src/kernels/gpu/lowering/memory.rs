@@ -3134,7 +3134,9 @@ mod tests {
     use crate::kernels::gpu::{Compiler, DEFAULT_SHARED_MEMORY_BYTES, ExplicitKernel, GpuOperation};
 
     #[cfg(feature = "xla")]
-    use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel, run_gpu_kernel_outputs};
+    use crate::kernels::gpu::tests::{
+        check_gpu_kernel, gpu_binding, gpu_session, run_gpu_kernel, run_gpu_kernel_outputs,
+    };
     #[cfg(feature = "xla")]
     use crate::xla::MosaicGpuCustomCallAdapter;
 
@@ -5124,25 +5126,38 @@ mod tests {
         assert_eq!(events(true), [&start[..], &["copy", "wait", "join", "copy", "wait"], &end].concat());
     }
 
+    /// Consumes the second tile while the first copy still owns its destination. The difference depends on which copy
+    /// fills which tile.
+    #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
+    fn overlap(
+        #[input(data_type = F32, rank = 1)] x: &Array,
+        #[input(data_type = F32, rank = 1)] y: &Array,
+        #[output(data_type = F32, shape = [x.shape()[0]])] output: &mut Array,
+    ) {
+        let left = scratch_aligned::<f32>([x.shape()[0]], 16);
+        let right = scratch_aligned::<f32>([x.shape()[0]], 16);
+        let first = x.copy_to(left);
+        let second = y.copy_to(right);
+        second.wait();
+        let snapshot = right.load();
+        first.wait();
+        output.store(left.load() - snapshot);
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 9.0 or newer and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_wait_tma_out_of_order_gpu() {
+        let session = gpu_session();
+        let binding = gpu_binding(&session, Options::default().with_tma(true), KernelSchedule::default());
+        let x = Array::vector((0..128).map(|index| index as f32).collect()).unwrap();
+        let y = Array::vector((0..128).map(|index| (3 * index) as f32 - 127.0).collect()).unwrap();
+        let definition = overlap::definition(&x.r#type(), &y.r#type()).unwrap();
+        check_gpu_kernel(&session, &definition, binding, &[x, y], 0.0);
+    }
+
     #[test]
     fn test_lowering_wait_tma_out_of_order() {
-        /// Consume the second tile while the first copy still owns its destination.
-        #[kernel(crate = "ryft_kernels")]
-        fn overlap(
-            #[input(data_type = F32, rank = 1)] x: &Array,
-            #[input(data_type = F32, rank = 1)] y: &Array,
-            #[output(data_type = F32, shape = [4])] output: &mut Array,
-        ) {
-            let left = scratch_aligned::<f32>([4], 16);
-            let right = scratch_aligned::<f32>([4], 16);
-            let first = x.copy_to(left);
-            let second = y.copy_to(right);
-            second.wait();
-            let snapshot = right.load();
-            first.wait();
-            output.store(snapshot + left.load());
-        }
-
         let vector = ArrayType::new_static(DataType::F32, [4]);
         let definition = overlap::definition(&vector, &vector).unwrap();
         let kernel = definition.verify().unwrap();
@@ -5153,7 +5168,7 @@ mod tests {
         let bytes = lowered.shared_memory_bytes();
         let module = lowered.into_module();
 
-        // The tiles start 128 bytes apart. The two barriers, two snapshots and sum
+        // The tiles start 128 bytes apart. The two barriers, two snapshots and difference
         // each start on a 16-byte boundary after the second tile.
         assert_eq!(bytes, 128 + 16 + 5 * 16);
 

@@ -173,13 +173,11 @@ also launch existing kernels on your own CUDA or HIP stream.
 
 ### Tools in the Repository
 
-Two unpublished crates run only from a checkout of the [Ryft repository](https://github.com/eaplatanios/ryft). Use them
-to run a training step, measure how long a decoder takes to produce its next token, benchmark compilation and dispatch,
-or test compiled GPU kernels against the host interpreter.
+One unpublished crate runs only from a checkout of the [Ryft repository](https://github.com/eaplatanios/ryft). Use it to
+run a training step, measure how long a decoder takes to produce its next token, or benchmark compilation and dispatch.
 
 <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-experiments.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-experiments`][experiments] ·
-[`ryft-experimental`][experimental]
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-experiments`][experiments]
 
 ## Feature Flags
 
@@ -290,7 +288,6 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/cutile.rs
 [datasets-hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/datasets/hugging_face.rs
 [datasets-training]: https://docs.rs/crate/ryft/latest/source/examples/datasets/training.rs
-[experimental]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md
 [experiments]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/README.md
 [guide]: https://platanios.ai/ryft/
 [hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/hugging_face.rs

@@ -2583,28 +2583,51 @@ pub(crate) mod tests {
     use ryft_mlir::{Operation, OperationRef, WalkOrder, WalkResult};
 
     #[cfg(feature = "xla")]
-    use ryft_core::{CompilationTracer, MeshAxis, MeshAxisType, StagedFunction};
+    use ryft_core::{CompilationTracer, MeshAxis, MeshAxisType, Reshape, StagedFunction};
     #[cfg(feature = "xla")]
     use ryft_kernels::KernelCallContext;
     #[cfg(feature = "xla")]
-    use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, load_plugin};
+    use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, Value as PjrtValue, load_plugin};
     #[cfg(feature = "xla")]
-    use ryft_xla::{Array as XlaArray, CompilationOptions, KernelCompilerBinding, Session, Value as XlaValue};
+    use ryft_xla::{
+        Array as XlaArray, CompilationOptions, Error as XlaError, KernelCompilerBinding, Session, Value as XlaValue,
+    };
 
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule, WarpRole};
+
+    #[cfg(feature = "xla")]
+    use crate::xla::MosaicGpuCustomCallAdapter;
 
     use super::*;
 
     /// Creates a session on the CUDA devices of this machine.
     #[cfg(feature = "xla")]
     pub(crate) fn gpu_session() -> Session {
-        let path = PathBuf::from(std::env::var_os("PJRT_PLUGIN_CUDA_13_LIB").unwrap());
+        let path = ["PJRT_PLUGIN_CUDA_13_LIB", "PJRT_PLUGIN_CUDA_12_LIB"].into_iter().find_map(std::env::var_os);
+        let path = PathBuf::from(path.expect("set `PJRT_PLUGIN_CUDA_13_LIB` or `PJRT_PLUGIN_CUDA_12_LIB`"));
         let options = ClientOptions::GPU(GpuClientOptions {
             allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
             ..Default::default()
         });
         Session::builder().plugin(load_plugin(&path).unwrap()).client_options(options).build().unwrap()
+    }
+
+    /// Returns a compiler binding for the first GPU of `session`.
+    #[cfg(feature = "xla")]
+    pub(crate) fn gpu_binding(session: &Session, options: Options, schedule: KernelSchedule) -> KernelCompilerBinding {
+        let device = session.client().addressable_devices().unwrap().remove(0);
+        let PjrtValue::String(capability) = device.attribute("compute_capability").unwrap() else { panic!() };
+        let (major, minor) = capability.split_once('.').unwrap();
+        KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+            Compiler,
+            Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap(),
+            options,
+            schedule,
+            MosaicGpuCustomCallAdapter,
+            1024,
+        )
+        .unwrap()
     }
 
     /// Compiles a kernel with one output, runs it on the first GPU of `session` and returns the bytes of the output.
@@ -2628,6 +2651,18 @@ pub(crate) mod tests {
         binding: KernelCompilerBinding,
         inputs: &[Array],
     ) -> Vec<Vec<u8>> {
+        try_run_gpu_kernel(session, definition, binding, inputs).unwrap()
+    }
+
+    /// Runs the kernel like [`run_gpu_kernel_outputs`] but returns the error if the device rejects the launch or the
+    /// kernel traps. The device can stay unusable for the rest of the process after a trap.
+    #[cfg(feature = "xla")]
+    pub(crate) fn try_run_gpu_kernel(
+        session: &Session,
+        definition: &KernelDefinition<GpuOperation>,
+        binding: KernelCompilerBinding,
+        inputs: &[Array],
+    ) -> Result<Vec<Vec<u8>>, XlaError> {
         let mesh = session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap();
         let session = session.with_device_mesh(mesh.clone());
         let staged = StagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
@@ -2643,14 +2678,60 @@ pub(crate) mod tests {
             let r#type = input.r#type().into_owned();
             XlaValue::Array(XlaArray::from_host_buffer(&session, r#type, None, None, input.storage_bytes()).unwrap())
         });
-        let outputs = compiled.executable().execute(&session, arguments.collect()).unwrap();
+        let outputs = compiled.executable().execute(&session, arguments.collect())?;
         outputs
             .into_iter()
             .map(|output| {
                 let XlaValue::Array(output) = output else { panic!("expected an array") };
-                output.copy_to_host_bytes().unwrap()
+                output.copy_to_host_bytes()
             })
             .collect()
+    }
+
+    /// Returns `true` if `error` reports that a kernel trapped.
+    #[cfg(feature = "xla")]
+    pub(crate) fn is_trap(error: &XlaError) -> bool {
+        let message = error.to_string();
+        message.contains("CUDA_ERROR_LAUNCH_FAILED") || message.contains("CUDA_ERROR_ILLEGAL_INSTRUCTION")
+    }
+
+    /// Returns inputs for scaled dot-product attention with 16 elements in each query and key.
+    #[cfg(feature = "xla")]
+    pub(crate) fn attention_inputs(data_type: DataType, rows: usize, columns: usize) -> [Array; 3] {
+        [(rows, 16, 7), (16, columns, 11), (columns, 16, 13)].map(|(rows, columns, period)| {
+            let values = (0..rows * columns).map(|index| (index % period) as f32 * 0.125 - 0.5).collect();
+            Array::matrix(rows, columns, values).unwrap().convert_element_type(data_type).unwrap()
+        })
+    }
+
+    /// Runs `definition` on the first GPU of `session` and compares its `F32` outputs with the host interpreter. The
+    /// absolute difference can be at most `tolerance`.
+    #[cfg(feature = "xla")]
+    pub(crate) fn check_gpu_kernel(
+        session: &Session,
+        definition: &KernelDefinition<GpuOperation>,
+        binding: KernelCompilerBinding,
+        inputs: &[Array],
+        tolerance: f32,
+    ) {
+        let expected = definition.interpret(inputs.to_vec(), 1024).unwrap();
+        let outputs = run_gpu_kernel_outputs(session, definition, binding, inputs);
+        assert_eq!(outputs.len(), expected.len());
+        for (output, expected) in outputs.iter().zip(&expected) {
+            let (output, remainder) = output.as_chunks::<4>();
+            assert!(remainder.is_empty());
+            let expected = expected.elements::<f32>().unwrap();
+            assert_eq!(output.len(), expected.len());
+            for (index, (output, expected)) in output.iter().zip(&expected).enumerate() {
+                let output = f32::from_ne_bytes(*output);
+                assert!(
+                    output.to_bits() == expected.to_bits()
+                        || output.is_nan() && expected.is_nan()
+                        || tolerance > 0.0 && (output - expected).abs() <= tolerance,
+                    "element {index}: {output} differs from {expected}",
+                );
+            }
+        }
     }
 
     /// Stages the extension through the same array helper boundary as ordinary kernel arithmetic.
@@ -5185,5 +5266,174 @@ pub(crate) mod tests {
             KernelCompilationError::from(Error::from(SynchronizationError::CopyAlignment)),
             KernelCompilationError::Compiler(Error::Synchronization(SynchronizationError::CopyAlignment)),
         ));
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a CUDA GPU and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_compiler_compile_gpu() {
+        /// Adds tiles of 256 elements, of which the last one can be partial.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation, requires = left.shape()[0] == right.shape()[0])]
+        fn tiled_sum(
+            #[input(data_type = F32, rank = 1)] left: &Array,
+            #[input(data_type = F32, rank = 1)] right: &Array,
+            #[output(data_type = F32, shape = [left.shape()[0]], tile = [256], boundary = masked)] output: &mut Array,
+        ) {
+            let [block] = output.tile_index();
+            let left_tiles = left.tiles([256]).pad(0.0);
+            let right_tiles = right.tiles([256]).pad(0.0);
+            output.store(left_tiles.load([block]) + right_tiles.load([block]));
+        }
+
+        /// Accumulates tiled products in a loop with partial tiles on every axis.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation, requires = left.shape()[1] == right.shape()[0])]
+        fn product(
+            #[input(data_type = F32, rank = 2)] left: &Array,
+            #[input(data_type = F32, rank = 2)] right: &Array,
+            #[output(
+                data_type = F32,
+                shape = [left.shape()[0], right.shape()[1]],
+                tile = [32, 32],
+                boundary = masked,
+            )]
+            output: &mut Array,
+        ) {
+            let [row, column] = output.tile_index();
+            let left_tiles = left.tiles([32, 32]).pad(0.0);
+            let right_tiles = right.tiles([32, 32]).pad(0.0);
+            let mut accumulator = zeros::<f32>([32, 32]);
+            for depth in 0..left.shape()[1].div_ceil(32) {
+                accumulator += left_tiles.load([row, depth]).dot(right_tiles.load([depth, column]));
+            }
+            output.store(accumulator);
+        }
+
+        /// Every program sums its own block and adds the result to `total` atomically.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(i = input.shape()[0].div_ceil(128)))]
+        fn atomic_sum(
+            #[input(data_type = F32, rank = 1, block = [128], index = [i])] input: &Array,
+            #[inout(data_type = F32, rank = 0)] total: &mut Array,
+        ) {
+            total.atomic_accumulate(input.load().sum([0]));
+        }
+
+        /// Copies the input into aligned scratch storage asynchronously and sums the copy.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn copied_sum(
+            #[input(data_type = F32, rank = 1)] input: &Array,
+            #[output(data_type = F32, shape = [])] output: &mut Array,
+        ) {
+            let staging = scratch_aligned::<f32>([input.shape()[0]], 16);
+            input.copy_to(staging).wait();
+            output.store(staging.load().sum([0]));
+        }
+
+        /// Computes scaled dot-product attention with a stable softmax.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn attention(
+            #[input(data_type = F32, rank = 2)] query: &Array,
+            #[input(data_type = F32, rank = 2)] key: &Array,
+            #[input(data_type = F32, rank = 2)] value: &Array,
+            #[output(data_type = F32, shape = [query.shape()[0], value.shape()[1]])] output: &mut Array,
+        ) {
+            let scores = query.load().dot(key.load()) * 0.25f32;
+            let exponentials = (scores - scores.reduce_max_keep_dims([1])).exp();
+            output.store((exponentials / exponentials.sum_keep_dims([1])).dot(value.load()));
+        }
+
+        let session = gpu_session();
+        let check = |definition: &KernelDefinition<GpuOperation>, inputs: &[Array], tolerance| {
+            let binding = gpu_binding(&session, Options::default(), KernelSchedule::default());
+            check_gpu_kernel(&session, definition, binding, inputs, tolerance);
+        };
+        let vector = |extent: usize, period: usize| {
+            Array::vector((0..extent).map(|index| ((index * 17) % period) as f32 - 5.0).collect()).unwrap()
+        };
+
+        // The extents surround the warp and tile boundaries.
+        for extent in [1, 31, 32, 33, 255, 256, 257, 1003] {
+            let inputs = [vector(extent, 37), vector(extent, 29)];
+            check(&tiled_sum::definition(&inputs[0].r#type(), &inputs[1].r#type()).unwrap(), &inputs, 0.0);
+        }
+
+        // Batching adds a leading axis to every parameter.
+        let r#type = ArrayType::new_static(DataType::F32, [1003]);
+        let batched = tiled_sum::definition(&r#type, &r#type).unwrap();
+        let batched = batched.batched(2, &[Some(0), Some(0), Some(0)], 1024).unwrap();
+        check(&batched, &[37, 29].map(|period| vector(2006, period).reshape([2, 1003]).unwrap()), 0.0);
+
+        // The second pair of inputs gives a product that `TF32` operands would round to one.
+        for inputs in [
+            [vector(33 * 35, 7).reshape([33, 35]).unwrap(), vector(35 * 34, 11).reshape([35, 34]).unwrap()],
+            [
+                Array::matrix(33, 1, vec![1.0f32 + 1.0 / 4096.0; 33]).unwrap(),
+                Array::matrix(1, 34, vec![1.0f32 + 1.0 / 8192.0; 34]).unwrap(),
+            ],
+        ] {
+            check(&product::definition(&inputs[0].r#type(), &inputs[1].r#type()).unwrap(), &inputs, 0.0);
+        }
+
+        // Start from a non-zero total, so overwriting it is observable. Repeat the additions under contention.
+        let total = Array::scalar(10.0f32).unwrap();
+        for programs in [3, 29, 29, 29] {
+            let input = vector(128 * programs, 13);
+            let definition = atomic_sum::definition(&input.r#type(), &total.r#type()).unwrap();
+            check(&definition, &[input, total.clone()], 0.0);
+        }
+
+        let input = vector(257, 13);
+        check(&copied_sum::definition(&input.r#type()).unwrap(), &[input], 0.0);
+
+        let inputs = attention_inputs(DataType::F32, 8, 8);
+        let [query, key, value] = inputs.each_ref().map(|input| input.r#type());
+        check(&attention::definition(&query, &key, &value).unwrap(), &inputs, 2e-6);
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 9.0 or newer and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_compiler_compile_cluster_gpu() {
+        /// Each program increments its tile twice, so the second load must see the first store.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(i = values.shape()[0].div_ceil(128)))]
+        fn increment(#[inout(data_type = F32, rank = 1, block = [128], index = [i])] values: &mut Array) {
+            values.store(values.load() + 1.0f32);
+            values.store(values.load() + 1.0f32);
+        }
+
+        let session = gpu_session();
+        for (programs, blocks) in [(1, 1), (1, 2), (4, 2)] {
+            let launch = Launch::new(32).unwrap().with_blocks_per_cluster(blocks).unwrap();
+            let options = Options::default().with_launch(launch);
+            let values = Array::vector((0..128 * programs).map(|index| index as f32 - 64.0).collect()).unwrap();
+            let definition = increment::definition(&values.r#type()).unwrap();
+            let binding = gpu_binding(&session, options, KernelSchedule::default());
+            check_gpu_kernel(&session, &definition, binding, &[values], 0.0);
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "traps on a CUDA GPU, so run it alone in its process with PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_compiler_compile_failed_assertion_gpu() {
+        /// Loads the element of `values` that a runtime index selects.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn select(
+            #[input(data_type = F32, rank = 1)] values: &Array,
+            #[input(data_type = I32, rank = 0)] index: &Array,
+            #[output(data_type = F32, shape = [1])] output: &mut Array,
+        ) {
+            let tiles = values.tiles([1]).pad(0.0);
+            output.store(tiles.load([index.load()]));
+        }
+
+        let session = gpu_session();
+        let values = Array::vector(vec![3.0f32, 7.0]).unwrap();
+        let definition = select::definition(&values.r#type(), &ArrayType::scalar(DataType::I32)).unwrap();
+        let binding = gpu_binding(&session, Options::default(), KernelSchedule::default());
+        let inputs = [values.clone(), Array::scalar(1i32).unwrap()];
+        check_gpu_kernel(&session, &definition, binding.clone(), &inputs, 0.0);
+
+        let inputs = [values, Array::scalar(-1i32).unwrap()];
+        assert!(is_trap(&try_run_gpu_kernel(&session, &definition, binding, &inputs).unwrap_err()));
     }
 }

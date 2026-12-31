@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/experimental",
     "crates/ryft",
     "crates/ryft-core",
     "crates/ryft-cuda",
@@ -45,7 +44,6 @@ include = [
 ]
 
 [workspace.dependencies]
-ryft = { path = "crates/ryft", version = "0.0.5", default-features = false }
 ryft-checkpoints = { path = "crates/ryft-checkpoints", version = "0.0.2", default-features = false }
 ryft-core = { path = "crates/ryft-core", version = "0.0.5", default-features = false }
 ryft-cuda = { path = "crates/ryft-cuda", version = "0.0.2", default-features = false }

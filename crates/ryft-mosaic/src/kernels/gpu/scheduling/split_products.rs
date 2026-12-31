@@ -120,6 +120,19 @@ pub(crate) const SPLIT_PRODUCT_THREADS: u32 = (ISSUER_WARPS.end * 32) as u32;
 /// from the second half of the output. One bulk group transfers one or two such pairs.
 pub(crate) const REDUCTION_SLAB: [usize; 2] = [64, 32];
 
+/// Where the row warps synchronize reads of the second projection with packed stores.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FragmentJoin {
+    /// Join after evaluating each fragment.
+    AfterEvaluation,
+
+    /// Join immediately after loading each fragment.
+    BeforeEvaluation,
+
+    /// Protect the low half with the first publication join and omit the high half join.
+    Shared,
+}
+
 /// Uses for the shared memory left after placing the invariant matrices and two changing panels of a 256-row
 /// projection. Each additional pair of reduction slabs occupies the space of one changing panel.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -936,8 +949,8 @@ pub(crate) struct SplitProductProtocol<Matrix> {
     /// Columns per thread in one fragment when the row warps publish the second pack independently.
     fragment_columns: Option<usize>,
 
-    /// Whether the second projection's readers join before evaluating each fragment.
-    fragment_read_joins: bool,
+    /// Where the second projection's readers join before publication.
+    fragment_join: FragmentJoin,
 
     /// Whether the first projection's readers signal individually by warp before the cross-group join.
     release_by_warp: bool,
@@ -1037,7 +1050,7 @@ impl<Matrix> SplitProductProtocol<Matrix> {
             custom_roles: false,
             reader_handoff: false,
             fragment_columns: None,
-            fragment_read_joins: false,
+            fragment_join: FragmentJoin::AfterEvaluation,
             release_by_warp: false,
             packed,
             early,
@@ -1339,10 +1352,10 @@ impl<Matrix> SplitProductProtocol<Matrix> {
         columns: usize,
         row_warps: usize,
         release_by_warp: bool,
-        fragment_read_joins: bool,
+        fragment_join: FragmentJoin,
     ) {
         self.fragment_columns = Some(columns);
-        self.fragment_read_joins = fragment_read_joins;
+        self.fragment_join = fragment_join;
         self.arrivals[Completion::Partial(1).index()] = 2 * row_warps;
         self.release_by_warp = release_by_warp;
         if release_by_warp {
@@ -1360,9 +1373,9 @@ impl<Matrix> SplitProductProtocol<Matrix> {
         self.fragment_columns
     }
 
-    /// Whether to join readers before evaluating each fragment of the second projection.
-    pub(crate) fn fragment_read_joins(&self) -> bool {
-        self.fragment_read_joins
+    /// Returns the join that protects the second projection's readers.
+    pub(crate) fn fragment_join(&self) -> FragmentJoin {
+        self.fragment_join
     }
 
     /// Returns the signal that publishes the packed projection inputs, if any.
@@ -1615,35 +1628,48 @@ impl<Matrix> SplitProductProtocol<Matrix> {
         if self.overlapped_stores() {
             order.push_str(", overlapped stores [1, 0] after final updates");
         }
+
         if self.initialize_with_updates {
             order.push_str(", initialize both sums with their first updates");
         }
+
         if let Some(columns) = self.fragment_columns {
             order.push_str(&format!(", {columns}-column row fragments, one arrival per row warp"));
             if self.release_by_warp {
                 order.push_str(", first projection read release per warp");
             }
-            if self.fragment_read_joins {
-                order.push_str(", second projection joins before fragment evaluation");
+
+            match self.fragment_join {
+                FragmentJoin::AfterEvaluation => {}
+                FragmentJoin::BeforeEvaluation => {
+                    order.push_str(", second projection joins before fragment evaluation")
+                }
+                FragmentJoin::Shared => order.push_str(", shared fragment join"),
             }
         }
+
         for i in 0..2 {
             if self.first_copy(i) {
                 order.push_str(&format!(", projection {i} includes its invariant on the first visit"));
             }
+
             if let Some(slot) = self.joint[i] {
                 order.push_str(&format!(", projection {i} includes update slot {slot}"));
             }
         }
+
         if let Some(signal) = self.reduction_copy {
             order.push_str(&format!(", first reduction input on {signal:?}"));
         }
+
         if let Some([early, late]) = self.row_copies {
             order.push_str(&format!(", independent row copies [{early}, {late}]"));
         }
+
         if self.row_releases() {
             order.push_str(", independent row releases");
         }
+
         if self.custom_roles {
             order.push_str(&format!(
                 ", setup {:?}, rows {:?}, reduction {:?}, stores {:?}, drain {:?}",

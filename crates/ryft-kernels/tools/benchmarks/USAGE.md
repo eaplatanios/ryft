@@ -167,8 +167,7 @@ devices. Timings on resident inputs exclude uploads and result readback.
   scalar `F32` oracle must agree exactly on the original inputs and a second sample with a padded tail. Four warmups
   precede 32 synchronized calls per schedule. Each round rotates the first schedule. A finite schedule that exceeds
   shared memory at 32 tiles must report its required bytes and the device limit. Such a case is unsupported and receives
-  no ratio. The [matrix fixtures](kernels/matrix/products.rs) also supply the inputs, scalar reference and kernels for
-  the experimental storage and precision tests.
+  no ratio. The [matrix fixtures](kernels/matrix/products.rs) supply the inputs, scalar reference and kernels.
 
 ### Compare Tensor Memory with XLA
 
@@ -383,6 +382,60 @@ PY
 ROCR_VISIBLE_DEVICES="$device" XLA_FLAGS=--xla_gpu_enable_command_buffer= \
     timeout 600 "$build/test-A" --ignored --exact kernels::artifacts::test_triton_product_on_rocm
 ```
+
+## Check Kernels Across Compilers
+
+The [conformance check](kernels/conformance.rs) runs the same small kernels through Triton, cuTile and Mosaic. The cases
+cover tiles, scratch storage, bounded loops, reductions, `argmax`, cache updates and batching. Each case has expected
+outputs computed without a kernel. Run it after changing portable kernels or a lowering.
+
+The host tests need no GPU. `test_cases` compares the interpreter with the expected outputs and `test_admission` lowers
+every kernel with all three compilers for compute capability 12.1.
+
+```sh
+timeout 600 "$build/test-A" kernels::conformance
+```
+
+The device test compiles each kernel, reloads the serialized executable and calls it twice on the same inputs. Every
+output byte must match. Use the [CUDA benchmark build](#check-tensor-memory-on-b200) and enable one adapter for each
+process. For cuTile, also set `RYFT_CUTILE_TILEIRAS`. The log names every kernel that matched.
+
+```sh
+for adapter in TRITON CUTILE MOSAIC_GPU; do
+    env -u RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS "RYFT_PJRT_RUN_${adapter}_KERNELS=1" CUDA_VISIBLE_DEVICES="$first" \
+        XLA_FLAGS=--xla_gpu_enable_command_buffer= timeout 600 "$build/test-A" --ignored --exact --nocapture \
+        kernels::conformance::test_conformance_on_cuda
+done
+```
+
+## Check Command Buffer Replay
+
+The [replay check](kernels/replay.rs) shows whether XLA replays command buffers around kernel calls while the cache,
+page map, valid lengths, weights and buffer addresses change. Select the region with `RYFT_KERNEL_REPLAY` and enable
+the matching adapter. The ordinary XLA region uses `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for its client. The test rejects
+any `XLA_FLAGS` other than `--xla_gpu_enable_command_buffer=` for the control and the command types below for the replay.
+
+| `RYFT_KERNEL_REPLAY` | Command types        | Region                                               | `observed`  |
+|----------------------|----------------------|------------------------------------------------------|-------------|
+| `xla`                | `FUSION`             | Ordinary append, attention and weighting             | `whole`     |
+| `triton`, `cutile`   | `FUSION`             | Ordinary work around one uncaptured attention kernel | `segmented` |
+| `mosaic`             | `FUSION,CUSTOM_CALL` | Native append and attention with ordinary weighting  | `whole`     |
+
+Profile the test with NVIDIA Nsight Systems (`nsys`) and pass its log and trace to the
+[analyzer](../../../ryft-cuda/tools/benchmarks/replay.py).
+
+```sh
+RYFT_KERNEL_REPLAY=mosaic RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 CUDA_VISIBLE_DEVICES="$first" \
+    XLA_FLAGS="--xla_gpu_enable_command_buffer=FUSION,CUSTOM_CALL --xla_gpu_graph_min_graph_size=1" \
+    timeout 600 nsys profile --trace=cuda --cuda-graph-trace=node --cuda-memory-usage=true --sample=none \
+    --cpuctxsw=none --export=sqlite -o replay "$build/test-A" --ignored --exact --nocapture --test-threads=1 \
+    kernels::replay::test_replay_on_cuda > replay.log 2>&1
+python3 crates/ryft-cuda/tools/benchmarks/replay.py replay.log --trace replay.sqlite > phases.csv
+```
+
+In `phases.csv`, `observed` should match the table for the `validation`, `warmup` and `measured` phases. A control run
+reports `uncaptured`. In `order`, uppercase letters are graph nodes and lowercase letters are ordinary launches. X and R
+stand for XLA and explicit kernels. Repeat without the profiler for completion times.
 
 ## Compare Explicit Kernels with Ordinary XLA
 

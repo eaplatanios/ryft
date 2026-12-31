@@ -103,7 +103,7 @@ use crate::kernels::gpu::lowering::pipeline::MATRIX_COLUMNS;
 use crate::kernels::gpu::lowering::validation::atom_use_counts;
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, append, shape};
 use crate::kernels::gpu::scheduling::placement::Completion;
-use crate::kernels::gpu::scheduling::split_products::{READERS_DONE, SOURCE_RELEASED};
+use crate::kernels::gpu::scheduling::split_products::{FragmentJoin, READERS_DONE, SOURCE_RELEASED};
 use crate::kernels::gpu::{CubicExp2, Error, Exponential};
 
 /// Number of columns to read at a time from each projection when a thread owns 64 or 128 columns.
@@ -1269,7 +1269,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `scales`: Byte addresses of the block scales of `first`, `second` and `exchange`, if the products use them.
     ///     The stored tiles are then `F32` and this function quantizes them.
     ///   - `fragment_columns`: Columns each group takes per stage when publishing tensor and shared rows separately.
-    ///   - `fragment_read_joins`: Whether to join the second projection's readers before evaluating each fragment.
+    ///   - `fragment_join`: Where to join the readers of the second projection before destructive packing.
     ///   - `barriers`: Joins and completion barriers for early publication and the second projection.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn publish_split_product_rows<Extension: KernelExtension>(
@@ -1288,7 +1288,7 @@ impl<'c, 't> Lowering<'c, 't> {
         reuse: bool,
         scales: Option<[KernelValue<'c, 't>; 3]>,
         fragment_columns: Option<usize>,
-        fragment_read_joins: bool,
+        fragment_join: FragmentJoin,
         barriers: &SplitProductBarriers<'_, 'c, 't>,
     ) -> Result<(), Error> {
         let data_type = body.atoms()[rows.stores[0].index()].r#type().as_array_type().unwrap().data_type();
@@ -1537,6 +1537,14 @@ impl<'c, 't> Lowering<'c, 't> {
 
             self.tmem_complete(block, Tcgen05WaitKind::Store)?;
 
+            // A shared join orders both the first publication and every read that either late store can replace.
+            // The issuer must be able to finish the second projection without this publication.
+            let shared_join = fragment_join == FragmentJoin::Shared;
+            if shared_join {
+                self.acquire_split_product(block, barriers, Completion::Projected(1), phase)?;
+                self.load_projections(block, rows, source, |i| projections[i], 0, &widths, &mut strips[0])?;
+            }
+
             join_readers(block)?;
 
             self.when(block, leader, |block| {
@@ -1546,7 +1554,10 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.signal_leader(block, barriers, Completion::Transformed)
             })?;
 
-            self.acquire_split_product(block, barriers, Completion::Projected(1), phase)?;
+            if !shared_join {
+                self.acquire_split_product(block, barriers, Completion::Projected(1), phase)?;
+            }
+
             if let Some(completion) = barriers.late_rows() {
                 self.wait_cluster_barrier(block, completion, phase)?;
             }
@@ -1563,21 +1574,20 @@ impl<'c, 't> Lowering<'c, 't> {
             let second_rank = append(block, arith::cmpi(rank, one, IntegerComparisonPredicate::Equal, location)?)?;
             for (stage, values) in strips.iter_mut().enumerate() {
                 let first = stage * stage_columns;
-                if fragment_read_joins {
-                    self.load_projections(block, rows, source, |i| projections[i], first, &widths, values)?;
-                } else {
+                if fragment_join == FragmentJoin::AfterEvaluation {
                     evaluate(block, &widths, values, first, false)?;
+                } else if !shared_join || stage != 0 {
+                    self.load_projections(block, rows, source, |i| projections[i], first, &widths, values)?;
                 }
 
-                if stage != 0 {
-                    // The next reader join fences every prior access, including the first stage's packed stores in the
-                    // lower tensor columns.
-                    self.tmem_complete(block, Tcgen05WaitKind::Store)?;
+                if !shared_join {
+                    if stage != 0 {
+                        self.tmem_complete(block, Tcgen05WaitKind::Store)?;
+                    }
+                    join_readers(block)?;
                 }
 
-                join_readers(block)?;
-                if fragment_read_joins {
-                    // Publication protects the shared inputs independently of the tensor reader join.
+                if fragment_join != FragmentJoin::AfterEvaluation {
                     evaluate(block, &widths, values, first, true)?;
                 }
 

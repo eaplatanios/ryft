@@ -40,8 +40,8 @@ def prepare(workspace, baseline):
     for name in ("Cargo.lock", "rust-toolchain.toml", "clippy.toml"):
         shutil.copy2(ROOT / name, workspace)
 
-    # Cargo loads every listed member, even for a package-specific build. Resolve the member glob against the Ryft
-    # packages in this snapshot so an absent experimental crate cannot block it.
+    # Cargo loads every listed member, even for a package-specific build. A glob also matches the baseline launcher,
+    # which only this snapshot contains.
     root = (ROOT / "Cargo.toml").read_text()
     root, count = re.subn(r"(?ms)^members\s*=\s*\[.*?\]", 'members = ["crates/ryft*"]', root)
     if count != 1:
