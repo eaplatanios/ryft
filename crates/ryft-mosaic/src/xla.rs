@@ -109,6 +109,10 @@ impl MosaicGpuCustomCallAdapter {
     /// XLA collectives instead, use
     /// [`stage_peer_protocol`](ryft_xla::KernelStagingContext::stage_peer_protocol).
     ///
+    /// The devices can belong to several processes if they can access the memory of each other directly, as over NVLink
+    /// within one machine. A device can then access only the outputs of other devices, not their inputs. XLA allocates
+    /// these outputs and the counters in collective memory, which has the requirements of [`Self::bind_multimem_peers`].
+    ///
     /// # Errors
     ///
     /// Rejects unverified protocols and unsupported peer accesses, placements, grids or compiler configurations.
@@ -230,19 +234,28 @@ struct PeerAdapter(PeerPlan);
 impl PeerAdapter {
     /// Installs the same checked plan in the compiler and in the adapter that supplies its addresses.
     fn bind<const N: usize>(
-        self,
+        mut self,
         protocol: &PeerProtocol<'_, N, GpuOperation>,
         target: Target,
         options: Options,
         schedule: KernelSchedule,
     ) -> Result<PeerKernelBinding<GpuOperation>, KernelCallError> {
+        let operation = protocol.kernel().definition().operation();
+        let devices = protocol.mesh().devices();
+        if devices.iter().any(|device| device.process_index() != devices[0].process_index()) {
+            self.0 = self
+                .0
+                .with_symmetric_buffers(operation, &target)
+                .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
+        }
+
         let counters = u32::try_from(self.0.counter_words()).map_err(|_| KernelCallError::Invalid {
             message: "Mosaic GPU peer counter count exceeds the supported range".into(),
         })?;
         let mut outputs = self.0.symmetric_outputs().to_vec();
         if self.0.symmetric_counters() {
             // The private counter result follows all the ordinary outputs.
-            outputs.push(protocol.kernel().definition().operation().parameter_output_types().count());
+            outputs.push(operation.parameter_output_types().count());
         }
 
         let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
@@ -809,6 +822,77 @@ mod tests {
             PeerAdapter(second.0).custom_call(&verified, &compiled),
             Err(KernelCallError::Invalid { message })
                 if message == "Mosaic GPU peer module differs from the verified protocol",
+        ));
+    }
+
+    #[test]
+    fn test_mosaic_gpu_custom_call_adapter_bind_peers_several_processes() {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn add_on_peer(
+            #[input(data_type = U32, rank = 1)] input: &Array,
+            #[output(data_type = U32, shape = [4])] local: &mut Array,
+            #[output(peer, data_type = U32, shape = [4])] remote: &mut Array,
+        ) {
+            let value = input.load();
+            local.store(value);
+            remote.store(value + value);
+        }
+
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn copy_from_peer(
+            #[input(data_type = U32, rank = 1)] input: &Array,
+            #[input(peer = input)] remote: &Array,
+            #[output(data_type = U32, shape = [4])] output: &mut Array,
+        ) {
+            output.store(remote.load());
+        }
+
+        let steps = [
+            PeerStep::Run,
+            PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]),
+            PeerStep::Wait { semaphore: 0, count: 2 },
+        ];
+        let array = ArrayType::new_static(DataType::U32, [4]);
+        let logical = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let mesh = |processes: [usize; 2]| {
+            let devices = processes.into_iter().enumerate().map(|(id, process)| Device::new(id, process)).collect();
+            DeviceMesh::new(logical.clone(), devices).unwrap()
+        };
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::default();
+        let bind = |kernel: &PeerKernel<GpuOperation>, processes| {
+            let mesh = mesh(processes);
+            let protocol = kernel.verify_protocol(&mesh, [&steps, &steps]).unwrap();
+            MosaicGpuCustomCallAdapter::bind_peers(&protocol, target.clone(), Options::default(), schedule)
+        };
+
+        // Only the counters and the output that the other device writes need collective memory.
+        let kernel = add_on_peer::definition(&array).unwrap();
+        let [first, second, several] = [[0, 0], [1, 1], [0, 1]]
+            .map(|processes| bind(&kernel, processes).unwrap().binding().configuration().to_vec());
+        assert_eq!(first, second);
+        assert_ne!(first, several);
+        let mesh = mesh([0, 1]);
+        let protocol = kernel.verify_protocol(&mesh, [&steps, &steps]).unwrap();
+        let operation = kernel.definition().operation();
+        let plan = PeerPlan::new(&protocol).unwrap().with_symmetric_buffers(operation, &target).unwrap();
+        assert_eq!(plan.symmetric_outputs(), [1]);
+        let verified = kernel.definition().verify().unwrap();
+        let options = Options::default().with_peers(plan.clone());
+        let compiled = verified.compile(&Compiler, &target, &options, &schedule).unwrap();
+        let call = PeerAdapter(plan).custom_call(&verified, &compiled).unwrap();
+        assert_eq!(
+            call.attributes().last(),
+            Some(&("parameter_memory_modes".into(), CustomCallAttribute::String("1,3,1,3,3".into()))),
+        );
+
+        // XLA cannot map an input of another process.
+        let kernel = copy_from_peer::definition(&array).unwrap();
+        assert!(bind(&kernel, [0, 0]).is_ok());
+        let message = "a device can only access the outputs of devices in other processes, not their inputs";
+        assert!(matches!(
+            bind(&kernel, [0, 1]),
+            Err(KernelCallError::Compiler(error)) if error.to_string().contains(message),
         ));
     }
 

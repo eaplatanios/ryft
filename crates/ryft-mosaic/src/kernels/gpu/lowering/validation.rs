@@ -87,7 +87,7 @@ use crate::kernels::gpu::lowering::pipeline::{MATRIX_ALIGNMENT, MatrixCopy, Pipe
 use crate::kernels::gpu::lowering::streams::{ACCUMULATORS, ProductStream};
 use crate::kernels::gpu::lowering::tmem::{RowArithmetic, RowOperation};
 use crate::kernels::gpu::lowering::{
-    AtomicUpdate, EntrySchedule, L2Prefetch, LoopLoad, MatrixPlan, Plan, SharedMemory, StoreWindow, arrays,
+    AtomicUpdate, CellPair, EntrySchedule, L2Prefetch, LoopLoad, MatrixPlan, Plan, SharedMemory, StoreWindow, arrays,
     element_count, is_whole_reference_transforms, mma, pipeline, quantization, shape, tiles, tmem,
 };
 use crate::kernels::gpu::operations::{GpuExtension, GpuOperation, wgmma_output_type};
@@ -4684,7 +4684,12 @@ fn plan_matrix_parameters<Extension: GpuExtension>(
 
     plan_joint_products(entry, target, launch, schedule, plan);
     if launch.blocks_per_program() == 1 {
-        plan_matrix_prefetches(kernel, &uses, plan);
+        let cells = launch.threads_per_block() == 128
+            && launch.blocks_per_cluster() == 1
+            && schedule.buffering_depth().is_some_and(|depth| depth.get() == 2)
+            && schedule.persistent_workers().is_none()
+            && kernel.definition().operation().grid().axes().is_empty();
+        plan_matrix_prefetches(kernel, &uses, plan, cells);
     }
 
     let mut temporaries = HashMap::new();
@@ -5035,10 +5040,15 @@ fn plan_joint_products<Extension: GpuExtension>(
 /// products have the same types, the second product also reuses the packing buffers of the first through
 /// [`MatrixPlan::transports`] and its completion barrier through [`MatrixPlan::slots`]. In a longer chain,
 /// `slots` lets the inputs of a product replace the snapshots from two products earlier.
+///
+/// When `cells` is enabled, a pair at the start of a program can stage the inputs of both products before allocating
+/// the accumulator. The allocation publishes the inputs and completion barrier, so the two matrix instructions can
+/// share one commit without dropping the requested copy groups.
 fn plan_matrix_prefetches<Extension: GpuExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     uses: &[usize],
     plan: &mut MatrixPlan,
+    cells: bool,
 ) {
     let entry = kernel.definition().body().entry_region_ref();
     let call = kernel.definition().operation();
@@ -5083,6 +5093,7 @@ fn plan_matrix_prefetches<Extension: GpuExtension>(
         }
 
         let inputs = [0, 1].map(|index| ValueId::new(entry.id(), accumulate.inputs()[index]));
+        let direct = inputs.iter().all(|id| plan.direct.contains_key(id));
         plan.prefetches.extend(inputs);
         plan.direct.retain(|input, _| !inputs.contains(input));
         if !issue.inputs()[..2]
@@ -5102,6 +5113,37 @@ fn plan_matrix_prefetches<Extension: GpuExtension>(
         let token = ValueId::new(entry.id(), issue.outputs()[0]);
         let barrier = plan.slots.get(&token).copied().unwrap_or(token);
         plan.slots.insert(ValueId::new(entry.id(), accumulate.outputs()[0]), barrier);
+
+        // An adjacent allocation can publish both groups with its own join. Keep the two immutable snapshots of each
+        // product in native cells instead of packing them again. Each 128-row left matrix uses one K instruction. A
+        // second K instruction would require a different descriptor stride. Limit each 32-thread producer warp to
+        // sixteen 16-byte transfers per group, including both matrices.
+        if cells
+            && direct
+            && let [a, b, allocation] = &entry.instructions()[..index]
+            && a.outputs() == [issue.inputs()[0]]
+            && b.outputs() == [issue.inputs()[1]]
+            && matches!(tmem_operation(allocation), Some(TmemOperation::Allocate { .. }))
+            && allocation.outputs() == [issue.inputs()[2]]
+            && issue.inputs()[..2].iter().all(|&atom| plan.direct.contains_key(&ValueId::new(entry.id(), atom)))
+            && !entry.instructions()[index + window.len()..]
+                .iter()
+                .any(|op| matches!(tmem_operation(op), Some(TmemOperation::Mma { .. })))
+            && shape(&array_type(entry, issue.inputs()[0])).is_ok_and(|dims| dims == [128, 16])
+            && shape(&array_type(entry, issue.inputs()[1]))
+                .is_ok_and(|dims| dims[1].is_multiple_of(8) && dims[1] <= 128)
+        {
+            let first = [0, 1].map(|i| ValueId::new(entry.id(), issue.inputs()[i]));
+            let pair = first.map(|id| (plan.direct.remove(&id).unwrap(), id));
+            plan.prefetches.extend(first);
+            plan.joint_products.insert(token);
+            plan.transports.remove(&next);
+            plan.cell_pair = Some(CellPair {
+                allocation: ValueId::new(entry.id(), issue.inputs()[2]),
+                first_issue: token,
+                operands: [pair, [(left.inputs()[0], inputs[0]), (right.inputs()[0], inputs[1])]],
+            });
+        }
 
         // During a prefetch the current product still owns its inputs. Only reuse snapshots from two products back in
         // the same chain if their sole consumer has completed its wait.
@@ -7537,7 +7579,18 @@ mod tests {
         // row that is not a multiple of its tile. Asynchronous copies can load it, but products cannot read it
         // directly.
         let plan = |[rows, depth]: [usize; 2], count: usize, overlap: bool, change: &str, schedule: &KernelSchedule| {
-            let data_type = if change == "type" { DataType::F8E4M3FN } else { DataType::BF16 };
+            let data_type = match change {
+                "type" => DataType::F8E4M3FN,
+                "half" => DataType::F16,
+                _ => DataType::BF16,
+            };
+            let columns = match change {
+                "narrow" => 8,
+                "wide" => 64,
+                "limit" => 128,
+                "oversize" => 256,
+                _ => 32,
+            };
             let tile = |shape| ArrayType::new_static(data_type, shape);
             let mut parameters = (0..count)
                 .flat_map(|product| {
@@ -7546,11 +7599,11 @@ mod tests {
                         "writable" if product == 1 => KernelParameterAccess::ReadWrite,
                         _ => KernelParameterAccess::ReadOnly,
                     };
-                    [(tile([rows, depth]), access), (tile([depth, 32]), KernelParameterAccess::ReadOnly)]
+                    [(tile([rows, depth]), access), (tile([depth, columns]), KernelParameterAccess::ReadOnly)]
                 })
                 .collect::<Vec<_>>();
             let outputs = if matches!(change, "destination" | "load") { 2 } else { 1 };
-            let output = (ArrayType::new_static(DataType::F32, [rows, 32]), KernelParameterAccess::WriteOnly);
+            let output = (ArrayType::new_static(DataType::F32, [rows, columns]), KernelParameterAccess::WriteOnly);
             parameters.extend(std::iter::repeat_n(output, outputs));
 
             let parameters = parameters
@@ -7576,10 +7629,16 @@ mod tests {
                     context.bind(KernelOperation::Extension(GpuOperation::Tmem(operation.into())), vec![], inputs)
                 };
 
-                let allocate = TmemOperation::Allocate { rows: rows as u16, columns: 32, data_type: DataType::F32 };
-                let sums = [bind(allocate, &[])?.remove(0), bind(allocate, &[])?.remove(0)];
+                let allocate =
+                    TmemOperation::Allocate { rows: rows as u16, columns: columns as u16, data_type: DataType::F32 };
                 let read = |product: usize| Ok([references[2 * product].read()?, references[2 * product + 1].read()?]);
-                let mut next = Some(read(0)?);
+                let (sums, mut next) =
+                    if matches!(change, "adjacent" | "half" | "narrow" | "wide" | "limit" | "oversize") {
+                        let first = read(0)?;
+                        (vec![bind(allocate, &[])?.remove(0)], Some(first))
+                    } else {
+                        (vec![bind(allocate, &[])?.remove(0), bind(allocate, &[])?.remove(0)], Some(read(0)?))
+                    };
                 for product in 0..count {
                     let [left, right] = next.take().map_or_else(|| read(product), Ok::<_, ProgramError>)?;
                     let sum = &sums[usize::from(change == "destination" && product == 1)];
@@ -7625,6 +7684,7 @@ mod tests {
 
             // Lowering also checks that no product overwrites the inputs of a pending one.
             Compiler.module(&MlirContext::new(), &kernel, &target, &options, schedule).unwrap();
+
             (plan.matrix.joint_products.len(), plan.matrix.prefetches.len(), plan.instruction_scratch.len())
         };
 
@@ -7657,6 +7717,32 @@ mod tests {
 
         // So does a request for a buffering depth, but products that read after the wait have no copies to keep.
         let depth = schedule.with_buffering_depth(NonZeroUsize::new(2).unwrap());
+        assert_eq!(plan([128, 16], 1, true, "", &depth), (0, 0, 1));
+        assert_eq!(plan([128, 16], 2, true, "", &depth), (0, 2, 1));
+        let three = depth.with_producer_warps(NonZeroUsize::new(3).unwrap());
+        assert_eq!(plan([128, 16], 2, true, "", &three), (0, 2, 1));
+        assert_eq!(plan([128, 16], 2, true, "adjacent", &three), (1, 4, 0));
+
+        // Each requested group stages both inputs of one product. Even with one producer
+        // warp the largest eligible pair fits in sixteen sectors per thread per group.
+        let one = depth.with_producer_warps(NonZeroUsize::MIN);
+        for change in ["adjacent", "half", "narrow", "wide", "limit"] {
+            assert_eq!(plan([128, 16], 2, true, change, &depth), (1, 4, 0));
+            assert_eq!(plan([128, 16], 2, true, change, &one), (1, 4, 0));
+        }
+        assert_eq!(plan([128, 16], 2, true, "oversize", &one), (0, 2, 1));
+        let persistent = depth.with_persistent_workers(NonZeroUsize::MIN);
+        assert_eq!(plan([128, 16], 2, true, "adjacent", &persistent), (0, 2, 1));
+        assert_eq!(plan([128, 16], 1, true, "adjacent", &depth), (0, 0, 1));
+        assert_eq!(plan([128, 16], 7, true, "adjacent", &three), (0, 12, 1));
+        for count in [3, 4, 7, 11] {
+            assert_eq!(plan([128, 16], count, true, "", &three), (0, 2 * (count - 1), 1));
+        }
+        assert_eq!(plan([128, 16], 2, true, "adjacent", &warps), (0, 2, 1));
+        assert_eq!(plan([128, 16], 2, true, "adjacent", &schedule), (1, 0, 2));
+        assert_eq!(plan([128, 32], 2, true, "adjacent", &depth), (0, 2, 1));
+        assert_eq!(plan([128, 16], 2, true, "adjacent", &depth.with_buffering_depth(NonZeroUsize::MIN)), (0, 2, 1));
+        assert_eq!(plan([128, 32], 2, true, "", &depth), (0, 2, 1));
         assert_eq!(plan([128, 16], 4, true, "", &depth), (0, 6, 1));
         assert_eq!(plan([128, 16], 4, false, "", &depth), (2, 0, 2));
 

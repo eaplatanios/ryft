@@ -66,7 +66,7 @@
 //! A thread subtracts the row maximum from two scores at a time. In the backward pass, adjacent scores can belong
 //! to different queries and have different maxima. The thread rounds adjacent weights to `BF16` together for a matrix
 //! product and keeps the `F32` weights for the gradient computation. By default, reductions fold columns in order.
-//! [Reassociation](crate::kernels::gpu::Options::with_reassociated_rows) lets a thread maintain eight independent
+//! [Reassociation](crate::kernels::gpu::Options::with_reassociated_rows) lets a thread maintain four or eight
 //! partial sums or maxima for a complete `F32` row. This does not change which thread owns each element.
 //!
 //! # Selections
@@ -104,7 +104,7 @@ use crate::kernels::gpu::lowering::validation::atom_use_counts;
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, append, shape};
 use crate::kernels::gpu::scheduling::placement::Completion;
 use crate::kernels::gpu::scheduling::split_products::{FragmentJoin, READERS_DONE, SOURCE_RELEASED};
-use crate::kernels::gpu::{CubicExp2, Error, Exponential};
+use crate::kernels::gpu::{CubicExp2, Error, Exponential, RowReduction};
 
 /// Number of columns to read at a time from each projection when a thread owns 64 or 128 columns.
 /// A thread that owns only 32 columns can compute them all at once.
@@ -967,7 +967,7 @@ impl<'c, 't> Lowering<'c, 't> {
         // Reductions contributing to the projection stay untouched.
         let mut reductions = Vec::new();
         for instruction in body.instructions() {
-            if self.reassociated_rows
+            if self.row_reduction == RowReduction::Eight
                 && rows.can_reassociate()
                 && let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Reduce(reduce))) =
                     instruction.operation()
@@ -2300,7 +2300,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let array = |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().unwrap().clone();
 
-        let reassociate = self.reassociated_rows && rows.can_reassociate();
+        let reassociate = self.row_reduction != RowReduction::Ordered && rows.can_reassociate();
         let (fuse, polynomial) = match self.exponential {
             Exponential::Default | Exponential::Approximate => (false, None),
             Exponential::FusedDifferences | Exponential::BaseTwoDifferences => (true, None),
@@ -2752,7 +2752,7 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(row)
     }
 
-    /// Reduces a complete `F32` row using eight independent accumulators. Each lane visits every eighth column. The
+    /// Each accumulator visits columns with the same index modulo four or eight in ascending order. The
     /// caller selects only sums and maxima of rows comprising whole groups of eight. The final operation includes the
     /// identity so that a sum of negative zeros still returns positive zero.
     fn reassociate_row(
@@ -2762,6 +2762,20 @@ impl<'c, 't> Lowering<'c, 't> {
         row: &[KernelValue<'c, 't>],
     ) -> Result<KernelValue<'c, 't>, Error> {
         let identity = self.literal(block, DataType::F32, reduction_identity(kind, DataType::F32))?;
+        if self.row_reduction == RowReduction::Four {
+            let (first, remaining) = row.split_first_chunk::<4>().unwrap();
+            let mut partials = *first;
+            for group in remaining.as_chunks::<4>().0 {
+                for (sum, &column) in partials.iter_mut().zip(group) {
+                    *sum = self.combine(block, kind, DataType::F32, None, *sum, column)?;
+                }
+            }
+            let left = self.combine(block, kind, DataType::F32, None, partials[0], partials[1])?;
+            let right = self.combine(block, kind, DataType::F32, None, partials[2], partials[3])?;
+            let partial = self.combine(block, kind, DataType::F32, None, left, right)?;
+            return self.combine(block, kind, DataType::F32, None, identity, partial);
+        }
+
         let (first, remaining) = row.split_first_chunk::<8>().unwrap();
         let partial = if kind == ReductionKind::Sum {
             // Combine adjacent pairs before adding the two lanes. This preserves the pairing used to round the same
@@ -3475,8 +3489,37 @@ mod tests {
         let mut inputs = vec![(index, location); 2];
         inputs.extend([(element, location); 128]);
         let mut block = context.block(&inputs);
-        let lowering = lowering(&context, block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref());
+        let mut lowering = lowering(&context, block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref());
         let row = (2..130).map(|i| block.argument(i).unwrap().as_ref()).collect::<Vec<_>>();
+
+        // Both reductions pair adjacent residues after all columns of each stride-four stream.
+        lowering.row_reduction = RowReduction::Four;
+        for (kind, name) in [(ReductionKind::Sum, "arith.addf"), (ReductionKind::Max, "arith.maximumf")] {
+            let value = lowering.reassociate_row(&mut block, kind, &row).unwrap();
+            let root = producer(value).operand_value(1).unwrap();
+            let mut partials = vec![root];
+            for _ in 0..2 {
+                partials = partials
+                    .into_iter()
+                    .flat_map(|value| {
+                        let operation = producer(value);
+                        assert_eq!(operation.name().as_str(), Ok(name));
+                        [operation.operand_value(0).unwrap(), operation.operand_value(1).unwrap()]
+                    })
+                    .collect();
+            }
+            for group in row[4..].rchunks_exact(4) {
+                for (partial, &column) in partials.iter_mut().zip(group) {
+                    let operation = producer(*partial);
+                    assert_eq!(operation.name().as_str(), Ok(name));
+                    assert_eq!(operation.operand_value(1).unwrap(), column);
+                    *partial = operation.operand_value(0).unwrap();
+                }
+            }
+            assert_eq!(partials, row[..4]);
+        }
+
+        lowering.row_reduction = RowReduction::Eight;
 
         // Each maximum visits columns with a common remainder modulo eight. The final three levels combine neighbors.
         let maximum = lowering.reassociate_row(&mut block, ReductionKind::Max, &row).unwrap();

@@ -409,7 +409,11 @@ impl Normalization {
     ) -> Result<KernelValue<'c, 't>, Error> {
         let factor = if self.reciprocal {
             let one = lowering.literal(block, DataType::F32, one_bits(DataType::F32))?;
-            append(block, arith::divf(one, divisor, lowering.location)?)?
+            if lowering.precise_reciprocal {
+                lowering.precise_divide(block, one, divisor)?
+            } else {
+                append(block, arith::divf(one, divisor, lowering.location)?)?
+            }
         } else {
             divisor
         };
@@ -737,6 +741,11 @@ impl Epilogue {
     pub(super) fn normalized_output(&self, carries: usize) -> Option<(AtomId, Normalization)> {
         let normalization = self.normalization?;
         (self.multiplier.is_none() && normalization.divisor < carries).then_some((self.output?, normalization))
+    }
+
+    /// The source explicitly multiplies by a shared reciprocal of the row scalar.
+    pub(super) fn has_row_reciprocal(&self) -> bool {
+        self.normalization.is_some_and(|normalization| normalization.reciprocal)
     }
 
     /// A paired row owner can evaluate a logarithm and addition before publishing its statistic.

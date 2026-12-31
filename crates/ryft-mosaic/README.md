@@ -432,6 +432,10 @@ store to every device or reduce integers across all devices. XLA allocates the a
 Floating-point reductions retain mesh order. To move data with XLA collectives instead, use
 [`KernelStagingContext::stage_peer_protocol`][xla-staging].
 
+`bind_peers` and `bind_multimem_peers` also accept devices of several processes if NVLink connects them, as within one
+machine. A device can then only access the outputs of the other devices, and the system needs multicast memory. Devices
+without a direct connection (e.g., on two machines) need `stage_peer_protocol`.
+
 A protocol can also transfer an input before the first run, directly to an output that the body only uses after its
 first exchange point. The following peer kernel gathers the left rows of two devices this way. A second, ordinary kernel
 multiplies them by the local right matrix. Keep the product in its own kernel. A peer kernel with an exchange point runs

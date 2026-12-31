@@ -279,7 +279,9 @@ use crate::kernels::gpu::synchronization::{
     ClusterOrder, CtaSynchronization, GlobalAccesses, StoreAction, StoreSynchronization, SynchronizationEvent,
 };
 use crate::kernels::gpu::tmem::{Accumulation, TmemOperation};
-use crate::kernels::gpu::{Error, Exponential, Launch, Options, Target, WGMMA_MAXIMUM_STAGES, tensor_issuer};
+use crate::kernels::gpu::{
+    Error, Exponential, Launch, Options, RowReduction, Target, WGMMA_MAXIMUM_STAGES, tensor_issuer,
+};
 
 pub mod arrays;
 pub mod dimensions;
@@ -961,7 +963,11 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                     }),
                 exponential: options.exponential(),
                 fused_log_add: options.fused_log_add() && plan.can_fuse_log_add(),
-                reassociated_rows: options.reassociated_rows(),
+                row_reduction: match options.row_reduction() {
+                    RowReduction::Four if !plan.can_reassociate_rows(RowReduction::Four) => RowReduction::Ordered,
+                    order => order,
+                },
+                precise_reciprocal: options.precise_reciprocal() && plan.has_row_reciprocal(),
                 pair_rank: None,
                 warp: None,
                 cluster_rank: None,
@@ -980,6 +986,7 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                         })
                         .collect()
                 },
+                prefetched_product: None,
                 packed_product: None,
                 copy_depth: plan.copy_depth(schedule).get(),
                 copy_groups: Vec::new(),
@@ -1360,6 +1367,22 @@ enum StoreWindow {
     Widened(AtomId),
 }
 
+/// The immutable operands of two consecutive products on one tensor allocation. Each entry
+/// records the parameter to read and the shared snapshot that the product will consume.
+struct CellPair {
+    allocation: ValueId,
+    first_issue: ValueId,
+    operands: [[(AtomId, ValueId); 2]; 2],
+}
+
+impl MatrixPlan {
+    fn uses_cells(&self, value: ValueId) -> bool {
+        self.cell_pair
+            .as_ref()
+            .is_some_and(|pair| pair.operands.iter().flatten().any(|&(_, id)| id == value))
+    }
+}
+
 /// The part of a [`Plan`] that describes matrix products, where their inputs and results live and which buffers they
 /// share. Values that do not appear here keep their separate storage.
 ///
@@ -1439,6 +1462,9 @@ struct MatrixPlan {
     /// Shared snapshots of the next two matrix inputs that are copied while the preceding product runs, between its
     /// commit and its wait. [`Lowering::instruction`] lowers their reads to `cp.async` copies.
     prefetches: HashSet<ValueId>,
+
+    /// Inputs copied directly into eight-row cells before allocating the accumulator.
+    cell_pair: Option<CellPair>,
 
     /// Tokens of explicit products that the next product issues together with its own. The first product of such a
     /// joint pair only packs its inputs. Its commit and wait emit nothing because those of the second one cover it.
@@ -1896,8 +1922,11 @@ struct Lowering<'c, 't> {
     /// Policy for default-accuracy `F32` exponentials, including paired row differences.
     exponential: Exponential,
 
-    /// Whether the caller permits independent accumulators for eligible row reductions.
-    reassociated_rows: bool,
+    /// Order of eligible row reductions.
+    row_reduction: RowReduction,
+
+    /// Whether to round the normalization reciprocal to nearest.
+    precise_reciprocal: bool,
 
     /// Combine final row additions with the logarithm of their second operand in base two.
     fused_log_add: bool,
@@ -1966,6 +1995,10 @@ struct Lowering<'c, 't> {
 
     /// Shared buffers for packed inputs, keyed by the instruction that owns them in [`Plan::instruction_scratch`].
     instruction_scratch: HashMap<InstructionId, Vec<KernelValue<'c, 't>>>,
+
+    /// Joint pair whose operand copies start before its adjacent explicit allocation. Its
+    /// allocation will publish the inputs and completion slot in its own block join.
+    prefetched_product: Option<ValueId>,
 
     /// First product of a [joint pair](MatrixPlan::joint_products) after its packing, until the second one issues both.
     /// It consists of both native inputs and the choice whether to accumulate.
@@ -4282,6 +4315,8 @@ impl<'c, 't> Lowering<'c, 't> {
                     self.block_barrier(block)?;
                     self.retire_copies(block)?;
                     self.barrier(block)?;
+                } else if plan.matrix.uses_cells(output_ids[0]) {
+                    // The accumulator allocation stages all four immutable operands together.
                 } else if plan.matrix.prefetches.contains(&output_ids[0]) {
                     let source = self.copy_source(block, inputs[0].reference(), &[], &[])?;
                     let destination = self.reference(block, output.clone())?;
@@ -4526,6 +4561,21 @@ impl<'c, 't> Lowering<'c, 't> {
                             None
                         };
 
+                        if let Some(pair) = &plan.matrix.cell_pair
+                            && pair.allocation == output_ids[0]
+                        {
+                            for operands in pair.operands {
+                                for (parameter, snapshot) in operands {
+                                    let input = values[parameter.index()].as_ref().unwrap().reference();
+                                    let source = self.copy_source(block, input, &[], &[])?;
+                                    let target = self.reference(block, self.storage[&snapshot].clone())?;
+                                    self.stage_cell_input(block, &source, &target, plan.producers)?;
+                                }
+                                self.commit_copy_group(block, operands[0].1)?;
+                            }
+                            self.prefetched_product = Some(pair.first_issue);
+                        }
+
                         vec![Lowered::Tmem(self.tmem_allocate_explicit(
                             block,
                             access.operation(),
@@ -4595,6 +4645,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             }
                         };
                         let transport = Transport::new(transport)
+                            .with_cells(plan.matrix.uses_cells(right.buffer.owner))
                             .with_tile(plan.matrix.tiles.get(&id).copied())
                             .with_transfers(plan.matrix.transfers.get(&transport).copied());
                         vec![Lowered::TmemToken(self.tmem_mma(
@@ -5699,10 +5750,12 @@ mod tests {
             isolated_atomic: false,
             exponential: Exponential::Default,
             fused_log_add: false,
-            reassociated_rows: false,
+            row_reduction: RowReduction::Ordered,
+            precise_reciprocal: false,
             storage: HashMap::new(),
             tma_descriptors: HashMap::new(),
             instruction_scratch: HashMap::new(),
+            prefetched_product: None,
             packed_product: None,
             copy_depth: 1,
             copy_groups: Vec::new(),
@@ -8292,7 +8345,7 @@ mod tests {
         let index = rows.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap().argument(0).unwrap().as_ref();
         let stores = named_operations::<4>(&module, "memref.store");
         let loads = named_operations::<8>(&module, "memref.load");
-        for ((store, pair), offset) in stores.iter().zip(loads.chunks_exact(2)).zip([0, 1, 256, 257]) {
+        for ((store, pair), offset) in stores.iter().zip(loads.as_chunks::<2>().0).zip([0, 1, 256, 257]) {
             for rank in 0..2 {
                 for element in [0, 62, 64, 254] {
                     let value = |value| evaluate(value, vec![(block, rank), (index, element)]);
@@ -8323,9 +8376,9 @@ mod tests {
         let plan = Plan::new(&kernel, &target, &dynamic, &schedule).unwrap();
         assert!(plan.grid_claim.is_some());
         assert!(!plan.partitioned_copies);
-        let fits = schedule.clone().with_maximum_scratch_bytes(32 * 1024);
+        let fits = schedule.with_maximum_scratch_bytes(32 * 1024);
         assert!(Plan::new(&kernel, &target, &options, &fits).unwrap().partitioned_copies);
-        let short = schedule.clone().with_maximum_scratch_bytes(32 * 1024 - 1);
+        let short = schedule.with_maximum_scratch_bytes(32 * 1024 - 1);
         assert!(matches!(Plan::new(&kernel, &target, &options, &short), Err(Error::SharedMemory { .. })));
         let other = Target::new(10, 3).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
         assert!(!Plan::new(&kernel, &other, &options, &schedule).unwrap().partitioned_copies);

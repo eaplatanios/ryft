@@ -228,7 +228,8 @@ use crate::kernels::gpu::synchronization::{
 };
 use crate::kernels::gpu::tmem::{Accumulation, TmemOperation};
 use crate::kernels::gpu::{
-    Error, Launch, LoopResources, MAXIMUM_COPY_GROUPS, Options, PAIRED_ROW_THREADS, SPECIALIZED_THREADS, tensor_issuer,
+    Error, Launch, LoopResources, MAXIMUM_COPY_GROUPS, Options, PAIRED_ROW_THREADS, RowReduction, SPECIALIZED_THREADS,
+    tensor_issuer,
 };
 
 /// The schedule of a whole kernel whose loops all run as product pipelines. It covers a chain of one or more loops that
@@ -744,8 +745,9 @@ impl ProductPipeline {
             };
 
             let seed = if order.seed_row_sum() {
-                if !options.reassociated_rows() {
-                    plan.product_fallback = Some((last.id, "seeding a row sum requires row reassociation"));
+                if options.row_reduction() != RowReduction::Eight {
+                    plan.product_fallback =
+                        Some((last.id, "seeding a row sum requires row reassociation with RowReduction::Eight"));
                     return None;
                 }
 
@@ -1129,10 +1131,22 @@ impl Plan {
     }
 
     /// Returns whether the selected pipeline computes a row reduction that can use independent accumulators.
-    pub(crate) fn can_reassociate_rows(&self) -> bool {
-        self.entry
-            .pipeline()
-            .is_some_and(|pipeline| pipeline.loops.iter().any(|step| step.rows.can_reassociate()))
+    pub(crate) fn can_reassociate_rows(&self, order: RowReduction) -> bool {
+        self.entry.pipeline().is_some_and(|pipeline| {
+            pipeline.loops.iter().any(|step| {
+                step.rows.can_reassociate()
+                    && match order {
+                        RowReduction::Ordered => false,
+                        RowReduction::Four => step.paired.is_none(),
+                        RowReduction::Eight => true,
+                    }
+            })
+        })
+    }
+
+    /// Whether the selected product pipeline explicitly normalizes by a reciprocal.
+    pub(crate) fn has_row_reciprocal(&self) -> bool {
+        self.entry.pipeline().is_some_and(|pipeline| pipeline.epilogue.has_row_reciprocal())
     }
 
     /// Replaces the ordinary schedule with a product pipeline if the kernel qualifies. [`ProductPipeline::new`] lists
@@ -5108,6 +5122,81 @@ pub(super) mod tests {
         }
     }
 
+    /// Normalize by a row sum, rounding either the complete quotient or a shared reciprocal.
+    #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+    fn normalize_by_sum<const MODE: usize>(
+        #[input(data_type = BF16, rank = 2)] left: &Array,
+        #[input(data_type = BF16, rank = 2)] right: &Array,
+        #[input(data_type = BF16, rank = 2)] values: &Array,
+        #[output(data_type = BF16, shape = [128, 128])] output: &mut Array,
+    ) {
+        let matrix = left.load();
+        let right_tiles = right.tiles([64, 64]).pad(0.0);
+        let value_tiles = values.tiles([64, 128]).pad(0.0);
+        let mut total = zeros::<f32>([128, 128]);
+        let mut scale = zeros::<f32>([128, 1]);
+        for index in 0..4 {
+            let tile = right_tiles.load([index as u32, 0u32]);
+            let value = value_tiles.load([index as u32, 0u32]);
+            let projected = matrix.dot::<f32>(tile.transpose([1, 0]));
+            let peak = projected.reduce_max_keep_dims([1]);
+            total = total * peak + (projected as bf16).dot::<f32>(value);
+            scale += projected.sum_keep_dims([1]);
+        }
+        #[specialize]
+        let result = if MODE == 0 { total / scale } else { total * (1.0f32 / scale) };
+        output.store(result as bf16);
+    }
+
+    #[test]
+    fn test_lowering_row_reduction() {
+        let [left, right, values] = types([(BF16, &[128, 64]), (BF16, &[256, 64]), (BF16, &[256, 128])]);
+        let plain = normalize_by_sum::definition::<0>(&left, &right, &values).unwrap();
+        let reciprocal = normalize_by_sum::definition::<1>(&left, &right, &values).unwrap();
+        let target = ring_target();
+        let context = Context::new();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let options = Options::default().with_mma(Mma::Tmem);
+        for (definition, explicit) in [(&plain, false), (&reciprocal, true)] {
+            let kernel = definition.verify().unwrap();
+            let mut keys = Vec::new();
+            for order in [RowReduction::Ordered, RowReduction::Four, RowReduction::Eight] {
+                let request = options.clone().with_row_reduction(order);
+                let report = Compiler.report(&kernel, &target, &request, &schedule);
+                if order != RowReduction::Ordered {
+                    report.require_applied("reassociated_rows").unwrap();
+                }
+                let key = Compiler.code_generation_key(&target, &request, &report).unwrap();
+                assert!(!keys.contains(&key));
+                keys.push(key.clone());
+
+                let rounded = request.clone().with_precise_reciprocal(true);
+                let report = Compiler.report(&kernel, &target, &rounded, &schedule);
+                assert_ne!(
+                    Compiler.configuration_key(&target, &request, &schedule).unwrap(),
+                    Compiler.configuration_key(&target, &rounded, &schedule).unwrap()
+                );
+                let rounded_key = Compiler.code_generation_key(&target, &rounded, &report).unwrap();
+                if explicit {
+                    report.require_applied("precise_reciprocal").unwrap();
+                    assert_ne!(rounded_key, key);
+                } else {
+                    assert!(matches!(report.settings()["precise_reciprocal"], KernelSetting::Ignored(_)));
+                    assert_eq!(rounded_key, key);
+                }
+                let original = Compiler.module(&context, &kernel, &target, &request, &schedule).unwrap();
+                let module = Compiler.module(&context, &kernel, &target, &rounded, &schedule).unwrap();
+                let intrinsic = "llvm.nvvm.div.rn.f";
+                assert!(!original.to_string().contains(intrinsic));
+                assert_eq!(module.to_string().matches(intrinsic).count(), usize::from(explicit));
+                if !explicit {
+                    assert_eq!(module.to_string(), original.to_string());
+                }
+                assert_serializes(&module);
+            }
+        }
+    }
+
     #[test]
     fn test_lowering_product_pipeline_published_rows() {
         // A single group projects 64 columns. The update reads twice as many bytes from its staged tile, and its
@@ -5163,6 +5252,33 @@ pub(super) mod tests {
         let context = Context::new();
         let settings = options(81920);
         let schedule = |slots| KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(slots).unwrap());
+        let four = settings.clone().with_row_reduction(RowReduction::Four);
+        let report = Compiler.report(&kernel, &target, &four, &schedule(2));
+        assert!(matches!(report.settings()["reassociated_rows"], KernelSetting::Ignored(_)));
+        let ordinary = Compiler.module(&context, &kernel, &target, &settings, &schedule(2)).unwrap();
+        let ignored = Compiler.module(&context, &kernel, &target, &four, &schedule(2)).unwrap();
+        assert_eq!(ordinary.to_string(), ignored.to_string());
+
+        // Use a sum that supports seeding to isolate the incompatible accumulator count.
+        let fixture = normalize_by_sum::definition::<1>(&left, &right, &values).unwrap();
+        let explicit = fixture.verify().unwrap();
+        let sums = LoopWork::new(&explicit).unwrap();
+        let products = sums.entry().only_loop().unwrap().body();
+        let seeded = Schedule::single_block(&sums, |pipeline| {
+            pipeline.update(&products.product(1)?)?;
+            pipeline.project(&products.product(0)?)?;
+            pipeline.publish_prefix(NonZeroUsize::new(32).unwrap())?;
+            pipeline.seed_row_sum()
+        })
+        .unwrap();
+        let seeded = four.with_loop_schedule(seeded);
+        let error = Compiler.admit(&explicit, &target, &seeded, &schedule(2)).unwrap_err();
+        assert!(error.to_string().contains("RowReduction::Eight"), "{error}");
+        let allowed = seeded.with_reassociated_rows(true).with_precise_reciprocal(true);
+        let output = Compiler.module(&context, &explicit, &target, &allowed, &schedule(2)).unwrap();
+        assert!(output.to_string().contains("llvm.nvvm.div.rn.f"));
+        assert_serializes(&output);
+
         for slots in [2, 4] {
             let module = Compiler.module(&context, &kernel, &target, &settings, &schedule(slots)).unwrap();
             let mut groups = product_groups(&module);

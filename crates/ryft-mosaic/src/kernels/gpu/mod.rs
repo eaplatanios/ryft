@@ -1003,6 +1003,22 @@ pub enum Exponential {
     Mixed(CubicExp2),
 }
 
+/// How a product pipeline reduces the `F32` values of a row. Reordering additions can change rounding or overflow.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RowReduction {
+    /// Fold from the identity in ascending column order.
+    #[default]
+    Ordered,
+
+    /// Accumulate columns of equal index modulo four in ascending order. Combine neighboring accumulators, then
+    /// combine the two results. Requires complete rows. Prefix publication uses a separate fragment reduction.
+    Four,
+
+    /// Use eight partial accumulators. This also allows a [prefix](scheduling::SingleBlockProducts::publish_prefix)
+    /// to contribute its elements before the remaining columns become available.
+    Eight,
+}
+
 /// Instruction selection and resource limits for the Mosaic GPU [`Compiler`].
 ///
 /// By default, portable dot products use scalar accumulation and asynchronous copies use ordinary copy groups.
@@ -1021,8 +1037,11 @@ pub struct Options {
     /// Lowering policy for default-accuracy `F32` exponentials.
     exponential: Exponential,
 
-    /// Whether a product pipeline may reassociate reductions within each row.
-    reassociated_rows: bool,
+    /// Order for eligible row reductions in a product pipeline.
+    row_reduction: RowReduction,
+
+    /// Whether an explicit reciprocal in row normalization must round to nearest.
+    precise_reciprocal: bool,
 
     /// Whether paired final rows may approximate the sum of a scalar and a natural logarithm.
     fused_log_add: bool,
@@ -1109,8 +1128,24 @@ impl Options {
     /// option does not enable [approximate exponentials](Self::with_exponential). When both options apply, the
     /// compiler also scales adjacent inputs to the hardware exponential in pairs. Check `reassociated_rows` in the
     /// [compiler report](KernelCompiler::report) to see whether the selected pipeline uses this option.
-    pub fn with_reassociated_rows(mut self, reassociated_rows: bool) -> Self {
-        self.reassociated_rows = reassociated_rows;
+    pub fn with_reassociated_rows(self, reassociated_rows: bool) -> Self {
+        self.with_row_reduction(if reassociated_rows { RowReduction::Eight } else { RowReduction::Ordered })
+    }
+
+    /// Selects the reduction order for `F32` row sums and maxima in single-block product pipelines. A request for
+    /// [four accumulators](RowReduction::Four) is ignored for fragmented rows. Explicitly seeding a fragmented sum
+    /// requires [eight accumulators](RowReduction::Eight). Check `reassociated_rows` in the
+    /// [report](KernelCompiler::report) before relying on a non-default order.
+    pub fn with_row_reduction(mut self, order: RowReduction) -> Self {
+        self.row_reduction = order;
+        self
+    }
+
+    /// Requests round-to-nearest for an explicit `F32` reciprocal in the final `sum * (1 / row)` of a single-block
+    /// product pipeline. Ordinary `sum / row` and other divisions retain their original lowering. Disabled by default.
+    /// Check `precise_reciprocal` in the [report](KernelCompiler::report) to confirm the request applied.
+    pub fn with_precise_reciprocal(mut self, precise: bool) -> Self {
+        self.precise_reciprocal = precise;
         self
     }
 
@@ -1226,7 +1261,17 @@ impl Options {
 
     /// Returns whether the caller permits [reassociation within rows](Self::with_reassociated_rows).
     pub fn reassociated_rows(&self) -> bool {
-        self.reassociated_rows
+        self.row_reduction != RowReduction::Ordered
+    }
+
+    /// Returns the requested [row reduction order](Self::with_row_reduction).
+    pub fn row_reduction(&self) -> RowReduction {
+        self.row_reduction
+    }
+
+    /// Returns whether the caller requests [round-to-nearest reciprocals](Self::with_precise_reciprocal).
+    pub fn precise_reciprocal(&self) -> bool {
+        self.precise_reciprocal
     }
 
     /// Returns whether the caller permits [approximate final row statistics](Self::with_fused_log_add).
@@ -1287,7 +1332,8 @@ impl Default for Options {
             tma: false,
             mma: None,
             exponential: Exponential::Default,
-            reassociated_rows: false,
+            row_reduction: RowReduction::Ordered,
+            precise_reciprocal: false,
             fused_log_add: false,
             packed_store: None,
             loop_schedule: LoopSchedule::Auto,
@@ -2023,13 +2069,29 @@ impl Compiler {
         }
 
         if options.reassociated_rows() {
-            let name = "eight partial accumulators per F32 row".into();
-            let choice = if plan.as_ref().is_ok_and(Plan::can_reassociate_rows) {
+            let order = options.row_reduction();
+            let name = if order == RowReduction::Four {
+                "four partial accumulators per complete F32 row"
+            } else {
+                "eight partial accumulators per F32 row"
+            }
+            .into();
+            let choice = if plan.as_ref().is_ok_and(|plan| plan.can_reassociate_rows(order)) {
                 KernelSetting::Applied(name)
             } else {
                 KernelSetting::Ignored(name)
             };
             report = report.with_setting("reassociated_rows", choice);
+        }
+
+        if options.precise_reciprocal() {
+            let name = "round-to-nearest F32 reciprocal in sum * (1 / row)".into();
+            let choice = if plan.as_ref().is_ok_and(Plan::has_row_reciprocal) {
+                KernelSetting::Applied(name)
+            } else {
+                KernelSetting::Ignored(name)
+            };
+            report = report.with_setting("precise_reciprocal", choice);
         }
 
         if options.fused_log_add() {
@@ -2106,7 +2168,11 @@ impl KernelCompilerConfiguration for Compiler {
         }
 
         if matches!(report.settings().get("reassociated_rows"), Some(KernelSetting::Ignored(_))) {
-            options.reassociated_rows = false;
+            options.row_reduction = RowReduction::Ordered;
+        }
+
+        if matches!(report.settings().get("precise_reciprocal"), Some(KernelSetting::Ignored(_))) {
+            options.precise_reciprocal = false;
         }
 
         if matches!(report.settings().get("fused_log_add"), Some(KernelSetting::Ignored(_))) {
@@ -2151,6 +2217,7 @@ impl KernelCompilerConfiguration for Compiler {
                         | "tma"
                         | "approximate_exp"
                         | "reassociated_rows"
+                        | "precise_reciprocal"
                         | "fused_log_add"
                         | "packed_store"
                 )
@@ -3605,7 +3672,21 @@ pub(crate) mod tests {
         let options = Options::default().with_reassociated_rows(true);
         assert!(options.reassociated_rows());
         assert_eq!(options.exponential(), Exponential::Default);
+        assert_eq!(options.row_reduction(), RowReduction::Eight);
+        assert_eq!(options, Options::default().with_row_reduction(RowReduction::Eight));
         assert_eq!(options.with_reassociated_rows(false), Options::default());
+        let four = Options::default().with_row_reduction(RowReduction::Four);
+        assert!(four.reassociated_rows());
+        assert_eq!(four.row_reduction(), RowReduction::Four);
+        assert_eq!(four.with_row_reduction(RowReduction::Ordered), Options::default());
+    }
+
+    #[test]
+    fn test_options_with_precise_reciprocal() {
+        let options = Options::default().with_precise_reciprocal(true);
+        assert!(options.precise_reciprocal());
+        assert_eq!(options.row_reduction(), RowReduction::Ordered);
+        assert_eq!(options.with_precise_reciprocal(false), Options::default());
     }
 
     #[test]
@@ -3822,8 +3903,9 @@ pub(crate) mod tests {
                  Target {{ compute_capability: (9, 0), ptx_version: None, maximum_shared_memory_bytes: 49152, \
                  multiprocessor_count: None }}; \
                  Options {{ maximum_instructions: 16384, tma: false, mma: None, exponential: Default, \
-                 reassociated_rows: false, fused_log_add: false, packed_store: None, loop_schedule: Auto, \
-                 warp_layout: None, launch: None, native_grid: None, grid_order: None{peers} }}; pipeline_stages=None; \
+                 row_reduction: Ordered, precise_reciprocal: false, fused_log_add: false, packed_store: None, \
+                 loop_schedule: Auto, warp_layout: None, launch: None, native_grid: None, grid_order: None{peers} }}; \
+                 pipeline_stages=None; \
                  buffering_depth=None; producer_warps=None; persistent_workers=None; maximum_scratch_bytes=None",
             ),
         );
@@ -3856,6 +3938,14 @@ pub(crate) mod tests {
         assert_eq!(report.settings()["threads_per_block"], KernelSetting::Applied("32".into()));
         assert_eq!(report.settings()["blocks_per_cluster"], KernelSetting::Applied("1".into()));
         assert_eq!(report.settings()["blocks_per_program"], KernelSetting::Applied("1".into()));
+
+        // Neither arithmetic choice can affect this scalar copy.
+        let request = options.clone().with_row_reduction(RowReduction::Four).with_precise_reciprocal(true);
+        let hints = Compiler.report(&kernel, &target, &request, &schedule);
+        for name in ["reassociated_rows", "precise_reciprocal"] {
+            assert!(matches!(hints.settings()[name], KernelSetting::Ignored(_)));
+        }
+        assert_eq!(Compiler.code_generation_key(&target, &request, &hints).unwrap(), key);
 
         // The scalar copy uses none of the requested optimizations.
         let options = options.with_tma(true).with_exponential(Exponential::Approximate).with_reassociated_rows(true);

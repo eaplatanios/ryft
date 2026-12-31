@@ -284,6 +284,20 @@ pub(super) enum CopyRole {
     Threads(Range<u32>),
 }
 
+/// How a block maps global sectors into its shared destination.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyLayout {
+    /// Copy each sector to the same relative position in the destination.
+    Linear,
+
+    /// Each block in a pair copies its half of the source in order, starting at the beginning of its own destination.
+    Partitioned,
+
+    /// Copy eight adjacent 16-bit values at a time. Sectors of the same column group occupy consecutive rows, so each
+    /// eight-row cell is a native matrix input.
+    Cells,
+}
+
 impl Plan {
     /// Returns the threads assigned to an explicit copy, in block order. All threads take part in a wait, so its
     /// assignment has no effect.
@@ -454,7 +468,8 @@ impl<'c, 't> Lowering<'c, 't> {
             self.wait_groups(block, self.copy_depth - 1)?;
         }
 
-        self.copy_vectors(block, source, destination, width, threads, partitioned)?;
+        let layout = if partitioned { CopyLayout::Partitioned } else { CopyLayout::Linear };
+        self.copy_vectors(block, source, destination, width, threads, layout)?;
 
         if !count.is_multiple_of(width) {
             // Do not round the physical read up to another pair. The same publication barrier that follows the wait
@@ -483,11 +498,43 @@ impl<'c, 't> Lowering<'c, 't> {
 
         // Commit outside the strided loop, including on threads with no copies. PTX `commit_group` captures every
         // preceding uncommitted transfer in the issuing thread.
+        self.commit_copy_group(block, token)?;
+        Ok(if partitioned { CopyToken::Partitioned } else { CopyToken::Group(token) })
+    }
+
+    /// Issue one matrix of an immutable pair. Both matrices of a product share one copy group.
+    pub(super) fn stage_cell_input(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        source: &Reference<'c, 't>,
+        destination: &Reference<'c, 't>,
+        producers: u32,
+    ) -> Result<(), Error> {
+        if !matches!(source.buffer.storage, Storage::Global(_))
+            || !matches!(destination.buffer.storage, Storage::Shared(_))
+            || source.shape != destination.shape
+            || source.shape.len() != 2
+            || !shape(&source.buffer.r#type)?[1].is_multiple_of(8)
+            || !source.shape[1].is_multiple_of(8)
+            || source.buffer.r#type.data_type() != destination.buffer.r#type.data_type()
+        {
+            return Err(copy_error("expected complete aligned matrix cells"));
+        }
+
+        if self.copy_groups.len() == self.copy_depth {
+            self.wait_groups(block, self.copy_depth - 1)?;
+        }
+
+        self.copy_destinations.insert(destination.buffer.owner);
+        self.copy_vectors(block, source, destination, 8, self.copy_threads(producers), CopyLayout::Cells)
+    }
+
+    /// Commit all pending sectors on every thread, even threads outside the producer set.
+    pub(super) fn commit_copy_group(&mut self, block: &mut DetachedBlock<'c, 't>, token: ValueId) -> Result<(), Error> {
         self.record_uniform_synchronization(SynchronizationEvent::CommitGroup)?;
         let group = append(block, nvgpu::device_async_create_group(&[], self.location)?)?;
         self.copy_groups.push((token, group));
-
-        Ok(if partitioned { CopyToken::Partitioned } else { CopyToken::Group(token) })
+        Ok(())
     }
 
     /// Issues the aligned part of a transfer without committing it. The caller chooses which transfers to commit as a
@@ -503,11 +550,14 @@ impl<'c, 't> Lowering<'c, 't> {
         destination: &Reference<'c, 't>,
         width: usize,
         threads: Range<u32>,
-        partitioned: bool,
+        layout: CopyLayout,
     ) -> Result<(), Error> {
+        let partitioned = layout == CopyLayout::Partitioned;
+
         let Some(ArrayReferenceTransform::Slice { axes: from }) = source.static_transform.as_ref() else {
             unreachable!()
         };
+
         let Some(ArrayReferenceTransform::Slice { axes: to }) = destination.static_transform.as_ref() else {
             unreachable!()
         };
@@ -520,10 +570,18 @@ impl<'c, 't> Lowering<'c, 't> {
         let start = threads.start;
         for thread in threads.clone() {
             for index in ((thread - start) as usize..transfers).step_by(producers) {
+                let target = if layout == CopyLayout::Cells {
+                    let sectors = source.shape[1] / width;
+                    (index % sectors) * source.shape[0] + index / sectors
+                } else {
+                    index
+                };
+
                 let issue = |start| SynchronizationEvent::AsyncCopy {
                     source: (source.buffer.owner, copy_element(start + index * width, from, width)),
-                    destination: (destination.buffer.owner, copy_element(index * width, to, width)),
+                    destination: (destination.buffer.owner, copy_element(target * width, to, width)),
                 };
+
                 if partitioned {
                     self.record_synchronization(Some(0), thread, issue(0))?;
                     self.record_synchronization(Some(1), thread, issue(count))?;
@@ -586,7 +644,20 @@ impl<'c, 't> Lowering<'c, 't> {
                 };
 
                 let (source_offset, _) = lowering.address(body, source, source_index)?;
-                let (destination_offset, _) = lowering.address(body, destination, index)?;
+                let target = if layout == CopyLayout::Cells {
+                    let columns = lowering.index(body, source.shape[1])?;
+                    let rows = lowering.index(body, source.shape[0])?;
+                    let width = lowering.index(body, width)?;
+                    let row = append(body, arith::divui(index, columns, lowering.location)?)?;
+                    let column = append(body, arith::remui(index, columns, lowering.location)?)?;
+                    let start = append(body, arith::muli(column, rows, lowering.location)?)?;
+                    let offset = append(body, arith::muli(row, width, lowering.location)?)?;
+                    append(body, arith::addi(start, offset, lowering.location)?)?
+                } else {
+                    index
+                };
+
+                let (destination_offset, _) = lowering.address(body, destination, target)?;
                 body.append_operation(nvgpu::device_async_copy(
                     destination.buffer.memref(),
                     &[destination_offset],
@@ -861,7 +932,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let mut source = self.window(body, source, &starts, &dimensions)?;
                 source.static_transform = transform;
                 let threads = self.copy_threads(self.synchronization[0].participants().get());
-                self.copy_vectors(body, &source, &destination, load.width(), threads, false)?;
+                self.copy_vectors(body, &source, &destination, load.width(), threads, CopyLayout::Linear)?;
                 if let (Some(valid), Some(mut body)) = (valid, guarded) {
                     body.append_operation(scf::r#yield(&[], self.location)?)?;
                     issue.append_operation(scf::r#if(valid, &[], body.try_into()?, None, self.location)?)?;
@@ -3721,7 +3792,7 @@ mod tests {
         let mlir_context = Context::new();
         for threads in [0..32, 8..32, 8..10, 0..10] {
             let module = copy_module(&mlir_context, false, |lowering, block, source, destination| {
-                lowering.copy_vectors(block, source, destination, 1, threads.clone(), false)
+                lowering.copy_vectors(block, source, destination, 1, threads.clone(), CopyLayout::Linear)
             })
             .unwrap();
             assert_eq!(module.verify(), Ok(true));

@@ -292,7 +292,7 @@ impl SingleBlockProducts<'_> {
     /// # Errors
     ///
     /// Call once after [publishing a prefix](Self::publish_prefix) in a single loop. Admission requires
-    /// [row reassociation](crate::kernels::gpu::Options::with_reassociated_rows) and exactly one eligible sum over a
+    /// [eight accumulators](crate::kernels::gpu::RowReduction::Eight) and exactly one eligible sum over a
     /// complete staged row. Its only use must add an independent `F32` scalar to the sum.
     pub fn seed_row_sum(&mut self) -> Result<(), Error> {
         let step = self.work.entry().only_loop()?;

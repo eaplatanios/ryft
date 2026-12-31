@@ -184,7 +184,9 @@ python3 "$tools/run.py" --gpu 4 --workloads tensor_memory --profile
 The workload compares a native Mosaic tensor-memory kernel (`tmem`) with ordinary array operations (`xla`) for a
 `[128, 16] × [16, 32]` `BF16` product and the sum of two distinct products. The sum also tests three schedules of a
 kernel that reads the next input pair while accumulating. The `default` schedule leaves the choice to the compiler,
-which issues both products together. The other two request two buffers and therefore copy the next pair asynchronously.
+which issues both products together. The other two request two buffers. They start two asynchronous copy groups
+before allocating the accumulator. Each group copies one pair of operands directly into the layout the matrix
+instructions read. The allocation barrier publishes the four inputs, so both products can share a single commit.
 The `shared` schedule shares the work across warps and `specialized` assigns three producer warps. Every reloaded
 executable must match an independent integer reference exactly in `F32` and preserve both input sets. Four warmups
 precede 32 synchronized calls per variant, rotating which variant runs first.

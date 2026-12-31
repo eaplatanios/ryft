@@ -66,8 +66,8 @@ use std::sync::Arc;
 
 use ryft_core::{ArrayType, AtomId, DataType, EffectClass};
 use ryft_kernels::{
-    KernelExtension, KernelSchedule, PeerBinding, PeerBuffer, PeerProtocol, PeerSignal, PeerStep, PeerTransfer,
-    VerifiedKernel,
+    KernelCallOperation, KernelExtension, KernelSchedule, PeerBinding, PeerBuffer, PeerProtocol, PeerSignal, PeerStep,
+    PeerTransfer, VerifiedKernel,
 };
 use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::{arith, gpu, llvm, memref, scf};
@@ -385,6 +385,32 @@ impl PeerPlan {
                 reason: "no transfer can use a symmetric memory mapping".into(),
             });
         }
+
+        self.symmetric_outputs = Some(outputs.into());
+        Ok(self)
+    }
+
+    /// Requests a symmetric mapping of the counters and of every ordinary result that another rank can access, which
+    /// lets the ranks belong to several processes. XLA maps all other buffers only within one process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] when the target lacks multimem instructions or a rank accesses an input of
+    /// another one.
+    pub(crate) fn with_symmetric_buffers(
+        mut self,
+        operation: &KernelCallOperation,
+        target: &Target,
+    ) -> Result<Self, Error> {
+        target.require_ptx("peer protocol", "multimem", (8, 1))?;
+        let slots = operation.parameter_slots().collect::<Vec<_>>();
+        let parameters = (0..slots.len()).collect::<Vec<_>>();
+        let peers = self.peer_buffers(&parameters, slots.len());
+        let outputs = slots.into_iter().zip(peers).filter(|&(_, peer)| peer).map(|((_, output), _)| output);
+        let outputs = outputs.collect::<Option<Vec<_>>>().ok_or_else(|| Error::Unsupported {
+            operation: "peer protocol",
+            reason: "a device can only access the outputs of devices in other processes, not their inputs".into(),
+        })?;
 
         self.symmetric_outputs = Some(outputs.into());
         Ok(self)
@@ -1343,7 +1369,10 @@ impl<'c, 't> PeerMemory<'c, 't> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
     use std::num::NonZeroUsize;
+    use std::path::PathBuf;
+    use std::process::{Command, ExitStatus};
     use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
@@ -1356,16 +1385,17 @@ mod tests {
         shard_map,
     };
     use ryft_kernels::{
-        BoundaryPolicy, Grid, GridAxis, KernelCallContext, KernelCallOperation, KernelCompiler, KernelCompilerReport,
+        BoundaryPolicy, Grid, GridAxis, KernelCallContext, KernelCompiler, KernelCompilerReport,
         KernelContextExtension, KernelDefinition, KernelError, KernelOperation, KernelParameter, KernelParameterAccess,
         KernelReferenceTarget, KernelSetting, MappingExpression, ParameterWindow, PeerKernel, PeerReduction,
         PeerWindow,
     };
     use ryft_macros::kernel;
     use ryft_mlir::{Context, OperationRef, OperationResultRef, Region, ValueRef};
+    use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, load_plugin};
     use ryft_xla::{
-        Array as XlaArray, ArrayTracer, CompilationOptions, FromPjrt, KernelCompilerBinding, KernelStagingContext,
-        PeerKernelBinding, Session, Value as XlaValue,
+        Array as XlaArray, ArrayTracer, CompilationOptions, DistributedRuntime, FromPjrt, KernelCompilerBinding,
+        KernelStagingContext, PeerKernelBinding, Session, Value as XlaValue,
     };
 
     use crate::kernels::gpu::authoring::{tmem_matmul, trace_event};
@@ -1614,7 +1644,7 @@ mod tests {
         native.stage(inputs[0].context(), &inputs)?.project_parameters::<ArrayType>()
     }
 
-    /// Compiles once and checks every result shard against the interpreter for each set of inputs.
+    /// Compiles once and checks every result shard of this process against the interpreter for each set of inputs.
     fn check_binding<const INPUTS: usize, const N: usize>(
         session: &Session,
         protocol: &PeerProtocol<'_, N, GpuOperation>,
@@ -1623,6 +1653,7 @@ mod tests {
         cases: &[[[Array; INPUTS]; N]],
     ) {
         let mesh = protocol.mesh();
+        let process = session.client().process_index().unwrap();
         let operation = protocol.kernel().definition().operation();
         let output_count = operation.parameter_output_types().count();
         let programs = operation.grid().static_extents().unwrap().into_iter().product();
@@ -1644,7 +1675,8 @@ mod tests {
             assert_eq!(outputs.len(), output_count);
             for (index, output) in outputs.iter().enumerate() {
                 let XlaValue::Array(output) = output else { panic!("expected an array") };
-                for (device, results) in mesh.devices().iter().zip(&expected) {
+                let ranks = mesh.devices().iter().zip(&expected);
+                for (device, results) in ranks.filter(|(device, _)| device.process_index() == process) {
                     // The colored difference of `assert_eq` can need terabytes for a long array.
                     let bytes = output.device_shard(device.id()).unwrap().copy_to_host_bytes().unwrap();
                     assert!(bytes == results[index].storage_bytes(), "output {index} differs on {device:?}");
@@ -3906,6 +3938,78 @@ mod tests {
         let (kernel, options, steps) = received_source(elements);
         let protocol = kernel.verify_protocol(&mesh, steps.each_ref().map(|steps| steps.as_slice())).unwrap();
         check_native_peer(&session, &protocol, options, types(elements), &cases(elements));
+    }
+
+    #[test]
+    #[ignore = "requires two peer-connected B200 GPUs and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_bind_peers_several_processes_gpu() {
+        const TEST: &str = "kernels::gpu::lowering::peers::tests::test_bind_peers_several_processes_gpu";
+        const PROCESS: &str = "RYFT_MOSAIC_TEST_PROCESS";
+        const COORDINATOR: &str = "RYFT_MOSAIC_TEST_COORDINATOR";
+
+        // This process only starts the two processes that run the rest of the test, with one GPU each.
+        let Ok(process) = std::env::var(PROCESS) else {
+            let coordinator = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+            let processes = [0, 1].map(|process| {
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--ignored", "--nocapture"])
+                    .env(PROCESS, process.to_string())
+                    .env(COORDINATOR, &coordinator)
+                    .spawn()
+                    .unwrap()
+            });
+
+            // Wait for both processes before checking them, so that neither outlives the test.
+            let statuses = processes.map(|mut process| process.wait().unwrap());
+            assert!(statuses.iter().all(ExitStatus::success), "{statuses:?}");
+            return;
+        };
+
+        let process = process.parse::<usize>().unwrap();
+        let path = PathBuf::from(std::env::var_os("PJRT_PLUGIN_CUDA_13_LIB").unwrap());
+        let plugin = load_plugin(&path).unwrap();
+        let coordinator = std::env::var(COORDINATOR).unwrap();
+        let runtime = DistributedRuntime::initialize(&plugin, &coordinator, 2, process).unwrap();
+        let options = GpuClientOptions {
+            allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
+            visible_devices: Some(vec![process]),
+            ..Default::default()
+        };
+
+        let session = Session::builder()
+            .plugin(plugin)
+            .client_options(ClientOptions::GPU(options))
+            .distributed_runtime(runtime.clone())
+            .value_comparison(false)
+            .build()
+            .unwrap();
+        let mesh = session.mesh([MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        assert_eq!(mesh.devices().iter().map(Device::process_index).collect::<Vec<_>>(), [0, 1]);
+        let sharding =
+            Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["device"])]).unwrap();
+        let vector = |elements: usize| {
+            ArrayType::new_static(DataType::U32, [2 * elements]).with_sharding(sharding.clone()).unwrap()
+        };
+        let input = |elements: u32, start: u32| Array::vector((start..start + elements).collect()).unwrap();
+
+        // The body writes to the other device without a multicast.
+        let kernel = pair(DataType::U32, 1024);
+        let protocol = kernel.verify_protocol(&mesh, [&EXCHANGE, &EXCHANGE]).unwrap();
+        let cases = [0, 7].map(|start| [[input(1024, start)], [input(1024, start + 5000)]]);
+        check_native_peer(&session, &protocol, Options::default(), [vector(1024)], &cases);
+
+        // Several blocks or one multicast per device gather the second input before the body runs.
+        let elements = 1 << 17;
+        let (kernel, options) = transfer_kernel(elements, &[2 * elements], false);
+        let [first, second] = gather_steps(elements);
+        let protocol = kernel.verify_protocol(&mesh, [&first, &second]).unwrap();
+        let count = elements as u32;
+        let cases = [0, 7]
+            .map(|start| [0, 1].map(|rank| [input(4, start + 100 * rank), input(count, start + (rank + 1) * count)]));
+        check_native_peer(&session, &protocol, options, [vector(4), vector(elements)], &cases);
+
+        drop(session);
+        runtime.shutdown().unwrap();
     }
 
     #[test]

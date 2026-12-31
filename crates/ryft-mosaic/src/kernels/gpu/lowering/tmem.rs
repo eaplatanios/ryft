@@ -706,6 +706,9 @@ pub(super) struct Transport {
     /// the first buffer.
     packed_left: Option<usize>,
 
+    /// Both snapshots are ready for direct issue in eight-row cells.
+    cells: bool,
+
     /// Native layout of the right-hand side input if the instruction can read its shared copy directly, or [`None`]
     /// to pack it.
     tile: Option<TileLayout>,
@@ -717,7 +720,12 @@ pub(super) struct Transport {
 impl Transport {
     /// Packs both inputs into the shared buffers that `instruction` owns.
     pub(super) fn new(instruction: InstructionId) -> Self {
-        Self { instruction, packed_left: None, tile: None, transfers: None }
+        Self { instruction, packed_left: None, tile: None, transfers: None, cells: false }
+    }
+
+    pub(super) fn with_cells(mut self, cells: bool) -> Self {
+        self.cells = cells;
+        self
     }
 
     /// Reuses the packing buffer at `position`, which already holds the left-hand side input. [`None`] packs that
@@ -1046,6 +1054,15 @@ impl<'c, 't> Lowering<'c, 't> {
             Ok(())
         })?;
 
+        if let Some(issue) = self.prefetched_product {
+            // The allocation address, operand snapshots and completion slot are disjoint. Wait for each producer's
+            // copies before its proxy fence and common publication join.
+            let barrier = self.shared_pointer(block, self.storage[&issue].memref())?;
+            self.wait_groups(block, 0)?;
+            self.record_first_thread(SynchronizationEvent::ResetCompletionBarrier)?;
+            self.set_transaction_barriers(block, &[barrier])?;
+        }
+
         self.barrier(block)?;
 
         let zero = self.index(block, 0)?;
@@ -1105,7 +1122,7 @@ impl<'c, 't> Lowering<'c, 't> {
         metadata: Option<&Tmem<'c, 't>>,
         is_joint: bool,
     ) -> Result<TmemToken<'c, 't>, Error> {
-        let Transport { instruction, packed_left, mut tile, transfers } = transport;
+        let Transport { instruction, packed_left, mut tile, transfers, cells } = transport;
         let data_type = right.buffer.r#type.data_type();
         let packed = data_type == DataType::U8;
         let element_bytes = data_type.bit_width() / 8;
@@ -1120,7 +1137,12 @@ impl<'c, 't> Lowering<'c, 't> {
         // Partition the left-hand side input by row and the right-hand side input by column. The right-hand side input
         // of a packed `NVFP4` product is transposed, so its output columns are on axis zero.
         let right_axis = usize::from(!packed);
-        let left_base = if let Some([rows, columns]) = transfers {
+        let left_base = if cells {
+            tile = Some(TileLayout::cells(right.buffer.owner, contraction));
+            let fields = (1 << 46) | (8 << 32) | (128 << 16);
+            let descriptor = self.mma_descriptor(block, left.reference().buffer.memref(), fields)?;
+            ProductInput::Shared { descriptor, rows: 128 }
+        } else if let Some([rows, columns]) = transfers {
             let [first, second, ..] = self.instruction_scratch[&instruction][..] else { unreachable!() };
             let left = self.partition_matrix(block, left.reference(), 0, rows)?;
             let right = self.partition_matrix(block, right, 1, columns)?;
@@ -1188,14 +1210,31 @@ impl<'c, 't> Lowering<'c, 't> {
             _ => left.reference().buffer.r#type.data_type(),
         };
 
-        // The issue of the second product initializes the barrier of a joint pair.
-        let product = (left_base, right_base, accumulate);
-        let (barrier, products) = if is_joint {
-            self.packed_product = Some(product);
-            (self.shared_pointer(block, barrier_slot)?, Vec::new())
+        // Both products share the cell geometry and the allocation join. Fence once after that join, before the two
+        // independent descriptors are used by the issuer.
+        let initialize = if self.prefetched_product == Some(owner) {
+            assert!(cells && is_joint && self.copy_groups.is_empty());
+            self.prefetched_product = None;
+            self.tmem_fence(block, Tcgen05FenceKind::After)?;
+            false
         } else {
-            let products = self.packed_product.take().into_iter().chain([product]).collect();
-            (self.tmem_issue_barrier(block, barrier_slot)?, products)
+            // A cell pair published both products during allocation. Ordinary joint products initialize and publish
+            // the barrier when the second pack finishes.
+            !cells && !is_joint
+        };
+
+        let barrier = if initialize {
+            self.tmem_issue_barrier(block, barrier_slot)?
+        } else {
+            self.shared_pointer(block, barrier_slot)?
+        };
+
+        let product = (left_base, right_base, accumulate);
+        let products = if is_joint {
+            self.packed_product = Some(product);
+            Vec::new()
+        } else {
+            self.packed_product.take().into_iter().chain([product]).collect()
         };
 
         // A cluster with 64 rows per block computes all columns with one instruction, which gives a half to each warp
