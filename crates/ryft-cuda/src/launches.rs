@@ -344,7 +344,8 @@ impl CudaTensorMapSwizzle {
     ///
     /// A kernel can compute the position of a chunk from its row. Here `row` is the offset divided by the span, so it
     /// counts from the aligned address and not from the start of a tile. The two differ for a tile that follows another
-    /// one whose number of rows is not a multiple of eight.
+    /// one whose number of rows is not a multiple of eight. With the `ptx` feature, `chunk_position` computes the
+    /// position from device values.
     ///
     /// | Swizzle            | Position of Chunk `chunk` in Row `row` |
     /// | ------------------ | -------------------------------------- |

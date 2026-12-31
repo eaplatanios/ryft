@@ -19,12 +19,13 @@ use crate::kernels::ptx::programs::{
 };
 use crate::kernels::ptx::roles::{Assignments, WARP_THREADS};
 use crate::kernels::ptx::signatures::{KernelParameter, KernelSignature, ParameterType};
+use crate::kernels::ptx::targets::Target;
 use crate::kernels::ptx::transactions::SharedObjects;
 use crate::kernels::ptx::types::{Element, Local, RegisterClass, Shared};
 use crate::kernels::ptx::values::{AnyValue, Carried, Pointer, Predicate, Value};
 
-/// Largest dynamic shared memory of a block on the supported targets, in bytes.
-const MAXIMUM_SHARED_BYTES: u32 = 232_448;
+/// Largest dynamic shared memory of a block on any target, in bytes. The verifier checks the limit of the actual one.
+const MAXIMUM_SHARED_BYTES: u32 = Target::Sm100a.maximum_shared_bytes();
 
 /// Largest alignment of an allocation in shared memory in bytes. A B200 places the dynamic shared memory of a block at
 /// address 1,024, whatever alignment the module declares.
@@ -199,6 +200,10 @@ impl<'k> KernelBuilder<'k> {
 
     /// Returns a barrier for all warps of the block that have not retired. Calls with the same live roles return the
     /// same barrier, which is never one of [`Self::named_barrier`].
+    ///
+    /// In the program of a role, the barrier still waits for all other roles, so each of them has to arrive equally
+    /// often. The verifier rejects a role that never arrives, but it does not compare how often the others do. Use
+    /// [`Self::named_barrier`] with a single role to join only the warps of that role.
     #[track_caller]
     pub fn block_barrier(self) -> NamedBarrier<'k> {
         let positions = {

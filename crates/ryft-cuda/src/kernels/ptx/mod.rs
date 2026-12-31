@@ -9,10 +9,10 @@
 //! an existing file to the launcher, and `PtxKernel` of the `cutile` feature binds one to a portable definition.
 //!
 //! ```text
-//!   KernelSignature ──┐
-//!   (parameters)      │   host closure                    checks of the
+//!   KernelSignature ──┐                                    Target
+//!   (parameters)      │   host closure                       ▼
 //!                     ├──▶ Program::trace ──▶ Program ──▶ Program::verify ──▶ VerifiedProgram
-//!   WarpLayout ───────┘   KernelBuilder                   complete program      │         │
+//!   WarpLayout ───────┘   KernelBuilder                   checks the program    │         │
 //!   (roles, registers)    records values,             deterministic text,       │         │ Assembler (`ptxas`)
 //!                         roles, branches,            Rust line of each PTX line│         │
 //!                         loops and joins                                       ▼         ▼
@@ -46,6 +46,30 @@
 //! programs without code for a role, values that do not reach their uses, accesses with an unknown alignment and
 //! constant offsets outside an allocation. It does not compare how often or in which order different roles join,
 //! so in the example above the author ensures that both roles process the same number of chunks.
+//!
+//! # Targets and matrix products
+//!
+//! [`Target::for_device`] returns the target of a GPU, and [`Program::verify`] checks a program for one target. Tensor
+//! cores multiply matrices in two ways:
+//!
+//! |           | [`MatrixProduct`]                           | [`RegisterMatrix`]                      |
+//! | --------- | ------------------------------------------- | --------------------------------------- |
+//! | Inputs    | Shared memory or tensor memory              | Registers of a warp                     |
+//! | Result    | Tensor memory                               | Registers of the same warp              |
+//! | Execution | On its own, while the threads do other work | As an ordinary instruction of the warp  |
+//! | End       | A [`TransactionBarrier`] reports it         | The next instruction can use the result |
+//! | Targets   | [`Target::Sm100a`]                          | All                                     |
+//!
+//! Use [`MatrixProduct`] where the target has it, because it keeps the threads and their registers free. A kernel for
+//! several targets takes the target as an ordinary Rust value and chooses with `match`. It is traced once for each
+//! target. The documentation of both types contains an example.
+//!
+//! A [`RegisterMatrix`] takes many registers. [`WarpLayout::with_initial_registers`] provides them on every target.
+//!
+//! [`Target::Sm121`] has no [`TensorMemory`] and therefore no [`MatrixProduct`]. It also has no
+//! [`WarpLayout::with_warpgroup_registers`], no [`TensorTiles::load_multicast`], no tiles that report to the barrier of
+//! another block, no [`KernelBuilder::request_cluster`] in clusters of several blocks and no [`Value::reduce`] for `f32`
+//! values. The verifier names the feature that is missing.
 //!
 //! # Example
 //!
@@ -145,7 +169,7 @@
 //!     panic!("the program must be rejected");
 //! };
 //! assert_eq!(role.as_deref(), Some("Sum"));
-//! assert_eq!(message, "role `Sum` participates in barrier 0 but never arrives");
+//! assert_eq!(message, "role `Sum` participates in barrier 0 but never arrives in its program");
 //! println!("{location}"); // Line of the call to `named_barrier`.
 //! # Ok(())
 //! # }
@@ -165,8 +189,8 @@
 //!
 //! If a kernel is slower than expected, change one of the following at a time and measure the complete kernel.
 //!
-//!   1. Spills. Give the threads more registers with [`WarpLayout::with_warpgroup_registers`], or keep fewer values
-//!      alive at once.
+//!   1. Spills. Give the threads more registers with [`WarpLayout::with_initial_registers`] or
+//!      [`WarpLayout::with_warpgroup_registers`], or keep fewer values alive at once.
 //!   2. Slots. A role that waits for data has too few copies in flight, so add slots to its [`TransactionBarriers`] or
 //!      make each slot smaller.
 //!   3. Roles. Move warps to the role for which the others wait, or let a copy replace loads and stores of threads.
@@ -194,19 +218,23 @@
 //!
 //! | Area                   | Supported                                                                                            |
 //! | ---------------------- | ---------------------------------------------------------------------------------------------------- |
-//! | Target                 | [`Target::Sm100a`] with PTX 8.6, or 8.8 for vectors of 32 bytes and [`Value::maximum_of_three`]      |
-//! | Warps                  | 1 to 32 in each block, and 24 to 256 registers for each thread in multiples of 8                     |
+//! | Targets                | [`Target::Sm100a`] and [`Target::Sm121`]                                                             |
+//! | PTX versions           | 8.6, or 8.8 for [`Target::Sm121`], vectors of 32 bytes and [`Value::maximum_of_three`]               |
+//! | Warps                  | 1 to 32 in each block, and 24 to 248 registers for each thread at launch in multiples of 8           |
+//! | Warpgroups             | 24 to 256 registers for each thread after a request, in multiples of 8                               |
 //! | Clusters               | 1 to 8 blocks along the x axis                                                                       |
-//! | Shared memory          | 232,448 bytes for each block, with alignments up to 1,024 bytes                                      |
+//! | Shared memory          | 232,448 bytes for each block, or 101,376 on [`Target::Sm121`], with alignments up to 1,024 bytes     |
 //! | Private memory         | 512 KiB for each thread                                                                              |
 //! | Vectors                | 1, 2 or 4 elements of up to 16 bytes in total, and in global memory also 8 x 32 bits and 4 x 64 bits |
 //! | Barriers               | 16 named barriers, and up to 1,048,575 arrivals and bytes for each [`TransactionBarrier`]            |
 //! | Tiles                  | 1 to 5 dimensions and a multiple of 16 bytes, at a multiple of 128 bytes in shared memory            |
 //! | Additions by copies    | `u32`, `u64`, `i32`, [`F16`], [`BF16`], `f32` and `f64`                                              |
+//! | Atomic additions       | `f32` values in global memory with [`Pointer::atomic_add`]                                           |
 //! | Copies between blocks  | [`TensorTiles::load`] needs a cluster of two blocks to report to the other one                       |
 //! | Commits                | [`TensorMemory::commit_to_blocks`] needs a cluster of at least two blocks                            |
 //! | Tensor memory          | 512 columns of 32 bits and 128 rows, of which an access moves a power of two up to 128 columns       |
 //! | Matrix products        | [`F16`] or [`BF16`] inputs, `f32` results and the extents that [`MatrixProduct::new`] lists          |
+//! | Products on registers  | The same types, and extents of a [`RegisterMatrix`] that are multiples of 16                         |
 //! | Products of two blocks | [`TensorCoreGroup::BlockPair`] needs clusters with an even number of blocks                          |
 //!
 //! The verifier cannot see everything. The author ensures the following, and the linked types and functions state the
@@ -228,14 +256,15 @@
 //!     describes. The verifier does not know which memory a barrier announces, because roles can pass it on through
 //!     others. Launches with delays in front of the last use and exact expected results can find an early release.
 //!   - Memory stays unchanged while a [copy](TensorTiles) or a [product](MatrixProduct::issue) can still read it, and
-//!     [`KernelBuilder::proxy_fence`] and [`KernelBuilder::tensor_fence`] precede the synchronization between the
-//!     roles that hand it over. [`TensorMemory`] lists the duties for its columns.
+//!     [`KernelBuilder::proxy_fence`] precedes the synchronization between the roles that hand it over. The verifier
+//!     reports many missing calls of [`KernelBuilder::tensor_fence`]. [`TensorMemory`] lists the cases that it accepts
+//!     and the other duties for its columns.
 //!   - A cluster makes no further [request](KernelBuilder::request_cluster) once a claim has not succeeded.
 //!   - A block does not end before it has received all copies and arrivals from the other blocks of its cluster.
 //!     A thread whose copies store results ends with [`KernelBuilder::wait_for_bulk_writes`], because
 //!     [`KernelBuilder::wait_for_bulk_reads`] returns before the results are complete.
-//!   - The host passes what the kernel assumes. The extents and the element type of [`TensorTiles`] and the swizzle of
-//!     a [`SharedMatrixLayout`] match the tensor map, and the blocks of a cluster fit on the GPU together.
+//!   - The host passes what the kernel assumes. The extents and the element type of [`TensorTiles`] and the swizzle
+//!     of a [`SharedMatrixLayout`] match the tensor map, and the blocks of a cluster fit on the GPU together.
 //!
 //! [`ptx_device.rs`]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_device.rs
 
@@ -245,9 +274,12 @@ mod emission;
 mod errors;
 mod instructions;
 mod matrix_products;
+mod pipelines;
 mod programs;
+mod register_matrices;
 mod roles;
 mod signatures;
+mod targets;
 mod tensor_lifetimes;
 mod tensor_memory;
 mod transactions;
@@ -271,18 +303,21 @@ pub use instructions::transaction_barriers::{Cursor, TransactionBarrier, Transac
 pub use instructions::warps::{ShuffleMode, WarpReduction};
 pub use instructions::{MemoryOrder, MemoryScope};
 pub use matrix_products::{LeftMatrix, MatrixOrder, MatrixProduct, SharedMatrix, SharedMatrixLayout};
+pub use pipelines::Pipeline;
 pub use programs::Program;
+pub use register_matrices::{ProductSide, RegisterMatrix, RegisterPosition, RegisterRows};
 pub use roles::WarpLayout;
 pub use signatures::{
     KernelParameter, KernelSignature, PointerParameter, ScalarParameter, TensorMap, TensorMapParameter,
 };
+pub use targets::Target;
 pub use tensor_memory::{TensorColumns, TensorMemory};
 pub use types::{
     AddressSpace, BF16, ClusterShared, Element, ElementType, F16, Float, Global, HalfPrecision, Integer, Local,
     Numeric, Ordered, Pair, Pairable, Rounding, Shared, Space, Subnormals, WritableSpace,
 };
-pub use values::{AnyValue, Carried, IntoOffset, IntoValue, Pointer, Predicate, Value};
-pub use verification::{ResourceReport, Target, VerifiedProgram};
+pub use values::{AnyValue, Carried, Coordinate, IntoOffset, IntoValue, Pointer, Predicate, Value};
+pub use verification::{ResourceReport, VerifiedProgram};
 
 #[cfg(feature = "kernels")]
 pub use portable::{Elementwise, ElementwiseArithmetic, ElementwiseSource, ElementwiseWidth};
@@ -316,16 +351,20 @@ pub const PTX_LANGUAGE_SHA256: &str = sources_sha256!(
     include_str!("instructions/comparisons.rs"),
     include_str!("instructions/conversions.rs"),
     include_str!("instructions/memory.rs"),
+    include_str!("instructions/register_products.rs"),
     include_str!("instructions/registers.rs"),
     include_str!("instructions/synchronization.rs"),
     include_str!("instructions/tensor_cores.rs"),
     include_str!("instructions/transaction_barriers.rs"),
     include_str!("instructions/warps.rs"),
     include_str!("matrix_products.rs"),
+    include_str!("pipelines.rs"),
     include_str!("portable.rs"),
     include_str!("programs.rs"),
+    include_str!("register_matrices.rs"),
     include_str!("roles.rs"),
     include_str!("signatures.rs"),
+    include_str!("targets.rs"),
     include_str!("tensor_lifetimes.rs"),
     include_str!("tensor_memory.rs"),
     include_str!("transactions.rs"),
@@ -343,7 +382,9 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::launchers::tests::TestContext;
-    use crate::{CudaDevicePointer, CudaKernelArgument, CudaKernelLaunch, CudaKernelLauncher, CudaVersion};
+    use crate::{
+        CudaComputeCapability, CudaDevicePointer, CudaKernelArgument, CudaKernelLaunch, CudaKernelLauncher, CudaVersion,
+    };
 
     use super::instructions::Operation;
     use super::instructions::memory::MemoryOperation;
@@ -440,9 +481,25 @@ mod tests {
         (instruction, message)
     }
 
+    /// Small integer that depends on both indices.
+    pub(super) fn element(row: u32, column: u32, seed: u32) -> i32 {
+        let hash = (row * 31 + column * 17 + row * column * 7 + seed).wrapping_mul(2_654_435_761);
+        (hash >> 16) as i32 % 7 - 3
+    }
+
+    /// Converts a small integer to the encoding of a half precision type.
+    pub(super) fn encode<T: HalfPrecision>(value: i32) -> u16 {
+        let bits = (value as f32).to_bits();
+        match T::TYPE {
+            ElementType::BF16 => (bits >> 16) as u16,
+            _ if value == 0 => 0,
+            _ => ((bits >> 16 & 0x8000) | (((bits & 0x7fff_ffff) - (112 << 23)) >> 13)) as u16,
+        }
+    }
+
     /// CUDA device with memory that lives until the end of a test.
     ///
-    /// Device tests need a B200 and a `ptxas` that [`Assembler::from_env`] finds.
+    /// Device tests need a `ptxas` that [`Assembler::from_env`] finds and a B200, unless they name another device.
     pub(super) struct Device {
         /// Launcher, which shuts down before the context is destroyed.
         launcher: CudaKernelLauncher,
@@ -456,6 +513,13 @@ mod tests {
         pub(super) fn new() -> Self {
             let context = TestContext::new().expect("a CUDA device is required");
             Self { launcher: CudaKernelLauncher::new(CudaVersion::CUDA_12_0).unwrap(), context }
+        }
+
+        /// Returns the target for the device.
+        pub(super) fn target(&self) -> Target {
+            let capability = self.context.capability();
+            let capability = CudaComputeCapability::new(capability / 10, capability % 10).unwrap();
+            Target::for_device(capability).expect("the device has a target")
         }
 
         /// Returns the launcher, which encodes tensor maps.
@@ -481,7 +545,7 @@ mod tests {
             grid: [u32; 3],
             arguments: Vec<CudaKernelArgument<'_>>,
         ) -> AssembledKernel {
-            let program = program.verify(Target::Sm100a).unwrap();
+            let program = program.verify(self.target()).unwrap();
             let kernel = Assembler::from_env().assemble(&program, grid).unwrap_or_else(|error| panic!("{error}"));
 
             // SAFETY: The caller supplies memory for every access, and it stays allocated until the fixture is dropped.

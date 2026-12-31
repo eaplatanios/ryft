@@ -29,7 +29,7 @@ pub struct PtxVersion {
 }
 
 impl PtxVersion {
-    /// First version that supports the `sm_100a` target.
+    /// Oldest version that any [`Target`](crate::kernels::ptx::Target) supports.
     pub const MINIMUM: Self = Self::new(8, 6);
 
     /// Creates a version from its two components.

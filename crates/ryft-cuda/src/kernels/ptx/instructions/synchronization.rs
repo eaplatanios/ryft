@@ -21,7 +21,13 @@ pub(crate) enum SynchronizationOperation {
     JoinBarrier(BarrierTarget),
 
     /// Arrival at a barrier without waiting for it to open.
-    ArriveAtBarrier(BarrierTarget),
+    ArriveAtBarrier {
+        /// Barrier that receives the arrival.
+        target: BarrierTarget,
+
+        /// Whether the author accepts that nothing orders earlier accesses to tensor memory before the arrival.
+        unfenced: bool,
+    },
 
     /// Ordering of the memory accesses before and after the fence.
     Fence(MemoryOrder, MemoryScope),
@@ -43,7 +49,7 @@ pub(crate) struct BarrierTarget {
 impl InstructionFamily for SynchronizationOperation {
     fn inputs(&self) -> Vec<InputKind> {
         match self {
-            Self::JoinBarrier(target) | Self::ArriveAtBarrier(target) if target.count > 1 => {
+            Self::JoinBarrier(target) | Self::ArriveAtBarrier { target, .. } if target.count > 1 => {
                 vec![InputKind::Uniform(RegisterClass::Bits32)]
             }
             _ => vec![],
@@ -56,7 +62,7 @@ impl InstructionFamily for SynchronizationOperation {
 
     fn effects(&self) -> Vec<Effect> {
         match self {
-            Self::JoinBarrier(target) | Self::ArriveAtBarrier(target) => {
+            Self::JoinBarrier(target) | Self::ArriveAtBarrier { target, .. } => {
                 let barriers = target.index..target.index + target.count;
                 barriers.map(Effect::JoinBarrier).chain([Effect::Fence]).collect()
             }
@@ -71,7 +77,7 @@ impl InstructionFamily for SynchronizationOperation {
     fn mnemonic(&self) -> String {
         match self {
             Self::JoinBarrier(_) => "bar.sync".to_string(),
-            Self::ArriveAtBarrier(_) => "bar.arrive".to_string(),
+            Self::ArriveAtBarrier { .. } => "bar.arrive".to_string(),
             Self::Fence(order, scope) => format!("fence.{}.{}", order.name(), scope.name()),
         }
     }
@@ -79,7 +85,7 @@ impl InstructionFamily for SynchronizationOperation {
     fn print(&self, inputs: &[String], _outputs: &[String]) -> String {
         let mnemonic = self.mnemonic();
         match self {
-            Self::JoinBarrier(target) | Self::ArriveAtBarrier(target) => match inputs {
+            Self::JoinBarrier(target) | Self::ArriveAtBarrier { target, .. } => match inputs {
                 [index] => format!("{} {}, {}", mnemonic, index, target.threads),
                 _ => format!("{} {}, {}", mnemonic, target.index, target.threads),
             },
@@ -154,7 +160,22 @@ impl<'k> NamedBarrier<'k> {
     /// must not arrive a second time before the barrier has opened.
     #[track_caller]
     pub fn arrive(self) {
-        self.record(SynchronizationOperation::ArriveAtBarrier(self.target));
+        self.record(SynchronizationOperation::ArriveAtBarrier { target: self.target, unfenced: false });
+    }
+
+    /// Arrives like [`Self::arrive`], but without the fence that PTX asks for between finished loads and stores of
+    /// tensor memory and an arrival. A role behind the barrier then has no guarantee that it sees them finished.
+    ///
+    /// Start with [`Self::arrive`] and [`KernelBuilder::tensor_fence`]. Use this function only if a measurement shows
+    /// that the fence costs too much, or if no access depends on the arrival. Write the reason and the evidence next
+    /// to the call, because tests cannot show that the order holds.
+    ///
+    /// The verifier still asks for the wait for loads and stores whose columns a role behind the barrier uses. It does
+    /// not ask for the [`KernelBuilder::warp_barrier`] in front of the arrival of an elected thread, although that
+    /// thread needs it to know that the others have finished. Later arrivals need their fence as usual.
+    #[track_caller]
+    pub fn arrive_unfenced(self) {
+        self.record(SynchronizationOperation::ArriveAtBarrier { target: self.target, unfenced: true });
     }
 
     /// Records an operation on this barrier.
@@ -264,6 +285,10 @@ mod tests {
                 bar.arrive 0, 128;
             "},
         );
+
+        // Only the verifier distinguishes the two arrivals.
+        let arrive = instructions(|k, _, _| k.named_barrier([()]).arrive());
+        assert_eq!(instructions(|k, _, _| k.named_barrier([()]).arrive_unfenced()), arrive);
     }
 
     #[test]
@@ -361,7 +386,7 @@ mod tests {
             (
                 "paired_barriers".to_string(),
                 Some("\"Consumer\"".to_string()),
-                "role `\"Consumer\"` participates in barrier 5 but never arrives".to_string(),
+                "role `\"Consumer\"` participates in barrier 5 but never arrives in its program".to_string(),
             ),
         );
         assert_eq!(

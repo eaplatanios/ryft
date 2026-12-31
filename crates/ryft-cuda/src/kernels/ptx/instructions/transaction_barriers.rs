@@ -26,7 +26,16 @@ pub(crate) enum TransactionBarrierOperation {
     InitializationFence,
 
     /// Arrival of the executing thread, which can add bytes that the generation has to wait for.
-    Arrive(BarrierReference, Option<u32>),
+    Arrive {
+        /// Barrier that receives the arrival.
+        barrier: BarrierReference,
+
+        /// Number of bytes, or [`None`] if the arrival adds none.
+        bytes: Option<u32>,
+
+        /// Whether the author accepts that nothing orders earlier accesses to tensor memory before the arrival.
+        unfenced: bool,
+    },
 
     /// Test whether the generation whose parity the last input names has completed.
     TryWait(BarrierReference),
@@ -41,7 +50,7 @@ impl InstructionFamily for TransactionBarrierOperation {
         let value = InputKind::Value(RegisterClass::Bits32);
         match self {
             Self::Initialize(_) => vec![InputKind::Memory(AddressSpace::Shared)],
-            Self::Arrive(barrier, _) => barrier.inputs(),
+            Self::Arrive { barrier, .. } => barrier.inputs(),
             Self::TryWait(barrier) => barrier.inputs().into_iter().chain([value]).collect(),
             Self::InitializationFence => vec![],
             Self::Advance(1) => vec![value],
@@ -51,7 +60,7 @@ impl InstructionFamily for TransactionBarrierOperation {
 
     fn outputs(&self) -> Vec<RegisterClass> {
         match self {
-            Self::Initialize(_) | Self::InitializationFence | Self::Arrive(_, _) => vec![],
+            Self::Initialize(_) | Self::InitializationFence | Self::Arrive { .. } => vec![],
             Self::TryWait(_) => vec![RegisterClass::Predicate],
             Self::Advance(1) => vec![RegisterClass::Bits32],
             Self::Advance(_) => vec![RegisterClass::Bits32, RegisterClass::Bits32, RegisterClass::Predicate],
@@ -60,7 +69,7 @@ impl InstructionFamily for TransactionBarrierOperation {
 
     fn validate(&self) -> Result<(), String> {
         match self {
-            Self::Arrive(_, Some(bytes)) if !(1..=MAXIMUM_TRANSACTION_COUNT).contains(bytes) => {
+            Self::Arrive { bytes: Some(bytes), .. } if !(1..=MAXIMUM_TRANSACTION_COUNT).contains(bytes) => {
                 Err(format!("an arrival can expect between 1 and {MAXIMUM_TRANSACTION_COUNT} bytes, got {bytes}"))
             }
             _ => Ok(()),
@@ -73,7 +82,7 @@ impl InstructionFamily for TransactionBarrierOperation {
                 // The builder checks when a program initializes its barriers.
                 return vec![Effect::Fence];
             }
-            Self::Arrive(barrier, bytes) => {
+            Self::Arrive { barrier, bytes, .. } => {
                 TransactionEffect::Arrive { barrier: *barrier, bytes: bytes.unwrap_or_default() }
             }
             Self::TryWait(barrier) => TransactionEffect::TryWait(*barrier),
@@ -102,7 +111,7 @@ impl InstructionFamily for TransactionBarrierOperation {
         match self {
             Self::Initialize(_) => "mbarrier.init.shared.b64".to_string(),
             Self::InitializationFence => "fence.mbarrier_init.release.cluster".to_string(),
-            Self::Arrive(barrier, bytes) => {
+            Self::Arrive { barrier, bytes, .. } => {
                 let expectation = if bytes.is_some() { ".expect_tx" } else { "" };
                 format!("mbarrier.arrive{}.{}.b64", expectation, barrier.space().name())
             }
@@ -116,7 +125,7 @@ impl InstructionFamily for TransactionBarrierOperation {
         match self {
             Self::Initialize(count) => format!("{} {}, {}", mnemonic, inputs[0], count),
             Self::InitializationFence => mnemonic,
-            Self::Arrive(_, bytes) => format!("{} _, {}, {}", mnemonic, inputs[0], bytes.unwrap_or(1)),
+            Self::Arrive { bytes, .. } => format!("{} _, {}, {}", mnemonic, inputs[0], bytes.unwrap_or(1)),
             Self::TryWait(_) => {
                 format!(
                     "{} {}, {}, {}, {}",
@@ -346,16 +355,32 @@ impl<'k> TransactionBarrier<'k> {
     /// because the cache of their block can still hold old values.
     #[track_caller]
     pub fn arrive(self) {
-        let (reference, inputs) = self.reference(0);
-        self.record(TransactionBarrierOperation::Arrive(reference, None), inputs);
+        let (barrier, inputs) = self.reference(0);
+        self.record(TransactionBarrierOperation::Arrive { barrier, bytes: None, unfenced: false }, inputs);
+    }
+
+    /// Arrives like [`Self::arrive`], but without the fence that PTX asks for between finished loads and stores of
+    /// tensor memory and an arrival. A role behind the barrier then has no guarantee that it sees them finished.
+    ///
+    /// Start with [`Self::arrive`] and [`KernelBuilder::tensor_fence`]. Use this function only if a measurement shows
+    /// that the fence costs too much, or if no access depends on the arrival. Write the reason and the evidence next
+    /// to the call, because tests cannot show that the order holds.
+    ///
+    /// The verifier still asks for the wait for loads and stores whose columns a role behind the barrier uses. It does
+    /// not ask for the [`KernelBuilder::warp_barrier`] in front of the arrival of an elected thread, although that
+    /// thread needs it to know that the others have finished. Later arrivals need their fence as usual.
+    #[track_caller]
+    pub fn arrive_unfenced(self) {
+        let (barrier, inputs) = self.reference(0);
+        self.record(TransactionBarrierOperation::Arrive { barrier, bytes: None, unfenced: true }, inputs);
     }
 
     /// Arrives and makes the generation wait for `bytes` bytes of asynchronous copies. The copies can start before or
     /// after this call.
     #[track_caller]
     pub fn arrive_expecting(self, bytes: u32) {
-        let (reference, inputs) = self.reference(0);
-        self.record(TransactionBarrierOperation::Arrive(reference, Some(bytes)), inputs);
+        let (barrier, inputs) = self.reference(0);
+        self.record(TransactionBarrierOperation::Arrive { barrier, bytes: Some(bytes), unfenced: false }, inputs);
     }
 
     /// Waits until the generation of `cursor` has completed and returns the cursor of the next generation. Either the
@@ -798,12 +823,13 @@ mod tests {
     #[test]
     fn test_transaction_barrier_operation_validate() {
         let barrier = BarrierReference::new(0, 0, BarrierBlocks::Own);
+        let arrive = |bytes| TransactionBarrierOperation::Arrive { barrier, bytes: Some(bytes), unfenced: false };
         for count in [1, MAXIMUM_TRANSACTION_COUNT] {
-            assert_eq!(TransactionBarrierOperation::Arrive(barrier, Some(count)).validate(), Ok(()));
+            assert_eq!(arrive(count).validate(), Ok(()));
         }
 
         assert_eq!(
-            TransactionBarrierOperation::Arrive(barrier, Some(1 << 20)).validate(),
+            arrive(1 << 20).validate(),
             Err("an arrival can expect between 1 and 1048575 bytes, got 1048576".to_string()),
         );
     }
@@ -841,6 +867,20 @@ mod tests {
         });
         let message = "a transaction barrier cannot be its own release";
         assert_eq!(error, ("transaction_barrier".to_string(), message.to_string()));
+    }
+
+    #[test]
+    fn test_transaction_barrier_arrive_unfenced() {
+        // Only the verifier distinguishes the two arrivals.
+        let arrive = |arrive: fn(TransactionBarrier<'_>)| {
+            instructions(|k, _, _| {
+                let barrier = k.transaction_barrier(128);
+                k.initialize_transaction_barriers();
+                arrive(barrier);
+                let _ = barrier.wait(Cursor::new(k));
+            })
+        };
+        assert_eq!(arrive(|barrier| barrier.arrive_unfenced()), arrive(|barrier| barrier.arrive()));
     }
 
     #[test]

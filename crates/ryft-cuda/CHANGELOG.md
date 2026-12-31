@@ -12,8 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Added the `ptx` feature and `kernels::ptx` for writing CUDA kernels in Rust, at the level of PTX instructions.
   The author schedules warps, instructions and synchronization directly. The module checks complete programs, prints
-  deterministic PTX for `sm_100a` and assembles it. `AssembledKernel::artifact` returns the `CudaKernelArtifact`. See
-  the `kernels_ptx_matrix_product` example of `ryft`.
+  deterministic PTX for `sm_100a` and `sm_121` and assembles it. `AssembledKernel::artifact` returns the
+  `CudaKernelArtifact`. See the `kernels_ptx_matrix_product` example of `ryft`.
 - Added the `kernels` feature, which `collectives` includes. Together with `ptx`, it adds `kernels::ptx::Elementwise`
   for PTX kernels that take their formulas from a verified portable definition, and `kernels::ptx::PTX_LANGUAGE_SHA256`,
   a digest of the module for the configuration keys of their compilers.

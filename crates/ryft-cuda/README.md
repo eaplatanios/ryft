@@ -915,9 +915,10 @@ block. An ordinary Rust closure records values, branches, loops and barriers. Ry
 prints PTX in the recorded order. The two modules share the artifacts and the launcher but not the kernel definitions.
 Prefer cuTile unless you have measured that its schedule limits your kernel.
 
-Run `cargo add ryft --features ptx`. This feature enables `cuda` but not `xla`. The only target is `sm_100a`, which
-includes the B200. Printing the PTX of a kernel needs no GPU and no toolkit. The following kernel squares 32 samples in
-the threads of one warp.
+Run `cargo add ryft --features ptx`. This feature enables `cuda` but not `xla`. The targets are `sm_100a`, which
+includes the B200, and `sm_121`, which is the GPU of a DGX Spark. Both multiply matrices in registers, but only the
+first one has tensor memory. Printing the PTX of a kernel needs no GPU and no toolkit. The following kernel squares 32
+samples in the threads of one warp.
 
 ```rust
 use ryft::cuda::kernels::ptx::{Error, KernelSignature, Program, SpecialRegister, Target, WarpLayout};

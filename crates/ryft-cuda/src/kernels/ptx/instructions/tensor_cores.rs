@@ -392,8 +392,19 @@ impl KernelBuilder<'_> {
     /// behind the wait for its barrier is necessary even in the thread that has issued the product, because loads,
     /// stores and products are asynchronous.
     ///
-    /// The verifier does not report missing fences. A kernel without them can return correct results in every test,
-    /// but the PTX specification does not say that this order is guaranteed.
+    /// Call the function with all threads of the warp, because they load and store together. If one elected thread
+    /// arrives for its warp, a [`KernelBuilder::warp_barrier`] follows the first fence before the arrival. If one waits
+    /// for its warp, the second fence follows the `warp_barrier` behind the wait. Only the fence for a product can also
+    /// stand in front of it in the branch of the thread that issues it.
+    ///
+    /// The verifier reports a missing fence if another role that uses tensor memory takes part in the synchronization,
+    /// or if warps of the same role that share rows do so and use the same columns. A product needs the fence behind
+    /// every wait, because it also reads shared memory asynchronously.
+    /// [`TensorMemory`](crate::kernels::ptx::TensorMemory) lists the mistakes that the verifier accepts.
+    ///
+    /// A kernel without the fences can return correct results in every test, but the PTX specification does not say
+    /// that this order is guaranteed. [`TransactionBarrier::arrive_unfenced`] and the function of the same name for
+    /// named barriers omit the first fence on purpose.
     #[track_caller]
     pub fn tensor_fence(self, fence: TensorFence) {
         self.record(Operation::TensorCore(TensorCoreOperation::Fence(fence)), vec![]);

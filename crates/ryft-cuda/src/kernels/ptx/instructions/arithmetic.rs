@@ -723,8 +723,7 @@ mod tests {
     #[ignore = "requires a B200 and ptxas"]
     fn test_value_sign_gpu() {
         let device = Device::new();
-        let inputs =
-            [0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::from_bits(1), -f32::MIN_POSITIVE / 2.0, 1.5, -3.0];
+        let inputs = [0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY, -f32::MIN_POSITIVE / 2.0, 1.5, -3.0, f32::NAN];
         let mut signature = KernelSignature::new("sign");
         let input = signature.pointer::<Pair<f32>>("input", 8);
         let output = signature.pointer::<Pair<f32>>("output", 8);
@@ -746,8 +745,7 @@ mod tests {
         let results = device.download::<u32>(destination, 32);
         for (index, input) in inputs.into_iter().enumerate() {
             let results = [0, 1, 2, 3].map(|position| f32::from_bits(results[index + 8 * position]));
-            assert_eq!(results.map(f32::to_bits)[..2], [-input, input.abs()].map(f32::to_bits), "{input}");
-            for (result, expected) in results[2..].iter().zip([input - input, input.abs() - input]) {
+            for (result, expected) in results.iter().zip([-input, input.abs(), input - input, input.abs() - input]) {
                 assert!(result.to_bits() == expected.to_bits() || result.is_nan() && expected.is_nan(), "{input}");
             }
         }
