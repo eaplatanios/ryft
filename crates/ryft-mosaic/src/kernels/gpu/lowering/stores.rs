@@ -35,19 +35,24 @@
 use std::collections::HashSet;
 
 use ryft_core::{
-    Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayType, DataType, Instruction, InstructionId, RegionRef,
-    Typed, ValueId,
+    Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayType, DataType, Instruction, InstructionId,
+    ReferenceAccessMode, RegionRef, Typed, ValueId,
 };
 use ryft_kernels::{GridExecution, KernelExtension, KernelOperation, KernelParameterAccess, VerifiedKernel};
-use ryft_mlir::DetachedBlock;
 use ryft_mlir::dialects::arith::{self, IntegerComparisonPredicate};
+use ryft_mlir::dialects::vector::ShuffleArguments;
+use ryft_mlir::dialects::{nvvm, vector};
+use ryft_mlir::{Block, DetachedBlock, Value};
 
 use crate::kernels::gpu::lowering::allocations::tmem_operation;
 use crate::kernels::gpu::lowering::memory::descriptor_capacity;
+use crate::kernels::gpu::lowering::packed_store::PackedStore;
+use crate::kernels::gpu::lowering::pipeline::MatrixCopy;
 use crate::kernels::gpu::lowering::tmem::Tmem;
 use crate::kernels::gpu::lowering::validation::{array_type, atom_use_counts, is_complete_window, read_only};
 use crate::kernels::gpu::lowering::{
-    Buffer, DeferredStore, KernelValue, Lowered, Lowering, Plan, StoreWindow, append, element_count, pipeline,
+    Buffer, DeferredStore, KernelValue, Lowered, Lowering, Participants, Plan, Reference, StoreWindow, append,
+    element_count, pipeline,
 };
 use crate::kernels::gpu::operations::GpuExtension;
 use crate::kernels::gpu::synchronization::{StoreAction, StoreSynchronization};
@@ -56,6 +61,51 @@ use crate::kernels::gpu::{Error, Options};
 
 #[cfg(doc)]
 use crate::kernels::gpu::lowering::MatrixPlan;
+
+/// Groups of 128 logical rows that the producers stage independently in one shared allocation. Within each group, every
+/// panel holds 64 consecutive 16-bit columns of all its rows. The issuer writes all panels of one group in a single
+/// bulk group and can start it as soon as that group is ready.
+#[derive(Copy, Clone)]
+pub(super) struct PairedStore {
+    /// Number of independently transferred row groups in one output window.
+    groups: usize,
+
+    /// The descriptor covers a single 16 KiB panel of any group.
+    panel: MatrixCopy,
+
+    /// Logical width of a row before the output reshape.
+    channels: usize,
+}
+
+impl PairedStore {
+    /// Requires a complete write-only window with a single use. The paired epilogue proves that use is a store of the
+    /// final rows in order. A partially filled final window would require a separate mask.
+    pub(super) fn new<Extension: KernelExtension>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        destination: ValueId,
+        channels: usize,
+    ) -> Option<Self> {
+        let panel = MatrixCopy::packed_output(kernel, destination, channels)?;
+        let uses = atom_use_counts(kernel.definition().body().entry_region_ref());
+        let groups = panel.packed_groups()?;
+        (uses[destination.atom().index()] == 1).then_some(Self { panel, channels, groups })
+    }
+
+    /// Number of native groups in the complete output.
+    pub(super) fn groups(self) -> usize {
+        self.groups
+    }
+
+    /// Returns the single descriptor that the host must reserve for all groups.
+    pub(super) fn matrix(self) -> MatrixCopy {
+        self.panel
+    }
+
+    /// Bytes that remain live from the first staged row until the issuer completes all stores.
+    pub(super) fn bytes(self) -> usize {
+        self.groups * (self.channels / self.panel.group()) * self.panel.bytes()
+    }
+}
 
 impl Plan {
     /// Selects the tensor memory loads that stream their result to global memory with TMA and reserves their slots.
@@ -96,7 +146,7 @@ impl Plan {
                 && matrix.dimension(0).value() == Some(rows)
                 && !self.matrix.store_windows.contains_key(&result)
                 && let Some(&destination) = self.matrix.direct.get(&result)
-                && let Some(slab) = pipeline::MatrixCopy::slab(kernel, ValueId::new(entry.id(), destination))
+                && let Some(slab) = MatrixCopy::slab(kernel, ValueId::new(entry.id(), destination))
             {
                 // The transfers write through the asynchronous proxy, and the fence before them only covers shared
                 // memory. An earlier access by the threads is therefore not ordered before the transfers, so a stale
@@ -530,6 +580,126 @@ impl Plan {
 }
 
 impl<'c, 't> Lowering<'c, 't> {
+    /// Each thread owns one logical row. The planner has proved that every input quartet is contiguous and aligned and
+    /// that all row and column terms are disjoint. Two adjacent output quartets form one aligned shared sector after
+    /// the `BF16` conversion.
+    pub(super) fn store_permutation(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        plan: &PackedStore,
+        source: &Reference<'c, 't>,
+        destination: &Reference<'c, 't>,
+        scratch: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        let loc = self.location;
+        let address = self.shared_address(block, scratch)?;
+        let shared = append(block, arith::trunci(address, self.mlir_context.signless_integer_type(32), loc)?)?;
+        let mut base = source.offset;
+        for &(divisor, radix, stride) in plan.row_terms() {
+            let divisor = self.index(block, divisor)?;
+            let radix = self.index(block, radix)?;
+            let stride = self.index(block, stride)?;
+            let digit = append(block, arith::divui(self.thread, divisor, loc)?)?;
+            let digit = append(block, arith::remui(digit, radix, loc)?)?;
+            let offset = append(block, arith::muli(digit, stride, loc)?)?;
+            base = append(block, arith::addi(base, offset, loc)?)?;
+        }
+
+        let mask = self.mlir_context.dense_i64_array_attribute(&[0, 1, 2, 3, 4, 5, 6, 7])?;
+        let result_type = self.tmem_words(8)?;
+        for (column, [first, second]) in plan.sectors() {
+            let read = |block: &mut DetachedBlock<'c, 't>, offset| {
+                let start = self.index(block, offset)?;
+                let index = append(block, arith::addi(base, start, loc)?)?;
+                self.load_global_vector(block, source, index, 4)
+            };
+            let first = read(block, first)?;
+            let second = read(block, second)?;
+            let pair = ShuffleArguments { first, second, mask, result_type };
+            let words = append(block, vector::shuffle(pair, loc)?)?;
+            let values = self.tmem_elements(block, words, 8, DataType::F32)?;
+            let packed = self.tmem_pack_vector(block, values, DataType::BF16, 4)?;
+            self.stage_output(block, plan.store(), shared, self.thread, column, packed, 8)?;
+        }
+
+        self.fence_async_shared(block)?;
+        self.barrier(block)?;
+        self.with_participants(block, Participants::FirstThread, |this, body| {
+            this.transfer_output(body, plan.store(), shared, destination, 0)?;
+            this.finish_outputs(body)
+        })?;
+        self.barrier(block)
+    }
+
+    /// Stages a packed fragment at `column` in logical `row`. The caller reserves [all groups](PairedStore::bytes)
+    /// starting at the [aligned](pipeline::MATRIX_ALIGNMENT) shared byte address `shared`. Each producer must fence its
+    /// writes before publishing readiness to the issuer.
+    ///
+    /// Logical row bit seven selects the group. Its low seven bits and the column within the panel select the swizzled
+    /// sector. Fragment alignment makes the column offset disjoint from every displacement that [`Self::stage_slab`]
+    /// combines with it by exclusive or.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stage_output(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        store: PairedStore,
+        shared: KernelValue<'c, 't>,
+        row: KernelValue<'c, 't>,
+        column: usize,
+        packed: KernelValue<'c, 't>,
+        width: usize,
+    ) -> Result<(), Error> {
+        if !matches!(width, 8 | 16 | 32 | 64)
+            || !column.is_multiple_of(width)
+            || column > store.channels - width
+            || packed.r#type()? != self.tmem_words(width / 2)?
+        {
+            return Err(Error::Invalid {
+                message: "a paired store needs an aligned, in-bounds fragment of 8, 16, 32 or 64 packed elements"
+                    .into(),
+            });
+        }
+
+        let half = self.index(block, 128)?;
+        let group = append(block, arith::divui(row, half, self.location)?)?;
+        let word = self.mlir_context.signless_integer_type(32);
+        let group = append(block, arith::index_castui(group, word, self.location)?)?;
+        let bytes = self.integer(block, 32, (store.bytes() / store.groups) as u64)?;
+        let base = append(block, arith::muli(group, bytes, self.location)?)?;
+        let base = append(block, arith::addi(shared, base, self.location)?)?;
+        let panel = store.panel;
+        let slot = self.add_offset(block, base, column / panel.group() * panel.bytes())?;
+        let offset = self.slab_row_offset(block, row)?;
+        let sector = self.integer(block, 32, (column % panel.group() * 2) as u64)?;
+        let offset = append(block, arith::xori(offset, sector, self.location)?)?;
+        self.stage_slab(block, slot, offset, packed, 0..width / 2)
+    }
+
+    /// Issues one group after the elected thread has waited for its 128 producers. The tensor map splits each physical
+    /// row into members of `channels` elements, keeping the original pitch. The same thread issues each group and calls
+    /// [`Self::finish_outputs`] before the final join.
+    pub(super) fn transfer_output(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        store: PairedStore,
+        shared: KernelValue<'c, 't>,
+        window: &Reference<'c, 't>,
+        group: usize,
+    ) -> Result<(), Error> {
+        let panel = store.panel;
+        self.packed_panels(block, panel, window, group, ReferenceAccessMode::Write, |block, offset, coordinates| {
+            let slot = self.add_offset(block, shared, group * (store.bytes() / store.groups) + offset)?;
+            self.store_panel(block, panel, slot, coordinates)
+        })?;
+        block.append_operation(nvvm::cp_async_bulk_commit_group(&[], &[], &[], false, self.location)?)?;
+        Ok(())
+    }
+
+    /// Completes the issuer's global writes. The caller joins the block or signals the next panel writers before reuse.
+    pub(super) fn finish_outputs(&self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
+        self.wait_stores(block, 0, false)
+    }
+
     /// Reserves the two halves for the lifetime of the grid. The first program has no previous tile.
     pub(super) fn begin_stores(
         &mut self,
@@ -669,24 +839,192 @@ mod tests {
 
     use ryft_core::{
         ArrayType, Broadcast, Context as CoreContext, ConvertElementType, DataType, ProgramError, ReferenceRead,
-        ReferenceWrite,
+        ReferenceWrite, ValueId,
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter,
         KernelParameterAccess, KernelSchedule, KernelTracer, MappingExpression, ParameterWindow,
     };
-    use ryft_mlir::{Context, Operation};
+    use ryft_mlir::dialects::{arith, llvm};
+    use ryft_mlir::{Block, Context, Operation, Region, Value};
 
+    use super::PairedStore;
+    use crate::kernels::gpu::lowering::module::{TmaWindow, build};
+    use crate::kernels::gpu::lowering::pipeline::MATRIX_ALIGNMENT;
     use crate::kernels::gpu::lowering::products::tests::streamed_product;
-    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, producer, tile_definition};
-    use crate::kernels::gpu::lowering::{Plan, pipeline};
+    use crate::kernels::gpu::lowering::tests::{
+        assert_serializes, evaluate, integer_constant, lowering, producer, tile_definition,
+    };
+    use crate::kernels::gpu::lowering::{Buffer, Participants, Plan, SharedMemory, Storage, append};
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, Schedule};
     use crate::kernels::gpu::tests::{named_operations, operations};
     use crate::kernels::gpu::tmem::TmemOperation;
     use crate::kernels::gpu::{Compiler, Launch, Options, Target};
+
+    /// Selects a strided window in the bottom right of a matrix with four tiles.
+    fn paired_store(
+        data_type: DataType,
+        [rows, columns]: [usize; 2],
+        channels: usize,
+        partial: bool,
+        access: KernelParameterAccess,
+        repeated: bool,
+    ) -> Option<PairedStore> {
+        let shape = [2 * rows - usize::from(partial), 2 * columns];
+        let tile = ArrayType::new_static(data_type, shape);
+        let window = ParameterWindow::BlockIndices {
+            block_shape: vec![rows, columns],
+            boundary: BoundaryPolicy::Masked,
+            indices: vec![MappingExpression::GridCoordinate(0), MappingExpression::GridCoordinate(1)],
+        };
+        let input = ArrayType::new_static(data_type, [rows, columns]);
+        let parameters =
+            vec![(input, KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray), (tile, access, window)];
+        let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::parallel(2)]).unwrap();
+        let call = KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let value = references[0].read()?;
+            if partial {
+                let context = references[1].context();
+                let mask = context.window_mask(&references[1])?;
+                return context.masked_store(&references[1], &value, &mask);
+            }
+            references[1].write(&value)?;
+            if repeated {
+                references[1].write(&value)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let entry = definition.body().entry_region_ref();
+        let destination = ValueId::new(entry.id(), entry.input_ids()[1]);
+        PairedStore::new(&definition.verify().unwrap(), destination, channels)
+    }
+
+    #[test]
+    fn test_paired_store_new() {
+        let write = KernelParameterAccess::WriteOnly;
+        for (data_type, members, channels) in [(DataType::F16, 1, 64), (DataType::BF16, 4, 128)] {
+            let tile = [256 / members, members * channels];
+            let store = paired_store(data_type, tile, channels, false, write, false).unwrap();
+            let panel = store.matrix();
+            assert_eq!(panel.parameter(), 1);
+            assert_eq!(panel.data_type(), data_type);
+            assert_eq!(panel.window(), TmaWindow::PackedRows { rows: 128 / members, members, channels });
+            assert_eq!(panel.bytes(), 16384);
+            assert_eq!(store.bytes(), 256 * channels * 2);
+            let tile = [128 / members, members * channels];
+            let single = paired_store(data_type, tile, channels, false, write, false).unwrap();
+            assert_eq!(single.groups(), 1);
+            assert_eq!(single.matrix().window(), panel.window());
+            assert_eq!(single.bytes(), 128 * channels * 2);
+        }
+        let tile = [64, 512];
+        assert!(paired_store(DataType::F32, tile, 128, false, write, false).is_none());
+        assert!(paired_store(DataType::BF16, tile, 128, true, write, false).is_none());
+        assert!(paired_store(DataType::BF16, tile, 128, false, KernelParameterAccess::ReadWrite, false).is_none());
+        assert!(paired_store(DataType::BF16, tile, 128, false, write, true).is_none());
+        for (tile, channels) in [(tile, 0), (tile, 64), ([64, 384], 96), ([64, 513], 128), ([256, 1024], 1024)] {
+            assert!(paired_store(DataType::BF16, tile, channels, false, write, false).is_none());
+        }
+    }
+
+    #[test]
+    fn test_lowering_transfer_output() {
+        let write = KernelParameterAccess::WriteOnly;
+        let store = paired_store(DataType::BF16, [64, 512], 128, false, write, false).unwrap();
+        let output = ArrayType::new_static(DataType::BF16, [128, 1024]);
+        let scratch = ArrayType::new_static(DataType::U8, [store.bytes()]);
+        let memory = SharedMemory::new(vec![(scratch, MATRIX_ALIGNMENT)], store.bytes()).unwrap();
+        let context = Context::new();
+        let panel = store.matrix();
+        let module = build(
+            &context,
+            &Target::new(10, 0).unwrap(),
+            Launch::new(128).unwrap(),
+            "paired_store",
+            &[(0, output.clone())],
+            &memory,
+            &[(0, panel.window())],
+            [1, 1, 1],
+            |block, globals, shared, maps| {
+                let mut this = lowering(&context, block.argument(3)?.as_ref(), block.argument(9)?.as_ref());
+                this.tma_descriptors.insert((panel.input(), panel.window()), maps[0]);
+                let base = this.shared_address(block, shared[0])?;
+                let shared = append(block, arith::trunci(base, context.signless_integer_type(32), this.location)?)?;
+                let buffer = Buffer { owner: panel.input(), storage: Storage::Global(globals[0]), r#type: output };
+                let root = this.reference(block, buffer)?;
+                let starts = [this.index(block, 64)?, this.index(block, 512)?];
+                let window = this.window(block, &root, &starts, &[64, 512])?;
+                let packed = append(block, llvm::undef(this.tmem_words(8)?, this.location)?)?;
+                for (column, width) in [(0, 0), (8, 16), (128, 16), (0, 32)] {
+                    assert!(this.stage_output(block, store, shared, this.thread, column, packed, width).is_err());
+                }
+                assert!(this.transfer_output(block, store, shared, &window, 2).is_err());
+                for group in 0..2 {
+                    let first = this.index(block, 128 * group)?;
+                    let row = append(block, arith::addi(first, this.thread, this.location)?)?;
+                    for column in (0..128).step_by(16) {
+                        this.stage_output(block, store, shared, row, column, packed, 16)?;
+                    }
+                    this.fence_async_shared(block)?;
+                    this.barrier(block)?;
+                    this.with_participants(block, Participants::FirstThread, |this, body| {
+                        this.transfer_output(body, store, shared, &window, group)
+                    })?;
+                }
+                this.with_participants(block, Participants::FirstThread, |this, body| this.finish_outputs(body))?;
+                this.barrier(block)
+            },
+        )
+        .unwrap();
+        assert!(module.verify().unwrap());
+        let mut sequence = Vec::new();
+        let [launch] = named_operations(&module, "gpu.launch");
+        let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let thread = body.argument(3).unwrap().as_ref();
+        let mut sectors = Vec::new();
+        let mut transfers = Vec::new();
+        for op in operations(&module) {
+            match op.name().as_str().unwrap() {
+                "llvm.store" if op.has_attribute("alignment") => {
+                    assert_eq!(op.integer_attribute("alignment").unwrap().signless_value(), 16);
+                    sectors.push(op.operand_value(1).unwrap());
+                }
+                "nvvm.fence.proxy" => sequence.push("fence"),
+                "gpu.barrier" => sequence.push("join"),
+                "nvvm.cp.async.bulk.tensor.global.shared.cta" => {
+                    sequence.push("store");
+                    transfers.push([1, 2, 3, 4].map(|i| evaluate(op.operand_value(i).unwrap(), Vec::new())));
+                }
+                "nvvm.cp.async.bulk.commit.group" => sequence.push("commit"),
+                "nvvm.cp.async.bulk.wait_group" => {
+                    assert!(!op.has_attribute("read"));
+                    assert_eq!(op.integer_attribute("group").unwrap().signless_value(), 0);
+                    sequence.push("wait");
+                }
+                _ => {}
+            }
+        }
+        // Read each sector back using the tensor map's swizzle. Check all 4,096 aligned sectors including the 64-column
+        // and 128-row boundaries and the second physical tile along both axes.
+        assert_eq!(sectors.len(), 32);
+        for (index, address) in sectors.into_iter().enumerate() {
+            for thread_id in 0..128 {
+                let actual = evaluate(address, vec![(thread, thread_id)]);
+                let panel = index / 8;
+                let sector = (index % 8) ^ (thread_id % 8);
+                assert_eq!(actual, panel * 16384 + thread_id * 128 + sector * 16);
+            }
+        }
+        assert_eq!(transfers, [[0, 0, 4, 64], [16384, 64, 4, 64], [32768, 0, 4, 96], [49152, 64, 4, 96]]);
+        let half = ["fence", "join", "store", "store", "commit"];
+        assert_eq!(sequence, [&half[..], &half, &["wait", "join"]].concat());
+        assert_serializes(&module);
+    }
 
     #[test]
     fn test_plan_plan_unjoined_stores() {
@@ -787,8 +1125,8 @@ mod tests {
         let parallel = [GridAxis::parallel(2)];
         let double = definition(&parallel, DataType::BF16, 128, &[false, false]);
         let masked = definition(&parallel, DataType::F16, 64, &[false, true]);
-        assert_eq!(plan(&double, 128, &tma, 48 * 1024), (2, slots(2), pipeline::MATRIX_ALIGNMENT));
-        assert_eq!(plan(&masked, 128, &tma, 48 * 1024), (1, slots(1), pipeline::MATRIX_ALIGNMENT));
+        assert_eq!(plan(&double, 128, &tma, 48 * 1024), (2, slots(2), MATRIX_ALIGNMENT));
+        assert_eq!(plan(&masked, 128, &tma, 48 * 1024), (1, slots(1), MATRIX_ALIGNMENT));
 
         // The steps of a sequential axis repeat the same window, whose only access can still be a streamed store. An
         // axis with one step repeats nothing.
@@ -796,8 +1134,8 @@ mod tests {
         let step = [GridAxis::parallel(2), GridAxis::sequential(1)];
         let single = definition(&steps, DataType::F16, 64, &[false]);
         let unrepeated = definition(&step, DataType::BF16, 128, &[false, false]);
-        assert_eq!(plan(&single, 128, &tma, 48 * 1024), (1, slots(1), pipeline::MATRIX_ALIGNMENT));
-        assert_eq!(plan(&unrepeated, 128, &tma, 48 * 1024), (2, slots(2), pipeline::MATRIX_ALIGNMENT));
+        assert_eq!(plan(&single, 128, &tma, 48 * 1024), (1, slots(1), MATRIX_ALIGNMENT));
+        assert_eq!(plan(&unrepeated, 128, &tma, 48 * 1024), (2, slots(2), MATRIX_ALIGNMENT));
 
         // The other stores write each row from the thread that loads it. This includes stores whose slots do not fit
         // and stores that follow a masked one, possibly in an earlier step.

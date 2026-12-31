@@ -65,7 +65,9 @@
 //!
 //! A thread subtracts the row maximum from two scores at a time. In the backward pass, adjacent scores can belong
 //! to different queries and have different maxima. The thread rounds adjacent weights to `BF16` together for a matrix
-//! product and keeps the `F32` weights for the gradient computation. Pairing preserves the order of reductions.
+//! product and keeps the `F32` weights for the gradient computation. By default, reductions fold columns in order.
+//! [Reassociation](crate::kernels::gpu::Options::with_reassociated_rows) lets a thread maintain eight independent
+//! partial sums or maxima for a complete `F32` row. This does not change which thread owns each element.
 //!
 //! # Selections
 //!
@@ -75,17 +77,22 @@
 //! true input without evaluating the comparison. Otherwise a fallback block evaluates the comparison for every column.
 //! Both paths produce the same values, because a selection with a true predicate returns its true input.
 
+use std::f32::consts::{LN_2, LOG2_E};
+use std::iter::once;
+use std::mem::take;
+
 use ryft_core::{
-    Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayOperation, AtomId, ComparisonDirection,
-    DataType, ReductionKind, RegionRef, Typed,
+    Accuracy, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayOperation, AtomId,
+    ComparisonDirection, DataType, ReductionKind, RegionRef, Typed,
 };
 use ryft_kernels::{KernelExtension, KernelOperation};
 use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
+use ryft_mlir::dialects::nvvm::{SharedSpace, Tcgen05FenceKind, Tcgen05WaitKind};
+use ryft_mlir::dialects::vector::BitCastArguments;
 use ryft_mlir::dialects::{arith, llvm, nvvm, scf, vector};
-use ryft_mlir::{Block, DetachedBlock, Operation, Type, TypeRef, UnknownLocationRef, Value};
+use ryft_mlir::{Attribute, Block, DetachedBlock, Operation, Type, TypeRef, UnknownLocationRef, Value};
 
-use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::arrays::{
     element_bits, integer_predicate, is_pointwise, one_bits, reduction_identity, splat,
 };
@@ -93,12 +100,28 @@ use crate::kernels::gpu::lowering::dual::PACKED_OFFSET;
 use crate::kernels::gpu::lowering::dual::split_products::SplitProductBarriers;
 use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::pipeline::MATRIX_COLUMNS;
+use crate::kernels::gpu::lowering::validation::atom_use_counts;
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, append, shape};
 use crate::kernels::gpu::scheduling::placement::Completion;
+use crate::kernels::gpu::scheduling::split_products::{READERS_DONE, SOURCE_RELEASED};
+use crate::kernels::gpu::{CubicExp2, Error, Exponential};
 
 /// Number of columns to read at a time from each projection when a thread owns 64 or 128 columns.
 /// A thread that owns only 32 columns can compute them all at once.
 const STRIP: usize = 16;
+
+/// A row update that can start a fragmented sum with an independent scalar.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) struct SumSeed {
+    /// Output of the original sum, before any reshape.
+    reduction: AtomId,
+
+    /// Other input to the addition, evaluated before the first fragment.
+    seed: AtomId,
+
+    /// Carried result of the addition, replaced by the seeded sum.
+    update: AtomId,
+}
 
 /// Plan for the values that one thread computes for its own row in one iteration of a product loop.
 ///
@@ -140,9 +163,21 @@ pub(super) struct Rows {
     /// or more selections.
     predicate: Option<AtomId>,
 
+    /// Selection whose comparison runs on the first projection before loading the other operand.
+    projection_mask: Option<AtomId>,
+
+    /// Unconverted true operand of the masked shift, only for an opted-in fused exponential.
+    base_two_shift: Option<AtomId>,
+
     /// Whether each body atom is an ordered comparison of consecutive unsigned columns with one bound per row, indexed
     /// by atom. [`Lowering::compare_columns`] emits these comparisons using offsets from the first column.
     relative: Vec<bool>,
+
+    /// Whether a needed `F32` sum or maximum can use independent accumulators in this loop.
+    can_reassociate: bool,
+
+    /// Eligible exponential outputs and the two inputs of their defining differences.
+    differences: Vec<(AtomId, [AtomId; 2])>,
 
     /// Estimated number of scalar operations per thread and iteration, after unrolling the reductions and repeating the
     /// predicate at each selection.
@@ -254,6 +289,8 @@ impl Rows {
             require_width(&mut widths, output, 1)?;
         }
 
+        let mut differences = Vec::new();
+        let mut can_reassociate = false;
         let mut work = 0usize;
         let mut selections = vec![0usize; widths.len()];
 
@@ -339,6 +376,10 @@ impl Rows {
                             if reduction.axes() == [1] && width == 1 && dimensions(inputs[0])? == [height, columns] =>
                         {
                             require_width(&mut widths, inputs[0], columns)?;
+                            can_reassociate |= columns >= 8
+                                && columns.is_multiple_of(8)
+                                && matches!(reduction.kind(), ReductionKind::Sum | ReductionKind::Max)
+                                && array(*output)?.data_type() == DataType::F32;
                             let passes = if reduction.kind() == ReductionKind::LogSumExp { 2 } else { 1 };
                             work = work.checked_add(columns * passes)?;
                         }
@@ -359,6 +400,21 @@ impl Rows {
                             require_width(&mut widths, inputs[0], if varies { width } else { 1 })?;
                         }
                         _ if is_pointwise(operation) => {
+                            if let ArrayOperation::Exp(exp) = operation
+                                && exp.accuracy() == Accuracy::Default
+                                && width.is_multiple_of(2)
+                                && array(*output)?.data_type() == DataType::F32
+                                && let Some(sub) = body.instructions().iter().find(|op| op.outputs() == [inputs[0]])
+                                && matches!(
+                                    sub.operation(),
+                                    KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Sub(_)))
+                                )
+                                && !candidates.iter().any(|(id, row)| *id == inputs[0] && row.width == width)
+                                && let &[x, y] = sub.inputs()
+                            {
+                                differences.push((*output, [x, y]));
+                            }
+
                             if width == columns && matches!(operation, ArrayOperation::Select(_)) {
                                 selections[inputs[0].index()] += 1;
                             }
@@ -446,9 +502,202 @@ impl Rows {
             factor,
             updates,
             predicate,
+            projection_mask: None,
+            base_two_shift: None,
             relative,
+            can_reassociate,
+            differences,
             work,
         })
+    }
+
+    /// Move the mask only when the first projection and selected shift are private to one exponential difference. The
+    /// caller assumes finite projection and shift values.
+    pub(super) fn mask_projection<Extension: KernelExtension>(
+        &mut self,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        base_two: bool,
+    ) -> Option<()> {
+        let &projection = self.products.first()?;
+        let predicate = self.predicate?;
+        let uses = atom_use_counts(body);
+        if uses[projection.index()] != 1 || uses[predicate.index()] != 1 {
+            return None;
+        }
+
+        let &(exp, [_, selected]) = self.differences.iter().find(|(_, [x, _])| *x == projection)?;
+        let producer = |id: AtomId| body.instructions().iter().find(|op| op.outputs() == [id]);
+        let &[difference] = producer(exp)?.inputs() else { return None };
+        if uses[difference.index()] != 1 || uses[selected.index()] != 1 {
+            return None;
+        }
+
+        let select = producer(selected)?;
+        let &[condition, visible, other] = select.inputs() else { return None };
+        if predicate != condition
+            || !matches!(
+                select.operation(),
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Select(_)))
+            )
+        {
+            return None;
+        }
+
+        // Accept a literal infinity or the scalar quotient used by portable programs.
+        let bits = |id: AtomId| {
+            let ArrayIrValue::Array(value) = body.atoms()[id.index()].as_constant()? else { return None };
+            (value.r#type().data_type() == DataType::F32).then(|| splat(value)).flatten()
+        };
+        if bits(other) != Some(u64::from(f32::INFINITY.to_bits())) {
+            let div = producer(other)?;
+            let &[one, zero] = div.inputs() else { return None };
+            if !matches!(div.operation(), KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Div(_))))
+                || bits(one) != Some(u64::from(1.0f32.to_bits()))
+                || bits(zero) != Some(0)
+            {
+                return None;
+            }
+        }
+
+        // Only scalar captures and index arithmetic may feed the early comparison. Reading a staged tile here would
+        // bypass that tile's own acquisition.
+        let needed = self.required_widths(body, [predicate], None);
+        if self.products.iter().chain(self.staged.iter().map(|(id, _)| id)).any(|id| needed[id.index()] != 0)
+            || body.input_ids().iter().any(|id| needed[id.index()] > 1)
+            || body.instructions().iter().any(|op| {
+                matches!(op.operation(), KernelOperation::TileLoad(_))
+                    && op.outputs().iter().any(|id| needed[id.index()] != 0)
+            })
+        {
+            return None;
+        }
+
+        // Only bypass the scale for the fused argument. Other consumers still need natural units.
+        if base_two
+            && let Some(scale) = producer(visible)
+            && matches!(scale.operation(), KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Mul(_))))
+            && let &[original, factor] = scale.inputs()
+            && bits(factor) == Some(u64::from(LN_2.to_bits()))
+        {
+            self.base_two_shift = Some(original);
+        }
+
+        self.projection_mask = Some(selected);
+
+        Some(())
+    }
+
+    /// Whether the shift already has the units used by the base-two exponential.
+    pub(super) fn has_base_two_shift(&self) -> bool {
+        self.base_two_shift.is_some()
+    }
+
+    /// Whether a selection masks the projected values before exponentiation.
+    pub(super) fn masks_projection(&self) -> bool {
+        self.projection_mask.is_some()
+    }
+
+    /// The mix operates on full rows, even when the two fragments have different widths.
+    pub(super) fn can_mix_exp2(&self) -> bool {
+        self.differences.iter().any(|(output, _)| self.widths[output.index()] == 128)
+    }
+
+    /// Whether the row computation has an exponential whose input is a difference.
+    pub(super) fn can_fuse_differences(&self) -> bool {
+        !self.differences.is_empty()
+    }
+
+    /// Returns whether this loop has an eligible reduction among the values the pipeline uses.
+    pub(super) fn can_reassociate(&self) -> bool {
+        self.can_reassociate
+    }
+
+    /// Finds one carried addition whose sum is available across both fragments of the update input. The caller must
+    /// evaluate the seed with the initial scalars and enable reassociated sums.
+    pub(super) fn sum_seed<Extension: KernelExtension>(
+        &self,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    ) -> Option<SumSeed> {
+        let left = self.left?;
+        let columns = self.widths[left.index()];
+        if !self.can_reassociate() || columns < 8 || !columns.is_multiple_of(8) {
+            return None;
+        }
+
+        let uses = atom_use_counts(body);
+
+        let producer = |id: AtomId| body.instructions().iter().find(|op| op.outputs() == [id]);
+
+        let float =
+            |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().unwrap().data_type() == DataType::F32;
+
+        let scalar = |id: AtomId| self.widths[id.index()] == 1 && float(id);
+
+        let reduction = |mut id: AtomId| loop {
+            // Count every instruction input and region output, including users outside the row plan.
+            if uses[id.index()] != 1 || !scalar(id) {
+                return None;
+            }
+
+            let op = producer(id)?;
+            let &[input] = op.inputs() else { return None };
+            let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = op.operation() else { return None };
+            match operation {
+                ArrayOperation::Reshape(_) => id = input,
+                ArrayOperation::Reduce(sum) if sum.kind() == ReductionKind::Sum && float(input) => {
+                    return Some((id, input));
+                }
+                _ => return None,
+            }
+        };
+
+        let mut found = None;
+        for &update in &self.updates {
+            let Some(add) = producer(update) else { continue };
+            if !matches!(add.operation(), KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_))))
+                || !scalar(update)
+            {
+                continue;
+            }
+
+            let &[a, b] = add.inputs() else { return None };
+            let (seed, sum, input) = match (reduction(a), reduction(b)) {
+                (Some((sum, input)), None) => (b, sum, input),
+                (None, Some((sum, input))) => (a, sum, input),
+                (Some(_), Some(_)) => return None,
+                _ => continue,
+            };
+
+            if !scalar(seed) || found.is_some() || uses[update.index()] != 1 {
+                return None;
+            }
+
+            // Check the full computation and the path that skips an all-true mask. The seed may need additional scalar
+            // work but no additional full rows before the first fragment.
+            for predicate in once(None).chain(self.predicate.map(Some)) {
+                let row = self.required_widths(body, [left], predicate);
+                let scalars = body.instructions().iter().flat_map(|op| op.outputs().iter().copied());
+                let roots = scalars.filter(|id| row[id.index()] == 1).chain(self.factor);
+                let initial = self.required_widths(body, roots, predicate);
+                let needed = self.required_widths(body, [seed], predicate);
+                if row[input.index()] != columns
+                    || initial[sum.index()] != 0
+                    || needed[sum.index()] != 0
+                    || needed.iter().zip(initial).any(|(&width, ready)| width > 1 && ready == 0)
+                {
+                    return None;
+                }
+            }
+
+            found = Some(SumSeed { reduction: sum, seed, update });
+        }
+
+        found
+    }
+
+    /// Whether the rows rescale the sum before each update.
+    pub(super) fn rescales(&self) -> bool {
+        self.factor.is_some()
     }
 
     /// Returns the estimated number of scalar operations that one thread evaluates per iteration, including the
@@ -503,6 +752,22 @@ impl Rows {
         let [_, output] = self.stores.as_slice() else { return false };
         let widths = self.required_widths(body, [*output], None);
         widths[first.index()] != 0 && widths[second.index()] == 0
+    }
+
+    /// The early publication reads its own vector and cannot depend on the second vector, even on the boundary path.
+    /// Bounds used to select the fast path are also computed before the second wait.
+    pub(super) fn separate_row_inputs<Extension: KernelExtension>(
+        &self,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        [early, late]: [AtomId; 2],
+    ) -> bool {
+        let [second, first] = self.stores.as_slice() else { return false };
+        let initial = self.required_widths(body, [*first], None);
+        let remaining = self.required_widths(body, [*second], None);
+        initial[early.index()] != 0
+            && initial[late.index()] == 0
+            && remaining[late.index()] != 0
+            && self.predicate.is_none_or(|id| self.required_widths(body, [id], None)[late.index()] == 0)
     }
 
     /// Marks the ordered `U32` comparisons that have a shifted column index (e.g., `start + column`) as their left-hand
@@ -642,6 +907,180 @@ impl Rows {
 }
 
 impl<'c, 't> Lowering<'c, 't> {
+    /// Evaluates dependencies of the factor and all upstream reductions first. A separate warp group can rescale the
+    /// sum as soon as the factor is available. Publish each fragment of the update input independently. An ordered
+    /// reduction still reads the rejoined row in the original order. Reassociation carries the same four partial pairs
+    /// across a multiple-of-32 fragment boundary. A seed occupies lane zero of the first pair. Its original addition
+    /// must not run a second time.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fragment_rows<Extension: KernelExtension>(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        rows: &Rows,
+        inputs: &[(AtomId, KernelValue<'c, 't>)],
+        prefix: usize,
+        seed: Option<SumSeed>,
+        mut publish: impl FnMut(
+            &mut DetachedBlock<'c, 't>,
+            Option<KernelValue<'c, 't>>,
+            usize,
+            &[KernelValue<'c, 't>],
+        ) -> Result<(), Error>,
+    ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
+        let start = RowStart { paired_column: Some(0), row: self.thread, column: None };
+        let local_mask = rows.predicate.is_some_and(|mask| {
+            let used = rows.required_widths(body, [mask], None);
+            rows.products.iter().all(|id| used[id.index()] == 0)
+                && !body.instructions().iter().any(|ins| {
+                    matches!(
+                        ins.operation(),
+                        KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Reduce(_)))
+                    ) && ins.outputs().iter().any(|id| used[id.index()] != 0)
+                })
+        });
+
+        let all = if local_mask { self.all_columns(block, body, rows, inputs, start.row)? } else { None };
+        let predicate = rows.predicate.filter(|_| all.is_some());
+        let direct = predicate.map(|id| rows.direct_widths(body, id));
+        let widths = direct.as_deref().unwrap_or(&rows.widths);
+        let mut values = vec![Vec::new(); widths.len()];
+        self.load_row_inputs(block, body, rows, inputs, widths, &mut values, start)?;
+
+        let left = rows.left.unwrap();
+        let columns = widths[left.index()];
+        let elementwise = rows.required_widths(body, [left], predicate);
+        let roots = body
+            .instructions()
+            .iter()
+            .flat_map(|ins| ins.outputs().iter().copied())
+            .filter(|id| elementwise[id.index()] == 1)
+            .chain(rows.factor)
+            .chain(seed.map(|sum| sum.seed));
+        let initial = rows.required_widths(body, roots, predicate);
+        self.evaluate_rows(block, body, rows, inputs, &initial, &mut values, start, all)?;
+        let factor = rows.factor.map(|id| values[id.index()][0]);
+
+        publish(block, factor, 0, &[])?;
+
+        // Accumulate a downstream `F32` sum only if its entire input is available in the row expression.
+        // Reductions contributing to the projection stay untouched.
+        let mut reductions = Vec::new();
+        for instruction in body.instructions() {
+            if self.reassociated_rows
+                && rows.can_reassociate()
+                && let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Reduce(reduce))) =
+                    instruction.operation()
+                && reduce.kind() == ReductionKind::Sum
+                && let [output] = instruction.outputs()
+                && let [input] = instruction.inputs()
+                && widths[output.index()] == 1
+                && initial[output.index()] == 0
+                && elementwise[input.index()] == columns
+                && body.atoms()[input.index()].r#type().as_array_type().unwrap().data_type() == DataType::F32
+            {
+                let mut pairs = [None; 4];
+                if let Some(sum) = seed.filter(|sum| sum.reduction == *output) {
+                    let [value] = values[sum.seed.index()].as_slice() else {
+                        return Err(Error::Invalid {
+                            message: "the row sum seed must be available before the first fragment".into(),
+                        });
+                    };
+                    let zero = self.literal(block, DataType::F32, 0)?;
+                    pairs[0] = Some(self.register_vector(block, &[*value, zero], DataType::F32)?);
+                }
+                reductions.push((*input, *output, pairs));
+            }
+        }
+
+        if let Some(sum) = seed
+            && !reductions.iter().any(|(_, id, _)| *id == sum.reduction)
+        {
+            return Err(Error::Invalid {
+                message: "the requested seeded reduction is unavailable across the fragments".into(),
+            });
+        }
+
+        let mut joined = values.clone();
+        for (first, end) in [(0, prefix), (prefix, columns)] {
+            let count = end - first;
+            let mut local = values.clone();
+            let mut needed = elementwise.clone();
+            for (row, width) in local.iter_mut().zip(&mut needed) {
+                if row.len() == columns {
+                    *row = row[first..end].to_vec();
+                }
+
+                if !row.is_empty() {
+                    *width = 0;
+                }
+
+                *width = (*width).min(count);
+            }
+
+            let origin =
+                RowStart { paired_column: Some(first), row: self.thread, column: Some(self.index(block, first)?) };
+
+            self.evaluate_rows(block, body, rows, inputs, &needed, &mut local, origin, all)?;
+
+            for (input, _, sums) in &mut reductions {
+                let row = &local[input.index()];
+                if row.len() != count {
+                    return Err(Error::Invalid { message: "partial sum requires the full fragment".into() });
+                }
+
+                for (i, pair) in row.as_chunks::<2>().0.iter().enumerate() {
+                    let vector = self.register_vector(block, pair, DataType::F32)?;
+                    let sum = &mut sums[i % 4];
+                    *sum = Some(match *sum {
+                        None => vector,
+                        Some(value) => append(block, arith::addf(value, vector, self.location)?)?,
+                    });
+                }
+            }
+
+            publish(block, None, first, &local[left.index()])?;
+
+            for ((result, part), &width) in joined.iter_mut().zip(local).zip(&needed) {
+                if width == count || width == 1 && first == 0 {
+                    result.extend(part);
+                }
+            }
+        }
+
+        for (_, output, sums) in reductions {
+            let [a, b, c, d] = sums.map(Option::unwrap);
+            let lo = append(block, arith::addf(a, b, self.location)?)?;
+            let hi = append(block, arith::addf(c, d, self.location)?)?;
+            let pair = append(block, arith::addf(lo, hi, self.location)?)?;
+            let mut parts = Vec::new();
+            self.unpack_row_pair(block, pair, self.mlir_context.float32_type().as_ref(), &mut parts)?;
+            let combined = append(block, arith::addf(parts[0], parts[1], self.location)?)?;
+            if let Some(sum) = seed.filter(|sum| sum.reduction == output) {
+                // The reduction and any intervening reshapes feed only this one addition. Mark both roots as ready so
+                // the ordinary lowering cannot add the seed again.
+                joined[sum.update.index()] = vec![combined];
+                joined[output.index()] = vec![combined];
+            } else {
+                let zero = self.literal(block, DataType::F32, reduction_identity(ReductionKind::Sum, DataType::F32))?;
+                joined[output.index()] = vec![append(block, arith::addf(zero, combined, self.location)?)?];
+            }
+        }
+
+        let mut remaining = widths.to_vec();
+        for (row, width) in joined.iter().zip(&mut remaining) {
+            if !row.is_empty() {
+                if *width != 0 && row.len() != *width {
+                    return Err(Error::Invalid { message: "fragment length differs from the planned row".into() });
+                }
+                *width = 0;
+            }
+        }
+
+        self.evaluate_rows(block, body, rows, inputs, &remaining, &mut joined, start, all)?;
+        Ok(rows.updates.iter().map(|id| joined[id.index()][0]).collect())
+    }
+
     /// Computes the current thread's complete row for one iteration and returns the results in registers.
     ///
     /// Thread `t` evaluates row `t`, so only the computation threads may call this function. Both paths of a
@@ -666,7 +1105,7 @@ impl<'c, 't> Lowering<'c, 't> {
         mut inputs: Vec<(AtomId, KernelValue<'c, 't>)>,
         project: impl FnOnce(&mut DetachedBlock<'c, 't>) -> Result<Option<KernelValue<'c, 't>>, Error>,
     ) -> Result<RowValues<'c, 't>, Error> {
-        let start = RowStart { row: self.thread, column: None };
+        let start = RowStart { paired_column: None, row: self.thread, column: None };
         let all = self.all_columns(block, body, rows, &inputs, start.row)?;
         let mut values = vec![Vec::new(); rows.widths.len()];
         let direct = rows.predicate.zip(all).map(|(predicate, _)| rows.direct_widths(body, predicate));
@@ -747,10 +1186,10 @@ impl<'c, 't> Lowering<'c, 't> {
         let location = self.location;
 
         for first in (0..128).step_by(STRIP) {
-            let start = RowStart { row: self.thread, column: Some(self.index(block, first)?) };
+            let start = RowStart { paired_column: None, row: self.thread, column: Some(self.index(block, first)?) };
             let mut values = vec![Vec::new(); widths.len()];
             self.load_row_inputs(block, body, rows, inputs, &widths, &mut values, start)?;
-            self.load_projections(block, rows, lane, 128, first, &widths, &mut values)?;
+            self.load_projections(block, rows, lane, |i| i * 128, first, &widths, &mut values)?;
             self.evaluate_rows(block, body, rows, inputs, &widths, &mut values, start, None)?;
 
             // The swizzle preserves each aligned 16-byte sector, so eight consecutive `BF16` columns need one store. In
@@ -817,18 +1256,20 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `body`: Loop body from which `rows` was planned.
     ///   - `rows`: Plan that satisfies [`Rows::supports_strips`] for the element type of the stored tiles.
     ///   - `inputs`: Value of each source atom except the projections, as in [`Lowering::compute_rows`].
-    ///   - `lane`: Tensor memory address of the first projection's first column in the rows of the current warp.
-    ///     The second projection starts 64 or 128 columns later, one column per row of the block.
+    ///   - `lane`: Tensor memory address of column zero in the rows of the current warp.
+    ///   - `projections`: Physical starting columns in projection order.
     ///   - `rank`: Cluster rank of the current block as a 32-bit integer.
     ///   - `first`: Byte address of the first half tile or the outgoing quadrant for 256 rows.
     ///   - `second`: Byte address of the second half tile. Unused for 256 rows.
     ///   - `exchange`: Byte address of the tile that the reduced product reads.
-    ///   - `early`: Phase of the second projection's completion when the second store can precede that projection.
+    ///   - `early`: Iteration and phase when the second store can precede the second projection.
     ///     The caller waits only for the first projection in this case and for both otherwise.
-    ///   - `reuse`: Iteration number when the second projection can finish before the preceding reduction. In that
+    ///   - `reuse`: Whether the second projection can finish before the preceding reduction. In that
     ///     case the row warps must acquire the preceding reduction before reusing `exchange`.
     ///   - `scales`: Byte addresses of the block scales of `first`, `second` and `exchange`, if the products use them.
     ///     The stored tiles are then `F32` and this function quantizes them.
+    ///   - `fragment_columns`: Columns each group takes per stage when publishing tensor and shared rows separately.
+    ///   - `fragment_read_joins`: Whether to join the second projection's readers before evaluating each fragment.
     ///   - `barriers`: Joins and completion barriers for early publication and the second projection.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn publish_split_product_rows<Extension: KernelExtension>(
@@ -838,13 +1279,16 @@ impl<'c, 't> Lowering<'c, 't> {
         rows: &Rows,
         inputs: &[(AtomId, KernelValue<'c, 't>)],
         lane: KernelValue<'c, 't>,
+        projections: [usize; 2],
         rank: KernelValue<'c, 't>,
         first: KernelValue<'c, 't>,
         second: KernelValue<'c, 't>,
         exchange: KernelValue<'c, 't>,
-        early: Option<KernelValue<'c, 't>>,
-        reuse: Option<KernelValue<'c, 't>>,
+        early: Option<(KernelValue<'c, 't>, KernelValue<'c, 't>)>,
+        reuse: bool,
         scales: Option<[KernelValue<'c, 't>; 3]>,
+        fragment_columns: Option<usize>,
+        fragment_read_joins: bool,
         barriers: &SplitProductBarriers<'_, 'c, 't>,
     ) -> Result<(), Error> {
         let data_type = body.atoms()[rows.stores[0].index()].r#type().as_array_type().unwrap().data_type();
@@ -860,12 +1304,13 @@ impl<'c, 't> Lowering<'c, 't> {
         let location = self.location;
         let word = self.mlir_context.signless_integer_type(32);
         let threads = self.integer(block, 32, 128)?;
-        let columns = self.integer(block, 32, width as u64)?;
+        let columns = self.integer(block, 32, fragment_columns.unwrap_or(width) as u64)?;
         let half = self.integer(block, 32, MATRIX_COLUMNS as u64)?;
         let thread = append(block, arith::index_castui(self.thread, word, location)?)?;
         let warp_group = append(block, arith::divui(thread, threads, location)?)?;
         let start = append(block, arith::muli(warp_group, columns, location)?)?;
         let source = append(block, arith::addi(lane, start, location)?)?;
+        let leader_thread = thread;
         let thread = append(block, arith::remui(thread, threads, location)?)?;
         let (group, row, column) = if wide {
             (warp_group, self.row_major_index(block, rank, threads, thread)?, start)
@@ -879,10 +1324,16 @@ impl<'c, 't> Lowering<'c, 't> {
 
         // Prove the predicate for the complete rows once per warp. On partial tiles, where the proof fails, each
         // fallback evaluates only the columns that the thread owns.
-        let all = self.all_columns(block, body, rows, inputs, logical)?;
+        let mut all = self.all_columns(block, body, rows, inputs, logical)?;
+        if rows.masks_projection() && all.is_none() {
+            // Bounds are only a shortcut. An unbounded index expression always takes the path that checks every owned
+            // column before fetching the shift.
+            all = Some(self.integer(block, 1, 0)?);
+        }
+
         let direct = rows.predicate.zip(all).map(|(predicate, _)| rows.direct_widths(body, predicate));
         let widths = direct.as_deref().unwrap_or(&rows.widths);
-        let strip = if wide { STRIP } else { width };
+        let strip = fragment_columns.unwrap_or(if wide { STRIP } else { width });
         let mut widths = widths.iter().map(|&needed| needed.min(strip)).collect::<Vec<_>>();
 
         // A projection used only by the predicate still needs to be in registers for the fallback.
@@ -894,25 +1345,35 @@ impl<'c, 't> Lowering<'c, 't> {
         // shared by the two publications in full precision.
         let column = append(block, arith::index_castui(column, self.mlir_context.index_type(), location)?)?;
         let mut strips = vec![vec![Vec::new(); widths.len()]; width / strip];
-        let evaluate = |block: &mut DetachedBlock<'c, 't>,
-                        widths: &[usize],
-                        values: &mut [Vec<KernelValue<'c, 't>>],
-                        first: usize| {
+
+        let origin = |block: &mut DetachedBlock<'c, 't>, first: usize| -> Result<_, Error> {
             let column = if first == 0 {
                 column
             } else {
                 let step = self.index(block, first)?;
                 append(block, arith::addi(column, step, location)?)?
             };
-            let origin = RowStart { row: logical, column: Some(column) };
+            Ok(RowStart { paired_column: None, row: logical, column: Some(column) })
+        };
+
+        let evaluate = |block: &mut DetachedBlock<'c, 't>,
+                        widths: &[usize],
+                        values: &mut [Vec<KernelValue<'c, 't>>],
+                        first: usize,
+                        loaded: bool| {
+            let origin = origin(block, first)?;
             self.load_row_inputs(block, body, rows, inputs, widths, values, origin)?;
-            self.load_projections(block, rows, source, height, first, widths, values)?;
+
+            if !loaded {
+                self.load_projections(block, rows, source, |i| projections[i], first, widths, values)?;
+            }
+
             self.evaluate_rows(block, body, rows, inputs, widths, values, origin, all)
         };
 
         if let Some(scales) = scales {
             let values = &mut strips[0];
-            evaluate(block, &widths, values, 0)?;
+            evaluate(block, &widths, values, 0, false)?;
             let rows = [&values[rows.stores[0].index()][..], &values[rows.stores[1].index()][..]];
             return self.publish_scaled_rows(block, group, logical, column, rows, [first, second, exchange], scales);
         }
@@ -940,12 +1401,257 @@ impl<'c, 't> Lowering<'c, 't> {
         let offset = append(block, arith::addi(base, swizzle, location)?)?;
         let target = self.row_major_index(block, row, bytes, swizzle)?;
 
+        let initial = early.map(|_| {
+            // Compute everything the second store needs in the first pass. A zero width tells the second pass to reuse
+            // the value already computed for that strip.
+            let mut initial = rows.required_widths(body, [rows.stores[1]], None);
+            for (required, remaining) in initial.iter_mut().zip(&mut widths) {
+                if *required != 0 {
+                    *required = take(remaining);
+                }
+            }
+
+            initial
+        });
+
+        if let Some(fragment) = fragment_columns {
+            // Each warpgroup takes half a stage. The two stages cover all 128 source columns and pack into the first
+            // 64. This preserves the logical column of every unrounded value.
+            let (iteration, phase) = early.unwrap();
+            let stage_columns = fragment * 2;
+            let zero = self.integer(block, 32, 0)?;
+            let one = self.integer(block, 32, 1)?;
+            let previous =
+                append(block, arith::cmpi(iteration, zero, IntegerComparisonPredicate::NotEqual, location)?)?;
+            let alternate = append(block, arith::xori(phase, one, location)?)?;
+            let leader = append(block, arith::cmpi(leader_thread, zero, IntegerComparisonPredicate::Equal, location)?)?;
+            let initial = initial.as_ref().unwrap();
+            let packed_width = self.integer(block, 32, (fragment / 2) as u64)?;
+            let destination = self.row_major_index(block, warp_group, packed_width, lane)?;
+
+            let store_packed =
+                |block: &mut DetachedBlock<'c, 't>, projection: usize, stage: usize, values: &[KernelValue<'c, 't>]| {
+                    let result_type = self.tmem_words(fragment / 2)?;
+                    let source = self.register_vector(block, values, DataType::BF16)?;
+                    let packed = append(block, vector::bit_cast(BitCastArguments { source, result_type }, location)?)?;
+                    self.tmem_store_vector(block, destination, projections[projection] + stage * fragment, packed)
+                };
+
+            let store_shared = |block: &mut DetachedBlock<'c, 't>,
+                                base: KernelValue<'c, 't>,
+                                values: &[KernelValue<'c, 't>]|
+             -> Result<(), Error> {
+                for (sector, values) in values.as_chunks::<8>().0.iter().enumerate() {
+                    let sector = self.integer(block, 32, (sector * 16) as u64)?;
+                    let address = append(block, arith::xori(base, sector, location)?)?;
+                    let pointer = self.shared_pointer_at(block, address)?;
+                    let vector = self.register_vector(block, values, DataType::BF16)?;
+                    block.append_operation(llvm::store(vector, pointer, Some(16), false, location)?)?;
+                }
+                Ok(())
+            };
+
+            let join_readers = |block: &mut DetachedBlock<'c, 't>| {
+                self.tmem_fence(block, Tcgen05FenceKind::Before)?;
+                self.join_split_product_rows(block, barriers, None)
+            };
+
+            // Complete the tensor accesses before joining the full warp. The first lane then publishes all lanes'
+            // accesses, just as the first row thread does after a cross-group join.
+            let signal_warp = |block: &mut DetachedBlock<'c, 't>, signal| {
+                self.tmem_fence(block, Tcgen05FenceKind::Before)?;
+                let lanes = self.integer(block, 32, u64::from(u32::MAX))?;
+                block.append_operation(nvvm::bar_warp_sync(&[lanes], &[], &[], false, location)?)?;
+                let mask = self.integer(block, 32, 31)?;
+                let lane = append(block, arith::andi(thread, mask, location)?)?;
+                let first_lane = append(block, arith::cmpi(lane, zero, IntegerComparisonPredicate::Equal, location)?)?;
+                self.when(block, first_lane, |block| self.signal_leader(block, barriers, signal))
+            };
+
+            // The reduction can replace the upper source columns as soon as every reader has both stages in registers.
+            // No thread may pack over another group's unread columns.
+            for (stage, values) in strips.iter_mut().enumerate() {
+                self.load_projections(block, rows, source, |i| projections[i], stage * stage_columns, initial, values)?;
+            }
+
+            if barriers.release_by_warp() {
+                // All lanes of a warp have the same visit number. The first visit has no preceding reduction.
+                self.when(block, previous, |block| signal_warp(block, READERS_DONE))?;
+            } else {
+                join_readers(block)?;
+                let issue = append(block, arith::andi(previous, leader, location)?)?;
+                self.when(block, issue, |block| self.signal_leader(block, barriers, READERS_DONE))?;
+            }
+
+            if rows.masks_projection() {
+                // Keep both fragments in registers across a single optional branch. Only the fallback evaluates
+                // individual comparisons. No shift has been loaded yet.
+                let projection = rows.products[0].index();
+                let all = all.unwrap();
+                let mut direct = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+                let original = strips.iter().flat_map(|values| values[projection].iter().copied()).collect::<Vec<_>>();
+                direct.append_operation(scf::r#yield(&original, location)?)?;
+
+                let mut fallback = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+                let mut needed = rows.required_widths(body, [rows.predicate.unwrap()], None);
+                for width in &mut needed {
+                    *width = (*width).min(fragment);
+                }
+
+                let hidden = self.literal(&mut fallback, DataType::F32, u64::from(f32::NEG_INFINITY.to_bits()))?;
+                let mut result = Vec::with_capacity(original.len());
+                for (stage, values) in strips.iter().enumerate() {
+                    let first = origin(&mut fallback, stage * stage_columns)?;
+                    let mut local = vec![Vec::new(); needed.len()];
+                    self.load_row_inputs(&mut fallback, body, rows, inputs, &needed, &mut local, first)?;
+                    self.evaluate_rows(&mut fallback, body, rows, inputs, &needed, &mut local, first, None)?;
+                    let mask = &local[rows.predicate.unwrap().index()];
+                    for (&condition, &value) in mask.iter().zip(&values[projection]) {
+                        result.push(append(&mut fallback, arith::select(condition, value, hidden, location)?)?);
+                    }
+                }
+
+                fallback.append_operation(scf::r#yield(&result, location)?)?;
+
+                let types = vec![hidden.r#type()?; original.len()];
+                let branch = block.append_operation(scf::r#if(
+                    all,
+                    &types,
+                    direct.try_into()?,
+                    Some(fallback.try_into()?),
+                    location,
+                )?)?;
+
+                for (i, value) in strips.iter_mut().flat_map(|values| &mut values[projection]).enumerate() {
+                    *value = branch.result(i)?.as_ref();
+                }
+            }
+
+            for (stage, values) in strips.iter_mut().enumerate() {
+                evaluate(block, initial, values, stage * stage_columns, true)?;
+                if barriers.release_by_warp() && stage == 0 {
+                    join_readers(block)?;
+                }
+                store_packed(block, 0, stage, &values[rows.stores[1].index()])?;
+            }
+
+            self.tmem_complete(block, Tcgen05WaitKind::Store)?;
+
+            join_readers(block)?;
+
+            self.when(block, leader, |block| {
+                if let Some(signal) = barriers.early_release() {
+                    self.integer_intrinsic(block, "llvm.nvvm.mbarrier.arrive.shared", &[signal], 64)?;
+                }
+                self.signal_leader(block, barriers, Completion::Transformed)
+            })?;
+
+            self.acquire_split_product(block, barriers, Completion::Projected(1), phase)?;
+            if let Some(completion) = barriers.late_rows() {
+                self.wait_cluster_barrier(block, completion, phase)?;
+            }
+
+            // A stage is one quadrant of the reduction input. Both groups write adjacent fragments of the same row.
+            // XOR the group offset into the existing 128-byte swizzle.
+            let bytes = self.integer(block, 32, (fragment * 2) as u64)?;
+            let part = append(block, arith::muli(warp_group, bytes, location)?)?;
+            let keep = append(block, arith::xori(target, part, location)?)?;
+            let keep = append(block, arith::addi(exchange, keep, location)?)?;
+            let send = append(block, arith::xori(offset, part, location)?)?;
+            let send = append(block, arith::addi(first, send, location)?)?;
+            let first_rank = append(block, arith::cmpi(rank, zero, IntegerComparisonPredicate::Equal, location)?)?;
+            let second_rank = append(block, arith::cmpi(rank, one, IntegerComparisonPredicate::Equal, location)?)?;
+            for (stage, values) in strips.iter_mut().enumerate() {
+                let first = stage * stage_columns;
+                if fragment_read_joins {
+                    self.load_projections(block, rows, source, |i| projections[i], first, &widths, values)?;
+                } else {
+                    evaluate(block, &widths, values, first, false)?;
+                }
+
+                if stage != 0 {
+                    // The next reader join fences every prior access, including the first stage's packed stores in the
+                    // lower tensor columns.
+                    self.tmem_complete(block, Tcgen05WaitKind::Store)?;
+                }
+
+                join_readers(block)?;
+                if fragment_read_joins {
+                    // Publication protects the shared inputs independently of the tensor reader join.
+                    evaluate(block, &widths, values, first, true)?;
+                }
+
+                if stage == 0 {
+                    self.when(block, previous, |block| {
+                        self.acquire_split_product(block, barriers, Completion::Reduced, alternate)
+                    })?;
+                }
+
+                let update = &values[rows.stores[0].index()];
+                store_packed(block, 1, stage, update)?;
+                let keep_here = if stage == 0 { first_rank } else { second_rank };
+                self.when(block, keep_here, |block| store_shared(block, keep, update))?;
+            }
+
+            // The local matrix product consumes only tensor memory. One lane per warp publishes its stores without
+            // waiting for the outgoing shared buffer.
+            self.tmem_complete(block, Tcgen05WaitKind::Store)?;
+            signal_warp(block, Completion::Partial(1))?;
+
+            // The second block's previous send is acquired through the reduction. Its peer needs a separate
+            // acknowledgment from the relay before writing the same bytes.
+            let wait = append(block, arith::andi(previous, first_rank, location)?)?;
+            self.when(block, wait, |block| {
+                self.wait_cluster_barrier(block, barriers.completion(SOURCE_RELEASED), alternate)
+            })?;
+
+            let [left, right] = strips.as_slice() else { unreachable!() };
+            let update = rows.stores[0].index();
+            self.when(block, first_rank, |block| store_shared(block, send, &right[update]))?;
+            return self.when(block, second_rank, |block| store_shared(block, send, &left[update]));
+        }
+
         let mut publish = |block: &mut DetachedBlock<'c, 't>, widths: &[usize]| -> Result<(), Error> {
+            // With both projections advanced, the reduction may overwrite the upper half of the first projection as
+            // soon as both blocks have read it. Acquire the full row before evaluating the strips so the reduction can
+            // overlap that computation.
+            let release = wide && reuse && widths[rows.stores[1].index()] != 0;
+            if release {
+                let vector = self.tmem_load_vector(block, source, projections[0], width)?;
+                self.tmem_fence(block, Tcgen05FenceKind::Before)?;
+                self.join_split_product_rows(block, barriers, None)?;
+                let (iteration, _) = early.unwrap();
+                let zero = self.integer(block, 32, 0)?;
+                let active =
+                    append(block, arith::cmpi(iteration, zero, IntegerComparisonPredicate::NotEqual, location)?)?;
+                let first = self.index(block, 0)?;
+                let leader =
+                    append(block, arith::cmpi(self.thread, first, IntegerComparisonPredicate::Equal, location)?)?;
+                let issue = append(block, arith::andi(active, leader, location)?)?;
+                self.when(block, issue, |block| self.signal_leader(block, barriers, READERS_DONE))?;
+
+                let element = self.mlir_context.float32_type().as_ref();
+                for column in 0..width {
+                    let index = self.integer(block, 32, column as u64)?;
+                    let value = append(block, llvm::extract_element(vector, index, element, location)?)?;
+                    strips[column / strip][rows.products[0].index()].push(value);
+                }
+            }
+
             for (i, values) in strips.iter_mut().enumerate() {
-                evaluate(block, widths, values, i * strip)?;
+                evaluate(block, widths, values, i * strip, release)?;
             }
 
             if wide {
+                // Both groups write the lower half. Join after completing the reads so the high group cannot destroy
+                // a live input of the low group. The first publication already joined before it released the upper
+                // columns to the reduction.
+                if reuse && !release {
+                    self.tmem_fence(block, Tcgen05FenceKind::Before)?;
+                    self.join_split_product_rows(block, barriers, None)?;
+                }
+
+                let packed_offset = if reuse { 0 } else { PACKED_OFFSET };
                 let columns = self.integer(block, 32, (width / 2) as u64)?;
                 let destination = self.row_major_index(block, warp_group, columns, lane)?;
                 let result_type = self.tmem_words(width / 2)?;
@@ -957,11 +1663,8 @@ impl<'c, 't> Lowering<'c, 't> {
                     // The first projection feeds the second store, and the second projection feeds the first.
                     let row = strips.iter().flat_map(|values| values[id.index()].iter().copied()).collect::<Vec<_>>();
                     let source = self.register_vector(block, &row, DataType::BF16)?;
-                    let packed =
-                        append(block, vector::bit_cast(vector::BitCastArguments { source, result_type }, location)?)?;
-                    // Each lane has waited for its own loads. Centering the packed row keeps both halves
-                    // within the columns read by their respective owners, so the groups need no join here.
-                    self.tmem_store_vector(block, destination, (1 - position) * height + PACKED_OFFSET, packed)?;
+                    let packed = append(block, vector::bit_cast(BitCastArguments { source, result_type }, location)?)?;
+                    self.tmem_store_vector(block, destination, projections[1 - position] + packed_offset, packed)?;
                     if position == 0 {
                         let send = append(block, arith::addi(first, offset, location)?)?;
                         let keep = append(block, arith::addi(exchange, target, location)?)?;
@@ -975,7 +1678,8 @@ impl<'c, 't> Lowering<'c, 't> {
                         }
                     }
                 }
-                return self.tmem_complete(block, nvvm::Tcgen05WaitKind::Store);
+
+                return self.tmem_complete(block, Tcgen05WaitKind::Store);
             }
 
             let values = &strips[0];
@@ -1007,28 +1711,20 @@ impl<'c, 't> Lowering<'c, 't> {
                 direct.append_operation(scf::r#yield(&[], location)?)?;
                 block.append_operation(scf::r#if(local, &[], direct.try_into()?, None, location)?)?;
             }
+
             Ok(())
         };
 
-        if let Some(phase) = early {
-            // Compute everything the second store needs in the first pass. A zero width tells the second pass
-            // to reuse the value already computed for that strip.
-            let mut initial = rows.required_widths(body, [rows.stores[1]], None);
-            for (required, remaining) in initial.iter_mut().zip(&mut widths) {
-                if *required != 0 {
-                    *required = std::mem::take(remaining);
-                }
-            }
-
-            publish(block, &initial)?;
+        if let Some((iteration, phase)) = early {
+            publish(block, initial.as_ref().unwrap())?;
 
             // With 256 rows the first update reads the packed projection directly from tensor memory.
             // Only the second publication also writes shared memory for the exchange between blocks.
             if wide {
-                self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
+                self.tmem_fence(block, Tcgen05FenceKind::Before)?;
                 self.join_split_product_rows(block, barriers, None)?;
             } else {
-                self.join_split_product_rows(block, barriers, Some(nvvm::SharedSpace::Cta))?;
+                self.join_split_product_rows(block, barriers, Some(SharedSpace::Cta))?;
             }
 
             let zero = self.index(block, 0)?;
@@ -1036,14 +1732,28 @@ impl<'c, 't> Lowering<'c, 't> {
             self.when(block, leader, |block| self.signal_leader(block, barriers, Completion::Transformed))?;
             self.acquire_split_product(block, barriers, Completion::Projected(1), phase)?;
 
-            if let Some(iteration) = reuse {
+            if wide || reuse {
                 let zero = self.integer(block, 32, 0)?;
                 let one = self.integer(block, 32, 1)?;
                 let previous =
                     append(block, arith::cmpi(iteration, zero, IntegerComparisonPredicate::NotEqual, location)?)?;
                 self.when(block, previous, |block| {
                     let alternate = append(block, arith::xori(phase, one, location)?)?;
-                    self.acquire_split_product(block, barriers, Completion::Reduced, alternate)
+                    // The issuer acquired the read of the peer's source directly. In the opposite direction the leader
+                    // must also acquire the peer's acknowledgment before reusing its outgoing slot.
+                    if wide {
+                        let local =
+                            append(block, arith::cmpi(rank, zero, IntegerComparisonPredicate::Equal, location)?)?;
+                        self.when(block, local, |block| {
+                            self.wait_cluster_barrier(block, barriers.completion(SOURCE_RELEASED), alternate)
+                        })?;
+                    }
+
+                    if reuse {
+                        self.acquire_split_product(block, barriers, Completion::Reduced, alternate)?;
+                    }
+
+                    Ok(())
                 })?;
             }
         }
@@ -1095,7 +1805,7 @@ impl<'c, 't> Lowering<'c, 't> {
             |block: &mut DetachedBlock<'c, 't>, i: usize, values: &[_], row, column, target| -> Result<(), Error> {
                 let values = self.register_vector(block, values, DataType::F32)?;
                 let (codes, scale) = self.quantize_mxfp8_row(block, values, 32)?;
-                let arguments = vector::BitCastArguments { source: codes, result_type: self.tmem_words(8)? };
+                let arguments = BitCastArguments { source: codes, result_type: self.tmem_words(8)? };
                 let words = append(block, vector::bit_cast(arguments, location)?)?;
                 let local = append(block, arith::remui(row, half, location)?)?;
                 let index = self.swizzled_index(block, local, column, 128, 1, 32)?;
@@ -1148,17 +1858,16 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Loads a range of columns of each needed projection from tensor memory and appends the elements to `values`.
     ///
-    /// The projections occupy consecutive ranges of `columns` tensor memory columns, with one `F32` element per column.
-    /// The function reads as many columns of each projection as `widths` requests, starting at its column `first`. The
-    /// address `lane` is the start of the first projection in the rows of the current warp, and every thread of the
-    /// warp must take part in the load.
+    /// The function reads as many columns of each projection as `widths` requests, starting `first` columns after the
+    /// offset returned by `column`. Each offset is relative to `lane` in the rows of the current warp. Every thread of
+    /// the warp must take part in the load.
     #[allow(clippy::too_many_arguments)]
     fn load_projections(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         rows: &Rows,
         lane: KernelValue<'c, 't>,
-        columns: usize,
+        column: impl Fn(usize) -> usize,
         first: usize,
         widths: &[usize],
         values: &mut [Vec<KernelValue<'c, 't>>],
@@ -1170,7 +1879,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             let width = widths[id.index()];
-            let strip = self.tmem_load_vector(block, lane, position * columns + first, width)?;
+            let strip = self.tmem_load_vector(block, lane, column(position) + first, width)?;
             for column in 0..width {
                 let index = self.integer(block, 32, column as u64)?;
                 values[id.index()].push(append(block, llvm::extract_element(strip, index, element, self.location)?)?);
@@ -1569,6 +2278,13 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let array = |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().unwrap().clone();
 
+        let reassociate = self.reassociated_rows && rows.can_reassociate();
+        let (fuse, polynomial) = match self.exponential {
+            Exponential::Default | Exponential::Approximate => (false, None),
+            Exponential::FusedDifferences | Exponential::BaseTwoDifferences => (true, None),
+            Exponential::Mixed(cubic) => (true, Some(cubic)),
+        };
+        let fuse = fuse && rows.can_fuse_differences();
         let location = self.location;
         for (index, atom) in body.atoms().iter().enumerate() {
             let width = widths[index];
@@ -1648,6 +2364,9 @@ impl<'c, 't> Lowering<'c, 't> {
                                 vec![self.iota(block, coordinate, data_type)?; width]
                             }
                         }
+                        ArrayOperation::Select(_) if rows.projection_mask == Some(*output) => {
+                            broadcast(input(1), width)
+                        }
                         ArrayOperation::Select(_)
                             if Some(inputs[0]) == rows.predicate
                                 && let Some(all) = all =>
@@ -1692,13 +2411,106 @@ impl<'c, 't> Lowering<'c, 't> {
                         | ArrayOperation::Transpose(_)
                         | ArrayOperation::Broadcast(_)
                         | ArrayOperation::BroadcastLike(_) => broadcast(input(0), width),
+                        ArrayOperation::Reduce(reduction)
+                            if reassociate
+                                && data_type == DataType::F32
+                                && matches!(reduction.kind(), ReductionKind::Sum | ReductionKind::Max) =>
+                        {
+                            vec![self.reassociate_row(block, reduction.kind(), input(0))?]
+                        }
                         ArrayOperation::Reduce(reduction) => {
                             vec![self.reduce_row(block, reduction.kind(), data_type, input(0))?]
                         }
                         ArrayOperation::Compare(compare) if rows.relative[output.index()] => {
                             self.compare_columns(block, input(0), input(1)[0], compare.direction())?
                         }
-                        ArrayOperation::Sub(_) if data_type == DataType::F32 && width.is_multiple_of(2) => {
+                        ArrayOperation::Exp(_)
+                            if fuse
+                                && width.is_multiple_of(2)
+                                && let Some((_, [x, y])) = rows.differences.iter().find(|(id, _)| id == output) =>
+                        {
+                            // Preserve the subtraction for any other users. Only the exponential consumes the fused
+                            // argument. Each lane rounds the subtrahend first.
+                            let scale = self.literal(block, data_type, u64::from(LOG2_E.to_bits()))?;
+                            let scales = self.register_vector(block, &[scale, scale], data_type)?;
+                            let element = self.mlir_context.float32_type().as_ref();
+                            let mut row = Vec::with_capacity(width);
+                            let mixed =
+                                polynomial.zip(start.paired_column).filter(|_| rows.widths[output.index()] == 128);
+                            for column in (0..width).step_by(2) {
+                                let columns = |id: AtomId| match values[id.index()].as_slice() {
+                                    [scalar] => [*scalar; 2],
+                                    row => [row[column], row[column + 1]],
+                                };
+
+                                let lhs = self.register_vector(block, &columns(*x), data_type)?;
+                                let scaled = if rows.projection_mask == Some(*y)
+                                    && let Some(shift) = rows.base_two_shift
+                                {
+                                    self.register_vector(block, &columns(shift), data_type)?
+                                } else {
+                                    let rhs = self.register_vector(block, &columns(*y), data_type)?;
+                                    append(block, arith::mulf(rhs, scales, location)?)?
+                                };
+
+                                let negative = append(block, arith::negf(scaled, location)?)?;
+                                let pair = self.row_fma(block, [lhs, scales, negative])?;
+                                let polynomial =
+                                    mixed.filter(|(policy, first)| policy.pairs() & (1 << ((first + column) / 2)) != 0);
+                                let pair = match polynomial {
+                                    Some((policy, _)) => self.cubic_exp2(block, pair, policy)?,
+                                    None => pair,
+                                };
+
+                                self.unpack_row_pair(block, pair, element, &mut row)?;
+
+                                if mixed.is_some() && polynomial.is_none() {
+                                    for value in &mut row[column..] {
+                                        *value =
+                                            self.intrinsic(block, "llvm.nvvm.ex2.approx.ftz", &[*value], element)?;
+                                    }
+                                }
+                            }
+
+                            if mixed.is_none() {
+                                for value in &mut row {
+                                    *value = self.intrinsic(block, "llvm.nvvm.ex2.approx.ftz", &[*value], element)?;
+                                }
+                            }
+
+                            row
+                        }
+                        ArrayOperation::Exp(exp)
+                            if reassociate
+                                && self.exponential != Exponential::Default
+                                && exp.accuracy() == Accuracy::Default
+                                && data_type == DataType::F32
+                                && width.is_multiple_of(2)
+                                && input(0).len() == width =>
+                        {
+                            // Only pair the scale multiplications. Each exponential still rounds its own scaled input.
+                            let scale = self.literal(block, data_type, u64::from(LOG2_E.to_bits()))?;
+                            let scales = self.register_vector(block, &[scale, scale], data_type)?;
+                            let element = self.mlir_context.float32_type().as_ref();
+
+                            let mut row = Vec::with_capacity(width);
+                            for columns in input(0).as_chunks::<2>().0 {
+                                let source = self.register_vector(block, columns, data_type)?;
+                                let pair = append(block, arith::mulf(source, scales, location)?)?;
+                                self.unpack_row_pair(block, pair, element, &mut row)?;
+                            }
+
+                            for value in &mut row {
+                                *value = self.intrinsic(block, "llvm.nvvm.ex2.approx.ftz", &[*value], element)?;
+                            }
+
+                            row
+                        }
+                        ArrayOperation::Sub(_) | ArrayOperation::Add(_) | ArrayOperation::Mul(_)
+                            if data_type == DataType::F32
+                                && width.is_multiple_of(2)
+                                && (fuse || matches!(operation, ArrayOperation::Sub(_))) =>
+                        {
                             let element = self.mlir_context.float32_type().as_ref();
                             let mut row = Vec::with_capacity(width);
 
@@ -1710,7 +2522,11 @@ impl<'c, 't> Lowering<'c, 't> {
                             for column in (0..width).step_by(2) {
                                 let left = self.register_vector(block, &columns(0, column), data_type)?;
                                 let right = self.register_vector(block, &columns(1, column), data_type)?;
-                                let pair = append(block, arith::subf(left, right, location)?)?;
+                                let pair = match operation {
+                                    ArrayOperation::Add(_) => append(block, arith::addf(left, right, location)?)?,
+                                    ArrayOperation::Mul(_) => append(block, arith::mulf(left, right, location)?)?,
+                                    _ => append(block, arith::subf(left, right, location)?)?,
+                                };
                                 self.unpack_row_pair(block, pair, element, &mut row)?;
                             }
 
@@ -1778,6 +2594,95 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
+    /// Compute the floor with one packed, downward-rounded addition. At 3 × 2²² the spacing of adjacent `F32` numbers
+    /// is one, and the low bits of the biased result encode the integer exponent. Shift these bits into the exponent
+    /// field of the cubic evaluated on the remainder.
+    fn cubic_exp2(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        argument: KernelValue<'c, 't>,
+        policy: CubicExp2,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let [c0, c1, c2, c3] = policy.coefficients().map(|bits| u64::from(bits) * 0x1_0000_0001);
+        let assembly = format!(
+            r#"{{
+            .reg .b32 x, y, a, b;
+            .reg .b64 z, bias, whole, frac, p, c;
+            mov.b64 {{x, y}}, $1;
+            max.f32 x, x, 0fC2FE0000;
+            max.f32 y, y, 0fC2FE0000;
+            mov.b64 z, {{x, y}};
+            mov.b64 bias, 0x4b4000004b400000;
+            add.rm.f32x2 whole, z, bias;
+            sub.rn.f32x2 frac, whole, bias;
+            sub.rn.f32x2 frac, z, frac;
+            mov.b64 p, 0x{c3:016x};
+            mov.b64 c, 0x{c2:016x};
+            fma.rn.f32x2 p, p, frac, c;
+            mov.b64 c, 0x{c1:016x};
+            fma.rn.f32x2 p, p, frac, c;
+            mov.b64 c, 0x{c0:016x};
+            fma.rn.f32x2 p, p, frac, c;
+            mov.b64 {{x, y}}, whole;
+            mov.b64 {{a, b}}, p;
+            shl.b32 x, x, 23;
+            shl.b32 y, y, 23;
+            add.u32 a, a, x;
+            add.u32 b, b, y;
+            mov.b64 $0, {{a, b}};
+        }}"#
+        );
+        let word = self.mlir_context.signless_integer_type(64).as_ref();
+        let packed = append(block, llvm::bitcast(argument, word, self.location)?)?;
+        let result = append(
+            block,
+            llvm::inline_asm(
+                &[packed],
+                word,
+                self.mlir_context.string_attribute(assembly.as_str()).as_ref(),
+                self.mlir_context.string_attribute("=l,l").as_ref(),
+                false,
+                false,
+                None,
+                None,
+                None,
+                self.location,
+            )?,
+        )?;
+        append(block, llvm::bitcast(result, argument.r#type()?, self.location)?)
+    }
+
+    /// Keeps the two `F32` lanes of a row difference together. LLVM otherwise scalarizes the vector FMA before
+    /// instruction selection. A bitcast preserves the lane order in each 64-bit register.
+    fn row_fma(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        inputs: [KernelValue<'c, 't>; 3],
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let pair = inputs[0].r#type()?;
+        let word = self.mlir_context.signless_integer_type(64).as_ref();
+        let mut packed = inputs;
+        for value in &mut packed {
+            *value = append(block, llvm::bitcast(*value, word, self.location)?)?;
+        }
+        let product = append(
+            block,
+            llvm::inline_asm(
+                &packed,
+                word,
+                self.mlir_context.string_attribute("fma.rn.f32x2 $0, $1, $2, $3;").as_ref(),
+                self.mlir_context.string_attribute("=l,l,l,l").as_ref(),
+                false,
+                false,
+                None,
+                None,
+                None,
+                self.location,
+            )?,
+        )?;
+        append(block, llvm::bitcast(product, pair, self.location)?)
+    }
+
     /// Makes both columns of a packed result available to subsequent scalar operations and ordered reductions.
     fn unpack_row_pair(
         &self,
@@ -1823,6 +2728,59 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         Ok(row)
+    }
+
+    /// Reduces a complete `F32` row using eight independent accumulators. Each lane visits every eighth column. The
+    /// caller selects only sums and maxima of rows comprising whole groups of eight. The final operation includes the
+    /// identity so that a sum of negative zeros still returns positive zero.
+    fn reassociate_row(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        kind: ReductionKind,
+        row: &[KernelValue<'c, 't>],
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let identity = self.literal(block, DataType::F32, reduction_identity(kind, DataType::F32))?;
+        let (first, remaining) = row.split_first_chunk::<8>().unwrap();
+        let partial = if kind == ReductionKind::Sum {
+            // Combine adjacent pairs before adding the two lanes. This preserves the pairing used to round the same
+            // elements for a matrix product while keeping the unrounded values for the sum.
+            let mut sums = [
+                self.register_vector(block, &first[0..2], DataType::F32)?,
+                self.register_vector(block, &first[2..4], DataType::F32)?,
+                self.register_vector(block, &first[4..6], DataType::F32)?,
+                self.register_vector(block, &first[6..8], DataType::F32)?,
+            ];
+            for group in remaining.as_chunks::<8>().0 {
+                for (sum, pair) in sums.iter_mut().zip(group.as_chunks::<2>().0) {
+                    let pair = self.register_vector(block, pair, DataType::F32)?;
+                    *sum = append(block, arith::addf(*sum, pair, self.location)?)?;
+                }
+            }
+
+            let left = append(block, arith::addf(sums[0], sums[1], self.location)?)?;
+            let right = append(block, arith::addf(sums[2], sums[3], self.location)?)?;
+            let pair = append(block, arith::addf(left, right, self.location)?)?;
+            let mut lanes = Vec::with_capacity(2);
+            self.unpack_row_pair(block, pair, self.mlir_context.float32_type().as_ref(), &mut lanes)?;
+            append(block, arith::addf(lanes[0], lanes[1], self.location)?)?
+        } else {
+            let mut maxima = *first;
+            for group in remaining.as_chunks::<8>().0 {
+                for (maximum, &value) in maxima.iter_mut().zip(group) {
+                    *maximum = self.combine(block, kind, DataType::F32, None, *maximum, value)?;
+                }
+            }
+
+            for count in [4, 2, 1] {
+                for i in 0..count {
+                    maxima[i] = self.combine(block, kind, DataType::F32, None, maxima[2 * i], maxima[2 * i + 1])?;
+                }
+            }
+
+            maxima[0]
+        };
+
+        self.combine(block, kind, DataType::F32, None, identity, partial)
     }
 
     /// Reduces the elements of one row to a scalar.
@@ -1898,6 +2856,9 @@ impl<'c, 't> RowValues<'c, 't> {
 /// Coordinates in the original arrays of the first element that a thread evaluates.
 #[derive(Copy, Clone)]
 struct RowStart<'c, 't> {
+    /// Absolute column of a fragment of a row with prefix publication.
+    paired_column: Option<usize>,
+
     /// Row that the thread owns.
     row: KernelValue<'c, 't>,
 
@@ -2087,6 +3048,7 @@ mod tests {
     use ryft_core::{ArrayType, bf16};
     use ryft_kernels::KernelDefinition;
     use ryft_macros::kernel;
+    use ryft_mlir::dialects::func::FuncAttributes;
     use ryft_mlir::dialects::{builtin, func};
     use ryft_mlir::{Block, Context, Operation, Value};
 
@@ -2464,7 +3426,7 @@ mod tests {
 
         // Fold the emitted arithmetic to check its results independently of the order of the XOR inputs.
         let predicate = context.signless_integer_type(1).as_ref();
-        let attributes = func::FuncAttributes {
+        let attributes = FuncAttributes {
             arguments: vec![index.into(), index.into()],
             results: vec![predicate.into(); results.len()],
             ..Default::default()
@@ -2480,5 +3442,70 @@ mod tests {
         let [result] = named_operations(&module, "func.return");
         let values = result.operand_values().map(|value| integer_constant(value.unwrap()) != 0).collect::<Vec<_>>();
         assert_eq!(values, expected);
+    }
+
+    #[test]
+    fn test_lowering_reassociate_row() {
+        let context = Context::new();
+        let location = context.unknown_location();
+        let index = context.index_type().as_ref();
+        let element = context.float32_type().as_ref();
+        let mut inputs = vec![(index, location); 2];
+        inputs.extend([(element, location); 128]);
+        let mut block = context.block(&inputs);
+        let lowering = lowering(&context, block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref());
+        let row = (2..130).map(|i| block.argument(i).unwrap().as_ref()).collect::<Vec<_>>();
+
+        // Each maximum visits columns with a common remainder modulo eight. The final three levels combine neighbors.
+        let maximum = lowering.reassociate_row(&mut block, ReductionKind::Max, &row).unwrap();
+        let mut maxima = vec![producer(maximum).operand_value(1).unwrap()];
+        for _ in 0..3 {
+            maxima = maxima
+                .into_iter()
+                .flat_map(|value| {
+                    let operation = producer(value);
+                    assert_eq!(operation.name().as_str(), Ok("arith.maximumf"));
+                    [operation.operand_value(0).unwrap(), operation.operand_value(1).unwrap()]
+                })
+                .collect();
+        }
+        for group in row[8..].rchunks_exact(8) {
+            for (maximum, &column) in maxima.iter_mut().zip(group) {
+                let operation = producer(*maximum);
+                assert_eq!(operation.operand_value(1).unwrap(), column);
+                *maximum = operation.operand_value(0).unwrap();
+            }
+        }
+        assert_eq!(maxima, row[..8]);
+
+        // The two scalar inputs of the last addition must come from the same pair. Walk the paired tree back to the
+        // four independent accumulators and check every column of every pair in reverse order.
+        let sum = lowering.reassociate_row(&mut block, ReductionKind::Sum, &row).unwrap();
+        let identity = producer(sum);
+        assert_eq!(integer_constant(producer(identity.operand_value(0).unwrap()).operand_value(0).unwrap()), 0);
+        let scalar = producer(identity.operand_value(1).unwrap());
+        let [even, odd] = [0, 1].map(|i| producer(scalar.operand_value(i).unwrap()));
+        assert_eq!(integer_constant(even.operand_value(1).unwrap()), 0);
+        assert_eq!(integer_constant(odd.operand_value(1).unwrap()), 1);
+        assert_eq!(even.operand_value(0).unwrap(), odd.operand_value(0).unwrap());
+        let pair = producer(even.operand_value(0).unwrap());
+        for i in 0..4 {
+            let half = producer(pair.operand_value(i / 2).unwrap());
+            let mut partial = half.operand_value(i % 2).unwrap();
+            for group in (0..16).rev() {
+                let mut columns = partial;
+                if group > 0 {
+                    let addition = producer(partial);
+                    assert_eq!(addition.name().as_str(), Ok("arith.addf"));
+                    columns = addition.operand_value(1).unwrap();
+                    partial = addition.operand_value(0).unwrap();
+                }
+                let high = producer(columns);
+                let low = producer(high.operand_value(0).unwrap());
+                let start = 8 * group + 2 * i;
+                assert_eq!(low.operand_value(1).unwrap(), row[start]);
+                assert_eq!(high.operand_value(1).unwrap(), row[start + 1]);
+            }
+        }
     }
 }
