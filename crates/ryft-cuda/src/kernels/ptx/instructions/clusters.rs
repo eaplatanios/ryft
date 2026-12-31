@@ -4,6 +4,7 @@ use crate::kernels::ptx::builder::KernelBuilder;
 use crate::kernels::ptx::instructions::registers::Axis;
 use crate::kernels::ptx::instructions::transaction_barriers::TransactionBarrier;
 use crate::kernels::ptx::instructions::{Effect, InputKind, InstructionFamily, Operand, Operation, Variation};
+use crate::kernels::ptx::targets::Capability;
 use crate::kernels::ptx::transactions::{BarrierBlocks, BarrierReference, TransactionEffect};
 use crate::kernels::ptx::types::{AddressSpace, RegisterClass, Shared};
 use crate::kernels::ptx::values::{Pointer, Predicate, Value};
@@ -71,6 +72,13 @@ impl InstructionFamily for ClusterOperation {
             // Every warp reads the same answer, because the transaction barrier separates it from the next request.
             Self::LoadClaim => Variation::Block,
             _ => inputs.iter().copied().max().unwrap_or(Variation::Block),
+        }
+    }
+
+    fn capability(&self) -> Option<Capability> {
+        match self {
+            Self::Request(barrier) if barrier.blocks() == BarrierBlocks::All => Some(Capability::ClusterClaims),
+            _ => None,
         }
     }
 

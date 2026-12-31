@@ -12,6 +12,7 @@ use std::iter::{once, repeat_n};
 use crate::kernels::ptx::builder::KernelBuilder;
 use crate::kernels::ptx::instructions::transaction_barriers::TransactionBarrier;
 use crate::kernels::ptx::instructions::{Effect, InputKind, InstructionFamily, Operand, Operation, Variation};
+use crate::kernels::ptx::targets::Capability;
 use crate::kernels::ptx::tensor_memory::{TENSOR_MEMORY_COLUMNS, TensorRange};
 use crate::kernels::ptx::transactions::{BarrierBlocks, BarrierReference, TransactionEffect};
 use crate::kernels::ptx::types::{AddressSpace, RegisterClass};
@@ -221,11 +222,12 @@ impl TensorCoreOperation {
 impl InstructionFamily for TensorCoreOperation {
     fn inputs(&self) -> Vec<InputKind> {
         let address = InputKind::Register(RegisterClass::Bits32);
+        let common_address = InputKind::Uniform(RegisterClass::Bits32, "the address in tensor memory");
         match self {
             Self::Allocate(_) => vec![InputKind::Memory(AddressSpace::Shared)],
-            Self::Release(_) | Self::Load(_) => vec![InputKind::Uniform(RegisterClass::Bits32)],
+            Self::Release(_) | Self::Load(_) => vec![common_address],
             Self::Store(access) => {
-                let mut inputs = vec![InputKind::Uniform(RegisterClass::Bits32)];
+                let mut inputs = vec![common_address];
                 inputs.extend(repeat_n(address, access.registers()));
                 inputs
             }
@@ -299,6 +301,10 @@ impl InstructionFamily for TensorCoreOperation {
 
     fn variation(&self, _inputs: &[Variation]) -> Variation {
         Variation::Thread
+    }
+
+    fn capability(&self) -> Option<Capability> {
+        Some(Capability::TensorMemory)
     }
 
     fn mnemonic(&self) -> String {
@@ -379,7 +385,7 @@ impl KernelBuilder<'_> {
     /// wait at a transaction barrier or a named barrier. A handover of columns has a fence on both sides.
     ///
     /// ```text
-    ///   warp that stores or loads                               thread that relies on it
+    ///   Warp that Stores or Loads                               Thread that Relies on it
     ///   ─────────────────────────                               ────────────────────────
     ///   k.wait_for_tensor_stores()
     ///   k.tensor_fence(TensorFence::BeforeSynchronization)

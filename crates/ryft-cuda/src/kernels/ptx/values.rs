@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::fmt::{Debug, Formatter};
 use std::marker::PhantomData;
-use std::ops::{BitAnd, BitOr, BitXor, Not};
+use std::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Not, Rem, Sub};
 
 use crate::kernels::ptx::builder::KernelBuilder;
 use crate::kernels::ptx::instructions::arithmetic::ArithmeticOperation;
@@ -165,6 +165,27 @@ impl BitXor for Predicate<'_> {
         self.logical(BitOperation::Xor(RegisterClass::Predicate), other)
     }
 }
+
+/// Integer on the host or on the device.
+///
+/// Functions that compute coordinates are generic over this trait. Kernels call them with device values, and tests and
+/// launches call the same functions with numbers.
+pub trait Coordinate:
+    Copy
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Add<u32, Output = Self>
+    + Sub<u32, Output = Self>
+    + Mul<u32, Output = Self>
+    + Div<u32, Output = Self>
+    + Rem<u32, Output = Self>
+    + BitXor<u32, Output = Self>
+{
+}
+
+impl Coordinate for u32 {}
+
+impl Coordinate for Value<'_, u32> {}
 
 /// Host number or device value that converts to a [`Value`] of element type `T`. Host numbers become immediates.
 pub trait IntoValue<'k, T: Element> {

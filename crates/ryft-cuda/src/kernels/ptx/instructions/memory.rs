@@ -10,7 +10,7 @@ use std::iter::repeat_n;
 use crate::kernels::ptx::emission::PtxVersion;
 use crate::kernels::ptx::instructions::{Effect, InputKind, InstructionFamily, Operand, Operation, Variation};
 use crate::kernels::ptx::types::{
-    AddressSpace, ClusterShared, Element, ElementType, RegisterClass, Shared, Space, WritableSpace,
+    AddressSpace, ClusterShared, Element, ElementType, Global, RegisterClass, Shared, Space, WritableSpace,
 };
 use crate::kernels::ptx::values::{IntoValue, Pointer, Value};
 
@@ -41,6 +41,9 @@ pub(crate) enum MemoryOperation {
         count: u32,
     },
 
+    /// Atomic addition of an `f32` value to an element in global memory.
+    AtomicAdd,
+
     /// Load of a scalar or pointer parameter.
     LoadParameter(ElementType),
 
@@ -69,6 +72,9 @@ impl InstructionFamily for MemoryOperation {
                 inputs.extend(repeat_n(value, *count as usize));
                 inputs
             }
+            Self::AtomicAdd => {
+                vec![InputKind::Memory(AddressSpace::Global), InputKind::Value(RegisterClass::Bits32)]
+            }
             Self::LoadParameter(_) | Self::ParameterAddress | Self::AddressOf(_) => vec![InputKind::Symbol],
             Self::ClusterAddress => {
                 vec![InputKind::Register(RegisterClass::Bits32), InputKind::Value(RegisterClass::Bits32)]
@@ -79,7 +85,7 @@ impl InstructionFamily for MemoryOperation {
     fn outputs(&self) -> Vec<RegisterClass> {
         match self {
             Self::Load { class, count, .. } => vec![*class; *count as usize],
-            Self::Store { .. } => vec![],
+            Self::Store { .. } | Self::AtomicAdd => vec![],
             Self::LoadParameter(r#type) => vec![r#type.register_class()],
             Self::ParameterAddress => vec![RegisterClass::Bits64],
             Self::AddressOf(space) => vec![space.address_type().register_class()],
@@ -114,6 +120,7 @@ impl InstructionFamily for MemoryOperation {
         match self {
             Self::Load { space, .. } => vec![Effect::Read(*space)],
             Self::Store { space, .. } => vec![Effect::Write(*space)],
+            Self::AtomicAdd => vec![Effect::Write(AddressSpace::Global)],
             Self::LoadParameter(_) | Self::ParameterAddress | Self::AddressOf(_) | Self::ClusterAddress => vec![],
         }
     }
@@ -148,6 +155,7 @@ impl InstructionFamily for MemoryOperation {
         match self {
             Self::Load { space, class, count } => format!("ld.{}{}.{}", space.name(), vector(count), class.name()),
             Self::Store { space, class, count } => format!("st.{}{}.{}", space.name(), vector(count), class.name()),
+            Self::AtomicAdd => "red.global.add.f32".to_string(),
             Self::LoadParameter(r#type) => format!("ld.param.{}", r#type.register_class().name()),
             Self::ParameterAddress => "cvta.param.u64".to_string(),
             Self::AddressOf(space) => format!("mov.{}", space.address_type().register_class().name()),
@@ -164,6 +172,7 @@ impl InstructionFamily for MemoryOperation {
         match self {
             Self::Load { .. } => format!("{mnemonic} {}, {}", vector(outputs), inputs[0]),
             Self::Store { .. } => format!("{mnemonic} {}, {}", inputs[0], vector(&inputs[1..])),
+            Self::AtomicAdd => format!("{mnemonic} {}", inputs.join(", ")),
             Self::LoadParameter(_) => format!("{mnemonic} {}, [{}]", outputs[0], inputs[0]),
             Self::ParameterAddress => {
                 let output = &outputs[0];
@@ -222,6 +231,22 @@ impl<'k, S: WritableSpace, T: Element> Pointer<'k, S, T> {
     }
 }
 
+impl<'k> Pointer<'k, Global, f32> {
+    /// Adds `value` to the element. The update is atomic, so all threads on the device can add to the same element.
+    ///
+    /// The order of the additions is not fixed, so the last bits of a sum can differ between runs. Subnormal numbers
+    /// count as zero. The addition does not order other memory accesses, and the thread does not wait for it. To add
+    /// a tile or an array from shared memory, use [`TensorTiles::add`](crate::kernels::ptx::TensorTiles::add) or
+    /// [`Pointer::add_bulk`].
+    #[track_caller]
+    pub fn atomic_add(self, value: impl IntoValue<'k, f32>) {
+        let operation = MemoryOperation::AtomicAdd;
+        let memory = self.memory(&operation.mnemonic(), 4, 4);
+        let value = value.into_value(self.kernel()).operand();
+        self.kernel().record(Operation::Memory(operation), vec![memory, value]);
+    }
+}
+
 impl<'k, T: Element> Pointer<'k, Shared, T> {
     /// Returns the pointer to the same offset in the shared memory of the block with the given rank in the cluster. The
     /// verifier checks a rank that follows from constants and the rank of the executing block. The author ensures that
@@ -240,9 +265,11 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use crate::kernels::ptx::builder::KernelBuilder;
-    use crate::kernels::ptx::tests::{instructions, trace_error};
-    use crate::kernels::ptx::types::{BF16, Global, Pair};
+    use crate::CudaKernelArgument;
+    use crate::kernels::ptx::tests::{Device, instructions, trace_error};
+    use crate::kernels::ptx::{
+        BF16, KernelBuilder, KernelSignature, Pair, Program, Rounding, SpecialRegister, WarpLayout,
+    };
 
     use super::*;
 
@@ -315,6 +342,65 @@ mod tests {
                 st.shared.v2.b64 [ryft_shared], {0x400000003f800000, 0x400000003f800000};
             "},
         );
+    }
+
+    #[test]
+    fn test_pointer_atomic_add() {
+        // Equal additions stay separate.
+        let ptx = instructions(|k, data, _| {
+            let data = data.cast::<f32>();
+            data.atomic_add(1.0);
+            data.atomic_add(1.0);
+            data.offset(k.special(SpecialRegister::WarpThreadIndex)).offset(1).atomic_add(data.load());
+        });
+        assert_eq!(
+            ptx,
+            indoc! {"
+                ld.param.b64 %rd1, [test_data];
+                red.global.add.f32 [%rd1], 0f3f800000;
+                red.global.add.f32 [%rd1], 0f3f800000;
+                mov.u32 %r1, %laneid;
+                mul.wide.u32 %rd2, %r1, 4;
+                add.u64 %rd3, %rd1, %rd2;
+                ld.global.b32 %r2, [%rd1];
+                red.global.add.f32 [%rd3+4], %r2;
+            "},
+        );
+
+        assert_eq!(
+            trace_error(|_, data, _| data.cast::<BF16>().offset(1).cast::<f32>().atomic_add(1.0)),
+            (
+                "red.global.add.f32".to_string(),
+                "the access needs an address that is a multiple of 4 bytes, but only 2 is known".to_string(),
+            ),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a B200 or DGX Spark and ptxas"]
+    fn test_pointer_atomic_add_gpu() {
+        // All threads of 64 blocks add to the first element. Those with the same index also add to another one.
+        let mut signature = KernelSignature::new("additions");
+        let sums = signature.pointer::<f32>("sums", 4);
+        let program = Program::trace(&signature, &WarpLayout::uniform(4), |k| {
+            let (thread, sums) = (k.special(SpecialRegister::ThreadIndex), k.parameter(sums));
+            k.repeat(k.value(0u32), |iteration, index| {
+                iteration.exit_when(index.equal(8), index);
+                sums.atomic_add((thread + index).round::<f32>(Rounding::NearestEven));
+                sums.offset(thread + 1).atomic_add(1.0);
+                index + 1
+            });
+            Ok(())
+        });
+
+        let device = Device::new();
+        let output = device.upload(&[0.5f32; 129]);
+        device.launch(program.unwrap(), [64, 1, 1], vec![CudaKernelArgument::from(output)]);
+
+        let mut expected = [512.5; 129];
+        expected[0] = (0..128).map(|thread| (0..8).map(|index| 64 * (thread + index)).sum::<u32>()).sum::<u32>() as f32;
+        expected[0] += 0.5;
+        assert_eq!(device.download::<f32>(output, 129), expected);
     }
 
     #[test]

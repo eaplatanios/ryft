@@ -11,7 +11,7 @@ use crate::kernels::ptx::instructions::warps::ShuffleMode;
 use crate::kernels::ptx::instructions::{Operand, Operation};
 use crate::kernels::ptx::tensor_memory::{STEP_COLUMNS, TensorColumns};
 use crate::kernels::ptx::types::{ElementType, HalfPrecision, Pair, Shared};
-use crate::kernels::ptx::values::{Pointer, Predicate, Value};
+use crate::kernels::ptx::values::{Coordinate, Pointer, Predicate, Value};
 
 /// Number of elements that one instruction contracts.
 const STEP_ELEMENTS: u32 = 2 * STEP_COLUMNS;
@@ -40,7 +40,28 @@ pub enum MatrixOrder {
     Outer,
 }
 
-/// Arrangement of one input of a [`MatrixProduct`] in the shared memory of a block.
+impl CudaTensorMapSwizzle {
+    /// Returns the position of a chunk of 16 bytes within its row, as the table of [`Self::permute_offset`] shows.
+    ///
+    /// # Parameters
+    ///
+    ///   - `row`: Number of the row, counted from an address that is a multiple of eight spans.
+    ///   - `chunk`: Index of the chunk in the row without a swizzle.
+    #[track_caller]
+    pub fn chunk_position<I: Coordinate>(self, row: I, chunk: u32) -> I {
+        let (group, patterns) = match self {
+            Self::None => (row, 1),
+            Self::Bytes32 => (row / 4, 2),
+            Self::Bytes64 => (row / 2, 4),
+            Self::Bytes128 => (row, 8),
+        };
+
+        (group % patterns) ^ chunk
+    }
+}
+
+/// Arrangement of one input of a matrix product in the shared memory of a block. Both a [`MatrixProduct`] and a
+/// [`RegisterMatrix`](crate::kernels::ptx::RegisterMatrix) use it.
 ///
 /// The matrix consists of slabs. A slab is as wide as the swizzle span along the contiguous dimension and contains the
 /// full extent of the other dimension. The swizzle then permutes the chunks of 16 bytes in each row of a slab as
@@ -111,8 +132,8 @@ impl SharedMatrixLayout {
     /// the left-hand side input or the columns of the right-hand side input and index `contracted` along the contracted
     /// dimension.
     ///
-    /// This includes the swizzle. [`CudaTensorMapSwizzle::permute_offset`] shows its pattern, also for kernels that
-    /// compute the offset from device values.
+    /// This includes the swizzle. [`CudaTensorMapSwizzle::permute_offset`] shows its pattern, and
+    /// [`CudaTensorMapSwizzle::chunk_position`] applies it to device values.
     pub const fn offset_bytes(self, outer: u32, contracted: u32) -> u32 {
         let (major, minor) = match self.order {
             MatrixOrder::Contracted => (contracted, outer),
@@ -125,6 +146,21 @@ impl SharedMatrixLayout {
         self.swizzle.permute_offset((position / span * rows + minor) * span + position % span)
     }
 
+    /// Returns the contiguous dimension.
+    pub(super) const fn order(self) -> MatrixOrder {
+        self.order
+    }
+
+    /// Returns the extent of the dimension that the inputs do not share.
+    pub(super) const fn extent(self) -> u32 {
+        self.extent
+    }
+
+    /// Returns the number of rows of a slab.
+    pub(super) const fn slab_rows(self) -> u32 {
+        self.extents().1
+    }
+
     /// Returns the extent of the contiguous dimension and the number of rows of a slab.
     const fn extents(self) -> (u32, u32) {
         match self.order {
@@ -134,7 +170,7 @@ impl SharedMatrixLayout {
     }
 
     /// Returns the width of a slab in bytes.
-    const fn span_bytes(self) -> u32 {
+    pub(super) const fn span_bytes(self) -> u32 {
         match self.swizzle {
             CudaTensorMapSwizzle::None => 16,
             CudaTensorMapSwizzle::Bytes32 => 32,
@@ -197,7 +233,7 @@ impl SharedMatrixLayout {
     }
 
     /// Checks that the hardware supports the extents.
-    fn validate(self) -> Result<(), String> {
+    pub(super) fn validate(self) -> Result<(), String> {
         let Self { extent, contracted, .. } = self;
         if extent == 0 || !extent.is_multiple_of(8) {
             return Err(format!("the extent of a matrix in shared memory is a positive multiple of 8, got {extent}"));
@@ -360,6 +396,9 @@ impl<'k, T> From<TensorColumns<'k, Pair<T>>> for LeftMatrix<'k, T> {
 /// A product of a [`TensorCoreGroup::BlockPair`] reads shared memory of both blocks at the same offsets. Each block
 /// provides half of the rows of `A` and half of the columns of `B`.
 ///
+/// GPUs without tensor memory multiply matrices in the registers of a warp (see
+/// [`RegisterMatrix`](crate::kernels::ptx::RegisterMatrix)).
+///
 /// ```
 /// use ryft_cuda::CudaTensorMapSwizzle;
 /// use ryft_cuda::kernels::ptx::{
@@ -400,6 +439,8 @@ impl<'k, T> From<TensorColumns<'k, Pair<T>>> for LeftMatrix<'k, T> {
 /// # Ok(())
 /// # }
 /// ```
+// TODO(eaplatanios): Hopper GPUs also read both inputs from shared memory, but their products (i.e., `wgmma`) leave the
+//  result in the registers of a warpgroup. They need functions of their own next to this type.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MatrixProduct {
     /// Blocks that hold the result.
@@ -609,7 +650,7 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use crate::kernels::ptx::tests::{Device, error};
+    use crate::kernels::ptx::tests::{Device, element, encode, error, instructions};
     use crate::kernels::ptx::{
         BF16, Cursor, Element, F16, Global, KernelBuilder, KernelSignature, Program, SpecialRegister, Target,
         TensorFence, WarpLayout,
@@ -636,6 +677,42 @@ mod tests {
             Ok(())
         });
         error(program).2
+    }
+
+    #[test]
+    fn test_cuda_tensor_map_swizzle_chunk_position() {
+        // The host pattern places the same chunks.
+        for (swizzle, span) in [
+            (CudaTensorMapSwizzle::None, 32),
+            (CudaTensorMapSwizzle::Bytes32, 32),
+            (CudaTensorMapSwizzle::Bytes64, 64),
+            (CudaTensorMapSwizzle::Bytes128, 128),
+        ] {
+            for (row, chunk) in (0..32).flat_map(|row| (0..span / 16).map(move |chunk| (row, chunk))) {
+                let offset = swizzle.permute_offset(row * span + chunk * 16);
+                assert_eq!(row * span + swizzle.chunk_position(row, chunk) * 16, offset, "{swizzle:?}");
+            }
+        }
+
+        // A device value takes two or three instructions.
+        assert_eq!(
+            instructions(|_, data, sink| {
+                let row = data.load();
+                sink.keep([
+                    CudaTensorMapSwizzle::Bytes64.chunk_position(row, 3),
+                    CudaTensorMapSwizzle::Bytes128.chunk_position(row, 5),
+                ]);
+            }),
+            indoc! {"
+                ld.param.b64 %rd2, [test_data];
+                ld.global.b32 %r1, [%rd2];
+                shr.u32 %r2, %r1, 1;
+                and.b32 %r3, %r2, 3;
+                xor.b32 %r4, %r3, 3;
+                and.b32 %r5, %r1, 7;
+                xor.b32 %r6, %r5, 5;
+            "},
+        );
     }
 
     #[test]
@@ -839,6 +916,7 @@ mod tests {
 
             let leader = k.elect();
             let product = MatrixProduct::new(TensorCoreGroup::Block, 128, 128);
+            k.tensor_fence(TensorFence::AfterSynchronization);
             k.when(leader, || product.issue(first, left, left, k.predicate(false)));
             k.when(leader, || product.issue(second, weights.step(1), right, leader));
             k.when(leader, || memory.commit(own));
@@ -872,6 +950,7 @@ mod tests {
                 mov.b32 %r8, 0;
                 tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [ryft_shared+65552], 512;
                 elect.sync _|%p2, -1;
+                tcgen05.fence::after_thread_sync;
                 @%p2 tcgen05.mma.cta_group::1.kind::f16 [%r8], %rd1, %rd1, 0x08200490, 0;
                 @%p2 tcgen05.mma.cta_group::1.kind::f16 [%r8+128], [%r8+264], %rd2, 0x08210490, %p2;
                 @%p2 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [ryft_shared+65536];
@@ -1003,22 +1082,6 @@ mod tests {
         right: (MatrixOrder, CudaTensorMapSwizzle),
     }
 
-    /// Small integer that depends on both indices.
-    fn element(row: u32, column: u32, seed: u32) -> i32 {
-        let hash = (row * 31 + column * 17 + row * column * 7 + seed).wrapping_mul(2_654_435_761);
-        (hash >> 16) as i32 % 7 - 3
-    }
-
-    /// Converts a small integer to the encoding of a half precision type.
-    fn encode<T: HalfPrecision>(value: i32) -> u16 {
-        let bits = (value as f32).to_bits();
-        match T::TYPE {
-            ElementType::BF16 => (bits >> 16) as u16,
-            _ if value == 0 => 0,
-            _ => ((bits >> 16 & 0x8000) | (((bits & 0x7fff_ffff) - (112 << 23)) >> 13)) as u16,
-        }
-    }
-
     /// Copies the image of a matrix for the executing block from global to shared memory with 128 threads.
     fn copy_image<'k>(
         k: KernelBuilder<'k>,
@@ -1094,6 +1157,7 @@ mod tests {
                 k.proxy_fence();
 
                 start.join();
+                k.tensor_fence(TensorFence::AfterSynchronization);
                 for column in (0..product.result_columns()).step_by(8) {
                     words.store(column, [k.value(0x42c8_5640u32); 8]);
                 }
@@ -1103,6 +1167,7 @@ mod tests {
                     weights.store(0, row.map(|word| word.reinterpret::<Pair<T>>()));
                 }
                 k.wait_for_tensor_stores();
+                k.tensor_fence(TensorFence::BeforeSynchronization);
                 filled.join();
             });
             k.on(Role::Matrix, || {
@@ -1122,6 +1187,7 @@ mod tests {
                     }
                 }
                 k.wait_for_tensor_loads();
+                k.tensor_fence(TensorFence::BeforeSynchronization);
                 end.join();
             });
             k.on(Role::Matrix, || {
@@ -1130,6 +1196,7 @@ mod tests {
                     TensorCoreGroup::BlockPair => k.elect() & rank.equal(0),
                 };
                 let left = left_matrix.map_or(LeftMatrix::from(weights), |(_, _, matrix)| matrix.into());
+                k.tensor_fence(TensorFence::AfterSynchronization);
                 for step in 0..2 * right_layout.steps() {
                     let index = step % right_layout.steps();
                     let right = right_matrix.step(index);

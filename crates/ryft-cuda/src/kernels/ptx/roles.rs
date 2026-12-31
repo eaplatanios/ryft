@@ -9,8 +9,12 @@ use crate::kernels::ptx::errors::Error;
 /// Number of threads in a warp.
 pub(super) const WARP_THREADS: u32 = 32;
 
+/// Largest number of registers that a thread can have at launch. `ptxas` ignores a limit of 256 registers and chooses
+/// the number itself. Requests of warpgroups can still reach 256.
+const MAXIMUM_INITIAL_REGISTERS: u32 = 248;
+
 /// Number of consecutive warps that share one register request.
-const WARPGROUP_WARPS: u32 = 4;
+pub(super) const WARPGROUP_WARPS: u32 = 4;
 
 /// Assignment of the warps of a block to the roles of a kernel, with the resources that the launch reserves for them.
 ///
@@ -73,7 +77,7 @@ impl<R: Copy + Debug + PartialEq> WarpLayout<R> {
         Self { blocks_per_cluster, ..self }
     }
 
-    /// Reserves this many registers for each thread at launch.
+    /// Reserves this many registers for each thread at launch, which are at most 248.
     pub fn with_initial_registers(self, registers: u32) -> Self {
         Self { initial_registers: Some(registers), ..self }
     }
@@ -134,7 +138,15 @@ impl<R: Copy + Debug + PartialEq> WarpLayout<R> {
             return invalid(format!("a cluster needs between 1 and 8 blocks, got {}", self.blocks_per_cluster));
         }
 
-        for registers in self.initial_registers.iter().chain(&self.warpgroup_registers) {
+        if let Some(registers) = self.initial_registers
+            && (!(24..=MAXIMUM_INITIAL_REGISTERS).contains(&registers) || registers % 8 != 0)
+        {
+            return invalid(format!(
+                "{registers} registers at launch are not a multiple of 8 between 24 and {MAXIMUM_INITIAL_REGISTERS}",
+            ));
+        }
+
+        for registers in &self.warpgroup_registers {
             if !(24..=256).contains(registers) || registers % 8 != 0 {
                 return invalid(format!("{registers} registers are not a multiple of 8 between 24 and 256"));
             }
@@ -368,7 +380,11 @@ mod tests {
         );
         assert_eq!(
             error(roles(&[(0..1, 'a')]).with_initial_registers(100)),
-            "100 registers are not a multiple of 8 between 24 and 256",
+            "100 registers at launch are not a multiple of 8 between 24 and 248",
+        );
+        assert_eq!(
+            error(roles(&[(0..1, 'a')]).with_initial_registers(256)),
+            "256 registers at launch are not a multiple of 8 between 24 and 248",
         );
     }
 
@@ -391,6 +407,10 @@ mod tests {
         assert_eq!(
             error(layout().with_warpgroup_registers([64, 64])),
             "register requests of warpgroups need an initial number of registers",
+        );
+        assert_eq!(
+            error(layout().with_initial_registers(64).with_warpgroup_registers([64, 100])),
+            "100 registers are not a multiple of 8 between 24 and 256",
         );
         assert_eq!(
             error(layout().with_initial_registers(64).with_warpgroup_registers([64])),

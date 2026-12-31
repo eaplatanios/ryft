@@ -49,11 +49,11 @@
 //! ```text
 //!   Load                      Matrix                                Accumulate
 //!   ────                      ──────                                ──────────
-//!   wait chunk_empty ◀──┐     wait result_empty ◀─────────────┐
+//!   wait chunks.empty ◀─┐     wait result_empty ◀─────────────┐
 //!   copy a chunk        │     for each chunk                  │
-//!        │              │       wait chunk_full               │
-//!        └─ chunk_full ─┼────▶  issue the products            │
-//!                       └─────  commit to chunk_empty         │
+//!        │              │       wait chunks.full              │
+//!        └ chunks.full ─┼────▶  issue the products            │
+//!                       └─────  commit to chunks.empty        │
 //!                             commit to result_full ────────┐ │
 //!                                                           └─┼───▶ wait result_full
 //!                                                             │     for each piece of 16 columns
@@ -104,8 +104,8 @@ use std::time::Instant;
 
 use ryft::cuda::kernels::ptx::{
     Assembler, Axis, BF16, Carried, Cursor, Error as KernelError, Global, KernelBuilder, KernelSignature, MatrixOrder,
-    MatrixProduct, NamedBarrier, Pointer, Program, Shared, SharedMatrix, SharedMatrixLayout, SpecialRegister, Target,
-    TensorColumns, TensorCoreGroup, TensorFence, TensorMemory, TensorTiles, TransactionBarriers, Value,
+    MatrixProduct, NamedBarrier, Pipeline, Pointer, Program, Shared, SharedMatrix, SharedMatrixLayout, SpecialRegister,
+    Target, TensorColumns, TensorCoreGroup, TensorFence, TensorMemory, TensorTiles, TransactionBarriers, Value,
     VerifiedProgram, WarpLayout,
 };
 use ryft::cuda::{
@@ -279,8 +279,9 @@ struct Block<'k> {
     /// Number of tiles.
     tile_count: Value<'k, u32>,
 
-    /// Ring of slots, each of which holds the operands for [`CHUNK_SAMPLES`] samples.
-    chunks: Pointer<'k, Shared, BF16>,
+    /// Slots with the operands for [`CHUNK_SAMPLES`] samples each. A slot is empty once no block of the cluster reads it
+    /// anymore. It starts at a multiple of 1,024 bytes, after which the pattern of the swizzle repeats.
+    chunks: Pipeline<'k, BF16, SLOTS>,
 
     /// Results on their way to G.
     copies: Pointer<'k, Shared, f32>,
@@ -296,12 +297,6 @@ struct Block<'k> {
 
     /// Barrier for the warps of [`Role::Accumulate`].
     accumulators: NamedBarrier<'k>,
-
-    /// Completes when the operands in a slot have arrived.
-    chunk_full: TransactionBarriers<'k, SLOTS>,
-
-    /// Completes when no block of the cluster reads a slot anymore.
-    chunk_empty: TransactionBarriers<'k, SLOTS>,
 
     /// Completes when tensor memory holds the result of a product for all samples.
     result_full: TransactionBarriers<'k, PRODUCTS>,
@@ -328,15 +323,13 @@ impl<'k> Block<'k> {
             samples,
             tiles,
             tile_count,
-            chunks: k.shared(SLOTS as u32 * SLOT_ELEMENTS, 1024),
+            chunks: Pipeline::new(k, SLOT_ELEMENTS, 1024, k.transaction_barriers(1), chunk_empty),
             copies: k.shared(COPY_BUFFERS * BLOCK_ROWS * COPY_COLUMNS, 128),
             memory,
             results: from_fn(|product| product as u32 * PRODUCT_COLUMNS)
                 .map(|first| memory.columns(first..first + PRODUCT_COLUMNS)),
             memory_users: k.named_barrier([Role::Accumulate, Role::Matrix]),
             accumulators: k.named_barrier([Role::Accumulate]),
-            chunk_full: k.transaction_barriers(1).with_release(chunk_empty),
-            chunk_empty,
             result_full: k.transaction_barriers(1).with_release(result_empty),
             result_empty,
         }
@@ -366,20 +359,14 @@ impl<'k> Block<'k> {
         state
     }
 
-    /// Returns the operands in the slot of `cursor`. It starts at a multiple of 1,024 bytes, after which the pattern
-    /// of the swizzle repeats.
-    fn chunk(&self, cursor: Cursor<'k, SLOTS>) -> Pointer<'k, Shared, BF16> {
-        self.chunks.offset(cursor.slot() * SLOT_ELEMENTS)
-    }
-
     /// Loads the operands of all tiles.
     fn load(&self, panels: TensorTiles<'k, BF16, 2>) {
         let k = self.k;
         let leader = k.elect();
         let empty = self.for_each_tile(Cursor::released(k), |[row, column], empty| {
             self.for_each_chunk(empty, |sample, empty| {
-                let next = self.chunk_empty.wait(empty);
-                let (chunk, full) = (self.chunk(empty), self.chunk_full.slot(empty));
+                let next = self.chunks.empty().wait(empty);
+                let (chunk, full) = (self.chunks.buffer(empty), self.chunks.full().slot(empty));
 
                 k.when(leader, || {
                     // The panels that the other block sends count as well.
@@ -405,7 +392,7 @@ impl<'k> Block<'k> {
         });
 
         // The other block still arrives at the barriers of this one, so their memory must stay valid until then.
-        (0..SLOTS).fold(empty, |empty, _| self.chunk_empty.wait(empty));
+        self.chunks.drain(empty);
     }
 
     /// Issues the products of all tiles. The tensor cores run them in order while the warp continues.
@@ -427,13 +414,13 @@ impl<'k> Block<'k> {
             // The first product of a tile overwrites its result, and all later ones add to it.
             let (full, _) = self.for_each_chunk((full, k.predicate(false)), |_, (full, is_later_chunk)| {
                 // The fence keeps the products behind this wait and, for the first chunk, behind those for the results.
-                let next = self.chunk_full.wait(full);
+                let next = self.chunks.full().wait(full);
                 k.tensor_fence(TensorFence::AfterSynchronization);
 
-                let left = operand(self.chunk(full), BLOCK_ROWS);
+                let left = operand(self.chunks.buffer(full), BLOCK_ROWS);
                 for (index, columns) in self.results.into_iter().enumerate() {
                     let first_panel = LEFT_PANELS + index as u32 * (PRODUCT_COLUMNS / PANEL_FEATURES);
-                    let right = operand(self.chunk(full).offset(first_panel * PANEL_ELEMENTS), PRODUCT_COLUMNS);
+                    let right = operand(self.chunks.buffer(full).offset(first_panel * PANEL_ELEMENTS), PRODUCT_COLUMNS);
                     for step in 0..operand_layout(BLOCK_ROWS).steps() {
                         let accumulate = if step == 0 { is_later_chunk } else { k.predicate(true) };
                         k.when(leader, || product.issue(columns, left.step(step), right.step(step), accumulate));
@@ -441,7 +428,7 @@ impl<'k> Block<'k> {
                 }
 
                 // The slots of both blocks lose a reader once all products so far have finished.
-                k.when(leader, || self.memory.commit_to_blocks(self.chunk_empty.slot(full), ALL_BLOCKS));
+                k.when(leader, || self.memory.commit_to_blocks(self.chunks.empty().slot(full), ALL_BLOCKS));
                 (next, k.predicate(true))
             });
 
@@ -769,7 +756,7 @@ mod tests {
         let program = program().unwrap();
         let resources = program.resources();
         assert_eq!((resources.threads(), resources.blocks_per_cluster(), resources.named_barriers()), (192, 2, 2));
-        assert_eq!(resources.shared_bytes(), 222264);
+        assert_eq!(resources.shared_bytes(), 222224);
     }
 
     #[test]

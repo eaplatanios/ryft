@@ -15,9 +15,8 @@
 //! pass can interleave the rows of neighboring query heads, which reads the shared keys and values less often.
 
 use std::error::Error;
-use std::ops::{Add, BitXor, Div, Mul, Rem, Sub};
 
-use ryft::cuda::kernels::ptx::Value;
+use ryft::cuda::kernels::ptx::Coordinate;
 use ryft::cuda::{
     CudaDevicePointer, CudaScalarType, CudaTensorMapL2Promotion, CudaTensorMapLayout, CudaTensorMapSwizzle,
 };
@@ -211,6 +210,19 @@ impl Workload {
         }
     }
 
+    /// Returns the row-major position of an entry along the first `N` axes of an array. The position counts blocks of
+    /// the remaining axes, so the caller multiplies it by their size and adds the offset within a block.
+    #[track_caller]
+    pub(super) fn position<I: Coordinate, const N: usize>(&self, array: Array, coordinates: [I; N]) -> I {
+        let extents = self.shape(array);
+        let mut position = coordinates[0];
+        for axis in 1..N {
+            position = position * extents[axis] + coordinates[axis];
+        }
+
+        position
+    }
+
     /// Returns the size of an array in bytes.
     pub(super) fn size_bytes(&self, array: Array) -> usize {
         self.shape(array).into_iter().map(|extent| extent as usize).product::<usize>() * array.element_bytes()
@@ -329,27 +341,6 @@ impl<'o> Arrays<'o> {
         self.pointers[array as usize]
     }
 }
-
-/// Integer on the host or on the device.
-///
-/// Functions that compute coordinates are generic over this trait. The kernels call them with device values, and tests
-/// call the same functions with numbers.
-pub(super) trait Index:
-    Copy
-    + Add<Output = Self>
-    + Sub<Output = Self>
-    + Add<u32, Output = Self>
-    + Sub<u32, Output = Self>
-    + Mul<u32, Output = Self>
-    + Div<u32, Output = Self>
-    + Rem<u32, Output = Self>
-    + BitXor<u32, Output = Self>
-{
-}
-
-impl Index for u32 {}
-
-impl Index for Value<'_, u32> {}
 
 /// Describes boxes of a `BF16` array whose dimensions start with the channels. Each row of a box occupies 128 bytes of
 /// shared memory, in which the 16-byte chunks are permuted to spread the rows across the memory banks.
@@ -508,6 +499,15 @@ mod tests {
             ];
             assert_eq!(shapes, expected);
         }
+    }
+
+    #[test]
+    fn test_workload_position() {
+        let workload = workload(2048);
+        assert_eq!(workload.position(Array::Query, [3]), 3);
+        assert_eq!(workload.position(Array::Query, [3, 2]), 3 * 32 + 2);
+        assert_eq!(workload.position(Array::Query, [3, 2, 1]), (3 * 32 + 2) * 128 + 1);
+        assert_eq!(workload.position(Array::LogNormalizer, [3, 2]), 3 * 2048 + 2);
     }
 
     #[test]

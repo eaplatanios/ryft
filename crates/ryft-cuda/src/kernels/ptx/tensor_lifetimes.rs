@@ -7,6 +7,8 @@
 //!     stores finish behind a wait of their warp, and products behind a wait for the barrier of their commit.
 //!   - How often the role has arrived at each named barrier and waited for it. These numbers order accesses of one
 //!     role with the allocation and the release in another one.
+//!   - Which finished loads and stores have no fence between their wait and the next arrival, and which waits have none
+//!     behind them.
 //!
 //! Loads, stores and products carry the predicates of the branches around them. Several instructions under the same
 //! predicate therefore follow each other as if one branch contained all of them.
@@ -16,24 +18,34 @@
 //! arrivals that it observes. Whether another role waits before it reads a result is therefore outside these checks.
 //! So are the threads and blocks that execute each instruction, which the
 //! [checks of transactions](super::transactions) follow.
+//!
+//! An arrival needs a fence only if somebody behind the barrier depends on the columns, and only the walks of all roles
+//! show who that is. The walk therefore records each arrival, access and wait without a fence, and
+//! [`Facts::verify_arrivals`] and [`Facts::verify_waits`] decide afterward which of them are errors.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashSet};
 use std::mem::take;
 
 use crate::kernels::ptx::errors::Error;
+use crate::kernels::ptx::instructions::clusters::ClusterOperation;
 use crate::kernels::ptx::instructions::synchronization::SynchronizationOperation;
-use crate::kernels::ptx::instructions::tensor_cores::TensorCoreOperation;
+use crate::kernels::ptx::instructions::tensor_cores::{TensorCoreOperation, TensorFence};
+use crate::kernels::ptx::instructions::transaction_barriers::TransactionBarrierOperation;
+use crate::kernels::ptx::instructions::warps::WarpOperation;
 use crate::kernels::ptx::instructions::{Effect, Instruction, Operand, Operation, Register};
 use crate::kernels::ptx::programs::{Program, Region, Statement, StatementKind};
+use crate::kernels::ptx::roles::WARPGROUP_WARPS;
 use crate::kernels::ptx::tensor_memory::TensorRange;
 use crate::kernels::ptx::transactions::TransactionEffect;
 
 /// Checks the use of tensor memory in all roles of `program`, whose control flow the caller has verified.
-pub(super) fn verify_tensor_memory(program: &Program) -> Result<(), Error> {
-    let mut facts = Facts { program, allocation: None, roles: vec![] };
+/// `uniform_branches` contains the branches on which all threads of a warp agree.
+pub(super) fn verify_tensor_memory(program: &Program, uniform_branches: &HashSet<u32>) -> Result<(), Error> {
+    let mut facts = Facts { program, uniform_branches, allocation: None, roles: vec![] };
     for role in 0..program.assignments().roles().len() {
-        let mut walk = Walk { facts: &mut facts, role, loops: vec![], history: RoleHistory::default() };
+        let mut walk = Walk { facts: &mut facts, role, loops: vec![], narrow: false, history: RoleHistory::default() };
         let arrivals = vec![Arrivals::default(); program.barriers().len()];
         let state = State { arrivals, ..State::default() };
         if let Some(state) = walk.verify_region(program.body(), &[], state)? {
@@ -44,7 +56,14 @@ pub(super) fn verify_tensor_memory(program: &Program) -> Result<(), Error> {
         facts.roles.push(history);
     }
 
-    facts.verify_roles()
+    facts.verify_roles()?;
+
+    for role in 0..facts.roles.len() {
+        facts.verify_arrivals(role)?;
+        facts.verify_waits(role)?;
+    }
+
+    Ok(())
 }
 
 /// Way in which an instruction accesses columns.
@@ -66,6 +85,22 @@ enum AccessKind {
     },
 }
 
+impl AccessKind {
+    /// Returns whether the instruction is a load or a store, which all threads of a warp execute together.
+    fn is_transfer(self) -> bool {
+        matches!(self, Self::Load | Self::Store)
+    }
+
+    /// Returns the name of the instruction in messages.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Load => "load",
+            Self::Store => "store",
+            Self::ProductInput | Self::ProductResult { .. } => "product",
+        }
+    }
+}
+
 /// Access of an instruction to a range of columns.
 #[derive(Copy, Clone)]
 struct Access<'o> {
@@ -80,10 +115,15 @@ struct Access<'o> {
 }
 
 impl Access<'_> {
+    /// Returns whether both accesses reach the same columns and one of them writes, so that their order matters.
+    fn interferes(self, other: Self) -> bool {
+        let writes = |access: Self| matches!(access.kind, AccessKind::Store | AccessKind::ProductResult { .. });
+        self.range.overlaps(other.range) && (writes(self) || writes(other))
+    }
+
     /// Returns whether a later access must wait until this one has finished. `other` is the later access.
     fn conflicts(self, other: Self) -> bool {
-        let writes = |access: Self| matches!(access.kind, AccessKind::Store | AccessKind::ProductResult { .. });
-        if !self.range.overlaps(other.range) || !(writes(self) || writes(other)) {
+        if !self.interferes(other) {
             return false;
         }
 
@@ -103,7 +143,7 @@ impl Access<'_> {
 /// Declaration of a transaction barrier, and its slot among the barriers of the declaration if it is a constant.
 type CommitBarrier = (u32, Option<u64>);
 
-/// Access that can still be in progress.
+/// Access that can still be in progress, or that has finished but does not precede the next arrival yet.
 #[derive(Clone)]
 struct PendingAccess<'o> {
     /// Access.
@@ -115,6 +155,9 @@ struct PendingAccess<'o> {
     /// Commits that cover the access on every path. Only products have them. Each entry maps a transaction barrier to
     /// the arrivals of the role before the commit.
     commits: BTreeMap<CommitBarrier, Vec<Arrivals>>,
+
+    /// Whether every path has a fence behind the wait that finished the access.
+    fenced: bool,
 }
 
 impl PendingAccess<'_> {
@@ -128,6 +171,7 @@ impl PendingAccess<'_> {
 
     /// Adds the facts about the same access on another path. Only facts that hold on both paths remain.
     fn merge(&mut self, other: Self) {
+        self.fenced &= other.fenced;
         self.guards.retain(|guard| other.guards.contains(guard));
         self.commits.retain(|barrier, arrivals| match other.commits.get(barrier) {
             Some(others) => {
@@ -139,8 +183,108 @@ impl PendingAccess<'_> {
     }
 }
 
-/// Accesses by the identifier of their statement and their position in it.
-type PendingAccesses<'o> = BTreeMap<(u32, usize), PendingAccess<'o>>;
+/// Accesses that the walk follows.
+type PendingAccesses<'o> = BTreeMap<AccessKey, PendingAccess<'o>>;
+
+/// Identifier of a statement and the position of an access in it.
+type AccessKey = (u32, usize);
+
+/// Adds the accesses along another path to `accesses`.
+fn merge_accesses<'o>(accesses: &mut PendingAccesses<'o>, others: PendingAccesses<'o>) {
+    for (key, other) in others {
+        match accesses.entry(key) {
+            Entry::Occupied(mut entry) => entry.get_mut().merge(other),
+            Entry::Vacant(entry) => {
+                entry.insert(other);
+            }
+        }
+    }
+}
+
+/// Wait or join without a later fence of all threads.
+#[derive(Clone)]
+struct PendingWait<'o> {
+    /// Instruction.
+    statement: &'o Statement,
+
+    /// Barriers that the instruction can name.
+    barriers: Vec<Barrier>,
+
+    /// Predicates under which the wait happens. A path on which one of them does not hold has no such wait.
+    guards: Vec<Operand>,
+
+    /// Whether the executing thread has a fence behind the wait, which is enough for its products.
+    fenced: bool,
+
+    /// Whether only some threads of the warp have waited.
+    elected: bool,
+
+    /// Whether all threads of the warp know that the wait is over, because they waited or joined behind it.
+    announced: bool,
+}
+
+/// Barrier at which roles meet. All slots and generations of a transaction barrier count as one barrier.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum Barrier {
+    /// Named barrier with this index.
+    Named(u32),
+
+    /// Declaration of transaction barriers with this index.
+    Transaction(u32),
+
+    /// Barrier of all blocks in the cluster.
+    Cluster,
+}
+
+/// Part of an instruction in the synchronization of roles.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Synchronization {
+    /// Arrival of threads.
+    Arrive {
+        /// Whether the author accepts that no fence orders earlier accesses before the arrival.
+        unfenced: bool,
+    },
+
+    /// Arrival that follows the products of the executing thread and contains the fence between the two.
+    Commit,
+
+    /// Wait for the arrivals of others.
+    Wait,
+
+    /// Arrival that also waits.
+    Join,
+}
+
+impl Synchronization {
+    /// Returns the part of an instruction and the barriers that it can name, or [`None`] for all other instructions.
+    fn new(instruction: &Instruction) -> Option<(Self, Vec<Barrier>)> {
+        let part = match instruction.operation() {
+            Operation::Synchronization(SynchronizationOperation::JoinBarrier(_)) => Self::Join,
+            Operation::Synchronization(SynchronizationOperation::ArriveAtBarrier { unfenced, .. })
+            | Operation::TransactionBarrier(TransactionBarrierOperation::Arrive { unfenced, .. }) => {
+                Self::Arrive { unfenced: *unfenced }
+            }
+            Operation::TransactionBarrier(TransactionBarrierOperation::TryWait(_)) => Self::Wait,
+            Operation::TensorCore(TensorCoreOperation::Commit { .. }) => Self::Commit,
+            Operation::Cluster(ClusterOperation::Arrive) => {
+                return Some((Self::Arrive { unfenced: false }, vec![Barrier::Cluster]));
+            }
+            Operation::Cluster(ClusterOperation::Wait) => return Some((Self::Wait, vec![Barrier::Cluster])),
+            _ => return None,
+        };
+
+        let effects = instruction.operation().family().effects().into_iter();
+        let barriers = effects.filter_map(|effect| match effect {
+            Effect::JoinBarrier(index) => Some(Barrier::Named(index)),
+            Effect::Transaction(TransactionEffect::Arrive { barrier, .. } | TransactionEffect::TryWait(barrier)) => {
+                Some(Barrier::Transaction(barrier.index()))
+            }
+            _ => None,
+        });
+
+        Some((part, barriers.collect()))
+    }
+}
 
 /// Arrivals of a role at one named barrier along the paths to a position.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -202,6 +346,13 @@ struct State<'o> {
     /// Products with a commit but without a later wait for its barrier.
     committed: PendingAccesses<'o>,
 
+    /// Loads and stores behind their wait that no arrival can announce yet. They need a fence and, if a single thread
+    /// arrives for the warp, a join of the warp behind it.
+    finished: PendingAccesses<'o>,
+
+    /// Waits and joins without a later fence of all threads, by the identifier of their statement.
+    waits: BTreeMap<u32, PendingWait<'o>>,
+
     /// Arrivals at each named barrier.
     arrivals: Vec<Arrivals>,
 }
@@ -212,37 +363,55 @@ impl<'o> State<'o> {
         [&self.loads, &self.stores, &self.products, &self.committed].into_iter().flat_map(BTreeMap::values)
     }
 
-    /// Returns the accesses that can still be in progress in groups with the same way to complete them.
-    fn pending_mut(&mut self) -> [&mut PendingAccesses<'o>; 4] {
-        [&mut self.loads, &mut self.stores, &mut self.products, &mut self.committed]
+    /// Returns all accesses that the walk follows, in groups with the same next step.
+    fn accesses_mut(&mut self) -> [&mut PendingAccesses<'o>; 5] {
+        [&mut self.loads, &mut self.stores, &mut self.products, &mut self.committed, &mut self.finished]
+    }
+
+    /// Updates the facts behind a join of the warp, which tells each thread what the others have done.
+    fn join(&mut self) {
+        self.finished.retain(|_, access| !access.fenced);
+        self.waits.values_mut().for_each(|wait| wait.announced = true);
     }
 
     /// Restricts the facts to paths on which a predicate holds.
     fn assume(&mut self, predicate: Operand) {
         let Some(opposite) = complement(predicate) else { return };
-        for accesses in self.pending_mut() {
+        for accesses in self.accesses_mut() {
             accesses.retain(|_, pending| !pending.guards.contains(&opposite));
         }
+
+        self.waits.retain(|_, wait| !wait.guards.contains(&opposite));
     }
 
     /// Forgets guards that name a register, because the register is about to receive another value.
     fn redefine(&mut self, registers: &[Register]) {
-        for pending in self.pending_mut().into_iter().flat_map(BTreeMap::values_mut) {
-            pending
-                .guards
-                .retain(|guard| !guard.register().is_some_and(|register| registers.contains(&register)));
+        let is_valid = |guard: &Operand| !guard.register().is_some_and(|register| registers.contains(&register));
+        for pending in self.accesses_mut().into_iter().flat_map(BTreeMap::values_mut) {
+            pending.guards.retain(is_valid);
+        }
+
+        for wait in self.waits.values_mut() {
+            wait.guards.retain(is_valid);
         }
     }
 
-    /// Adds the accesses of another path.
+    /// Adds the accesses and waits of another path.
     fn merge_pending(&mut self, other: &mut Self) {
-        for (accesses, others) in self.pending_mut().into_iter().zip(other.pending_mut()) {
-            for (key, other) in take(others) {
-                match accesses.entry(key) {
-                    Entry::Occupied(mut entry) => entry.get_mut().merge(other),
-                    Entry::Vacant(entry) => {
-                        entry.insert(other);
-                    }
+        for (accesses, others) in self.accesses_mut().into_iter().zip(other.accesses_mut()) {
+            merge_accesses(accesses, take(others));
+        }
+
+        for (key, other) in take(&mut other.waits) {
+            match self.waits.entry(key) {
+                Entry::Occupied(mut entry) => {
+                    let wait = entry.get_mut();
+                    wait.fenced &= other.fenced;
+                    wait.announced &= other.announced;
+                    wait.guards.retain(|guard| other.guards.contains(guard));
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(other);
                 }
             }
         }
@@ -251,15 +420,22 @@ impl<'o> State<'o> {
     /// Returns whether the walk of a loop body can stop because another iteration starts with the same facts.
     fn is_same(&self, other: &Self) -> bool {
         let accesses = |state: &Self| {
-            [&state.loads, &state.stores, &state.products, &state.committed].map(|accesses| {
+            [&state.loads, &state.stores, &state.products, &state.committed, &state.finished].map(|accesses| {
                 accesses
                     .iter()
-                    .map(|(key, pending)| (*key, pending.guards.clone(), pending.commits.clone()))
+                    .map(|(key, pending)| (*key, pending.guards.clone(), pending.commits.clone(), pending.fenced))
                     .collect::<Vec<_>>()
             })
         };
 
-        self.arrivals == other.arrivals && accesses(self) == accesses(other)
+        let waits = |state: &Self| {
+            let waits = state.waits.iter();
+            waits
+                .map(|(key, wait)| (*key, wait.guards.clone(), wait.fenced, wait.announced))
+                .collect::<Vec<_>>()
+        };
+
+        self.arrivals == other.arrivals && waits(self) == waits(other) && accesses(self) == accesses(other)
     }
 }
 
@@ -294,24 +470,71 @@ struct AccessRecord<'o> {
     /// Arrivals of the role before the access.
     issued: Vec<Arrivals>,
 
-    /// Arrivals of the role before the wait or commit that completes the access. If several of them can do so, this
-    /// combines their arrivals. It is [`None`] while the walk has not found one.
+    /// Arrivals of the role before the wait or commit that completes the access. If several of them can do so,
+    /// this combines their arrivals. It is [`None`] while the walk has not found one.
     completed: Option<Vec<Arrivals>>,
+}
+
+/// Step that is missing between a load or store and an arrival.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MissingStep {
+    /// Wait of the warp for the access.
+    Completion,
+
+    /// Fence of all threads of the warp behind that wait.
+    Fence,
+
+    /// Join of the warp behind the fence, because only some of its threads arrive.
+    Join,
+}
+
+/// Arrival that does not follow an earlier load or store of the same role.
+struct EarlyArrival<'o> {
+    /// Arrival or join.
+    statement: &'o Statement,
+
+    /// Barriers that the instruction can name.
+    barriers: Vec<Barrier>,
+
+    /// Whether the author accepts a missing fence.
+    unfenced: bool,
+
+    /// Load or store.
+    access: Access<'o>,
+
+    /// First missing step.
+    missing: MissingStep,
 }
 
 /// Uses of tensor memory by one role that the checks across roles need.
 #[derive(Default)]
 struct RoleHistory<'o> {
     /// All accesses by the identifier of their statement and their position in it.
-    accesses: BTreeMap<(u32, usize), AccessRecord<'o>>,
+    accesses: BTreeMap<AccessKey, AccessRecord<'o>>,
 
     /// Load for which nothing waits before the role ends.
     unfinished: Option<PendingAccess<'o>>,
+
+    /// Barriers at which threads of the role arrive.
+    arrivals: HashSet<Barrier>,
+
+    /// Barriers at which products of the role arrive.
+    commits: HashSet<Barrier>,
+
+    /// Barriers for which the role waits.
+    waits: HashSet<Barrier>,
+
+    /// Arrivals without a step that orders them behind an access, by the identifiers of both.
+    early_arrivals: BTreeMap<(u32, AccessKey), EarlyArrival<'o>>,
+
+    /// Accesses without a fence behind an earlier wait, by the identifiers of both. The latest wait comes first, and
+    /// the flag puts waits of the previous iteration of a loop behind the others.
+    early_accesses: BTreeMap<(AccessKey, bool, Reverse<u32>), (Access<'o>, PendingWait<'o>)>,
 }
 
 impl RoleHistory<'_> {
     /// Records that the accesses in `keys` have finished at a position with the given arrivals.
-    fn complete<'a>(&mut self, keys: impl IntoIterator<Item = &'a (u32, usize)>, arrivals: &[Arrivals]) {
+    fn complete<'a>(&mut self, keys: impl IntoIterator<Item = &'a AccessKey>, arrivals: &[Arrivals]) {
         for key in keys {
             let completed = &mut self.accesses.get_mut(key).unwrap().completed;
             merge_arrivals(completed.get_or_insert_with(|| arrivals.to_vec()), arrivals);
@@ -323,6 +546,9 @@ impl RoleHistory<'_> {
 struct Facts<'o> {
     /// Program to check.
     program: &'o Program,
+
+    /// Branches on which all threads of a warp agree.
+    uniform_branches: &'o HashSet<u32>,
 
     /// Allocation of the tensor memory.
     allocation: Option<Allocation<'o>>,
@@ -452,6 +678,110 @@ impl Facts<'_> {
 
         Ok(())
     }
+
+    /// Checks that the arrivals of a role follow its loads and stores if somebody behind the barrier depends on them.
+    fn verify_arrivals(&self, role: usize) -> Result<(), Error> {
+        for early in self.roles[role].early_arrivals.values() {
+            let EarlyArrival { statement, barriers, unfenced, access, missing } = early;
+            let dependent = barriers.iter().find_map(|barrier| {
+                // Without the fence, the access still has to finish before others use its columns.
+                let relies = |other: &usize| {
+                    self.roles[*other].waits.contains(barrier) && (!unfenced || self.interferes(*other, *access))
+                };
+                if let Some(other) = self.others(role).find(relies) {
+                    let name = self.program.assignments().roles()[other].name();
+                    return Some(format!("role `{name}` relies on this arrival and uses tensor memory"));
+                }
+
+                let warps = "other warps of the role rely on this arrival and use the same columns";
+                (relies(&role) && self.is_shared(role, *barrier, *access)).then(|| warps.to_string())
+            });
+
+            let Some(dependent) = dependent else { continue };
+            let (name, location) = (access.kind.name(), access.statement.location());
+            let fence = "`tensor_fence(TensorFence::BeforeSynchronization)`";
+            let problem = match missing {
+                MissingStep::Completion => {
+                    let wait = if access.kind == AccessKind::Load { "loads" } else { "stores" };
+                    let fence = if *unfenced { String::new() } else { format!(" and {fence}") };
+                    format!("the {name} at `{location}` can still run. Call `wait_for_tensor_{wait}`{fence} first")
+                }
+                MissingStep::Fence => {
+                    format!(
+                        "no fence orders it behind the {name} at `{location}`. Call {fence} with all threads of the \
+                         warp first",
+                    )
+                }
+                MissingStep::Join => {
+                    format!(
+                        "the arriving thread does not know that the others have passed the fence behind the {name} at \
+                         `{location}`. Call `warp_barrier` between the fence and the arrival",
+                    )
+                }
+            };
+
+            return Err(self.error(role, statement, format!("{dependent}, but {problem}")));
+        }
+
+        Ok(())
+    }
+
+    /// Checks that a fence orders the accesses of a role behind each wait on which they can depend. A product can
+    /// depend on all of them, because it also reads shared memory asynchronously.
+    fn verify_waits(&self, role: usize) -> Result<(), Error> {
+        let history = &self.roles[role];
+        for (access, PendingWait { statement, barriers, elected, .. }) in history.early_accesses.values() {
+            let depends = |barrier: &Barrier| {
+                let arrives = |role: usize| self.roles[role].arrivals.contains(barrier);
+                let commits = |role: usize| self.roles[role].commits.contains(barrier);
+                let mut products = history.accesses.values().filter(|other| !other.access.kind.is_transfer());
+                self.others(role).any(|other| arrives(other) || commits(other))
+                    || arrives(role) && self.is_shared(role, *barrier, *access)
+                    || commits(role) && products.any(|product| product.access.interferes(*access))
+            };
+
+            if !access.kind.is_transfer() || barriers.iter().any(depends) {
+                let (name, location) = (access.kind.name(), statement.location());
+                let wait = if matches!(barriers[..], [Barrier::Named(_), ..]) { "join" } else { "wait" };
+                let place = if *elected && access.kind.is_transfer() {
+                    "behind a `warp_barrier` that follows the wait".to_string()
+                } else {
+                    format!("directly behind the {wait}")
+                };
+                let message = format!(
+                    "no fence orders this {name} behind the {wait} at `{location}`. Call \
+                     `tensor_fence(TensorFence::AfterSynchronization)` with all threads of the warp {place}",
+                );
+
+                return Err(self.error(role, access.statement, message));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns all other roles that use tensor memory, including the one that allocates and releases it.
+    fn others(&self, role: usize) -> impl Iterator<Item = usize> {
+        let is_owner = |role| self.allocation.as_ref().is_some_and(|allocation| allocation.role == role);
+        let roles = self.roles.iter().enumerate();
+        let users = roles.filter(move |(other, history)| !history.accesses.is_empty() || is_owner(*other));
+        users.map(|(other, _)| other).filter(move |other| *other != role)
+    }
+
+    /// Returns whether a role has an access whose order with `access` matters.
+    fn interferes(&self, role: usize, access: Access<'_>) -> bool {
+        self.roles[role].accesses.values().any(|other| other.access.interferes(access))
+    }
+
+    /// Returns whether warps of a role that share rows meet at a barrier and the order of `access` with their accesses
+    /// matters.
+    fn is_shared(&self, role: usize, barrier: Barrier, access: Access<'_>) -> bool {
+        // Warps share rows if they have the same position in different warpgroups, so four consecutive ones never do.
+        // Only one warp of each role takes part in a paired barrier.
+        let is_paired = matches!(barrier, Barrier::Named(index) if self.program.barriers()[index as usize].is_paired());
+        let warps = self.program.assignments().roles()[role].warps().len();
+        warps > WARPGROUP_WARPS as usize && !is_paired && self.interferes(role, access)
+    }
 }
 
 /// Loop whose body is being checked.
@@ -473,6 +803,9 @@ struct Walk<'w, 'o> {
 
     /// Enclosing loops from the outermost to the innermost.
     loops: Vec<OpenLoop<'o>>,
+
+    /// Whether an enclosing branch separates the threads of a warp, so that only some of them get here.
+    narrow: bool,
 
     /// Uses of tensor memory for the checks across roles.
     history: RoleHistory<'o>,
@@ -510,6 +843,9 @@ impl<'o> Walk<'_, 'o> {
                 Ok(Some(state))
             }
             StatementKind::When { predicate, regions: [accepted, rejected], outputs } => {
+                let narrow = self.narrow;
+                self.narrow |= !self.facts.uniform_branches.contains(&statement.identifier());
+
                 let mut states = Vec::new();
                 for (region, guard) in [(accepted, Some(*predicate)), (rejected, complement(*predicate))] {
                     let guards = guards.iter().copied().chain(guard).collect::<Vec<_>>();
@@ -521,6 +857,7 @@ impl<'o> Walk<'_, 'o> {
                     states.extend(self.verify_region(region, &guards, state)?);
                 }
 
+                self.narrow = narrow;
                 let mut state = match <[State<'_>; 2]>::try_from(states) {
                     Ok([first, second]) => self.merge(statement, first, second)?,
                     Err(mut states) => {
@@ -603,6 +940,7 @@ impl<'o> Walk<'_, 'o> {
         state: &mut State<'o>,
     ) -> Result<(), Error> {
         state.redefine(instruction.outputs());
+        self.verify_synchronization(statement, instruction, guards, state);
 
         match instruction.operation() {
             Operation::Synchronization(operation) => {
@@ -645,6 +983,59 @@ impl<'o> Walk<'_, 'o> {
                 }
 
                 Ok(())
+            }
+        }
+    }
+
+    /// Records the arrivals of an instruction that no fence orders behind earlier accesses, and updates the facts about
+    /// fences.
+    fn verify_synchronization(
+        &mut self,
+        statement: &'o Statement,
+        instruction: &'o Instruction,
+        guards: &[Operand],
+        state: &mut State<'o>,
+    ) {
+        if matches!(instruction.operation(), Operation::Warp(WarpOperation::Barrier)) {
+            state.join();
+        }
+
+        let Some((part, barriers)) = Synchronization::new(instruction) else { return };
+        let (arrives, unfenced) = match part {
+            Synchronization::Arrive { unfenced } => (true, unfenced),
+            Synchronization::Join => (true, false),
+            Synchronization::Commit | Synchronization::Wait => (false, false),
+        };
+
+        if arrives {
+            self.history.arrivals.extend(&barriers);
+
+            let running = state.loads.iter().chain(&state.stores).map(|entry| (entry, MissingStep::Completion));
+            let finished = state.finished.iter().filter_map(|entry| match entry.1.fenced {
+                _ if unfenced => None,
+                false => Some((entry, MissingStep::Fence)),
+                true => self.narrow.then_some((entry, MissingStep::Join)),
+            });
+
+            for ((key, PendingAccess { access, .. }), missing) in running.chain(finished) {
+                let barriers = barriers.clone();
+                let arrival = EarlyArrival { statement, barriers, unfenced, access: *access, missing };
+                self.history.early_arrivals.entry((statement.identifier(), *key)).or_insert(arrival);
+            }
+        }
+
+        match part {
+            Synchronization::Arrive { .. } => {}
+            Synchronization::Commit => self.history.commits.extend(&barriers),
+            Synchronization::Wait | Synchronization::Join => {
+                if part == Synchronization::Join {
+                    state.join();
+                }
+
+                self.history.waits.extend(&barriers);
+                let (guards, elected) = (guards.to_vec(), self.narrow);
+                let wait = PendingWait { statement, barriers, guards, fenced: false, elected, announced: !elected };
+                state.waits.insert(statement.identifier(), wait);
             }
         }
     }
@@ -719,11 +1110,11 @@ impl<'o> Walk<'_, 'o> {
             }
             TensorCoreOperation::WaitForLoads => {
                 self.history.complete(state.loads.keys(), &state.arrivals);
-                state.loads.clear();
+                merge_accesses(&mut state.finished, take(&mut state.loads));
             }
             TensorCoreOperation::WaitForStores => {
                 self.history.complete(state.stores.keys(), &state.arrivals);
-                state.stores.clear();
+                merge_accesses(&mut state.finished, take(&mut state.stores));
             }
             TensorCoreOperation::Multiply(product) => {
                 let left = product.left().map(|range| (range, AccessKind::ProductInput));
@@ -740,7 +1131,18 @@ impl<'o> Walk<'_, 'o> {
                     product.commits.insert((barrier.index(), barrier.slot(inputs)), state.arrivals.clone());
                 }
             }
-            TensorCoreOperation::Fence(_) => {}
+            TensorCoreOperation::Fence(TensorFence::BeforeSynchronization) => {
+                // All threads of a warp load and store together, so a fence of some of them does not cover an access.
+                if !self.narrow {
+                    state.finished.values_mut().for_each(|access| access.fenced = true);
+                }
+            }
+            TensorCoreOperation::Fence(TensorFence::AfterSynchronization) => {
+                // If the other threads do not know whether the wait is over, the fence only orders the products of the
+                // thread that has waited. Behind a branch, the path without the fence restores the other waits.
+                state.waits.retain(|_, wait| !wait.announced);
+                state.waits.values_mut().for_each(|wait| wait.fenced = true);
+            }
         }
 
         Ok(())
@@ -772,7 +1174,16 @@ impl<'o> Walk<'_, 'o> {
             let issued = state.arrivals.clone();
             let completed = self.history.accesses.remove(&key).and_then(|record| record.completed);
             self.history.accesses.insert(key, AccessRecord { access, issued, completed });
-            result.insert(key, PendingAccess { access, guards: guards.to_vec(), commits: BTreeMap::new() });
+
+            let waits = state.waits.iter().filter(|(_, wait)| kind.is_transfer() || !wait.fenced);
+            let waits = waits.map(|(identifier, wait)| {
+                let is_previous = *identifier > statement.identifier();
+                ((key, is_previous, Reverse(*identifier)), (access, wait.clone()))
+            });
+            self.history.early_accesses.extend(waits);
+
+            let (guards, commits) = (guards.to_vec(), BTreeMap::new());
+            result.insert(key, PendingAccess { access, guards, commits, fenced: false });
         }
 
         Ok(result)
@@ -830,11 +1241,14 @@ mod tests {
     /// Roles of the test kernels.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     enum Role {
-        /// Four warps that load and store.
+        /// Warps that load and store.
         Compute,
 
         /// Warp that allocates and multiplies.
         Matrix,
+
+        /// Warp that does not use tensor memory.
+        Copy,
     }
 
     /// Handles that the test kernels share.
@@ -852,6 +1266,9 @@ mod tests {
         /// Barrier that opens before the release.
         end: NamedBarrier<'k>,
 
+        /// Barrier at which one thread of each compute warp arrives.
+        loaded: TransactionBarrier<'k>,
+
         /// Destination of commits.
         committed: TransactionBarrier<'k>,
 
@@ -868,7 +1285,38 @@ mod tests {
             let product = MatrixProduct::new(TensorCoreGroup::Block, 64, 64);
             product.issue(self.memory.columns(0..64), left, self.right, self.builder.predicate(false));
         }
+
+        /// Issues a product from one thread and commits it.
+        fn multiply_and_commit(self) {
+            self.builder.when(self.builder.elect(), || {
+                self.multiply(self.memory.columns(64..72));
+                self.memory.commit(self.committed);
+            });
+        }
+
+        /// Loads one of the columns that [`Self::multiply`] writes.
+        fn load(self) {
+            self.memory.columns::<f32>(0..64).load::<1>(0);
+        }
+
+        /// Stores to the column that [`Self::load`] reads.
+        fn store(self) {
+            self.memory.columns::<f32>(0..64).store(0, [self.builder.value(1.0)]);
+        }
+
+        /// Orders finished accesses before the next arrival.
+        fn fence_before(self) {
+            self.builder.tensor_fence(TensorFence::BeforeSynchronization);
+        }
+
+        /// Orders the next accesses behind the previous wait.
+        fn fence_after(self) {
+            self.builder.tensor_fence(TensorFence::AfterSynchronization);
+        }
     }
+
+    /// Part of the program of a role.
+    type Step = fn(Kernel<'_>);
 
     /// Message for a load that nothing completes.
     const LOAD: &str =
@@ -878,9 +1326,19 @@ mod tests {
     const STORE: &str = "nothing waits for this store before the columns are used again or the role ends, so call \
                          `wait_for_tensor_stores`";
 
-    /// Verifies a kernel whose roles execute `compute` and `matrix` and returns the message of the error.
-    fn verify(compute: impl for<'k> FnOnce(Kernel<'k>), matrix: impl for<'k> FnOnce(Kernel<'k>)) -> Result<(), String> {
-        let layout = WarpLayout::new().with_role(0..4, Role::Compute).with_role(4..5, Role::Matrix);
+    /// Verifies a kernel in clusters of `blocks` blocks whose roles execute the three functions. Returns the message of
+    /// the error with `<line>` in place of the lines of this file.
+    fn verify_roles(
+        [warps, blocks]: [u32; 2],
+        compute: impl for<'k> FnOnce(Kernel<'k>),
+        matrix: impl for<'k> FnOnce(Kernel<'k>),
+        copy: impl for<'k> FnOnce(Kernel<'k>),
+    ) -> Result<(), String> {
+        let layout = WarpLayout::new()
+            .with_role(0..warps, Role::Compute)
+            .with_role(warps..warps + 1, Role::Matrix)
+            .with_role(warps + 1..warps + 2, Role::Copy)
+            .with_blocks_per_cluster(blocks);
         let program = Program::trace(&KernelSignature::new("test"), &layout, |builder| {
             let layout = SharedMatrixLayout::new(MatrixOrder::Outer, CudaTensorMapSwizzle::Bytes128, 64, 16);
             let kernel = Kernel {
@@ -888,6 +1346,7 @@ mod tests {
                 memory: builder.tensor_memory(TensorCoreGroup::Block),
                 start: builder.named_barrier([Role::Compute, Role::Matrix]),
                 end: builder.named_barrier([Role::Compute, Role::Matrix]),
+                loaded: builder.transaction_barrier(warps).assume_ordered(),
                 committed: builder.transaction_barrier(1).assume_ordered(),
                 separate: builder.transaction_barriers(1).assume_ordered(),
                 right: SharedMatrix::new(builder.shared(1_024, 1_024), layout),
@@ -895,13 +1354,23 @@ mod tests {
             builder.initialize_transaction_barriers();
             builder.on(Role::Compute, || compute(kernel));
             builder.on(Role::Matrix, || matrix(kernel));
+            builder.on(Role::Copy, || copy(kernel));
             Ok(())
         });
+
         match program.unwrap().verify(Target::Sm100a) {
             Ok(_) => Ok(()),
-            Err(Error::InvalidInstruction { message, .. }) => Err(message),
+            Err(Error::InvalidInstruction { message, .. }) => {
+                let parts = message.split('`').map(|part| if part.starts_with(file!()) { "<line>" } else { part });
+                Err(parts.collect::<Vec<_>>().join("`"))
+            }
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    /// Verifies a kernel whose roles execute `compute` and `matrix`.
+    fn verify(compute: impl for<'k> FnOnce(Kernel<'k>), matrix: impl for<'k> FnOnce(Kernel<'k>)) -> Result<(), String> {
+        verify_roles([4, 1], compute, matrix, |_| {})
     }
 
     /// Verifies a kernel whose compute warps only join the barriers.
@@ -924,6 +1393,7 @@ mod tests {
     fn hold<'k>(kernel: Kernel<'k>, body: impl FnOnce(Kernel<'k>)) {
         kernel.memory.allocate();
         kernel.start.join();
+        kernel.fence_after();
         body(kernel);
         kernel.end.join();
         kernel.memory.release();
@@ -945,10 +1415,12 @@ mod tests {
                 k.repeat((k.value(0u32), Cursor::new(k)), |iteration, (index, committed)| {
                     iteration.exit_when(index.equal(4u32), (index, committed));
                     let committed = kernel.committed.wait(committed);
+                    kernel.fence_after();
                     let [value] = kernel.memory.columns::<f32>(0..64).load::<1>(3);
                     left.store(0, [value.reinterpret()]);
                     k.wait_for_tensor_loads();
                     k.wait_for_tensor_stores();
+                    kernel.fence_before();
                     (index + 1u32, committed)
                 });
                 kernel.end.arrive();
@@ -1132,6 +1604,7 @@ mod tests {
         let repeat = |kernel: Kernel<'_>, completes: bool| {
             let k = kernel.builder;
             kernel.start.join();
+            kernel.fence_after();
             k.repeat(k.value(0u32), |iteration, index| {
                 k.wait_for_tensor_loads();
                 kernel.memory.columns::<f32>(0..64).load::<1>(0);
@@ -1141,6 +1614,7 @@ mod tests {
             if completes {
                 k.wait_for_tensor_loads();
             }
+            kernel.fence_before();
             kernel.end.arrive();
         };
         assert_eq!(verify_compute(|kernel| repeat(kernel, true)), Ok(()));
@@ -1217,20 +1691,15 @@ mod tests {
         // A commit does not wait, so a load or the release in the same role needs a wait for its barrier.
         let commit = "nothing waits for the commit of this product before the columns are used again or released, so \
                       wait for its transaction barrier";
-        let multiply = |kernel: Kernel<'_>| {
-            kernel.builder.when(kernel.builder.elect(), || {
-                kernel.multiply(kernel.memory.columns(64..72));
-                kernel.memory.commit(kernel.committed);
-            });
-        };
         let load = |kernel: Kernel<'_>| {
-            kernel.memory.columns::<f32>(0..64).load::<1>(0);
+            kernel.fence_after();
+            kernel.load();
             kernel.builder.wait_for_tensor_loads();
         };
         assert_eq!(
             verify_matrix(|kernel| {
                 hold(kernel, |kernel| {
-                    multiply(kernel);
+                    kernel.multiply_and_commit();
                     let _ = kernel.committed.wait(Cursor::new(kernel.builder));
                     load(kernel);
                 });
@@ -1240,7 +1709,7 @@ mod tests {
         assert_eq!(
             verify_matrix(|kernel| {
                 hold(kernel, |kernel| {
-                    multiply(kernel);
+                    kernel.multiply_and_commit();
                     load(kernel);
                 });
             }),
@@ -1250,7 +1719,7 @@ mod tests {
             verify_matrix(|kernel| {
                 kernel.memory.allocate();
                 idle(kernel);
-                multiply(kernel);
+                kernel.multiply_and_commit();
                 kernel.memory.release();
             }),
             error(commit),
@@ -1328,5 +1797,383 @@ mod tests {
             }),
             error(product),
         );
+    }
+
+    #[test]
+    fn test_verify_tensor_memory_arrivals() {
+        let dependent = "role `Matrix` relies on this arrival and uses tensor memory";
+        let fence = "`tensor_fence(TensorFence::BeforeSynchronization)`";
+        let running = format!(
+            "{dependent}, but the load at `<line>` can still run. Call `wait_for_tensor_loads` and {fence} first",
+        );
+        let unfenced = |access: &str| {
+            error(&format!(
+                "{dependent}, but no fence orders it behind the {access} at `<line>`. Call {fence} with all threads of \
+                 the warp first",
+            ))
+        };
+        let unjoined = format!(
+            "{dependent}, but the arriving thread does not know that the others have passed the fence behind the load \
+             at `<line>`. Call `warp_barrier` between the fence and the arrival",
+        );
+
+        // Another role relies on the wait and the fence in this order, and one thread cannot call it for its warp.
+        let load: Step = |kernel| kernel.load();
+        let store: Step = |kernel| kernel.store();
+        let fence: Step = |kernel| kernel.fence_before();
+        let join: Step = |kernel| kernel.builder.warp_barrier();
+        let narrow_fence: Step = |kernel| kernel.builder.when(kernel.builder.elect(), || kernel.fence_before());
+        let finish: Step = |kernel| {
+            kernel.builder.wait_for_tensor_loads();
+            kernel.builder.wait_for_tensor_stores();
+        };
+        let warp_fence: Step = |kernel| {
+            let is_first = kernel.builder.special(SpecialRegister::WarpIndex).equal(0);
+            kernel.builder.when(is_first, || kernel.fence_before());
+        };
+        let block_load: Step = |kernel| {
+            let is_first = kernel.builder.special(SpecialRegister::ClusterBlockRank).equal(0);
+            kernel.builder.when(is_first, || {
+                kernel.load();
+                kernel.builder.wait_for_tensor_loads();
+                kernel.fence_before();
+            });
+        };
+        for (steps, expected) in [
+            (&[load, store, finish, fence][..], Ok(())),
+            (&[block_load], Ok(())),
+            (&[load, finish], unfenced("load")),
+            (&[store, finish], unfenced("store")),
+            (&[load, fence, finish], unfenced("load")),
+            (&[load, finish, narrow_fence], unfenced("load")),
+            (&[load, finish, warp_fence], unfenced("load")),
+        ] {
+            let result = verify_compute(|kernel| {
+                kernel.start.join();
+                kernel.fence_after();
+                steps.iter().for_each(|step| step(kernel));
+                kernel.end.arrive();
+            });
+            assert_eq!(result, expected);
+        }
+
+        // An elected thread also has to know that the others have passed the fence, for example from a barrier of the
+        // role. An arrival without the fence excuses no later one.
+        let arrive: Step = |kernel| kernel.builder.when(kernel.builder.elect(), || kernel.loaded.arrive());
+        let join_role: Step = |kernel| kernel.builder.named_barrier([Role::Compute]).join();
+        let arrive_unfenced: Step =
+            |kernel| kernel.builder.when(kernel.builder.elect(), || kernel.loaded.arrive_unfenced());
+        for (steps, expected) in [
+            (&[load, finish, fence, join, arrive][..], Ok(())),
+            (&[load, finish, fence, join_role, arrive], Ok(())),
+            (&[load, arrive, finish, fence], Err(running)),
+            (&[load, finish, fence, arrive], Err(unjoined.clone())),
+            (&[load, finish, join, fence, arrive], Err(unjoined)),
+            (&[load, finish, arrive_unfenced, fence], Ok(())),
+            (&[load, finish, arrive_unfenced], unfenced("load")),
+        ] {
+            let result = verify(
+                |kernel| {
+                    kernel.start.join();
+                    kernel.fence_after();
+                    steps.iter().for_each(|step| step(kernel));
+                    kernel.end.arrive();
+                },
+                |kernel| hold(kernel, |kernel| _ = kernel.loaded.wait(Cursor::new(kernel.builder))),
+            );
+            assert_eq!(result, expected);
+        }
+
+        // An arrival without the fence can precede the end of a load only if nobody behind it changes the columns.
+        let announce = |steps: &[Step], multiplies: bool| {
+            verify(
+                |kernel| {
+                    kernel.start.join();
+                    kernel.fence_after();
+                    steps.iter().for_each(|step| step(kernel));
+                    kernel.end.arrive();
+                },
+                |kernel| {
+                    hold(kernel, |kernel| {
+                        let _ = kernel.loaded.wait(Cursor::new(kernel.builder));
+                        if multiplies {
+                            kernel.fence_after();
+                            kernel.multiply_and_commit();
+                            let _ = kernel.committed.wait(Cursor::new(kernel.builder));
+                        }
+                    });
+                },
+            )
+        };
+        assert_eq!(announce(&[load, finish, arrive_unfenced, fence], true), Ok(()));
+        assert_eq!(announce(&[load, finish, arrive, fence], true), unfenced("load"));
+        assert_eq!(announce(&[load, arrive_unfenced, finish, fence], false), Ok(()));
+        assert_eq!(
+            announce(&[load, arrive_unfenced, finish, fence], true),
+            Err(format!("{dependent}, but the load at `<line>` can still run. Call `wait_for_tensor_loads` first")),
+        );
+
+        // The arrival at the start of an iteration follows the load at the end of the previous one.
+        let repeat = |fenced: bool| {
+            verify(
+                |kernel| {
+                    let k = kernel.builder;
+                    kernel.start.join();
+                    kernel.fence_after();
+                    k.repeat(k.value(0u32), |iteration, index| {
+                        k.warp_barrier();
+                        arrive(kernel);
+                        kernel.load();
+                        k.wait_for_tensor_loads();
+                        if fenced {
+                            kernel.fence_before();
+                        }
+                        iteration.exit_when(index.equal(3u32), index);
+                        index + 1u32
+                    });
+                    kernel.fence_before();
+                    kernel.end.arrive();
+                },
+                |kernel| hold(kernel, |kernel| _ = kernel.loaded.wait(Cursor::new(kernel.builder))),
+            )
+        };
+        assert_eq!(repeat(true), Ok(()));
+        assert_eq!(repeat(false), unfenced("load"));
+
+        // Nobody can use the columns behind the barrier of the cluster, at which all roles meet, without the fence.
+        let cross = |fenced: bool| {
+            verify_roles(
+                [4, 2],
+                |kernel| {
+                    kernel.start.join();
+                    kernel.fence_after();
+                    kernel.load();
+                    kernel.builder.wait_for_tensor_loads();
+                    if fenced {
+                        kernel.fence_before();
+                    }
+                    kernel.builder.arrive_at_cluster_barrier();
+                    kernel.fence_before();
+                    kernel.end.arrive();
+                },
+                |kernel| hold(kernel, |_| {}),
+                |_| {},
+            )
+        };
+        assert_eq!(cross(true), Ok(()));
+        assert_eq!(cross(false), unfenced("load"));
+    }
+
+    #[test]
+    fn test_verify_tensor_memory_waits() {
+        let unordered = |access: &str, wait: &str| {
+            error(&format!(
+                "no fence orders this {access} behind the {wait} at `<line>`. Call \
+                 `tensor_fence(TensorFence::AfterSynchronization)` with all threads of the warp directly behind the \
+                 {wait}",
+            ))
+        };
+
+        // Loads depend on the arrivals and commits of every role that uses tensor memory, but not on those of others.
+        let load = |kernel: Kernel<'_>| {
+            kernel.load();
+            kernel.builder.wait_for_tensor_loads();
+            kernel.fence_before();
+            kernel.end.join();
+        };
+        assert_eq!(
+            verify_compute(|kernel| {
+                kernel.start.join();
+                load(kernel);
+            }),
+            unordered("load", "join"),
+        );
+        assert_eq!(
+            verify(
+                |kernel| {
+                    kernel.start.join();
+                    kernel.fence_after();
+                    let _ = kernel.committed.wait(Cursor::new(kernel.builder));
+                    load(kernel);
+                },
+                |kernel| hold(kernel, Kernel::multiply_and_commit),
+            ),
+            unordered("load", "wait"),
+        );
+        assert_eq!(
+            verify_matrix(|kernel| {
+                hold(kernel, |kernel| {
+                    kernel.multiply_and_commit();
+                    let _ = kernel.committed.wait(Cursor::new(kernel.builder));
+                    kernel.load();
+                    kernel.builder.wait_for_tensor_loads();
+                });
+            }),
+            unordered("load", "wait"),
+        );
+
+        // If one thread waits for its warp, the others only know that the wait is over behind a join. Their fence has
+        // to follow it, and that of the waiting thread does not order their loads.
+        let fence: Step = |kernel| kernel.fence_after();
+        let join: Step = |kernel| kernel.builder.warp_barrier();
+        let join_role: Step = |kernel| kernel.builder.named_barrier([Role::Compute]).join();
+        let join_first: Step = |kernel| {
+            let is_first = kernel.builder.special(SpecialRegister::WarpIndex).equal(0);
+            kernel.builder.when(is_first, || kernel.builder.warp_barrier());
+        };
+        let unannounced = error(
+            "no fence orders this load behind the wait at `<line>`. Call \
+             `tensor_fence(TensorFence::AfterSynchronization)` with all threads of the warp behind a `warp_barrier` \
+             that follows the wait",
+        );
+        for (elected_steps, steps, expected) in [
+            (&[][..], &[join, fence][..], Ok(())),
+            (&[], &[join_role, fence], Ok(())),
+            (&[], &[fence], unannounced.clone()),
+            (&[], &[fence, join], unannounced.clone()),
+            (&[], &[join_first, fence], unannounced.clone()),
+            (&[fence], &[join], unannounced),
+        ] {
+            let result = verify(
+                |kernel| {
+                    let k = kernel.builder;
+                    kernel.start.join();
+                    kernel.fence_after();
+                    k.when(k.elect(), || {
+                        let _ = kernel.committed.wait(Cursor::new(k));
+                        elected_steps.iter().for_each(|step: &Step| step(kernel));
+                    });
+                    steps.iter().for_each(|step| step(kernel));
+                    load(kernel);
+                },
+                |kernel| hold(kernel, Kernel::multiply_and_commit),
+            );
+            assert_eq!(result, expected);
+        }
+
+        let copy = |kernel: Kernel<'_>| kernel.builder.when(kernel.builder.elect(), || kernel.separate.at(0).arrive());
+        assert_eq!(
+            verify_roles(
+                [4, 1],
+                |kernel| {
+                    kernel.start.join();
+                    kernel.fence_after();
+                    let _ = kernel.separate.at(0).wait(Cursor::new(kernel.builder));
+                    load(kernel);
+                },
+                |kernel| hold(kernel, |_| {}),
+                copy,
+            ),
+            Ok(()),
+        );
+
+        // A product also reads shared memory, so it needs the fence behind every wait. One thread can call it in the
+        // branch of the product, but not in an earlier one.
+        let multiply = |prepare: Step, prepare_thread: Step| {
+            verify_roles(
+                [4, 1],
+                idle,
+                |kernel| {
+                    hold(kernel, |kernel| {
+                        let k = kernel.builder;
+                        let _ = kernel.separate.at(0).wait(Cursor::new(k));
+                        prepare(kernel);
+                        k.when(k.elect(), || {
+                            prepare_thread(kernel);
+                            kernel.multiply(kernel.memory.columns(64..72));
+                            kernel.memory.commit(kernel.committed);
+                        });
+                        let _ = kernel.committed.wait(Cursor::new(k));
+                    });
+                },
+                copy,
+            )
+        };
+        assert_eq!(multiply(|_| {}, |_| {}), unordered("product", "wait"));
+        assert_eq!(multiply(|kernel| kernel.fence_after(), |_| {}), Ok(()));
+        assert_eq!(multiply(|_| {}, |kernel| kernel.fence_after()), Ok(()));
+        let fence_thread = |kernel: Kernel<'_>| kernel.builder.when(kernel.builder.elect(), || kernel.fence_after());
+        assert_eq!(multiply(fence_thread, |_| {}), unordered("product", "wait"));
+
+        // A fence in front of a loop does not order a product behind the wait of the previous iteration.
+        assert_eq!(
+            verify_matrix(|kernel| {
+                hold(kernel, |kernel| {
+                    let k = kernel.builder;
+                    k.repeat((k.value(0u32), Cursor::new(k)), |iteration, (index, cursor)| {
+                        kernel.multiply_and_commit();
+                        let cursor = kernel.committed.wait(cursor);
+                        iteration.exit_when(index.equal(3u32), (index, cursor));
+                        (index + 1u32, cursor)
+                    });
+                });
+            }),
+            unordered("product", "wait"),
+        );
+
+        // All roles also wait for the initialization of the transaction barriers.
+        assert_eq!(
+            verify_matrix(|kernel| {
+                kernel.memory.allocate();
+                kernel.multiply_and_commit();
+                let _ = kernel.committed.wait(Cursor::new(kernel.builder));
+                idle(kernel);
+                kernel.memory.release();
+            }),
+            unordered("product", "join"),
+        );
+    }
+
+    #[test]
+    fn test_verify_tensor_memory_warps() {
+        // Warps at the same position in different warpgroups share rows, so they need both fences if they use the same
+        // columns in turn.
+        let exchange = |warps: u32, fences: [bool; 2], first: u32, paired: bool| {
+            let compute = |kernel: Kernel<'_>| {
+                let k = kernel.builder;
+                let barrier = match paired {
+                    true => k.paired_barriers([Role::Compute]).round(0),
+                    false => k.named_barrier([Role::Compute]),
+                };
+                kernel.start.join();
+                kernel.fence_after();
+                kernel.load();
+                k.wait_for_tensor_loads();
+                if fences[0] {
+                    kernel.fence_before();
+                }
+                barrier.join();
+                if fences[1] {
+                    kernel.fence_after();
+                }
+                kernel.memory.columns::<f32>(first..first + 64).store(0, [k.value(1.0)]);
+                k.wait_for_tensor_stores();
+                kernel.fence_before();
+                kernel.end.arrive();
+            };
+            verify_roles([warps, 1], compute, |kernel| hold(kernel, |_| {}), |_| {})
+        };
+        assert_eq!(exchange(8, [true; 2], 0, false), Ok(()));
+        assert_eq!(
+            exchange(8, [false, true], 0, false),
+            error(
+                "other warps of the role rely on this arrival and use the same columns, but no fence orders it behind \
+                 the load at `<line>`. Call `tensor_fence(TensorFence::BeforeSynchronization)` with all threads of the \
+                 warp first",
+            ),
+        );
+        assert_eq!(
+            exchange(8, [true, false], 0, false),
+            error(
+                "no fence orders this store behind the join at `<line>`. Call \
+                 `tensor_fence(TensorFence::AfterSynchronization)` with all threads of the warp directly behind the \
+                 join",
+            ),
+        );
+
+        // Loads from other columns need no order, and neither do warps that never meet or never share rows.
+        assert_eq!(exchange(8, [false, true], 64, false), Ok(()));
+        assert_eq!(exchange(8, [false; 2], 0, true), Ok(()));
+        assert_eq!(exchange(4, [false; 2], 0, false), Ok(()));
     }
 }

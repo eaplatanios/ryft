@@ -7,6 +7,7 @@ use crate::kernels::ptx::builder::KernelBuilder;
 use crate::kernels::ptx::instructions::transaction_barriers::TransactionBarrier;
 use crate::kernels::ptx::instructions::{Effect, InputKind, InstructionFamily, Operand, Operation, Variation};
 use crate::kernels::ptx::signatures::TensorMap;
+use crate::kernels::ptx::targets::Capability;
 use crate::kernels::ptx::transactions::{
     BarrierBlocks, BarrierReference, MAXIMUM_TRANSACTION_COUNT, TransactionEffect,
 };
@@ -191,6 +192,21 @@ impl InstructionFamily for BulkCopyOperation {
 
     fn variation(&self, _inputs: &[Variation]) -> Variation {
         Variation::Block
+    }
+
+    fn capability(&self) -> Option<Capability> {
+        let (Self::LoadTile { barrier, .. } | Self::Load { barrier, .. }) = self else {
+            return None;
+        };
+
+        match barrier.blocks() {
+            BarrierBlocks::Own => None,
+            BarrierBlocks::Rank => {
+                // Copies that report to the other block exist only together with tensor memory.
+                Some(Capability::TensorMemory)
+            }
+            BarrierBlocks::Mask | BarrierBlocks::All => Some(Capability::Multicast),
+        }
     }
 
     fn mnemonic(&self) -> String {

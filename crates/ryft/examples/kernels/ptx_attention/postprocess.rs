@@ -23,12 +23,12 @@
 
 use std::array::from_fn;
 
-use ryft::cuda::CudaKernelArgument;
 use ryft::cuda::kernels::ptx::{
-    Axis, BF16, Error, KernelSignature, Pair, Program, Rounding, SpecialRegister, Value, WarpLayout,
+    Axis, BF16, Coordinate, Error, KernelSignature, Pair, Program, Rounding, SpecialRegister, Value, WarpLayout,
 };
+use ryft::cuda::{CudaKernelArgument, CudaTensorMapSwizzle};
 
-use super::workload::{Array, Arrays, CHANNELS, Index, TILE_ROWS, TILE_VALUES, Workload};
+use super::workload::{Array, Arrays, CHANNELS, TILE_ROWS, TILE_VALUES, Workload};
 
 /// Number of threads that share one row while they write the array. Each of them holds eight consecutive values.
 const ROW_THREADS: u32 = 16;
@@ -106,7 +106,7 @@ impl TileOrder {
     }
 
     /// Returns the part of the offset of a value that depends on its row.
-    pub(super) fn row_offset<I: Index>(self, row: I) -> I {
+    pub(super) fn row_offset<I: Coordinate>(self, row: I) -> I {
         match self {
             Self::Block => row * 4,
             Self::Pair => (row / 64) * (TILE_VALUES / 2) + (row % 64) * 4,
@@ -167,7 +167,8 @@ pub(super) fn schedule(
         let (row_pairs, panel_pairs) = (ROW_CHUNKS * CHUNK_PAIRS, TILE_VALUES / 4);
         for (index, [first, second]) in row.as_chunks::<2>().0.iter().enumerate() {
             let (panel, chunk) = (index as u32 / ROW_CHUNKS, index as u32 % ROW_CHUNKS);
-            let position = thread * row_pairs + ((thread % ROW_CHUNKS) ^ chunk) * CHUNK_PAIRS;
+            let position =
+                thread * row_pairs + CudaTensorMapSwizzle::Bytes128.chunk_position(thread, chunk) * CHUNK_PAIRS;
             let target = buffer.offset(position).offset(panel * panel_pairs);
             target.store_vector([first[0], first[1], second[0], second[1]]);
         }

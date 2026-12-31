@@ -9,8 +9,9 @@ use crate::kernels::ptx::errors::Error;
 use crate::kernels::ptx::instructions::{Instruction, Operand, Register};
 use crate::kernels::ptx::roles::{Assignments, WarpLayout};
 use crate::kernels::ptx::signatures::KernelSignature;
+use crate::kernels::ptx::targets::Target;
 use crate::kernels::ptx::transactions::SharedObjects;
-use crate::kernels::ptx::verification::{Target, VerifiedProgram};
+use crate::kernels::ptx::verification::VerifiedProgram;
 
 /// Sequence of statements that executes in order and the values that it produces.
 #[derive(Clone, Debug, Default)]
@@ -432,7 +433,9 @@ impl Program {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidInstruction`] with the role, instruction and source line of the first violation.
+    /// Returns [`Error::InvalidInstruction`] with the role, instruction and source line of the first violation. Returns
+    /// [`Error::InvalidLayout`] if the program needs more shared memory than `target` has, or register requests that it
+    /// does not support.
     pub fn verify(self, target: Target) -> Result<VerifiedProgram, Error> {
         VerifiedProgram::new(self, target)
     }
@@ -562,6 +565,9 @@ mod tests {
         /// The store role releases a result while its loads can still run.
         ResultWithoutCompletion,
 
+        /// The loads of the result are not ordered with its release.
+        ReleaseWithoutFence,
+
         /// The store role does not release results.
         ResultWithoutRelease,
 
@@ -686,7 +692,7 @@ mod tests {
                     on(Mistake::ResultAfterRelease, &|| result_empty.arrive());
                     let [value] = result.load(0);
                     unless(Mistake::ResultWithoutCompletion, &|| k.wait_for_tensor_loads());
-                    k.tensor_fence(TensorFence::BeforeSynchronization);
+                    unless(Mistake::ReleaseWithoutFence, &|| k.tensor_fence(TensorFence::BeforeSynchronization));
                     if !is(Mistake::ResultAfterRelease) {
                         unless(Mistake::ResultWithoutRelease, &|| result_empty.arrive());
                     }
@@ -834,6 +840,13 @@ mod tests {
         let endless = "the wait never ends because no thread arrives at the transaction barrier";
         let unread = "no role waits for this transaction barrier, so nothing can rely on the arrival at `<line>`. \
                       Call `wait` before using what the arrival announces";
+        let unordered = |access: &str| {
+            format!(
+                "no fence orders this {access} behind the wait at `<line>`. Call \
+                 `tensor_fence(TensorFence::AfterSynchronization)` with all threads of the warp directly behind the \
+                 wait",
+            )
+        };
         for (mistake, instruction, role, message) in [
             (
                 Mistake::RefillInWrongPhase,
@@ -859,6 +872,7 @@ mod tests {
             ),
             (Mistake::ProductWithoutReleasedResult, "transaction_barrier", "", refilled),
             (Mistake::ProductWithoutOperands, "transaction_barrier", "", unread),
+            (Mistake::ProductWithoutFence, "tcgen05.mma.cta_group::1.kind::f16", "Matrix", &unordered("product")),
             (Mistake::ProductWithoutRelease, "mbarrier.try_wait", "Load", endless),
             (Mistake::ProductWithoutCommit, "mbarrier.try_wait", "Store", endless),
             (
@@ -872,7 +886,7 @@ mod tests {
                 Mistake::DeallocationWithoutJoin,
                 "named_barrier",
                 "Matrix",
-                "role `Matrix` participates in barrier 1 but never arrives",
+                "role `Matrix` participates in barrier 1 but never arrives in its program",
             ),
             (
                 Mistake::DeallocationInWrongRole,
@@ -884,15 +898,24 @@ mod tests {
                 Mistake::ResultWithoutAllocation,
                 "named_barrier",
                 "Store",
-                "role `Store` participates in barrier 0 but never arrives",
+                "role `Store` participates in barrier 0 but never arrives in its program",
             ),
             (Mistake::ResultWithoutWait, "transaction_barrier", "", unread),
+            (Mistake::ResultWithoutFence, "tcgen05.ld.sync.aligned.32x32b.x1.b32", "Store", &unordered("load")),
             (
                 Mistake::ResultWithoutCompletion,
                 "tcgen05.ld.sync.aligned.32x32b.x1.b32",
                 "Store",
                 "nothing waits for this load before the columns are used again or released, so call \
                  `wait_for_tensor_loads`",
+            ),
+            (
+                Mistake::ReleaseWithoutFence,
+                "mbarrier.arrive.shared.b64",
+                "Store",
+                "role `Matrix` relies on this arrival and uses tensor memory, but no fence orders it behind the load \
+                 at `<line>`. Call `tensor_fence(TensorFence::BeforeSynchronization)` with all threads of the warp \
+                 first",
             ),
             (Mistake::ResultWithoutRelease, "mbarrier.try_wait", "Matrix", endless),
             (
@@ -926,7 +949,7 @@ mod tests {
                 Mistake::EndWithoutArrival,
                 "named_barrier",
                 "Store",
-                "role `Store` participates in barrier 1 but never arrives",
+                "role `Store` participates in barrier 1 but never arrives in its program",
             ),
         ] {
             let expected = (instruction.to_string(), role.to_string(), message.to_string());
@@ -936,9 +959,7 @@ mod tests {
         // The module documentation lists these mistakes among the duties of the author. A new check moves them into
         // the table above.
         for mistake in [
-            Mistake::ProductWithoutFence,
             Mistake::ProductAfterRelease,
-            Mistake::ResultWithoutFence,
             Mistake::ResultAfterRelease,
             Mistake::BufferWithoutJoin,
             Mistake::EndInWrongRound,

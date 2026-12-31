@@ -91,11 +91,12 @@
 //! # Fences of the Tensor Cores
 //!
 //! PTX asks for a `tcgen05.fence` between a wait and the accesses to the tensor memory behind it, and its examples
-//! also have one between such accesses and an arrival. FlashAttention-4 has none. This kernel has all of them with two
-//! exceptions in the softmax warps. A fence where they report new probabilities would make the kernel about 5% slower,
-//! and a fence where they report new factors up to 1.3%. Tests cannot show that these omissions are right, so a kernel
-//! that is based on this one should start with all fences. [`Block::publish`] and [`Block::softmax_block`] explain
-//! what the order relies on.
+//! also have one between such accesses and an arrival. FlashAttention-4 has none, while the verifier of Ryft rejects a
+//! kernel without them. This kernel omits the second kind at four arrivals of the softmax warps, each of which says so
+//! with `arrive_unfenced`. A fence where they report new probabilities would make the kernel about 5% slower, and a
+//! fence where they report new factors up to 1.3%. Tests cannot show that these omissions are right, so a kernel that
+//! is based on this one should start with all fences. [`Block::publish`], [`Block::softmax_block`] and
+//! [`Block::softmax`] explain what the order relies on.
 //!
 //! # Differences from FlashAttention-4
 //!
@@ -124,14 +125,14 @@ use std::f32::consts::{LN_2, LOG2_E};
 use std::ops::{Range, Sub};
 
 use ryft::cuda::kernels::ptx::{
-    Axis, BF16, Carried, Cursor, Error, Global, KernelBuilder, KernelSignature, LeftMatrix, MatrixOrder, MatrixProduct,
-    NamedBarrier, Pair, PairedBarriers, Pointer, Predicate, Program, Rounding, Shared, SharedMatrix,
-    SharedMatrixLayout, SpecialRegister, Subnormals, TensorColumns, TensorCoreGroup, TensorFence, TensorMemory,
-    TensorTiles, TransactionBarrier, TransactionBarriers, Value, WarpLayout,
+    Axis, BF16, Carried, Coordinate, Cursor, Error, Global, KernelBuilder, KernelSignature, LeftMatrix, MatrixOrder,
+    MatrixProduct, NamedBarrier, Pair, PairedBarriers, Pipeline, Pointer, Predicate, Program, Rounding, Shared,
+    SharedMatrix, SharedMatrixLayout, SpecialRegister, Subnormals, TensorColumns, TensorCoreGroup, TensorFence,
+    TensorMemory, TensorTiles, TransactionBarrier, TransactionBarriers, Value, WarpLayout,
 };
 use ryft::cuda::{CudaKernelArgument, CudaKernelLauncher, CudaTensorMapSwizzle};
 
-use super::workload::{Array, Arrays, CHANNELS, HEADS_PER_GROUP, Index, TILE_ROWS, TILE_VALUES, Workload};
+use super::workload::{Array, Arrays, CHANNELS, HEADS_PER_GROUP, TILE_ROWS, TILE_VALUES, Workload};
 
 /// Parts of a work tile that take turns on the tensor cores.
 pub(super) const STAGES: usize = 2;
@@ -391,7 +392,7 @@ impl<I: Copy> WorkTile<I> {
 ///
 /// The heads are divided into sections whose keys and values fit into the L2 cache together. A section starts with the
 /// last tokens of all of its heads and ends with the first ones.
-pub(super) fn work_tile<I: Index>(workload: &Workload, index: I) -> WorkTile<I>
+pub(super) fn work_tile<I: Coordinate>(workload: &Workload, index: I) -> WorkTile<I>
 where
     u32: Sub<I, Output = I>,
 {
@@ -405,12 +406,12 @@ where
 }
 
 /// Returns the first query token of a stage in the work tile at position `tile` along the tokens.
-pub(super) fn first_token<I: Index>(tile: I, stage: u32) -> I {
+pub(super) fn first_token<I: Coordinate>(tile: I, stage: u32) -> I {
     tile * TILE_TOKENS + stage * STAGE_TOKENS
 }
 
 /// Returns the number of blocks of 128 keys that the rows of a tile can attend to. Only the last one has hidden keys.
-pub(super) fn key_blocks<I: Index>(tile: I) -> I {
+pub(super) fn key_blocks<I: Coordinate>(tile: I) -> I {
     tile / (TILE_ROWS / TILE_TOKENS) + 1
 }
 
@@ -525,7 +526,7 @@ struct Block<'k> {
     queries: [Pointer<'k, Shared, BF16>; STAGES],
 
     /// Ring of tiles for the keys and values in the order in which the products need them.
-    key_values: Pointer<'k, Shared, BF16>,
+    key_values: Pipeline<'k, BF16, KEY_VALUE_SLOTS>,
 
     /// Normalized output rows.
     outputs: [Pointer<'k, Shared, BF16>; STAGES],
@@ -550,12 +551,6 @@ struct Block<'k> {
 
     /// Reports that the last product with the queries is complete.
     queries_empty: TransactionBarriers<'k, STAGES>,
-
-    /// Reports that keys or values have arrived.
-    key_values_full: TransactionBarriers<'k, KEY_VALUE_SLOTS>,
-
-    /// Reports that the last product with keys or values is complete.
-    key_values_empty: TransactionBarriers<'k, KEY_VALUE_SLOTS>,
 
     /// Reports that scores are complete. All earlier products are then complete too.
     scores_ready: TransactionBarriers<'k, STAGES>,
@@ -610,7 +605,7 @@ impl<'k> Block<'k> {
         let scores = from_fn(|stage| memory.columns::<f32>(columns(stage)));
 
         let queries_full = k.transaction_barriers(1).with_release(queries_empty);
-        let key_values_full = k.transaction_barriers(1).with_release(key_values_empty);
+        let key_values_full = k.transaction_barriers(1);
         let scores_ready = k.transaction_barriers(1);
         let first_probabilities_ready = k.transaction_barriers(2 * TILE_ROWS);
 
@@ -619,8 +614,6 @@ impl<'k> Block<'k> {
             workload,
             queries_full,
             queries_empty,
-            key_values_full,
-            key_values_empty,
             scores_ready: scores_ready.with_release(first_probabilities_ready),
             first_probabilities_ready,
             last_probabilities_ready: k.transaction_barriers(STAGE_WARPS).with_release(scores_ready),
@@ -641,7 +634,7 @@ impl<'k> Block<'k> {
             references: k.shared(2 * TILE_ROWS, 4),
             outputs: from_fn(|_| k.shared(TILE_VALUES, 1024)),
             queries: from_fn(|_| k.shared(TILE_VALUES, 1024)),
-            key_values: k.shared(KEY_VALUE_SLOTS as u32 * TILE_VALUES, 1024),
+            key_values: Pipeline::new(k, TILE_VALUES, 1024, key_values_full, key_values_empty),
         }
     }
 
@@ -670,11 +663,6 @@ impl<'k> Block<'k> {
         });
 
         state
-    }
-
-    /// Returns the tile in the slot of a cursor.
-    fn key_value_tile(&self, slot: Cursor<'k, KEY_VALUE_SLOTS>) -> Pointer<'k, Shared, BF16> {
-        self.key_values.offset(slot.slot() * TILE_VALUES)
     }
 
     /// Copies the operands of each work tile in the order in which the products need them. Then claims the next tile,
@@ -711,7 +699,7 @@ impl<'k> Block<'k> {
 
         // Wait until the other warps are done with everything that this warp has requested.
         let _ = self.claim_empty.wait(claims);
-        let _ = (0..KEY_VALUE_SLOTS).fold(key_values, |key_values, _| self.key_values_empty.wait(key_values));
+        self.key_values.drain(key_values);
         let _ = self.queries_empty.at(1).wait(queries);
     }
 
@@ -746,13 +734,13 @@ impl<'k> Block<'k> {
         empty: Cursor<'k, KEY_VALUE_SLOTS>,
     ) -> Cursor<'k, KEY_VALUE_SLOTS> {
         let k = self.k;
-        let next = self.key_values_empty.wait(empty);
-        let full = self.key_values_full.slot(empty);
+        let next = self.key_values.empty().wait(empty);
+        let full = self.key_values.full().slot(empty);
         k.when(k.elect(), || {
             full.arrive_expecting(TILE_BYTES);
             for panel in 0..2 {
                 let channel = k.value(panel * PANEL_CHANNELS);
-                let target = self.key_value_tile(empty).offset(panel * TILE_VALUES / 2);
+                let target = self.key_values.buffer(empty).offset(panel * TILE_VALUES / 2);
                 tiles.load([channel, key_block * TILE_ROWS, tile.key_value_head, k.value(0)], target, full);
             }
         });
@@ -771,13 +759,13 @@ impl<'k> Block<'k> {
         self.for_each_tile(cursors, |tile, (queries, keys, probabilities)| {
             // Both stages share each block of keys.
             let _ = self.queries_full.at(0).wait(queries);
-            let values = self.key_values_full.wait(keys);
+            let values = self.key_values.full().wait(keys);
             k.tensor_fence(TensorFence::AfterSynchronization);
             self.multiply_scores(leader, 0, keys);
             let _ = self.queries_full.at(1).wait(queries);
             k.tensor_fence(TensorFence::AfterSynchronization);
             self.multiply_scores(leader, 1, keys);
-            self.commit(leader, self.key_values_empty.slot(keys));
+            self.commit(leader, self.key_values.empty().slot(keys));
 
             // The first product with values replaces the sums of the previous work tile, and the others add to it.
             let state = (key_blocks(tile.tile) - 1, k.predicate(false), values, probabilities);
@@ -785,15 +773,16 @@ impl<'k> Block<'k> {
                 let (remaining, accumulate, values, probabilities) = state;
                 iteration.exit_when(remaining.equal(0), state);
 
-                let keys = self.key_values_full.wait(values);
+                // The fence for this wait is the first one in `multiply_values`.
+                let keys = self.key_values.full().wait(values);
                 self.multiply_values(leader, 0, values, probabilities, accumulate);
-                let next = self.key_values_full.wait(keys);
+                let next = self.key_values.full().wait(keys);
                 k.tensor_fence(TensorFence::AfterSynchronization);
                 self.multiply_scores(leader, 0, keys);
                 self.multiply_values(leader, 1, values, probabilities, accumulate);
-                self.commit(leader, self.key_values_empty.slot(values));
+                self.commit(leader, self.key_values.empty().slot(values));
                 self.multiply_scores(leader, 1, keys);
-                self.commit(leader, self.key_values_empty.slot(keys));
+                self.commit(leader, self.key_values.empty().slot(keys));
                 (remaining - 1, k.predicate(true), next, probabilities.next())
             });
 
@@ -802,13 +791,13 @@ impl<'k> Block<'k> {
             }
 
             let (_, accumulate, values, probabilities) = state;
-            let next = self.key_values_full.wait(values);
+            let next = self.key_values.full().wait(values);
             for stage in 0..STAGES {
                 self.multiply_values(leader, stage, values, probabilities, accumulate);
                 self.commit(leader, self.sums_ready.at(stage as u32));
             }
 
-            self.commit(leader, self.key_values_empty.slot(values));
+            self.commit(leader, self.key_values.empty().slot(values));
             (queries.next(), next, probabilities.next())
         });
 
@@ -833,6 +822,7 @@ impl<'k> Block<'k> {
         probabilities: Cursor<'k>,
         accumulate: Predicate<'k>,
     ) {
+        // After this wait, the first columns hold probabilities and the correction of the sums is complete.
         let _ = self.first_probabilities_ready.at(stage as u32).wait(probabilities);
         self.k.tensor_fence(TensorFence::AfterSynchronization);
         self.issue(leader, Product::Output, stage, values, 0..FIRST_STEPS, accumulate);
@@ -860,7 +850,7 @@ impl<'k> Block<'k> {
         };
 
         // Keys and values share the ring, so the slot alone selects the right-hand side.
-        let right = SharedMatrix::new(self.key_value_tile(slot), layout).broadcast();
+        let right = SharedMatrix::new(self.key_values.buffer(slot), layout).broadcast();
         let shape = MatrixProduct::new(TensorCoreGroup::Block, TILE_ROWS, TILE_ROWS);
         for step in steps {
             let left = left.step(step);
@@ -902,10 +892,15 @@ impl<'k> Block<'k> {
 
             self.factors.offset(row).store(sum);
             self.references.offset(row).store(reference);
-            self.statistics_full.round(0).arrive();
+
+            // No access to tensor memory depends on this arrival, so it needs no fence. The correction reads the sum
+            // and the reference from shared memory, and it waits for the last product with values itself.
+            self.statistics_full.round(0).arrive_unfenced();
             cursors
         });
 
+        // The matrix warp releases the columns behind this barrier.
+        k.tensor_fence(TensorFence::BeforeSynchronization);
         self.tensor_memory_users.arrive();
     }
 
@@ -935,11 +930,12 @@ impl<'k> Block<'k> {
             self.factors.offset(row).store(factor);
         }
 
-        // The correction can start before the exponentials. It reads sums that a product in front of these scores
-        // wrote, so this arrival passes on that the product is complete. PTX shows a `tcgen05.fence` in front of such
-        // an arrival. It is missing on purpose, because it costs up to 1.3% with 32,768 tokens. The correction has a
-        // fence behind the barrier, but PTX does not say whether that is enough, and tests cannot show it.
-        self.statistics_full.round(0).arrive();
+        // The correction can start before the exponentials. The loads of the scores can still run here, but the
+        // correction does not use their columns. It reads sums that a product in front of these scores wrote, so this
+        // arrival passes on that the product is complete. PTX shows a `tcgen05.fence` in front of such an arrival. It
+        // is missing on purpose, because it costs up to 1.3% with 32,768 tokens. The correction has a fence behind the
+        // barrier, but PTX does not say whether that is enough, and tests cannot show it.
+        self.statistics_full.round(0).arrive_unfenced();
 
         let pairs = scores.as_chunks::<2>().0.iter().enumerate();
         let probabilities = pairs
@@ -947,7 +943,8 @@ impl<'k> Block<'k> {
             .collect::<Vec<_>>();
         self.publish(stage, &probabilities);
 
-        // The sum is not urgent, so it comes after everything that other warps wait for.
+        // The correction has to read the factor before the next block of keys replaces it. The sum is not urgent, so it
+        // comes after everything that other warps wait for.
         let statistics_cursor = self.statistics_empty.at(stage).wait(statistics_cursor);
         let sum = row_sum(previous.zip(shift.factor).map(|(previous, factor)| previous.sum * factor), &probabilities);
         (RowStatistics { reference: shift.reference, sum }, (scores_cursor, statistics_cursor))
@@ -981,12 +978,12 @@ impl<'k> Block<'k> {
         (0..3).for_each(store);
         k.wait_for_tensor_loads();
         k.wait_for_tensor_stores();
-        self.first_probabilities_ready.at(stage).arrive();
+        self.first_probabilities_ready.at(stage).arrive_unfenced();
 
         store(3);
         k.wait_for_tensor_stores();
         k.warp_barrier();
-        k.when(k.elect(), || self.last_probabilities_ready.at(stage).arrive());
+        k.when(k.elect(), || self.last_probabilities_ready.at(stage).arrive_unfenced());
     }
 
     /// Keeps the sums of values consistent with the shifts, and normalizes them at the end of each work tile.
@@ -1021,7 +1018,7 @@ impl<'k> Block<'k> {
             for (stage, statistics) in statistics.into_iter().enumerate() {
                 let token = first_token(tile.tile, stage as u32) + row / HEADS_PER_GROUP;
                 let head = tile.key_value_head * HEADS_PER_GROUP + row % HEADS_PER_GROUP;
-                let target = log_normalizer.offset(head * self.workload.tokens() + token);
+                let target = log_normalizer.offset(self.workload.position(Array::LogNormalizer, [head, token]));
                 target.store(formulas.log_normalizer(statistics.reference, statistics.sum));
             }
 
@@ -1091,7 +1088,8 @@ impl<'k> Block<'k> {
                 from_fn(|index| round(formulas.output(sums[2 * index].pair(sums[2 * index + 1]), scale)));
             for (half, words) in words.as_chunks::<4>().0.iter().enumerate() {
                 let chunk = (column / 8 + half as u32) % 8;
-                let position = row * row_pairs + ((row % 8) ^ chunk) * chunk_pairs;
+                let position =
+                    row * row_pairs + CudaTensorMapSwizzle::Bytes128.chunk_position(row, chunk) * chunk_pairs;
                 let panel = column / PANEL_CHANNELS * (TILE_VALUES / 4);
                 target.offset(position).offset(panel).store_vector(*words);
             }
@@ -1200,7 +1198,7 @@ fn panel_layout(contracted: Dimension) -> SharedMatrixLayout {
 
 /// Returns the number of keys from the start of a block up to the token of a row, including that token. The row must
 /// not come before the block.
-fn visible_keys<I: Index>(tile: I, row: I, key_block: I) -> I {
+fn visible_keys<I: Coordinate>(tile: I, row: I, key_block: I) -> I {
     tile * TILE_TOKENS + row / HEADS_PER_GROUP + 1 - key_block * TILE_ROWS
 }
 

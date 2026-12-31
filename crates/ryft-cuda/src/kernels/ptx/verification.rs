@@ -6,38 +6,17 @@
 //! threads wait for each other are legal only where all participants follow the same path.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::{Display, Formatter};
 use std::mem::replace;
+use std::panic::Location;
 
 use crate::kernels::ptx::emission::{Ptx, PtxVersion};
 use crate::kernels::ptx::errors::Error;
 use crate::kernels::ptx::instructions::{Effect, InputKind, Instruction, Operand, Register, Variation};
-use crate::kernels::ptx::programs::{Program, Region, Statement, StatementKind};
+use crate::kernels::ptx::programs::{BarrierKind, Program, Region, Statement, StatementKind};
 use crate::kernels::ptx::signatures::KernelSignature;
+use crate::kernels::ptx::targets::{Capability, Target};
 use crate::kernels::ptx::tensor_lifetimes::verify_tensor_memory;
 use crate::kernels::ptx::transactions::verify_transactions;
-
-/// GPU architecture for which a program is verified and assembled.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Target {
-    /// Blackwell data center GPUs such as B200, with all features that are specific to compute capability 10.0.
-    Sm100a,
-}
-
-impl Target {
-    /// Returns the name that PTX and `ptxas` use.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Sm100a => "sm_100a",
-        }
-    }
-}
-
-impl Display for Target {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.name())
-    }
-}
 
 /// Resources that a launch of a program must provide for each block.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,7 +92,8 @@ pub struct VerifiedProgram {
     /// Branches on which all threads of a warp agree.
     uniform_branches: HashSet<u32>,
 
-    /// Instruction with the newest PTX requirement and that requirement.
+    /// Instruction with the newest PTX requirement and that requirement, or [`None`] if no instruction needs a newer
+    /// version than the target.
     requirement: Option<(PtxVersion, String)>,
 }
 
@@ -123,6 +103,7 @@ impl VerifiedProgram {
         let roles = program.assignments().roles().len();
         let mut verifier = Verifier {
             program: &program,
+            target,
             variations: HashMap::new(),
             uniform_branches: HashSet::new(),
             requirement: None,
@@ -132,9 +113,10 @@ impl VerifiedProgram {
             departed: Variation::Block,
             retires: false,
             loops: vec![],
-            arrivals: HashSet::new(),
+            arrivals: HashMap::new(),
         };
 
+        verifier.verify_layout()?;
         verifier.verify_region(program.body(), Variation::Block)?;
         verifier.verify_barriers()?;
         if !verifier.dispatched && !program.assignments().warpgroup_registers().is_empty() {
@@ -142,9 +124,8 @@ impl VerifiedProgram {
             return Err(Error::InvalidLayout { message });
         }
 
-        verify_tensor_memory(&program)?;
-
         let Verifier { uniform_branches, requirement, .. } = verifier;
+        verify_tensor_memory(&program, &uniform_branches)?;
         verify_transactions(&program, &uniform_branches)?;
         Ok(Self { target, uniform_branches, requirement, program })
     }
@@ -175,7 +156,7 @@ impl VerifiedProgram {
 
     /// Returns the first PTX version that accepts the target and every instruction.
     pub fn ptx_version(&self) -> PtxVersion {
-        self.requirement.as_ref().map_or(PtxVersion::MINIMUM, |(version, _)| *version)
+        self.requirement.as_ref().map_or(self.target.ptx_version(), |(version, _)| *version)
     }
 
     /// Emits the program as a PTX module. The default version is [`Self::ptx_version`], which lets the oldest possible
@@ -183,14 +164,14 @@ impl VerifiedProgram {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::UnsupportedVersion`] if `version` is older than an instruction requires.
+    /// Returns [`Error::UnsupportedVersion`] if `version` is older than the target or an instruction requires.
     pub fn emit(&self, version: Option<PtxVersion>) -> Result<Ptx, Error> {
         let version = version.unwrap_or(self.ptx_version());
         self.validate_version(version, &format!("PTX {version} is too old"))?;
         Ok(Ptx::new(self, version))
     }
 
-    /// Checks that every instruction exists in a PTX version. The error starts with `context`.
+    /// Checks that the target and every instruction exist in a PTX version. The error starts with `context`.
     pub(super) fn validate_version(&self, version: PtxVersion, context: &str) -> Result<(), Error> {
         if version >= self.ptx_version() {
             return Ok(());
@@ -198,7 +179,7 @@ impl VerifiedProgram {
 
         let reason = match &self.requirement {
             Some((required, instruction)) => format!("{instruction} needs PTX {required}"),
-            None => format!("target `{}` needs PTX {}", self.target, PtxVersion::MINIMUM),
+            None => format!("target `{}` needs PTX {}", self.target, self.target.ptx_version()),
         };
 
         Err(Error::UnsupportedVersion { message: format!("{context} because {reason}") })
@@ -232,13 +213,16 @@ struct Verifier<'o> {
     /// Program to check.
     program: &'o Program,
 
+    /// Architecture whose rules the program must satisfy.
+    target: Target,
+
     /// Variation of every register that has a value at this position.
     variations: HashMap<Register, Variation>,
 
     /// Branches on which all threads of a warp agree.
     uniform_branches: HashSet<u32>,
 
-    /// Newest PTX requirement so far with a description of its instruction.
+    /// Newest PTX requirement beyond that of the target so far, with a description of its instruction.
     requirement: Option<(PtxVersion, String)>,
 
     /// Position of the role whose program is being checked.
@@ -259,11 +243,30 @@ struct Verifier<'o> {
     /// Enclosing loops from the outermost to the innermost.
     loops: Vec<LoopFacts>,
 
-    /// Roles that arrive at each barrier.
-    arrivals: HashSet<(usize, usize)>,
+    /// First arrival of each role at each barrier with its PTX name, except where all participants arrive together.
+    arrivals: HashMap<(usize, usize), (String, &'static Location<'static>)>,
 }
 
 impl Verifier<'_> {
+    /// Checks that the target provides the resources that the layout and the allocations need.
+    fn verify_layout(&self) -> Result<(), Error> {
+        let bytes = self.program.shared().bytes();
+        let limit = self.target.maximum_shared_bytes();
+        if bytes > limit {
+            let message =
+                format!("a block needs {} bytes of shared memory, but `{}` has only {}", bytes, self.target, limit);
+            return Err(Error::InvalidLayout { message });
+        }
+
+        let capability = Capability::RegisterRequests;
+        if !self.program.assignments().warpgroup_registers().is_empty() && !self.target.supports(capability) {
+            let message = format!("the layout needs {}, which `{}` does not have", capability, self.target);
+            return Err(Error::InvalidLayout { message });
+        }
+
+        Ok(())
+    }
+
     /// Checks the statements of a region that threads reach under a decision with variation `control`. Registers that
     /// the region defines have no value behind it.
     fn verify_region(&mut self, region: &Region, control: Variation) -> Result<Vec<Variation>, Error> {
@@ -440,15 +443,23 @@ impl Verifier<'_> {
         control: Variation,
     ) -> Result<(), Error> {
         let family = instruction.operation().family();
-        for (index, (kind, variation)) in family.inputs().iter().zip(inputs).enumerate() {
-            if matches!(kind, InputKind::Uniform(_)) && *variation == Variation::Thread {
-                let message = format!("input {index} can differ between the threads of a warp");
-                return Err(self.error(statement, message));
+        if let Some(capability) = family.capability()
+            && !self.target.supports(capability)
+        {
+            let message = format!("the instruction needs {}, which `{}` does not have", capability, self.target);
+            return Err(self.error(statement, message));
+        }
+
+        for (kind, variation) in family.inputs().iter().zip(inputs) {
+            if let InputKind::Uniform(_, description) = kind
+                && *variation == Variation::Thread
+            {
+                return Err(self.error(statement, format!("{description} can differ between the threads of a warp")));
             }
         }
 
         let version = family.version();
-        if version > self.requirement.as_ref().map_or(PtxVersion::MINIMUM, |(version, _)| *version) {
+        if version > self.requirement.as_ref().map_or(self.target.ptx_version(), |(version, _)| *version) {
             let description = format!("`{}` at `{}`", family.mnemonic(), statement.location());
             self.requirement = Some((version, description));
         }
@@ -478,7 +489,7 @@ impl Verifier<'_> {
         Ok(())
     }
 
-    /// Checks that the executing roles participate in a barrier and records their arrival. `selection` is the
+    /// Checks that the executing roles participate in a barrier and records their arrivals. `selection` is the
     /// variation of the register that names the barrier, and `decision` is the variation of the decision to arrive.
     fn verify_arrival(
         &mut self,
@@ -523,26 +534,53 @@ impl Verifier<'_> {
             }
         }
 
-        self.arrivals.extend(arriving.into_iter().map(|role| (index, role)));
+        // An arrival of all participants matches itself, so it says nothing about arrivals in the program of one role.
+        if participants.iter().all(|role| arriving.contains(role)) {
+            return Ok(());
+        }
+
+        for role in arriving {
+            let arrival = || (statement.kind().name(), statement.location());
+            self.arrivals.entry((index, role)).or_insert_with(arrival);
+        }
+
         Ok(())
     }
 
-    /// Checks that every participant of a used barrier arrives at it.
+    /// Checks that every participant of a barrier arrives in its program if another one does. Arrivals of all
+    /// participants together add the same number for each role, so they cannot replace the missing one.
     fn verify_barriers(&self) -> Result<(), Error> {
         for (index, barrier) in self.program.barriers().iter().enumerate() {
-            let missing = barrier.roles().iter().find(|role| !self.arrivals.contains(&(index, **role)));
-            let used = barrier.roles().iter().any(|role| self.arrivals.contains(&(index, *role)));
-            if let Some(role) = missing
-                && used
-            {
-                let name = self.program.assignments().roles()[*role].name();
-                return Err(Error::InvalidInstruction {
+            let arrivals = barrier.roles().iter().map(|role| (*role, self.arrivals.get(&(index, *role))));
+            let missing = arrivals.clone().find(|(_, arrival)| arrival.is_none());
+            let present = arrivals.clone().find_map(|(role, arrival)| Some((role, arrival?)));
+            let (Some((missing, _)), Some((arriving, (instruction, location)))) = (missing, present) else {
+                continue;
+            };
+
+            let name = |role: usize| self.program.assignments().roles()[role].name().to_string();
+            let missing = name(missing);
+
+            // Several calls share the barrier of the block, so only the arrival tells the author where the mistake is.
+            return Err(match barrier.kind() {
+                BarrierKind::Block => Error::InvalidInstruction {
+                    instruction: instruction.clone(),
+                    role: Some(name(arriving)),
+                    location,
+                    message: format!(
+                        "the barrier of the block also waits for role `{missing}`, which never arrives in its \
+                         program, so use a `named_barrier` of the roles that arrive",
+                    ),
+                },
+                BarrierKind::Named | BarrierKind::Paired => Error::InvalidInstruction {
                     instruction: barrier.kind().name().to_string(),
-                    role: Some(name.to_string()),
+                    role: Some(missing.clone()),
                     location: barrier.location(),
-                    message: format!("role `{name}` participates in barrier {index} but never arrives"),
-                });
-            }
+                    message: format!(
+                        "role `{missing}` participates in barrier {index} but never arrives in its program",
+                    ),
+                },
+            });
         }
 
         Ok(())
@@ -595,8 +633,10 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::kernels::ptx::instructions::registers::SpecialRegister;
-    use crate::kernels::ptx::tests::{error, instructions, trace_error};
-    use crate::kernels::ptx::{KernelBuilder, NamedBarrier, WarpLayout};
+    use crate::kernels::ptx::tests::{error, instructions, trace, trace_error};
+    use crate::kernels::ptx::{
+        KernelBuilder, NamedBarrier, TensorCoreGroup, TensorTiles, TransactionBarrier, WarpLayout, WarpReduction,
+    };
 
     use super::*;
 
@@ -633,6 +673,44 @@ mod tests {
         assert_eq!(
             program.emit(Some(PtxVersion::new(8, 5))).unwrap_err().to_string(),
             "PTX 8.5 is too old because target `sm_100a` needs PTX 8.6",
+        );
+    }
+
+    #[test]
+    fn test_verified_program_emit() {
+        let program = trace(|_, _, _| {}).unwrap().verify(Target::Sm121).unwrap();
+        assert_eq!(program.ptx_version(), PtxVersion::new(8, 8));
+        assert!(program.emit(None).unwrap().text().starts_with(".version 8.8\n.target sm_121\n"));
+        assert_eq!(
+            program.emit(Some(PtxVersion::new(8, 6))).unwrap_err().to_string(),
+            "PTX 8.6 is too old because target `sm_121` needs PTX 8.8",
+        );
+    }
+
+    #[test]
+    fn test_verifier_verify_layout() {
+        // The kernel uses the shared memory of the smaller target exactly.
+        let verify = |bytes: u32, target: Target| {
+            let program = trace(|k, _, _| {
+                k.shared::<u32>(bytes / 4, 4);
+            });
+            program.unwrap().verify(target).map(|_| ())
+        };
+        assert!(verify(101_376, Target::Sm121).is_ok());
+        assert!(verify(101_380, Target::Sm100a).is_ok());
+        assert_eq!(
+            verify(101_380, Target::Sm121).unwrap_err().to_string(),
+            "a block needs 101380 bytes of shared memory, but `sm_121` has only 101376",
+        );
+
+        let layout = WarpLayout::new().with_role(0..4, ()).with_initial_registers(64).with_warpgroup_registers([48]);
+        let program = Program::trace(&KernelSignature::new("test"), &layout, |k| {
+            k.on((), || {});
+            Ok(())
+        });
+        assert_eq!(
+            program.unwrap().verify(Target::Sm121).unwrap_err().to_string(),
+            "the layout needs register requests of warpgroups, which `sm_121` does not have",
         );
     }
 
@@ -729,6 +807,55 @@ mod tests {
 
         // Joins of a warp are legal when complete warps are missing.
         instructions(|k, _, _| k.when(k.special(warp).equal(0), || k.warp_barrier()));
+    }
+
+    #[test]
+    fn test_verifier_verify_instruction_capabilities() {
+        /// Returns the message of the error for a cluster of two blocks on a GPU without optional capabilities.
+        fn capability_error(
+            body: impl for<'k> FnOnce(KernelBuilder<'k>, TransactionBarrier<'k>, TensorTiles<'k, f32, 1>),
+        ) -> String {
+            let mut signature = KernelSignature::new("test");
+            let map = signature.tensor_map("map");
+            let program = Program::trace(&signature, &WarpLayout::uniform(1).with_blocks_per_cluster(2), |k| {
+                let barrier = k.transaction_barrier(1);
+                k.initialize_transaction_barriers();
+                body(k, barrier, k.parameter(map).tiles([4]));
+                Ok(())
+            });
+            match program.unwrap().verify(Target::Sm121) {
+                Err(Error::InvalidInstruction { message, .. }) => message,
+                result => panic!("expected an invalid instruction, got {:?}", result.map(|_| ())),
+            }
+        }
+
+        let missing = |name: &str| format!("the instruction needs {name}, which `sm_121` does not have");
+        assert_eq!(
+            capability_error(|k, barrier, _| k.request_cluster(k.shared(2, 16), barrier)),
+            missing("claims for all blocks of a cluster"),
+        );
+        assert_eq!(
+            capability_error(|k, _, _| {
+                let _ = k.value(1f32).reduce(WarpReduction::Maximum);
+            }),
+            missing("warp reductions of `f32` values"),
+        );
+        assert_eq!(
+            capability_error(|k, barrier, tiles| tiles.load_multicast([k.value(0)], k.shared(4, 128), barrier, 3)),
+            missing("copies to several blocks"),
+        );
+        assert_eq!(
+            capability_error(|k, barrier, tiles| tiles.load(
+                [k.value(0)],
+                k.shared(4, 128),
+                barrier.in_cluster_block(0)
+            )),
+            missing("tensor memory"),
+        );
+        assert_eq!(
+            capability_error(|k, _, _| k.tensor_memory(TensorCoreGroup::Block).allocate()),
+            missing("tensor memory"),
+        );
     }
 
     #[test]
@@ -857,8 +984,50 @@ mod tests {
             (
                 "named_barrier".to_string(),
                 Some("'b'".to_string()),
-                "role `'b'` participates in barrier 0 but never arrives".to_string(),
+                "role `'b'` participates in barrier 0 but never arrives in its program".to_string(),
             ),
+        );
+
+        // The initialization and the first join count for both roles, so they do not replace a missing arrival.
+        let block = |arriving: char, missing: char| {
+            let message = format!(
+                "the barrier of the block also waits for role `{missing:?}`, which never arrives in its program, so \
+                 use a `named_barrier` of the roles that arrive",
+            );
+            ("bar.sync".to_string(), Some(format!("{arriving:?}")), message)
+        };
+        assert_eq!(
+            trace(|k| {
+                k.initialize_transaction_barriers();
+                k.on('a', || k.block_barrier().join());
+                k.on('b', || {});
+            }),
+            block('a', 'b'),
+        );
+        assert_eq!(
+            trace(|k| {
+                let barrier = k.named_barrier(['a', 'b']);
+                barrier.join();
+                k.on('a', || {});
+                k.on('b', || barrier.join());
+            }),
+            (
+                "named_barrier".to_string(),
+                Some("'a'".to_string()),
+                "role `'a'` participates in barrier 0 but never arrives in its program".to_string(),
+            ),
+        );
+
+        // This handle still counts the role that has retired.
+        assert_eq!(
+            trace(|k| {
+                let barrier = k.block_barrier();
+                barrier.join();
+                k.on('a', || k.retire());
+                k.on('b', || {});
+                barrier.join();
+            }),
+            block('b', 'a'),
         );
         assert_eq!(
             trace(|k| {
@@ -872,5 +1041,33 @@ mod tests {
                 "role `'b'` does not participate in barrier 0".to_string(),
             ),
         );
+
+        // All warps can meet before, inside and after the roles. An arrival can also precede the retirement of a role
+        // and match the join of the remaining one.
+        let programs: [fn(KernelBuilder<'_>); 2] = [
+            |k| {
+                k.initialize_transaction_barriers();
+                k.on('a', || k.block_barrier().join());
+                k.on('b', || k.block_barrier().join());
+                k.block_barrier().join();
+            },
+            |k| {
+                let barrier = k.block_barrier();
+                barrier.join();
+                k.on('a', || {
+                    barrier.arrive();
+                    k.retire();
+                });
+                k.on('b', || {});
+                barrier.join();
+            },
+        ];
+        for body in programs {
+            let program = Program::trace(&KernelSignature::new("test"), &layout, |k| {
+                body(k);
+                Ok(())
+            });
+            assert!(program.unwrap().verify(Target::Sm100a).is_ok());
+        }
     }
 }

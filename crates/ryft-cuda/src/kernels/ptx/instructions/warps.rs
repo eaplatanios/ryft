@@ -5,6 +5,7 @@
 
 use crate::kernels::ptx::builder::KernelBuilder;
 use crate::kernels::ptx::instructions::{Effect, InputKind, InstructionFamily, Operation, Variation};
+use crate::kernels::ptx::targets::Capability;
 use crate::kernels::ptx::types::{Element, ElementType, RegisterClass};
 use crate::kernels::ptx::values::{IntoValue, Predicate, Value};
 
@@ -119,6 +120,13 @@ impl InstructionFamily for WarpOperation {
             }
             Self::Shuffle(_) | Self::Elect => Variation::Thread,
             Self::Any | Self::All | Self::Reduce(_, _) | Self::Barrier => Variation::Warp,
+        }
+    }
+
+    fn capability(&self) -> Option<Capability> {
+        match self {
+            Self::Reduce(_, ElementType::F32) => Some(Capability::FloatWarpReduction),
+            _ => None,
         }
     }
 

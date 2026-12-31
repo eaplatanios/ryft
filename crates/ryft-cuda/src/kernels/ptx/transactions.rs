@@ -1148,7 +1148,7 @@ impl Walk<'_> {
                 Effect::JoinBarrier(index) => {
                     let arrives = matches!(
                         instruction.operation(),
-                        Operation::Synchronization(SynchronizationOperation::ArriveAtBarrier(_)),
+                        Operation::Synchronization(SynchronizationOperation::ArriveAtBarrier { .. }),
                     );
 
                     let paired = self.program.barriers()[index as usize].is_paired() && self.companions > 1;

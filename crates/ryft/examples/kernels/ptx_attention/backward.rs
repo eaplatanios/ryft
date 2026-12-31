@@ -94,10 +94,11 @@
 //! # Fences
 //!
 //! PTX asks for a `tcgen05.fence` between accesses to the tensor memory and the synchronization that orders them with
-//! the accesses of other warps. FlashAttention-4 has none. This kernel has all of them except for one, which belongs
-//! before the arrivals behind the stores of P and makes the kernel 0.3% slower for 32,768 tokens. A comment marks the
-//! place. Correct outputs in tests do not prove that a fence is unnecessary, and deleting any of them changed no
-//! output. A kernel that is based on this one should start with all of them and remove one only after measuring.
+//! the accesses of other warps, and the verifier rejects a kernel without it. FlashAttention-4 has none. This kernel
+//! has all of them except for one, which belongs before the arrival behind the stores of P and makes the kernel 0.3%
+//! slower for 32,768 tokens. The call of `arrive_unfenced` marks the place. Correct outputs in tests do not prove that
+//! a fence is unnecessary, and deleting any of them changed no output. A kernel that is based on this one should start
+//! with all of them and remove one only after measuring.
 //!
 //! # Order Between the Blocks
 //!
@@ -135,15 +136,15 @@ use std::f32::consts::LOG2_E;
 use std::ops::Sub;
 
 use ryft::cuda::kernels::ptx::{
-    Axis, BF16, Cursor, Error, KernelBuilder, KernelSignature, LeftMatrix, MatrixOrder, MatrixProduct, NamedBarrier,
-    Pair, Pointer, PointerParameter, Predicate, Program, Rounding, Shared, SharedMatrix, SharedMatrixLayout,
-    SpecialRegister, Subnormals, TensorColumns, TensorCoreGroup, TensorFence, TensorMapParameter, TensorMemory,
-    TransactionBarrier, Value, WarpLayout,
+    Axis, BF16, Coordinate, Cursor, Error, KernelBuilder, KernelSignature, LeftMatrix, MatrixOrder, MatrixProduct,
+    NamedBarrier, Pair, Pointer, PointerParameter, Predicate, Program, Rounding, Shared, SharedMatrix,
+    SharedMatrixLayout, SpecialRegister, Subnormals, TensorColumns, TensorCoreGroup, TensorFence, TensorMapParameter,
+    TensorMemory, TransactionBarrier, Value, WarpLayout,
 };
 use ryft::cuda::{CudaKernelArgument, CudaKernelLauncher, CudaTensorMapSwizzle};
 
 use super::postprocess::TileOrder;
-use super::workload::{Array, Arrays, CHANNELS, Index, TILE_ROWS, TILE_VALUES, Workload};
+use super::workload::{Array, Arrays, CHANNELS, TILE_ROWS, TILE_VALUES, Workload};
 
 /// Key rows of one cluster.
 pub(super) const CLUSTER_KEYS: u32 = 2 * TILE_ROWS;
@@ -453,12 +454,12 @@ pub(super) fn masked_visits(workload: &Workload) -> u32 {
 
 /// Returns the tile of query rows of a visit. The first one starts at the token of the first key of the cluster,
 /// because earlier query rows attend to none of its keys.
-pub(super) fn query_tile<I: Index>(workload: &Workload, cluster: I, visit: I) -> I {
+pub(super) fn query_tile<I: Coordinate>(workload: &Workload, cluster: I, visit: I) -> I {
     cluster * masked_visits(workload) + visit
 }
 
 /// Returns the number of visits of a cluster, which is at least two.
-pub(super) fn visits<I: Index>(workload: &Workload, cluster: I) -> I
+pub(super) fn visits<I: Coordinate>(workload: &Workload, cluster: I) -> I
 where
     u32: Sub<I, Output = I>,
 {
@@ -466,33 +467,33 @@ where
 }
 
 /// Returns the first key of a block.
-pub(super) fn key_token<I: Index>(cluster: I, rank: I) -> I {
+pub(super) fn key_token<I: Coordinate>(cluster: I, rank: I) -> I {
     cluster * CLUSTER_KEYS + rank * TILE_ROWS
 }
 
 /// Returns the key/value head of a row head.
-pub(super) fn key_value_head<I: Index>(workload: &Workload, row_head: I) -> I {
+pub(super) fn key_value_head<I: Coordinate>(workload: &Workload, row_head: I) -> I {
     row_head / (workload.row_heads() / workload.key_value_heads())
 }
 
 /// Returns the token of the first query row for which a block computes the query cotangent. Rank zero gives the start
 /// of the tile.
-pub(super) fn query_token<I: Index>(workload: &Workload, query_tile: I, rank: I) -> I {
+pub(super) fn query_token<I: Coordinate>(workload: &Workload, query_tile: I, rank: I) -> I {
     query_tile * (TILE_ROWS / workload.pack_factor()) + rank * (BLOCK_QUERIES / workload.pack_factor())
 }
 
 /// Returns the first row of a tile of query rows in the normalizers and row sums.
-pub(super) fn statistics_row<I: Index>(workload: &Workload, row_head: I, query_tile: I) -> I {
+pub(super) fn statistics_row<I: Coordinate>(workload: &Workload, row_head: I, query_tile: I) -> I {
     row_head * workload.rows() + query_tile * TILE_ROWS
 }
 
 /// Returns the tile of the query accumulator that a tile of query rows adds to.
-pub(super) fn query_accumulator_tile<I: Index>(workload: &Workload, row_head: I, query_tile: I) -> I {
+pub(super) fn query_accumulator_tile<I: Coordinate>(workload: &Workload, row_head: I, query_tile: I) -> I {
     row_head * (workload.rows() / TILE_ROWS) + query_tile
 }
 
 /// Returns the tile of the key and value accumulators that a block adds to.
-pub(super) fn key_accumulator_tile<I: Index>(workload: &Workload, cluster: I, row_head: I, rank: I) -> I {
+pub(super) fn key_accumulator_tile<I: Coordinate>(workload: &Workload, cluster: I, row_head: I, rank: I) -> I {
     key_value_head(workload, row_head) * (workload.tokens() / TILE_ROWS) + key_token(cluster, rank) / TILE_ROWS
 }
 
@@ -1058,6 +1059,8 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
         self.tensor_users.join();
 
         // The products also access the memory of the other block, so both have to be done before either releases it.
+        // This arrival also passes on that the other warps are done. The verifier asks for no fence, because this role
+        // loads and stores nothing itself. Those warps have a fence in front of `tensor_users`.
         signals.departure.in_cluster_block(self.rank ^ 1).arrive();
         let _ = signals.departure.wait(Cursor::new(k));
         tensors.memory.release();
@@ -1074,51 +1077,48 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
         let (current, ahead) = (Cursor::new(k), Cursor::released(k));
 
         // The first visit has no earlier cotangents to interleave.
-        let _ = signals.queries.full.wait(current);
-        let _ = signals.scores.empty.wait(ahead);
+        self.wait([(signals.queries.full, current), (signals.scores.empty, ahead)]);
         self.multiply(Product::Score, first);
         self.complete([signals.scores.full, signals.queries.empty]);
 
-        let _ = signals.output_cotangents.full.wait(current);
-        let _ = signals.probability_cotangents.empty.wait(ahead);
+        self.wait([(signals.output_cotangents.full, current), (signals.probability_cotangents.empty, ahead)]);
         self.multiply(Product::ProbabilityCotangent, first);
         self.complete([signals.probability_cotangents.full]);
 
-        let _ = signals.scores.empty.wait(current);
+        // The compute warps have replaced the scores with the probabilities.
+        self.wait([(signals.scores.empty, current)]);
         self.multiply(Product::ValueCotangent, first);
         self.complete([signals.output_cotangents.empty]);
-        let _ = signals.key_rows.wait(current);
+        self.wait([(signals.key_rows, current)]);
 
         // Iteration `visit` finishes that visit and starts the next one.
         let (_, [current, ahead]) = k.repeat((k.value(0u32), [current, ahead]), |iteration, (visit, cursors)| {
             let [current, ahead] = cursors;
 
-            let _ = signals.queries.full.wait(ahead);
-            let _ = signals.query_cotangent.empty.wait(ahead);
+            // The scores replace the query cotangent of an earlier visit, which the reduce warps have to load first.
+            self.wait([(signals.queries.full, ahead), (signals.query_cotangent.empty, ahead)]);
             self.multiply(Product::Score, later);
             self.complete([signals.scores.full, signals.queries.empty]);
 
-            let _ = signals.query_rows.full.wait(current);
-            let _ = signals.probability_cotangents.empty.wait(current);
+            self.wait([(signals.query_rows.full, current), (signals.probability_cotangents.empty, current)]);
             self.multiply(Product::KeyCotangent, visit.equal(0));
             self.complete([signals.query_rows.empty]);
 
-            let _ = signals.output_cotangents.full.wait(ahead);
+            self.wait([(signals.output_cotangents.full, ahead)]);
             self.multiply(Product::ProbabilityCotangent, later);
             self.complete([signals.probability_cotangents.full]);
 
             // The compute warps announce the score cotangents only after they have read the scores of the next visit,
-            // whose second half the query cotangent replaces.
-            let _ = signals.score_cotangents.full.wait(current);
-            let next_current = signals.exchanges.wait(current);
+            // whose second half the query cotangent replaces. The products also read those of the other block.
+            self.wait([(signals.score_cotangents.full, current), (signals.exchanges, current)]);
             self.multiply(Product::QueryCotangent, later);
             self.complete([signals.query_cotangent.full, signals.score_cotangents.empty]);
 
-            let next_ahead = signals.scores.empty.wait(ahead);
+            self.wait([(signals.scores.empty, ahead)]);
             self.multiply(Product::ValueCotangent, later);
             self.complete([signals.output_cotangents.empty]);
 
-            let next = (visit + 1, [next_current, next_ahead]);
+            let next = (visit + 1, [current.next(), ahead.next()]);
             iteration.exit_when(next.0.equal(self.visits - 1), next);
             next
         });
@@ -1126,20 +1126,29 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
         // The last visit has no successor, so the totals leave as soon as they are complete.
         self.complete([signals.value_cotangent]);
 
-        let _ = signals.query_rows.full.wait(current);
-        let _ = signals.probability_cotangents.empty.wait(current);
+        self.wait([(signals.query_rows.full, current), (signals.probability_cotangents.empty, current)]);
         self.multiply(Product::KeyCotangent, later);
         self.complete([signals.query_rows.empty, signals.key_cotangent]);
 
-        let _ = signals.score_cotangents.full.wait(current);
-        let _ = signals.exchanges.wait(current);
-        let _ = signals.query_cotangent.empty.wait(ahead);
+        self.wait([
+            (signals.score_cotangents.full, current),
+            (signals.exchanges, current),
+            (signals.query_cotangent.empty, ahead),
+        ]);
         self.multiply(Product::QueryCotangent, later);
 
         // Nobody waits for the last release of the score cotangents, but the verifier asks for one in each visit.
         // The second block still exists when it arrives, because the same products complete the query cotangent, which
         // that block has yet to store. This relies on time, and PTX does not guarantee it.
         self.complete([signals.query_cotangent.full, signals.score_cotangents.empty]);
+    }
+
+    /// Waits for one generation of each barrier. The caller advances the cursors once per visit.
+    #[track_caller]
+    fn wait<const N: usize>(&self, barriers: [(TransactionBarrier<'k>, Cursor<'k>); N]) {
+        for (barrier, cursor) in barriers {
+            let _ = barrier.wait(cursor);
+        }
     }
 
     /// Issues a product. In the first visit it replaces the previous result. Later visits only do so if the product
@@ -1279,9 +1288,9 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
                 probabilities
             });
 
-            // PTX shows a `tcgen05.fence` between this wait and the arrivals. It is missing because it makes the
-            // kernel 0.3% slower for 32,768 tokens. The order relies on the code that `ptxas` generates for the wait,
-            // and tests cannot detect a mistake here.
+            // PTX shows a `tcgen05.fence` between this wait and the arrivals. It is missing on purpose, because it
+            // makes the kernel 0.3% slower for 32,768 tokens. The order relies on the code that `ptxas` generates for
+            // the wait, and tests cannot detect a mistake here.
             k.wait_for_tensor_stores();
 
             // The warps need not wait for each other here. Each of them arrives for itself, and both barriers open
@@ -1290,7 +1299,7 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
             k.proxy_fence();
             k.warp_barrier();
             k.when(leader, || {
-                scores_read.arrive();
+                scores_read.arrive_unfenced();
                 signals.normalizers.empty.arrive();
             });
 
@@ -1561,9 +1570,9 @@ fn panel_layout(operand: Operand, contracted: Dimension) -> SharedMatrixLayout {
 }
 
 /// Returns the position of a 16-byte chunk in a matrix whose rows of 128 bytes hold 64 query rows for one key.
-/// The hardware exchanges the chunks of a row like this when it copies or multiplies matrices with this swizzle.
-fn chunk_position<I: Index>(key_row: I, chunk: u32) -> I {
-    key_row * 8 + ((key_row % 8) ^ chunk)
+/// Copies and products with the swizzle of 128 bytes exchange the chunks of a row.
+fn chunk_position<I: Coordinate>(key_row: I, chunk: u32) -> I {
+    key_row * 8 + CudaTensorMapSwizzle::Bytes128.chunk_position(key_row, chunk)
 }
 
 /// Loads statistics of 32 consecutive rows.

@@ -50,7 +50,7 @@ impl InstructionFamily for SynchronizationOperation {
     fn inputs(&self) -> Vec<InputKind> {
         match self {
             Self::JoinBarrier(target) | Self::ArriveAtBarrier { target, .. } if target.count > 1 => {
-                vec![InputKind::Uniform(RegisterClass::Bits32)]
+                vec![InputKind::Uniform(RegisterClass::Bits32, "the selected barrier")]
             }
             _ => vec![],
         }
@@ -324,7 +324,7 @@ mod tests {
                 let barriers = [k.named_barrier([()]), k.named_barrier([()])];
                 NamedBarrier::select(barriers, k.special(SpecialRegister::ThreadIndex) & 1).join();
             }),
-            ("bar.sync".to_string(), "input 0 can differ between the threads of a warp".to_string()),
+            ("bar.sync".to_string(), "the selected barrier can differ between the threads of a warp".to_string()),
         );
         assert_eq!(
             trace_error(|k, _, _| {

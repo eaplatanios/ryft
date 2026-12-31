@@ -113,6 +113,9 @@ pub(super) const STEP_COLUMNS: u32 = 8;
 ///   - A product that nothing commits, and a store for which nothing waits.
 ///   - Several threads that issue a product or a commit, or several warps of a block that allocate or release.
 ///   - Overlapping ranges, unless [`TensorColumns::subrange`] or [`TensorColumns::reuse`] derives one from the other.
+///   - A missing [`KernelBuilder::tensor_fence`] between a wait and a later access that depends on it, or between a
+///     finished load or store and an arrival on which another role with tensor memory relies. The same holds for
+///     warps of one role that share rows. [`NamedBarrier::arrive_unfenced`] is the exception for an arrival.
 ///
 /// Authors remain responsible for the order in which different roles use the same columns, and for the following rules.
 ///
@@ -124,7 +127,18 @@ pub(super) const STEP_COLUMNS: u32 = 8;
 ///   - A role that overwrites columns has to know that all others have finished with them.
 ///   - Warps at the same position in different warpgroups share 32 rows. Even in one role, nothing orders their
 ///     accesses.
-///   - The verifier does not report a missing [`KernelBuilder::tensor_fence`] on either side of a synchronization.
+///
+/// The verifier checks the fences around a synchronization, but not whether it is the right one. It accepts the
+/// following mistakes:
+///
+///   - A wait for the wrong barrier, slot or generation, or a role that never arrives if others arrive in its place.
+///   - A load or store without its wait or fence in front of an arrival at a role that does not use tensor memory and
+///     passes the arrival on, and an arrival of such a role without a fence.
+///   - An arrival of threads that announces a product of their role without a wait for its commit and a fence.
+///   - A commit that announces a load or store of its role without the wait or the fence.
+///   - An arrival of one warp for several, without a join of these warps behind their fences.
+///   - A product of a [`TensorCoreGroup::BlockPair`] that changes columns which the same role still accesses in the
+///     other block.
 ///
 /// # Pairs of Blocks
 ///
@@ -134,6 +148,9 @@ pub(super) const STEP_COLUMNS: u32 = 8;
 ///
 /// [`MatrixProduct::issue`]: crate::kernels::ptx::MatrixProduct::issue
 /// [`MatrixProduct::result_position`]: crate::kernels::ptx::MatrixProduct::result_position
+/// [`NamedBarrier::arrive_unfenced`]: crate::kernels::ptx::NamedBarrier::arrive_unfenced
+// TODO(eaplatanios): Rubin GPUs (i.e., `sm_107a`) also have tensor memory. Check its extents and the positions of
+//  results on a device before adding their target.
 #[derive(Copy, Clone)]
 pub struct TensorMemory<'k> {
     /// Builder that records the instructions.
@@ -542,7 +559,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::kernels::ptx::tests::{Device, error};
-    use crate::kernels::ptx::{BF16, Cursor, Error, KernelSignature, Program, Target, WarpLayout};
+    use crate::kernels::ptx::{BF16, Cursor, Error, KernelSignature, Program, Target, TensorFence, WarpLayout};
 
     use super::*;
 
@@ -898,6 +915,7 @@ mod tests {
             k.on(Role::Compute, || {
                 // Both stages receive the inputs of their thread, and the load reads one that the device selects.
                 start.join();
+                k.tensor_fence(TensorFence::AfterSynchronization);
                 let stages = [40, 500].map(|first| memory.columns::<u32>(first..first + 8));
                 let thread = k.special(SpecialRegister::ThreadIndex);
                 for (stage, columns) in stages.into_iter().enumerate() {
@@ -909,6 +927,7 @@ mod tests {
                 let values = TensorColumns::select(stages, k.parameter(index)).load::<4>(4);
                 k.parameter(output).offset(thread * 4).store_vector(values);
                 k.wait_for_tensor_loads();
+                k.tensor_fence(TensorFence::BeforeSynchronization);
                 end.join();
             });
             k.on(Role::Memory, || {

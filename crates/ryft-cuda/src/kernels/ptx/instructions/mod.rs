@@ -5,7 +5,7 @@
 //! contains everything that is specific to the family.
 //!
 //!   - A type that derives equality and hashing and describes the mnemonic with its modifiers.
-//!   - Its [`InstructionFamily`] implementation with the operands, legality, effects, PTX version and printer.
+//!   - Its [`InstructionFamily`] implementation with the operands, legality, effects, requirements and printer.
 //!   - The functions that authors call on builders, values, pointers and predicates.
 //!   - Tests of the exact PTX.
 //!
@@ -19,11 +19,13 @@ use crate::kernels::ptx::instructions::clusters::ClusterOperation;
 use crate::kernels::ptx::instructions::comparisons::ComparisonOperation;
 use crate::kernels::ptx::instructions::conversions::ConversionOperation;
 use crate::kernels::ptx::instructions::memory::MemoryOperation;
+use crate::kernels::ptx::instructions::register_products::RegisterProductOperation;
 use crate::kernels::ptx::instructions::registers::SpecialRegister;
 use crate::kernels::ptx::instructions::synchronization::SynchronizationOperation;
 use crate::kernels::ptx::instructions::tensor_cores::TensorCoreOperation;
 use crate::kernels::ptx::instructions::transaction_barriers::TransactionBarrierOperation;
 use crate::kernels::ptx::instructions::warps::WarpOperation;
+use crate::kernels::ptx::targets::Capability;
 use crate::kernels::ptx::transactions::TransactionEffect;
 use crate::kernels::ptx::types::{AddressSpace, ElementType, RegisterClass};
 
@@ -34,6 +36,7 @@ pub mod clusters;
 pub mod comparisons;
 pub mod conversions;
 pub mod memory;
+pub mod register_products;
 pub mod registers;
 pub mod synchronization;
 pub mod tensor_cores;
@@ -202,8 +205,9 @@ pub(super) enum InputKind {
     /// Register of the class. The builder first moves an immediate or the complement of a predicate into a register.
     Register(RegisterClass),
 
-    /// Register of the class or an immediate of its size on which all threads of a warp must agree.
-    Uniform(RegisterClass),
+    /// Register of the class or an immediate of its size on which all threads of a warp must agree. The text describes
+    /// the input in the error for threads that can differ.
+    Uniform(RegisterClass, &'static str),
 
     /// Memory operand in the address space.
     Memory(AddressSpace),
@@ -236,7 +240,7 @@ impl InputKind {
                     Operand::Boolean(_) | Operand::Constant { .. } | Operand::Predicate { negated: true, .. },
                 );
                 match (self, operand.class()) {
-                    (Self::Value(expected) | Self::Uniform(expected), Some(class)) if class == expected => {
+                    (Self::Value(expected) | Self::Uniform(expected, _), Some(class)) if class == expected => {
                         return Ok(());
                     }
                     (Self::Register(expected), Some(class)) if class == expected && !immediate => return Ok(()),
@@ -246,7 +250,7 @@ impl InputKind {
         };
 
         let expected = match self {
-            Self::Value(class) | Self::Uniform(class) => format!("a `{}` value", class.name()),
+            Self::Value(class) | Self::Uniform(class, _) => format!("a `{}` value", class.name()),
             Self::Register(class) => format!("a `{}` register", class.name()),
             Self::Memory(space) => format!("a `{}` memory operand", space.name()),
             Self::Symbol => "a symbol".to_string(),
@@ -278,6 +282,11 @@ pub(super) trait InstructionFamily {
     /// compute the same function in each thread.
     fn variation(&self, inputs: &[Variation]) -> Variation {
         inputs.iter().copied().max().unwrap_or(Variation::Block)
+    }
+
+    /// Returns the hardware feature that the operation needs, or [`None`] if every target has it.
+    fn capability(&self) -> Option<Capability> {
+        None
     }
 
     /// Returns the first PTX version that accepts the operation on the supported targets.
@@ -327,6 +336,9 @@ pub(super) enum Operation {
     /// Special registers.
     Register(SpecialRegister),
 
+    /// Matrix instructions on the registers of a warp.
+    RegisterProduct(RegisterProductOperation),
+
     /// Named barriers, fences and waiting.
     Synchronization(SynchronizationOperation),
 
@@ -352,6 +364,7 @@ impl Operation {
             Self::Conversion(operation) => operation,
             Self::Memory(operation) => operation,
             Self::Register(operation) => operation,
+            Self::RegisterProduct(operation) => operation,
             Self::Synchronization(operation) => operation,
             Self::TensorCore(operation) => operation,
             Self::TransactionBarrier(operation) => operation,
@@ -530,7 +543,7 @@ mod tests {
         // Values accept immediates, but registers do not.
         assert_eq!(InputKind::Value(word).validate(Operand::Register(WORD)), Ok(()));
         assert_eq!(InputKind::Value(word).validate(IMMEDIATE), Ok(()));
-        assert_eq!(InputKind::Uniform(word).validate(IMMEDIATE), Ok(()));
+        assert_eq!(InputKind::Uniform(word, "the index").validate(IMMEDIATE), Ok(()));
         assert_eq!(InputKind::Register(word).validate(Operand::Register(WORD)), Ok(()));
         assert_eq!(
             InputKind::Register(word).validate(IMMEDIATE),
@@ -542,7 +555,7 @@ mod tests {
             Err("expected a `pred` register, got a `pred` value".to_string()),
         );
         assert_eq!(
-            InputKind::Uniform(word).validate(Operand::Register(ADDRESS)),
+            InputKind::Uniform(word, "the index").validate(Operand::Register(ADDRESS)),
             Err("expected a `b32` value, got a `b64` value".to_string()),
         );
 
