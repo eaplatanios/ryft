@@ -1477,6 +1477,42 @@ mod tests {
     }
 
     #[test]
+    fn test_tutorial_matmul_fixed_workers() {
+        let context = MlirContext::new();
+        let options = Options::default().with_tma(true);
+        let definition = matmul(DataType::F16, [4096, 4096, 1600], [256, 256, 64], Order::Grid);
+        let kernel = definition.verify().unwrap();
+        let resident = KernelSchedule::new().with_persistent_workers(NonZeroUsize::new(37).unwrap());
+        let key = |options: &Options| {
+            let report = Compiler.report(&kernel, &target(), options, &resident);
+            Compiler.code_generation_key(&target(), options, &report).unwrap()
+        };
+        let pinned = options.clone().with_launch(launch(2, 192));
+        assert_eq!(key(&options), key(&pinned));
+        for options in [&options, &pinned] {
+            let module = Compiler.module(&context, &kernel, &target(), options, &resident).unwrap();
+            let [gpu] = named_operations(&module, "gpu.launch");
+            assert_eq!(constant(gpu.operand_value(1).unwrap()), 74);
+            let _: [_; 16] = named_operations(&module, "nvvm.mbarrier.init");
+            let _: [_; 3] = named_operations(&module, "nvvm.cluster.wait");
+        }
+
+        // Keep a pinned store warpgroup, a requested depth and a tighter scratch budget. With 129 or more
+        // workers some pairs lack a second visit. A limit of 256 leaves the entire grid unchanged.
+        let deferred = options.clone().with_launch(launch(2, 256));
+        let depth = resident.with_pipeline_stages(NonZeroUsize::new(6).unwrap());
+        let crowded = resident.with_persistent_workers(NonZeroUsize::new(129).unwrap());
+        let full = resident.with_persistent_workers(NonZeroUsize::new(256).unwrap());
+        let limited = resident.with_maximum_scratch_bytes(229560);
+        let cases =
+            [(&deferred, &resident), (&options, &depth), (&options, &crowded), (&options, &full), (&options, &limited)];
+        for (choice, schedule) in cases {
+            let module = Compiler.module(&context, &kernel, &target(), choice, schedule).unwrap();
+            let _: [_; 13] = named_operations(&module, "nvvm.mbarrier.init");
+        }
+    }
+
+    #[test]
     fn test_tutorial_matmul_shared_issuers() {
         let context = MlirContext::new();
         let snake = Order::Snake { minor_axis: 1, width: 5 };

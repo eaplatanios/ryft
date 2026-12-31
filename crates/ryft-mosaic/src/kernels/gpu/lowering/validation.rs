@@ -169,7 +169,8 @@ impl Plan {
     /// An ordinary plan can then change in two ways. A store that a second warpgroup can perform raises the launch from
     /// 128 to [`DEFERRED_STORE_THREADS`] threads per block, and [`Self::automatic_stream`] can replace the result with
     /// a product stream. A pin with [`DEFERRED_STORE_THREADS`] threads is therefore planned with 128 threads first,
-    /// and a pin with the dimensions of a stream first repeats the selection without the pin. If a single block with
+    /// and a stream pin without a worker limit first repeats selection to recover any dynamic grid. A fixed stride
+    /// already follows from the worker limit, including when the launch is pinned. If a single block with
     /// [`SPECIALIZED_THREADS`] threads cannot run a stream, it is planned again without one, and the plan keeps the
     /// reason for the report.
     ///
@@ -309,6 +310,7 @@ impl Plan {
             && let Some(pin) = options.launch()
         {
             let stream = matches!(request, LoopSchedule::Auto)
+                && schedule.persistent_workers().is_none()
                 && ProductStream::applies(pin)
                 && target.compute_capability() == (10, 0);
             let paired = matches!(request, LoopSchedule::Auto | LoopSchedule::Products(ProductSchedule::SingleBlock))
@@ -399,7 +401,11 @@ impl Plan {
             let result = result.and_then(|mut plan| {
                 // A pair with one warpgroup per block can share the issuing warps with the store. Keep the ordinary
                 // plan if the extra barriers cost a copy slot or the asynchronous store.
-                if infer_rings && plan.can_share_issuing_warps(kernel, target, options, schedule, ring_limit) {
+                if infer_rings
+                    && options.launch() == Some(plan.launch)
+                    && plan.launch.threads_per_block() == 128
+                    && plan.can_stream_product(kernel, target, options, schedule, ring_limit)
+                {
                     let mut shared = Candidate { stream: true, ..candidate };
                     match Self::build(kernel, target, &mut shared, options, schedule, narrow, ring_limit) {
                         Ok(stream)
@@ -615,6 +621,13 @@ impl Plan {
             plan.rejected_schedule = Some(format!("{choice:?}: {error}"));
         }
 
+        if plan.launch.threads_per_block() == SPECIALIZED_THREADS
+            && plan.can_stream_fixed_workers(kernel, target, options, schedule)
+            && let Some(stream) = plan.stream.as_mut()
+        {
+            stream.use_fixed_workers();
+        }
+
         match plan.automatic_stream(kernel, target, options, schedule)? {
             Some(Ok(stream)) => return Ok(stream),
             Some(Err(reason)) => {
@@ -626,10 +639,9 @@ impl Plan {
         Ok(plan)
     }
 
-    /// An explicit pair with one warpgroup per block leaves no room for separate issuing warps. A single product can
-    /// borrow two store warps until the first store barrier. Keep this choice to full rings with steady work, on the
-    /// target and element type measured so far.
-    fn can_share_issuing_warps<Extension: GpuExtension>(
+    /// Checks that a pair can overlap a full ring of input copies with the preceding store. Both the shared and
+    /// dedicated issuing warps need sufficient work and a bounded iteration counter across all visits.
+    fn can_stream_product<Extension: GpuExtension>(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
         target: &Target,
@@ -637,9 +649,7 @@ impl Plan {
         schedule: &KernelSchedule,
         depth: usize,
     ) -> bool {
-        if options.launch() != Some(self.launch)
-            || self.launch.threads_per_block() != 128
-            || self.launch.blocks_per_program() != 2
+        if self.launch.blocks_per_program() != 2
             || self.launch.blocks_per_cluster() != 2
             || options.warp_layout().is_some()
             || !matches!(options.loop_schedule(), LoopSchedule::Auto)
@@ -680,7 +690,21 @@ impl Plan {
             && ProductStream::can_share_ring(ring.iterations(range).len(), depth, self.parallel_count.div_ceil(workers))
     }
 
-    /// Plans a [`ProductStream`] on a dynamic grid that can replace the deferred store of this plan. Returns `None`
+    /// Dedicated issuing warps can start the next product during the store if every worker has a second visit.
+    /// Limit automatic selection to the six-stage ring measured with a fixed worker stride.
+    fn can_stream_fixed_workers<Extension: GpuExtension>(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> bool {
+        self.persistent_workers(schedule).is_some_and(|workers| self.parallel_count / workers >= 2)
+            && schedule.pipeline_stages().is_none()
+            && self.can_stream_product(kernel, target, options, schedule, 6)
+    }
+
+    /// Plans a [`ProductStream`] that can replace the deferred store of this plan. Returns `None`
     /// if this plan has no deferred store or if the request, a pinned launch or the target rules out a stream from the
     /// start. Returns the reason if the compiler tried a stream and must keep this plan instead.
     ///
@@ -695,20 +719,25 @@ impl Plan {
         schedule: &KernelSchedule,
     ) -> Result<Option<Result<Self, String>>, Error> {
         let request = options.loop_schedule();
-        let dynamic = matches!(request, LoopSchedule::Auto)
+        let eligible = matches!(request, LoopSchedule::Auto)
             || request.ordinary_choices().is_some_and(|choices| choices.dynamic_grid() && choices.only_grid());
-        if !dynamic
+        if !eligible
             || options.launch().is_some()
             || target.compute_capability() != (10, 0)
             || self.deferred_store.is_none()
-            || !self.benefits_from_claims(target, options, schedule)
         {
             return Ok(None);
         }
 
         let launch = Launch { threads_per_block: SPECIALIZED_THREADS, ..self.launch };
-        let dynamic = Schedule::ordinary(&LoopWork::new(kernel)?).with_dynamic_grid()?;
-        let options = options.clone().with_launch(launch).with_loop_schedule(dynamic);
+        let options = if self.can_stream_fixed_workers(kernel, target, options, schedule) {
+            options.clone().with_launch(launch)
+        } else if self.benefits_from_claims(target, options, schedule) {
+            let dynamic = Schedule::ordinary(&LoopWork::new(kernel)?).with_dynamic_grid()?;
+            options.clone().with_launch(launch).with_loop_schedule(dynamic)
+        } else {
+            return Ok(None);
+        };
         match Self::select_launch(kernel, target, &options, schedule) {
             Ok(plan) if plan.stream.is_none() => {
                 // A single block runs its programs one after the other if it cannot run a stream, and gives the reason.

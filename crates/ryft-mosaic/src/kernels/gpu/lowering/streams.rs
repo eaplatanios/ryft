@@ -342,6 +342,9 @@ pub(super) struct ProductStream {
     /// Static worker stride when both issuers also participate in the store.
     shared_workers: Option<usize>,
 
+    /// Dedicated issuers traverse a bounded worker stride without requesting grid indices.
+    fixed_workers: bool,
+
     /// Number of slots in the input ring.
     stages: usize,
 
@@ -463,6 +466,7 @@ impl ProductStream {
         let mut stream = Self {
             stages: 0,
             shared_workers: None,
+            fixed_workers: false,
             shared: HashSet::new(),
             invariants: HashSet::new(),
             dynamic: choices.dynamic_grid(),
@@ -488,6 +492,12 @@ impl ProductStream {
     /// Returns the static worker stride when both issuing warps participate in each store.
     pub(super) fn shared_workers(&self) -> Option<usize> {
         self.shared_workers
+    }
+
+    /// Omits the claim protocol for dedicated issuing warps with a fixed worker stride.
+    pub(super) fn use_fixed_workers(&mut self) {
+        debug_assert!(!self.dynamic && self.shared_workers.is_none());
+        self.fixed_workers = true;
     }
 
     /// Finds the loads and the arithmetic in the entry region that do not depend on the grid index.
@@ -729,6 +739,8 @@ impl ProductStream {
 
         if self.shared_workers.is_some() {
             stream.push_str(", issuing warps join each store");
+        } else if self.fixed_workers {
+            stream.push_str(", fixed workers without claim signals");
         }
 
         report.with_setting("product_stream", KernelSetting::Applied(stream))
@@ -817,8 +829,12 @@ impl<'c, 't> Lowering<'c, 't> {
         let address = self.shared_address(block, storage)?;
         let responses = append(block, arith::trunci(address, word, location)?)?;
         let signals = self.add_offset(block, responses, stream.response_bytes())?;
+
+        // Claimed and Consumed are the final signals. A fixed worker never reads either, even in the drain.
+        // Keep every active barrier at the same offset and retain the original storage reservation.
         let barriers = Signal::ALL
             .into_iter()
+            .filter(|signal| !stream.fixed_workers || signal.counter() != Counter::Visit)
             .flat_map(|signal| vec![signal.arrivals(blocks); signal.slots(stream.stages)])
             .enumerate();
         self.with_participants(block, Participants::FirstThread, |this, block| {
