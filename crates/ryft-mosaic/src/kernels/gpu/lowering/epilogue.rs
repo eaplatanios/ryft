@@ -475,6 +475,15 @@ pub(super) struct Epilogue {
 }
 
 impl Epilogue {
+    /// Whether the matrix can be streamed independently of any row state.
+    pub(super) fn direct_matrix(&self) -> bool {
+        self.output.is_some()
+            && self.normalization.is_none()
+            && self.reshaped_width.is_none()
+            && self.expressions.is_empty()
+            && self.statistics.is_empty()
+    }
+
     /// Matches all entry instructions after the last loop. Returns `None` if any of them does something other than the
     /// steps described on [`Epilogue`], so that the caller declines the schedule that needs it.
     ///
@@ -807,19 +816,33 @@ impl<'c, 't> Lowering<'c, 't> {
         initial: &Initializer,
         values: &[Option<Lowered<'c, 't>>],
     ) -> Result<(), Error> {
+        self.initialize_matrix_row(block, lane, first_column, initial, self.thread, values)
+    }
+
+    /// A partitioned product reads the logical parameter row assigned to the calling lane.
+    pub(super) fn initialize_matrix_row(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        lane: KernelValue<'c, 't>,
+        first_column: usize,
+        initial: &Initializer,
+        row: KernelValue<'c, 't>,
+        values: &[Option<Lowered<'c, 't>>],
+    ) -> Result<(), Error> {
         let elements = 32 / initial.data_type.bit_width();
         let columns = initial.width / elements;
         let width = 1 << columns.trailing_zeros().min(6);
         if let Source::Tile(tile) = &initial.source {
             return self.initialize_tile(block, lane, first_column, tile, initial.data_type, values);
         }
+
         if let Some(input) = initial.projection() {
             let window = values[input.index()].as_ref().unwrap().reference();
             let start = if matches!(initial.source, Source::Grouped(_)) {
-                self.reshaped_row(block, window, self.thread, initial.width)?
+                self.reshaped_row(block, window, row, initial.width)?
             } else {
                 let stride = self.index(block, window.strides[0])?;
-                self.row_major_index(block, self.thread, stride, window.offset)?
+                self.row_major_index(block, row, stride, window.offset)?
             };
             for column in (0..columns).step_by(width) {
                 let offset = self.index(block, column * elements)?;
@@ -909,7 +932,7 @@ impl<'c, 't> Lowering<'c, 't> {
         initial: &Initializer,
         values: &[Option<Lowered<'c, 't>>],
     ) -> Result<KernelValue<'c, 't>, Error> {
-        self.row_value(block, initial, None, values)
+        self.row_value(block, initial, self.thread, None, values)
     }
 
     /// Returns the calling thread's scalar of an initial row value in the split-product schedule, where the block with
@@ -921,15 +944,16 @@ impl<'c, 't> Lowering<'c, 't> {
         rank: KernelValue<'c, 't>,
         values: &[Option<Lowered<'c, 't>>],
     ) -> Result<KernelValue<'c, 't>, Error> {
-        self.row_value(block, initial, Some(rank), values)
+        self.row_value(block, initial, self.thread, Some(rank), values)
     }
 
     /// Returns the scalar of the row that the calling thread owns. Only a value from a parameter depends on the row. A
-    /// `rank` selects the row distribution of the split-product schedule, and `None` gives thread `t` row `t`.
-    fn row_value(
+    /// `rank` selects the row distribution of the split-product schedule, and `None` uses `row` directly.
+    pub(super) fn row_value(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         initial: &Initializer,
+        row: KernelValue<'c, 't>,
         rank: Option<KernelValue<'c, 't>>,
         values: &[Option<Lowered<'c, 't>>],
     ) -> Result<KernelValue<'c, 't>, Error> {
@@ -943,7 +967,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let window = values[input.index()].as_ref().unwrap().reference();
                 let row = match rank {
                     Some(rank) => self.split_product_row(block, rank, window.shape.iter().product::<usize>() / 2)?,
-                    None => self.thread,
+                    None => row,
                 };
                 let (index, _) = self.address(block, window, row)?;
                 self.load(block, &window.buffer, index)
@@ -964,6 +988,28 @@ impl<'c, 't> Lowering<'c, 't> {
         let rows = self.index(block, rows)?;
         let local = append(block, arith::remui(self.thread, rows, self.location)?)?;
         self.row_major_index(block, rank, rows, local)
+    }
+
+    /// Each half warp writes half the columns of the same 16 rows. A direct epilogue can
+    /// still apply its optional scalar multiplier before converting to the destination type.
+    pub(super) fn store_interleaved_sum(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        lane: KernelValue<'c, 't>,
+        row: KernelValue<'c, 't>,
+        outputs: &Epilogue,
+        values: &[Option<Lowered<'c, 't>>],
+    ) -> Result<(), Error> {
+        debug_assert!(outputs.direct_matrix());
+        let window = values[outputs.output.unwrap().index()].as_ref().unwrap().reference();
+        let stride = self.index(block, window.strides[0])?;
+        let start = self.row_major_index(block, row, stride, window.offset)?;
+        let sixteen = self.index(block, 16)?;
+        let half = append(block, arith::andi(self.thread, sixteen, self.location)?)?;
+        let channels = window.shape[1] / 2;
+        let shift = if channels == 256 { sixteen } else { self.index(block, channels / 16)? };
+        let start = self.row_major_index(block, half, shift, start)?;
+        self.store_output_row(block, lane, window, start, channels, outputs, &[])
     }
 
     /// Emits all stores of an [`Epilogue`]. Each computation thread streams its row of the matrix from tensor memory to

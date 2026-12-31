@@ -3061,6 +3061,7 @@ checksum = "8a0d197bd2c9dc6e53b84da9556a69ba4cdfab8619eb41a8bd1cc2027a0f6b1d"
 name = "ryft"
 version = "0.0.5"
 dependencies = [
+ "libloading 0.9.1",
  "ryft-checkpoints",
  "ryft-core",
  "ryft-cuda",
@@ -3077,6 +3078,7 @@ dependencies = [
  "ryft-triton",
  "ryft-xla",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

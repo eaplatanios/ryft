@@ -1136,7 +1136,9 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                     return peers.emit(lowering, block, &plan, globals, input_count, (first, blocks), program);
                 }
 
-                if workers == parallel_count {
+                if workers == parallel_count
+                    || plan.stream.as_ref().is_some_and(|stream| stream.shared_workers().is_some())
+                {
                     return lowering.program(block, kernel, &plan, globals, first);
                 }
 

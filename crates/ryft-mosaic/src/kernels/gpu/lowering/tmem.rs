@@ -651,6 +651,9 @@ pub(super) enum ProductInput<'c, 't> {
 
     /// Tensor memory holds a prefix of each row. The shared descriptor starts at the next 32-byte group.
     Split {
+        /// Number of rows issued by the matrix instruction.
+        rows: usize,
+
         /// Pointer to the first tensor memory column.
         tensor: KernelValue<'c, 't>,
 
@@ -1830,7 +1833,8 @@ impl<'c, 't> Lowering<'c, 't> {
         let (local_rows, transpose_left) = match left {
             ProductInput::Shared { rows, .. } => (rows, false),
             ProductInput::Swizzled { rows, transpose, .. } => (rows, transpose),
-            ProductInput::Tensor(_) | ProductInput::Sparse { .. } | ProductInput::Split { .. } => (128, false),
+            ProductInput::Split { rows, .. } => (rows, false),
+            ProductInput::Tensor(_) | ProductInput::Sparse { .. } => (128, false),
         };
         let rows = if split_products { local_rows * 2 } else { local_rows };
 

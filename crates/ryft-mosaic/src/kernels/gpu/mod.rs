@@ -171,6 +171,16 @@
 //! parameter has a multiple of eight rows. The compiler checks the communication of the stream, but not the scopes of
 //! its waits and only some of its memory fences. Streams have only run on compute capability 10.0.
 //!
+//! A [pinned pair](Options::with_launch) with 128 threads per block can also run a stream when [`LoopSchedule::Auto`]
+//! infers a full ring. Warp three of each block copies the inputs and warp zero of the first issues the products. Both
+//! join the four warps that store each output. With multiple visits per pair, the copy warps fill the first ring of the
+//! next visit before joining the current store.
+//!
+//! This schedule needs a static grid of at least 256 programs, one fixed loop with at least two rotations, `F16` inputs
+//! and output, and one complete asynchronous store on compute capability 10.0. The compiler keeps the ordinary plan if
+//! the extra barriers would displace the store or shorten the ring. Explicit pipeline depths and
+//! [`LoopSchedule::Ordinary`] keep their original schedules.
+//!
 //! # Asynchronous Copies
 //!
 //! [`Options::with_tma`] selects the tensor memory accelerator (TMA) for explicit copies of whole boxes from global
@@ -1223,6 +1233,10 @@ impl Options {
     /// in the original grid. Sequential axes keep their original nesting and must be omitted. The same mapping applies
     /// to each worker and to later grid claims. The physical [launch grid](Self::with_native_grid) and the layout of
     /// each individual program are independent of this choice.
+    ///
+    /// For a product with independent output tiles on a `[row, column]` grid, `with_grid_order([0, 1])` makes
+    /// consecutive rows share the same right-hand panel until the column changes. Try this order when the right panel
+    /// is larger, even on a square grid. Compare both orders on the target device to check cache reuse.
     ///
     /// Admission rejects invalid permutations and peer bindings. Clusters that share tiles between programs require the
     /// last parallel axis to vary fastest. Omitting this choice preserves the compiler's automatic traversal.

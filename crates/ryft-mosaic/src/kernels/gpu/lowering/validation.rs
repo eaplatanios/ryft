@@ -122,8 +122,8 @@ struct Candidate<'a> {
     /// Required decomposition for this attempt, absent for ordinary lowering.
     product: Option<ProductSchedule>,
 
-    /// Whether a single block with [`SPECIALIZED_THREADS`] threads can run a [`ProductStream`] in this attempt.
-    /// It also runs without one, while a cluster with as many threads per block always needs one.
+    /// Whether to try an optional [`ProductStream`] for this attempt. A cluster with [`SPECIALIZED_THREADS`]
+    /// threads in each block always needs a stream, even when this flag is false.
     stream: bool,
 
     /// Whether this candidate has already tried a smaller group to use idle processors.
@@ -397,7 +397,25 @@ impl Plan {
             }
 
             let result = result.and_then(|mut plan| {
+                // A pair with one warpgroup per block can share the issuing warps with the store. Keep the ordinary
+                // plan if the extra barriers cost a copy slot or the asynchronous store.
+                if infer_rings && plan.can_share_issuing_warps(kernel, target, options, schedule, ring_limit) {
+                    let mut shared = Candidate { stream: true, ..candidate };
+                    match Self::build(kernel, target, &mut shared, options, schedule, narrow, ring_limit) {
+                        Ok(stream)
+                            if stream.stream.is_some()
+                                && stream.pipeline_stages() == plan.pipeline_stages()
+                                && stream.deferred_store(kernel).is_some() =>
+                        {
+                            plan = stream;
+                        }
+                        Err(error) if !error.can_try_another_launch() => return Err(error),
+                        _ => {}
+                    }
+                }
+
                 plan.launch_blocks(schedule)?;
+
                 if product.is_none() && (defer || pin.is_none()) {
                     if let Some(store) = plan.deferred_store.or_else(|| plan.deferred_store(kernel)) {
                         plan.launch.threads_per_block = DEFERRED_STORE_THREADS;
@@ -606,6 +624,60 @@ impl Plan {
         }
 
         Ok(plan)
+    }
+
+    /// An explicit pair with one warpgroup per block leaves no room for separate issuing warps. A single product can
+    /// borrow two store warps until the first store barrier. Keep this choice to full rings with steady work, on the
+    /// target and element type measured so far.
+    fn can_share_issuing_warps<Extension: GpuExtension>(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+        depth: usize,
+    ) -> bool {
+        if options.launch() != Some(self.launch)
+            || self.launch.threads_per_block() != 128
+            || self.launch.blocks_per_program() != 2
+            || self.launch.blocks_per_cluster() != 2
+            || options.warp_layout().is_some()
+            || !matches!(options.loop_schedule(), LoopSchedule::Auto)
+            || target.compute_capability() != (10, 0)
+            || options.has_peers()
+            || options.mma().is_some()
+            || schedule.buffering_depth().is_some()
+            || schedule.producer_warps().is_some()
+            || self.choices.dynamic_grid()
+            || self.grid_claim.is_some()
+            || self.parallel_count < 256
+            || self.product_rings.len() != 1
+            || self.counted_loops.len() != 1
+            || !self.loop_limits.is_empty()
+            || self.matrix.stores.len() != 1
+            || !self.matrix.store_windows.is_empty()
+            || !self.matrix.store_operations.is_empty()
+            || self.matrix.stores.values().any(|copy| copy.data_type() != DataType::F16)
+            || self.matrix.transfers.values().flatten().any(|copy| copy.data_type() != DataType::F16)
+            || self.exchanges_global_memory(kernel)
+        {
+            return false;
+        }
+
+        let Some((&id, Ok(ring))) = self.product_rings.first_key_value() else { return false };
+        let body = kernel.definition().body();
+        let Ok(instruction) = body.instruction(id) else { return false };
+        let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() else {
+            return false;
+        };
+
+        let Some((_, range)) = self.counted_loop(id) else { return false };
+        let workers = self.persistent_workers(schedule).map_or(self.parallel_count, NonZeroUsize::get);
+
+        operation.pipeline_stages().is_none()
+            && id.region() == body.entry_region_ref().id()
+            && ring.stages() == depth
+            && ProductStream::can_share_ring(ring.iterations(range).len(), depth, self.parallel_count.div_ceil(workers))
     }
 
     /// Plans a [`ProductStream`] on a dynamic grid that can replace the deferred store of this plan. Returns `None`
@@ -940,7 +1012,11 @@ impl Plan {
             .retain(|(id, _)| !plan.matrix.direct.contains_key(id) && !plan.matrix.slots.contains_key(id));
         plan.share_transports();
 
-        if plan.uses_tmem
+        if candidate.stream && launch.threads_per_block() == 128 {
+            plan.plan_launch_allocations(kernel);
+            let workers = plan.persistent_workers(schedule).map_or(plan.parallel_count, NonZeroUsize::get);
+            plan.stream = Some(ProductStream::new(kernel, &plan)?.with_shared_workers(workers));
+        } else if plan.uses_tmem
             && ProductStream::applies(launch)
             && (launch.blocks_per_cluster() == 2 || candidate.stream && !plan.product_rings.is_empty())
         {

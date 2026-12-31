@@ -1,7 +1,6 @@
 //! Separate programs for the copies, the products and the stores of a block or of a cluster of two blocks.
 //!
-//! A block with 128 threads runs every step of a program with all its threads. Its products therefore never overlap
-//! the stores of the preceding product. With 192 threads per block, the compiler can instead emit the program three
+//! With 192 threads per block, the compiler can emit the program three
 //! times, once for each role in the following table. Each role runs through all grid indices of the block on its own
 //! and executes only its part of every instruction.
 //!
@@ -21,6 +20,11 @@
 //!                 ─────────────   ─────────────   ─────────────
 //! Accumulators    n: 0, n-1: 1    n+1: 1, n: 0    n+2: 0, n+1: 1
 //! ```
+//!
+//! With a pair of 128-thread blocks, a single fixed product can instead share the issuing warps with the store. Warp
+//! three of each block copies the inputs and warp zero of the first issues the products. Both join the store of each
+//! program. Before joining, each copy warp fills one ring for the next visit. It waits only on the products of this
+//! visit. Store reads finish before the next product starts.
 //!
 //! The copy warp and the product warp have the same work as in a [product ring](ProductRing). All their threads run
 //! the loops and the waits, and an [election](Lowering::elected) picks the same thread for every copy, product and
@@ -335,6 +339,9 @@ enum StreamSection {
 ///   - The grid indices, the starts of the tiles and the limits of the loops depend only on scalars in registers.
 ///   - The remaining instructions compute arrays element by element.
 pub(super) struct ProductStream {
+    /// Static worker stride when both issuers also participate in the store.
+    shared_workers: Option<usize>,
+
     /// Number of slots in the input ring.
     stages: usize,
 
@@ -360,6 +367,12 @@ impl ProductStream {
             && launch.blocks_per_program() == launch.blocks_per_cluster()
     }
 
+    /// Sharing the issuing warps needs a fixed prefix, enough iterations for at least one reuse per slot,
+    /// and space in the 32-bit iteration counter for all visits of one worker and its last drain.
+    pub(super) fn can_share_ring(count: usize, stages: usize, visits: usize) -> bool {
+        count >= 2 * stages && count <= (u32::MAX as usize - stages) / visits
+    }
+
     /// Checks the requirements of a stream.
     ///
     /// # Parameters
@@ -378,7 +391,8 @@ impl ProductStream {
         let entry = arena.entry_region_ref();
         let error = |id: InstructionId, reason: &str| {
             let instruction = arena.instruction(id).unwrap();
-            let reason = format!("blocks with 192 threads cannot separate their products and stores ({reason})");
+            let threads = plan.launch.threads_per_block();
+            let reason = format!("blocks with {threads} threads cannot separate their products and stores ({reason})");
             Error::Unsupported { operation: instruction.operation().name(), reason }
                 .at_instruction(id, instruction.provenance())
         };
@@ -448,6 +462,7 @@ impl ProductStream {
 
         let mut stream = Self {
             stages: 0,
+            shared_workers: None,
             shared: HashSet::new(),
             invariants: HashSet::new(),
             dynamic: choices.dynamic_grid(),
@@ -462,6 +477,17 @@ impl ProductStream {
         }
 
         Ok(stream)
+    }
+
+    /// Makes both issuing warps participate in each store, with `workers` as the stride between grid visits.
+    pub(super) fn with_shared_workers(mut self, workers: usize) -> Self {
+        self.shared_workers = Some(workers);
+        self
+    }
+
+    /// Returns the static worker stride when both issuing warps participate in each store.
+    pub(super) fn shared_workers(&self) -> Option<usize> {
+        self.shared_workers
     }
 
     /// Finds the loads and the arithmetic in the entry region that do not depend on the grid index.
@@ -694,11 +720,17 @@ impl ProductStream {
             report = report.with_setting("dynamic_grid", KernelSetting::Applied(responses));
         }
 
-        let stream = format!(
-            "{ACCUMULATORS} accumulators, {} stages, completion barriers at byte {}",
+        let mut stream = format!(
+            "{} accumulators, {} stages, completion barriers at byte {}",
+            ACCUMULATORS,
             self.stages,
             offset + self.response_bytes(),
         );
+
+        if self.shared_workers.is_some() {
+            stream.push_str(", issuing warps join each store");
+        }
+
         report.with_setting("product_stream", KernelSetting::Applied(stream))
     }
 }
@@ -726,6 +758,9 @@ pub(super) struct Stream<'c, 't> {
 
     /// Whether the code before the first visit is being emitted, which only computes [`Self::invariants`].
     prepares: bool,
+
+    /// For a shared copy warp, whether this is the first visit and whether it is issuing the next prefix.
+    slice: Option<(KernelValue<'c, 't>, KernelValue<'c, 't>)>,
 
     /// Steps of all roles emitted so far.
     synchronization: StreamSynchronization,
@@ -769,7 +804,10 @@ impl<'c, 't> Lowering<'c, 't> {
         let zero = self.integer(block, 32, 0)?;
         let one = self.integer(block, 32, 1)?;
         let mut counters = Vec::with_capacity(2);
-        for _ in 0..2 {
+
+        // A warp executing two roles must keep separate iteration and product counters for each.
+        let pairs = if stream.shared_workers.is_some() { 2 } else { 1 };
+        for _ in 0..2 * pairs {
             let pointer = self.mlir_context.llvm_pointer_type(0)?;
             let counter = append(block, llvm::alloca(one, word, pointer, Some(4), false, location)?)?;
             block.append_operation(llvm::store(zero, counter, None, false, location)?)?;
@@ -803,8 +841,83 @@ impl<'c, 't> Lowering<'c, 't> {
             products: counters[1],
             invariants: HashMap::new(),
             prepares: false,
+            slice: None,
             synchronization: StreamSynchronization::new(blocks, stream.stages),
         });
+
+        if let Some(workers) = stream.shared_workers {
+            let mut stream = state.take().unwrap();
+            let stride = self.index(block, workers)?;
+            let end = self.index(block, plan.parallel_count)?;
+            let visit = |this: &mut Self, block: &mut DetachedBlock<'c, 't>, current| {
+                for role in StreamRole::ALL {
+                    this.stream = Some(stream);
+                    this.with_participants(block, role.participants(), |this, block| {
+                        let state = this.stream.as_mut().unwrap();
+
+                        state.role = role;
+                        state.synchronization.begin_role(role);
+
+                        let base = if role == StreamRole::StoreWarps { 2 } else { 0 };
+
+                        state.iterations = counters[base];
+                        state.products = counters[base + 1];
+
+                        if role != StreamRole::CopyWarp || workers == plan.parallel_count {
+                            return run(this, block, current);
+                        }
+
+                        // Issue the current suffix, then at most one rotation of the next tile. The final visit never
+                        // evaluates an out-of-grid window.
+                        let next = append(block, arith::addi(current, stride, location)?)?;
+                        let more = IntegerComparisonPredicate::UnsignedLessThan;
+                        let has_next = append(block, arith::cmpi(next, end, more, location)?)?;
+                        let equal = IntegerComparisonPredicate::Equal;
+                        let first = append(block, arith::cmpi(current, initial, equal, location)?)?;
+                        let two = this.integer(block, 32, 2)?;
+                        let count = append(block, arith::select(has_next, two, one, location)?)?;
+                        this.product_iterations(block, count, &[], |this, block, part, _| {
+                            let prefix = append(block, arith::cmpi(part, one, equal, location)?)?;
+                            let index = append(block, arith::select(prefix, next, current, location)?)?;
+                            this.stream.as_mut().unwrap().slice = Some((first, prefix));
+                            run(this, block, index)?;
+                            this.stream.as_mut().unwrap().slice = None;
+                            Ok(Vec::new())
+                        })?;
+
+                        Ok(())
+                    })?;
+
+                    stream = this.stream.take().unwrap();
+                }
+
+                this.stream = Some(stream);
+                Ok(())
+            };
+
+            if workers == plan.parallel_count {
+                visit(self, block, initial)?;
+            } else {
+                self.strided(block, initial, plan.parallel_count, stride, visit)?;
+            }
+
+            for role in [StreamRole::CopyWarp, StreamRole::ProductWarp] {
+                self.with_participants(block, role.participants(), |this, block| {
+                    let state = this.stream.as_mut().unwrap();
+                    state.role = role;
+                    state.synchronization.begin_role(role);
+                    state.iterations = counters[0];
+                    state.products = counters[1];
+                    this.drain_stream(block, None)
+                })?;
+            }
+
+            let sync = self.stream.take().unwrap().synchronization;
+            sync.simulate()?;
+            sync.check_crossing(InstructionId::new(entry.id(), 0), sync.stages)?;
+            return self.release_launch_tmem(block, plan);
+        }
+
         for role in StreamRole::ALL {
             self.with_participants(block, role.participants(), |this, block| {
                 let mut stream = state.take().unwrap();
@@ -973,7 +1086,17 @@ impl<'c, 't> Lowering<'c, 't> {
         let stages = stream.synchronization.stages;
         let first = self.load_counter(block, iterations)?;
         let index = self.load_counter(block, products)?;
-        let count = self.integer(block, 32, range.len() as u64)?;
+        let mut count = self.integer(block, 32, range.len() as u64)?;
+        let mut offset = None;
+        if let Some((first_visit, prefix)) = self.stream().slice {
+            let zero = self.integer(block, 32, 0)?;
+            let slots = self.integer(block, 32, stages as u64)?;
+            let at_start = append(block, arith::ori(first_visit, prefix, location)?)?;
+            let skipped = append(block, arith::select(at_start, zero, slots, location)?)?;
+            let remaining = append(block, arith::subi(count, skipped, location)?)?;
+            count = append(block, arith::select(prefix, slots, remaining, location)?)?;
+            offset = Some(skipped);
+        }
 
         match role {
             StreamRole::CopyWarp => {
@@ -985,8 +1108,13 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.product_iterations(block, count, &[], |this, block, iteration, _| {
                     let step = append(block, arith::addi(first, iteration, location)?)?;
                     this.reclaim_signal(block, StreamSection::Iteration, Signal::Released, step)?;
-                    let sources =
-                        this.ring_windows(block, plan, ring, body, &mut values, (counter, start), iteration)?;
+
+                    let local = match offset {
+                        Some(start) => append(block, arith::addi(iteration, start, location)?)?,
+                        None => iteration,
+                    };
+
+                    let sources = this.ring_windows(block, plan, ring, body, &mut values, (counter, start), local)?;
                     this.elected_issuer(block, StreamSection::Iteration, |this, block| {
                         this.record_stream(StreamSection::Iteration, StreamAction::Copy { expected, transferred });
                         let (barrier, _) = this.stream_signal(block, Signal::Input, step)?;
@@ -1039,10 +1167,12 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let next = append(block, arith::addi(first, count, location)?)?;
         block.append_operation(llvm::store(next, iterations, None, false, location)?)?;
-        let next = self.add_offset(block, index, 1)?;
-        block.append_operation(llvm::store(next, products, None, false, location)?)?;
-        self.current_instruction = parent;
+        if offset.is_none() {
+            let next = self.add_offset(block, index, 1)?;
+            block.append_operation(llvm::store(next, products, None, false, location)?)?;
+        }
 
+        self.current_instruction = parent;
         Ok(())
     }
 
@@ -1463,6 +1593,93 @@ impl StreamSynchronization {
         if let Some(section) = self.unannounced {
             self.record(section, StreamAction::Join);
         }
+    }
+
+    /// A warp that also stores cannot wait for an input released by the next product. Keep the ordinary replay for
+    /// races. Add stronger, joint boundaries around every store to check for cycles introduced by assigning more than
+    /// one role to a physical warp.
+    fn check_crossing(&self, entry: InstructionId, ahead: usize) -> Result<(), SynchronizationError> {
+        let [(instruction, count)] = self.rings[..] else {
+            return Err(SynchronizationError::Barrier {
+                instruction: entry,
+                reason: "crossing a store requires one product",
+            });
+        };
+
+        if count < self.stages {
+            return Err(SynchronizationError::Barrier {
+                instruction,
+                reason: "the input prefix exceeds the fixed product length",
+            });
+        }
+
+        let mut sections = HashMap::<_, Vec<_>>::new();
+        for site in &self.sites {
+            sections.entry((site.role, site.section)).or_default().push(site.action);
+        }
+
+        let period = 2 * self.stages;
+        let count = count.min(period + count % period);
+        let stages = self.stages;
+        for visits in [1, 2, 3, period, period + 1] {
+            let mut replay = StreamReplay::new(self.blocks, stages, &HashMap::new(), &[], &[]);
+            let boundary = |replay: &mut StreamReplay| {
+                let preceding = replay.threads.values().copied().collect();
+                let event = replay.event(preceding);
+                for thread in replay.threads.values_mut() {
+                    *thread = event;
+                }
+
+                for block in 0..self.blocks {
+                    for thread in 0..2 {
+                        replay.threads.insert((block, StreamRole::StoreWarps, thread), event);
+                    }
+                }
+            };
+
+            let run = |replay: &mut StreamReplay, role, section, iteration, visit| {
+                for block in 0..if role == StreamRole::ProductWarp { 1 } else { self.blocks } {
+                    for &action in sections.get(&(role, section)).into_iter().flatten() {
+                        replay.step(block, role, action, [iteration, visit, visit]);
+                    }
+                }
+            };
+
+            let mut copied = 0;
+            for visit in 0..visits {
+                let end = (visit + 1) * count;
+                let prefix = if visit + 1 < visits { ahead } else { 0 };
+                for iteration in copied..end + prefix {
+                    run(&mut replay, StreamRole::CopyWarp, StreamSection::Iteration, iteration, visit);
+                }
+
+                copied = end + prefix;
+
+                let issue = StreamRole::ProductWarp;
+
+                run(&mut replay, issue, StreamSection::ProductBegin, end - count, visit);
+
+                for iteration in end - count..end {
+                    run(&mut replay, issue, StreamSection::Iteration, iteration, visit);
+                }
+
+                run(&mut replay, issue, StreamSection::ProductEnd, end, visit);
+                boundary(&mut replay);
+                run(&mut replay, StreamRole::StoreWarps, StreamSection::ProductBegin, end - count, visit);
+                run(&mut replay, StreamRole::StoreWarps, StreamSection::ProductEnd, end, visit);
+                boundary(&mut replay);
+            }
+
+            for slot in 0..stages.max(ACCUMULATORS) {
+                for role in [StreamRole::CopyWarp, StreamRole::ProductWarp] {
+                    run(&mut replay, role, StreamSection::Drain(slot), copied + slot, visits + slot);
+                }
+            }
+
+            replay.check().map_err(|reason| SynchronizationError::Barrier { instruction, reason })?;
+        }
+
+        Ok(())
     }
 
     /// Replays the steps for launches with different numbers of visits and products and checks each of them.
@@ -3133,6 +3350,32 @@ mod tests {
             }
         }
         assert_eq!(StreamSynchronization::new(1, 2).simulate(), Ok(()));
+    }
+
+    #[test]
+    fn test_product_stream_can_share_ring() {
+        assert!(!ProductStream::can_share_ring(11, 6, 1));
+        assert!(ProductStream::can_share_ring(12, 6, 1));
+        let limit = (u32::MAX as usize - 6) / 7;
+        assert!(ProductStream::can_share_ring(limit, 6, 7));
+        assert!(!ProductStream::can_share_ring(limit + 1, 6, 7));
+    }
+
+    #[test]
+    fn test_stream_synchronization_check_crossing() {
+        let entry = InstructionId::new(RegionId::new(0), 0);
+        assert!(synchronization([2, 6], &[], false).check_crossing(entry, 6).is_err());
+        let replay = synchronization([2, 6], &[64], false);
+        assert_eq!(replay.check_crossing(entry, 6), Ok(()));
+
+        // Copy seven needs the first release of the next product. Its issuer is waiting to join the same store
+        // that the copy warp cannot yet reach.
+        assert!(matches!(
+            replay.check_crossing(entry, 7),
+            Err(SynchronizationError::Barrier { reason: "requires every role of a product stream to finish", .. })
+        ));
+        assert!(synchronization([2, 6], &[5], false).check_crossing(entry, 6).is_err());
+        assert!(synchronization([2, 6], &[16, 16], false).check_crossing(entry, 6).is_err());
     }
 
     #[test]

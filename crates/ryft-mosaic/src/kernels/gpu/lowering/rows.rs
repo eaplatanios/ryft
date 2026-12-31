@@ -1083,7 +1083,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Computes the current thread's complete row for one iteration and returns the results in registers.
     ///
-    /// Thread `t` evaluates row `t`, so only the computation threads may call this function. Both paths of a
+    /// Only the computation threads may call this function. Both paths of a
     /// selection share the row arithmetic in `block`. Only the predicate needs a separate fallback block. The caller
     /// packs the completed rows for the next product and replaces the loop state only after all readers have finished.
     ///
@@ -1092,6 +1092,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `block`: Block that receives the instructions.
     ///   - `body`: Loop body from which `rows` was planned.
     ///   - `rows`: Plan for the row arithmetic.
+    ///   - `row`: Logical row for staged elements, indices and mask predicates.
     ///   - `inputs`: Value of each source atom. A source of width one supplies its element. A projection supplies a
     ///     vector that holds the rows of all projections one after another. Any other tile supplies its byte address in
     ///     shared memory.
@@ -1102,10 +1103,11 @@ impl<'c, 't> Lowering<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         rows: &Rows,
+        row: KernelValue<'c, 't>,
         mut inputs: Vec<(AtomId, KernelValue<'c, 't>)>,
         project: impl FnOnce(&mut DetachedBlock<'c, 't>) -> Result<Option<KernelValue<'c, 't>>, Error>,
     ) -> Result<RowValues<'c, 't>, Error> {
-        let start = RowStart { paired_column: None, row: self.thread, column: None };
+        let start = RowStart { paired_column: None, row, column: None };
         let all = self.all_columns(block, body, rows, &inputs, start.row)?;
         let mut values = vec![Vec::new(); rows.widths.len()];
         let direct = rows.predicate.zip(all).map(|(predicate, _)| rows.direct_widths(body, predicate));
@@ -3248,7 +3250,7 @@ mod tests {
         let input = block.argument(2).unwrap().as_ref();
         let body = definition.body().entry_region_ref();
         let values = lowering
-            .compute_rows(&mut block, body, &rows, vec![(rows.products[0], input)], |_| Ok(None))
+            .compute_rows(&mut block, body, &rows, lowering.thread, vec![(rows.products[0], input)], |_| Ok(None))
             .unwrap();
 
         // The last column rounds together with its neighbor, after subtracting the same sum from both.
@@ -3327,7 +3329,9 @@ mod tests {
         let columns = lowering.integer(&mut block, 32, 0).unwrap();
         let offsets = lowering.integer(&mut block, 32, 128).unwrap();
         let inputs = vec![(loads[0], columns), (loads[1], offsets)];
-        let values = lowering.compute_rows(&mut block, body, &rows, inputs, |_| Ok(Some(input))).unwrap();
+        let values = lowering
+            .compute_rows(&mut block, body, &rows, lowering.thread, inputs, |_| Ok(Some(input)))
+            .unwrap();
 
         // The last coefficient uses the last element of each half without rounding either projection.
         let multiply = producer(producer(values.left().unwrap()).operand_value(1).unwrap());

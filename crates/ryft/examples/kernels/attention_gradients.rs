@@ -348,11 +348,20 @@ where
 /// the sums differentiated by the caller. The default zero uses the original maximum and sums.
 ///
 /// `MEMBERS` must be a power of two so a bit mask selects the head within each group.
+///
+/// `STRIPE` consecutive key tiles of a head group occupy adjacent positions in the grid. With `STRIPE = 1`,
+/// the grid visits all groups before advancing to the next key tile. Longer stripes can improve cache reuse
+/// but may concentrate the longer causal suffixes on fewer workers. Choose a divisor of the key tile count.
 #[kernel(
-    grid(tile = keys.shape()[0] / KEYS, group = keys.shape()[1] / CHANNELS, part = PARTS),
+    grid(
+        stripe = keys.shape()[0] / (KEYS * STRIPE),
+        group = keys.shape()[1] / CHANNELS,
+        tile = STRIPE,
+        part = PARTS,
+    ),
     requires = (MEMBERS == 1 || MEMBERS == 2 || MEMBERS == 4 || MEMBERS == 8)
-        && NORMALIZED <= 1 && PARTS > 0 && KEYS % QUERIES == 0
-        && queries.shape()[0] % (PARTS * QUERIES) == 0 && keys.shape()[0] % KEYS == 0
+        && STRIPE > 0 && NORMALIZED <= 1 && PARTS > 0 && KEYS % QUERIES == 0
+        && queries.shape()[0] % (PARTS * QUERIES) == 0 && keys.shape()[0] % (KEYS * STRIPE) == 0
         && keys.shape()[1] % CHANNELS == 0
         && queries.shape()[0] == keys.shape()[0] && queries.shape()[1] == keys.shape()[1] * MEMBERS
         && values.shape()[0] == keys.shape()[0] && values.shape()[1] == keys.shape()[1]
@@ -371,10 +380,13 @@ fn backward<
     const MEMBERS: usize,
     const PARTS: usize,
     const NORMALIZED: usize,
+    const STRIPE: usize,
 >(
     #[input(data_type = BF16, rank = 2)] queries: &Array,
-    #[input(data_type = BF16, rank = 2, block = [KEYS, CHANNELS], index = [tile, group])] keys: &Array,
-    #[input(data_type = BF16, rank = 2, block = [KEYS, CHANNELS], index = [tile, group])] values: &Array,
+    #[input(data_type = BF16, rank = 2, block = [KEYS, CHANNELS], index = [stripe * STRIPE + tile, group])]
+    keys: &Array,
+    #[input(data_type = BF16, rank = 2, block = [KEYS, CHANNELS], index = [stripe * STRIPE + tile, group])]
+    values: &Array,
     #[input(data_type = F32, rank = 2)] maxima: &Array,
     #[input(data_type = BF16, rank = 2)] numerator_cotangents: &Array,
     #[input(data_type = F32, rank = 2)] denominator_cotangents: &Array,
@@ -383,14 +395,14 @@ fn backward<
         data_type = T,
         shape = [PARTS * keys.shape()[0], keys.shape()[1]],
         block = [KEYS, CHANNELS],
-        index = [part * (keys.shape()[0] / KEYS) + tile, group],
+        index = [part * (keys.shape()[0] / KEYS) + stripe * STRIPE + tile, group],
     )]
     key_gradients: &mut Array,
     #[output(
         data_type = T,
         shape = [PARTS * keys.shape()[0], keys.shape()[1]],
         block = [KEYS, CHANNELS],
-        index = [part * (keys.shape()[0] / KEYS) + tile, group],
+        index = [part * (keys.shape()[0] / KEYS) + stripe * STRIPE + tile, group],
     )]
     value_gradients: &mut Array,
 ) {
@@ -404,7 +416,7 @@ fn backward<
 
     let mut key_gradient = zeros::<f32>([KEYS, CHANNELS]);
     let mut value_gradient = zeros::<f32>([KEYS, CHANNELS]);
-    let key_tile = tile as u32;
+    let key_tile = (stripe as u32) * scalar::<u32>(STRIPE) + tile as u32;
     let first_head = (group as u32) * scalar::<u32>(MEMBERS);
 
     // Divide the suffix starting at the diagonal into ranges. The final ranges may be short or empty.
@@ -499,7 +511,7 @@ fn run<const NORMALIZED: usize>() -> Result<(), Box<dyn Error>> {
     let initial = Array::matrix(4, 2, vec![0f32; 8])?;
 
     // Divide each column between two programs, as in the diagram above.
-    let (query, keys, values) = backward::<f32, 1, 2, 2, 1, 2, NORMALIZED, _>(
+    let (query, keys, values) = backward::<f32, 1, 2, 2, 1, 2, NORMALIZED, 1, _>(
         &queries,
         &keys,
         &values,
@@ -597,7 +609,7 @@ mod tests {
         let (seed, correction) = pullback.apply_materialized(v.clone())?;
         let seed = seed.convert_element_type(DataType::BF16)?;
         let zero = Array::matrix(3, 1, vec![0f32; 3])?;
-        let (dq, dk, dv) = backward::<bf16, 1, 3, 1, 1, 1, 1, _>(&q, &q, &v, &shift, &seed, &correction, &zero)?;
+        let (dq, dk, dv) = backward::<bf16, 1, 3, 1, 1, 1, 1, 1, _>(&q, &q, &v, &shift, &seed, &correction, &zero)?;
 
         let third = 171f32 / 512.;
         assert_eq!(output.convert_element_type(DataType::F32)?.elements::<f32>()?, [0., 0., third]);
@@ -640,11 +652,11 @@ mod tests {
         let correction = Array::matrix(1, 1, vec![-1f32])?;
         let zero = Array::matrix(1, 2, vec![0f32; 2])?;
 
-        let (dq, dk, _) = backward::<bf16, 1, 1, 2, 1, 1, 0, _>(&q, &k, &v, &shift, &seed, &correction, &zero)?;
+        let (dq, dk, _) = backward::<bf16, 1, 1, 2, 1, 1, 0, 1, _>(&q, &k, &v, &shift, &seed, &correction, &zero)?;
         assert_eq!(dq.elements::<f32>()?, [0., 0.]);
         assert_eq!(dk.convert_element_type(DataType::F32)?.elements::<f32>()?, [0., 0.]);
 
-        let (dq, dk, dv) = backward::<bf16, 1, 1, 2, 1, 1, 1, _>(&q, &k, &v, &shift, &seed, &correction, &zero)?;
+        let (dq, dk, dv) = backward::<bf16, 1, 1, 2, 1, 1, 1, 1, _>(&q, &k, &v, &shift, &seed, &correction, &zero)?;
         assert_eq!(dq.elements::<f32>()?, [0., small]);
         assert_eq!(dk.convert_element_type(DataType::F32)?.elements::<f32>()?, [small, 0.]);
         assert_eq!(dv.convert_element_type(DataType::F32)?.elements::<f32>()?, [1., 1.]);
@@ -668,7 +680,7 @@ mod tests {
         let scale = Array::matrix(4, 2, vec![0f32; 8])?;
         let initial = Array::matrix(2, 4, vec![0f32; 8])?;
         let (_, keys, values) =
-            backward::<bf16, 1, 2, 1, 2, 1, 0, _>(&queries, &keys, &values, &maxima, &weighted, &scale, &initial)?;
+            backward::<bf16, 1, 2, 1, 2, 1, 0, 1, _>(&queries, &keys, &values, &maxima, &weighted, &scale, &initial)?;
         assert_eq!(keys.convert_element_type(DataType::F32)?.elements::<f32>()?, [12., 72., 12., 84.]);
         assert_eq!(values.convert_element_type(DataType::F32)?.elements::<f32>()?, [6., 24., 3., 12.]);
 
@@ -685,9 +697,9 @@ mod tests {
         let large = (1 << 24) as f32;
         let seed = Array::matrix(3, 1, vec![1f32, large, -large])?.convert_element_type(DataType::BF16)?;
         let (_, _, ascending) =
-            backward::<bf16, 1, 1, 1, 1, 1, 0, _>(&inputs, &inputs, &inputs, &row, &seed, &row, &zero)?;
+            backward::<bf16, 1, 1, 1, 1, 1, 0, 1, _>(&inputs, &inputs, &inputs, &row, &seed, &row, &zero)?;
         let (_, _, descending) =
-            backward::<bf16, 1, 1, 1, 1, 1, 1, _>(&inputs, &inputs, &inputs, &row, &seed, &row, &zero)?;
+            backward::<bf16, 1, 1, 1, 1, 1, 1, 1, _>(&inputs, &inputs, &inputs, &row, &seed, &row, &zero)?;
         assert_eq!(ascending.convert_element_type(DataType::F32)?.elements::<f32>()?, [0., 0., -large]);
         assert_eq!(descending.convert_element_type(DataType::F32)?.elements::<f32>()?, [1., 0., -large]);
         Ok(())
@@ -700,10 +712,10 @@ mod tests {
         let rows = Array::matrix(1, 4, vec![0f32; 4])?;
         let weighted = Array::matrix(4, 1, vec![1f32, 2., 4., 8.])?.convert_element_type(DataType::BF16)?;
         let (_, _, values) =
-            backward::<f32, 1, 1, 1, 1, 2, 0, _>(&inputs, &inputs, &inputs, &rows, &weighted, &rows, &zeros)?;
+            backward::<f32, 1, 1, 1, 1, 2, 0, 1, _>(&inputs, &inputs, &inputs, &rows, &weighted, &rows, &zeros)?;
 
         let (_, _, normalized) =
-            backward::<f32, 1, 1, 1, 1, 2, 1, _>(&inputs, &inputs, &inputs, &rows, &weighted, &rows, &zeros)?;
+            backward::<f32, 1, 1, 1, 1, 2, 1, 1, _>(&inputs, &inputs, &inputs, &rows, &weighted, &rows, &zeros)?;
 
         // Each column splits its visible queries in half, rounding up for the first range. The last
         // key has only one visible query, so its second range contributes nothing.
@@ -711,6 +723,31 @@ mod tests {
         assert_eq!(values.elements::<f32>()?, expected);
         assert_eq!(normalized.elements::<f32>()?, expected);
 
+        Ok(())
+    }
+
+    /// Two stripes, two groups and two query ranges exercise the key offsets in the mask and both stores.
+    #[test]
+    fn test_backward_key_stripes() -> Result<(), Box<dyn Error>> {
+        let inputs = Array::matrix(4, 2, vec![1f32; 8])?.convert_element_type(DataType::BF16)?;
+        let values =
+            Array::matrix(4, 2, vec![1f32, 2., 3., 4., 5., 6., 7., 8.])?.convert_element_type(DataType::BF16)?;
+        let seed =
+            Array::matrix(4, 2, vec![1f32, 2., 2., 4., 4., 8., 8., 16.])?.convert_element_type(DataType::BF16)?;
+        let maxima = Array::matrix(2, 4, vec![1f32; 8])?;
+        let correction = Array::matrix(2, 4, vec![0f32; 8])?;
+        let initial = Array::matrix(4, 2, vec![0f32; 8])?;
+        let (dq, dk, dv) =
+            backward::<f32, 1, 1, 1, 1, 2, 0, 2, _>(&inputs, &inputs, &values, &maxima, &seed, &correction, &initial)?;
+
+        // All visible weights are one. Each value gradient sums its range of seeds, and the corresponding
+        // key gradient scales that sum by its own value. Only the query gradients combine ranges in place.
+        assert_eq!(dq.elements::<f32>()?, [1., 4., 8., 24., 36., 96., 128., 320.]);
+        assert_eq!(
+            dk.elements::<f32>()?,
+            [3., 12., 18., 48., 20., 48., 56., 128., 12., 48., 24., 64., 40., 96., 0., 0.]
+        );
+        assert_eq!(dv.elements::<f32>()?, [3., 6., 6., 12., 4., 8., 8., 16., 12., 24., 8., 16., 8., 16., 0., 0.]);
         Ok(())
     }
 
@@ -723,6 +760,13 @@ mod tests {
         let heads = ArrayType::new_static(DataType::F32, [4, 1024]);
         let gradient = matrix.clone().with_data_type(DataType::F32);
 
+        for definition in [
+            backward::definition::<bf16, 128, 128, 256, 2, 1, 0, 0>,
+            backward::definition::<bf16, 128, 128, 256, 2, 1, 0, 3>,
+        ] {
+            assert!(definition(&matrix, &shared, &shared, &row, &matrix, &row, &gradient).is_err());
+        }
+
         // Require all five derived products to share the two-block loop, including the bulk reduction of dQ.
         let target = Target::new(10, 0)?.with_maximum_shared_memory_bytes(227 * 1024)?;
         let options = Options::default()
@@ -730,19 +774,22 @@ mod tests {
             .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         for definition in [
-            backward::definition::<bf16, 128, 128, 256, 2, 1, 0>(
+            backward::definition::<bf16, 128, 128, 256, 2, 1, 0, 8>(
                 &matrix, &shared, &shared, &row, &matrix, &row, &gradient,
             )?,
-            backward::definition::<f32, 128, 128, 256, 2, 2, 0>(
+            backward::definition::<bf16, 128, 128, 256, 2, 1, 0, 1>(
                 &matrix, &shared, &shared, &row, &matrix, &row, &gradient,
             )?,
-            backward::definition::<bf16, 128, 256, 128, 2, 1, 1>(
+            backward::definition::<f32, 128, 128, 256, 2, 2, 0, 1>(
+                &matrix, &shared, &shared, &row, &matrix, &row, &gradient,
+            )?,
+            backward::definition::<bf16, 128, 256, 128, 2, 1, 1, 1>(
                 &matrix, &shared, &shared, &heads, &matrix, &heads, &gradient,
             )?,
-            backward::definition::<f32, 128, 256, 128, 2, 2, 1>(
+            backward::definition::<f32, 128, 256, 128, 2, 2, 1, 1>(
                 &matrix, &shared, &shared, &heads, &matrix, &heads, &gradient,
             )?,
-            backward::definition::<f32, 128, 256, 128, 2, 2, 0>(
+            backward::definition::<f32, 128, 256, 128, 2, 2, 0, 1>(
                 &matrix, &shared, &shared, &heads, &matrix, &heads, &gradient,
             )?,
         ] {

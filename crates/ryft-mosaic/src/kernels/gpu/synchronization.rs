@@ -3400,6 +3400,12 @@ pub(super) enum ProductRole {
 /// cover all slot and parity combinations. Explicit tensor memory operations retain the ordinary CTA publication rules.
 /// A ring of explicit products replaces only the copies and waits within its loop, so it has no computation warps.
 pub(super) struct ProductSynchronization {
+    /// Position among the row sites and byte range within the input slot written by the row warps.
+    packed_store: Option<(usize, Range<usize>)>,
+
+    /// Position among the matrix sites and byte range within the same slot read by the update.
+    packed_load: Option<(usize, Range<usize>)>,
+
     /// Source loop instruction used to attribute synchronization failures.
     instruction: InstructionId,
 
@@ -3429,6 +3435,8 @@ impl ProductSynchronization {
         Self {
             instruction,
             stages,
+            packed_store: None,
+            packed_load: None,
             copies: Vec::new(),
             products: Vec::new(),
             rows: Vec::new(),
@@ -3532,6 +3540,83 @@ impl ProductSynchronization {
         }
 
         Ok(())
+    }
+
+    /// Returns a swizzled subrange of one retired input. All offsets are relative to a copy slot. The final slot has
+    /// no trailing stride padding. Its payload must end before the barriers.
+    pub(super) fn reclaim(
+        retired: Range<usize>,
+        live: Range<usize>,
+        bytes: usize,
+        stride: usize,
+        payload: usize,
+        stages: usize,
+        barriers: usize,
+    ) -> Option<Range<usize>> {
+        let end = retired.start.checked_add(bytes)?;
+        let last = stages.checked_sub(1)?.checked_mul(stride)?.checked_add(payload)?;
+        if bytes == 0
+            || live.is_empty()
+            || end > retired.end
+            || retired.end > payload
+            || live.end > payload
+            || retired.start < live.end && live.start < retired.end
+            || !retired.start.is_multiple_of(256)
+            || !stride.is_multiple_of(256)
+            || stride < payload
+            || last > barriers
+        {
+            return None;
+        }
+
+        Some(retired.start..end)
+    }
+
+    /// Record a store after the async proxy fence and before publication.
+    pub(super) fn packed_store(&mut self, range: Range<usize>) -> Result<(), SynchronizationError> {
+        if self.packed_store.replace((self.rows.len(), range)).is_some() {
+            return Err(SynchronizationError::Barrier {
+                instruction: self.instruction,
+                reason: "requires one packed write per visit",
+            });
+        }
+        Ok(())
+    }
+
+    /// The matrix site is recorded when computing its release address, before emitting the native issues.
+    pub(super) fn packed_load(&mut self, range: Range<usize>) -> Result<(), SynchronizationError> {
+        if self.packed_load.replace((self.products.len(), range)).is_some() {
+            return Err(SynchronizationError::Barrier {
+                instruction: self.instruction,
+                reason: "requires one packed input per update",
+            });
+        }
+        Ok(())
+    }
+
+    /// Replay the ordinary protocol including short loops and drains. Reusing a projection input additionally requires
+    /// matching physical slots and a write between projection completion and publication. The update consumes those
+    /// bytes after publication and releases the slot only when both native issues finish.
+    pub(super) fn validate_reclaimed_input(&self, expected: Option<Range<usize>>) -> Result<(), SynchronizationError> {
+        self.simulate()?;
+        if let (Some((write, destination)), Some((read, source))) = (&self.packed_store, &self.packed_load)
+            && expected.as_ref() == Some(source)
+            && source == destination
+            && self.rows.get(..*write).is_some_and(|prior| prior.contains(&ProductAction::WaitForProjection))
+            && self.rows.get(*write) == Some(&ProductAction::Publish { warps: 4 })
+            && self
+                .products
+                .get(..*read)
+                .is_some_and(|prior| prior.ends_with(&[ProductAction::WaitForRows, ProductAction::Accumulate]))
+            && self.copies.first() == Some(&ProductAction::WaitForReuse)
+        {
+            return Ok(());
+        }
+
+        Err(SynchronizationError::Barrier {
+            instruction: self.instruction,
+            reason: "requires matching packed input accesses between projection completion and input release",
+        })
     }
 
     /// The three role bodies may be emitted in any order. Preserve the order of each role's actual sites.
@@ -8371,6 +8456,67 @@ mod tests {
         let three = ProductSynchronization::new(instruction(1), 3);
         let arrivals = [4, 1, 1, 1, 1, 1, 4, 4, 1, 1, 1, 1].into_iter();
         assert!(three.validate_participants(192, 128..160, 160, 128, Some((11..12, false)), arrivals).is_err());
+    }
+
+    #[test]
+    fn test_product_synchronization_reclaimed_input() {
+        let reserve = |retired, live, bytes, stride, payload, barriers| {
+            ProductSynchronization::reclaim(retired, live, bytes, stride, payload, 3, barriers)
+        };
+        let packed = 0..2048;
+        assert_eq!(reserve(0..4096, 4096..8192, 2048, 9216, 8200, 26632), Some(packed.clone()));
+        assert_eq!(reserve(4096..8192, 0..4096, 2048, 8192, 8192, 24576), Some(4096..6144));
+        assert_eq!(reserve(0..4096, 3072..8192, 2048, 8192, 8192, 24576), None);
+        assert_eq!(reserve(0..1024, 4096..8192, 2048, 8192, 8192, 24576), None);
+        assert_eq!(reserve(128..4096, 4096..8192, 2048, 8192, 8192, 24576), None);
+        assert_eq!(reserve(0..4096, 4096..8192, 2048, 8192, 8192, 24575), None);
+        assert_eq!(reserve(0..4096, 4096..8192, 2048, 8192, 8200, 24584), None);
+        assert_eq!(reserve(0..4096, 4096..8192, usize::MAX, 8192, 8192, 24576), None);
+
+        let mut sync = ProductSynchronization::new(instruction(1), 3);
+        for action in [
+            ProductAction::WaitForReuse,
+            ProductAction::Copy { expected: 8192, transferred: 8192 },
+            ProductAction::WaitForInitial,
+            ProductAction::WaitForInput,
+            ProductAction::Project,
+            ProductAction::WaitForRows,
+            ProductAction::Accumulate,
+        ] {
+            sync.record(action);
+        }
+        sync.packed_load(packed.clone()).unwrap();
+        for action in [
+            ProductAction::Initialize { warps: 4 },
+            ProductAction::WaitForProjection,
+            ProductAction::WaitForData,
+            ProductAction::WaitForPrevious { distance: 1 },
+        ] {
+            sync.record(action);
+        }
+        sync.packed_store(packed.clone()).unwrap();
+        sync.record(ProductAction::Publish { warps: 4 });
+        sync.record(ProductAction::Drain);
+        let valid = |sync: &ProductSynchronization| sync.validate_reclaimed_input(Some(packed.clone()));
+        assert_eq!(valid(&sync), Ok(()));
+        assert!(sync.validate_reclaimed_input(None).is_err());
+        assert!(sync.validate_reclaimed_input(Some(1024..3072)).is_err());
+        sync.packed_store.as_mut().unwrap().0 = usize::MAX;
+        assert!(valid(&sync).is_err());
+        sync.packed_store.as_mut().unwrap().0 = 1;
+        assert!(valid(&sync).is_err());
+        sync.packed_store.as_mut().unwrap().0 = 4;
+        sync.packed_load.as_mut().unwrap().0 -= 1;
+        assert!(valid(&sync).is_err());
+        sync.packed_load.as_mut().unwrap().0 += 1;
+        sync.packed_load.as_mut().unwrap().1 = 256..2304;
+        assert!(valid(&sync).is_err());
+        sync.packed_load.as_mut().unwrap().1 = packed.clone();
+        assert_eq!(valid(&sync), Ok(()));
+        sync.copies.remove(0);
+        assert!(valid(&sync).is_err());
+        assert!(sync.packed_store(packed.clone()).is_err());
+        assert!(sync.packed_load(packed).is_err());
     }
 
     #[test]
