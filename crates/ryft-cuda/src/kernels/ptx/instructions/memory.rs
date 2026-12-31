@@ -1,0 +1,379 @@
+//! Loads, stores and addresses.
+//!
+//! Accesses move elements of the pointer type, one at a time or as vectors of consecutive elements. A vector of 16
+//! bytes is the widest access in every address space, and global memory also supports 32 bytes. Each access needs an
+//! address that is aligned to its complete width.
+
+use std::array::from_fn;
+use std::iter::repeat_n;
+
+use crate::kernels::ptx::emission::PtxVersion;
+use crate::kernels::ptx::instructions::{Effect, InputKind, InstructionFamily, Operand, Operation, Variation};
+use crate::kernels::ptx::types::{
+    AddressSpace, ClusterShared, Element, ElementType, RegisterClass, Shared, Space, WritableSpace,
+};
+use crate::kernels::ptx::values::{IntoValue, Pointer, Value};
+
+/// Load, store or computation of an address.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MemoryOperation {
+    /// Load of consecutive registers.
+    Load {
+        /// Address space of the memory operand.
+        space: AddressSpace,
+
+        /// Class of each register.
+        class: RegisterClass,
+
+        /// Number of registers.
+        count: u32,
+    },
+
+    /// Store of consecutive registers.
+    Store {
+        /// Address space of the memory operand.
+        space: AddressSpace,
+
+        /// Class of each register.
+        class: RegisterClass,
+
+        /// Number of registers.
+        count: u32,
+    },
+
+    /// Load of a scalar or pointer parameter.
+    LoadParameter(ElementType),
+
+    /// Generic address of a by-value parameter, which descriptor operands need.
+    ParameterAddress,
+
+    /// Address of a symbol in the given space.
+    AddressOf(AddressSpace),
+
+    /// Address in the shared memory of another block of the cluster that corresponds to an address in this block.
+    ClusterAddress,
+}
+
+impl InstructionFamily for MemoryOperation {
+    fn inputs(&self) -> Vec<InputKind> {
+        match self {
+            Self::Load { space, .. } => vec![InputKind::Memory(*space)],
+            Self::Store { space, class, count } => {
+                // PTX stores accept no immediates for elements of half precision, so all narrow elements use registers.
+                let value = if *class == RegisterClass::Bits16 {
+                    InputKind::Register(*class)
+                } else {
+                    InputKind::Value(*class)
+                };
+                let mut inputs = vec![InputKind::Memory(*space)];
+                inputs.extend(repeat_n(value, *count as usize));
+                inputs
+            }
+            Self::LoadParameter(_) | Self::ParameterAddress | Self::AddressOf(_) => vec![InputKind::Symbol],
+            Self::ClusterAddress => {
+                vec![InputKind::Register(RegisterClass::Bits32), InputKind::Value(RegisterClass::Bits32)]
+            }
+        }
+    }
+
+    fn outputs(&self) -> Vec<RegisterClass> {
+        match self {
+            Self::Load { class, count, .. } => vec![*class; *count as usize],
+            Self::Store { .. } => vec![],
+            Self::LoadParameter(r#type) => vec![r#type.register_class()],
+            Self::ParameterAddress => vec![RegisterClass::Bits64],
+            Self::AddressOf(space) => vec![space.address_type().register_class()],
+            Self::ClusterAddress => vec![RegisterClass::Bits32],
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let (Self::Load { space, class, count } | Self::Store { space, class, count }) = self else {
+            return Ok(());
+        };
+
+        let bytes = count
+            * match class {
+                RegisterClass::Bits16 => 2,
+                RegisterClass::Bits32 => 4,
+                RegisterClass::Bits64 => 8,
+                RegisterClass::Predicate | RegisterClass::Bits128 => {
+                    return Err(format!("`{}` registers have no memory representation", class.name()));
+                }
+            };
+
+        let maximum = if *space == AddressSpace::Global { 32 } else { 16 };
+        if !matches!(count, 1 | 2 | 4 | 8) || bytes > maximum || (*count == 8 && bytes < 32) {
+            return Err(format!("`{}` memory has no access to {count} elements of `{}`", space.name(), class.name()));
+        }
+
+        Ok(())
+    }
+
+    fn effects(&self) -> Vec<Effect> {
+        match self {
+            Self::Load { space, .. } => vec![Effect::Read(*space)],
+            Self::Store { space, .. } => vec![Effect::Write(*space)],
+            Self::LoadParameter(_) | Self::ParameterAddress | Self::AddressOf(_) | Self::ClusterAddress => vec![],
+        }
+    }
+
+    fn variation(&self, inputs: &[Variation]) -> Variation {
+        match self {
+            // Equal addresses are different memory in the private memory of each thread.
+            Self::Load { space: AddressSpace::Local, .. } => Variation::Thread,
+
+            // Loads must not race with writes, but different warps can load at different times.
+            Self::Load { .. } => inputs[0].max(Variation::Warp),
+            _ => inputs.iter().copied().max().unwrap_or(Variation::Block),
+        }
+    }
+
+    fn version(&self) -> PtxVersion {
+        match self {
+            Self::Load { class, count, .. } | Self::Store { class, count, .. } => match (class, count) {
+                (_, 8) | (RegisterClass::Bits64, 4) => PtxVersion::new(8, 8),
+                _ => PtxVersion::MINIMUM,
+            },
+            _ => PtxVersion::MINIMUM,
+        }
+    }
+
+    fn is_multiline(&self) -> bool {
+        *self == Self::ParameterAddress
+    }
+
+    fn mnemonic(&self) -> String {
+        let vector = |count: &u32| if *count == 1 { String::new() } else { format!(".v{count}") };
+        match self {
+            Self::Load { space, class, count } => format!("ld.{}{}.{}", space.name(), vector(count), class.name()),
+            Self::Store { space, class, count } => format!("st.{}{}.{}", space.name(), vector(count), class.name()),
+            Self::LoadParameter(r#type) => format!("ld.param.{}", r#type.register_class().name()),
+            Self::ParameterAddress => "cvta.param.u64".to_string(),
+            Self::AddressOf(space) => format!("mov.{}", space.address_type().register_class().name()),
+            Self::ClusterAddress => "mapa.shared::cluster.u32".to_string(),
+        }
+    }
+
+    fn print(&self, inputs: &[String], outputs: &[String]) -> String {
+        let vector = |registers: &[String]| match registers {
+            [register] => register.clone(),
+            registers => format!("{{{}}}", registers.join(", ")),
+        };
+        let mnemonic = self.mnemonic();
+        match self {
+            Self::Load { .. } => format!("{mnemonic} {}, {}", vector(outputs), inputs[0]),
+            Self::Store { .. } => format!("{mnemonic} {}, {}", inputs[0], vector(&inputs[1..])),
+            Self::LoadParameter(_) => format!("{mnemonic} {}, [{}]", outputs[0], inputs[0]),
+            Self::ParameterAddress => {
+                let output = &outputs[0];
+                format!("mov.b64 {output}, {};\n{mnemonic} {output}, {output}", inputs[0])
+            }
+            Self::AddressOf(_) | Self::ClusterAddress => format!("{mnemonic} {}, {}", outputs[0], inputs.join(", ")),
+        }
+    }
+}
+
+impl<'k, S: Space, T: Element> Pointer<'k, S, T> {
+    /// Loads one element.
+    #[track_caller]
+    pub fn load(self) -> Value<'k, T> {
+        let [value] = self.load_vector();
+        value
+    }
+
+    /// Loads `N` consecutive elements with one instruction.
+    #[track_caller]
+    pub fn load_vector<const N: usize>(self) -> [Value<'k, T>; N] {
+        let operation = MemoryOperation::Load { space: S::SPACE, class: T::TYPE.register_class(), count: N as u32 };
+        let memory = self.vector(operation, N as u32);
+        let registers = self.kernel().record(Operation::Memory(operation), vec![memory]);
+        from_fn(|index| Value::from_operand(self.kernel(), Operand::Register(registers[index])))
+    }
+
+    /// Returns the memory operand of a load or store of `count` elements.
+    #[track_caller]
+    fn vector(self, operation: MemoryOperation, count: u32) -> Operand {
+        // No alignment helps a vector that the address space does not support, so this error comes first.
+        let mnemonic = operation.mnemonic();
+        if let Err(message) = operation.validate() {
+            self.kernel().fail(&mnemonic, message);
+        }
+
+        let bytes = count * T::TYPE.size_bytes();
+        self.memory(&mnemonic, bytes, bytes.next_power_of_two())
+    }
+}
+
+impl<'k, S: WritableSpace, T: Element> Pointer<'k, S, T> {
+    /// Stores one element.
+    #[track_caller]
+    pub fn store(self, value: impl IntoValue<'k, T>) {
+        self.store_vector([value.into_value(self.kernel())]);
+    }
+
+    /// Stores `N` consecutive elements with one instruction.
+    #[track_caller]
+    pub fn store_vector<const N: usize>(self, values: [Value<'k, T>; N]) {
+        let operation = MemoryOperation::Store { space: S::SPACE, class: T::TYPE.register_class(), count: N as u32 };
+        let mut inputs = vec![self.vector(operation, N as u32)];
+        inputs.extend(values.map(Value::operand));
+        self.kernel().record(Operation::Memory(operation), inputs);
+    }
+}
+
+impl<'k, T: Element> Pointer<'k, Shared, T> {
+    /// Returns the pointer to the same offset in the shared memory of the block with the given rank in the cluster. The
+    /// verifier checks a rank that follows from constants and the rank of the executing block. The author ensures that
+    /// any other rank is less than the number of blocks.
+    #[track_caller]
+    pub fn in_cluster_block(self, rank: impl IntoValue<'k, u32>) -> Pointer<'k, ClusterShared, T> {
+        let kernel = self.kernel();
+        let inputs = vec![Operand::Register(self.address()), rank.into_value(kernel).operand()];
+        let register = kernel.record_register(Operation::Memory(MemoryOperation::ClusterAddress), inputs);
+        Pointer::from_register(kernel, register, self.alignment())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use indoc::indoc;
+    use pretty_assertions::assert_eq;
+
+    use crate::kernels::ptx::builder::KernelBuilder;
+    use crate::kernels::ptx::tests::{instructions, trace_error};
+    use crate::kernels::ptx::types::{BF16, Global, Pair};
+
+    use super::*;
+
+    #[test]
+    fn test_pointer_load() {
+        let ptx = instructions(|k, data, sink| {
+            sink.keep((data.load(), data.offset(1).load(), data.offset(-3).cast::<BF16>().load()));
+            sink.keep((k.shared::<f32>(4, 16).offset(2).load(), k.local::<u64>(2, 8).load()));
+        });
+        assert_eq!(
+            ptx,
+            indoc! {"
+                .local .align 8 .b8 ryft_local[16];
+                ld.param.b64 %rd2, [test_data];
+                ld.global.b32 %r1, [%rd2];
+                ld.global.b32 %r2, [%rd2+4];
+                ld.global.b16 %rs1, [%rd2+-12];
+                ld.shared.b32 %r3, [ryft_shared+8];
+                ld.local.b64 %rd3, [ryft_local];
+            "},
+        );
+    }
+
+    #[test]
+    fn test_memory_operation_variation() {
+        // Threads that load from the same address agree on the value, except in their private memory.
+        let branch = |body: for<'k> fn(KernelBuilder<'k>, Pointer<'k, Global, u32>) -> Value<'k, u32>| {
+            let ptx = instructions(|k, data, _| {
+                k.repeat((), |iteration, ()| iteration.exit_when(body(k, data).equal(1), ()));
+            });
+            ptx.lines().find(|line| line.contains("bra")).unwrap().to_string()
+        };
+        assert_eq!(branch(|_, data| data.load()), "@!%p1 bra.uni $L1;");
+        assert_eq!(branch(|k, _| k.local::<u32>(1, 4).load()), "@!%p1 bra $L1;");
+    }
+
+    #[test]
+    fn test_pointer_load_vector() {
+        let ptx = instructions(|_, data, sink| {
+            sink.keep((data.load_vector::<4>(), data.cast::<Pair<f32>>().load_vector::<2>()));
+            sink.keep((data.load_vector::<8>(), data.cast::<u64>().load_vector::<4>()));
+        });
+        assert_eq!(
+            ptx,
+            indoc! {"
+                ld.param.b64 %rd2, [test_data];
+                ld.global.v4.b32 {%r1, %r2, %r3, %r4}, [%rd2];
+                ld.global.v2.b64 {%rd3, %rd4}, [%rd2];
+                ld.global.v8.b32 {%r5, %r6, %r7, %r8, %r9, %r10, %r11, %r12}, [%rd2];
+                ld.global.v4.b64 {%rd5, %rd6, %rd7, %rd8}, [%rd2];
+            "},
+        );
+    }
+
+    #[test]
+    fn test_pointer_store() {
+        let ptx = instructions(|k, data, _| {
+            let shared = k.shared::<BF16>(8, 16);
+            data.store(5);
+            shared.offset(1).store(BF16::from_bits(0x3f80));
+            shared.cast::<Pair<f32>>().store_vector([k.value(Pair::new(1.0, 2.0)); 2]);
+        });
+        assert_eq!(
+            ptx,
+            indoc! {"
+                ld.param.b64 %rd1, [test_data];
+                st.global.b32 [%rd1], 5;
+                mov.b16 %rs1, 0x3f80;
+                st.shared.b16 [ryft_shared+2], %rs1;
+                st.shared.v2.b64 [ryft_shared], {0x400000003f800000, 0x400000003f800000};
+            "},
+        );
+    }
+
+    #[test]
+    fn test_pointer_in_cluster_block() {
+        let ptx = instructions(|k, _, sink| {
+            let remote = k.shared::<u32>(8, 16).offset(4).in_cluster_block(1);
+            sink.keep(remote.load());
+            remote.offset(1).store(3);
+        });
+        assert_eq!(
+            ptx,
+            indoc! {"
+                mov.b32 %r1, ryft_shared;
+                add.u32 %r2, %r1, 16;
+                mapa.shared::cluster.u32 %r3, %r2, 1;
+                ld.shared::cluster.b32 %r4, [%r3];
+                st.shared::cluster.b32 [%r3+4], 3;
+            "},
+        );
+    }
+
+    #[test]
+    fn test_memory_operation_validate() {
+        let error = |body: fn(KernelBuilder<'_>)| trace_error(|k, _, _| body(k));
+        assert_eq!(
+            error(|k| {
+                k.shared::<u32>(8, 32).load_vector::<8>();
+            }),
+            ("ld.shared.v8.b32".to_string(), "`shared` memory has no access to 8 elements of `b32`".to_string()),
+        );
+        assert_eq!(
+            error(|k| {
+                k.shared::<u32>(3, 16).load_vector::<3>();
+            })
+            .1,
+            "`shared` memory has no access to 3 elements of `b32`",
+        );
+        assert_eq!(
+            error(|k| {
+                k.shared::<u32>(8, 16).offset(1).load_vector::<2>();
+            })
+            .1,
+            "the access needs an address that is a multiple of 8 bytes, but only 4 is known",
+        );
+
+        // No alignment makes this vector valid.
+        assert_eq!(
+            trace_error(|_, data, _| {
+                data.cast::<u64>().load_vector::<8>();
+            }),
+            ("ld.global.v8.b64".to_string(), "`global` memory has no access to 8 elements of `b64`".to_string()),
+        );
+    }
+
+    #[test]
+    fn test_memory_operation_version() {
+        let load = |class, count| MemoryOperation::Load { space: AddressSpace::Global, class, count };
+        assert_eq!(load(RegisterClass::Bits32, 4).version(), PtxVersion::MINIMUM);
+        assert_eq!(load(RegisterClass::Bits32, 8).version(), PtxVersion::new(8, 8));
+        assert_eq!(load(RegisterClass::Bits64, 4).version(), PtxVersion::new(8, 8));
+    }
+}

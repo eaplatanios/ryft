@@ -1656,7 +1656,7 @@ pub(crate) mod tests {
             "tile": [64, 8],
             "swizzle": "Bytes128",
             "l2_promotion": "Bytes64",
-            "fill": "Nan",
+            "fill": "NaN",
         });
         assert_eq!(serde_json::to_value(&layout).unwrap(), encoded);
         assert_eq!(serde_json::from_value::<CudaTensorMapLayout>(encoded.clone()).unwrap(), layout);
