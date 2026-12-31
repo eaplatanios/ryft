@@ -1022,10 +1022,12 @@ Pointwise functions such as `exp`, `log`, `sqrt`, `sin`, `tanh` and `erf` call t
 from the host interpreter in the last bits. They accept default and highest accuracy. Explicit error tolerances are
 unsupported.
 
-For default-accuracy `F32` exponentials, `Options::with_approximate_exp(true)` multiplies the input by `log₂(e)` in
-`F32` and uses the hardware `ex2.approx.ftz.f32` instruction. It flushes subnormal inputs and results to signed zero.
-Rounding the scaled input can increase the error for large magnitudes. The option leaves highest accuracy, other element
-types and log-sum-exp reductions unchanged.
+Use `options.with_exponential(Exponential::Approximate)` to approximate default-accuracy `F32` exponentials. The
+compiler multiplies the input by `log₂(e)` in `F32` and uses the hardware `ex2.approx.ftz.f32` instruction. The
+instruction flushes subnormal inputs and results to signed zero. Rounding the scaled input can increase the error for
+large magnitudes. The option leaves highest accuracy, other element types and log-sum-exp reductions unchanged. Read
+the selected policy with `options.exponential()` or restore ordinary lowering with
+`options.with_exponential(Exponential::Default)`.
 
 Floating-point minimum and maximum propagate NaNs, but the result can have a different NaN payload. A bitcast after
 either operation can expose this difference. Use `select` to preserve the chosen input's bits when a predicate already

@@ -3196,6 +3196,25 @@ mod tests {
     }
 
     #[test]
+    fn test_schedule_with_dynamic_grid_after_inputs() {
+        let work = projection_work();
+        let body = work.entry().only_loop().unwrap().body();
+        let order = Schedule::single_block(&work, |pipeline| {
+            pipeline.project(&body.product(0)?)?;
+            pipeline.update(&body.product(1)?)
+        })
+        .unwrap();
+        assert!(!order.claims_after_inputs());
+        let schedule = order.with_dynamic_grid_after_inputs().unwrap();
+        assert!(schedule.claims_after_inputs());
+        assert_eq!(schedule.clone().with_dynamic_grid_after_inputs().unwrap(), schedule);
+        assert_invalid(
+            Schedule::ordinary(&work).with_dynamic_grid_after_inputs(),
+            "claiming work after input issue requires a single-block schedule",
+        );
+    }
+
+    #[test]
     fn test_schedule_with_independent_progress() {
         let work = projection_work();
         let body = work.entry().only_loop().unwrap().body();
@@ -3219,7 +3238,19 @@ mod tests {
         assert!(LoopSchedule::from(independent.clone()).independent_progress());
         assert_eq!(independent.clone().with_independent_progress().unwrap(), independent);
         assert_eq!(independent.clone().with_dynamic_grid_after_inputs().unwrap(), independent);
+    }
 
+    #[test]
+    fn test_schedule_with_continuous_inputs() {
+        let work = projection_work();
+        let body = work.entry().only_loop().unwrap().body();
+        let order = Schedule::single_block(&work, |pipeline| {
+            pipeline.project(&body.product(0)?)?;
+            pipeline.update(&body.product(1)?)
+        })
+        .unwrap();
+        let together = order.with_dynamic_grid_after_inputs().unwrap();
+        let independent = together.clone().with_independent_progress().unwrap();
         for schedule in [Schedule::ordinary(&work), together] {
             assert_invalid(schedule.with_continuous_inputs(), "continuous inputs require independent progress");
         }
@@ -3925,17 +3956,6 @@ mod tests {
             copies.split_product_settings(&step).unwrap().row_copies(),
             Some([second.instruction(), first.instruction()])
         );
-        assert_invalid(plan.clone().with_row_releases(), "row releases require independent row copies");
-        let releases = copies.clone().with_row_releases().unwrap();
-        assert!(!copies.split_product_settings(&step).unwrap().row_releases());
-        assert!(releases.split_product_settings(&step).unwrap().row_releases());
-        assert_ne!(copies, releases);
-        assert_eq!(releases.clone().with_row_releases().unwrap(), releases);
-        assert_invalid(
-            // SAFETY: Validation rejects this request before any launch.
-            unsafe { releases.without_protocol_verification() },
-            "row copies require dependency verification",
-        );
         assert_invalid(copies.with_row_copies(loads), "the schedule already specifies row copies");
         assert_invalid_at(
             plan.clone().with_row_copies([&first, &first]),
@@ -3957,6 +3977,26 @@ mod tests {
         assert_invalid(
             Schedule::ordinary(&work).with_row_copies(loads),
             "a row copy request requires a split-product schedule",
+        );
+    }
+
+    #[test]
+    fn test_schedule_with_row_releases() {
+        let work = projection_work();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        let copies = plan.clone().with_row_copies([&body.load(1).unwrap(), &body.load(0).unwrap()]).unwrap();
+        assert_invalid(plan.clone().with_row_releases(), "row releases require independent row copies");
+        let releases = copies.clone().with_row_releases().unwrap();
+        assert!(!copies.split_product_settings(&step).unwrap().row_releases());
+        assert!(releases.split_product_settings(&step).unwrap().row_releases());
+        assert_ne!(copies, releases);
+        assert_eq!(releases.clone().with_row_releases().unwrap(), releases);
+        assert_invalid(
+            // SAFETY: Validation rejects this request before any launch.
+            unsafe { releases.without_protocol_verification() },
+            "row copies require dependency verification",
         );
     }
 

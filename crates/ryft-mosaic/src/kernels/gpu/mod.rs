@@ -40,6 +40,16 @@
 //! under `schedule_fallback`. If no product schedule applies, `product_pipeline` can explain the failed match. The
 //! tuning key uses the effective decisions and the caller's scratch budget.
 //!
+//! The report lists the matrix family and accumulator storage for each product under `accumulator[region,instruction]`.
+//! A single-block product pipeline also reports the issuing threads, row owners and barrier counts under
+//! `product_participants`. Each `shared_buffer[index]` gives the byte range, alignment and allocation scope. Use
+//! `shared_bytes` for the peak per block. Adding the individual sizes would count reused storage more than once and
+//! omit alignment gaps.
+//!
+//! To compare native implementations, pass the [admitted options](Compiler::native_options) for a portable dot to the
+//! tuner. With the `xla` feature, `Target::try_from(&facts)` uses the common compute capability and the smallest shared
+//! memory limit among the devices of the call.
+//!
 //! # Execution Model
 //!
 //! A logical program runs in one CUDA thread block or a pair of blocks. Threads in a block share storage and divide
@@ -65,8 +75,9 @@
 //!
 //! Portable dot products use scalar accumulation by default. Compiler options or GPU extensions select
 //! native tensor core instructions. Exponential and reciprocal square root accept default and highest accuracy.
-//! [`Options::with_approximate_exp`] selects a hardware approximation for default-accuracy `F32` exponentials.
-//! Admission rejects explicit tolerances that the compiler cannot guarantee.
+//! [`Options::with_exponential`] selects the lowering policy for default-accuracy `F32` exponentials.
+//! Admission rejects explicit tolerances that the compiler cannot guarantee. Product pipelines fold row reductions
+//! in column order unless [reassociation](Options::with_reassociated_rows) is enabled.
 //!
 //! A kernel with `#[kernel(extension = GpuOperation)]` exposes its definition for explicit verification and compiler
 //! selection. [`nvfp4_matmul`] and [`tmem_matmul`] stage native products through ordinary array helper calls. Use
@@ -406,7 +417,9 @@ use ryft_mlir::{Context, Error as MlirError, Module};
 use ryft_xla_sys::mlir::dialects::mosaic::gpu::{MOSAIC_GPU_RESOURCE_SCHEMA_VERSION, MOSAIC_GPU_SERDE_VERSION};
 use ryft_xla_sys::{JAX_COMMIT, XLA_COMMIT};
 
+use crate::kernels::gpu::lowering::validation::OrdinaryLaunch;
 use crate::kernels::gpu::lowering::{LoweredKernel, Plan};
+use crate::kernels::gpu::scheduling::WarpLayout;
 use crate::kernels::gpu::scheduling::explicit::ordered;
 use crate::kernels::gpu::synchronization::SynchronizationError;
 
@@ -628,6 +641,21 @@ impl Target {
     #[inline]
     pub fn maximum_shared_memory_bytes(&self) -> usize {
         self.maximum_shared_memory_bytes
+    }
+
+    /// Limits the allocation to what the architecture and the selected devices both allow. An oversized declaration
+    /// still has to pass device admission before execution.
+    fn shared_memory_capacity(&self) -> usize {
+        let hardware = match self.compute_capability {
+            (10, 0) => 227 * 1024,
+            _ => usize::MAX,
+        };
+        self.maximum_shared_memory_bytes.min(hardware)
+    }
+
+    /// Returns the smaller of the effective device capacity and any scratch limit set by the schedule.
+    fn shared_memory_limit(&self, schedule: &KernelSchedule) -> usize {
+        self.shared_memory_capacity().min(schedule.maximum_scratch_bytes().unwrap_or(usize::MAX))
     }
 
     /// Returns the declared streaming multiprocessor count, if any.
@@ -873,6 +901,108 @@ pub enum Mma {
     Tmem,
 }
 
+/// A cubic approximation of `2^t` for `0 <= t < 1` and the column pairs that use it.
+///
+/// The coefficients are in ascending degree order. For a base-two exponent `z`, the approximation evaluates the
+/// polynomial at `t = z - floor(z)` and adjusts the encoded exponent by `floor(z)`. Use finite scaled arguments in
+/// `[-126, 126]` for normal results. The lower clamp maps negative infinity to zero, which allows masked entries.
+/// The packed maximum also replaces NaN with the lower limit. Results below the normal range do not preserve gradual
+/// underflow. No upper saturation is applied. Out-of-range exponents can wrap the sign bit.
+///
+/// Construction checks the endpoints and monotonicity on the fractional interval. It provides no bound on the
+/// approximation error between the endpoints. Validate the chosen polynomial against the input range and accuracy
+/// requirements of the computation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CubicExp2 {
+    /// Bit patterns of the four `F32` coefficients, in ascending degree order.
+    coefficients: [u32; 4],
+
+    /// Bit mask selecting the column pairs that use the polynomial.
+    pairs: u64,
+}
+
+impl CubicExp2 {
+    /// Selects a polynomial for the indicated pairs of a 128-element register row. Bit `i` selects columns `2*i` and
+    /// `2*i + 1`, so bit zero selects the first two columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] if the mask is empty, any coefficient is negative or non-finite, the constant term
+    /// differs from one or the sum differs from two by more than `1/1024`.
+    pub fn new(coefficients: [f32; 4], pairs: u64) -> Result<Self, Error> {
+        if pairs == 0 {
+            return Err(Error::Invalid { message: "select at least one column pair for the cubic exponential".into() });
+        }
+
+        if coefficients.iter().any(|&c| !c.is_finite() || c < 0.0) {
+            return Err(Error::Invalid {
+                message: format!(
+                    "cubic exponential coefficients must be finite and non-negative, got {coefficients:?}"
+                ),
+            });
+        }
+
+        if coefficients[0] != 1.0 {
+            return Err(Error::Invalid {
+                message: format!("cubic exponential requires a constant term of 1, got {}", coefficients[0]),
+            });
+        }
+
+        let sum = coefficients.into_iter().map(f64::from).sum::<f64>();
+        if (sum - 2.0).abs() > 1.0 / 1024.0 {
+            return Err(Error::Invalid {
+                message: format!("cubic exponential coefficients must sum to within 1/1024 of 2, got {sum}"),
+            });
+        }
+
+        Ok(Self { coefficients: coefficients.map(f32::to_bits), pairs })
+    }
+
+    /// Returns the four `F32` bit patterns in ascending degree order.
+    pub fn coefficients(&self) -> [u32; 4] {
+        self.coefficients
+    }
+
+    /// Returns the mask of column pairs selected for polynomial evaluation.
+    pub fn pairs(&self) -> u64 {
+        self.pairs
+    }
+}
+
+/// Lowering policy for [default-accuracy](Accuracy::Default) `F32` exponentials.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Exponential {
+    /// Use the ordinary mathematical exponential.
+    #[default]
+    Default,
+
+    /// Multiply by `log₂(e)`, then use `ex2.approx.ftz.f32`. The hardware flushes subnormal inputs and outputs to
+    /// signed zero. Rounding the scaled input can increase error at large magnitudes.
+    Approximate,
+
+    /// Additionally form paired row arguments of `exp(x - y)` as `fma(x, log₂(e), -round(y * log₂(e)))`. Adjacent
+    /// independent additions and multiplications in these rows also use pairs. Reduction order is unaffected. Other
+    /// default-accuracy `F32` exponentials follow [`Self::Approximate`].
+    ///
+    /// Use only when both scaled operands remain finite and the change in rounding is acceptable. Near cancellation,
+    /// even equal inputs can produce a non-zero exponent. Scaling before subtraction can overflow for finite operands
+    /// whose difference is small.
+    FusedDifferences,
+
+    /// Uses [paired differences](Self::FusedDifferences) with a precomputed base-two shift. When a
+    /// [projection mask](scheduling::Schedule::with_projection_mask) selects `y * ln(2)` against positive infinity,
+    /// form the visible argument as `fma(x, log₂(e), -y)`. This skips both the conversion to natural units and its
+    /// rounded inverse. For example, the original round trip maps 13 to 13.000001. The caller must supply finite shifts
+    /// and scores that stay finite when scaled. All other rows use the ordinary paired differences policy. Check
+    /// `base_two_shift` in the compiler report before relying on the conversion being elided.
+    BaseTwoDifferences,
+
+    /// Uses [`Self::FusedDifferences`] with a [`CubicExp2`] approximation on selected column pairs of eligible
+    /// 128-element rows. Other pairs retain the hardware approximation. The cancellation and range limitations of both
+    /// choices apply. Check `mixed_exp2` in the compiler report.
+    Mixed(CubicExp2),
+}
+
 /// Instruction selection and resource limits for the Mosaic GPU [`Compiler`].
 ///
 /// By default, portable dot products use scalar accumulation and asynchronous copies use ordinary copy groups.
@@ -888,14 +1018,32 @@ pub struct Options {
     /// Explicit native matrix multiplication selection, absent for the scalar baseline.
     mma: Option<Mma>,
 
-    /// Whether default-accuracy `F32` exponentials can use a hardware approximation.
-    approximate_exp: bool,
+    /// Lowering policy for default-accuracy `F32` exponentials.
+    exponential: Exponential,
+
+    /// Whether a product pipeline may reassociate reductions within each row.
+    reassociated_rows: bool,
+
+    /// Whether paired final rows may approximate the sum of a scalar and a natural logarithm.
+    fused_log_add: bool,
+
+    /// Logical output channels per row for a required packed store.
+    packed_store: Option<usize>,
 
     /// Required loop implementation or automatic selection for this kernel.
     loop_schedule: LoopSchedule,
 
+    /// Roles with a physical warp assignment, checked against the selected implementation.
+    warp_layout: Option<WarpLayout>,
+
     /// Exact physical dimensions required by the caller, if any.
     launch: Option<Launch>,
+
+    /// Required CUDA grid in blocks, with X varying fastest.
+    native_grid: Option<[usize; 3]>,
+
+    /// Logical axes in order of increasing stride in the parallel program ordinal.
+    grid_order: Option<Vec<usize>>,
 
     /// Cross-device operations surrounding the single local program, installed only by the peer binding.
     #[cfg(feature = "xla")]
@@ -943,12 +1091,50 @@ impl Options {
         self
     }
 
-    /// Uses `ex2.approx.ftz.f32` on the input multiplied by `log₂(e)` for [default-accuracy](Accuracy::Default) `F32`
-    /// exponentials. Rounding the scaled input can increase error, especially at large magnitudes. The instruction
-    /// flushes subnormal inputs and results to signed zero. This option is disabled by default.
-    /// [Highest accuracy](Accuracy::Highest) and other element types retain their usual lowering.
-    pub fn with_approximate_exp(mut self, approximate_exp: bool) -> Self {
-        self.approximate_exp = approximate_exp;
+    /// Selects the policy for [default-accuracy](Accuracy::Default) `F32` exponentials. Each call replaces the
+    /// previous choice. Use [`Exponential::Default`] to restore ordinary lowering. [Highest accuracy](Accuracy::Highest)
+    /// and other element types keep their usual lowering. Check `fused_differences` in the
+    /// [compiler report](KernelCompiler::report) to see whether the compiler fused eligible row differences.
+    pub fn with_exponential(mut self, exponential: Exponential) -> Self {
+        self.exponential = exponential;
+        self
+    }
+
+    /// Allows single-block product pipelines to compute `F32` row sums and maxima with eight independent accumulators.
+    /// The compiler combines the partial results before applying the reduction identity. Reordering additions can
+    /// change rounding and overflow. By default each reduction starts at its identity and folds the columns in order.
+    ///
+    /// This option preserves the order of loop updates and all other reductions. A paired schedule can separately
+    /// [seed a sum](scheduling::SingleBlockProducts::seed_row_sum) with its scalar addend before the first pair. This
+    /// option does not enable [approximate exponentials](Self::with_exponential). When both options apply, the
+    /// compiler also scales adjacent inputs to the hardware exponential in pairs. Check `reassociated_rows` in the
+    /// [compiler report](KernelCompiler::report) to see whether the selected pipeline uses this option.
+    pub fn with_reassociated_rows(mut self, reassociated_rows: bool) -> Self {
+        self.reassociated_rows = reassociated_rows;
+        self
+    }
+
+    /// Allows paired final rows to evaluate `x + ln(y)` as `LN_2 * fma(x, LOG2_E, lg2.approx.ftz(y))` for
+    /// default-accuracy `F32` operations. This is disabled by default. Check `fused_log_add` in the
+    /// [compiler report](KernelCompiler::report) to see whether the selected pipeline uses it.
+    ///
+    /// Use a positive normal `y` and finite `x` whose scaled value remains finite. The hardware logarithm flushes
+    /// subnormals to zero. Approximation and rounding can cause large relative errors near cancellation. This choice
+    /// leaves row reductions and exponential policies unchanged.
+    pub fn with_fused_log_add(mut self, fused_log_add: bool) -> Self {
+        self.fused_log_add = fused_log_add;
+        self
+    }
+
+    /// Requires one 128-thread block per program to write 128 rows of `channels` elements through shared memory with a
+    /// TMA store. Each program reads a complete contiguous `F32` tile, reshapes, transposes, reshapes again, converts
+    /// to `BF16` and writes a complete output tile.
+    ///
+    /// Enable [TMA](Self::with_tma) and choose a multiple of 64 channels in `64..=512`. Each group of four consecutive
+    /// output elements must come from four consecutive, aligned input elements. The compiler rejects additional
+    /// instructions, partial tiles and incompatible launches.
+    pub fn with_packed_store(mut self, channels: usize) -> Self {
+        self.packed_store = Some(channels);
         self
     }
 
@@ -960,11 +1146,59 @@ impl Options {
         self
     }
 
+    /// Requires the selected implementation to use these warps and, if present, their register budgets. Admission
+    /// derives the launch and rejects conflicting pins or roles that the implementation cannot use.
+    pub fn with_warp_layout(mut self, layout: WarpLayout) -> Self {
+        self.warp_layout = Some(layout);
+        self
+    }
+
+    /// Returns the requested physical warp assignment.
+    pub fn warp_layout(&self) -> Option<&WarpLayout> {
+        self.warp_layout.as_ref()
+    }
+
     /// Requires these exact block and cluster dimensions. The compiler rejects incompatible schedules and
     /// instructions. Leave the launch unspecified to let the compiler select both dimensions.
     pub fn with_launch(mut self, launch: Launch) -> Self {
         self.launch = Some(launch);
         self
+    }
+
+    /// Reshapes the selected CUDA grid into `[x, y, z]` blocks. X varies fastest. This changes the physical coordinates
+    /// of each worker without reordering the logical program axes.
+    ///
+    /// The product must equal the selected number of blocks, including cluster padding and any persistent worker limit.
+    /// Each cluster fits along X. The compiler rejects peer bindings, zero dimensions and extents beyond CUDA's limits
+    /// of `[2^31 - 1, 65535, 65535]`.
+    pub fn with_native_grid(mut self, grid: [usize; 3]) -> Self {
+        self.native_grid = Some(grid);
+        self
+    }
+
+    /// Returns the physical grid requested with [`Self::with_native_grid`].
+    pub fn native_grid(&self) -> Option<[usize; 3]> {
+        self.native_grid
+    }
+
+    /// Maps consecutive program ordinals to logical grid coordinates, fastest axis first.
+    ///
+    /// For example, `[0, 2, 1]` traverses axis zero before axis two and axis one last. This controls which programs are
+    /// adjacent, without promising a particular execution order. Supply each parallel axis exactly once by its position
+    /// in the original grid. Sequential axes keep their original nesting and must be omitted. The same mapping applies
+    /// to each worker and to later grid claims. The physical [launch grid](Self::with_native_grid) and the layout of
+    /// each individual program are independent of this choice.
+    ///
+    /// Admission rejects invalid permutations and peer bindings. Clusters that share tiles between programs require the
+    /// last parallel axis to vary fastest. Omitting this choice preserves the compiler's automatic traversal.
+    pub fn with_grid_order(mut self, axes: impl Into<Vec<usize>>) -> Self {
+        self.grid_order = Some(axes.into());
+        self
+    }
+
+    /// Returns the fastest-first logical axis order requested by [`Self::with_grid_order`].
+    pub fn grid_order(&self) -> Option<&[usize]> {
+        self.grid_order.as_deref()
     }
 
     /// Returns the maximum source work across nested regions, counting instructions and individual literal elements.
@@ -985,10 +1219,24 @@ impl Options {
         self.mma
     }
 
-    /// Returns whether default-accuracy `F32` exponentials use the hardware approximation.
-    #[inline]
-    pub fn approximate_exp(&self) -> bool {
-        self.approximate_exp
+    /// Returns the selected exponential policy.
+    pub fn exponential(&self) -> Exponential {
+        self.exponential
+    }
+
+    /// Returns whether the caller permits [reassociation within rows](Self::with_reassociated_rows).
+    pub fn reassociated_rows(&self) -> bool {
+        self.reassociated_rows
+    }
+
+    /// Returns whether the caller permits [approximate final row statistics](Self::with_fused_log_add).
+    pub fn fused_log_add(&self) -> bool {
+        self.fused_log_add
+    }
+
+    /// Returns the logical channels per row requested by [`Self::with_packed_store`], if any.
+    pub fn packed_store(&self) -> Option<usize> {
+        self.packed_store
     }
 
     /// Returns the requested loop implementation before the compiler matches the kernel.
@@ -1038,9 +1286,15 @@ impl Default for Options {
             maximum_instructions: 16_384,
             tma: false,
             mma: None,
-            approximate_exp: false,
+            exponential: Exponential::Default,
+            reassociated_rows: false,
+            fused_log_add: false,
+            packed_store: None,
             loop_schedule: LoopSchedule::Auto,
+            warp_layout: None,
             launch: None,
+            native_grid: None,
+            grid_order: None,
             #[cfg(feature = "xla")]
             peers: None,
         }
@@ -1177,6 +1431,42 @@ impl CompiledKernel {
 pub struct Compiler;
 
 impl Compiler {
+    /// Returns the native matrix options admitted for the portable products of `kernel`.
+    ///
+    /// Calling this method opts into native accumulation order and rounding. Normal compilation retains scalar dot
+    /// arithmetic unless [a matrix family](Options::with_mma) is requested. An explicit family restricts the search to
+    /// that family. All candidates preserve the other options and schedule.
+    ///
+    /// The returned order is independent of performance. Qualify and time candidates with the XLA kernel tuner. An
+    /// empty result means no native candidate applies. Use [admission](KernelCompiler::admit) or the
+    /// [compiler report](KernelCompiler::report) to inspect an individual rejection.
+    pub fn native_options<Extension: GpuExtension>(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> Vec<Options> {
+        let entry = kernel.definition().body().entry_region_ref();
+        if !entry.instructions_in_closure().any(|(_, instruction)| {
+            matches!(
+                instruction.operation(),
+                KernelOperation::Portable(ArrayIrOperation::Array(
+                    ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_)
+                ))
+            )
+        }) {
+            return Vec::new();
+        }
+
+        [Mma::Tmem, Mma::Warp, Mma::Wgmma]
+            .into_iter()
+            .filter(|&family| options.mma().is_none_or(|pinned| pinned == family))
+            .map(|family| options.clone().with_mma(family))
+            .filter(|candidate| self.admit(kernel, target, candidate, schedule).is_ok())
+            .collect()
+    }
+
     /// Checks the selected schedule for this launch and evaluates the kernel on host arrays. A verified schedule
     /// preserves the portable computation, so replay can use program order even when the device overlaps work.
     /// Calling [`KernelDefinition::interpret`](ryft_kernels::KernelDefinition::interpret) directly evaluates just
@@ -1213,7 +1503,10 @@ impl Compiler {
         let unverified_ordinary = choices
             .ordinary_choices()
             .is_some_and(|choices| choices.native_code() || choices.register_limits().is_some());
-        if unverified_ordinary || choices.split_product_choices().is_some_and(|choices| !choices.verify()) {
+        if unverified_ordinary
+            || options.warp_layout().and_then(WarpLayout::register_limits).is_some()
+            || choices.split_product_choices().is_some_and(|choices| !choices.verify())
+        {
             return Err(Error::Invalid { message: "cannot interpret an unverified GPU schedule".into() }.into());
         }
 
@@ -1269,10 +1562,7 @@ impl Compiler {
                     _ => None,
                 });
                 launch
-                    .map_or_else(
-                        || lowering::validation::OrdinaryLaunch::new(kernel, options).map(|inferred| inferred.launch()),
-                        Ok,
-                    )
+                    .map_or_else(|| OrdinaryLaunch::new(kernel, options).map(|inferred| inferred.launch()), Ok)
                     .and_then(|launch| target.validate_wgmma(launch, schedule, None))
                     .err()
             }
@@ -1341,7 +1631,7 @@ impl Compiler {
         }
 
         let mut uses_mma = false;
-        let mut uses_tma = plan.as_ref().is_ok_and(Plan::streams_products);
+        let mut uses_tma = plan.as_ref().is_ok_and(|plan| plan.streams_products() || options.packed_store().is_some());
         let mut uses_approximate_exp = false;
         let mut overrides = Vec::new();
         let mut native_calls = 0;
@@ -1424,7 +1714,7 @@ impl Compiler {
                     }))
                 }
                 KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Exp(exp)))
-                    if options.approximate_exp() && exp.accuracy() == Accuracy::Default =>
+                    if options.exponential() != Exponential::Default && exp.accuracy() == Accuracy::Default =>
                 {
                     let output = body.instruction(id).ok()?.outputs()[0];
                     let r#type = body.region(id.region()).ok()?.atoms()[output.index()].r#type();
@@ -1568,9 +1858,36 @@ impl Compiler {
             }
         }
 
+        if let Some(channels) = options.packed_store() {
+            let requested = format!("128 rows, {channels} channels");
+            let setting = match &plan {
+                Ok(_) => KernelSetting::Applied(requested),
+                Err(error) => KernelSetting::Rejected { requested, reason: error.to_string() },
+            };
+            report = report.with_setting("packed_store", setting);
+        }
+
+        if let Some(order) = options.grid_order() {
+            let requested = format!("{order:?}");
+            let setting = match &plan {
+                Ok(_) => KernelSetting::Applied(requested),
+                Err(error) => KernelSetting::Rejected { requested, reason: error.to_string() },
+            };
+            report = report.with_setting("grid_order", setting);
+        }
+
+        if let Some(grid) = options.native_grid() {
+            let requested = format!("{grid:?}");
+            let setting = match &plan {
+                Ok(_) => KernelSetting::Applied(requested),
+                Err(error) => KernelSetting::Rejected { requested, reason: error.to_string() },
+            };
+            report = report.with_setting("native_grid", setting);
+        }
+
         report = match &plan {
             Ok(plan) => plan
-                .report_schedule(kernel, report)
+                .report_schedule(kernel, plan.report_storage(submitted, options, report))
                 .with_setting(
                     "threads_per_block",
                     KernelSetting::Applied(plan.launch().threads_per_block().to_string()),
@@ -1589,7 +1906,15 @@ impl Compiler {
             }
         };
 
-        if let Some(error @ Error::ProducerWarps { requested }) = failure {
+        // The copy limit is checked before the number of producers. Diagnose the latter independently at the largest
+        // legal depth, keeping the prefetch enabled. Admission always uses the original request.
+        let producer_failure = if matches!(failure, Some(Error::CopyDepth)) && schedule.producer_warps().is_some() {
+            let bounded = schedule.with_buffering_depth(NonZeroUsize::new(MAXIMUM_COPY_GROUPS).unwrap());
+            Plan::new(kernel, target, options, &bounded).err()
+        } else {
+            None
+        };
+        if let Some(error @ Error::ProducerWarps { requested }) = producer_failure.as_ref().or(failure) {
             report = report.with_setting(
                 "producer_warps",
                 KernelSetting::Rejected { requested: requested.to_string(), reason: error.to_string() },
@@ -1658,10 +1983,63 @@ impl Compiler {
             report = report.with_setting("tma", choice);
         }
 
-        if options.approximate_exp() {
+        if options.exponential() != Exponential::Default {
             let name = "ex2.approx.ftz.f32".into();
             let choice = if uses_approximate_exp { KernelSetting::Applied(name) } else { KernelSetting::Ignored(name) };
             report = report.with_setting("approximate_exp", choice);
+        }
+
+        if options.exponential() == Exponential::BaseTwoDifferences {
+            let name = "paired F32 fma(x, log2(e), -y) for an existing base-two shift".into();
+            let choice = if plan.as_ref().is_ok_and(Plan::has_base_two_shift) {
+                KernelSetting::Applied(name)
+            } else {
+                KernelSetting::Ignored(name)
+            };
+            report = report.with_setting("base_two_shift", choice);
+        }
+
+        if matches!(
+            options.exponential(),
+            Exponential::FusedDifferences | Exponential::BaseTwoDifferences | Exponential::Mixed(_)
+        ) {
+            let name = "paired F32 multiply-add for base-two exponential arguments".into();
+            let choice = if plan.as_ref().is_ok_and(Plan::can_fuse_differences) {
+                KernelSetting::Applied(name)
+            } else {
+                KernelSetting::Ignored(name)
+            };
+            report = report.with_setting("fused_differences", choice);
+        }
+
+        if let Exponential::Mixed(cubic) = options.exponential() {
+            let name = format!("coefficient bits {:08x?}, pair mask {:#018x}", cubic.coefficients(), cubic.pairs());
+            let choice = if plan.as_ref().is_ok_and(Plan::can_mix_exp2) {
+                KernelSetting::Applied(name)
+            } else {
+                KernelSetting::Ignored(name)
+            };
+            report = report.with_setting("mixed_exp2", choice);
+        }
+
+        if options.reassociated_rows() {
+            let name = "eight partial accumulators per F32 row".into();
+            let choice = if plan.as_ref().is_ok_and(Plan::can_reassociate_rows) {
+                KernelSetting::Applied(name)
+            } else {
+                KernelSetting::Ignored(name)
+            };
+            report = report.with_setting("reassociated_rows", choice);
+        }
+
+        if options.fused_log_add() {
+            let name = "F32 LN_2 * fma(x, LOG2_E, lg2.approx.ftz(y))".into();
+            let choice = if plan.as_ref().is_ok_and(Plan::can_fuse_log_add) {
+                KernelSetting::Applied(name)
+            } else {
+                KernelSetting::Ignored(name)
+            };
+            report = report.with_setting("fused_log_add", choice);
         }
 
         report
@@ -1718,7 +2096,21 @@ impl KernelCompilerConfiguration for Compiler {
         }
 
         if matches!(report.settings().get("approximate_exp"), Some(KernelSetting::Ignored(_))) {
-            options.approximate_exp = false;
+            options.exponential = Exponential::Default;
+        } else if matches!(report.settings().get("fused_differences"), Some(KernelSetting::Ignored(_))) {
+            options.exponential = Exponential::Approximate;
+        } else if matches!(report.settings().get("mixed_exp2"), Some(KernelSetting::Ignored(_)))
+            || matches!(report.settings().get("base_two_shift"), Some(KernelSetting::Ignored(_)))
+        {
+            options.exponential = Exponential::FusedDifferences;
+        }
+
+        if matches!(report.settings().get("reassociated_rows"), Some(KernelSetting::Ignored(_))) {
+            options.reassociated_rows = false;
+        }
+
+        if matches!(report.settings().get("fused_log_add"), Some(KernelSetting::Ignored(_))) {
+            options.fused_log_add = false;
         }
 
         // Tensor memory products can split their output channels to fit the scratch budget.
@@ -1744,6 +2136,10 @@ impl KernelCompilerConfiguration for Compiler {
                 || name.starts_with("layout[")
                 || name.starts_with("element_type[")
                 || name.starts_with("precision[")
+                || name.starts_with("accumulator[")
+                || name.starts_with("shared_buffer[")
+                || name == "shared_bytes"
+                || name == "product_participants"
                 || matches!(
                     name.as_str(),
                     "pipeline_stages"
@@ -1754,6 +2150,9 @@ impl KernelCompilerConfiguration for Compiler {
                         | "mma"
                         | "tma"
                         | "approximate_exp"
+                        | "reassociated_rows"
+                        | "fused_log_add"
+                        | "packed_store"
                 )
             {
                 continue;
@@ -1950,7 +2349,8 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("lowering/peers/transfers.rs"),
     include_str!("lowering/pipeline.rs"),
     include_str!("lowering/placement.rs"),
-    include_str!("lowering/products.rs"),
+    include_str!("lowering/products/mod.rs"),
+    include_str!("lowering/products/paired.rs"),
     include_str!("lowering/quantization.rs"),
     include_str!("lowering/report.rs"),
     include_str!("lowering/rows.rs"),
@@ -2161,6 +2561,7 @@ fn issues_copy_group<Extension: KernelExtension>(kernel: &VerifiedKernel<'_, Ext
 pub(crate) mod tests {
     use std::collections::HashMap;
     use std::fmt::Debug;
+    use std::slice::from_ref;
 
     #[cfg(feature = "xla")]
     use std::path::PathBuf;
@@ -2191,7 +2592,7 @@ pub(crate) mod tests {
     use ryft_xla::{Array as XlaArray, CompilationOptions, KernelCompilerBinding, Session, Value as XlaValue};
 
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
-    use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
+    use crate::kernels::gpu::scheduling::{LoopWork, Schedule, WarpRole};
 
     use super::*;
 
@@ -2677,7 +3078,7 @@ pub(crate) mod tests {
                     DimensionVariable::new("extent", DimensionBounds::new(0, Some(8)).unwrap()).into(),
                 )),
                 vec![],
-                std::slice::from_ref(&value),
+                from_ref(&value),
             )?;
             references[0].write(&value)
         })
@@ -3038,6 +3439,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_cubic_exp2_new() {
+        let coefficients = [1.0, 0.6875, 0.25, 0.0625];
+        assert!(CubicExp2::new(coefficients, 1).is_ok());
+        assert!(CubicExp2::new(coefficients, 0).is_err());
+        for invalid in [
+            [0.5, 1.0, 0.25, 0.25],
+            [1.0, -0.25, 1.0, 0.25],
+            [1.0, f32::INFINITY, 0.0, 0.0],
+            [1.0, 1.0, f32::NAN, 0.0],
+            [1.0, 0.25, 0.25, 0.25],
+            [1.0, 0.75, 0.25, 0.25],
+        ] {
+            assert!(matches!(CubicExp2::new(invalid, 1), Err(Error::Invalid { .. })));
+        }
+        for direction in [-1.0, 1.0] {
+            let at_limit = [1.0, 0.5, 0.25, 0.25 + direction / 1024.0];
+            assert!(CubicExp2::new(at_limit, 1).is_ok());
+            let outside = [1.0, 0.5, 0.25, 0.25 + direction / 512.0];
+            assert!(CubicExp2::new(outside, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn test_cubic_exp2_coefficients() {
+        let coefficients = [1.0, 0.6875, 0.25, 0.0625];
+        let cubic = CubicExp2::new(coefficients, 1).unwrap();
+        assert_eq!(cubic.coefficients(), coefficients.map(f32::to_bits));
+    }
+
+    #[test]
+    fn test_cubic_exp2_pairs() {
+        for pairs in [1, 1 << 63, u64::MAX] {
+            let cubic = CubicExp2::new([1.0, 0.6875, 0.25, 0.0625], pairs).unwrap();
+            assert_eq!(cubic.pairs(), pairs);
+        }
+    }
+
+    #[test]
     fn test_options_default() {
         assert_eq!(Options::default().maximum_instructions(), 16_384);
     }
@@ -3063,10 +3502,65 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_options_with_exponential() {
+        let mut options = Options::default().with_reassociated_rows(true);
+        let cubic = CubicExp2::new([1.0, 0.6875, 0.25, 0.0625], 1).unwrap();
+        for policy in [
+            Exponential::Approximate,
+            Exponential::FusedDifferences,
+            Exponential::BaseTwoDifferences,
+            Exponential::Mixed(cubic),
+            Exponential::Default,
+        ] {
+            options = options.with_exponential(policy);
+            assert_eq!(options.exponential(), policy);
+            assert!(options.reassociated_rows());
+        }
+        assert_eq!(options, Options::default().with_reassociated_rows(true));
+    }
+
+    #[test]
+    fn test_options_with_reassociated_rows() {
+        let options = Options::default().with_reassociated_rows(true);
+        assert!(options.reassociated_rows());
+        assert_eq!(options.exponential(), Exponential::Default);
+        assert_eq!(options.with_reassociated_rows(false), Options::default());
+    }
+
+    #[test]
+    fn test_options_with_fused_log_add() {
+        let options = Options::default().with_fused_log_add(true);
+        assert!(options.fused_log_add());
+        assert!(!options.reassociated_rows());
+        assert_eq!(options.exponential(), Exponential::Default);
+        assert_eq!(options.with_fused_log_add(false), Options::default());
+    }
+
+    #[test]
+    fn test_options_with_packed_store() {
+        let options = Options::default().with_packed_store(64);
+        assert_eq!(options.packed_store(), Some(64));
+        assert_eq!(options.with_packed_store(512).packed_store(), Some(512));
+    }
+
+    #[test]
     fn test_options_with_loop_schedule() {
         let options = Options::default().with_loop_schedule(LoopSchedule::Products(ProductSchedule::WholeProducts));
         assert_eq!(options.loop_schedule(), &LoopSchedule::Products(ProductSchedule::WholeProducts));
         assert_eq!(options.with_loop_schedule(LoopSchedule::Ordinary).loop_schedule(), &LoopSchedule::Ordinary);
+    }
+
+    #[test]
+    fn test_options_with_warp_layout() {
+        let layout = WarpLayout::new(|roles| roles.assign(WarpRole::Work(0), 0..4)).unwrap();
+        let options = Options::default().with_warp_layout(layout.clone());
+        assert_eq!(options.warp_layout(), Some(&layout));
+        assert_eq!(options.launch(), None);
+    }
+
+    #[test]
+    fn test_options_warp_layout() {
+        assert_eq!(Options::default().warp_layout(), None);
     }
 
     #[test]
@@ -3075,6 +3569,30 @@ pub(crate) mod tests {
         let options = Options::default();
         assert_eq!(options.launch(), None);
         assert_eq!(options.with_launch(launch).launch(), Some(launch));
+    }
+
+    #[test]
+    fn test_options_with_native_grid() {
+        let options = Options::default().with_grid_order([1, 0]).with_native_grid([8, 2, 1]);
+        assert_eq!(options.native_grid(), Some([8, 2, 1]));
+        assert_eq!(options.with_native_grid([4, 4, 1]).grid_order(), Some([1, 0].as_slice()));
+    }
+
+    #[test]
+    fn test_options_native_grid() {
+        assert_eq!(Options::default().native_grid(), None);
+    }
+
+    #[test]
+    fn test_options_with_grid_order() {
+        let options = Options::default().with_native_grid([8, 2, 1]).with_grid_order([1, 0]);
+        assert_eq!(options.grid_order(), Some([1, 0].as_slice()));
+        assert_eq!(options.with_grid_order([0, 1]).native_grid(), Some([8, 2, 1]));
+    }
+
+    #[test]
+    fn test_options_grid_order() {
+        assert_eq!(Options::default().grid_order(), None);
     }
 
     #[test]
@@ -3088,8 +3606,30 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_options_approximate_exp() {
-        assert!(!Options::default().approximate_exp());
+    fn test_options_exponential() {
+        assert_eq!(Options::default().exponential(), Exponential::Default);
+    }
+
+    #[test]
+    fn test_options_reassociated_rows() {
+        assert!(!Options::default().reassociated_rows());
+        assert!(!Options::default().with_exponential(Exponential::Approximate).reassociated_rows());
+    }
+
+    #[test]
+    fn test_options_fused_log_add() {
+        assert!(!Options::default().fused_log_add());
+        assert!(
+            !Options::default()
+                .with_reassociated_rows(true)
+                .with_exponential(Exponential::Approximate)
+                .fused_log_add()
+        );
+    }
+
+    #[test]
+    fn test_options_packed_store() {
+        assert_eq!(Options::default().packed_store(), None);
     }
 
     #[test]
@@ -3142,7 +3682,19 @@ pub(crate) mod tests {
         assert_ne!(key, Compiler.configuration_key(&target, &options.clone().with_mma(Mma::Wgmma), &schedule).unwrap());
         assert_ne!(
             key,
-            Compiler.configuration_key(&target, &options.clone().with_approximate_exp(true), &schedule).unwrap(),
+            Compiler
+                .configuration_key(&target, &options.clone().with_exponential(Exponential::Approximate), &schedule)
+                .unwrap(),
+        );
+        assert_ne!(
+            key,
+            Compiler
+                .configuration_key(&target, &options.clone().with_reassociated_rows(true), &schedule)
+                .unwrap(),
+        );
+        assert_ne!(
+            key,
+            Compiler.configuration_key(&target, &options.clone().with_packed_store(128), &schedule).unwrap()
         );
         assert_ne!(
             key,
@@ -3188,9 +3740,10 @@ pub(crate) mod tests {
                  jax {JAX_COMMIT}; serde {MOSAIC_GPU_SERDE_VERSION}; resource {MOSAIC_GPU_RESOURCE_SCHEMA_VERSION}; \
                  Target {{ compute_capability: (9, 0), ptx_version: None, maximum_shared_memory_bytes: 49152, \
                  multiprocessor_count: None }}; \
-                 Options {{ maximum_instructions: 16384, tma: false, mma: None, approximate_exp: false, \
-                 loop_schedule: Auto, launch: None{peers} }}; pipeline_stages=None; buffering_depth=None; \
-                 producer_warps=None; persistent_workers=None; maximum_scratch_bytes=None",
+                 Options {{ maximum_instructions: 16384, tma: false, mma: None, exponential: Default, \
+                 reassociated_rows: false, fused_log_add: false, packed_store: None, loop_schedule: Auto, \
+                 warp_layout: None, launch: None, native_grid: None, grid_order: None{peers} }}; pipeline_stages=None; \
+                 buffering_depth=None; producer_warps=None; persistent_workers=None; maximum_scratch_bytes=None",
             ),
         );
     }
@@ -3224,11 +3777,62 @@ pub(crate) mod tests {
         assert_eq!(report.settings()["blocks_per_program"], KernelSetting::Applied("1".into()));
 
         // The scalar copy uses none of the requested optimizations.
-        let options = options.with_tma(true).with_approximate_exp(true);
+        let options = options.with_tma(true).with_exponential(Exponential::Approximate).with_reassociated_rows(true);
         let hints = Compiler.report(&kernel, &target, &options, &schedule.without_maximum_scratch_bytes());
+        assert!(matches!(hints.settings()["reassociated_rows"], KernelSetting::Ignored(_)));
         let hints_key = Compiler.code_generation_key(&target, &options, &hints).unwrap();
         assert_eq!(hints_key, key);
         assert_eq!(hints.tuning_key(hints_key).unwrap(), default.tuning_key(key).unwrap());
+    }
+
+    #[test]
+    fn test_compiler_code_generation_key_fused_log_add() {
+        let definition = copy_definition(ArrayType::scalar(DataType::F32));
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::new();
+        let options = Options::default();
+        let request = options.clone().with_fused_log_add(true);
+        assert_ne!(
+            Compiler.configuration_key(&target, &request, &schedule).unwrap(),
+            Compiler.configuration_key(&target, &options, &schedule).unwrap(),
+        );
+        let default = Compiler.report(&kernel, &target, &options, &schedule);
+        let report = Compiler.report(&kernel, &target, &request, &schedule);
+        assert!(!default.settings().contains_key("fused_log_add"));
+        assert!(matches!(report.settings()["fused_log_add"], KernelSetting::Ignored(_)));
+        assert_eq!(
+            Compiler.code_generation_key(&target, &request, &report).unwrap(),
+            Compiler.code_generation_key(&target, &options, &default).unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_compiler_code_generation_key_mixed_exp2() {
+        let definition = copy_definition(ArrayType::scalar(DataType::I32));
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::new();
+        let options = Options::default();
+        let mixed = |coefficients, pairs| {
+            let cubic = CubicExp2::new(coefficients, pairs).unwrap();
+            options.clone().with_exponential(Exponential::Mixed(cubic))
+        };
+        let coefficients = [1.0, 0.6875, 0.25, 0.0625];
+        let request = mixed(coefficients, 1);
+        let key = |options: &Options| Compiler.configuration_key(&target, options, &schedule).unwrap();
+        assert_ne!(key(&request), key(&mixed(coefficients, 2)));
+        assert_ne!(key(&request), key(&mixed([1.0, 0.625, 0.25, 0.125], 1)));
+
+        let report = Compiler.report(&kernel, &target, &request, &schedule);
+        for name in ["approximate_exp", "fused_differences", "mixed_exp2"] {
+            assert!(matches!(report.settings()[name], KernelSetting::Ignored(_)));
+        }
+        let default = Compiler.report(&kernel, &target, &options, &schedule);
+        assert_eq!(
+            Compiler.code_generation_key(&target, &request, &report).unwrap(),
+            Compiler.code_generation_key(&target, &options, &default).unwrap(),
+        );
     }
 
     #[test]
@@ -3478,8 +4082,13 @@ pub(crate) mod tests {
             let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
             let mut settings = report.settings().clone();
             settings.remove("maximum_scratch_bytes");
-            (settings, String::from_utf8(key).unwrap())
+            let peak = settings.remove("shared_bytes").unwrap();
+            settings.retain(|name, _| !name.starts_with("shared_buffer["));
+            (settings, String::from_utf8(key).unwrap(), peak)
         });
+
+        assert_eq!(streamed.2, KernelSetting::Applied("40984".into()));
+        assert_eq!(direct.2, KernelSetting::Applied("24600".into()));
 
         // The keys omit the budget, so only the setting of the store distinguishes them.
         let entry = definition.body().entry_region_ref();
@@ -3525,8 +4134,13 @@ pub(crate) mod tests {
             let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
             let mut settings = report.settings().clone();
             settings.remove("maximum_scratch_bytes");
-            (settings, String::from_utf8(key).unwrap())
+            let peak = settings.remove("shared_bytes").unwrap();
+            settings.retain(|name, _| !name.starts_with("shared_buffer["));
+            (settings, String::from_utf8(key).unwrap(), peak)
         });
+
+        assert_eq!(bulk.2, KernelSetting::Applied("8320".into()));
+        assert_eq!(atomic.2, KernelSetting::Applied("8240".into()));
 
         // The keys omit the budget, so only the setting of the reduction distinguishes them.
         let entry = definition.body().entry_region_ref();
@@ -3706,6 +4320,42 @@ pub(crate) mod tests {
             })
                 if requested == reason && location.instruction().index() == 2,
         ));
+    }
+
+    #[test]
+    fn test_compiler_native_options() {
+        /// Computes a product for comparing explicit and automatically selected launch options.
+        #[kernel(crate = "ryft_kernels")]
+        fn product(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+        ) {
+            output.store(left.load().dot::<f32>(right.load()));
+        }
+
+        let left = ArrayType::new_static(DataType::BF16, [128, 16]);
+        let right = ArrayType::new_static(DataType::BF16, [16, 32]);
+        let definition = product::definition(&left, &right).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::new();
+        let options = Options::default();
+        let families = Compiler.native_options(&kernel, &target, &options, &schedule);
+        assert_eq!(families.iter().filter_map(Options::mma).collect::<Vec<_>>(), [Mma::Tmem, Mma::Warp]);
+        assert_eq!(options.mma(), None);
+
+        let pinned = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
+        let stage = schedule.with_pipeline_stages(NonZeroUsize::MIN);
+        assert_eq!(Compiler.native_options(&kernel, &target, &pinned, &stage), from_ref(&pinned));
+        let limited = stage.with_maximum_scratch_bytes(0);
+        assert!(Compiler.native_options(&kernel, &target, &pinned, &limited).is_empty());
+        let incompatible = options.with_mma(Mma::Wgmma);
+        assert!(Compiler.native_options(&kernel, &target, &incompatible, &schedule).is_empty());
+
+        let explicit = tmem_definition();
+        let kernel = explicit.verify().unwrap();
+        assert!(Compiler.native_options(&kernel, &target, &pinned, &schedule).is_empty());
     }
 
     #[test]
@@ -4251,6 +4901,18 @@ pub(crate) mod tests {
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
 
+        assert_eq!(
+            report
+                .settings()
+                .iter()
+                .filter(|(name, value)| {
+                    name.starts_with("accumulator[")
+                        && matches!(value, KernelSetting::Applied(storage) if storage == "tcgen05 in tensor memory")
+                })
+                .count(),
+            3,
+        );
+
         // The products can also run in joint pairs, but these have no copies that the requested depth could apply to.
         report.require_applied("buffering_depth").unwrap();
         let joint = Compiler.report(&kernel, &target, &options, &KernelSchedule::new());
@@ -4276,6 +4938,15 @@ pub(crate) mod tests {
         assert!(matches!(
             Compiler.admit(&kernel, &target, &options, &invalid),
             Err(KernelCompilationError::Compiler(Error::ProducerWarps { requested: 4 })),
+        ));
+
+        let both = invalid.with_buffering_depth(NonZeroUsize::new(9).unwrap());
+        let rejected = Compiler.report(&kernel, &target, &options, &both);
+        assert_eq!(rejected.settings()["producer_warps"], report.settings()["producer_warps"]);
+        assert!(matches!(rejected.settings()["buffering_depth"], KernelSetting::Rejected { .. }));
+        assert!(matches!(
+            Compiler.admit(&kernel, &target, &options, &both),
+            Err(KernelCompilationError::Compiler(Error::CopyDepth)),
         ));
 
         // A specialized block has one copy warp regardless of the requested count.
@@ -4367,6 +5038,27 @@ pub(crate) mod tests {
         assert!(matches!(
             Compiler.admit(&kernel, &target, &options, &schedule),
             Err(KernelCompilationError::Compiler(Error::SharedMemory { required: 49_156, maximum: 49_152 })),
+        ));
+    }
+
+    #[test]
+    fn test_compiler_admit_shared_memory_hardware_limit() {
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(256 * 1024).unwrap();
+        let schedule = KernelSchedule::new();
+        let options = Options::default();
+        let limit = 227 * 1024;
+        let exact = copy_definition(ArrayType::new_static(DataType::U32, [limit / 4]));
+        let kernel = exact.verify().unwrap();
+        Compiler.admit(&kernel, &target, &options, &schedule).unwrap();
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        assert_eq!(report.settings()["shared_bytes"], KernelSetting::Applied(limit.to_string()));
+
+        let above = copy_definition(ArrayType::new_static(DataType::U32, [limit / 4 + 1]));
+        let kernel = above.verify().unwrap();
+        assert!(matches!(
+            Compiler.admit(&kernel, &target, &options, &schedule),
+            Err(KernelCompilationError::Compiler(Error::SharedMemory { required, maximum }))
+                if required == limit + 4 && maximum == limit
         ));
     }
 

@@ -128,6 +128,8 @@ use ryft_kernels::{
 };
 use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
+use ryft_mlir::dialects::nvvm::CtaGroupKind;
+use ryft_mlir::dialects::vector::BroadcastArguments;
 use ryft_mlir::dialects::{arith, llvm, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Type, Value};
 
@@ -1788,7 +1790,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let row = append(block, arith::addi(top, row, self.location)?)?;
         let column = append(block, arith::addi(left, column, self.location)?)?;
         let destination = self.shared_pointer_at(block, destination)?;
-        let load = TmaLoad::Matrix(nvvm::CtaGroupKind::Cta2);
+        let load = TmaLoad::Matrix(CtaGroupKind::Cta2);
 
         self.copy_matrix(block, matrix, &[row, column], destination, barrier, load)
     }
@@ -1808,7 +1810,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         self.record_first_thread(SynchronizationEvent::ResetCompletionBarrier)?;
         self.with_participants(block, Participants::FirstThread, |lowering, body| {
-            lowering.transfer_matrices(body, copies, barrier, TmaLoad::Matrix(nvvm::CtaGroupKind::Cta1))?;
+            lowering.transfer_matrices(body, copies, barrier, TmaLoad::Matrix(CtaGroupKind::Cta1))?;
             body.append_operation(nvvm::mbarrier_inval(&[barrier], &[], &[], false, lowering.location)?)?;
             Ok(())
         })?;
@@ -1977,7 +1979,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         if load.channel_stride != 0 {
                             self.shift_channels(body, &mut starts, load.channel_stride)?;
                         }
-                        let mode = TmaLoad::Matrix(nvvm::CtaGroupKind::Cta1);
+                        let mode = TmaLoad::Matrix(CtaGroupKind::Cta1);
                         self.copy_matrix(body, matrix, &starts, destination, ready, mode)
                     }
                     None => {
@@ -2089,8 +2091,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let element = self.mlir_context.signless_integer_type(width);
         let dimensions = [VectorTypeDimension::Fixed(128 / width)];
         let result_type = self.mlir_context.vector_type(element, &dimensions, self.location)?.as_ref();
-        let value =
-            append(block, vector::broadcast(vector::BroadcastArguments { source, result_type }, self.location)?)?;
+        let value = append(block, vector::broadcast(BroadcastArguments { source, result_type }, self.location)?)?;
 
         let start = self.integer(block, 32, 0)?;
         let end = self.integer(block, 32, load.bytes() as u64)?;

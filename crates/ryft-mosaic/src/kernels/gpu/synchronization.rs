@@ -3307,7 +3307,8 @@ pub(super) enum ProductAction {
     /// The computation warps acquire the same input slot as the matrix issuer for their own row calculations.
     WaitForData,
 
-    /// The computation warps wait for an earlier accumulation before writing its input or rescaling the sum.
+    /// The computation warps wait for an earlier accumulation before writing its input, rescaling the sum or
+    /// invalidating a release barrier after the loop.
     WaitForPrevious {
         /// Number of iterations between the accumulation and the waiting rows. One completes every earlier update of
         /// the sum. Two only frees the alternating input tile, so the previous accumulation can still be running.
@@ -3441,31 +3442,83 @@ impl ProductSynchronization {
         self.stages
     }
 
-    /// The invariant, both intermediate slots and the sum are simultaneously live. A pipeline without a projection or
+    /// Checks the physical block before replaying the waits and publications of a single-block pipeline. The initial
+    /// signal joins all row warps. Each row slot has only one group of four warps. Every other slot, including a scale
+    /// transfer, has one issuer.
+    pub(super) fn validate_participants(
+        &self,
+        threads: u32,
+        matrix: Range<u32>,
+        copy: u32,
+        rows: usize,
+        scales: Option<(Range<usize>, bool)>,
+        arrivals: impl Iterator<Item = usize>,
+    ) -> Result<(), SynchronizationError> {
+        let width = if rows == 256 || scales.is_some() { 32 } else { 1 };
+        if !matches!(rows, 128 | 256)
+            || threads as usize != rows + 64
+            || matrix != (threads - 64..threads - 64 + width)
+            || copy != threads - 32
+        {
+            return Err(SynchronizationError::Barrier {
+                instruction: self.instruction,
+                reason: "requires separate matrix and copy warps after the computation warps",
+            });
+        }
+
+        let mut count = ProductBarrier::count(self.stages);
+        if let Some((slots, update)) = scales {
+            let first = count;
+            count += 1 + usize::from(update);
+            if rows != 128 || self.stages != 2 || slots != (first..count) {
+                return Err(SynchronizationError::Barrier {
+                    instruction: self.instruction,
+                    reason: "requires separate scale transfers after two input slots and their barriers",
+                });
+            }
+        }
+
+        let start = ProductBarrier::Rows.offset(self.stages);
+        let row_slots = start..start + ProductBarrier::Rows.slots(self.stages);
+        let expected = (0..count).map(|slot| match slot {
+            0 => rows / 32,
+            _ if row_slots.contains(&slot) => ProductBarrier::Rows.arrivals(),
+            _ => 1,
+        });
+        if !arrivals.eq(expected) {
+            return Err(SynchronizationError::Barrier {
+                instruction: self.instruction,
+                reason: "requires an arrival from each owner of every product barrier",
+            });
+        }
+        Ok(())
+    }
+
+    /// The invariant, intermediate slots and sum are simultaneously live. A pipeline without a projection or
     /// without an update has no invariant or no sum. Each slot must fit all projections or the packed input alone
     /// when there are no projections.
     pub(super) fn validate_columns(
         &self,
         allocated: usize,
         invariant: Option<Range<usize>>,
-        intermediates: [Range<usize>; 2],
+        intermediates: impl AsRef<[Range<usize>]>,
         sum: Option<Range<usize>>,
         required: usize,
     ) -> Result<(), SynchronizationError> {
-        let [first, second] = intermediates;
+        let intermediates = intermediates.as_ref();
         if !(32..=512).contains(&allocated)
             || !allocated.is_power_of_two()
-            || first.len() != second.len()
+            || !(1..=2).contains(&intermediates.len())
             || required == 0
-            || required > first.len()
+            || intermediates.iter().any(|slot| slot.len() != intermediates[0].len() || required > slot.len())
         {
             return Err(SynchronizationError::Barrier {
                 instruction: self.instruction,
-                reason: "requires two equal intermediate slots large enough for the product rows",
+                reason: "requires one or two equally sized intermediate slots large enough for the product rows",
             });
         }
 
-        let ranges = invariant.into_iter().chain([first, second]).chain(sum).collect::<Vec<_>>();
+        let ranges = invariant.into_iter().chain(intermediates.iter().cloned()).chain(sum).collect::<Vec<_>>();
         for (index, range) in ranges.iter().enumerate() {
             if range.is_empty()
                 || range.end > allocated
@@ -3623,9 +3676,9 @@ impl ProductSynchronization {
                         &[
                             ProductAction::WaitForPrevious { distance: distance @ (1 | 2) },
                             publish @ ProductAction::Publish { warps },
-                            ProductAction::Drain,
+                            ref tail @ ..,
                         ],
-                    ) => Some((initialize, initial_warps, publish, warps, distance)),
+                    ) if Self::drains(tail, distance) => Some((initialize, initial_warps, publish, warps, distance)),
                     (None, &[publish @ ProductAction::Publish { warps }]) => {
                         Some((initialize, initial_warps, publish, warps, 0))
                     }
@@ -3662,10 +3715,8 @@ impl ProductSynchronization {
                 let barrier = action.barrier();
                 let width = barrier.slots(self.stages);
                 let index = barrier.offset(self.stages) + iteration % width;
-                let last = iteration + 1 == count;
-                let observed = action != ProductAction::Accumulate || last || iteration + distance < count;
                 let reused = matches!(action, ProductAction::Copy { .. }) || iteration + self.stages < count;
-                slots[index].apply(instruction, action, iteration / width, observed, reused)
+                slots[index].apply(instruction, action, iteration / width, true, reused)
             };
 
             apply(initialize, 0)?;
@@ -3748,8 +3799,10 @@ impl ProductSynchronization {
                 }
             }
 
-            if count != 0 {
-                apply(ProductAction::Drain, count)?;
+            for &action in &self.rows[self.rows.len() - distance..] {
+                if count >= action.distance(self.stages) {
+                    apply(action, count)?;
+                }
             }
 
             if slots.iter().any(|slot| slot.readers != [false; 2]) {
@@ -3761,6 +3814,17 @@ impl ProductSynchronization {
         }
 
         Ok(())
+    }
+
+    /// The unrolled drain waits for each outstanding release once, from oldest to newest. At runtime the loop count
+    /// guards each wait, so a short loop cannot wait for a generation that was never issued.
+    fn drains(actions: &[ProductAction], pending: usize) -> bool {
+        actions.len() == pending
+            && actions.last() == Some(&ProductAction::Drain)
+            && actions
+                .iter()
+                .zip((2..=pending).rev())
+                .all(|(&action, distance)| action == ProductAction::WaitForPrevious { distance })
     }
 
     /// Replays two row groups sharing one copy per iteration. A joint projection alternates its completion
@@ -3782,9 +3846,14 @@ impl ProductSynchronization {
         } else {
             &[Project, WaitForRows, Multiply, WaitForInput, Project, WaitForRows, Accumulate, Project]
         };
+        let pending = if project_first { 1 } else { self.stages };
         if !self.products.starts_with(&[WaitForInitial, WaitForInput, Project])
             || &self.products[3..] != issues
-            || !project_first && self.rows != [initialize, WaitForProjection, publish, Drain]
+            || !project_first
+                && !self
+                    .rows
+                    .strip_prefix(&[initialize, WaitForProjection, publish])
+                    .is_some_and(|tail| Self::drains(tail, pending))
         {
             return Err(SynchronizationError::Barrier {
                 instruction,
@@ -3800,7 +3869,7 @@ impl ProductSynchronization {
                 let width = barrier.slots(self.stages);
                 let index = barrier.offset(self.stages) + iteration % width;
                 let reused = action == Accumulate && iteration + self.stages < count;
-                let observed = project_first || action != Accumulate || iteration + 1 == count;
+                let observed = !reused || project_first;
                 slots[index].apply(instruction, action, iteration / width, observed, reused)
             };
 
@@ -3855,7 +3924,11 @@ impl ProductSynchronization {
                     }
                 }
             }
-            apply(Drain, count)?;
+            for &action in &self.rows[self.rows.len() - pending..] {
+                if count >= action.distance(self.stages) {
+                    apply(action, count)?;
+                }
+            }
             if slots.iter().any(|slot| slot.readers != [false; 2]) {
                 return Err(SynchronizationError::Barrier {
                     instruction,
@@ -4308,10 +4381,9 @@ struct ProductSlot {
 }
 
 impl ProductSlot {
-    /// Publishes a generation or consumes one of its outstanding waits. The computation warps observe a completed
-    /// accumulation unless a later one of the same issuer already orders it before the final drain. A released slot
-    /// needs another reader only if the copy issuer will reuse it before the loop ends. A copied slot needs another
-    /// reader only if the computation warps also read the input.
+    /// Publishes a generation or consumes one of its outstanding waits. The first reader observes a completion that the
+    /// computation warps need. With separate projections the copy issuer can be the only reader of a release before
+    /// reuse. A copied slot needs another reader only if the computation warps also read the input.
     fn apply(
         &mut self,
         instruction: InstructionId,
@@ -8265,6 +8337,43 @@ mod tests {
     }
 
     #[test]
+    fn test_product_synchronization_validate_participants() {
+        let pipeline = ProductSynchronization::new(instruction(1), 2);
+        let check = |matrix, copy, scales, counts: &[usize]| {
+            pipeline.validate_participants(192, matrix, copy, 128, scales, counts.iter().copied())
+        };
+
+        // Initial, two inputs, two projections, two sets of rows, two releases and two scale copies.
+        let mut counts = [4, 1, 1, 1, 1, 4, 4, 1, 1, 1, 1];
+        let scaled = || Some((9..11, true));
+        assert_eq!(check(128..129, 160, None, &counts[..9]), Ok(()));
+        assert_eq!(check(128..160, 160, scaled(), &counts), Ok(()));
+        assert_eq!(check(128..160, 160, Some((9..10, false)), &counts[..10]), Ok(()));
+        assert!(check(128..160, 160, None, &counts[..9]).is_err());
+        assert!(check(128..129, 160, scaled(), &counts).is_err());
+        assert!(check(128..160, 128, scaled(), &counts).is_err());
+        assert!(check(128..160, 160, Some((8..10, true)), &counts).is_err());
+        assert!(check(128..160, 160, Some((9..12, true)), &counts).is_err());
+        assert!(check(128..160, 160, scaled(), &counts[..10]).is_err());
+        for slot in 0..counts.len() {
+            counts[slot] += 1;
+            assert!(check(128..160, 160, scaled(), &counts).is_err());
+            counts[slot] -= 1;
+        }
+
+        let paired = |threads, counts: &[usize]| {
+            pipeline.validate_participants(threads, 256..288, 288, 256, None, counts.iter().copied())
+        };
+        assert!(paired(320, &counts[..9]).is_err());
+        counts[0] = 8;
+        assert_eq!(paired(320, &counts[..9]), Ok(()));
+        assert!(paired(192, &counts[..9]).is_err());
+        let three = ProductSynchronization::new(instruction(1), 3);
+        let arrivals = [4, 1, 1, 1, 1, 1, 4, 4, 1, 1, 1, 1].into_iter();
+        assert!(three.validate_participants(192, 128..160, 160, 128, Some((11..12, false)), arrivals).is_err());
+    }
+
+    #[test]
     fn test_product_synchronization_validate_columns() {
         let pipeline = ProductSynchronization::new(instruction(1), 2);
         let sum = Some(128..256);
@@ -8275,7 +8384,7 @@ mod tests {
             pipeline.validate_columns(256, Some(0..64), [64..96, 96..128], sum.clone(), 64),
             Err(SynchronizationError::Barrier {
                 instruction: instruction(1),
-                reason: "requires two equal intermediate slots large enough for the product rows",
+                reason: "requires one or two equally sized intermediate slots large enough for the product rows",
             }),
         );
 
@@ -8373,7 +8482,10 @@ mod tests {
         };
         for stages in 2..=8 {
             assert_eq!(run(stages, &accumulate(1)), Ok(()));
-            assert_eq!(run(stages, &accumulate(2)), Ok(()));
+            let mut delayed = accumulate(2).to_vec();
+            assert!(run(stages, &delayed).is_err());
+            delayed.insert(delayed.len() - 1, ProductAction::WaitForPrevious { distance: 2 });
+            assert_eq!(run(stages, &delayed), Ok(()));
         }
 
         // Waiting for the third most recent accumulation would let the rows overwrite an input that is still in use.
@@ -8436,6 +8548,33 @@ mod tests {
                 reason: "requires the row waits and publications to match the paired projection order",
             }),
         );
+
+        // With separate projections only the copy issuer acquires releases during the loop. The row warps must acquire
+        // every remaining release before invalidation, even if the sum is already available.
+        pipeline.products = vec![
+            ProductAction::WaitForInitial,
+            ProductAction::WaitForInput,
+            ProductAction::Project,
+            ProductAction::Project,
+            ProductAction::WaitForRows,
+            ProductAction::Multiply,
+            ProductAction::WaitForInput,
+            ProductAction::Project,
+            ProductAction::WaitForRows,
+            ProductAction::Accumulate,
+            ProductAction::Project,
+        ];
+        for stages in 2..=MAXIMUM_COPY_GROUPS {
+            pipeline.stages = stages;
+            pipeline.rows.truncate(3);
+            pipeline.rows.extend((2..=stages).rev().map(|distance| ProductAction::WaitForPrevious { distance }));
+            pipeline.rows.push(ProductAction::Drain);
+            assert_eq!(pipeline.simulate(), Ok(()));
+            pipeline.rows.remove(3);
+            assert!(pipeline.simulate().is_err());
+            pipeline.rows.insert(3, ProductAction::WaitForPrevious { distance: 1 });
+            assert!(pipeline.simulate().is_err());
+        }
     }
 
     #[test]

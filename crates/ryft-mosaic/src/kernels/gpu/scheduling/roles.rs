@@ -415,6 +415,16 @@ mod tests {
 
     use super::*;
 
+    /// Requests different budgets for two complete warpgroups.
+    fn redistributed_layout() -> WarpLayout {
+        WarpLayout::new(|roles| {
+            roles.assign(WarpRole::Rows, 0..8)?;
+            // SAFETY: These tests never launch the requested layout.
+            unsafe { roles.registers([144, 112]) }
+        })
+        .unwrap()
+    }
+
     #[test]
     fn test_warp_layout_new() {
         let assignments = [
@@ -438,35 +448,58 @@ mod tests {
         };
         let forward = order(false);
         assert_eq!(forward, order(true));
-        assert_eq!(forward.threads_per_block(), 512);
-        assert_eq!(forward.threads(WarpRole::Rows), Some(0..256));
-        assert_eq!(forward.threads(WarpRole::Reserve), Some(480..512));
-        assert_eq!(forward.threads(WarpRole::Relay), None);
-        assert_eq!(forward.initial_registers(), Some(128));
-        forward.validate_roles(&assignments.map(|(role, range)| (role, range.len()))).unwrap();
-        assert!(forward.validate_roles(&[(WarpRole::Rows, 8), (WarpRole::Matrix, 1), (WarpRole::Copy, 1)]).is_err());
-        assert!(forward.validate_roles(&[(WarpRole::Rows, 4)]).is_err());
-        assert!(forward.validate_roles(&[(WarpRole::Relay, 1)]).is_err());
+        assert!(WarpLayout::<WarpRole>::new(|_| Ok(())).is_err());
+    }
 
-        let split = WarpLayout::new(|roles| {
-            roles.assign_warpgroups(WarpRole::Reduction, 0..1)?;
-            roles.assign_warpgroups(WarpRole::Rows, 1..3)?;
-            roles.assign(WarpRole::Matrix, 12..13)?;
-            roles.assign(WarpRole::Copy, 13..14)?;
-            roles.assign(WarpRole::Relay, 14..15)?;
-            roles.assign(WarpRole::Reserve, 15..16)?;
-            // SAFETY: No kernel is launched by a layout test.
-            unsafe { roles.registers([136, 136, 136, 104]) }
+    #[test]
+    fn test_warp_layout_warps() {
+        let layout = WarpLayout::new(|roles| roles.assign(WarpRole::Rows, 0..3)).unwrap();
+        assert_eq!(layout.warps(WarpRole::Rows), Some(0..3));
+        assert_eq!(layout.warps(WarpRole::Relay), None);
+    }
+
+    #[test]
+    fn test_warp_layout_threads() {
+        let layout = WarpLayout::new(|roles| {
+            roles.assign(WarpRole::Rows, 0..3)?;
+            roles.assign(WarpRole::Copy, 3..4)
         })
         .unwrap();
-        assert_eq!(split.initial_registers(), Some(128));
-        assert_eq!(split.threads(WarpRole::Rows), Some(128..384));
-        assert_eq!(split.threads(WarpRole::Relay), Some(448..480));
-        let target = Target::new(10, 0).unwrap();
-        assert!(split.validate_target(&target, false).is_ok());
-        assert!(split.validate_target(&target, true).is_err());
-        assert!(split.validate_target(&target.with_ptx_version(7, 8), false).is_err());
-        assert!(split.validate_target(&Target::new(9, 1).unwrap(), false).is_err());
+        assert_eq!(layout.threads(WarpRole::Rows), Some(0..96));
+        assert_eq!(layout.threads(WarpRole::Copy), Some(96..128));
+        assert_eq!(layout.threads(WarpRole::Relay), None);
+    }
+
+    #[test]
+    fn test_warp_layout_threads_per_block() {
+        let layout = WarpLayout::new(|roles| roles.assign(WarpRole::Rows, 0..5)).unwrap();
+        assert_eq!(layout.threads_per_block(), 160);
+    }
+
+    #[test]
+    fn test_warp_layout_register_limits() {
+        let fixed = WarpLayout::new(|roles| roles.assign(WarpRole::Rows, 0..8)).unwrap();
+        assert_eq!(fixed.register_limits(), None);
+        assert_eq!(redistributed_layout().register_limits(), Some([144, 112].as_slice()));
+    }
+
+    #[test]
+    fn test_warp_layout_has_per_warp_limits() {
+        assert!(!redistributed_layout().has_per_warp_limits());
+        let layout = WarpLayout::new(|roles| {
+            roles.assign(WarpRole::Rows, 0..8)?;
+            // SAFETY: This test only inspects the request.
+            unsafe { roles.experimental_warp_registers(128, [144, 144, 144, 144, 112, 112, 112, 112]) }
+        })
+        .unwrap();
+        assert!(layout.has_per_warp_limits());
+    }
+
+    #[test]
+    fn test_warp_layout_initial_registers() {
+        let fixed = WarpLayout::new(|roles| roles.assign(WarpRole::Rows, 0..8)).unwrap();
+        assert_eq!(fixed.initial_registers(), None);
+        assert_eq!(redistributed_layout().initial_registers(), Some(128));
     }
 
     #[test]
@@ -514,43 +547,50 @@ mod tests {
     }
 
     #[test]
-    fn test_warp_layout_experimental_limits() {
-        let layout = |initial, limits: &[u16]| {
-            WarpLayout::new(|roles| {
-                roles.assign(WarpRole::Work(0), 0..12)?;
-                // SAFETY: Only the request is constructed. No kernel is launched.
-                unsafe { roles.experimental_warp_registers(initial, limits) }
-            })
-        };
-        let mut requests = [104; 12];
-        requests[..8].fill(136);
-        requests[11] = 32;
-        let plan = layout(128, &requests).unwrap();
-        assert!(plan.has_per_warp_limits());
-        assert_eq!(plan.register_limits(), Some(requests.as_slice()));
-        assert_eq!(plan.initial_registers(), Some(128));
-        assert!(layout(120, &requests[..10]).is_err());
-        assert!(layout(128, &[96; 16]).is_err());
-        assert!(layout(127, &requests).is_err());
-        assert!(layout(192, &requests).is_err());
-        assert!(layout(104, &requests).is_err());
-        requests[11] = 25;
-        assert!(layout(128, &requests).is_err());
+    fn test_warp_layout_validate_roles() {
+        let layout = WarpLayout::new(|roles| {
+            roles.assign(WarpRole::Rows, 0..8)?;
+            roles.assign(WarpRole::Copy, 8..9)
+        })
+        .unwrap();
+        layout.validate_roles(&[(WarpRole::Copy, 1), (WarpRole::Rows, 8)]).unwrap();
+        assert!(layout.validate_roles(&[(WarpRole::Rows, 8)]).is_err());
+        assert!(layout.validate_roles(&[(WarpRole::Rows, 4), (WarpRole::Copy, 1)]).is_err());
+        assert!(layout.validate_roles(&[(WarpRole::Rows, 8), (WarpRole::Relay, 1)]).is_err());
     }
 
     #[test]
-    fn test_warp_layout_invalid_assignments() {
-        assert!(WarpLayout::<WarpRole>::new(|_| Ok(())).is_err());
-        for groups in [0..0, 0..9, 0..usize::MAX] {
-            assert!(WarpLayout::new(|roles| roles.assign_warpgroups(WarpRole::Work(0), groups)).is_err());
-        }
-        assert!(
-            WarpLayout::new(|roles| {
-                roles.assign_warpgroups(WarpRole::Rows, 0..2)?;
-                roles.assign(WarpRole::Copy, 7..8)
-            })
-            .is_err()
-        );
+    fn test_warp_layout_work() {
+        let layout = WarpLayout::new(|roles| roles.assign(WarpRole::Work(2), 0..3)).unwrap();
+        assert_eq!(layout.work(2).unwrap(), 0..3);
+        assert!(layout.work(0).is_err());
+    }
+
+    #[test]
+    fn test_warp_layout_validate_target() {
+        let split = WarpLayout::new(|roles| {
+            roles.assign_warpgroups(WarpRole::Reduction, 0..1)?;
+            roles.assign_warpgroups(WarpRole::Rows, 1..3)?;
+            roles.assign(WarpRole::Matrix, 12..13)?;
+            roles.assign(WarpRole::Copy, 13..14)?;
+            roles.assign(WarpRole::Relay, 14..15)?;
+            roles.assign(WarpRole::Reserve, 15..16)?;
+            // SAFETY: No kernel is launched by a layout test.
+            unsafe { roles.registers([136, 136, 136, 104]) }
+        })
+        .unwrap();
+        assert_eq!(split.initial_registers(), Some(128));
+        assert_eq!(split.threads(WarpRole::Rows), Some(128..384));
+        assert_eq!(split.threads(WarpRole::Relay), Some(448..480));
+        let target = Target::new(10, 0).unwrap();
+        assert!(split.validate_target(&target, false).is_ok());
+        assert!(split.validate_target(&target, true).is_err());
+        assert!(split.validate_target(&target.with_ptx_version(7, 8), false).is_err());
+        assert!(split.validate_target(&Target::new(9, 1).unwrap(), false).is_err());
+    }
+
+    #[test]
+    fn test_warp_layout_validate_reserve() {
         for reserve in [3..5, 4..8, 6..7] {
             assert!(
                 WarpLayout::new(|roles| {
@@ -562,6 +602,10 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn test_warp_assignments_assign() {
         for (role, range) in [
             (WarpRole::Copy, 2..3),
             (WarpRole::Rows, 1..3),
@@ -577,6 +621,26 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn test_warp_assignments_assign_warpgroups() {
+        let layout = WarpLayout::new(|roles| roles.assign_warpgroups(WarpRole::Rows, 0..2)).unwrap();
+        assert_eq!(layout.warps(WarpRole::Rows), Some(0..8));
+        for groups in [0..0, 0..9, 0..usize::MAX] {
+            assert!(WarpLayout::new(|roles| roles.assign_warpgroups(WarpRole::Work(0), groups)).is_err());
+        }
+        assert!(
+            WarpLayout::new(|roles| {
+                roles.assign_warpgroups(WarpRole::Rows, 0..2)?;
+                roles.assign(WarpRole::Copy, 7..8)
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_warp_assignments_registers() {
         for limits in [
             vec![16, 240],
             vec![8, 264],
@@ -605,5 +669,30 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_warp_assignments_experimental_warp_registers() {
+        let layout = |initial, limits: &[u16]| {
+            WarpLayout::new(|roles| {
+                roles.assign(WarpRole::Work(0), 0..12)?;
+                // SAFETY: Only the request is constructed. No kernel is launched.
+                unsafe { roles.experimental_warp_registers(initial, limits) }
+            })
+        };
+        let mut requests = [104; 12];
+        requests[..8].fill(136);
+        requests[11] = 32;
+        let plan = layout(128, &requests).unwrap();
+        assert!(plan.has_per_warp_limits());
+        assert_eq!(plan.register_limits(), Some(requests.as_slice()));
+        assert_eq!(plan.initial_registers(), Some(128));
+        assert!(layout(120, &requests[..10]).is_err());
+        assert!(layout(128, &[96; 16]).is_err());
+        assert!(layout(127, &requests).is_err());
+        assert!(layout(192, &requests).is_err());
+        assert!(layout(104, &requests).is_err());
+        requests[11] = 25;
+        assert!(layout(128, &requests).is_err());
     }
 }

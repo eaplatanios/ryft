@@ -423,7 +423,7 @@ mod tests {
 
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
     use crate::kernels::gpu::tests::{dense_definition, operations};
-    use crate::kernels::gpu::{Compiler, Launch, Options, Target};
+    use crate::kernels::gpu::{Compiler, Exponential, Launch, Options, Target};
 
     use super::*;
 
@@ -1114,7 +1114,7 @@ mod tests {
         let options = Options::default()
             .with_launch(Launch::new(128).unwrap())
             .with_loop_schedule(choice)
-            .with_approximate_exp(true);
+            .with_exponential(Exponential::Approximate);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
 
         let context = MlirContext::new();

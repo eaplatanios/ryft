@@ -1114,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pipeline_project() {
+    fn test_single_block_products_project() {
         let definition = projection_definition::<1, 32, 1>(32, 32);
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
@@ -1138,7 +1138,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pipeline_update() {
+    fn test_single_block_products_update() {
         let definition = projection_definition::<1, 32, 2>(32, 32);
         let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
         let first = work.entry().loop_at(0).unwrap().body();
@@ -1159,7 +1159,108 @@ mod tests {
     }
 
     #[test]
-    fn test_pipeline_publish_prefix() {
+    fn test_single_block_products_project_at() {
+        let definition = projection_definition::<1, 64, 1>(64, 128);
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let projection = TensorColumn::new(128).unwrap();
+        let orders = SingleBlockProducts::build(&work, |pipeline| {
+            pipeline.update_at(&body.product(1)?, TensorColumn::new(0)?)?;
+            pipeline.project_at(&body.product(0)?, projection)?;
+            pipeline.publish_prefix(NonZeroUsize::new(32).unwrap())
+        })
+        .unwrap();
+        assert_eq!(orders[&step.instruction()].projection_column, Some(projection));
+        let partial = Schedule::single_block(&work, |pipeline| {
+            pipeline.project_at(&body.product(0)?, projection)?;
+            pipeline.update(&body.product(1)?)
+        });
+        assert_invalid(partial, step.instruction(), "pin the sum and projection columns together");
+    }
+
+    #[test]
+    fn test_single_block_products_update_at() {
+        let definition = projection_definition::<1, 64, 1>(64, 128);
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let sum = TensorColumn::new(64).unwrap();
+        let orders = SingleBlockProducts::build(&work, |pipeline| {
+            pipeline.update_at(&body.product(1)?, sum)?;
+            pipeline.project_at(&body.product(0)?, TensorColumn::new(0)?)?;
+            pipeline.publish_prefix(NonZeroUsize::new(32).unwrap())
+        })
+        .unwrap();
+        assert_eq!(orders[&step.instruction()].sum_column, Some(sum));
+        let partial = Schedule::single_block(&work, |pipeline| {
+            pipeline.update_at(&body.product(1)?, TensorColumn::new(0)?)?;
+            pipeline.project(&body.product(0)?)?;
+            pipeline.publish_prefix(NonZeroUsize::new(32).unwrap())
+        });
+        assert_invalid(partial, step.instruction(), "pin the sum and projection columns together");
+    }
+
+    #[test]
+    fn test_single_block_products_shared_at() {
+        let definition = projection_definition::<1, 64, 1>(64, 128);
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let [input, output, handoffs] = [0, 32768, 65536].map(SharedOffset::new);
+        let orders = SingleBlockProducts::build(&work, |pipeline| {
+            pipeline.update(&body.product(1)?)?;
+            pipeline.project(&body.product(0)?)?;
+            pipeline.publish_prefix(NonZeroUsize::new(32).unwrap())?;
+            pipeline.shared_at(input, output, handoffs)?;
+            assert!(pipeline.shared_at(output, input, handoffs).is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(orders[&step.instruction()].shared, Some([0, 32768, 65536]));
+        let early = Schedule::single_block(&work, |pipeline| pipeline.shared_at(input, output, handoffs));
+        assert_invalid(early, step.instruction(), "place the shared buffers once after recording a single loop");
+    }
+
+    #[test]
+    fn test_single_block_products_partition() {
+        let definition = projection_definition::<1, 32, 1>(32, 32);
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+
+        let uneven = Schedule::single_block(&work, |pipeline| pipeline.partition(NonZeroUsize::new(3).unwrap()));
+        let reason = "the number of blocks per sum must be a power of two";
+        assert!(matches!(uneven, Err(Error::Invalid { message }) if message == reason));
+
+        let missing = Schedule::single_block(&work, |pipeline| {
+            pipeline.partition(NonZeroUsize::new(2).unwrap())?;
+            for product in step.body().products() {
+                pipeline.project(&product)?;
+            }
+            Ok(())
+        });
+        assert_invalid(missing, step.instruction(), "partitioning a sum requires an update in every loop");
+    }
+
+    #[test]
+    fn test_single_block_products_copy_ring_at() {
+        let definition = projection_definition::<1, 32, 1>(32, 32);
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let orders = SingleBlockProducts::build(&work, |pipeline| {
+            pipeline.project(&body.product(0)?)?;
+            pipeline.update(&body.product(1)?)?;
+            pipeline.copy_ring_at(SharedOffset::new(4096))?;
+            assert!(pipeline.copy_ring_at(SharedOffset::new(8192)).is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(orders[&step.instruction()].copy_ring, Some(4096));
+    }
+
+    #[test]
+    fn test_single_block_products_publish_prefix() {
         let definition = projection_definition::<1, 64, 1>(64, 128);
         let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
         let step = work.entry().only_loop().unwrap();
@@ -1185,16 +1286,10 @@ mod tests {
             step.instruction(),
             "prefix 64 and tail must be non-empty multiples of 32 within the 64-element projection",
         );
-        let partial = Schedule::single_block(&work, |pipeline| {
-            pipeline.update_at(&body.product(1)?, TensorColumn::new(0)?)?;
-            pipeline.project(&body.product(0)?)?;
-            pipeline.publish_prefix(NonZeroUsize::new(32).unwrap())
-        });
-        assert_invalid(partial, step.instruction(), "pin the sum and projection columns together");
     }
 
     #[test]
-    fn test_pipeline_pair_row_warps() {
+    fn test_single_block_products_pair_row_warps() {
         let definition = projection_definition::<1, 64, 1>(64, 128);
         let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
         let step = work.entry().only_loop().unwrap();
@@ -1222,7 +1317,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pipeline_seed_row_sum() {
+    fn test_single_block_products_seed_row_sum() {
         let definition = projection_definition::<1, 64, 1>(64, 128);
         let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
         let step = work.entry().only_loop().unwrap();
@@ -1250,7 +1345,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pipeline_initialize_with_update() {
+    fn test_single_block_products_initialize_with_update() {
         let definition = projection_definition::<1, 64, 1>(64, 128);
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
@@ -1297,7 +1392,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pipeline_stage_invariant() {
+    fn test_single_block_products_stage_invariant() {
         let definition = projection_definition::<1, 64, 1>(64, 128);
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
@@ -1360,26 +1455,6 @@ mod tests {
         let other = LoopWork::new(&other.verify().unwrap()).unwrap();
         let foreign = Schedule::single_block(&other, |pipeline| pipeline.stage_invariant(&projection));
         assert_invalid(foreign, projection.instruction(), "the instruction belongs to a different kernel");
-    }
-
-    #[test]
-    fn test_pipeline_partition() {
-        let definition = projection_definition::<1, 32, 1>(32, 32);
-        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
-        let step = work.entry().only_loop().unwrap();
-
-        let uneven = Schedule::single_block(&work, |pipeline| pipeline.partition(NonZeroUsize::new(3).unwrap()));
-        let reason = "the number of blocks per sum must be a power of two";
-        assert!(matches!(uneven, Err(Error::Invalid { message }) if message == reason));
-
-        let missing = Schedule::single_block(&work, |pipeline| {
-            pipeline.partition(NonZeroUsize::new(2).unwrap())?;
-            for product in step.body().products() {
-                pipeline.project(&product)?;
-            }
-            Ok(())
-        });
-        assert_invalid(missing, step.instruction(), "partitioning a sum requires an update in every loop");
     }
 
     #[test]

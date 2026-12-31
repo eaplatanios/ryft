@@ -699,6 +699,18 @@ mod tests {
     }
 
     #[test]
+    fn test_split_product_placement_sharing_reduction() {
+        for index in 0..2 {
+            let placement = SplitProductPlacement::sharing_reduction(index, |_| Ok(())).unwrap();
+            let projection = placement.tensor(TensorView::Projection(index)).unwrap();
+            let reduction = placement.tensor(TensorView::Reduction).unwrap();
+            assert_eq!(reduction.column(), projection.column() + 64);
+            assert_eq!(placement.shared_projection(), Some(index));
+        }
+        assert!(SplitProductPlacement::sharing_reduction(2, |_| Ok(())).is_err());
+    }
+
+    #[test]
     fn test_split_product_pins_matrix_warp() {
         let placement = SplitProductPlacement::new(|pins| pins.matrix_warp(12)).unwrap();
         assert_eq!(placement.matrix_warp(), 12);

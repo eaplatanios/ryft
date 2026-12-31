@@ -17,8 +17,8 @@
 //! Extending a run preserves the order of the existing issues. The first projection can start between the updates
 //! and the second between the last update and the reduction. Final drains only add sinks. The reachability relation
 //! on the last two iterations therefore suffices to check the next extension. These iterations cover both permutations
-//! of the split slots. [`Protocol::validate`] stops only at the bound or when the relation repeats with the same
-//! slot permutation. A first-visit copy initializes an invariant slot once. Its acquisition precedes every later use in
+//! of the split slots. [`Protocol::validate`] stops only at the bound or when the relation repeats with the same slot
+//! permutation. A first-visit copy initializes an invariant slot once. Its acquisition precedes every later use in
 //! matrix issue order. Stores reuse that slot after the final rendezvous or once each block has acquired the final
 //! update and all uses of the slot have completed.
 
@@ -1869,9 +1869,6 @@ impl Graph {
 }
 
 #[cfg(test)]
-mod terminal;
-
-#[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
 
@@ -1885,7 +1882,7 @@ mod tests {
     use crate::kernels::gpu::lowering::dual::scaled::tests::scaled_definition;
     use crate::kernels::gpu::lowering::dual::tests::{
         bounded_rows_definition, cluster_options, fragment_definition, mixed_definition, paired_rows_definition,
-        project_definition, project_rows_definition, scaled_projection_definition, target,
+        project_definition, project_rows_definition, scaled_projection_definition, target, terminal_definition,
     };
     use crate::kernels::gpu::lowering::tests::{
         Site, assert_serializes, evaluate, integer_constant, producer, thread_sites,
@@ -2296,7 +2293,7 @@ mod tests {
     }
 
     /// Checks that the emitted sites match the verified protocol with the default drain.
-    pub(super) fn check_sites<Extension: GpuExtension>(
+    fn check_sites<Extension: GpuExtension>(
         definition: &KernelDefinition<Extension>,
         schedule: &KernelSchedule,
         options: Options,
@@ -2374,63 +2371,6 @@ mod tests {
         let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
         let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
         products
-    }
-
-    #[test]
-    fn test_protocol_contiguous_reduction() {
-        let options = cluster_options(SPLIT_PRODUCT_THREADS)
-            .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
-        let schedule = KernelSchedule::new();
-        let definition = fragment_definition::<256, 128, 4, 1>();
-        let kernel = definition.verify().unwrap();
-        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
-        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
-        assert!(products.contiguous);
-        assert!(products.reduction().is_none());
-        let protocol = products.protocol.as_ref().unwrap();
-        protocol.validate(&products, i32::MAX as usize, true).unwrap();
-        check_sites(&definition, &schedule, options.clone(), 4);
-        for invalid in [
-            fragment_definition::<256, 128, 4, 2>(),
-            fragment_definition::<256, 128, 4, 3>(),
-            fragment_definition::<256, 128, 4, 4>(),
-        ] {
-            assert!(Plan::new(&invalid.verify().unwrap(), &target(), &options, &schedule).is_err());
-        }
-
-        // Remove the source wait preceding first reuse, then the one preceding loop wrap. A final drain cannot
-        // substitute for either of these reader dependencies.
-        for rank in 0..2 {
-            for index in [0, GROUPS - SLOTS] {
-                let mut graph = protocol.graph(&products, 2);
-                let read = graph
-                    .accesses
-                    .iter()
-                    .filter(|access| {
-                        access.rank == rank
-                            && !access.storage.tensor
-                            && access.mode == AccessMode::Read
-                            && graph.nodes[access.start].role == Role::Reduction(rank)
-                    })
-                    .nth(index)
-                    .unwrap()
-                    .end;
-                for node in &mut graph.nodes {
-                    if node.predecessors.len() > 1 {
-                        node.predecessors.retain(|&before| before != read);
-                    }
-                }
-                let reason = graph.validate(protocol, &products, false).unwrap_err();
-                assert!(reason.to_string().contains("unordered"), "{reason}");
-            }
-        }
-        let mut graph = protocol.graph(&products, 2);
-        let last = *graph.additions.last().unwrap();
-        for node in &mut graph.nodes {
-            node.predecessors.retain(|&before| before != last);
-        }
-        let reason = graph.validate(protocol, &products, false).unwrap_err();
-        assert!(reason.to_string().contains("pending global addition"), "{reason}");
     }
 
     /// Issue the two projections of the next iteration before the current reduction.
@@ -2546,6 +2486,99 @@ mod tests {
             roles.assign(WarpRole::Reserve, 15..16)
         })
         .unwrap()
+    }
+
+    #[test]
+    fn test_protocol_contiguous_reduction() {
+        let options = cluster_options(SPLIT_PRODUCT_THREADS)
+            .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
+        let schedule = KernelSchedule::new();
+        let definition = fragment_definition::<256, 128, 4, 1>();
+        let kernel = definition.verify().unwrap();
+        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
+        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
+        assert!(products.contiguous);
+        assert!(products.reduction().is_none());
+        let protocol = products.protocol.as_ref().unwrap();
+        protocol.validate(&products, i32::MAX as usize, true).unwrap();
+        check_sites(&definition, &schedule, options.clone(), 4);
+        for invalid in [
+            fragment_definition::<256, 128, 4, 2>(),
+            fragment_definition::<256, 128, 4, 3>(),
+            fragment_definition::<256, 128, 4, 4>(),
+        ] {
+            assert!(Plan::new(&invalid.verify().unwrap(), &target(), &options, &schedule).is_err());
+        }
+
+        // Remove the source wait preceding first reuse, then the one preceding loop wrap. A final drain cannot
+        // substitute for either of these reader dependencies.
+        for rank in 0..2 {
+            for index in [0, GROUPS - SLOTS] {
+                let mut graph = protocol.graph(&products, 2);
+                let read = graph
+                    .accesses
+                    .iter()
+                    .filter(|access| {
+                        access.rank == rank
+                            && !access.storage.tensor
+                            && access.mode == AccessMode::Read
+                            && graph.nodes[access.start].role == Role::Reduction(rank)
+                    })
+                    .nth(index)
+                    .unwrap()
+                    .end;
+                for node in &mut graph.nodes {
+                    if node.predecessors.len() > 1 {
+                        node.predecessors.retain(|&before| before != read);
+                    }
+                }
+                let reason = graph.validate(protocol, &products, false).unwrap_err();
+                assert!(reason.to_string().contains("unordered"), "{reason}");
+            }
+        }
+        let mut graph = protocol.graph(&products, 2);
+        let last = *graph.additions.last().unwrap();
+        for node in &mut graph.nodes {
+            node.predecessors.retain(|&before| before != last);
+        }
+        let reason = graph.validate(protocol, &products, false).unwrap_err();
+        assert!(reason.to_string().contains("pending global addition"), "{reason}");
+    }
+
+    #[test]
+    fn test_protocol_terminal_accumulations() {
+        let options = cluster_options(SPLIT_PRODUCT_THREADS)
+            .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
+        let schedule = KernelSchedule::new();
+        let valid = terminal_definition::<0>();
+        let kernel = valid.verify().unwrap();
+        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
+        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
+        let protocol = products.protocol.as_ref().unwrap();
+        protocol.validate(&products, i32::MAX as usize, true).unwrap();
+        check_sites(&valid, &schedule, options, 4);
+        // A missing wait before the second sum risks overwriting the first source. Redirect that dependency to the final
+        // wait so the launch still drains all global writes on exit.
+        let mut graph = protocol.graph(&products, 2);
+        let waits = graph.additions.len();
+        let first = graph.additions[waits - 4];
+        let last = graph.additions[waits - 1];
+        for node in &mut graph.nodes {
+            node.predecessors.retain(|&before| before != first);
+            if node.predecessors.contains(&last) {
+                node.predecessors.push(first);
+            }
+        }
+        let reason = graph.validate(protocol, &products, false).unwrap_err();
+        assert!(reason.to_string().contains("unordered"), "{reason}");
+
+        let mut graph = protocol.graph(&products, 2);
+        let last = *graph.additions.last().unwrap();
+        for node in &mut graph.nodes {
+            node.predecessors.retain(|&before| before != last);
+        }
+        let reason = graph.validate(protocol, &products, false).unwrap_err();
+        assert!(reason.to_string().contains("pending global addition"), "{reason}");
     }
 
     #[test]
@@ -2787,7 +2820,7 @@ mod tests {
 
     #[test]
     fn test_protocol_overlapped_stores() {
-        let definition = terminal::definition::<0>();
+        let definition = terminal_definition::<0>();
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
         let step = work.entry().only_loop().unwrap();
@@ -2859,7 +2892,7 @@ mod tests {
         invalid.configure_initialization();
         invalid.enable_overlapped_stores().unwrap();
         assert!(invalid.validate(&direct, 1, true).is_err());
-        let terminal = split_products(terminal::definition::<0>());
+        let terminal = split_products(terminal_definition::<0>());
         let mut invalid = terminal.protocol.as_ref().unwrap().clone();
         invalid.enable_overlapped_stores().unwrap();
         assert!(invalid.validate(&terminal, 1, true).is_err());

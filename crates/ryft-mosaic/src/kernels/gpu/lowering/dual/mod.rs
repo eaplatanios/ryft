@@ -170,6 +170,8 @@ use ryft_mlir::dialects::arith;
 
 use crate::kernels::gpu::lowering::dual::accumulation::{Accumulation, SumOutput};
 use crate::kernels::gpu::lowering::dual::scaled::ScaledSources;
+use crate::kernels::gpu::lowering::dual::split_products::Protocol;
+use crate::kernels::gpu::lowering::dual::whole_products::ROWS as WHOLE_PRODUCT_ROWS;
 use crate::kernels::gpu::lowering::dual::work::{ProductLoop, projection_input};
 use crate::kernels::gpu::lowering::epilogue::{Epilogue, Initializer};
 use crate::kernels::gpu::lowering::memory::{Reduction, descriptor_capacity};
@@ -336,7 +338,7 @@ impl Sources {
     /// reduction buffers in the shared memory of each block.
     fn row_offset(&self) -> usize {
         match self {
-            Self::WholeProducts { .. } => whole_products::ROWS,
+            Self::WholeProducts { .. } => WHOLE_PRODUCT_ROWS,
             Self::SplitProducts(inputs) => inputs.rows(),
             Self::Scaled(inputs) => inputs.rows(),
         }
@@ -407,7 +409,7 @@ pub(super) struct DualProducts {
 
     /// Exact transfers, products and waits for a split-product schedule. The verifier and the emitter read this same
     /// sequence.
-    protocol: Option<split_products::Protocol>,
+    protocol: Option<Protocol>,
 
     /// Optional physical warp assignments. The instruction shapes determine the participating widths.
     warp_layout: Option<WarpLayout>,
@@ -865,7 +867,7 @@ impl DualProducts {
 
         if split_products {
             let order = choices.and_then(|choices| choices.order());
-            products.protocol = Some(split_products::Protocol::new(&products, early, order));
+            products.protocol = Some(Protocol::new(&products, early, order));
 
             if advance_both {
                 products.protocol.as_mut().unwrap().advance_both();
@@ -980,7 +982,7 @@ impl DualProducts {
     /// Centered packs stay inside each producer's own columns. A cross-group handoff joins both groups before writing a
     /// packed tile at the beginning of the same projection.
     fn packed_offset(&self) -> usize {
-        if self.protocol.as_ref().is_some_and(split_products::Protocol::reader_handoff) { 0 } else { PACKED_OFFSET }
+        if self.protocol.as_ref().is_some_and(Protocol::reader_handoff) { 0 } else { PACKED_OFFSET }
     }
 
     /// Returns the first logical column of the reduction, which shares the upper half of one projection with wide rows.
@@ -1124,7 +1126,7 @@ impl DualProducts {
     /// bits and each barrier occupies 8 bytes. When the copy warp stages the row inputs, a second slot holds the
     /// next iteration's tiles. The whole-product schedule needs one barrier for products and one for copies.
     fn bytes(&self) -> usize {
-        let signals = self.protocol.as_ref().map_or(2, split_products::Protocol::signal_count);
+        let signals = self.protocol.as_ref().map_or(2, Protocol::signal_count);
         let rows = self.sources.row_loads(&self.copies).map(|load| load.bytes()).sum::<usize>();
         self.sources.row_offset() + rows + self.row_copy_bytes + signals * 8
     }
@@ -1182,7 +1184,7 @@ impl DualProducts {
         let mut memory = allocate(self.bytes());
         if (self.contiguous
             || self.placement.shared_projection().is_some()
-            || self.protocol.as_ref().is_some_and(split_products::Protocol::reader_handoff))
+            || self.protocol.as_ref().is_some_and(Protocol::reader_handoff))
             && let Err(error) = memory
         {
             // Reusing the projection slots here would discard the requested issuer order.
@@ -1196,7 +1198,7 @@ impl DualProducts {
             && inputs.wide == Some(WideBuffers::SeparateUpdates)
         {
             inputs.wide = Some(WideBuffers::PairedReduction);
-            self.protocol = Some(split_products::Protocol::new(self, true, None));
+            self.protocol = Some(Protocol::new(self, true, None));
             memory = allocate(self.bytes());
         }
 
@@ -1325,7 +1327,7 @@ mod tests {
         KernelSchedule, KernelSetting,
     };
     use ryft_macros::kernel;
-    use ryft_mlir::dialects::nvvm;
+    use ryft_mlir::dialects::nvvm::CtaGroupKind;
     use ryft_mlir::{Attribute, Context, Module, Operation};
 
     #[cfg(feature = "xla")]
@@ -1633,6 +1635,73 @@ mod tests {
             &ArrayType::new_static(DataType::F32, [256, 128]),
         )
         .unwrap()
+    }
+
+    /// Fixture with an in-loop reduction and two terminal stores in reverse sum order. Cases 1 through 4 introduce a wrong
+    /// layout, incomplete tile, padded row and repeated destination.
+    pub(super) fn terminal_definition<const CASE: usize>() -> KernelDefinition<GpuOperation> {
+        /// Accumulates two products and writes their terminal reductions in reverse order.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(tile = 2))]
+        fn product<const CASE: usize>(
+            #[input(data_type = BF16, rank = 2, block = [256, 128], index = [tile, 0])] left: &Array,
+            #[input(data_type = BF16, rank = 2, block = [256, 128], index = [tile, 0])] right: &Array,
+            #[input(data_type = BF16, rank = 2)] first: &Array,
+            #[input(data_type = BF16, rank = 2)] second: &Array,
+            #[inout(data_type = F32, rank = 2)] totals: &mut Array,
+            #[inout(data_type = F32, rank = 2)] accumulators: &mut Array,
+            #[inout(data_type = F32, rank = 2)] other: &mut Array,
+        ) {
+            let l = left.load();
+            let r = right.load();
+            let a_tiles = first.tiles([128, 128]).pad(0.0);
+            let b_tiles = second.tiles([128, 128]).pad(0.0);
+            let reductions = totals.tiles([128, 128]);
+            let x = accumulators.tiles([256, 128]);
+            let y = other.tiles([256, 128]);
+            let target = tile as u32;
+            let mut first_sum = zeros::<f32>([256, 128]);
+            let mut second_sum = zeros::<f32>([256, 128]);
+            let mut row = 0u32;
+
+            #[bound(4)]
+            while row < 4u32 {
+                let a = a_tiles.load([row, 0u32]);
+                let b = b_tiles.load([row, 0u32]);
+                let projection = l.dot::<f32>(a, contracting = ([1], [1]));
+                let other_projection = r.dot::<f32>(b, contracting = ([1], [1]));
+                let weight = (projection * other_projection) as bf16;
+                first_sum += weight.dot::<f32>(a);
+                second_sum += (projection as bf16).dot::<f32>(b);
+                let partial = weight.dot::<f32>(l, contracting = ([0], [0]));
+                let transposed = partial.reshape([2, 64, 2, 16, 4]).transpose([0, 3, 2, 1, 4]);
+                reductions.reduce_sum([row, 0u32], transposed.reshape([128, 128]));
+                row += 1u32;
+            }
+
+            let packed = second_sum.reshape([2, 128, 32, 4]);
+            #[specialize]
+            let transposed = if CASE == 1 { packed.transpose([0, 1, 3, 2]) } else { packed.transpose([0, 2, 1, 3]) };
+            y.reduce_sum([target, 0u32], transposed.reshape([256, 128]));
+            let result = first_sum.reshape([2, 128, 32, 4]).transpose([0, 2, 1, 3]).reshape([256, 128]);
+            #[specialize]
+            if CASE == 4 {
+                y.reduce_sum([target, 0u32], result);
+            } else {
+                x.reduce_sum([target, 0u32], result);
+            }
+        }
+
+        let input = ArrayType::new_static(DataType::BF16, [512, 128]);
+        let output = ArrayType::new_static(DataType::F32, [512, 128]);
+        let other = ArrayType::new_static(
+            DataType::F32,
+            match CASE {
+                2 => [511, 128],
+                3 => [512, 256],
+                _ => [512, 128],
+            },
+        );
+        product::definition::<CASE>(&input, &input, &input, &input, &output, &output, &other).unwrap()
     }
 
     #[test]
@@ -1964,7 +2033,7 @@ mod tests {
             let [launch] = named_operations(&module, "gpu.launch");
             assert_eq!(integer_constant(launch.operand_value(1).unwrap()), 8 * partitions);
 
-            let group = context.nvvm_cta_group_kind_attribute(nvvm::CtaGroupKind::Cta2).unwrap();
+            let group = context.nvvm_cta_group_kind_attribute(CtaGroupKind::Cta2).unwrap();
             let mut projections = 0;
             let mut sums = 0;
             let mut transposed = 0;

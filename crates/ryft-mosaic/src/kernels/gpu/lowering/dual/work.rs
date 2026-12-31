@@ -63,19 +63,6 @@ pub(super) struct ProductLoop<'a> {
     scaled: usize,
 }
 
-/// The position of a loop carry, the rows before quantization and the product added to the carry.
-#[derive(Copy, Clone)]
-struct Sum {
-    /// Index of the sum in the loop state, which applies to the inputs and the outputs of both the loop and its body.
-    position: usize,
-
-    /// Transformed matrix that the product reads on its left-hand side, before any block quantization.
-    rows: AtomId,
-
-    /// Product in the loop body that each iteration adds to the sum.
-    product: InstructionId,
-}
-
 impl<'a> ProductLoop<'a> {
     /// Resolves every changed carry other than the counter and accounts for the only store.
     ///
@@ -367,6 +354,19 @@ impl<'a> ProductLoop<'a> {
     pub(super) fn scaled(&self) -> usize {
         self.scaled
     }
+}
+
+/// The position of a loop carry, the rows before quantization and the product added to the carry.
+#[derive(Copy, Clone)]
+struct Sum {
+    /// Index of the sum in the loop state, which applies to the inputs and the outputs of both the loop and its body.
+    position: usize,
+
+    /// Transformed matrix that the product reads on its left-hand side, before any block quantization.
+    rows: AtomId,
+
+    /// Product in the loop body that each iteration adds to the sum.
+    product: InstructionId,
 }
 
 /// Returns the contracting axes of a product identified by the loop recognizer.

@@ -7,7 +7,9 @@
 use ryft_core::{Array, ArrayIrValue, ArrayMemberType, AtomId, DataType, RegionRef, Typed};
 use ryft_kernels::{KernelExtension, KernelOperation};
 use ryft_mlir::DetachedBlock;
-use ryft_mlir::dialects::{arith, memref, nvvm};
+use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
+use ryft_mlir::dialects::nvvm::{SharedSpace, Tcgen05FenceKind, Tcgen05WaitKind};
+use ryft_mlir::dialects::{arith, memref};
 
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::dual::accumulation::SumOutput;
@@ -85,8 +87,8 @@ impl<'c, 't> Lowering<'c, 't> {
         let columns = plan.columns();
         let rank = self.pair_rank.take().unwrap();
         let zero = self.index(block, 0)?;
-        let producer = append(block, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::Equal, location)?)?;
-        let consumer = append(block, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::NotEqual, location)?)?;
+        let producer = append(block, arith::cmpi(rank, zero, IntegerComparisonPredicate::Equal, location)?)?;
+        let consumer = append(block, arith::cmpi(rank, zero, IntegerComparisonPredicate::NotEqual, location)?)?;
         let address = self.storage[&slot(0)].memref();
         let tensor = self.tmem_allocate_columns(block, address, TENSOR_COLUMNS)?;
 
@@ -105,7 +107,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let copy = self.shared_pointer_at(block, copy)?;
         self.initialize_barrier(block, barrier)?;
 
-        self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
+        self.tmem_fence(block, Tcgen05FenceKind::After)?;
         for setup in plan.setup() {
             match setup {
                 WholeProductSetup::StageInvariants => self.when_active(block, producer, |this, block| {
@@ -121,7 +123,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     Ok(())
                 })?,
                 WholeProductSetup::Join => {
-                    self.tmem_complete(block, nvvm::Tcgen05WaitKind::Store)?;
+                    self.tmem_complete(block, Tcgen05WaitKind::Store)?;
                     self.publish_products(block, rank)?;
                 }
             }
@@ -186,7 +188,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             )?;
                         }
                         this.publish_product_rows(block, body, &products.rows, &inputs, lane, transpose, shared)?;
-                        this.fence_async_shared_space(block, nvvm::SharedSpace::Cluster)
+                        this.fence_async_shared_space(block, SharedSpace::Cluster)
                     })?,
                     WholeProductStep::StageUpdates(order) => this.when_active(block, consumer, |this, block| {
                         let pointers =
@@ -264,7 +266,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     Ok(())
                 })?,
                 WholeProductDrain::Retire => {
-                    self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
+                    self.tmem_fence(block, Tcgen05FenceKind::Before)?;
                     self.tmem_finish_products(block, barrier)?;
                     self.tmem_release_columns(block, tensor, TENSOR_COLUMNS)?;
                 }

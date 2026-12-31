@@ -113,12 +113,14 @@ use ryft_kernels::{
     KernelParameter, KernelParameterAccess, VerifiedKernel,
 };
 use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
+use ryft_mlir::dialects::nvvm::{CtaGroupKind, ProxyKind, SharedSpace, Tcgen05FenceKind, TmaLoadMode};
+use ryft_mlir::dialects::vector::ShuffleArguments;
 use ryft_mlir::dialects::{arith, gpu, llvm, memref, nvgpu, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Type, TypeRef, UnknownLocationRef, Value};
 
 use crate::kernels::gpu::lowering::dual::split_products::SplitProductBarriers;
 use crate::kernels::gpu::lowering::module::{TMA_DESCRIPTOR_BYTES, TmaWindow, memref_type};
-use crate::kernels::gpu::lowering::pipeline::{self, MatrixCopy, Pipeline, PipelineLoad};
+use crate::kernels::gpu::lowering::pipeline::{self, MatrixCopy, Pipeline, PipelineLoad, Start};
 use crate::kernels::gpu::lowering::tmem::{RowOperation, Tmem};
 use crate::kernels::gpu::lowering::validation::{atom_use_counts, validate_array};
 use crate::kernels::gpu::lowering::{
@@ -145,7 +147,7 @@ pub(super) enum TmaLoad {
     Multicast,
 
     /// Copies a matrix input of a tensor memory product. The group says which blocks' bytes the barrier expects.
-    Matrix(nvvm::CtaGroupKind),
+    Matrix(CtaGroupKind),
 
     /// Copies a channels-last image window with one native image instruction.
     Image,
@@ -1037,7 +1039,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// overwrites it. The fence does not synchronize threads, so a barrier must follow if another thread issues the
     /// asynchronous operation.
     pub(super) fn fence_async_shared(&self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
-        self.fence_async_shared_space(block, nvvm::SharedSpace::Cta)
+        self.fence_async_shared_space(block, SharedSpace::Cta)
     }
 
     /// Emits the fence of [`fence_async_shared`](Self::fence_async_shared) for accesses through either view of shared
@@ -1045,13 +1047,13 @@ impl<'c, 't> Lowering<'c, 't> {
     pub(super) fn fence_async_shared_space(
         &self,
         block: &mut DetachedBlock<'c, 't>,
-        space: nvvm::SharedSpace,
+        space: SharedSpace,
     ) -> Result<(), Error> {
         block.append_operation(nvvm::fence_proxy(
             &[],
             &[],
             &[
-                ("kind", self.mlir_context.nvvm_proxy_kind_attribute(nvvm::ProxyKind::AsyncShared)?.as_ref()),
+                ("kind", self.mlir_context.nvvm_proxy_kind_attribute(ProxyKind::AsyncShared)?.as_ref()),
                 ("space", self.mlir_context.nvvm_shared_space_attribute(space)?.as_ref()),
             ],
             false,
@@ -1613,7 +1615,7 @@ impl<'c, 't> Lowering<'c, 't> {
             })?;
         }
 
-        self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
+        self.tmem_fence(block, Tcgen05FenceKind::Before)?;
         self.with_participants(block, issuer, |lowering, body| lowering.wait_stores(body, 0, false))
     }
 
@@ -1709,7 +1711,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     loaded = Some((start, words));
                 }
                 SplitProductStep::Release => {
-                    self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
+                    self.tmem_fence(block, Tcgen05FenceKind::Before)?;
                     if paired {
                         self.wait_split_product_reductions(block, issuer, true, barriers)?;
                     } else {
@@ -1833,7 +1835,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let pointer = self.shared_pointer_at(block, address)?;
             let mask = [0, 1, 2, 3].map(|i| (range.start + first + i) as i64);
             let mask = self.mlir_context.dense_i64_array_attribute(&mask)?;
-            let arguments = vector::ShuffleArguments { first: words, second: words, result_type, mask };
+            let arguments = ShuffleArguments { first: words, second: words, result_type, mask };
             let values = append(block, vector::shuffle(arguments, self.location)?)?;
             block.append_operation(llvm::store(values, pointer, Some(16), false, self.location)?)?;
         }
@@ -2047,7 +2049,7 @@ impl<'c, 't> Lowering<'c, 't> {
             .ok_or_else(|| Error::Invalid { message: "a packed matrix input requires its tensor map".into() })?;
         let word = self.mlir_context.signless_integer_type(32);
         let base = append(block, llvm::ptrtoint(destination, word, self.location)?)?;
-        let load = TmaLoad::Matrix(nvvm::CtaGroupKind::Cta1);
+        let load = TmaLoad::Matrix(CtaGroupKind::Cta1);
         self.packed_panels(block, matrix, window, group, ReferenceAccessMode::Read, |block, offset, coordinates| {
             let address = self.add_offset(block, base, offset)?;
             let pointer = self.shared_pointer_at(block, address)?;
@@ -2107,11 +2109,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let mut attributes = vec![("operandSegmentSizes", segments.as_ref())];
         match load {
             TmaLoad::Image | TmaLoad::Gather => {
-                let mode = if matches!(load, TmaLoad::Image) {
-                    nvvm::TmaLoadMode::Im2col
-                } else {
-                    nvvm::TmaLoadMode::TileGather4
-                };
+                let mode = if matches!(load, TmaLoad::Image) { TmaLoadMode::Im2col } else { TmaLoadMode::TileGather4 };
                 let mode = self.mlir_context.nvvm_tma_load_mode_attribute(mode)?;
                 attributes.push(("mode", mode.as_ref()));
             }
@@ -2291,10 +2289,8 @@ impl<'c, 't> Lowering<'c, 't> {
         let expected = attempt.argument(0)?.as_ref();
         let inputs = [pointer, expected, value];
         let observed = self.inline_assembly(&mut attempt, &assembly, "=h,l,h,h,~{memory}", &inputs, half.as_ref())?;
-        let failed = append(
-            &mut attempt,
-            arith::cmpi(observed, expected, arith::IntegerComparisonPredicate::NotEqual, location)?,
-        )?;
+        let failed =
+            append(&mut attempt, arith::cmpi(observed, expected, IntegerComparisonPredicate::NotEqual, location)?)?;
         attempt.append_operation(scf::condition(failed, &[observed], location)?)?;
         let mut retry = context.block(&[(half, location)]);
         let observed = retry.argument(0)?.as_ref();
@@ -2589,7 +2585,7 @@ pub(super) fn plan_bulk_reduction<Extension: KernelExtension>(
             return None;
         }
         let starts = pipeline::capture_starts(entry, None);
-        if !indices.iter().all(|index| starts[index.index()].as_ref().is_some_and(pipeline::Start::is_zero)) {
+        if !indices.iter().all(|index| starts[index.index()].as_ref().is_some_and(Start::is_zero)) {
             return None;
         }
 
@@ -3115,6 +3111,8 @@ mod tests {
         TileStream, WAIT_OPERATION_NAME, WaitOperation,
     };
     use ryft_macros::kernel;
+    use ryft_mlir::dialects::nvgpu::{DST_ELEMENTS_ATTRIBUTE, NUM_GROUPS_ATTRIBUTE};
+    use ryft_mlir::dialects::nvvm::{ProxyKind, SharedSpace};
     use ryft_mlir::{BlockArgumentRef, Context, Module, Operation, Region, Type, Value};
 
     #[cfg(feature = "xla")]
@@ -3123,6 +3121,8 @@ mod tests {
     use ryft_xla::KernelCompilerBinding;
 
     use crate::kernels::gpu::authoring::tmem_matmul;
+    use crate::kernels::gpu::lowering::module::build;
+    use crate::kernels::gpu::lowering::pipeline::MATRIX_ALIGNMENT;
     use crate::kernels::gpu::lowering::tests::{
         assert_serializes, completion_wait, evaluate, global_slot, integer_constant, is_shared, lower_module, lowering,
         producer, rejection, render_module, tma_definition,
@@ -3157,7 +3157,7 @@ mod tests {
             buffers.push((ArrayType::scalar(DataType::U64), 16));
         }
 
-        module::build(
+        build(
             mlir_context,
             &Target::new(9, 0)?,
             Launch::new(32)?,
@@ -3514,7 +3514,7 @@ mod tests {
         let ring = ArrayType::new_static(DataType::U8, [pipeline.stages() * load.bytes()]);
         let memory = SharedMemory::new(vec![(ring.clone(), 16)], DEFAULT_SHARED_MEMORY_BYTES).unwrap();
         let launch = Launch::new(32).unwrap();
-        module::build(&context, &target, launch, "tiles", &[], &memory, &[], [1, 1, 1], |block, _, shared, _| {
+        build(&context, &target, launch, "tiles", &[], &memory, &[], [1, 1, 1], |block, _, shared, _| {
             let mut lowering = lowering(&context, block.argument(3)?.as_ref(), block.argument(9)?.as_ref());
             let owner = load.output();
             lowering.storage.insert(owner, Buffer { owner, storage: Storage::Shared(shared[0]), r#type: ring });
@@ -3576,7 +3576,7 @@ mod tests {
             let definition = copy_definition(source, destination, copy);
             let module = lower_module(&context, &definition);
             let [copy] = named_operations(&module, "nvgpu.device_async_copy");
-            assert_eq!(copy.integer_attribute(nvgpu::DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value(), width);
+            assert_eq!(copy.integer_attribute(DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value(), width);
             assert_serializes(&module);
         }
     }
@@ -4361,8 +4361,7 @@ mod tests {
 
             // Otherwise the element tiles still use full vectors, while each scale row occupies its own transfer.
             let copies = named_operations::<12>(&ordinary, "nvgpu.device_async_copy");
-            let widths =
-                copies.map(|copy| copy.integer_attribute(nvgpu::DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value());
+            let widths = copies.map(|copy| copy.integer_attribute(DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value());
             assert_eq!(widths.as_slice(), [16, 16, blocks as i64, blocks as i64].repeat(3));
             let [_, _, _] = named_operations(&ordinary, "nvvm.cp.async.commit.group");
             assert_serializes(&ordinary);
@@ -4861,7 +4860,7 @@ mod tests {
         let mut waits = Vec::new();
         for operation in operations(&module) {
             if operation.name().as_str() == Ok("nvgpu.device_async_wait") {
-                waits.push(operation.integer_attribute(nvgpu::NUM_GROUPS_ATTRIBUTE).unwrap().signless_value());
+                waits.push(operation.integer_attribute(NUM_GROUPS_ATTRIBUTE).unwrap().signless_value());
             }
         }
         assert_eq!(waits, [1, 0]);
@@ -4888,8 +4887,8 @@ mod tests {
         for operation in operations(&module) {
             let name = operation.name().as_str().unwrap().to_owned();
             if name == "nvvm.fence.proxy" {
-                let kind = mlir_context.nvvm_proxy_kind_attribute(nvvm::ProxyKind::AsyncShared).unwrap();
-                let space = mlir_context.nvvm_shared_space_attribute(nvvm::SharedSpace::Cta).unwrap();
+                let kind = mlir_context.nvvm_proxy_kind_attribute(ProxyKind::AsyncShared).unwrap();
+                let space = mlir_context.nvvm_shared_space_attribute(SharedSpace::Cta).unwrap();
                 assert_eq!(operation.attribute("kind").unwrap(), Some(kind.as_ref()));
                 assert_eq!(operation.attribute("space").unwrap(), Some(space.as_ref()));
                 assert_eq!(operation.parent_operation().unwrap().unwrap().name().as_str(), Ok("gpu.launch"));
@@ -4992,11 +4991,11 @@ mod tests {
         let owner = ValueId::new(entry.id(), entry.input_ids()[0]);
         let panel = MatrixCopy::packed_input(&definition.verify().unwrap(), owner, 128).unwrap();
         let buffers = vec![
-            (ArrayType::new_static(DataType::U8, [65536]), pipeline::MATRIX_ALIGNMENT),
+            (ArrayType::new_static(DataType::U8, [65536]), MATRIX_ALIGNMENT),
             (ArrayType::scalar(DataType::U64), 16),
         ];
         let context = Context::new();
-        let module = module::build(
+        let module = build(
             &context,
             &Target::new(10, 0).unwrap(),
             Launch::new(128).unwrap(),

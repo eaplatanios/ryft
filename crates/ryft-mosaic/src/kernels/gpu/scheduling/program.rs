@@ -186,6 +186,9 @@ mod tests {
     use crate::kernels::gpu::scheduling::placement::Completion;
     use crate::kernels::gpu::scheduling::split_products::CopyWait;
 
+    use crate::kernels::gpu::scheduling::{LoopWork, RowPublication, SplitProductPlacement};
+    use crate::kernels::gpu::tests::projection_definition;
+
     use super::*;
 
     /// Builds a timeline with two publications and distinct copy and reduction drains.
@@ -253,5 +256,22 @@ mod tests {
         assert_eq!(program.actions(phase).unwrap(), &order);
         assert_eq!(&program.steps()[..6], &original[..6]);
         assert_eq!(&program.steps()[9..], &original[9..]);
+    }
+
+    #[test]
+    fn test_schedule_with_warp_program() {
+        // A two-product loop has no reduction. Reject it before handing a partial program to the caller.
+        let definition = projection_definition::<1, 32, 1>(32, 32);
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let first = body.product(0).unwrap();
+        let second = body.product(1).unwrap();
+        let schedule =
+            Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
+        let result = schedule.with_warp_program(&step, [&first, &second], [&first, &second], |_| {
+            panic!("cannot build a split-product program for a loop without a reduction")
+        });
+        assert!(result.is_err());
     }
 }

@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Changed
+
+- Replaced `Options::with_approximate_exp` and `Options::approximate_exp` with `Options::with_exponential` and
+  `Options::exponential`. Use `Exponential::Approximate` for the previous `true` setting and `Exponential::Default`
+  for `false`. Compare the selected policy with `Exponential::Default` to check whether approximation is enabled.
+
 ## [0.0.2] - 2026-12-30
 
 ### Added
