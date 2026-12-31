@@ -26,8 +26,8 @@ license.workspace = true
 
 [package.metadata.docs.rs]
 features = [
-    "checkpoints", "datasets", "optimizers", "cutile", "mosaic", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron",
-    "metal", "mps",
+    "checkpoints", "datasets", "optimizers", "cutile", "ptx", "mosaic", "cuda-12", "cuda-13", "rocm-10", "tpu",
+    "neuron", "metal", "mps",
 ]
 rustdoc-args = ["--cfg", "docsrs"]
 
@@ -58,8 +58,10 @@ ryft-triton = { workspace = true, optional = true }
 ryft-xla = { workspace = true, optional = true }
 
 [dev-dependencies]
+libloading.workspace = true
 ryft-models.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 
 [features]
@@ -102,6 +104,7 @@ metal = ["xla", "ryft-xla/metal"]
 mps = ["xla", "ryft-xla/mps"]
 
 cutile = ["cuda", "xla", "ryft-cuda/cutile"]
+ptx = ["cuda", "ryft-cuda/ptx"]
 mosaic = ["xla", "dep:ryft-mosaic", "ryft-models?/mosaic"]
 triton = ["dep:ryft-triton"]
 
@@ -193,6 +196,16 @@ path = "examples/kernels/paged_decode/main.rs"
 [[example]]
 name = "kernels_prompt_tree_attention"
 path = "examples/kernels/prompt_tree_attention/main.rs"
+
+[[example]]
+name = "kernels_ptx_attention"
+path = "examples/kernels/ptx_attention/main.rs"
+required-features = ["ptx"]
+
+[[example]]
+name = "kernels_ptx_matrix_product"
+path = "examples/kernels/ptx_matrix_product.rs"
+required-features = ["ptx"]
 
 [[example]]
 name = "kernels_rules"

@@ -34,6 +34,7 @@ or newer driver on 64-bit Linux or Windows.
 - Pack [MXFP8](#fused-mxfp8-quantization) and [NVFP4](#fused-nvfp4-quantization) inputs for forward and backward
   matrix products with `xla`.
 - [Compile a portable kernel](#cutile-compilation) into a cubin and its argument bindings with `cutile`.
+- [Schedule a kernel by hand](#ptx-kernels) from Rust, down to warps, barriers and tensor cores, with `ptx`.
 - [Embed an artifact in XLA](#xla-integration) with `xla` to run it as part of a Ryft program.
 
 For a step-by-step introduction, read [CUDA][guide-cuda] in the [Ryft guide][guide].
@@ -146,9 +147,18 @@ respectively. The PTX comparison also recognizes Thor devices that report comput
 Framework integrations must provide an accurate ABI, valid memory extents, access permissions and aliasing, and correct
 stream ordering. Keep allocations and external resources alive until GPU completion. This includes a launch that returns
 `Error::Submission`, since the driver may have enqueued the kernel before reporting a failure. Retrying it could repeat
-its writes. Supported arguments are non-null device pointers and the scalar types in `CudaScalarType`. Default streams,
-optional null pointers, by-value aggregates, cooperative launches, and runtime cluster configuration are outside this
-API.
+its writes. Supported arguments are non-null device pointers, the scalar types in `CudaScalarType` and tensor maps.
+Default streams, optional null pointers, other by-value aggregates, cooperative launches, and clusters configured at
+launch are outside this API.
+
+Kernels that move tiles with the Tensor Memory Accelerator can take a tensor map by value. Describe the array and its
+tiles with `CudaTensorMapLayout` and encode the map with `CudaKernelLauncher::encode_tensor_map` while the context of
+the launch is current. The map borrows the array.
+
+A kernel that runs in clusters must fix their shape with the PTX directive `.reqnctapercluster`. Declare the same shape
+with `CudaKernelArtifact::with_cluster` to reject a mismatched image or an indivisible grid before anything is enqueued.
+Use `CudaKernelLauncher::resources` to compare the registers, spills and shared memory of a loaded kernel with what its
+compiler planned for.
 
 ### Preparing and Reusing a Launcher
 
@@ -337,6 +347,10 @@ select it for the entire session.
 Use `ryft::cuda::xla::CudaKernelCustomCallAdapter` to describe an existing artifact as an XLA custom call. For trusted
 raw calls and executables restored from bytes, install the handler through `RuntimeExtensions` using
 `unsafe { ryft::cuda::xla::runtime_provider() }` or `runtime_provider_with_cache_limits`.
+
+To pass an array as a tensor map, bind the argument with `CudaKernelParameterBinding::TensorMap`. One array can supply
+several arguments, for example a tensor map and its address. The adapter documentation lists the supported layouts and
+the limits of a call.
 
 For direct execution of an extracted artifact, pass `KernelCustomCall::operation()` to
 `CudaKernelCustomCallAdapter::from_custom_call`. Its semantic digest identifies the inputs that a subdivided map reads.
@@ -890,6 +904,53 @@ execution after reloading a serialized program. Other admitted targets still nee
 The physical ABI and indexing follow NVIDIA's [compilation and export documentation][export],
 [CUDA Tile launch contract][launch], and [cuTile data model][data].
 
+## PTX Kernels
+
+Write CUDA kernels in Rust, at the level of PTX instructions. The `ptx` feature generates PTX and does not load PTX
+files. To launch a PTX file, see the [introduction](#introduction).
+
+With cuTile, a kernel says what to compute and the compiler chooses the schedule. Use `ryft::cuda::kernels::ptx` when
+you need to choose it yourself, for example to overlap copies, matrix products and scalar work in different warps of a
+block. An ordinary Rust closure records values, branches, loops and barriers. Ryft checks the complete program and
+prints PTX in the recorded order. The two modules share the artifacts and the launcher but not the kernel definitions.
+Prefer cuTile unless you have measured that its schedule limits your kernel.
+
+Run `cargo add ryft --features ptx`. This feature enables `cuda` but not `xla`. The only target is `sm_100a`, which
+includes the B200. Printing the PTX of a kernel needs no GPU and no toolkit. The following kernel squares 32 samples in
+the threads of one warp.
+
+```rust
+use ryft::cuda::kernels::ptx::{Error, KernelSignature, Program, SpecialRegister, Target, WarpLayout};
+
+fn main() -> Result<(), Error> {
+    let mut signature = KernelSignature::new("square");
+    let samples = signature.pointer::<f32>("samples", 4);
+    let squares = signature.pointer::<f32>("squares", 4);
+
+    let program = Program::trace(&signature, &WarpLayout::uniform(1), |k| {
+        let thread = k.special(SpecialRegister::ThreadIndex);
+        let sample = k.parameter(samples).offset(thread).load();
+        k.parameter(squares).offset(thread).store(sample * sample);
+        Ok(())
+    })?;
+
+    let ptx = program.verify(Target::Sm100a)?.emit(None)?;
+    println!("{}", ptx.text());
+    Ok(())
+}
+```
+
+To launch a kernel, pass the verified program and its grid to `Assembler::assemble`. It runs `ptxas` (tested with CUDA
+13.2 and 13.4) and returns an `AssembledKernel`. Its `artifact()` is a `CudaKernelArtifact` whose arguments follow the
+order of the signature. Set `RYFT_PTXAS` to select the binary. The caller creates the CUDA context, the stream and the
+device memory, passes them in a `CudaKernelLaunch` and calls the unsafe functions `CudaKernelLauncher::launch` and
+`shutdown`, as [the device of the examples][ptx-device] does. The [Gram matrix example][ptx-example] introduces roles,
+transaction barriers and tensor memory. The API reference explains how to [inspect and tune][ptx-tuning] a kernel and
+lists the [limits][ptx-limits] of the module and what it does not check.
+
+`Elementwise` takes elementwise formulas from a verified portable kernel definition, for example from one that automatic
+differentiation produced. It is part of the `ptx` feature of `ryft`. With `ryft-cuda` alone, also enable `kernels`.
+
 ## Verification
 
 Run the following checks from a Ryft checkout. Portable unit tests exercise the real driver adapter through function
@@ -900,8 +961,11 @@ and cleanup failures.
 cargo test -p ryft-cuda --lib
 cargo test -p ryft-cuda --features cutile --lib
 cargo test -p ryft-cuda --features cutile,xla --lib xla::
+cargo test -p ryft-cuda --features ptx --lib kernels::ptx::
 cargo test -p ryft-cuda --features cutile,xla --doc
+cargo test -p ryft-cuda --features ptx,kernels --doc
 cargo clippy -p ryft-cuda --all-targets --features cutile,xla --no-deps -- -D warnings
+cargo clippy -p ryft-cuda --all-targets --features ptx,kernels --no-deps -- -D warnings
 cargo +nightly fmt -p ryft-cuda --check
 ```
 
@@ -981,6 +1045,10 @@ RYFT_TEST_EXECUTION_PLATFORM=cuda-13 RYFT_PJRT_RUN_CUTILE_KERNELS=1 \
 [lib]: https://docs.rs/crate/ryft-cuda/latest/source/src/lib.rs
 [mxfp8]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mxfp8.rs
 [mxfp8-source]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mxfp8.cu
+[ptx-device]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_device.rs
+[ptx-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_matrix_product.rs
+[ptx-limits]: https://docs.rs/ryft-cuda/latest/ryft_cuda/kernels/ptx/index.html#limits
+[ptx-tuning]: https://docs.rs/ryft-cuda/latest/ryft_cuda/kernels/ptx/index.html#inspection-and-tuning
 [nvfp4]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/nvfp4.rs
 [nvfp4-source]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/nvfp4.cu
 [transformer-engine]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/transformer_engine.rs

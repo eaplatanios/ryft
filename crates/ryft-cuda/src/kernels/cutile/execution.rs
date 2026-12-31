@@ -377,8 +377,8 @@ impl Resources {
     fn launch(&self) -> Result<(), Error> {
         self.with_context(|| {
             let mut arguments = Vec::with_capacity(self.compiled.arguments().len());
-            for &binding in self.compiled.arguments() {
-                arguments.push(match binding {
+            for binding in self.compiled.arguments() {
+                arguments.push(match *binding {
                     CudaKernelParameterBinding::Scalar(value) => CudaKernelArgument::Scalar(value),
                     CudaKernelParameterBinding::Array(index) => {
                         let pinned = match self.slots[index] {
@@ -390,6 +390,9 @@ impl Resources {
                         // SAFETY: The external reference keeps this address stable through stream completion.
                         unsafe { CudaDevicePointer::from_c_api(pinned.pointer as *mut _)? }.into()
                     }
+
+                    // Compiled kernels only receive the addresses of tensor maps.
+                    CudaKernelParameterBinding::TensorMap { .. } => unreachable!(),
                 });
             }
 

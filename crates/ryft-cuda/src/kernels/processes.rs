@@ -1,7 +1,7 @@
 //! Bounded execution of the tools of a CUDA toolkit.
 //!
-//! The cuTile and native compilers run different assemblers of the same toolkit. Both give a tool a private directory,
-//! a fixed environment and a deadline, and both must stop everything that the tool started before they read its output.
+//! The cuTile and PTX compilers run different assemblers of the same toolkit. Both give a tool a private directory, a
+//! fixed environment and a deadline, and both must stop everything that the tool started before they read its output.
 //! [`ProcessLimits`] provides these steps, and each compiler converts [`ProcessError`] into its own error type.
 
 use std::fs::{self, File};

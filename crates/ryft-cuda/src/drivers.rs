@@ -2558,7 +2558,7 @@ pub(super) mod tests {
         let layout = CudaTensorMapLayout::new(CudaScalarType::BF16, [128, 64, 8], [256, 16_384], [64, 32, 1])
             .with_swizzle(CudaTensorMapSwizzle::Bytes128)
             .with_l2_promotion(CudaTensorMapL2Promotion::Bytes128)
-            .with_fill(CudaTensorMapFill::Nan);
+            .with_fill(CudaTensorMapFill::NaN);
         assert_eq!(driver.encode_tensor_map(0x1000, &layout), Ok(ffi::CudaTensorMapDescriptor([7; 16])));
         assert_eq!(
             STATE.with_borrow(|state| state.tensor_map.clone()),

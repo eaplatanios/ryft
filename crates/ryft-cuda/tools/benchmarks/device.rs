@@ -79,6 +79,11 @@ macro_rules! define_frame {
                         unsafe { $cuda::CudaDevicePointer::from_c_api(address as *mut c_void)? }.into()
                     }
                     $cuda::CudaKernelParameterBinding::Scalar(value) => $cuda::CudaKernelArgument::from(value),
+                    #[allow(unreachable_patterns)]
+                    _ => {
+                        // The baseline can precede tensor map bindings, which compiled kernels never use.
+                        unreachable!()
+                    }
                 });
             }
 

@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Added the `s3` feature, which enables `object-store` and lets `ryft::FileSystemPath::parse` open `s3://` URLs.
+- Added the `ptx` feature, which enables `cuda` and exposes `ryft::cuda::kernels::ptx` for writing CUDA kernels in Rust,
+  at the level of PTX instructions. The `kernels_ptx_matrix_product` example introduces it with a Gram matrix product,
+  and the `kernels_ptx_attention` example uses it for causal attention and its pullback. Both need a B200 to run their
+  kernels.
 
 ## [0.0.5] - 2026-12-30
 

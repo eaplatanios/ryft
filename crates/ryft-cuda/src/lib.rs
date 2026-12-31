@@ -14,6 +14,12 @@
 //! local kernel requires `tileiras` from CUDA 13.3 or newer. Kernels that read or write peer buffers on two NVLink
 //! devices use Tile IR 13.5 and the `collectives::CudaPeerKernel` launcher. Restoring a cubin needs no toolkit.
 //!
+//! Enable `ptx` to write CUDA kernels in Rust, at the level of PTX instructions. A kernel controls its warps, copies,
+//! tensor memory and synchronization directly. `kernels::ptx` checks it and prints it as PTX without a toolkit.
+//! Assembling it requires `ptxas`. Together with `ptx`, the `kernels` feature adds `kernels::ptx::Elementwise`, which
+//! turns elementwise formulas of a verified portable kernel definition into PTX instructions. `collectives` includes
+//! `kernels`.
+//!
 //! On 64-bit Linux, `collectives` enables a two-device `BF16` all-gather and matrix product. Both `cutile` and `xla`
 //! include `collectives`. The provider owns its storage and streams and loads NCCL 2 and cuBLAS 13 on first use.
 //!
@@ -31,7 +37,11 @@
 //!   with any recorded `sm_<N>` target as described on [`CudaKernelArtifact::cubin_architecture`].
 //! - [`CudaKernelLaunch`] represents one execution frame. It borrows an external [`CudaStream`] and contains ordered
 //!   [`CudaKernelArgument`] values. Device pointer arguments borrow [`CudaDevicePointer`] values, while scalar
-//!   arguments own [`CudaScalarValue`] storage bits.
+//!   arguments own [`CudaScalarValue`] storage bits. A [`CudaTensorMap`] argument owns an encoded descriptor of tiles
+//!   and borrows the array that the descriptor addresses. [`CudaTensorMapLayout`] describes the tiles and
+//!   [`CudaKernelLauncher::encode_tensor_map`] encodes them.
+//! - [`CudaKernelResources`] pairs the resources that an artifact requests with those that the driver reports for the
+//!   loaded function, including registers, spills and the required cluster. See [`CudaKernelLauncher::resources`].
 //! - [`CudaKernelLauncher`] is configured with a required [`CudaVersion`] and optional [`CudaKernelCacheLimits`], loads
 //!   a compatible NVIDIA driver API, validates artifacts and launch frames, checks the artifact target against the
 //!   [`CudaComputeCapability`] of the current device on every [`CudaKernelLauncher::preload`],
@@ -61,11 +71,14 @@
 //! grid and thread block changes reuse the same cached function while a different dynamic shared memory size selects
 //! its own configured function.
 //!
-//! Launches accept explicitly owned non-default streams, non-null device pointers, and the listed scalar types. Null
-//! and default stream handles, optional null pointer arguments, by-value aggregates, cooperative launches, and runtime
-//! cluster configuration are outside this API. The launcher rejects a capturing stream before cache mutation. Callers
-//! must keep launcher-managed modules out of their own graphs and prevent stream capture throughout a context while
-//! loading or unloading modules, including during explicit cleanup and destruction.
+//! Launches accept explicitly owned non-default streams, non-null device pointers, the listed scalar types and tensor
+//! maps. A kernel that runs in clusters must fix their shape with the PTX `.reqnctapercluster` directive. Declare the
+//! same shape with [`CudaKernelArtifact::with_cluster`] to have launches checked against it. Such a kernel can also
+//! claim further clusters of its grid with cluster launch control. Null and default stream handles, optional null
+//! pointer arguments, other by-value aggregates, cooperative launches, and clusters configured at launch are outside
+//! this API. The launcher rejects a capturing stream before cache mutation. Callers must keep launcher-managed modules
+//! out of their own graphs and prevent stream capture throughout a context while loading or unloading modules,
+//! including during explicit cleanup and destruction.
 //!
 //! For direct CUDA graph replay, use [`CudaKernelGraph::capture`] with a non-capturing stream. It validates and
 //! prepares every launch before it begins its own capture. [`CudaKernelGraph::launch`] submits the sequence again
@@ -135,12 +148,15 @@ pub mod xla;
 
 pub use artifacts::{
     CudaArtifactFormat, CudaComputeCapability, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions,
-    CudaKernelParameterType, CudaScalarType,
+    CudaKernelParameterType, CudaKernelResources, CudaScalarType,
 };
 pub use errors::Error;
 pub use graphs::CudaKernelGraph;
 pub use launchers::{CudaKernelCacheLimits, CudaKernelCacheStatistics, CudaKernelLauncher};
-pub use launches::{CudaDevicePointer, CudaKernelArgument, CudaKernelLaunch, CudaScalarValue, CudaStream};
+pub use launches::{
+    CudaDevicePointer, CudaKernelArgument, CudaKernelLaunch, CudaScalarValue, CudaStream, CudaTensorMap,
+    CudaTensorMapFill, CudaTensorMapL2Promotion, CudaTensorMapLayout, CudaTensorMapSwizzle,
+};
 pub use versions::CudaVersion;
 
 #[cfg(any(feature = "cutile", feature = "xla"))]
@@ -174,6 +190,11 @@ mod tests {
     /// Creates the standard synthetic cubin artifact with the supplied flattened parameters.
     pub(super) fn test_artifact(parameters: Vec<CudaKernelParameterType>) -> CudaKernelArtifact {
         test_artifact_with_bytes(test_cubin(100, &[1, 2, 3]), parameters)
+    }
+
+    /// Supplies typical driver-reported resources for a synthetic function that requires clusters of `cluster` blocks.
+    pub(super) fn test_resources(artifact: &CudaKernelArtifact, cluster: Option<[u32; 3]>) -> CudaKernelResources {
+        CudaKernelResources::new(artifact, 16, 1_024, 64, 256, cluster)
     }
 
     /// Creates a synthetic CUDA ELF64 image with the supplied `payload`. Its ABI v7 header records `architecture` in

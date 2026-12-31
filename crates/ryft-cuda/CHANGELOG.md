@@ -8,6 +8,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added the `ptx` feature and `kernels::ptx` for writing CUDA kernels in Rust, at the level of PTX instructions.
+  The author schedules warps, instructions and synchronization directly. The module checks complete programs, prints
+  deterministic PTX for `sm_100a` and assembles it. `AssembledKernel::artifact` returns the `CudaKernelArtifact`. See
+  the `kernels_ptx_matrix_product` example of `ryft`.
+- Added the `kernels` feature, which `collectives` includes. Together with `ptx`, it adds `kernels::ptx::Elementwise`
+  for PTX kernels that take their formulas from a verified portable definition, and `kernels::ptx::PTX_LANGUAGE_SHA256`,
+  a digest of the module for the configuration keys of their compilers.
+- Added `CudaTensorMap` and `CudaKernelArgument::TensorMap` for kernels that take tensor maps by value. Describe the
+  tiles with `CudaTensorMapLayout` and encode them with `CudaKernelLauncher::encode_tensor_map`.
+- Added `CudaKernelArtifact::with_cluster`. Launches and captured graphs reject an image that requires a different
+  cluster shape and a grid that does not consist of whole clusters. XLA custom calls and cuTile kernels bound to a PTX
+  entry preserve the declaration.
+- Added `CudaKernelParameterBinding::TensorMap` for artifacts with tensor maps in XLA programs. The handler encodes the
+  map for the buffer of each execution. An array can now supply several arguments of one kernel.
+- Added `CudaKernelLauncher::resources`, which reports the registers, local memory, shared memory, thread limit and
+  cluster shape of a loaded kernel.
+
+### Changed
+
+- `CudaKernelArgument`, `CudaKernelParameterType` and `CudaKernelParameterBinding` each have the new variant
+  `TensorMap`, so exhaustive matches need another arm.
+- `CudaKernelArgument::r#type` now borrows the argument.
+- `CudaKernelParameterBinding` no longer implements `Copy`, and `CudaKernelParameterBinding::r#type` borrows the
+  binding.
+- Loading a kernel that must run in clusters without fixing their shape now fails with `Error::InvalidArgument`. A
+  launch previously failed with `Error::Submission`. A block with more threads than the loaded kernel supports is also
+  rejected before it is enqueued.
+
 ## [0.0.2] - 2026-12-30
 
 ### Added

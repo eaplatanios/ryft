@@ -212,6 +212,9 @@ save its state, run `cargo add ryft --features checkpoints,optimizers`.
 - **`rocm-10`** enables `rocm` and `xla` and selects the ROCm PJRT plugin.
 - **`tpu`, `neuron`, `metal` and `mps`** enable XLA and request the corresponding device plugins.
 - **`cutile`** enables `cuda` and `xla` and exposes the cuTile kernel compiler through `ryft::cuda::kernels::cutile`.
+- **`ptx`** enables `cuda` and exposes `ryft::cuda::kernels::ptx` for writing CUDA kernels in Rust, at the level of PTX
+  instructions. A kernel controls its warps, shared memory, bulk copies and tensor cores. Assembling it needs `ptxas`
+  from the CUDA toolkit.
 - **`mosaic`** enables XLA and exposes the Mosaic compiler through [`ryft::mosaic`][ryft-mosaic]. A kernel author can
   select loads and products in a verified loop and attach a schedule to that kernel.
 - **`triton`** exposes [`ryft::triton`][ryft-triton]. Enable `cuda`, `rocm` or both to select the artifact backends.
