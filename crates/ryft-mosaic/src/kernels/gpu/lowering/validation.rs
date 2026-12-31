@@ -817,6 +817,7 @@ impl Plan {
             pointwise_stores: None,
             unjoined_stores: HashSet::new(),
             partitioned_store: None,
+            partitioned_copies: false,
             bulk_stores: if options.has_peers() { HashMap::new() } else { plan_bulk_stores(kernel, target, launch) },
             instruction_scratch: Vec::new(),
             uses_tmem: false,
@@ -2630,6 +2631,10 @@ impl Plan {
                 let last = self.defer_window_copies(kernel, options, &mut skip_storage, &mut depths);
                 if let Some(last) = last {
                     self.plan_window_stores(kernel, last, &depths);
+                    self.partitioned_copies = target.compute_capability() == (10, 0)
+                        && !options.tma()
+                        && !self.choices.dynamic_grid()
+                        && self.can_partition_copies(kernel, &depths);
                 }
             }
             if matrix_pairs > 0 && !self.pipelines.contains_key(&region.id()) {
@@ -3268,7 +3273,13 @@ impl Plan {
                     });
                 }
                 validate_array(scratch.referent())?;
-                self.storage.push((ValueId::new(id.region(), instruction.outputs()[0]), scratch.referent().clone()));
+                let mut storage = scratch.referent().clone();
+                if self.partitioned_copies {
+                    let mut dimensions = shape(&storage)?;
+                    dimensions[0] /= 2;
+                    storage = ArrayType::new_static(storage.data_type(), dimensions);
+                }
+                self.storage.push((ValueId::new(id.region(), instruction.outputs()[0]), storage));
             }
             KernelOperation::Extension(extension) => match extension.operation() {
                 GpuOperation::Native(block) => {
@@ -6328,6 +6339,7 @@ mod tests {
                 let value = ValueId::new(entry.id(), first.outputs()[0]);
                 assert_eq!(plan.storage.iter().any(|(id, _)| *id == value), overwrite);
                 assert_eq!(plan.partitioned_store.is_some(), !overwrite);
+                assert!(!plan.partitioned_copies);
 
                 if !overwrite {
                     assert_eq!(plan.storage.iter().filter(|(_, array)| *array == tile).count(), 2);

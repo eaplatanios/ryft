@@ -51,7 +51,7 @@ use crate::kernels::gpu::lowering::pipeline::MatrixCopy;
 use crate::kernels::gpu::lowering::tmem::Tmem;
 use crate::kernels::gpu::lowering::validation::{array_type, atom_use_counts, is_complete_window, read_only};
 use crate::kernels::gpu::lowering::{
-    Buffer, DeferredStore, KernelValue, Lowered, Lowering, Participants, Plan, Reference, StoreWindow, append,
+    Buffer, DeferredStore, KernelValue, Lowered, Lowering, Participants, Plan, Reference, StoreWindow, append, arrays,
     element_count, pipeline,
 };
 use crate::kernels::gpu::operations::GpuExtension;
@@ -447,6 +447,89 @@ impl Plan {
         {
             self.pointwise_stores = Some(InstructionId::new(entry.id(), last.index() - 1));
         }
+    }
+
+    /// Propagates the partition of the single terminal store back through the pointwise expression. Each leaf must be a
+    /// completed copy into a private allocation with no other readers. Replacing a logical index by the local index is
+    /// valid only if every node uses the same shape and needs no intermediate storage. A coordinate generator or a
+    /// second source of indices breaks that property.
+    pub(super) fn can_partition_copies<Extension: GpuExtension>(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        depths: &[u8],
+    ) -> bool {
+        let Some(store) = self.partitioned_store else { return false };
+        let definition = kernel.definition();
+        let entry = definition.body().entry_region_ref();
+        let terminal = entry.instructions()[store.index()].inputs()[1];
+        let output = array_type(entry, terminal);
+        let Some(shape) = output.static_shape() else { return false };
+        let &[rows, columns] = shape.dimensions() else { return false };
+
+        // Each half must fill whole rounds of aligned 16-byte transfers.
+        let threads = self.launch.threads_per_block() as usize;
+        if self.launch.blocks_per_cluster() != 2
+            || !definition.operation().grid().axes().is_empty()
+            || self.choices.copy_warp()
+            || !rows.is_multiple_of(2)
+            || !columns.is_multiple_of(4)
+            || rows == 0
+            || columns == 0
+            || !(rows / 2 * columns).is_multiple_of(4 * threads)
+        {
+            return false;
+        }
+
+        let mut fresh = HashSet::new();
+        let mut copied = HashSet::new();
+        let mut local = HashSet::new();
+        for instruction in &entry.instructions()[..store.index()] {
+            let inputs = instruction.inputs();
+            match instruction.operation() {
+                KernelOperation::Scratch(scratch)
+                    if scratch.referent().shape() == output.shape()
+                        && matches!(scratch.referent().data_type(), DataType::F32 | DataType::I32 | DataType::U32) =>
+                {
+                    fresh.insert(instruction.outputs()[0]);
+                }
+                KernelOperation::AsyncCopy(copy)
+                    if copy.source_transforms().is_empty() && copy.destination_transforms().is_empty() =>
+                {
+                    let Some(index) = entry.input_ids().iter().position(|&input| input == inputs[0]) else {
+                        return false;
+                    };
+
+                    let Some(source) = definition.operation().parameters().get(index) else { return false };
+
+                    if source.r#type().shape() != output.shape()
+                        || !is_complete_window(kernel, index, KernelParameterAccess::ReadOnly)
+                        || source.mapping().block_shape() != shape.dimensions()
+                        || !fresh.remove(&inputs[1])
+                    {
+                        return false;
+                    }
+
+                    copied.insert(inputs[1]);
+                }
+                KernelOperation::Wait(_) => {}
+                KernelOperation::Portable(ArrayIrOperation::ReferenceRead(read))
+                    if read.transforms().is_empty() && copied.remove(&inputs[0]) =>
+                {
+                    local.insert(instruction.outputs()[0]);
+                }
+                KernelOperation::Portable(ArrayIrOperation::Array(operation))
+                    if arrays::is_pointwise(operation)
+                        && inputs.iter().all(|input| local.contains(input))
+                        && depths[instruction.outputs()[0].index()] > 0
+                        && array_type(entry, instruction.outputs()[0]).shape() == output.shape() =>
+                {
+                    local.insert(instruction.outputs()[0]);
+                }
+                _ => return false,
+            }
+        }
+
+        fresh.is_empty() && copied.is_empty() && local.contains(&terminal)
     }
 
     /// Finds stores in the entry region that need no join because the next instruction is an independent store.

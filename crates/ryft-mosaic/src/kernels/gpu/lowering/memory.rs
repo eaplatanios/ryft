@@ -260,6 +260,10 @@ pub(super) enum CopyToken<'c, 't> {
     /// needs only the block barrier that publishes the data.
     Group(ValueId),
 
+    /// An ordinary group whose entire destination is private to this block. The first wait publishes all such groups
+    /// in the block. Every consumer follows the final wait.
+    Partitioned,
+
     /// Transaction barrier of one TMA copy or native transfer. `barrier` points to its shared storage, and `owner`
     /// identifies it in the synchronization record. This is the token of the copy or the result of the transfer.
     Tma { barrier: KernelValue<'c, 't>, owner: ValueId },
@@ -267,6 +271,9 @@ pub(super) enum CopyToken<'c, 't> {
 
 /// Which threads issue a transfer when the ordinary block assignment does not apply.
 pub(super) enum CopyRole {
+    /// Copy the same half that this block will read when it writes a partitioned pointwise expression.
+    Partitioned,
+
     /// Prefetch a matrix input using the last `n` threads, with wider transfers on aligned rows.
     Matrix(u32),
 
@@ -354,7 +361,8 @@ impl<'c, 't> Lowering<'c, 't> {
     /// # Parameters
     ///
     ///   - `source`: Global view from [`copy_source`](Self::copy_source).
-    ///   - `destination`: Shared view with a static selection and the same element type and count as the source.
+    ///   - `destination`: Static shared selection with the same element type as the source. A partitioned transfer
+    ///     writes half the source rows. Other transfers write all rows.
     ///   - `token`: Canonical value that identifies the copy in the queue of groups or among the TMA descriptors.
     ///   - `role`: Threads assigned to the copy. [`None`] uses the block's copy warp if it has one, or every thread
     ///     otherwise. A matrix prefetch of `F16` or `BF16` rows with a stride divisible by eight moves 16 bytes at a
@@ -378,9 +386,13 @@ impl<'c, 't> Lowering<'c, 't> {
             return Err(copy_error("native async copies require a global source and a shared destination"));
         }
 
-        let count = element_count(&source.shape);
+        let partitioned = matches!(role, Some(CopyRole::Partitioned));
+        let count = element_count(&destination.shape);
         let data_type = source.buffer.r#type.data_type();
-        if data_type != destination.buffer.r#type.data_type() || count != element_count(&destination.shape) {
+        let source_count = element_count(&source.shape);
+        if data_type != destination.buffer.r#type.data_type()
+            || source_count != if partitioned { 2 * count } else { count }
+        {
             return Err(copy_error("native async copies require matching element counts and types"));
         }
 
@@ -402,10 +414,16 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             Some(CopyRole::Threads(threads)) => threads,
             Some(CopyRole::Matrix(count)) => self.copy_threads(count),
-            None => self.copy_threads(self.synchronization[0].participants().get()),
+            Some(CopyRole::Partitioned) | None => self.copy_threads(self.synchronization[0].participants().get()),
         };
+
         let thread = threads.start;
         let descriptor = self.tma_descriptors.get(&(token, TmaWindow::Whole)).copied();
+
+        if partitioned && (descriptor.is_some() || self.pair_rank.is_none() || !count.is_multiple_of(4)) {
+            return Err(copy_error("a partitioned copy requires two ordinary transfers of complete rows"));
+        }
+
         if descriptor.is_some() {
             return self.tma_copy(block, source, destination, token, descriptor, thread);
         }
@@ -427,12 +445,16 @@ impl<'c, 't> Lowering<'c, 't> {
             _ => 1,
         };
 
+        if partitioned && (width != 4 || !count.is_multiple_of(4 * threads.len())) {
+            return Err(copy_error("each rank must copy whole rounds of aligned 16-byte vectors"));
+        }
+
         let transfers = count / width;
         if transfers != 0 && self.copy_groups.len() == self.copy_depth {
             self.wait_groups(block, self.copy_depth - 1)?;
         }
 
-        self.copy_vectors(block, source, destination, width, threads)?;
+        self.copy_vectors(block, source, destination, width, threads, partitioned)?;
 
         if !count.is_multiple_of(width) {
             // Do not round the physical read up to another pair. The same publication barrier that follows the wait
@@ -465,14 +487,15 @@ impl<'c, 't> Lowering<'c, 't> {
         let group = append(block, nvgpu::device_async_create_group(&[], self.location)?)?;
         self.copy_groups.push((token, group));
 
-        Ok(CopyToken::Group(token))
+        Ok(if partitioned { CopyToken::Partitioned } else { CopyToken::Group(token) })
     }
 
     /// Issues the aligned part of a transfer without committing it. The caller chooses which transfers to commit as a
     /// group and copies any remaining element that does not fill a transfer.
     ///
     /// Transfer `i` moves `width` consecutive elements and belongs to thread `threads.start + i % threads.len()`.
-    /// The other threads skip the loop. Both references must have a static slice selection.
+    /// The other threads skip the loop. Both references must have a static slice selection. For a partitioned
+    /// copy, rank one reads the second half of the source and both blocks start at local element zero.
     fn copy_vectors(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -480,6 +503,7 @@ impl<'c, 't> Lowering<'c, 't> {
         destination: &Reference<'c, 't>,
         width: usize,
         threads: Range<u32>,
+        partitioned: bool,
     ) -> Result<(), Error> {
         let Some(ArrayReferenceTransform::Slice { axes: from }) = source.static_transform.as_ref() else {
             unreachable!()
@@ -489,20 +513,23 @@ impl<'c, 't> Lowering<'c, 't> {
         };
 
         self.record_access(&source.buffer, ReferenceAccessMode::Read);
-        let transfers = element_count(&source.shape) / width;
+        let count = element_count(&destination.shape);
+        let transfers = count / width;
         let participants = self.synchronization[0].participants().get();
         let producers = threads.len();
         let start = threads.start;
         for thread in threads.clone() {
             for index in ((thread - start) as usize..transfers).step_by(producers) {
-                self.record_synchronization(
-                    None,
-                    thread,
-                    SynchronizationEvent::AsyncCopy {
-                        source: (source.buffer.owner, copy_element(index * width, from, width)),
-                        destination: (destination.buffer.owner, copy_element(index * width, to, width)),
-                    },
-                )?;
+                let issue = |start| SynchronizationEvent::AsyncCopy {
+                    source: (source.buffer.owner, copy_element(start + index * width, from, width)),
+                    destination: (destination.buffer.owner, copy_element(index * width, to, width)),
+                };
+                if partitioned {
+                    self.record_synchronization(Some(0), thread, issue(0))?;
+                    self.record_synchronization(Some(1), thread, issue(count))?;
+                } else {
+                    self.record_synchronization(None, thread, issue(0))?;
+                }
             }
         }
 
@@ -537,6 +564,13 @@ impl<'c, 't> Lowering<'c, 't> {
                 (first, self.index(block, producers)?)
             };
 
+            let start = if partitioned {
+                let half = self.index(block, count)?;
+                Some(append(block, arith::muli(self.pair_rank.unwrap(), half, self.location)?)?)
+            } else {
+                None
+            };
+
             self.strided(block, first, transfers, stride, |lowering, body, index| {
                 let index = if width == 1 {
                     index
@@ -544,7 +578,14 @@ impl<'c, 't> Lowering<'c, 't> {
                     let width = lowering.index(body, width)?;
                     append(body, arith::muli(index, width, lowering.location)?)?
                 };
-                let (source_offset, _) = lowering.address(body, source, index)?;
+
+                let source_index = if let Some(start) = start {
+                    append(body, arith::addi(start, index, lowering.location)?)?
+                } else {
+                    index
+                };
+
+                let (source_offset, _) = lowering.address(body, source, source_index)?;
                 let (destination_offset, _) = lowering.address(body, destination, index)?;
                 body.append_operation(nvgpu::device_async_copy(
                     destination.buffer.memref(),
@@ -556,6 +597,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     false,
                     lowering.location,
                 )?)?;
+
                 Ok(())
             })?;
         }
@@ -819,7 +861,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let mut source = self.window(body, source, &starts, &dimensions)?;
                 source.static_transform = transform;
                 let threads = self.copy_threads(self.synchronization[0].participants().get());
-                self.copy_vectors(body, &source, &destination, load.width(), threads)?;
+                self.copy_vectors(body, &source, &destination, load.width(), threads, false)?;
                 if let (Some(valid), Some(mut body)) = (valid, guarded) {
                     body.append_operation(scf::r#yield(&[], self.location)?)?;
                     issue.append_operation(scf::r#if(valid, &[], body.try_into()?, None, self.location)?)?;
@@ -1126,6 +1168,14 @@ impl<'c, 't> Lowering<'c, 't> {
     pub(super) fn wait(&mut self, block: &mut DetachedBlock<'c, 't>, token: CopyToken<'c, 't>) -> Result<(), Error> {
         let token = match token {
             CopyToken::Group(token) => token,
+            CopyToken::Partitioned => {
+                // A capacity wait runs before a new issue, so it never leaves the queue empty at a lexical wait.
+                // Only an earlier publication can already have drained every group.
+                if !self.copy_groups.is_empty() {
+                    self.block_barrier(block)?;
+                }
+                return Ok(());
+            }
             CopyToken::Tma { barrier, owner } => {
                 let event = SynchronizationEvent::WaitBarrier { barrier: owner, generation: 0 };
                 self.record_uniform_synchronization(event)?;
@@ -3671,7 +3721,7 @@ mod tests {
         let mlir_context = Context::new();
         for threads in [0..32, 8..32, 8..10, 0..10] {
             let module = copy_module(&mlir_context, false, |lowering, block, source, destination| {
-                lowering.copy_vectors(block, source, destination, 1, threads.clone())
+                lowering.copy_vectors(block, source, destination, 1, threads.clone(), false)
             })
             .unwrap();
             assert_eq!(module.verify(), Ok(true));

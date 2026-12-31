@@ -485,6 +485,9 @@ pub(super) struct Plan {
     /// Final store whose two blocks can each compute and write half the window from their own copies.
     partitioned_store: Option<InstructionId>,
 
+    /// Every ordinary copy and every deferred expression has the same row partition as the final store.
+    partitioned_copies: bool,
+
     /// Stores without a join of their own, because the next instruction is an independent store that ends with one.
     unjoined_stores: HashSet<InstructionId>,
 
@@ -3073,7 +3076,10 @@ impl<'c, 't> Lowering<'c, 't> {
         // claim, since the response and the product have separate storage. The roles of a stream only meet at its
         // signals.
         let joins_after_claim = plan.grid_claim.is_some() && plan.deferred_store.is_some();
-        if self.pair_rank.is_some() && !joins_after_claim && self.stream.is_none() {
+
+        // A single partitioned program has private scratch and disjoint outputs. Neither block accesses the other
+        // block's storage, and no later program reuses the scratch.
+        if self.pair_rank.is_some() && !joins_after_claim && self.stream.is_none() && !plan.partitioned_copies {
             let ordinary = !plan.uses_tmem && self.pair_base.is_none() && matches!(plan.entry, EntrySchedule::Ordinary);
             let ordered = (ordinary || !plan.matrix.stores.is_empty() || plan.partitioned_store.is_some())
                 && self.ends_with_barrier(block)?;
@@ -3495,14 +3501,15 @@ impl<'c, 't> Lowering<'c, 't> {
         self.store_barrier(block)
     }
 
-    /// Writes one half of a complete window per block. Both blocks have the same immutable inputs. Assigning
-    /// disjoint indices to the two blocks lets both write to global memory without the leader check in
-    /// [`Self::write_address`].
+    /// Writes one half of a complete window per block. A partitioned copy has already selected that half in the source,
+    /// so `local` starts its shared reads at zero. Assigning disjoint indices to the two blocks lets both write to
+    /// global memory without the leader check in [`Self::write_address`].
     fn write_partition(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         reference: &Reference<'c, 't>,
         input: &Buffer<'c, 't>,
+        local: bool,
     ) -> Result<(), Error> {
         let count = input.r#type.element_count()?.unwrap() / 2;
         let half = self.index(block, count)?;
@@ -3513,8 +3520,8 @@ impl<'c, 't> Lowering<'c, 't> {
             count,
             input,
             |lowering, body, index| {
-                let index = append(body, arith::addi(start, index, lowering.location)?)?;
-                Ok((index, lowering.load(body, input, index)?))
+                let output = append(body, arith::addi(start, index, lowering.location)?)?;
+                Ok((output, lowering.load(body, input, if local { index } else { output })?))
             },
             |lowering, body, _, (index, value)| {
                 let (offset, valid) = lowering.address(body, reference, index)?;
@@ -3522,7 +3529,7 @@ impl<'c, 't> Lowering<'c, 't> {
             },
         )?;
 
-        self.store_barrier(block)
+        if local { Ok(()) } else { self.store_barrier(block) }
     }
 
     /// Loads both expressions before either write, so their common inputs can stay in registers.
@@ -4301,7 +4308,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     };
                     self.write(block, &window, input, None, None, role)?;
                 } else if plan.partitioned_store == Some(id) {
-                    self.write_partition(block, inputs[0].reference(), inputs[1].array())?;
+                    self.write_partition(block, inputs[0].reference(), inputs[1].array(), plan.partitioned_copies)?;
                 } else if let Some(&store) = plan.bulk_stores.get(&id)
                     && matches!(inputs[1].array().storage, Storage::Shared(_))
                 {
@@ -4440,7 +4447,12 @@ impl<'c, 't> Lowering<'c, 't> {
 
                 let source =
                     self.copy_source(block, inputs[0].reference(), operation.source_transforms(), &inputs[2..])?;
-                let role = plan.transfer_threads(id).map(CopyRole::Threads);
+                let role = if plan.partitioned_copies {
+                    Some(CopyRole::Partitioned)
+                } else {
+                    plan.transfer_threads(id).map(CopyRole::Threads)
+                };
+
                 let token = self.issue_copy(block, &source, inputs[1].reference(), output_ids[0], role)?;
                 vec![Lowered::Token(token)]
             }
@@ -8202,6 +8214,205 @@ mod tests {
             loops.map(|elements| elements.parent_operation().unwrap().unwrap().name().as_str() == Ok("scf.if"));
         assert_eq!(guarded, [false, false, false, true]);
         assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_lowering_partitioned_copies() {
+        #[kernel(crate = "ryft_kernels")]
+        fn copied<const ROWS: usize>(
+            #[input(data_type = F32, rank = 2)] left: &Array,
+            #[input(data_type = F32, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [ROWS, 64])] output: &mut Array,
+        ) {
+            let a = scratch_aligned::<f32>([ROWS, 64], 16);
+            let b = scratch_aligned::<f32>([ROWS, 64], 16);
+            let first = left.copy_to(a);
+            let second = right.copy_to(b);
+            first.wait();
+            second.wait();
+            output.store(a.load() + b.load());
+        }
+
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let launch = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let options = Options::default().with_launch(launch);
+        let schedule = KernelSchedule::new();
+        let tile = ArrayType::new_static(DataType::F32, [16, 64]);
+        let definition = copied::definition::<16>(&tile, &tile).unwrap();
+        let kernel = definition.verify().unwrap();
+        let lowered = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        assert_eq!(lowered.shared_memory_bytes, 4096);
+        let module = lowered.into_module();
+        let [launch] = named_operations(&module, "gpu.launch");
+        let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let block = body.argument(0).unwrap().as_ref();
+        let [_, _, rows] = named_operations(&module, "scf.for");
+        named_operations::<1>(&module, "nvgpu.device_async_wait");
+        named_operations::<0>(&module, "nvvm.cluster.wait");
+
+        // Both blocks copy four consecutive elements per lane and read the same local offsets.
+        for copy in named_operations::<2>(&module, "nvgpu.device_async_copy") {
+            let vectors = copy.parent_operation().unwrap().unwrap();
+            let body = vectors.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+            let index = body.argument(0).unwrap().as_ref();
+            assert_eq!(copy.integer_attribute(DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value(), 4);
+            assert_eq!(integer_constant(vectors.operand_value(1).unwrap()), 128);
+            for rank in 0..2 {
+                for lane in [0, 15, 16, 63, 127] {
+                    let value = |i| evaluate(copy.operand_value(i).unwrap(), vec![(block, rank), (index, lane)]);
+                    assert_eq!(value(1), 4 * lane);
+                    assert_eq!(value(3), 512 * rank + 4 * lane);
+                }
+            }
+        }
+
+        let index = rows.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap().argument(0).unwrap().as_ref();
+        let stores = named_operations::<4>(&module, "memref.store");
+        let loads = named_operations::<8>(&module, "memref.load");
+        for ((store, pair), offset) in stores.iter().zip(loads.chunks_exact(2)).zip([0, 1, 256, 257]) {
+            for rank in 0..2 {
+                for element in [0, 62, 64, 254] {
+                    let value = |value| evaluate(value, vec![(block, rank), (index, element)]);
+                    let local = element + offset;
+                    assert!(pair.iter().all(|load| value(load.operand_value(1).unwrap()) == local));
+                    assert_eq!(value(store.operand_value(2).unwrap()), 512 * rank + local);
+                }
+            }
+        }
+        assert_serializes(&module);
+
+        let tile = ArrayType::new_static(DataType::F32, [128, 64]);
+        let definition = copied::definition::<128>(&tile, &tile).unwrap();
+        let kernel = definition.verify().unwrap();
+        for depth in [1, 2] {
+            let schedule = KernelSchedule::new().with_buffering_depth(NonZeroUsize::new(depth).unwrap());
+            let compiled = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+            assert_eq!(compiled.shared_memory_bytes(), 32 * 1024);
+            let emitted = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            named_operations::<2>(&emitted, "nvgpu.device_async_create_group");
+            let waits =
+                operations(&emitted).into_iter().filter(|op| op.name().as_str() == Ok("nvgpu.device_async_wait"));
+            assert_eq!(waits.count(), if depth == 1 { 2 } else { 1 });
+            assert_serializes(&emitted);
+        }
+        let dynamic = Schedule::ordinary(&LoopWork::new(&kernel).unwrap()).with_dynamic_grid().unwrap();
+        let dynamic = options.clone().with_loop_schedule(LoopSchedule::Explicit(dynamic));
+        let plan = Plan::new(&kernel, &target, &dynamic, &schedule).unwrap();
+        assert!(plan.grid_claim.is_some());
+        assert!(!plan.partitioned_copies);
+        let fits = schedule.clone().with_maximum_scratch_bytes(32 * 1024);
+        assert!(Plan::new(&kernel, &target, &options, &fits).unwrap().partitioned_copies);
+        let short = schedule.clone().with_maximum_scratch_bytes(32 * 1024 - 1);
+        assert!(matches!(Plan::new(&kernel, &target, &options, &short), Err(Error::SharedMemory { .. })));
+        let other = Target::new(10, 3).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        assert!(!Plan::new(&kernel, &other, &options, &schedule).unwrap().partitioned_copies);
+        let options = options.with_tma(true);
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        assert!(!plan.partitioned_copies);
+        assert_eq!(plan.tma_copies.len(), 2);
+        assert_eq!(plan.shared_memory.bytes, 65560);
+    }
+
+    #[test]
+    fn test_lowering_partitioned_copies_with_conversion() {
+        let parameters = [
+            (DataType::F32, KernelParameterAccess::ReadOnly),
+            (DataType::I32, KernelParameterAccess::ReadOnly),
+            (DataType::F16, KernelParameterAccess::WriteOnly),
+        ]
+        .map(|(element, access)| {
+            KernelParameter::whole_array(ArrayType::new_static(element, [16, 64]), access).unwrap()
+        });
+        let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let left = context.scratch::<f32>([16, 64], 16)?;
+            let right = context.scratch::<i32>([16, 64], 16)?;
+            context.wait(&context.async_copy(&references[0], &left)?)?;
+            context.wait(&context.async_copy(&references[1], &right)?)?;
+            let value = left.read()?.add(&right.read()?.convert_element_type(DataType::F32)?)?;
+            references[2].write(&value.convert_element_type(DataType::F16)?)
+        })
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let launch = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let options = Options::default().with_launch(launch);
+        let target = Target::new(10, 0).unwrap();
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+        let events = operations(&module)
+            .into_iter()
+            .filter_map(|op| match op.name().as_str().unwrap() {
+                "nvgpu.device_async_create_group" => Some("commit"),
+                "nvgpu.device_async_wait" => Some("wait"),
+                "gpu.barrier" => Some("publish"),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(events, ["commit", "wait", "publish", "commit", "wait", "publish"]);
+        named_operations::<0>(&module, "nvvm.cluster.wait");
+
+        // Rank one starts at element 512 in each global buffer, regardless of element width.
+        let [launch] = named_operations(&module, "gpu.launch");
+        let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let block = body.argument(0).unwrap().as_ref();
+        let [_, _, rows] = named_operations(&module, "scf.for");
+        let index = rows.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap().argument(0).unwrap().as_ref();
+        let value = |v| evaluate(v, vec![(block, 1), (index, 0)]);
+        let [first, ..] = named_operations::<4>(&module, "memref.store");
+        assert_eq!(value(first.operand_value(2).unwrap()), 512);
+        let [left, right, ..] = named_operations::<8>(&module, "memref.load");
+        for load in [left, right] {
+            assert_eq!(value(load.operand_value(1).unwrap()), 0);
+        }
+        assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_lowering_partitioned_copies_fallback() {
+        #[kernel(crate = "ryft_kernels")]
+        fn transformed(
+            #[input(data_type = F32, rank = 2)] input: &Array,
+            #[output(data_type = F32, shape = [16, 64])] output: &mut Array,
+        ) {
+            let tile = scratch_aligned::<f32>([16, 64], 16);
+            let token = input.slice([1..17, 0..64]).copy_to(tile);
+            token.wait();
+            let x = tile.load();
+            output.store(x + x);
+        }
+
+        #[kernel(crate = "ryft_kernels")]
+        fn shared_source(
+            #[input(data_type = F32, rank = 2)] input: &Array,
+            #[output(data_type = F32, shape = [16, 64])] output: &mut Array,
+        ) {
+            let tile = scratch_aligned::<f32>([16, 64], 16);
+            let token = input.copy_to(tile);
+            token.wait();
+            output.store(tile.load() + input.load());
+        }
+
+        let target = Target::new(10, 0).unwrap();
+        let launch = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let options = Options::default().with_launch(launch);
+        let schedule = KernelSchedule::new();
+        for definition in [
+            transformed::definition(&ArrayType::new_static(DataType::F32, [17, 64])).unwrap(),
+            shared_source::definition(&ArrayType::new_static(DataType::F32, [16, 64])).unwrap(),
+        ] {
+            let kernel = definition.verify().unwrap();
+            let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+            assert!(plan.partitioned_store.is_some());
+            assert!(!plan.partitioned_copies);
+            assert_eq!(plan.shared_memory.bytes, 4096);
+            let context = Context::new();
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            named_operations::<1>(&module, "nvgpu.device_async_wait");
+            named_operations::<2>(&module, "nvvm.cluster.wait");
+            assert_serializes(&module);
+        }
     }
 
     #[test]
