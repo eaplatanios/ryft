@@ -466,6 +466,17 @@ product. The handler checks that the stream belongs to the current CUDA context,
 at multiples of 16 bytes and that the global scale factors are aligned for `f32`. Exclude graph capture as for the
 packing kernels.
 
+[`Nvfp4Recipe::TransformerEngine`][nvfp4] reproduces the codes, block scales and global scales that Transformer Engine
+2.22 produces for a finite `bf16` activation together with its Hadamard transform, with the kernels of the same CUDA
+source and without loading the library. It multiplies each element by the reciprocal of the rounded product of its
+decoded block scale and the global scale, where the portable recipe divides by both, and it rounds the transformed
+matrix to `bf16`. A first kernel reads each tile of 128 × 128 elements once through a tensor map and writes the maxima
+of the tile and of its transform. The second packs both orientations with tensor core products of the transform, using
+512 threads and most of the shared memory of a multiprocessor. The recipe contracts with cuBLASLt like the native
+recipe. It requires whole matrices whose dimensions are multiples of 128 and returns an error otherwise. It does not
+round stochastically yet. Weights keep the nearest tile codes of the other recipes. For the library's weight bytes, use
+the [Transformer Engine quantizer](#nvfp4-quantization-with-transformer-engine).
+
 The local weight encoder writes both orientations of each square tile and keeps a single scale per tile. With
 `parallel_block_scaled_dot`, devices agree on the global maximum before packing their local tiles. They gather
 just one orientation and transpose it locally for the input gradient.
@@ -520,12 +531,12 @@ this precision, so the product returns an error if `with_rhs_precision` selects 
 device matrices whose dimensions are multiples of 128. With `parallel_block_scaled_dot`, each local weight shard must
 satisfy that requirement. Otherwise gather the weights before the product.
 
-The codes and block scales are those of the library and can differ from both recipes of `Nvfp4Quantizer`. For
-stochastic rounding, the two words of the state supply the seed and offset of the library's Philox generator. When
-calling the quantizer directly, the state may vary only on manual axes on which the matrix varies. Equal states
-replay equal codes within this recipe.
-The quantizer returns an error when the library cannot serve a request. Removing `with_quantizer` returns the
-projection to the portable implementation, and building without the feature removes the bridge.
+The codes and block scales are those of the library and can differ from the portable and native recipes of
+`Nvfp4Quantizer`, and `Nvfp4Recipe::TransformerEngine` reproduces them for activations. For stochastic rounding, the two
+words of the state supply the seed and offset of the library's Philox generator. When calling the quantizer directly,
+the state may vary only on manual axes on which the matrix varies. Equal states replay equal codes within this recipe.
+The quantizer returns an error when the library cannot serve a request. Removing `with_quantizer` returns the projection
+to the portable implementation, and building without the feature removes the bridge.
 
 ## cuTile Compilation
 

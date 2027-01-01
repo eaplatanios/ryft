@@ -24,7 +24,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A kernel with `Mma::Wgmma` whose only loop projects tiles, updates a running sum or does both can now keep the sum in
   registers. A separate warp copies the tiles of later iterations into shared memory, and the products read them there
   without repacking. The compiler selects this schedule with two or more pipeline stages for 64 or 128 rows and reports
-  `wgmma` under `product_pipeline`. It has only been compiled, not run on a device.
+  `wgmma` under `product_pipeline`. `product_registers` compares the estimated registers per thread with the limit,
+  which wide products of 128 rows can exceed. The estimate is not exact, so check `ptxas -v` for 128 rows. The schedule
+  has only been compiled, not run on a device.
 - Added `Compiler::native_regions` to propose the matrix families of one or more tile variants of a kernel to
   `KernelTuner::prepare_contract`. The selection report gives the reason for each rejected combination.
 
@@ -44,6 +46,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   under `schedule_fallback`. Outside of the new pipeline, the products still write their results to shared memory.
 - Documented that tensor memory on compute capability 10.3 is checked through native compilation and has not run on a
   device.
+
+### Fixed
+
+- `I32` kernels no longer return wrong values for expressions such as `x.maximum(0 - y).maximum(y)`, also if they
+  convert the values to `I64` first. Version 0.0.2 only fixed the negations of `Neg` and `Abs`. With `ptxas` 12.8
+  through 13.2, two nested maxima or minima that a kernel writes as comparisons and selections can still lose a negation
+  such as `0 - y`. Use `-y` there.
 
 ## [0.0.3] - 2027-01-01
 

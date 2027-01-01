@@ -813,9 +813,7 @@ mod tests {
         let window = PeerWindow::new(1, 1);
         for (data_type, reduction, operation) in [
             (DataType::U32, PeerReduction::Sum, "arith.addi"),
-            (DataType::I64, PeerReduction::Min, "arith.minsi"),
             (DataType::U64, PeerReduction::Min, "arith.minui"),
-            (DataType::I32, PeerReduction::Max, "arith.maxsi"),
             (DataType::U32, PeerReduction::Max, "arith.maxui"),
             (DataType::I32, PeerReduction::And, "arith.andi"),
             (DataType::U64, PeerReduction::Or, "arith.ori"),

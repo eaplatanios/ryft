@@ -164,7 +164,8 @@
 //! or more pipeline stages if no launch is pinned or if the pinned launch is the one it needs. The report then has
 //! `wgmma` under `product_pipeline`. Otherwise, the same entry names the first unmet requirement. With 288 threads,
 //! each thread has at most 168 registers, so wide products of 128 rows can spill and run one after another. The report
-//! does not show this, because the compiler does not run `ptxas`. Prefer 64 rows. This schedule has only been compiled,
+//! compares an estimate of the registers with this limit under `product_registers`. The estimate can be too low, so
+//! check the output of `ptxas -v` for every product of 128 rows. Prefer 64 rows. This schedule has only been compiled,
 //! not run on a device.
 //!
 //! In a block or a cluster of two blocks with 192 threads each, the three groups of warps can run through
@@ -2520,6 +2521,7 @@ impl KernelCompilerConfiguration for Compiler {
                 || name == "shared_bytes"
                 || name == "thread_roles"
                 || name == "product_participants"
+                || name == "product_registers"
                 || matches!(
                     name.as_str(),
                     "pipeline_stages"

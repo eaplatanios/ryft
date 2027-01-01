@@ -6777,6 +6777,16 @@ mod tests {
         value.cast::<OperationResultRef>().unwrap().operation().unwrap()
     }
 
+    /// Returns the value whose sign bit a signed maximum or minimum flips, or `value` itself if nothing flips it.
+    pub(super) fn unflipped<'o, 'c, 't>(mut value: ValueRef<'o, 'c, 't>) -> ValueRef<'o, 'c, 't> {
+        while let Some(result) = value.cast::<OperationResultRef>()
+            && result.operation().unwrap().name().as_str() == Ok("arith.xori")
+        {
+            value = producer(value).operand_value(0).unwrap();
+        }
+        value
+    }
+
     /// Returns the value of an integer or index constant used as an operand.
     pub(super) fn integer_constant(value: ValueRef<'_, '_, '_>) -> i64 {
         producer(value).integer_attribute("value").unwrap().signless_value()

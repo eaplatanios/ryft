@@ -2618,7 +2618,7 @@ impl<'c, 't> Lowering<'c, 't> {
         match action {
             ProductAction::Copy { .. } => {
                 let slot = self.product_slot(block, run.shared, iteration, stages, copies.slot_bytes())?;
-                let index = self.product_index(block, run, iteration)?;
+                let index = self.product_index(block, run.start, iteration)?;
                 let mode = TmaLoad::Matrix(CtaGroupKind::Cta1);
                 self.issue_product_copies(block, copies, &run.captures, index, slot, pointer, mode)
             }
@@ -2896,14 +2896,15 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Converts a zero-based iteration to the value of the source loop's induction variable, as an MLIR index.
-    fn product_index(
+    /// The first iteration has the value `start`.
+    pub(super) fn product_index(
         &self,
         block: &mut DetachedBlock<'c, 't>,
-        run: &ProductRun<'_, 'c, 't>,
+        start: KernelValue<'c, 't>,
         iteration: KernelValue<'c, 't>,
     ) -> Result<KernelValue<'c, 't>, Error> {
         let ordinal = append(block, arith::index_castui(iteration, self.mlir_context.index_type(), self.location)?)?;
-        append(block, arith::addi(run.start, ordinal, self.location)?)
+        append(block, arith::addi(start, ordinal, self.location)?)
     }
 
     /// Builds a loop over the 32-bit iterations `0..count` and returns its final state. It starts with the values in
@@ -3036,7 +3037,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let counter = body.input_ids()[copies.counter()];
         let counter_type = body.atoms()[counter.index()].r#type().as_array_type().unwrap().data_type();
-        let index = self.product_index(block, run, iteration)?;
+        let index = self.product_index(block, run.start, iteration)?;
         let index =
             append(block, arith::index_castui(index, element_type(self.mlir_context, counter_type)?, location)?)?;
         inputs.push((counter, index));
@@ -3077,7 +3078,7 @@ impl<'c, 't> Lowering<'c, 't> {
             project(block).map(Some)
         })?;
 
-        let index = self.product_index(block, run, iteration)?;
+        let index = self.product_index(block, run.start, iteration)?;
         for (store, &value) in copies.stores().iter().zip(values.stores()) {
             let captures = &run.captures;
             let window =
@@ -3886,7 +3887,7 @@ pub(super) mod tests {
     use crate::kernels::gpu::authoring::trace_event;
     use crate::kernels::gpu::lowering::tests::{
         Site, assert_serializes, constant_offset, double_projection_definition, evaluate, integer_constant, loop_id,
-        producer, scaled_projection_definition, thread_sites,
+        lowering, producer, scaled_projection_definition, thread_sites,
     };
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::scheduling::{
@@ -5507,6 +5508,27 @@ pub(super) mod tests {
         #[specialize]
         let result = if MODE == 0 { total / scale } else { total * (1.0f32 / scale) };
         output.store(result as bf16);
+    }
+
+    #[test]
+    fn test_lowering_product_index() {
+        let mlir_context = Context::new();
+        let location = mlir_context.unknown_location();
+        let word = mlir_context.signless_integer_type(32).as_ref();
+        let mut block = mlir_context.block(&[(mlir_context.index_type().as_ref(), location), (word, location)]);
+        let start = block.argument(0).unwrap().as_ref();
+        let iteration = block.argument(1).unwrap().as_ref();
+        let index = lowering(&mlir_context, start, start).product_index(&mut block, start, iteration).unwrap();
+        assert_eq!(block.operations().unwrap().count(), 2);
+
+        // The start value can differ from zero, so the index is its sum with the converted iteration.
+        let sum = producer(index);
+        assert!(is_named(&sum, "arith.addi"));
+        assert_eq!(sum.operand_value(0).unwrap(), start);
+        let converted = producer(sum.operand_value(1).unwrap());
+        assert!(is_named(&converted, "arith.index_castui"));
+        assert_eq!(converted.operand_value(0).unwrap(), iteration);
+        assert_eq!(index.r#type().unwrap(), mlir_context.index_type());
     }
 
     #[test]

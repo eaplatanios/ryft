@@ -1249,7 +1249,11 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<KernelValue<'c, 't>, Error> {
         match data_type {
             DataType::Boolean => append(block, arith::ori(left, right, self.location)?),
-            DataType::I32 | DataType::I64 => append(block, arith::maxsi(left, right, self.location)?),
+            DataType::I32 | DataType::I64 => {
+                let [left, right] = [self.flip_sign(block, data_type, left)?, self.flip_sign(block, data_type, right)?];
+                let maximum = append(block, arith::maxui(left, right, self.location)?)?;
+                self.flip_sign(block, data_type, maximum)
+            }
             DataType::U32 | DataType::U64 => append(block, arith::maxui(left, right, self.location)?),
             _ => append(block, arith::maximumf(left, right, self.location)?),
         }
@@ -1266,10 +1270,31 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<KernelValue<'c, 't>, Error> {
         match data_type {
             DataType::Boolean => append(block, arith::andi(left, right, self.location)?),
-            DataType::I32 | DataType::I64 => append(block, arith::minsi(left, right, self.location)?),
+            DataType::I32 | DataType::I64 => {
+                let [left, right] = [self.flip_sign(block, data_type, left)?, self.flip_sign(block, data_type, right)?];
+                let minimum = append(block, arith::minui(left, right, self.location)?)?;
+                self.flip_sign(block, data_type, minimum)
+            }
             DataType::U32 | DataType::U64 => append(block, arith::minui(left, right, self.location)?),
             _ => append(block, arith::minimumf(left, right, self.location)?),
         }
+    }
+
+    /// Flips the sign bit of a signed integer, so that an unsigned comparison of two flipped values orders them like a
+    /// signed comparison of the original ones. [`Self::maximum`] and [`Self::minimum`] use this to avoid the signed
+    /// 32-bit instructions.
+    ///
+    /// Versions 12.8 through 13.2 of `ptxas` merge two nested `max.s32` or `min.s32` instructions and can drop the
+    /// negation of an input. For example, `max(max(x, -x), y)` returns `y` for `x = -999` and `y = -923`. LLVM also
+    /// uses these instructions for the extrema of `I64` values that it can prove to fit into 32 bits.
+    fn flip_sign(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        data_type: DataType,
+        value: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let sign = self.literal(block, data_type, 1 << (data_type.bit_width() - 1))?;
+        append(block, arith::xori(value, sign, self.location)?)
     }
 
     /// Computes the element at row-major `index` of a pointwise operation. Loads the matching element of each input,
@@ -1361,9 +1386,9 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             ArrayOperation::Neg(_) if is_float(data_type) => append(block, arith::negf(values[0], location)?)?,
             ArrayOperation::Neg(_) if data_type == DataType::I32 => {
-                // If a value and its negation reach the same maximum or minimum of three values, `ptxas` combines them
-                // and drops the negation of `neg.s32` (seen with versions 12.8 through 13.2 for `sm_100a`). LLVM turns
-                // equivalent operations back into `neg.s32`, so this needs explicit instructions.
+                // LLVM turns a comparison and a selection into `max.s32` or `min.s32`, where `ptxas` can drop the
+                // negation of `neg.s32`, as [`Self::flip_sign`] describes. It also turns equivalent operations back
+                // into `neg.s32`, so this needs explicit instructions.
                 let assembly = "not.b32 $0, $1;\nadd.s32 $0, $0, 1;";
                 self.inline_assembly(block, assembly, "=&r,r", &values[..1], values[0].r#type()?)?
             }
@@ -1373,8 +1398,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             ArrayOperation::Abs(_) if is_float(data_type) => append(block, math::absf(values[0], location)?)?,
             ArrayOperation::Abs(_) => {
-                // The signed minimum wraps to itself. A maximum with the negated input would do the same, but `ptxas`
-                // can drop that negation, as described above.
+                // The signed minimum wraps to itself.
                 append(block, math::absi(values[0], location)?)?
             }
             ArrayOperation::Add(_) => self.add(block, data_type, values[0], values[1])?,
@@ -1730,7 +1754,7 @@ mod tests {
     use ryft_xla::KernelCompilerBinding;
 
     use crate::kernels::gpu::lowering::tests::{
-        assert_serializes, integer_constant, lower_module, producer, rejection,
+        assert_serializes, integer_constant, lower_module, producer, rejection, unflipped,
     };
     use crate::kernels::gpu::tests::{named_operations, operations};
     use crate::kernels::gpu::{Compiler, Exponential, Launch, Mma, Options, Target};
@@ -2364,13 +2388,87 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_array_extrema_signed() {
+        // Signed 32-bit extrema can lose the negation of an input in the device compiler, so these must be unsigned.
+        let mlir_context = MlirContext::new();
+        for (data_type, sign) in [(DataType::I32, i64::from(i32::MIN)), (DataType::I64, i64::MIN)] {
+            for (operation, name) in [
+                (ArrayOperation::Min(MinOperation::new()), "arith.minui"),
+                (ArrayOperation::Max(MaxOperation::new()), "arith.maxui"),
+            ] {
+                let definition = definition(operation, vec![ArrayType::scalar(data_type); 2], 2);
+                let module = verified_module(&mlir_context, &definition);
+                let [extremum] = named_operations(&module, name);
+                let flips = named_operations::<3>(&module, "arith.xori");
+                assert_eq!(flips.map(|flip| integer_constant(flip.operand_value(1).unwrap())), [sign; 3]);
+                let [left, right, result] = flips;
+                let [first, second, output, _] = named_operations(&module, "memref.store");
+                for (position, (flip, store)) in [(left, first), (right, second)].into_iter().enumerate() {
+                    assert_eq!(producer(extremum.operand_value(position).unwrap()), flip);
+                    let load = producer(flip.operand_value(0).unwrap());
+                    assert_eq!(load.operand_value(0).unwrap(), store.operand_value(1).unwrap());
+                }
+                assert_eq!(producer(result.operand_value(0).unwrap()), extremum);
+                assert_eq!(producer(output.operand_value(0).unwrap()), result);
+                assert_serializes(&module);
+            }
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_array_extrema_signed_gpu() {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn extrema(
+            #[input(data_type = I32, rank = 1)] x: &Array,
+            #[input(data_type = I32, rank = 1)] y: &Array,
+            #[output(data_type = I32, shape = [64])] first: &mut Array,
+            #[output(data_type = I32, shape = [64])] second: &mut Array,
+            #[output(data_type = I32, shape = [64])] third: &mut Array,
+            #[output(data_type = I32, shape = [64])] fourth: &mut Array,
+            #[output(data_type = I32, shape = [64])] fifth: &mut Array,
+        ) {
+            let left = x.load();
+            let right = y.load();
+            first.store(left.abs().maximum(right));
+            second.store(left.maximum(0 - right).maximum(right));
+            third.store(left.minimum(right * -1).minimum(right));
+            fourth.store((left as i64).maximum((0 - right) as i64).maximum(right as i64) as i32);
+            // A `let` for the inner selection would store it in shared memory, which hides the defect.
+            fifth.store(select(
+                select(left > -right, left, -right) > right,
+                select(left > -right, left, -right),
+                right,
+            ));
+        }
+
+        // Each output takes an extremum of three values, of which one is the negation of another.
+        let x = Array::vector((0..64).map(|index| 37 * index - 999).collect::<Vec<i32>>()).unwrap();
+        let y = Array::vector((0..64).map(|index| 29 * index - 923).collect::<Vec<i32>>()).unwrap();
+        let definition = extrema::definition(&x.r#type(), &y.r#type()).unwrap();
+        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+            Compiler,
+            Target::new(10, 0).unwrap(),
+            Options::default(),
+            KernelSchedule::new(),
+            MosaicGpuCustomCallAdapter,
+            1,
+        )
+        .unwrap();
+        let expected = definition.interpret(vec![x.clone(), y.clone()], 1).unwrap();
+        let expected = expected.iter().map(|output| output.logical_bytes()).collect::<Vec<_>>();
+        assert_eq!(run_gpu_kernel_outputs(&gpu_session(), &definition, binding, &[x, y]), expected);
+    }
+
+    #[test]
     fn test_lowering_array_clamp() {
         // The lower bound applies first, so an upper bound below it determines the result.
         let mlir_context = MlirContext::new();
         let clamp = ArrayOperation::Clamp(ClampOperation::new());
         for (data_type, maximum, minimum) in [
             (DataType::F32, "arith.maximumf", "arith.minimumf"),
-            (DataType::I32, "arith.maxsi", "arith.minsi"),
+            (DataType::I32, "arith.maxui", "arith.minui"),
             (DataType::U32, "arith.maxui", "arith.minui"),
         ] {
             let inputs = vec![ArrayType::scalar(data_type); 3];
@@ -2383,10 +2481,10 @@ mod tests {
                 (bounded.operand_value(1).unwrap(), lower),
                 (result.operand_value(1).unwrap(), upper),
             ] {
-                assert_eq!(producer(value).operand_value(0).unwrap(), store.operand_value(1).unwrap());
+                assert_eq!(producer(unflipped(value)).operand_value(0).unwrap(), store.operand_value(1).unwrap());
             }
-            assert_eq!(result.operand_value(0).unwrap(), bounded.result(0).unwrap().as_ref());
-            assert_eq!(output.operand_value(0).unwrap(), result.result(0).unwrap().as_ref());
+            assert_eq!(unflipped(result.operand_value(0).unwrap()), bounded.result(0).unwrap().as_ref());
+            assert_eq!(unflipped(output.operand_value(0).unwrap()), result.result(0).unwrap().as_ref());
             assert_serializes(&module);
         }
     }
@@ -2418,11 +2516,11 @@ mod tests {
         // Integers saturate to the unit interval of their type.
         let module =
             verified_module(&mlir_context, &definition(sign.clone(), vec![ArrayType::scalar(DataType::I32)], 1));
-        let [bounded] = named_operations(&module, "arith.minsi");
-        let [result] = named_operations(&module, "arith.maxsi");
-        assert_eq!(integer_constant(bounded.operand_value(1).unwrap()), 1);
-        assert_eq!(result.operand_value(0).unwrap(), bounded.result(0).unwrap().as_ref());
-        assert_eq!(integer_constant(result.operand_value(1).unwrap()), -1);
+        let [bounded] = named_operations(&module, "arith.minui");
+        let [result] = named_operations(&module, "arith.maxui");
+        assert_eq!(integer_constant(unflipped(bounded.operand_value(1).unwrap())), 1);
+        assert_eq!(unflipped(result.operand_value(0).unwrap()), bounded.result(0).unwrap().as_ref());
+        assert_eq!(integer_constant(unflipped(result.operand_value(1).unwrap())), -1);
         assert_serializes(&module);
 
         let module = verified_module(&mlir_context, &definition(sign, vec![ArrayType::scalar(DataType::U32)], 1));
@@ -2441,7 +2539,7 @@ mod tests {
         assert_eq!(integer_constant(difference.operand_value(0).unwrap()), 0);
         assert_eq!(producer(difference.operand_value(1).unwrap()).name().as_str(), Ok("memref.load"));
 
-        // The device compiler can drop the negation of `neg.s32` in `max(max(x, -x), y)`.
+        // The device compiler can drop the negation of `neg.s32` in a maximum that the kernel writes as a selection.
         let module =
             verified_module(&mlir_context, &definition(negate.clone(), vec![ArrayType::scalar(DataType::I32)], 1));
         assert!(named_operations::<0>(&module, "arith.subi").is_empty());
@@ -2455,52 +2553,12 @@ mod tests {
 
     #[test]
     fn test_lowering_array_abs() {
-        // The device compiler can drop the negation in `max(max(x, -x), y)`, so the absolute value must be native.
         let mlir_context = MlirContext::new();
         let absolute = ArrayOperation::Abs(AbsOperation::new());
         let module = verified_module(&mlir_context, &definition(absolute, vec![ArrayType::scalar(DataType::I64)], 1));
         let [absolute] = named_operations(&module, "math.absi");
         assert_eq!(producer(absolute.operand_value(0).unwrap()).name().as_str(), Ok("memref.load"));
         assert_serializes(&module);
-    }
-
-    #[cfg(feature = "xla")]
-    #[test]
-    #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
-    fn test_lowering_array_abs_gpu() {
-        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
-        fn extrema(
-            #[input(data_type = I32, rank = 1)] x: &Array,
-            #[input(data_type = I32, rank = 1)] y: &Array,
-            #[output(data_type = I32, shape = [64])] first: &mut Array,
-            #[output(data_type = I32, shape = [64])] second: &mut Array,
-            #[output(data_type = I32, shape = [64])] third: &mut Array,
-            #[output(data_type = I32, shape = [64])] fourth: &mut Array,
-        ) {
-            let left = x.load();
-            let right = y.load();
-            first.store(left.abs().maximum(right));
-            second.store(left.maximum(-right).maximum(right));
-            third.store(left.minimum(-left).minimum(right));
-            fourth.store(left.maximum(-left.abs()).maximum(right));
-        }
-
-        // Each output takes an extremum of three values, of which one is the negation of another.
-        let x = Array::vector((0..64).map(|index| 37 * index - 999).collect::<Vec<i32>>()).unwrap();
-        let y = Array::vector((0..64).map(|index| 29 * index - 923).collect::<Vec<i32>>()).unwrap();
-        let definition = extrema::definition(&x.r#type(), &y.r#type()).unwrap();
-        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
-            Compiler,
-            Target::new(10, 0).unwrap(),
-            Options::default(),
-            KernelSchedule::new(),
-            MosaicGpuCustomCallAdapter,
-            1,
-        )
-        .unwrap();
-        let expected = definition.interpret(vec![x.clone(), y.clone()], 1).unwrap();
-        let expected = expected.iter().map(|output| output.logical_bytes()).collect::<Vec<_>>();
-        assert_eq!(run_gpu_kernel_outputs(&gpu_session(), &definition, binding, &[x, y]), expected);
     }
 
     #[test]
@@ -2909,7 +2967,7 @@ mod tests {
         let mlir_context = MlirContext::new();
         for (kind, data_type, identity, operation_name) in [
             (ReductionKind::Mean, DataType::I32, 0, "arith.addi"),
-            (ReductionKind::Max, DataType::I64, i64::MIN, "arith.maxsi"),
+            (ReductionKind::Max, DataType::I64, i64::MIN, "arith.maxui"),
             (ReductionKind::Min, DataType::U32, -1, "arith.minui"),
             (ReductionKind::Any, DataType::Boolean, 0, "arith.ori"),
             (ReductionKind::All, DataType::Boolean, -1, "arith.andi"),
@@ -2923,10 +2981,10 @@ mod tests {
             let body = reduction.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
             let update = body.terminator().unwrap().unwrap();
             assert_eq!(integer_constant(reduction.operand_value(3).unwrap()), identity);
-            let combiner = producer(update.operand_value(0).unwrap());
+            let combiner = producer(unflipped(update.operand_value(0).unwrap()));
             assert_eq!(combiner.name().as_str(), Ok(operation_name));
-            assert_eq!(combiner.operand_value(0).unwrap(), body.argument(1).unwrap().as_ref());
-            assert_eq!(producer(combiner.operand_value(1).unwrap()).name().as_str(), Ok("memref.load"));
+            assert_eq!(unflipped(combiner.operand_value(0).unwrap()), body.argument(1).unwrap().as_ref());
+            assert_eq!(producer(unflipped(combiner.operand_value(1).unwrap())).name().as_str(), Ok("memref.load"));
 
             if kind == ReductionKind::Mean {
                 let [division] = named_operations(&module, "arith.divsi");

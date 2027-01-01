@@ -409,6 +409,8 @@ impl Plan {
                 let offset = self.shared_memory.offsets[self.pipeline_barriers.unwrap()];
                 let placement = format!("sums in registers, {} copy slots at byte {offset}", products.stages());
                 report = report.with_setting("product_placement", KernelSetting::Applied(placement));
+                let registers = products.register_usage();
+                report = report.with_setting("product_registers", KernelSetting::Applied(registers));
                 ("register_products", products.description(), products.matrices().len())
             }
             EntrySchedule::Dual(products) => {

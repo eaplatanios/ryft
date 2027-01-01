@@ -123,7 +123,7 @@ use ryft_core::{
     Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId,
     DataType, DotOperation, InstructionId, Operation as CoreOperation, RegionRef, ScaledDotOperation, ValueId,
 };
-use ryft_kernels::{KernelOperation, VerifiedKernel};
+use ryft_kernels::{KernelExtension, KernelOperation, VerifiedKernel};
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::vector::{BitCastArguments, BroadcastArguments};
 use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf, vector};
@@ -150,6 +150,15 @@ pub(super) const WARP_ROWS: usize = 16;
 
 /// Number of output rows of every WGMMA instruction. A larger product repeats the instructions for each 64 rows.
 const WGMMA_ROWS: usize = 64;
+
+/// 32-bit registers that one thread can address.
+const THREAD_REGISTERS: usize = 255;
+
+/// 32-bit registers of a streaming multiprocessor, which all threads of a block share.
+const BLOCK_REGISTERS: usize = 65_536;
+
+/// Number of threads to which `ptxas` rounds up the size of a block before it divides [`BLOCK_REGISTERS`].
+const REGISTER_THREADS: usize = 128;
 
 pub(super) fn partial_warp(output: &ArrayType) -> bool {
     matches!(output.static_dimensions().as_deref(), Some([rows, _]) if (1..WARP_ROWS).contains(rows))
@@ -197,6 +206,55 @@ pub(super) fn validate_warp(
         });
     }
     Ok(())
+}
+
+/// Returns the largest number of registers that `ptxas` gives each thread of a block with `threads` threads.
+///
+/// The allocation is a multiple of eight. For example, `ptxas` 13.0 spills beyond 168 registers with 288 threads, which
+/// is the share of a block with 384 threads.
+pub(super) fn register_limit(threads: usize) -> usize {
+    let share = BLOCK_REGISTERS / threads.next_multiple_of(REGISTER_THREADS);
+    (share / 8 * 8).min(THREAD_REGISTERS)
+}
+
+/// Returns the largest number of 32-bit registers that the results in the body of a product loop need at once.
+///
+/// A result counts from the instruction that computes it through the last one that reads it. If that last one is a
+/// store or another instruction whose output needs no registers, the result counts until the end of the body, because
+/// the thread can write it after all other operations. A result that only the body returns, e.g., the next value of a
+/// scalar in the loop state, counts only at the instruction that computes it. The caller adds the loop state, which is
+/// live in the whole body, and the registers that no result accounts for.
+///
+/// # Parameters
+///
+///   - `body`: Body of the loop.
+///   - `registers`: Returns the registers that a thread needs for the output of the instruction with the given index,
+///     followed by the additional ones that it needs only while it computes that output. Returns `None` if a thread
+///     does not keep the output in registers.
+pub(super) fn peak_registers<Extension: KernelExtension>(
+    body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    registers: impl Fn(usize, AtomId) -> Option<[usize; 2]>,
+) -> usize {
+    let mut last = vec![0; body.atoms().len()];
+    for (index, instruction) in body.instructions().iter().enumerate() {
+        for input in instruction.inputs() {
+            last[input.index()] = index;
+        }
+    }
+
+    let mut live = 0;
+    let mut peak = 0;
+    let mut ending = vec![0; body.instructions().len()];
+    for (index, instruction) in body.instructions().iter().enumerate() {
+        let Some(&output) = instruction.outputs().first() else { continue };
+        let Some([size, temporary]) = registers(index, output) else { continue };
+        live += size;
+        ending[last[output.index()].max(index)] += size;
+        peak = peak.max(live + temporary);
+        live -= ending[index];
+    }
+
+    peak
 }
 
 impl<'c, 't> Lowering<'c, 't> {
@@ -1820,6 +1878,54 @@ mod tests {
                                   divisible by 16, N divisible by 8 and K divisible by 16",
             ));
         }
+    }
+
+    #[test]
+    fn test_register_limit() {
+        // `ptxas` divides the registers of a block among a multiple of 128 threads.
+        for (threads, expected) in [(32, 255), (128, 255), (160, 255), (256, 255), (257, 168), (288, 168), (384, 168)] {
+            assert_eq!(register_limit(threads), expected);
+        }
+        assert_eq!((register_limit(385), register_limit(512), register_limit(544)), (128, 128, 96));
+    }
+
+    #[test]
+    fn test_peak_registers() {
+        // Two loads and their product, whose store precedes a third load.
+        let parameter = |shape, data_type, access| {
+            KernelParameter::whole_array(ArrayType::new_static(data_type, shape), access).unwrap()
+        };
+        let parameters = vec![
+            parameter([64, 64], DataType::BF16, KernelParameterAccess::ReadOnly),
+            parameter([64, 64], DataType::BF16, KernelParameterAccess::ReadOnly),
+            parameter([64, 64], DataType::F32, KernelParameterAccess::WriteOnly),
+        ];
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let definition: KernelDefinition<GpuOperation> = KernelDefinition::trace(call, |(references, _)| {
+            let dot = DotOperation::matmul().with_accumulation_type(DataType::F32);
+            let operation = KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot)));
+            let inputs = [references[0].read()?, references[1].read()?];
+            let product = references[0].context().bind(operation, vec![], &inputs)?;
+            references[2].write(&product[0])?;
+            references[0].read()?;
+            Ok(())
+        })
+        .unwrap();
+
+        let body = definition.body().entry_region_ref();
+        assert_eq!(body.instructions().len(), 5);
+        let peak = |sizes: [Option<[usize; 2]>; 5]| peak_registers(body, |index, _| sizes[index]);
+
+        // Both inputs are live until the product, which also needs temporary registers.
+        assert_eq!(peak([Some([10, 0]), Some([20, 0]), Some([5, 3]), None, None]), 38);
+        assert_eq!(peak([Some([10, 0]), None, Some([5, 3]), None, None]), 18);
+
+        // The store does not end the product, but the product ends its inputs.
+        assert_eq!(peak([Some([10, 0]), Some([20, 0]), Some([5, 3]), None, Some([40, 0])]), 45);
+
+        // Inputs of an instruction whose output needs no registers also stay live.
+        assert_eq!(peak([Some([10, 0]), Some([20, 0]), None, None, Some([40, 0])]), 70);
+        assert_eq!(peak([None; 5]), 0);
     }
 
     #[test]

@@ -4533,7 +4533,7 @@ mod tests {
     use crate::kernels::gpu::lowering::module::build;
     use crate::kernels::gpu::lowering::tests::{
         assert_serializes, completion_wait, constant_offset, deserialize, evaluate, integer_constant, is_shared,
-        lowering, producer,
+        lowering, producer, unflipped,
     };
     use crate::kernels::gpu::lowering::{Plan, SharedMemory, serialize};
     use crate::kernels::gpu::operations::GpuOperation;
@@ -7926,8 +7926,8 @@ mod tests {
             (64, [32; 2], DataType::F32, ReductionKind::Max, true, "arith.maximumf", CombiningKind::MaximumFloat),
             (64, [32; 2], DataType::F32, ReductionKind::Min, false, "arith.minimumf", CombiningKind::MinimumFloat),
             (40, [32, 8], DataType::F32, ReductionKind::Max, true, "arith.maximumf", CombiningKind::MaximumFloat),
-            (64, [32; 2], DataType::I32, ReductionKind::Max, false, "arith.maxsi", CombiningKind::MaximumSignedInteger),
-            (40, [32, 8], DataType::I32, ReductionKind::Min, false, "arith.minsi", CombiningKind::MinimumSignedInteger),
+            (64, [32; 2], DataType::I32, ReductionKind::Max, false, "arith.maxui", CombiningKind::MaximumSignedInteger),
+            (40, [32, 8], DataType::I32, ReductionKind::Min, false, "arith.minui", CombiningKind::MinimumSignedInteger),
             (
                 64,
                 [32; 2],
@@ -8000,7 +8000,7 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 let [combined] = combined[..] else { panic!("expected one `{name}` operation on `{data_type}`") };
-                let extrema = [0, 1].map(|index| producer(combined.operand_value(index).unwrap()));
+                let extrema = [0, 1].map(|index| producer(unflipped(combined.operand_value(index).unwrap())));
                 let stores = named_operations::<2>(&module, "vector.store");
                 if native && data_type == DataType::F32 {
                     let [] = named_operations(&module, "nvvm.tcgen05.ld");

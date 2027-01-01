@@ -724,6 +724,12 @@ impl Rows {
             })
     }
 
+    /// Returns the number of elements of each body atom that a thread computes for one row if four threads share it.
+    /// Refer to [`Lowering::compute_fragment`]. Zero skips the atom and one selects a scalar, which every thread has.
+    pub(super) fn fragment_widths(&self) -> Vec<usize> {
+        self.widths.iter().map(|&width| if width > 1 { width / 4 } else { width }).collect()
+    }
+
     /// Whether the rows rescale the sum before each update.
     pub(super) fn rescales(&self) -> bool {
         self.factor.is_some()
@@ -1192,7 +1198,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<RowFragment<'c, 't>, Error> {
         debug_assert!(rows.supports_fragments(body) && rows.products.len() <= 1);
         let start = RowStart { paired_column: None, row, column: Some(column), interleaved: true };
-        let widths = rows.widths.iter().map(|&width| if width > 1 { width / 4 } else { width }).collect::<Vec<_>>();
+        let widths = rows.fragment_widths();
         let mut values = vec![Vec::new(); widths.len()];
         if let Some(id) = rows.products.first() {
             values[id.index()] = projection.to_vec();

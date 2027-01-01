@@ -3,9 +3,9 @@
 use ryft_core::{
     Abs, Add, And, ArrayType, BlockGlobalScale, BlockQuantize, BlockQuantizedValue, BlockQuantizer, BlockScaleFormat,
     BlockScaleRule, BlockScaledDotConfiguration, Broadcast, Compare, ComparisonDirection, Concatenate,
-    ConvertElementType, CustomCall, CustomCallOperation, DataType, Div, DotDimensionNumbers, Fill, Minimum, Mul, Pad,
-    ProgramError, ProjectedValue, RandomAlgorithm, RandomState, Reduce, ReductionKind, ReferenceRead, ReferenceWrite,
-    Reshape, Select, Sharding, Transpose, TypeError, Typed, Value, ValueProjection,
+    ConvertElementType, CustomCall, CustomCallOperation, DataType, Div, DotDimensionNumbers, Fill, Maximum, Minimum,
+    Mul, Pad, ProgramError, ProjectedValue, RandomAlgorithm, RandomState, Reduce, ReductionKind, ReferenceRead,
+    ReferenceWrite, Reshape, Select, Sharding, Transpose, TypeError, Typed, Value, ValueProjection,
 };
 use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelTracer};
 
@@ -15,7 +15,14 @@ use crate::xla::cublaslt::{
 use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
 use crate::{
     CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterBinding,
+    CudaScalarType, CudaTensorMapLayout, CudaTensorMapSwizzle,
 };
+
+/// Dynamic shared memory of `ryft_nvfp4_tile_maxima`: four buffers of 8 KiB, four barriers and eight partial maxima.
+const TILE_MAXIMA_SHARED_MEMORY_BYTES: u32 = 32_832;
+
+/// Dynamic shared memory of `ryft_nvfp4_pair_combined`, the size of its `CombinedPairShared`.
+const COMBINED_PAIR_SHARED_MEMORY_BYTES: u32 = 232_128;
 
 /// Computes block scales, draws stochastic rounding samples and packs pairs of NVFP4 elements in a single CUDA launch
 /// per matrix after determining its global scale. For training with the signed Hadamard transform, the reduction and
@@ -31,7 +38,7 @@ use crate::{
 /// excludes graph capture. Use finite inputs and positive finite global scales.
 ///
 /// The quantizer reproduces the portable codes, scales and draws unless [`Self::with_recipe`] selects
-/// [`Nvfp4Recipe::Native`].
+/// [`Nvfp4Recipe::Native`] or [`Nvfp4Recipe::TransformerEngine`].
 pub struct Nvfp4Quantizer {
     /// PTX for the entry points in [`Self::SOURCE`].
     ptx: Box<[u8]>,
@@ -99,6 +106,36 @@ pub enum Nvfp4Recipe {
     /// The quantizer returns an error instead of using the portable implementation when it cannot round a matrix with
     /// this recipe.
     Native,
+
+    /// The arithmetic of the NVFP4 recipe of NVIDIA Transformer Engine 2.22 for a `bf16` activation packed together
+    /// with its Hadamard transform. [`BlockQuantizer::quantize_with_hadamard`] then produces the codes, block scales
+    /// and global scales of that library with Ryft's own kernels, without loading the library, for finite inputs. A
+    /// NaN element gives other codes than the library, which propagates it. The recipe differs from the other recipes
+    /// in its scale arithmetic.
+    ///
+    ///   - The global encoding factor is `2688 / maximum`, at most the largest `f32` and 1 when the maximum or the
+    ///     factor is zero. The block scale is the block maximum times the factor times the `f32` nearest to 1/6,
+    ///     rounded to E4M3 with saturation.
+    ///   - Each element is multiplied by the reciprocal of the rounded product of its decoded block scale and the
+    ///     reciprocal of the global encoding factor, at most the largest `f32`, and the product rounds to the nearest
+    ///     code with saturation. This differs from the portable division by both scales in some positions.
+    ///   - The transformed matrix is rounded to `bf16` before its maximum and its codes are computed. Each transformed
+    ///     element is a sum of 16 products, which the kernels compute with tensor core instructions. These truncate
+    ///     every product toward zero to 25 bits below the leading bit of the largest one, add the truncated products
+    ///     exactly and round the sum to `f32` toward zero. The portable definition of the recipe follows this
+    ///     behavior, which was measured for `tcgen05.mma` and `mma.sync` on compute capability 10.0.
+    ///
+    /// Both orientations store their block scales in the order of the matrix product, and the recipe contracts the
+    /// packed operands with cuBLASLt like [`Self::Native`]. The quantizer returns each global scale as
+    /// [`BlockScaleFormat::current_scale`] of the measured maximum, as `TransformerEngineQuantizer` does. The recipe
+    /// requires whole `bf16` matrices whose rows and columns are multiples of 128 and returns an error for every other
+    /// request of [`BlockQuantizer::quantize_with_hadamard`]. It does not yet round stochastically, so a request with
+    /// a random state also returns an error.
+    ///
+    /// Weights and any other matrix that is not packed together with its transform keep the nearest codes of the
+    /// other recipes, for example the square tiles of weights. `TransformerEngineQuantizer` remains the way to
+    /// reproduce the library's weight bytes.
+    TransformerEngine,
 }
 
 impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
@@ -110,10 +147,11 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
         global_scale: Option<BlockGlobalScale<'_, Tracer>>,
         state: Option<&RandomState<Tracer>>,
     ) -> Result<Option<(Tracer, Tracer)>, ProgramError> {
-        if self.recipe == Nvfp4Recipe::Native && state.is_some() {
-            return Err(TypeError::invalid(
-                "`Nvfp4Recipe::Native` rounds stochastically only together with the Hadamard transform",
-            )
+        if self.recipe != Nvfp4Recipe::Portable && state.is_some() {
+            return Err(TypeError::invalid(format!(
+                "`Nvfp4Recipe::{:?}` rounds stochastically only together with the Hadamard transform",
+                self.recipe,
+            ))
             .into());
         }
 
@@ -150,6 +188,38 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
         // Check the key and both output layouts before staging either launch.
         let ty = input.r#type().into_owned();
         let scalar = ArrayType::scalar(DataType::F32);
+
+        if self.recipe == Nvfp4Recipe::TransformerEngine {
+            // TODO(eaplatanios): Remove the state condition once the recipe rounds stochastically.
+            let packs = (format == BlockScaleFormat::nvfp4() && state.is_none())
+                .then(|| {
+                    let maxima = Pack::new(vec![ty.clone()], Layout::TileMaxima, self.recipe)?;
+                    let pack =
+                        Pack::new(vec![ty.clone(), scalar.clone(), scalar.clone()], Layout::TiledPair, self.recipe)?;
+                    Ok::<_, ProgramError>(maxima.zip(pack))
+                })
+                .transpose()?
+                .flatten();
+            let Some((maxima, pack)) = packs else {
+                return Err(TypeError::invalid(
+                    "`Nvfp4Recipe::TransformerEngine` requires `nvfp4` blocks, a replicated `bf16` matrix whose rows \
+                     and columns are multiples of 128, and no random state",
+                )
+                .into());
+            };
+
+            let [original, transformed] = maxima.launch(&self.ptx, &[input])?;
+            let maximum = original.reduce(&[0, 1], ReductionKind::Max)?;
+            let transformed_maximum = transformed.reduce(&[0, 1], ReductionKind::Max)?;
+            let [bytes, scales, transposed, transposed_scales] =
+                pack.launch(&self.ptx, &[input, &maximum, &transformed_maximum])?;
+            return Ok(Some([
+                BlockQuantizedValue::new(pack.elements(&bytes, false)?, pack.scales(&scales, false)?)
+                    .with_global_scale(format.current_scale(&maximum)?),
+                BlockQuantizedValue::new(pack.elements(&transposed, true)?, pack.scales(&transposed_scales, true)?)
+                    .with_global_scale(format.current_scale(&transformed_maximum)?),
+            ]));
+        }
         let mut types = vec![ty.clone(), scalar.clone(), scalar];
 
         if let Some(state) = state {
@@ -160,7 +230,7 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
             // The native recipe contracts with cuBLASLt, which reads the scales of complete tiles as they are.
             let tiled = match self.recipe {
                 Nvfp4Recipe::Native => Pack::new(types.clone(), Layout::TiledPair, self.recipe)?,
-                Nvfp4Recipe::Portable => None,
+                Nvfp4Recipe::Portable | Nvfp4Recipe::TransformerEngine => None,
             };
             let pack = match tiled {
                 Some(pack) => Some(pack),
@@ -231,7 +301,7 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
         data_type: DataType,
     ) -> Result<Option<Tracer>, ProgramError> {
         // `scaled_matmul` also contracts MXFP8 inputs, which this quantizer does not pack.
-        if self.recipe != Nvfp4Recipe::Native || lhs.elements.r#type().data_type() != DataType::F4E2M1FN {
+        if self.recipe == Nvfp4Recipe::Portable || lhs.elements.r#type().data_type() != DataType::F4E2M1FN {
             return Ok(None);
         }
         scaled_matmul(lhs, rhs, dimensions, accumulation_type, data_type)
@@ -260,8 +330,12 @@ enum Layout {
     Pair,
 
     /// Quantize like [`Self::Pair`] and store both scale arrays in the order of [`tile_scales`], in which a matrix
-    /// product reads them.
+    /// product reads them. Under [`Nvfp4Recipe::TransformerEngine`], the second and third inputs are the maxima of
+    /// the original and the transformed matrix instead of their global scales.
     TiledPair,
+
+    /// Compute the maxima of the original and the `bf16` transformed matrices in tiles of 128 rows and columns.
+    TileMaxima,
 }
 
 impl Layout {
@@ -296,6 +370,7 @@ impl Layout {
                 bytes(columns, rows / 2),
                 ArrayType::new_static(DataType::U8, [tiled_scale_count(columns, rows)]),
             ],
+            Self::TileMaxima => vec![ArrayType::new_static(DataType::F32, [rows / 128, columns / 128]); 2],
         };
 
         let mut parameters = types
@@ -326,6 +401,43 @@ impl Layout {
                 let bytes = scales.bitcast_element_type(DataType::U8)?;
                 if self == Self::TiledPair { tile_scales(&bytes) } else { Ok(bytes) }
             };
+
+            // The transform of the combined-scale recipe is rounded to `bf16` before any further use.
+            let rounded_transform = |value: &ProjectedValue<ArrayType, KernelTracer>| {
+                tensor_core_transform(value)?
+                    .convert_element_type(DataType::BF16)?
+                    .convert_element_type(DataType::F32)
+            };
+
+            if self == Self::TileMaxima {
+                let transformed = rounded_transform(&input)?;
+                for (value, output) in [input, transformed].into_iter().zip(outputs) {
+                    let maxima = value
+                        .abs()?
+                        .reshape([rows / 128, 128, columns / 128, 128])?
+                        .reduce(&[1, 3], ReductionKind::Max)?;
+                    output.write(&maxima.into_value())?;
+                }
+                return Ok(());
+            }
+
+            if self == Self::TiledPair && recipe == Nvfp4Recipe::TransformerEngine {
+                let transformed = rounded_transform(&input)?;
+                for (index, (value, axis)) in [(&input, 2), (&transformed, 1)].into_iter().enumerate() {
+                    let (elements, scales) = encode_combined(value, &read(1 + index)?, axis)?;
+
+                    // The transformed matrix is stored transposed.
+                    let (elements, scales, rows, columns) = if index == 0 {
+                        (elements, scales, rows, columns)
+                    } else {
+                        (elements.transpose([0, 2, 1])?, scales.transpose([0, 2, 1])?, columns, rows)
+                    };
+                    let bytes = elements.reshape([1, rows, columns / 2, 2])?.bitcast_element_type(DataType::U8)?;
+                    outputs[2 * index].write(&bytes.into_value())?;
+                    outputs[2 * index + 1].write(&stored(&scales)?.into_value())?;
+                }
+                return Ok(());
+            }
 
             if self == Self::Maxima {
                 let transformed = BlockScaledDotConfiguration::apply_hadamard_transform(&input)?;
@@ -384,7 +496,7 @@ impl Layout {
                 Self::Rows | Self::Pair | Self::TiledPair => &[2][..],
                 Self::Columns => &[1][..],
                 Self::Tiles | Self::TransposedTiles => &[1, 2][..],
-                Self::Maxima => unreachable!(),
+                Self::Maxima | Self::TileMaxima => unreachable!(),
             };
 
             let mut state = stochastic.then(|| read(types.len() - 1).map(RandomState::new)).transpose()?;
@@ -454,8 +566,14 @@ struct Pack {
     /// Number of columns in the local matrix.
     columns: u32,
 
-    /// Threads per block of 16 rows and up to 128 columns.
-    threads: u32,
+    /// Kernel arguments in terms of the arrays of [`Self::definition`].
+    parameters: Vec<CudaKernelParameterBinding>,
+
+    /// Grid, block and dynamic shared memory of the launch.
+    launch: CudaKernelLaunchDimensions,
+
+    /// Alignment in bytes that the entry point requires of every array address.
+    alignment: u64,
 
     /// Whether the launch stores block scales in the order of [`tile_scales`].
     tiled: bool,
@@ -467,7 +585,7 @@ impl Pack {
         let paired = matches!(layout, Layout::Pair | Layout::TiledPair);
         let state_index = if paired {
             3
-        } else if layout == Layout::Maxima {
+        } else if matches!(layout, Layout::Maxima | Layout::TileMaxima) {
             1
         } else {
             2
@@ -488,7 +606,7 @@ impl Pack {
         let shape = types[0].static_dimensions().unwrap_or_default();
         let &[1, rows, columns] = shape.as_slice() else { return Ok(None) };
         let input_type = match layout {
-            Layout::Maxima | Layout::Pair | Layout::TiledPair => DataType::BF16,
+            Layout::Maxima | Layout::Pair | Layout::TiledPair | Layout::TileMaxima => DataType::BF16,
             _ => DataType::F32,
         };
 
@@ -500,7 +618,8 @@ impl Pack {
             || !columns.is_multiple_of(16)
             || rows / 16 > 65535
             || columns > u32::MAX as usize
-            || (layout == Layout::TiledPair && !(rows.is_multiple_of(TILE_ROWS) && columns.is_multiple_of(TILE_ROWS)))
+            || (matches!(layout, Layout::TiledPair | Layout::TileMaxima)
+                && !(rows.is_multiple_of(TILE_ROWS) && columns.is_multiple_of(TILE_ROWS)))
             || types
                 .get(state_index)
                 .is_some_and(|state| RandomAlgorithm::from_state_type(state) != Ok(RandomAlgorithm::ThreeFry))
@@ -520,33 +639,65 @@ impl Pack {
             (Layout::Pair, false, _) => "ryft_nvfp4_pair",
             (Layout::Pair, true, Nvfp4Recipe::Portable) => "ryft_nvfp4_pair_stochastic",
             (Layout::Pair, true, Nvfp4Recipe::Native) => "ryft_nvfp4_pair_stochastic_native",
+            (Layout::TiledPair, false, Nvfp4Recipe::TransformerEngine) => "ryft_nvfp4_pair_combined",
             (Layout::TiledPair, false, _) => "ryft_nvfp4_pair_tiled",
+            (Layout::TileMaxima, false, _) => "ryft_nvfp4_tile_maxima",
             (Layout::TiledPair, true, Nvfp4Recipe::Native) => "ryft_nvfp4_pair_stochastic_native_tiled",
             _ => return Ok(None),
         };
 
         let definition = layout.definition(&types, rows, columns, stochastic, recipe)?;
-        let threads = if paired || layout == Layout::Maxima { 128 } else { 256 };
+        let (rows, columns) = (rows as u32, columns as u32);
+        let count = definition.operation().parameters().len();
+        let combined =
+            layout == Layout::TileMaxima || (layout == Layout::TiledPair && recipe == Nvfp4Recipe::TransformerEngine);
+        let (parameters, launch, alignment) = if combined {
+            // The kernels read the input through a tensor map of swizzled tiles of 64 columns. The layout has the rank
+            // of the array, whose leading dimension of 1 the kernels address with coordinate zero.
+            let (height, width) = (u64::from(rows), u64::from(columns));
+            let tile_rows = if layout == Layout::TileMaxima { 64 } else { 128 };
+            let map = CudaTensorMapLayout::new(
+                CudaScalarType::BF16,
+                [width, height, 1],
+                [2 * width, 2 * height * width],
+                [64, tile_rows, 1],
+            )
+            .with_swizzle(CudaTensorMapSwizzle::Bytes128);
+            let mut parameters = vec![CudaKernelParameterBinding::TensorMap { array: 0, layout: map }];
+            parameters.extend((1..count).map(CudaKernelParameterBinding::Array));
+            let launch = if layout == Layout::TileMaxima {
+                CudaKernelLaunchDimensions::from_2d([columns / 128, rows / 128], [128, 1])
+                    .map(|launch| launch.with_dynamic_shared_memory_bytes(TILE_MAXIMA_SHARED_MEMORY_BYTES))
+            } else {
+                parameters.extend([rows.into(), columns.into()]);
+                CudaKernelLaunchDimensions::from_2d([columns / 128, rows.div_ceil(1024)], [512, 1])
+                    .map(|launch| launch.with_dynamic_shared_memory_bytes(COMBINED_PAIR_SHARED_MEMORY_BYTES))
+            };
+
+            // The packer stores 32 bytes of codes per instruction.
+            (parameters, launch, 32)
+        } else {
+            let mut parameters = (0..count).map(CudaKernelParameterBinding::Array).collect::<Vec<_>>();
+            parameters.push(columns.into());
+            let threads = if paired || layout == Layout::Maxima { 128 } else { 256 };
+            (parameters, CudaKernelLaunchDimensions::from_2d([columns.div_ceil(128), rows / 16], [threads, 1]), 16)
+        };
+        let launch = launch.map_err(ProgramError::custom)?;
         let tiled = layout == Layout::TiledPair;
-        Ok(Some(Self { definition, sharding, symbol, rows: rows as u32, columns: columns as u32, threads, tiled }))
+        Ok(Some(Self { definition, sharding, symbol, rows, columns, parameters, launch, alignment, tiled }))
     }
 
-    /// Binds the implementation to the verified portable buffer order, followed by the row stride.
+    /// Binds the implementation to the verified portable buffer order, followed by the shape arguments.
     fn custom_call(&self, ptx: &[u8]) -> Result<CustomCallOperation, ProgramError> {
         let kernel = self.definition.verify().map_err(ProgramError::custom)?;
-        let count = self.definition.operation().parameters().len();
-        let mut parameters = (0..count).map(CudaKernelParameterBinding::Array).collect::<Vec<_>>();
-        parameters.push(self.columns.into());
-        let abi = CudaKernelAbi::new("ryft.nvfp4.pack", 1, parameters.iter().map(|p| p.r#type()).collect::<Vec<_>>())
+        let types = self.parameters.iter().map(|parameter| parameter.r#type()).collect::<Vec<_>>();
+        let abi = CudaKernelAbi::new("ryft.nvfp4.pack", 1, types).map_err(ProgramError::custom)?;
+        let artifact = CudaKernelArtifact::new(CudaArtifactFormat::Ptx, ptx, self.symbol, "sm_100a", self.launch, abi)
+            .and_then(|artifact| artifact.with_pointer_alignment(self.alignment))
             .map_err(ProgramError::custom)?;
-        let launch =
-            CudaKernelLaunchDimensions::from_2d([self.columns.div_ceil(128), self.rows / 16], [self.threads, 1])
-                .map_err(ProgramError::custom)?;
-        let artifact = CudaKernelArtifact::new(CudaArtifactFormat::Ptx, ptx, self.symbol, "sm_100a", launch, abi)
-            .and_then(|artifact| artifact.with_pointer_alignment(16))
-            .map_err(ProgramError::custom)?;
-        let adapter = CudaKernelCustomCallAdapter::from_parameters(CUDA_KERNEL_CUSTOM_CALL_TARGET, parameters)
-            .with_row_major_layouts(true);
+        let adapter =
+            CudaKernelCustomCallAdapter::from_parameters(CUDA_KERNEL_CUSTOM_CALL_TARGET, self.parameters.clone())
+                .with_row_major_layouts(true);
         adapter
             .custom_call_with_sharding(&kernel, &artifact, self.sharding.as_ref())
             .map_err(ProgramError::custom)
@@ -684,17 +835,137 @@ fn round_natively(
         .convert_element_type(DataType::F4E2M1FN)
 }
 
+/// Traces the transform of [`Nvfp4Recipe::TransformerEngine`] for the `f32` matrix `value` in `[1, rows, columns]`
+/// order, whose elements are `bf16` values, as the tensor cores of compute capability 10.0 compute it. Each transformed
+/// element is a sum of 16 products of an element and a coefficient of ±1/4. On a B200, `tcgen05.mma` and `mma.sync`
+/// both truncated every product toward zero to 25 bits below the leading bit of the largest product, added the
+/// truncated products exactly and rounded the sum to `f32` toward zero, or to an infinity beyond the largest `f32`.
+/// This model reproduced all 33,554,432 measured sums of each instruction, including sums whose terms spread over
+/// more than 40 binades, sums with subnormal terms and sums beyond the largest `f32`.
+fn tensor_core_transform(
+    value: &ProjectedValue<ArrayType, KernelTracer>,
+) -> Result<ProjectedValue<ArrayType, KernelTracer>, ProgramError> {
+    let domain = value.domain();
+    let shape = value.r#type().static_dimensions().unwrap();
+    let (rows, columns) = (shape[1], shape[2]);
+    let grouped = value.convert_element_type(DataType::F64)?.reshape([1, rows / 16, 16, columns])?;
+    let groups = ArrayType::new_static(DataType::F64, [1, rows / 16, 1, columns]);
+
+    // Each product has a quarter of the magnitude of its element, so scaling the elements of a group by the power of
+    // two that leaves 25 bits below the leading bit of the largest one and truncating them gives the truncated
+    // products in units of their last kept bit. Truncation commutes with the signs of the coefficients.
+    let largest = grouped.abs()?.reduce(&[2], ReductionKind::Max)?.reshape([1, rows / 16, 1, columns])?;
+    let exponent_mask = domain
+        .fill(&ArrayType::new_static(DataType::U64, [1, rows / 16, 1, columns]), 0x7ff0_0000_0000_0000u64 as f64)?;
+    let power = largest
+        .bitcast_element_type(DataType::U64)?
+        .and(&exponent_mask)?
+        .bitcast_element_type(DataType::F64)?;
+    let unit = power
+        .compare(&domain.fill(&groups, 0.0)?, ComparisonDirection::Equal)?
+        .select(&domain.fill(&groups, 1.0)?, &domain.fill(&groups, 2f64.powi(25))?.div(&power)?)?
+        .broadcast_to([1, rows / 16, 16, columns])?;
+    let truncated = grouped.mul(&unit)?.convert_element_type(DataType::I64)?.convert_element_type(DataType::F64)?;
+
+    // The truncated products are integers below 2^26, so their signed sums are exact in `f64` in any order.
+    let unit = unit.reshape([1, rows, columns])?;
+    let exact =
+        BlockScaledDotConfiguration::apply_hadamard_transform(&truncated.reshape([1, rows, columns])?)?.div(&unit)?;
+
+    // Step the sums that rounded away from zero back by one unit in the last place. A sum that rounded to an infinity
+    // stays infinite. One between the largest `f32` and the midpoint to the next power of two stays at the largest
+    // `f32`, which rounds to the same `bf16` infinity.
+    let nearest = exact.convert_element_type(DataType::F32)?;
+    let away = nearest
+        .convert_element_type(DataType::F64)?
+        .abs()?
+        .compare(&exact.abs()?, ComparisonDirection::GreaterThan)?;
+    let finite = nearest.abs()?.compare(
+        &domain.fill(&ArrayType::new_static(DataType::F32, [1, rows, columns]), f64::from(f32::MAX))?,
+        ComparisonDirection::LessThanOrEqual,
+    )?;
+    let smaller = nearest
+        .bitcast_element_type(DataType::U32)?
+        .add(&domain.fill(&ArrayType::new_static(DataType::U32, [1, rows, columns]), f64::from(u32::MAX))?)?
+        .bitcast_element_type(DataType::F32)?;
+    away.select(&finite.select(&smaller, &nearest)?, &nearest)
+}
+
+/// Traces the nearest rounding of [`Nvfp4Recipe::TransformerEngine`] for one orientation of a matrix. `value` is the
+/// `f32` matrix in `[1, rows, columns]` order, whose blocks of 16 elements run along `axis`, and `maximum` is the
+/// maximum magnitude of the matrix. Returns the codes and the block scales. Every step is a single rounded `f32`
+/// operation, as in the kernel.
+fn encode_combined(
+    value: &ProjectedValue<ArrayType, KernelTracer>,
+    maximum: &ProjectedValue<ArrayType, KernelTracer>,
+    axis: usize,
+) -> Result<(ProjectedValue<ArrayType, KernelTracer>, ProjectedValue<ArrayType, KernelTracer>), ProgramError> {
+    let domain = value.domain();
+    let shape = value.r#type().static_dimensions().unwrap();
+    let scalar = ArrayType::scalar(DataType::F32);
+    let constant = |value: f32| domain.fill(&scalar, f64::from(value));
+    let broadcast = |value: &ProjectedValue<ArrayType, KernelTracer>, shape: &[usize]| {
+        value.reshape([1, 1, 1])?.broadcast_to(shape.to_vec())
+    };
+
+    // A zero maximum, or one so large that the factor underflows, leaves the elements unscaled.
+    let (zero, one, largest) = (constant(0.0)?, constant(1.0)?, constant(f32::MAX)?);
+    let encoding = constant(2688.0)?.div(maximum)?.minimum(&largest)?;
+    let encoding = maximum.compare(&zero, ComparisonDirection::Equal)?.select(&one, &encoding)?;
+    let encoding = encoding.compare(&zero, ComparisonDirection::Equal)?.select(&one, &encoding)?;
+    let multiplier = encoding.mul(&constant(1.0 / 6.0)?)?;
+    let global = one.div(&encoding)?;
+
+    let mut blocked = shape.clone();
+    blocked[axis] /= 16;
+    blocked.insert(axis + 1, 16);
+    let peaks = value.abs()?.reshape(blocked.clone())?.reduce(&[axis + 1], ReductionKind::Max)?;
+    let mut scales_shape = shape.clone();
+    scales_shape[axis] /= 16;
+    let scales = peaks
+        .mul(&broadcast(&multiplier, &scales_shape)?)?
+        .minimum(&domain.fill(&peaks.r#type(), 448.0f64)?)?
+        .convert_element_type(DataType::F8E4M3FN)?;
+
+    // Each element is multiplied by the reciprocal of the product of its decoded block scale and the global scale.
+    let product = scales.convert_element_type(DataType::F32)?.mul(&broadcast(&global, &scales_shape)?)?;
+    let factors = domain
+        .fill(&product.r#type(), 1.0f64)?
+        .div(&product)?
+        .minimum(&domain.fill(&product.r#type(), f64::from(f32::MAX))?)?;
+    let mut expanded = scales_shape.clone();
+    expanded.insert(axis + 1, 1);
+    let factors = factors.reshape(expanded)?.broadcast_to(blocked)?.reshape(shape.clone())?;
+    let ty = value.r#type().into_owned();
+    let codes = value
+        .mul(&factors)?
+        .maximum(&domain.fill(&ty, -6.0f64)?)?
+        .minimum(&domain.fill(&ty, 6.0f64)?)?
+        .convert_element_type(DataType::F4E2M1FN)?;
+    Ok((codes, scales))
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "cuda-13", feature = "transformer-engine"))]
+    use std::env;
+
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Array, LogicalMesh, MeshAxis, MeshAxisType, Operation, ParameterProjection, StagedFunction, composite,
+        Array, LogicalMesh, MeshAxis, MeshAxisType, Operation, ParameterProjection, ShardingDimension, StagedFunction,
+        composite,
     };
+    #[cfg(all(feature = "cuda-13", feature = "transformer-engine"))]
+    use ryft_xla::{Array as XlaArray, RuntimeExtensions, Value as XlaValue};
     use ryft_xla::{CompilationOptions, Error as XlaError, Platform, Session, Type};
 
+    #[cfg(all(feature = "cuda-13", feature = "transformer-engine"))]
+    use crate::xla::tests::cuda_client;
     #[cfg(feature = "cuda-13")]
     use crate::xla::tests::{check_pack_launch, packing_session};
+    #[cfg(all(feature = "cuda-13", feature = "transformer-engine"))]
+    use crate::xla::{TransformerEngineQuantizer, runtime_provider, transformer_engine_runtime_provider};
 
     use super::*;
 
@@ -718,6 +989,64 @@ mod tests {
         let scale = Array::scalar(f32::MIN_POSITIVE).unwrap();
         let state = RandomState::from_seed(RandomAlgorithm::ThreeFry, 5892).unwrap();
         vec![input, scale.clone(), scale, state.value().clone()]
+    }
+
+    /// Returns a `bf16` matrix for the combined-scale recipe whose transformed elements are exact sums in `f32`.
+    /// Elements are multiples of 1/8 in [-6, 6), and the last element is the maximum 7.5. With at least 64 rows, rows
+    /// 16 to 31 hold subnormal values, and the first 16 columns of row 32 and row 33 hold negative and positive zeros.
+    #[cfg(feature = "cuda-13")]
+    fn combined_input(rows: usize, columns: usize) -> Array {
+        let mut values = (0..rows * columns).map(|index| (index % 97) as f32 / 8.0 - 6.0).collect::<Vec<_>>();
+        if rows >= 64 {
+            for (index, value) in values[16 * columns..32 * columns].iter_mut().enumerate() {
+                *value = (index % 61) as f32 * 2.0f32.powi(-133) * if index % 3 == 0 { -1.0 } else { 1.0 };
+            }
+            values[32 * columns..32 * columns + 16].fill(-0.0);
+            values[33 * columns..33 * columns + 16].fill(0.0);
+        }
+        values[rows * columns - 1] = 7.5;
+        Array::from_elements(ArrayType::new_static(DataType::F32, [1, rows, columns]), &values)
+            .unwrap()
+            .convert_element_type(DataType::BF16)
+            .unwrap()
+    }
+
+    /// Returns a `bf16` matrix whose groups of 16 rows spread their exponents over up to 40 binades, so that most of
+    /// its transformed sums are not exact in `f32`. The spread of a group cycles through 0, 4, ..., 40 binades, and
+    /// every element has a pseudorandom sign and fraction. The first column of rows 0 to 2 holds 2^20, 2^12 and
+    /// 1.5 · 2^-4, and the rest of its group holds zeros. Their first transformed element lies 0.75 units in the last
+    /// place of `f32` above the midpoint of two `bf16` values and is the maximum of the first tile. Rounding its sum to
+    /// nearest instead of toward zero changes that maximum.
+    #[cfg(feature = "cuda-13")]
+    fn spread_input(rows: usize, columns: usize) -> Array {
+        let mut state = 0x9e37_79b9u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let mut values = vec![0.0f32; rows * columns];
+        for group in 0..rows / 16 {
+            for column in 0..columns {
+                let spread = 4 * ((group * columns + column) % 11) as u32;
+                let base = -28 + (next() % (41 - spread)) as i32;
+                for row in 16 * group..16 * group + 16 {
+                    let exponent = base + (next() % (spread + 1)) as i32;
+                    let fraction = 1.0 + (next() % 128) as f32 / 128.0;
+                    let sign = if next() % 2 == 0 { 1.0 } else { -1.0 };
+                    values[row * columns + column] = sign * fraction * 2.0f32.powi(exponent);
+                }
+            }
+        }
+        for row in 0..16 {
+            values[row * columns] =
+                [2.0f32.powi(20), 2.0f32.powi(12), 1.5 * 2.0f32.powi(-4)].get(row).copied().unwrap_or(0.0);
+        }
+        Array::from_elements(ArrayType::new_static(DataType::F32, [1, rows, columns]), &values)
+            .unwrap()
+            .convert_element_type(DataType::BF16)
+            .unwrap()
     }
 
     #[test]
@@ -865,6 +1194,58 @@ mod tests {
     }
 
     #[test]
+    fn test_nvfp4_quantizer_with_transformer_engine_recipe() {
+        // Only complete tiles of `bf16` matrices without a random state have entry points.
+        let recipe = Nvfp4Recipe::TransformerEngine;
+        let matrix = ArrayType::new_static(DataType::BF16, [1, 128, 128]);
+        let scalar = ArrayType::scalar(DataType::F32);
+        let maxima = Pack::new(vec![matrix.clone()], Layout::TileMaxima, recipe).unwrap().unwrap();
+        assert_eq!(maxima.symbol, "ryft_nvfp4_tile_maxima");
+        let types = vec![matrix.clone(), scalar.clone(), scalar.clone()];
+        let pack = Pack::new(types.clone(), Layout::TiledPair, recipe).unwrap().unwrap();
+        assert_eq!(pack.symbol, "ryft_nvfp4_pair_combined");
+        let mut stochastic = types;
+        stochastic.push(RandomAlgorithm::ThreeFry.state_type());
+        assert!(Pack::new(stochastic, Layout::TiledPair, recipe).unwrap().is_none());
+        let partial = ArrayType::new_static(DataType::BF16, [1, 128, 144]);
+        assert!(Pack::new(vec![partial.clone()], Layout::TileMaxima, recipe).unwrap().is_none());
+        assert!(Pack::new(vec![partial, scalar.clone(), scalar], Layout::TiledPair, recipe).unwrap().is_none());
+
+        // The kernels read the input through tensor maps and write 32 bytes of codes per instruction.
+        assert!(matches!(pack.parameters[0], CudaKernelParameterBinding::TensorMap { array: 0, .. }));
+        assert_eq!(pack.parameters.len(), 9);
+        assert_eq!(pack.alignment, 32);
+        assert_eq!(pack.launch.dynamic_shared_memory_bytes(), COMBINED_PAIR_SHARED_MEMORY_BYTES);
+        assert_eq!(maxima.parameters.len(), 3);
+
+        // The maximum of 1 is in the last block of the last row. With a block maximum of 0.875, the block scale
+        // rounds to 384 and 0.5 scales to 3.4999998, which rounds to 3. Dividing by both scales would give 3.5,
+        // which rounds to 4. The first block of row two holds only zeros.
+        let mut values = vec![0.0f32; 128 * 128];
+        values[..4].copy_from_slice(&[0.875, 0.5, -0.0, -0.5]);
+        values[128 * 128 - 1] = 1.0;
+        let input = Array::from_elements(ArrayType::new_static(DataType::F32, [1, 128, 128]), &values)
+            .unwrap()
+            .convert_element_type(DataType::BF16)
+            .unwrap();
+        let partials = maxima.definition.interpret(vec![input.clone()], 1).unwrap();
+        assert_eq!(partials[0].elements::<f32>().unwrap(), [1.0]);
+        let scale = Array::scalar(1.0f32).unwrap();
+        let transformed_scale = Array::scalar(partials[1].elements::<f32>().unwrap()[0]).unwrap();
+        let outputs = pack.definition.interpret(vec![input, scale, transformed_scale], 1).unwrap();
+        let bytes = outputs[0].elements::<u8>().unwrap();
+        let scales = outputs[1].elements::<u8>().unwrap();
+        assert_eq!(&bytes[..2], &[0x57, 0xd8]);
+        assert_eq!(bytes[128 * 64 - 1], 0x70);
+        assert_eq!(&bytes[64..72], &[0; 8]);
+        assert_eq!(scales[0], 0x7c);
+        assert_eq!(scales[16], 0);
+
+        // The scale of the last block of row 127 is at the end of its tile of 128 rows and four blocks.
+        assert_eq!(scales[1023], 0x7e);
+    }
+
+    #[test]
     fn test_nvfp4_quantizer_orientations() {
         // The two halves of each row have different maxima. A single nonzero row contributes one
         // quarter of its value to every transformed row, with the signs of the Hadamard matrix.
@@ -965,6 +1346,78 @@ mod tests {
             }
             assert_eq!(actual[index].elements::<u8>().unwrap(), stored);
         }
+    }
+
+    #[test]
+    fn test_nvfp4_quantizer_with_transformer_engine_recipe_errors() -> Result<(), XlaError> {
+        let session = Session::builder().client(Platform::Cpu.client(None)?).build()?;
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("a", 2, MeshAxisType::Manual)?])?;
+        let partitioned = Sharding::new(
+            mesh,
+            vec![ShardingDimension::Replicated, ShardingDimension::Replicated, ShardingDimension::sharded(["a"])],
+        )?;
+        let matrix = ArrayType::new_static(DataType::BF16, [1, 128, 256]);
+        let types = [
+            matrix.clone(),
+            ArrayType::new_static(DataType::BF16, [1, 128, 144]),
+            matrix.with_sharding(partitioned)?,
+            ArrayType::scalar(DataType::F32),
+            RandomAlgorithm::ThreeFry.state_type(),
+            RandomAlgorithm::Philox.state_type(),
+        ];
+        StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+            |_, _, arguments| {
+                let function = composite(move |arguments: Vec<Tracer>| {
+                    let [matrix, partial, partitioned, scale, state, philox]: [Tracer; 6] =
+                        arguments.try_into().unwrap();
+                    // Staging only requires a PTX image that is not empty.
+                    let ptx = b"// PTX".to_vec();
+                    let quantizer = Nvfp4Quantizer::new(ptx).with_recipe(Nvfp4Recipe::TransformerEngine);
+                    let format = BlockScaleFormat::nvfp4();
+                    let (state, philox) = (RandomState::new(state), RandomState::new(philox));
+                    let [original, _] = quantizer.quantize_with_hadamard(&matrix, format, None)?.unwrap();
+
+                    // The recipe returns an error for every request that it cannot serve instead of using another
+                    // recipe: a random state, a width that is not a multiple of 128, a partitioned matrix and another
+                    // block format.
+                    for (input, format, state) in [
+                        (&matrix, format, Some(&state)),
+                        (&matrix, format, Some(&philox)),
+                        (&partial, format, None),
+                        (&partitioned, format, None),
+                        (&matrix, BlockScaleFormat::mxfp4(), None),
+                    ] {
+                        assert_eq!(
+                            quantizer.quantize_with_hadamard(input, format, state).map(|_| ()),
+                            Err(TypeError::invalid(
+                                "`Nvfp4Recipe::TransformerEngine` requires `nvfp4` blocks, a replicated `bf16` matrix \
+                                 whose rows and columns are multiples of 128, and no random state",
+                            )
+                            .into()),
+                        );
+                    }
+
+                    // A matrix packed without its transform is not rounded stochastically.
+                    assert_eq!(
+                        quantizer
+                            .quantize(&matrix, format, &[2], Some(BlockGlobalScale::Provided(&scale)), Some(&state))
+                            .map(|_| ()),
+                        Err(TypeError::invalid(
+                            "`Nvfp4Recipe::TransformerEngine` rounds stochastically only together with the Hadamard \
+                             transform",
+                        )
+                        .into()),
+                    );
+                    Ok(vec![original.elements])
+                });
+                let outputs = function.call(arguments.project_parameters::<ArrayType>()?)?;
+                Ok(outputs.into_iter().map(|output| output.into_value()).collect())
+            },
+            vec![],
+            types.into_iter().map(Type::from).collect(),
+            CompilationOptions::new(session.mesh([])?),
+        )?;
+        Ok(())
     }
 
     #[test]
@@ -1123,5 +1576,110 @@ mod tests {
             check(inputs, layout, recipe)?;
         }
         check(subnormal_inputs(), Layout::Pair, Nvfp4Recipe::Native)
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    fn test_pack_launch_with_transformer_engine_recipe() -> Result<(), XlaError> {
+        let Some((session, ptx)) = packing_session(Nvfp4Quantizer::SOURCE)? else { return Ok(()) };
+        let recipe = Nvfp4Recipe::TransformerEngine;
+
+        // The second shape leaves one tile of 128 rows for the last block of each strip. The last uses the width of
+        // the up projection of the benchmark. Interpreting the definition at the width of the down projection takes
+        // minutes, so the comparison with the library covers that width. The spread inputs have inexact sums.
+        let inputs = [(128, 128), (1152, 256), (128, 5376)].map(|(rows, columns)| combined_input(rows, columns));
+        let spread = [(128, 128), (1152, 256)].map(|(rows, columns)| spread_input(rows, columns));
+        for input in inputs.into_iter().chain(spread) {
+            let matrix = input.r#type().into_owned();
+            let maxima = Pack::new(vec![matrix.clone()], Layout::TileMaxima, recipe).unwrap().unwrap();
+            check_pack_launch(&session, &maxima.definition, maxima.custom_call(&ptx).unwrap(), vec![input.clone()])?;
+
+            let maximum = |partials: &Array| {
+                let maximum = partials.elements::<f32>().unwrap().into_iter().fold(0.0f32, f32::max);
+                Array::scalar(maximum).unwrap()
+            };
+            let partials = maxima.definition.interpret(vec![input.clone()], 1).unwrap();
+            let inputs = vec![input, maximum(&partials[0]), maximum(&partials[1])];
+            let scalar = ArrayType::scalar(DataType::F32);
+            let pack = Pack::new(vec![matrix, scalar.clone(), scalar], Layout::TiledPair, recipe).unwrap().unwrap();
+            check_pack_launch(&session, &pack.definition, pack.custom_call(&ptx).unwrap(), inputs)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda-13", feature = "transformer-engine"))]
+    #[test]
+    fn test_pack_launch_with_transformer_engine_library() -> Result<(), XlaError> {
+        let Ok(library) = env::var("RYFT_TEST_TRANSFORMER_ENGINE_LIBRARY") else { return Ok(()) };
+        let Some((_, ptx)) = packing_session(Nvfp4Quantizer::SOURCE)? else { return Ok(()) };
+        let Some((_, client)) = cuda_client()? else { return Ok(()) };
+
+        // SAFETY: The environment names a trusted library, and this test submits only its own programs.
+        let extensions = unsafe {
+            RuntimeExtensions::new()
+                .with_provider(transformer_engine_runtime_provider(&library))?
+                .with_provider(runtime_provider())?
+        };
+        let session = Session::builder().client(client).runtime_extensions(extensions).build()?;
+
+        // Pseudorandom values whose transformed sums are not all exact and values whose exponents spread over up to 40
+        // binades, at the widths of the benchmark.
+        for (rows, columns) in [(1152, 5376), (1152, 21504)] {
+            let mut state = 0x2545_f491u32;
+            let values = (0..rows * columns)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    (state % 20_001) as f32 / 1000.0 - 10.0
+                })
+                .collect::<Vec<_>>();
+            let uniform = Array::from_elements(ArrayType::new_static(DataType::F32, [1, rows, columns]), &values)?
+                .convert_element_type(DataType::BF16)?;
+            let matrix = uniform.r#type().into_owned();
+            let ptx = ptx.clone();
+            let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+                move |_, _, arguments| {
+                    let arguments = arguments.project_parameters::<ArrayType>()?;
+                    let ptx = ptx.clone();
+                    let function = composite(move |arguments: Vec<Tracer>| {
+                        let format = BlockScaleFormat::nvfp4();
+                        let ours = Nvfp4Quantizer::new(ptx.clone()).with_recipe(Nvfp4Recipe::TransformerEngine);
+                        let library = TransformerEngineQuantizer::new();
+                        let mut outputs = Vec::new();
+                        for values in [
+                            ours.quantize_with_hadamard(&arguments[0], format, None)?.unwrap(),
+                            library.quantize_with_hadamard(&arguments[0], format, None)?.unwrap(),
+                        ] {
+                            for value in values {
+                                let shape = value.elements.r#type().static_dimensions().unwrap();
+                                let elements = value.elements.reshape([1, shape[1], shape[2] / 2, 2])?;
+                                outputs.push(elements.bitcast_element_type(DataType::U8)?);
+                                outputs.push(value.scales.bitcast_element_type(DataType::U8)?);
+                                outputs.push(value.global_scale.unwrap());
+                            }
+                        }
+                        Ok(outputs)
+                    });
+                    Ok(function.call(arguments)?.into_iter().map(|output| output.into_value()).collect())
+                },
+                vec![],
+                vec![Type::from(matrix.clone())],
+                CompilationOptions::new(session.mesh([])?),
+            )
+            .unwrap();
+            let executable = staged.lower(&session)?.compile(&session)?.into_executable();
+            let spread = spread_input(rows, columns);
+            for input in [&uniform, &spread] {
+                let argument = XlaArray::from_host_buffer(&session, matrix.clone(), None, None, input.storage_bytes())?;
+                let outputs = executable
+                    .execute(&session, vec![XlaValue::Array(argument)])?
+                    .iter()
+                    .map(|output| output.as_array().unwrap().copy_to_host())
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(outputs[..6], outputs[6..]);
+            }
+        }
+        Ok(())
     }
 }

@@ -98,7 +98,7 @@ use ryft_mlir::{Block, DetachedBlock, Operation, Type, Value};
 
 use crate::kernels::gpu::lowering::arrays::{is_pointwise, reduction_identity, splat, warp_extremum_width};
 use crate::kernels::gpu::lowering::memory::{TmaLoad, descriptor_capacity};
-use crate::kernels::gpu::lowering::mma::{self, WARP_ROWS};
+use crate::kernels::gpu::lowering::mma::{self, WARP_ROWS, peak_registers, register_limit};
 use crate::kernels::gpu::lowering::module::{element_type, memref_type};
 use crate::kernels::gpu::lowering::pipeline::{
     MATRIX_ALIGNMENT, MatrixCopy, Pipeline, capture_starts, plan_product_loop, source_parameter,
@@ -126,15 +126,6 @@ const CONTRACTION: usize = 16;
 /// Columns of one fragment.
 const COLUMNS: usize = 8;
 
-/// 32-bit registers that one thread can address.
-const THREAD_REGISTERS: usize = 255;
-
-/// 32-bit registers of a streaming multiprocessor, which all threads of a block share.
-const BLOCK_REGISTERS: usize = 65_536;
-
-/// Number of threads to which `ptxas` rounds up the size of a block before it divides [`BLOCK_REGISTERS`].
-const REGISTER_THREADS: usize = 128;
-
 /// Registers for addresses, loop counters and temporary values that the estimate does not count one by one.
 ///
 /// With this number, the estimate was between 2 registers below and 49 registers above the smallest limit at which
@@ -142,17 +133,6 @@ const REGISTER_THREADS: usize = 128;
 /// queries and keys. The allocator can still spill at some larger limits, so only its output shows whether a kernel
 /// spills.
 const WORKING_REGISTERS: usize = 56;
-
-// TODO(eaplatanios): The documentation of `registers.rs` has the same limits for blocks of 160 and 288 threads, but
-//  `RegisterPipeline` does not check them. Share this function and `FragmentPipeline::estimate` with it.
-/// Returns the largest number of registers that `ptxas` gives each thread of a block with `threads` threads.
-///
-/// The allocation is a multiple of eight. For example, `ptxas` 13.0 spills beyond 168 registers with 288 threads, which
-/// is the share of a block with 384 threads.
-fn register_limit(threads: usize) -> usize {
-    let share = BLOCK_REGISTERS / threads.next_multiple_of(REGISTER_THREADS);
-    (share / 8 * 8).min(THREAD_REGISTERS)
-}
 
 /// Returns whether each thread can evaluate any element of the result by itself, without shared memory or a barrier.
 ///
@@ -873,10 +853,10 @@ impl FragmentPipeline {
 
     /// Estimates the largest number of 32-bit registers that a thread needs at once.
     ///
-    /// The loop state is always live. Results between the first and the last instruction that uses them count in full,
-    /// unless every group owns only a part of their columns. Such results are computed one fragment at a time. The
-    /// estimate does not model addresses and temporary values, for which it adds [`WORKING_REGISTERS`]. Only the
-    /// assembler knows the exact number, so a kernel close to the limit can still spill.
+    /// The loop state is always live. [`peak_registers`] adds the results of the loop body, which count in full unless
+    /// every group owns only a part of their columns. Such results are computed one fragment at a time. The estimate
+    /// does not model addresses and temporary values, for which it adds [`WORKING_REGISTERS`]. Only the assembler knows
+    /// the exact number, so a kernel close to the limit can still spill.
     fn estimate<Extension: KernelExtension>(
         &self,
         body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
@@ -888,20 +868,8 @@ impl FragmentPipeline {
         };
         let state = self.carries.iter().filter_map(|&position| words(body.input_ids()[position])).sum::<usize>();
 
-        let mut last = vec![0; body.atoms().len()];
-        for (index, instruction) in body.instructions().iter().enumerate() {
-            for input in instruction.inputs() {
-                last[input.index()] = index;
-            }
-        }
-
-        let mut live = 0;
-        let mut peak = 0;
-        let mut ending = vec![0; body.instructions().len() + 1];
-        for (index, instruction) in body.instructions().iter().enumerate() {
-            let Some(&output) = instruction.outputs().first() else { continue };
-            let Some(layout) = self.body.layouts[output.index()] else { continue };
-
+        let peak = peak_registers(body, |index, output| {
+            let layout = self.body.layouts[output.index()]?;
             let mut temporary = 0;
             let mut whole = !matches!(layout, FragmentLayout::Matrix { split: true, .. });
             if let Some((contraction, _)) = contraction(body, index) {
@@ -910,12 +878,8 @@ impl FragmentPipeline {
                 temporary = if together { 6 } else { 4 * (contraction / CONTRACTION) + 6 };
             }
 
-            let size = if whole { words(output).unwrap() } else { 4 };
-            live += size;
-            ending[last[output.index()].max(index)] += size;
-            peak = peak.max(live + temporary);
-            live -= ending[index];
-        }
+            Some([if whole { words(output)? } else { 4 }, temporary])
+        });
 
         state + peak + WORKING_REGISTERS
     }
@@ -1243,7 +1207,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 synchronization.record_election(ProductRole::Copy);
 
                 let slot = this.product_slot(block, shared, iteration, stages, copies.slot_bytes())?;
-                let index = this.fragment_index(block, start, iteration)?;
+                let index = this.product_index(block, start, iteration)?;
                 let ready = this.product_barrier(block, barriers, copy.barrier(), stages, iteration)?;
 
                 this.issue_product_copies(block, copies, &captures, index, slot, ready, TmaLoad::Tile)?;
@@ -1298,7 +1262,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let results = this.product_iterations(block, count, &initial, |this, block, iteration, carries| {
                 this.await_product(block, barriers, &mut synchronization, ProductAction::WaitForInput, iteration)?;
                 let slot = this.product_slot(block, shared, iteration, stages, copies.slot_bytes())?;
-                let index = this.fragment_index(block, start, iteration)?;
+                let index = this.product_index(block, start, iteration)?;
                 let values =
                     this.fragment_values(block, plan, pipeline, body, &captures, index, [ring, slot, shared])?;
 
@@ -1391,18 +1355,6 @@ impl<'c, 't> Lowering<'c, 't> {
         self.with_participants(block, Participants::CopyIssuer, |this, body| {
             this.set_product_barriers(body, barriers, pipeline.arrivals(&roles), false)
         })
-    }
-
-    // TODO(eaplatanios): This duplicates `Lowering::register_index` in `registers.rs`. Merge both.
-    /// Returns the value of the loop counter in `iteration`.
-    fn fragment_index(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        start: KernelValue<'c, 't>,
-        iteration: KernelValue<'c, 't>,
-    ) -> Result<KernelValue<'c, 't>, Error> {
-        let index = append(block, arith::index_castui(iteration, self.mlir_context.index_type(), self.location)?)?;
-        append(block, arith::addi(start, index, self.location)?)
     }
 
     /// Binds an array whose elements all have the value of `scalar`.
@@ -3052,12 +3004,6 @@ mod tests {
 
     #[test]
     fn test_plan_fragments_registers() {
-        // `ptxas` divides the registers of a block among a multiple of 128 threads.
-        for (threads, expected) in [(32, 255), (128, 255), (160, 255), (256, 255), (257, 168), (288, 168), (384, 168)] {
-            assert_eq!(register_limit(threads), expected);
-        }
-        assert_eq!((register_limit(385), register_limit(512), register_limit(544)), (128, 128, 96));
-
         let summary = |definition| {
             let plan = fragment_plan(&definition, 99 * 1024).unwrap();
             plan.entry

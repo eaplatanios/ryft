@@ -612,10 +612,12 @@ Strided tiles of a wider matrix also need `Options::with_tma(true)`. `Compiler::
 
 Prefer 64 rows in this schedule. Its thread count leaves at most 255 registers per thread for 64 rows, but only 168 for
 128 rows. Products of 128 rows with many columns or contracted elements can exceed that limit. `ptxas` then spills
-registers to memory and can serialize the WGMMA instructions, which it reports as warning C7512. The compiler does not
-run `ptxas`, so neither the compilation nor its report shows this. Check the output of `ptxas -v` for such a kernel.
-The schedule has only been compiled so far, not run on a device. Of the kernels assembled for compute capability `9.0`,
-those with 64 rows had no spills.
+registers to memory and can serialize the WGMMA instructions, which it reports as warning C7512. `product_registers`
+in the report compares the estimated registers per thread with the limit and warns if the estimate is close to it or
+exceeds it. The estimate was up to about 14 registers too low and 40 too high in measurements, so a kernel within the
+limit can still spill. The compiler keeps the schedule in every case and does not run `ptxas`. Check the output of
+`ptxas -v` for every product of 128 rows, and for 64 rows if the report warns. The schedule has only been compiled so
+far, not run on a device. None of the kernels with 64 rows that were assembled for compute capability `9.0` spilled.
 
 ### Selecting Tensor Memory for Portable Products
 

@@ -1058,7 +1058,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let projection = this.load_projection(block, tile, pair.width())?;
             events.sites.push(Site::LoadProjection);
             let projected = body.instructions()[pair.first().unwrap().index()].outputs()[0];
-            let index = this.product_index(block, run, iteration)?;
+            let index = this.product_index(block, run.start, iteration)?;
             let index = append(block, arith::index_castui(index, counter_type, this.location)?)?;
             let mut inputs = vec![(projected, projection), (counter, index)];
             for (&atom, capture) in body.input_ids().iter().zip(&run.captures) {

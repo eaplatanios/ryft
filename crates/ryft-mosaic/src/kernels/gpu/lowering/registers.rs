@@ -45,7 +45,14 @@
 //!
 //! `ptxas` allows at most 255 registers per thread in a block of 160 threads and 168 in a block of 288 threads. A
 //! thread holds `N / 2` registers of each result with `N` columns. Wide products of 128 rows can therefore spill, and
-//! `ptxas` then reports warning C7512 if it serializes the products. The planner cannot see this.
+//! `ptxas` then reports warning C7512 if it serializes the products. [`RegisterPipeline::estimate`] predicts the
+//! registers of a thread, and the compiler report compares them with the limit. The prediction can be too low or too
+//! high, so only the output of `ptxas` shows whether a kernel spills.
+//!
+//! Unlike the `mma.sync` pipeline, which can divide the columns among more warps or leave the loop to the ordinary
+//! lowering, this one still applies if the estimate exceeds the limit. The kernel determines the rows of its tiles, the
+//! ordinary lowering often needs more shared memory than a block has, and some kernels whose estimate is above the
+//! limit do not spill.
 
 use std::collections::HashSet;
 
@@ -62,6 +69,7 @@ use ryft_mlir::{
 
 use crate::kernels::gpu::lowering::epilogue::{Epilogue, Initializer};
 use crate::kernels::gpu::lowering::memory::{TmaLoad, descriptor_capacity};
+use crate::kernels::gpu::lowering::mma::{self, peak_registers, register_limit};
 use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::pipeline::{
     MATRIX_ALIGNMENT, MatrixCopy, Pipeline, PipelineStore, capture_starts, plan_product_loop,
@@ -72,7 +80,7 @@ use crate::kernels::gpu::lowering::rows::Rows;
 use crate::kernels::gpu::lowering::tiles::{MatrixInput, TileLayout, plan_tiles};
 use crate::kernels::gpu::lowering::validation::{array_type, atom_use_counts, read_only};
 use crate::kernels::gpu::lowering::{
-    EntrySchedule, KernelValue, LoopLoad, Lowered, Lowering, MatrixPlan, Plan, Reference, SharedMemory, append, mma,
+    EntrySchedule, KernelValue, LoopLoad, Lowered, Lowering, MatrixPlan, Plan, Reference, SharedMemory, append,
 };
 use crate::kernels::gpu::operations::GpuExtension;
 use crate::kernels::gpu::scheduling::roles::{AccumulatorStorage, ProductRoles};
@@ -84,6 +92,23 @@ const ISSUE_ELEMENTS: usize = 16;
 
 /// Number of output rows of one native instruction, which one warpgroup computes.
 const GROUP_ROWS: usize = 64;
+
+/// Registers for addresses, loop counters and temporary values that the estimate does not count one by one.
+///
+/// With this number, the estimate was between about 14 registers below and 40 registers above the smallest limit at
+/// which `ptxas` 13.0 compiled a module for `sm_90a` without spills. This covers modules with tiles of 64 or 128 rows,
+/// for which the limit was searched in steps of eight. One more module, whose estimate is 242, spills even with 255
+/// registers. No single number suits all kernels. One that covers the low estimates would put other modules above the
+/// limit that do not spill, so [`REGISTER_MARGIN`] covers them instead.
+const WORKING_REGISTERS: usize = 16;
+
+/// Distance below the register limit within which the compiler report warns that `ptxas` can spill.
+///
+/// The estimate was up to about 14 registers too low in the measurements that [`WORKING_REGISTERS`] describes, which
+/// this margin rounds up to a multiple of the allocation unit of eight registers. For example, a module with the
+/// estimate 162 spilled at the limit 168. The margin is not a guarantee. A kernel further below the limit can also
+/// spill.
+const REGISTER_MARGIN: usize = 16;
 
 /// The schedule of a whole kernel with one loop whose sums stay in registers. The [module documentation](self)
 /// describes it, [`Plan::plan_register_pipeline`] creates it and [`Lowering::register_pipeline`] emits it.
@@ -120,6 +145,9 @@ pub(super) struct RegisterPipeline {
 
     /// Stores that consume the final sum, the final row scalars and the final value of the induction variable.
     epilogue: Epilogue,
+
+    /// Estimated number of 32-bit registers per thread.
+    registers: usize,
 }
 
 /// One WGMMA product whose right-hand side input lies in a slot of the copy ring.
@@ -465,7 +493,23 @@ impl RegisterPipeline {
                 || row_inputs.iter().any(|&(index, _)| position == index)
         })?;
 
-        Ok(Some(Self { setup, id, projection, update, rows, copies, matrices, carries, initial, row_inputs, epilogue }))
+        let mut pipeline = Self {
+            setup,
+            id,
+            projection,
+            update,
+            rows,
+            copies,
+            matrices,
+            carries,
+            initial,
+            row_inputs,
+            epilogue,
+            registers: 0,
+        };
+        pipeline.registers = pipeline.estimate(body);
+
+        Ok(Some(pipeline))
     }
 
     /// Returns whether the entry instruction at `index` runs before the loop.
@@ -520,6 +564,37 @@ impl RegisterPipeline {
         steps.into_iter().flatten().collect::<Vec<_>>().join(", then ")
     }
 
+    /// Describes the estimated registers of a thread for the compiler report.
+    pub(super) fn register_usage(&self) -> String {
+        describe_registers(self.registers, self.threads() + 32)
+    }
+
+    /// Estimates the largest number of 32-bit registers that a computation thread needs at once.
+    ///
+    /// The sum, both rows of each carried scalar and both rows of each unchanged row scalar are live in every
+    /// iteration. Emission finishes one row before it starts the other one, so [`peak_registers`] adds the row
+    /// operations of a single row. Meanwhile, the projection of the other row waits in its accumulator registers. The
+    /// update adds to the registers of the sum and needs no others for its result. The estimate does not model
+    /// addresses and temporary values, for which it adds [`WORKING_REGISTERS`].
+    fn estimate<Extension: KernelExtension>(
+        &self,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    ) -> usize {
+        let words = |atom: AtomId| array_type(body, atom).data_type().bit_width().div_ceil(32);
+        let sum = self.update.as_ref().map_or(0, |update| update.product.columns / 2);
+        let waiting = self.projection.as_ref().map_or(0, |projection| projection.product.columns / 4);
+        let scalars = self.carries.iter().chain(self.row_inputs.iter().map(|(position, _)| position));
+        let scalars = scalars.map(|&position| 2 * words(body.input_ids()[position])).sum::<usize>();
+
+        let widths = self.rows.fragment_widths();
+        let peak = peak_registers(body, |_, output| {
+            let held = widths[output.index()] != 0 && body.atoms()[output.index()].r#type().as_array_type().is_ok();
+            held.then(|| [widths[output.index()] * words(output), 0])
+        });
+
+        sum + waiting + scalars + peak + WORKING_REGISTERS
+    }
+
     /// Returns both products in execution order.
     fn products(&self) -> impl Iterator<Item = &RegisterProduct> {
         let projection = self.projection.as_ref().map(|projection| &projection.product);
@@ -531,9 +606,6 @@ impl RegisterPipeline {
         self.rows.height() / GROUP_ROWS
     }
 
-    // TODO(eaplatanios): `register_limit` and `FragmentPipeline::estimate` in `fragments.rs` already compute the
-    //  registers that `ptxas` gives a thread of such a block and the ones that a pipeline needs. Share them, so that
-    //  the report can name products of 128 rows that could spill.
     /// Returns the number of computation threads, which precede the copy warp.
     fn threads(&self) -> usize {
         128 * self.groups()
@@ -554,6 +626,22 @@ impl RegisterPipeline {
             self.update.as_ref().map(|update| array(2, &update.product)),
         ]
     }
+}
+
+/// Compares the estimated registers of a thread with the limit of a block that has `threads` threads. The text warns
+/// that `ptxas` can spill unless the estimate is more than [`REGISTER_MARGIN`] below the limit.
+fn describe_registers(registers: usize, threads: usize) -> String {
+    let limit = register_limit(threads);
+    let (relation, consequence) = if registers > limit {
+        ("exceeding", ", so `ptxas` can spill")
+    } else if registers + REGISTER_MARGIN >= limit {
+        ("close to", ", so `ptxas` can spill")
+    } else {
+        ("within", "")
+    };
+    format!(
+        "{registers} per thread estimated, {relation} the limit {limit} of a block with {threads} threads{consequence}"
+    )
 }
 
 /// Returns the number of bytes of a static array without padding.
@@ -1113,18 +1201,6 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::index_castui(address, self.mlir_context.signless_integer_type(32), self.location)?)
     }
 
-    // TODO(eaplatanios): This duplicates `Lowering::fragment_index` in `fragments.rs`. Merge both.
-    /// Returns the source value of the induction variable in `iteration` as an MLIR index.
-    fn register_index(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        run: &RegisterRun<'_, 'c, 't>,
-        iteration: KernelValue<'c, 't>,
-    ) -> Result<KernelValue<'c, 't>, Error> {
-        let ordinal = append(block, arith::index_castui(iteration, self.mlir_context.index_type(), self.location)?)?;
-        append(block, arith::addi(run.bounds.start, ordinal, self.location)?)
-    }
-
     /// Emits one iteration of the copy issuer. It waits for the previous use of the slot to end and then issues all
     /// copies of `iteration` in one transaction.
     fn copy_register_inputs(
@@ -1156,7 +1232,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let ready = self.product_slot(block, run.barriers, iteration, stages, 8)?;
         let ready = self.shared_pointer_at(block, ready)?;
         let slot = self.product_slot(block, run.shared, iteration, stages, copies.slot_bytes())?;
-        let index = self.register_index(block, run, iteration)?;
+        let index = self.product_index(block, run.bounds.start, iteration)?;
         self.issue_product_copies(block, copies, &run.bounds.captures, index, slot, ready, TmaLoad::Tile)
     }
 
@@ -1202,7 +1278,7 @@ impl<'c, 't> Lowering<'c, 't> {
         // The scalars of the iteration and the addresses of its tiles are the same for both rows.
         let counter = body.input_ids()[copies.counter()];
         let counter_type = array_type(body, counter).data_type();
-        let index = self.register_index(block, run, iteration)?;
+        let index = self.product_index(block, run.bounds.start, iteration)?;
         let value = arith::index_castui(index, element_type(self.mlir_context, counter_type)?, location)?;
 
         let mut common = vec![(counter, append(block, value)?)];
@@ -1514,7 +1590,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::DataType::{BF16, F32, U32};
-    use ryft_kernels::{KernelCompiler, KernelDefinition, KernelSchedule, KernelSetting};
+    use ryft_kernels::{KernelCompiler, KernelCompilerConfiguration, KernelDefinition, KernelSchedule, KernelSetting};
     use ryft_macros::kernel;
     use ryft_mlir::{BlockArgumentRef, Context, DialectHandle, Module, Operation, OperationRef, ValueRef};
 
@@ -1666,6 +1742,33 @@ mod tests {
         totals.store(total);
     }
 
+    /// Weights the rows of wide tiles by the exponential of a projection. The first iteration has the index `START`.
+    #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+    fn weighted<const ROWS: usize, const INNER: usize, const COLUMNS: usize, const START: usize>(
+        #[input(data_type = BF16, rank = 2)] queries: &Array,
+        #[input(data_type = BF16, rank = 2)] keys: &Array,
+        #[input(data_type = BF16, rank = 2)] values: &Array,
+        #[output(data_type = F32, shape = [ROWS, COLUMNS])] output: &mut Array,
+        #[output(data_type = F32, shape = [ROWS, 1])] totals: &mut Array,
+        #[output(data_type = F32, shape = [ROWS, 1])] doubled: &mut Array,
+    ) {
+        let query = queries.load();
+        let key_tiles = keys.tiles([INNER, 64]);
+        let value_tiles = values.tiles([INNER, COLUMNS]);
+        let mut sum = zeros::<f32>([ROWS, COLUMNS]);
+        let mut total = zeros::<f32>([ROWS, 1]);
+        for index in START..START + 4 {
+            let key = key_tiles.load([index as u32, 0u32]);
+            let value = value_tiles.load([index as u32, 0u32]);
+            let weights = query.dot::<f32>(key.transpose([1, 0])).exp();
+            total += weights.reduce_sum_keep_dims([1]);
+            sum += (weights as bf16).dot::<f32>(value);
+        }
+        output.store(sum);
+        totals.store(total);
+        doubled.store(total + total);
+    }
+
     /// Returns the steps that synchronize the threads of a [`RegisterPipeline`] in program order, read from the emitted
     /// module. Consecutive reads, writes, copies and barrier updates count as one step. Also checks which threads take
     /// part in each join and release, and which group each WGMMA wait names.
@@ -1788,6 +1891,15 @@ mod tests {
         strided::definition::<ROWS, AXIS, TERMS>(&queries, &matrix, &matrix).unwrap()
     }
 
+    /// Returns [`weighted`] for parameters that end with the last tile of the loop.
+    fn weighted_definition<const ROWS: usize, const INNER: usize, const COLUMNS: usize, const START: usize>()
+    -> KernelDefinition<GpuOperation> {
+        let queries = ArrayType::new_static(BF16, [ROWS, 64]);
+        let keys = ArrayType::new_static(BF16, [(START + 4) * INNER, 64]);
+        let values = ArrayType::new_static(BF16, [(START + 4) * INNER, COLUMNS]);
+        weighted::definition::<ROWS, INNER, COLUMNS, START>(&queries, &keys, &values).unwrap()
+    }
+
     /// Returns the target of an H100.
     fn target() -> Target {
         Target::new(9, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap()
@@ -1839,6 +1951,15 @@ mod tests {
             assert_eq!(report.settings()["thread_roles"], KernelSetting::Applied(participants));
             assert_eq!(report.settings()["pipeline_stages"], KernelSetting::Applied("2".into()));
 
+            let (limit, block) = if *rows == 64 { (255, 160) } else { (168, 288) };
+            let registers =
+                format!("99 per thread estimated, within the limit {limit} of a block with {block} threads");
+            assert_eq!(report.settings()["product_registers"], KernelSetting::Applied(registers));
+
+            // The estimate only describes the code, so the key does not include it.
+            let key = Compiler.code_generation_key(&target(), &options(), &report).unwrap();
+            assert!(!String::from_utf8(key).unwrap().contains("product_registers"));
+
             // Both inputs arrive in complete rows, so the tensor map option has no effect.
             assert_eq!(report.settings()["tma"], KernelSetting::Ignored("TMA".into()));
         }
@@ -1860,6 +1981,93 @@ mod tests {
                 let plan = Plan::new(&kernel, &target(), &options, &stages(2));
                 assert_eq!(plan.is_ok_and(|plan| plan.registers().is_some()), applies);
             }
+        }
+    }
+
+    #[test]
+    fn test_plan_plan_register_pipeline_registers() {
+        let usage = |definition: &KernelDefinition<GpuOperation>| {
+            let plan = Plan::new(&definition.verify().unwrap(), &target(), &options(), &stages(2)).ok()?;
+            plan.registers().map(|pipeline| (pipeline.registers, pipeline.register_usage()))
+        };
+
+        // The sum has 32 registers, the waiting row of the projection 8 and the carried total 2. The operations of a
+        // row need up to 17 for 8 elements of the projection, 8 converted ones and the sum of the row.
+        let expected = 32 + 8 + 2 + 17 + WORKING_REGISTERS;
+        let (registers, description) = usage(&strided_definition::<64, 1, 1>()).unwrap();
+        assert_eq!(registers, expected);
+        assert_eq!(description, "75 per thread estimated, within the limit 255 of a block with 160 threads");
+        let (registers, description) = usage(&strided_definition::<128, 1, 1>()).unwrap();
+        assert_eq!(registers, expected);
+        assert_eq!(description, "75 per thread estimated, within the limit 168 of a block with 288 threads");
+
+        // With `ptxas` 13.0.88, a module with this loop needed 176 registers and spilled 24 bytes at the limit 168.
+        let (registers, description) = usage(&weighted_definition::<128, 64, 192, 0>()).unwrap();
+        assert_eq!(registers, 162);
+        let expected =
+            "162 per thread estimated, close to the limit 168 of a block with 288 threads, so `ptxas` can spill";
+        assert_eq!(description, expected);
+
+        // Products of 128 rows that exceed the limit keep the schedule. `transposed_weighted_sums` always has 128 rows.
+        // The estimate can also be too high, since `ptxas` did not spill any registers of `weighted_sums` with 128
+        // queries or of `tree_attention` with 64 queries.
+        let usages = |definitions: [(&'static str, KernelDefinition<GpuOperation>); 5]| {
+            definitions.map(|(_, definition)| {
+                let (registers, description) = usage(&definition)?;
+                Some((
+                    registers,
+                    ["within", "close to", "exceeding"].into_iter().find(|&text| description.contains(text))?,
+                ))
+            })
+        };
+        assert_eq!(
+            usages(attention_definitions::<64, 64, 2, 4>()),
+            [
+                Some((250, "close to")),
+                Some((116, "within")),
+                Some((81, "within")),
+                Some((177, "within")),
+                Some((192, "exceeding")),
+            ],
+        );
+        assert_eq!(
+            usages(attention_definitions::<128, 64, 2, 4>()),
+            [Some((250, "exceeding")), None, None, Some((177, "exceeding")), Some((240, "exceeding"))],
+        );
+    }
+
+    #[test]
+    fn test_describe_registers() {
+        for (registers, threads, expected) in [
+            (151, 288, "151 per thread estimated, within the limit 168 of a block with 288 threads"),
+            (
+                152,
+                288,
+                "152 per thread estimated, close to the limit 168 of a block with 288 threads, so `ptxas` can spill",
+            ),
+            (
+                168,
+                288,
+                "168 per thread estimated, close to the limit 168 of a block with 288 threads, so `ptxas` can spill",
+            ),
+            (
+                169,
+                288,
+                "169 per thread estimated, exceeding the limit 168 of a block with 288 threads, so `ptxas` can spill",
+            ),
+            (238, 160, "238 per thread estimated, within the limit 255 of a block with 160 threads"),
+            (
+                255,
+                160,
+                "255 per thread estimated, close to the limit 255 of a block with 160 threads, so `ptxas` can spill",
+            ),
+            (
+                256,
+                160,
+                "256 per thread estimated, exceeding the limit 255 of a block with 160 threads, so `ptxas` can spill",
+            ),
+        ] {
+            assert_eq!(describe_registers(registers, threads), expected);
         }
     }
 
@@ -2043,6 +2251,30 @@ mod tests {
                 assert_serializes(&module);
             }
         }
+    }
+
+    #[test]
+    fn test_lowering_register_pipeline_start() {
+        let definition = weighted_definition::<64, 64, 64, 3>();
+        let kernel = definition.verify().unwrap();
+        assert!(Plan::new(&kernel, &target(), &options(), &stages(2)).unwrap().registers().is_some());
+        let mlir_context = Context::new();
+        let module = Compiler.module(&mlir_context, &kernel, &target(), &options(), &stages(2)).unwrap();
+
+        // The copy warp and the computation threads each convert their zero-based iteration to the index of the source
+        // loop, which starts at 3.
+        let indices = operations(&module)
+            .into_iter()
+            .filter(|operation| is_named(operation, "arith.addi"))
+            .filter_map(|operation| {
+                let iteration = operation.operand_value(1).unwrap().cast::<OperationResultRef>()?.operation().unwrap();
+                let converted = is_named(&iteration, "arith.index_castui")
+                    && iteration.operand_value(0).unwrap().cast::<BlockArgumentRef>().is_some();
+                converted
+                    .then(|| [0, 1, 3].map(|iteration| value_at(operation.result(0).unwrap().as_ref(), iteration, 0)))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(indices, [[3, 4, 6]; 2]);
     }
 
     #[test]
