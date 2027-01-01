@@ -1,20 +1,23 @@
-//! Local authentication of native code stored in a [`DiskCache`].
+//! Authentication of native code stored in a [`DiskCache`].
 //!
-//! The cache may be shared with other users. The signing key lives separately in the user's private Ryft directory.
-//! Anyone with that key can produce valid entries, so the user's account, home directory, and compiler must be trusted.
-//! Authentication covers the purpose, exact compilation key, and complete payload. The caller still checks that the
-//! authenticated result is compatible with the current invocation.
+//! The cache may be shared with other users. The signing key lives separately, by default in the user's private Ryft
+//! directory. Machines that share entries through a [remote directory](DiskCache::with_remote_directory) need the same
+//! key, which [`DiskCache::with_key_file`] provides. Anyone with the key can produce valid entries, so the accounts
+//! that can read it, their home directories, and their compilers must be trusted. Authentication covers the purpose,
+//! exact compilation key, and complete payload. The caller still checks that the authenticated result is compatible
+//! with the current invocation.
+
+use std::io::{Error, ErrorKind};
+use std::path::Path;
 
 #[cfg(all(unix, not(test)))]
 use std::env::home_dir;
 #[cfg(unix)]
 use std::fs::{DirBuilder, File};
 #[cfg(unix)]
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-#[cfg(unix)]
-use std::path::Path;
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -34,17 +37,22 @@ pub(crate) enum Purpose {
     Kernel,
 }
 
-/// A per-user secret shared by local compiler processes. Never serialize it or include it in diagnostics.
+/// A secret shared by the compiler processes that trust each other's entries. Never serialize it or include it in
+/// diagnostics.
 pub(crate) struct CacheKey {
     /// Random key material for HMAC-SHA-256.
     secret: [u8; 32],
 }
 
 impl CacheKey {
-    /// Loads or initializes the local key. Unavailable or insecure storage disables authenticated caching.
+    /// Loads the key from the [key file](DiskCache::key_file) of `cache`. Without one, loads or initializes the local
+    /// key of the user. Unavailable or insecure storage disables authenticated caching.
     #[cfg(all(unix, not(test)))]
     pub(crate) fn load(cache: &DiskCache) -> Option<Self> {
-        Self::load_in(&home_dir()?, cache)
+        match cache.key_file() {
+            Some(path) => Self::load_file(path, cache).ok(),
+            None => Self::load_in(&home_dir()?, cache),
+        }
     }
 
     /// Platforms without a supported private key store can still compile locally.
@@ -53,11 +61,51 @@ impl CacheKey {
         None
     }
 
+    /// Loads the key from the file at `path`, which the caller supplied for `cache`. Unlike the local key, the file is
+    /// never created and can be a symbolic link, as in the secrets that container platforms mount.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read, if it is in the directory of `cache`, if other users can access it,
+    /// or if it does not contain a key. The error names the file but never includes its contents.
+    #[cfg(unix)]
+    pub(crate) fn load_file(path: &Path, cache: &DiskCache) -> Result<Self, Error> {
+        let invalid = |kind: ErrorKind, message: &str| {
+            Error::new(
+                kind,
+                format!("cannot use the key file `{}` of the compilation cache: {message}", path.display()),
+            )
+        };
+
+        let unreadable = |error: Error| invalid(error.kind(), &error.to_string());
+
+        let resolved = path.canonicalize().map_err(unreadable)?;
+        if resolved.starts_with(cache.directory().canonicalize().map_err(unreadable)?) {
+            return Err(invalid(ErrorKind::InvalidInput, "it must not be in the directory of the cache"));
+        }
+
+        // Opening a named pipe without this flag would wait for a writer.
+        let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(resolved);
+        let file = file.map_err(unreadable)?;
+        let metadata = file.metadata().map_err(unreadable)?;
+        if !metadata.is_file() || metadata.uid() != effective_user() || metadata.mode() & 0o077 != 0 {
+            return Err(invalid(ErrorKind::PermissionDenied, "it must be a regular file that only you can access"));
+        }
+
+        let key = if metadata.len() == 32 { Self::read(file) } else { None };
+        key.ok_or_else(|| invalid(ErrorKind::InvalidData, "it must contain exactly 32 random bytes"))
+    }
+
+    /// Platforms without file ownership and permissions cannot protect a key file.
+    #[cfg(not(unix))]
+    pub(crate) fn load_file(_path: &Path, _cache: &DiskCache) -> Result<Self, Error> {
+        Err(Error::new(ErrorKind::Unsupported, "key files for the compilation cache are only supported on Unix"))
+    }
+
     /// Opens only user-owned storage under a trusted home. An existing unsafe or malformed key is never overwritten.
     #[cfg(unix)]
     fn load_in(home: &Path, cache: &DiskCache) -> Option<Self> {
-        // SAFETY: Reading the effective user ID takes no arguments and has no preconditions.
-        let user = unsafe { libc::geteuid() };
+        let user = effective_user();
         let metadata = home.symlink_metadata().ok()?;
         if !home.is_absolute() || !metadata.is_dir() || metadata.uid() != user || metadata.mode() & 0o022 != 0 {
             return None;
@@ -82,7 +130,7 @@ impl CacheKey {
         let path = directory.join("cache.key");
         let mut options = File::options();
         options.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let mut file = match options.open(&path) {
+        let file = match options.open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 // Publish a complete key without replacing another process's winning key. Every contender reads
@@ -111,6 +159,12 @@ impl CacheKey {
             return None;
         }
 
+        Self::read(file)
+    }
+
+    /// Reads the secret from a `file` whose length and permissions the caller has checked.
+    #[cfg(unix)]
+    fn read(mut file: File) -> Option<Self> {
         let mut secret = [0; 32];
         file.read_exact(&mut secret).ok()?;
 
@@ -145,6 +199,13 @@ impl CacheKey {
     }
 }
 
+/// Returns the user whose permissions this process has.
+#[cfg(unix)]
+fn effective_user() -> u32 {
+    // SAFETY: Reading the effective user ID takes no arguments and has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -165,9 +226,13 @@ mod tests {
     use super::*;
 
     impl CacheKey {
-        /// Unit tests use a separate key. Storage tests exercise the real loader with temporary home directories.
-        pub(crate) fn load(_cache: &DiskCache) -> Option<Self> {
-            Some(Self::for_test())
+        /// Unit tests use a separate key in place of the local key of the user. Storage tests exercise the real loader
+        /// with temporary home directories.
+        pub(crate) fn load(cache: &DiskCache) -> Option<Self> {
+            match cache.key_file() {
+                Some(path) => Self::load_file(path, cache).ok(),
+                None => Some(Self::for_test()),
+            }
         }
 
         /// A deterministic key for testing local cache entries without accessing the user's home directory.
@@ -217,6 +282,56 @@ mod tests {
         remove_file(path).unwrap();
         let rotated = CacheKey::load_in(home.path(), &cache).unwrap();
         assert_eq!(rotated.open(Purpose::Kernel, b"key", &records[0]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cache_key_load_file() {
+        let (home, cache) = storage();
+        let path = home.path().join("shared.key");
+        write(&path, [7; 32]).unwrap();
+        set_permissions(&path, Permissions::from_mode(0o400)).unwrap();
+        let record = CacheKey { secret: [7; 32] }.seal(Purpose::Executable, b"key", b"program");
+        let key = CacheKey::load_file(&path, &cache).unwrap();
+        assert_eq!(key.open(Purpose::Executable, b"key", &record), Some(b"program".as_slice()));
+
+        // Container platforms mount secrets as symbolic links.
+        let alias = home.path().join("alias");
+        symlink(&path, &alias).unwrap();
+        let key = CacheKey::load_file(&alias, &cache).unwrap();
+        assert_eq!(key.open(Purpose::Executable, b"key", &record), Some(b"program".as_slice()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cache_key_load_file_rejects_invalid_files() {
+        let (home, cache) = storage();
+        let error = |path: &Path| {
+            let error = CacheKey::load_file(path, &cache).err().unwrap();
+            let prefix = format!("cannot use the key file `{}` of the compilation cache: ", path.display());
+            (error.kind(), error.to_string().strip_prefix(&prefix).unwrap().to_string())
+        };
+
+        let path = home.path().join("shared.key");
+        assert_eq!(error(&path).0, ErrorKind::NotFound);
+        let unprotected = "it must be a regular file that only you can access".to_string();
+        assert_eq!(error(home.path()), (ErrorKind::PermissionDenied, unprotected.clone()));
+        write(&path, [7; 32]).unwrap();
+        set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(error(&path), (ErrorKind::PermissionDenied, unprotected));
+
+        set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        let malformed = (ErrorKind::InvalidData, "it must contain exactly 32 random bytes".to_string());
+        for contents in [vec![], vec![7; 31], vec![7; 33], vec![0; 32]] {
+            write(&path, contents).unwrap();
+            assert_eq!(error(&path), malformed);
+        }
+
+        let path = cache.directory().join("shared.key");
+        write(&path, [7; 32]).unwrap();
+        set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        let misplaced = "it must not be in the directory of the cache".to_string();
+        assert_eq!(error(&path), (ErrorKind::InvalidInput, misplaced));
     }
 
     #[cfg(unix)]

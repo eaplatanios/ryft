@@ -75,3 +75,4 @@ hugging-face = [
     "tokio/time",
 ]
 object-store = ["dep:futures-util", "dep:object_store", "dep:tokio"]
+s3 = ["object-store", "object_store/aws"]

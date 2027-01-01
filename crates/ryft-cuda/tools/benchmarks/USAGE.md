@@ -57,8 +57,8 @@ python3 crates/ryft-cuda/tools/benchmarks/run.py --baseline HEAD --crossover
 
 The runner copies both CUDA packages and the `ryft` facade into a temporary workspace. Only this private facade exposes
 the baseline as `ryft::cuda_before` alongside the working `ryft::cuda`. The runner links the remaining Ryft packages to
-the checkout. Both the runner and offline analyzer work without `crates/experimental`. Keep the linked packages
-unchanged during the comparison and archive their local edits separately to reproduce a run.
+the checkout. Keep the linked packages unchanged during the comparison and archive their local edits separately to
+reproduce a run.
 
 The runner merges [benchmark.toml](benchmark.toml) into the temporary working launcher's manifest. This registers the
 [launches example](main.rs), the `ryft` development dependency and the optional crossover feature. The runner enables
@@ -156,3 +156,7 @@ two-kernel graphs. For `RR`, check that `observed` is `whole` to confirm that on
 
 For completion times, repeat the test without the profiler and pass the log alone to the analyzer. The log alone cannot
 establish whether a graph replayed.
+
+The analyzer also reads the log and trace of the [command buffer
+check](../../../ryft-kernels/tools/benchmarks/USAGE.md#check-command-buffer-replay), in which XLA decides which kernels
+to capture.

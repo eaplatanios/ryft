@@ -1261,6 +1261,10 @@ impl<
 /// When another family embeds this one, its regions may also contain operations from that family. Only variants marked
 /// `#[ryft(batching_in_parent)]` can reuse their batching rules with those regions. The remaining variants return
 /// `Ok(None)` from [`batch_in_parent`](crate::MemberBatchableOperation::batch_in_parent).
+/// The enclosing family differentiates and transposes these operations through their
+/// [`MemberDifferentiableOperation`](crate::MemberDifferentiableOperation) and
+/// [`MemberTransposableOperation`](crate::MemberTransposableOperation) implementations, which reject the composite
+/// variants because their rules are programs over this family or [`ArrayOperation`].
 #[derive(Clone, Debug, Operation)]
 #[ryft(
     type(ArrayIrType),

@@ -92,6 +92,8 @@ pub(super) mod work;
 
 mod groups;
 mod issues;
+mod program;
+mod roles;
 
 pub use explicit::{Copies, RowPublication, Schedule, WarpRoles};
 pub use groups::ProductGroups;
@@ -100,6 +102,8 @@ pub use placement::{
     BarrierOffset, Completion, JoinIndex, SharedOffset, SplitProductOffset, SplitProductPins, SplitProductPlacement,
     TensorColumn, TensorView, WarpJoin,
 };
+pub use program::{WarpPhase, WarpProgram};
+pub use roles::{WarpAssignments, WarpLayout, WarpRole};
 pub use single_block::SingleBlockProducts;
 pub use split_products::{CopyWait, ProjectionCopyOrder, SplitProductOrder, SplitProductStep};
 pub use wgmma::WgmmaGroups;
@@ -129,9 +133,24 @@ pub enum LoopSchedule {
 }
 
 impl LoopSchedule {
+    /// Whether a grid claim lets roles advance without draining the entire block.
+    pub(crate) fn independent_progress(&self) -> bool {
+        matches!(self, Self::Explicit(schedule) if schedule.independent_progress())
+    }
+
+    /// Whether the copy issuer keeps the input ring live across successful claims.
+    pub(crate) fn continuous_inputs(&self) -> bool {
+        matches!(self, Self::Explicit(schedule) if schedule.continuous_inputs())
+    }
+
     /// Describes a failed request without dumping the source digest and every selected instruction.
     pub(super) fn description(&self) -> String {
         match self {
+            Self::Explicit(schedule) if schedule.independent_progress() => {
+                let inputs = if schedule.continuous_inputs() { ", continuous inputs" } else { "" };
+                let outputs = if schedule.output_panel_releases() { ", output panel releases" } else { "" };
+                format!("Explicit({:?}, independent progress{inputs}{outputs})", schedule.family())
+            }
             Self::Explicit(schedule) => format!("Explicit({:?})", schedule.family()),
             schedule => format!("{schedule:?}"),
         }

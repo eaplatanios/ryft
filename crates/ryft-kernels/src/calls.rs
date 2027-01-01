@@ -25,10 +25,10 @@
 //! [`KernelDefinition`] pairs a call with an immutable body that it validated before retaining either.
 //! [`KernelDefinition::new`] and the tracing constructors [`KernelDefinition::trace`] and
 //! [`KernelDefinition::trace_with_prefetch`] reject a body whose interface does not match the call signature, a body
-//! that contains a [`shard_map`](ryft_core::ShardMapOperation) anywhere in its attached region closure, and a body
-//! whose reference accesses violate the parameter declarations. Each nested call must match its own body and pass
-//! [`RegionRefKernelValidationExtension::validate_kernel_body`] with its own access declarations, even when several
-//! calls share the same body.
+//! that contains a [`shard_map`](ryft_core::ShardMapOperation) or a composite whose rules can call kernels anywhere in
+//! its attached region closure, and a body whose reference accesses violate the parameter declarations. Each nested
+//! call must match its own body and pass [`RegionRefKernelValidationExtension::validate_kernel_body`] with its own
+//! access declarations, even when several calls share the same body.
 //!
 //! [`KernelDefinition::verify`] additionally checks initialization, bounds, complete output coverage, and whether
 //! concurrent grid points may access overlapping windows. This step rejects surviving nested kernel calls, which the
@@ -75,12 +75,14 @@ use ryft_core::{
     EffectsSummary, FlatProgram, InputRegionProvenance, Instruction, InstructionId, LogicalMesh, MAX_DIMENSION_EXTENT,
     Operation, OperationFormatter, PadOperation, PartialEvaluationContext, PartialEvaluationDriver,
     PartialEvaluationValue, PartiallyEvaluatableOperation, Placeholder, ProgramBuilder, ProgramError, ProgramKey,
-    ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation, ReferenceType, RegionDataFlow,
-    RegionInterface, RegionRef, RegionSlot, SemanticKeyEncoder, SerializedArrayType, SerializedDimension,
-    ShardableType, Sharding, Tracer, TracingContext, Type, TypeError, TypeIdentityRenaming, Typed, TypedProgram,
+    ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation, ReferencePlacement, ReferenceType,
+    RegionDataFlow, RegionInterface, RegionRef, RegionSlot, SemanticKeyEncoder, SerializedArrayType,
+    SerializedDimension, ShardableType, Sharding, Tracer, TracingContext, Type, TypeError, TypeIdentityRenaming, Typed,
+    TypedProgram,
 };
 
 use crate::authoring::{MAXIMUM_UNROLLED_ITERATIONS, with_kernel_unroll_budget};
+use crate::contracts::KernelEffects;
 use crate::grids::{Grid, GridError, SerializedGridAxis};
 use crate::initialization::DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
 use crate::mappings::{BlockMapping, BlockMappingError, BoundaryPolicy};
@@ -930,12 +932,67 @@ impl KernelCallOperation {
         Ok(Self { grid, parameters, coordinate_types: self.coordinate_types.clone(), prefetch_types: vec![] })
     }
 
+    /// Partially evaluates a call to this kernel that belongs to a program of another operation family, after that
+    /// family validated the call and specialized its scalar prefetch inputs. An operation family that can hold kernel
+    /// calls uses this function in its [`PartiallyEvaluatableOperation`] implementation.
+    ///
+    /// A call whose inputs are all known runs on the known side. A staging known side records the call in its outer
+    /// program, and an eager one executes it. Linearization relies on this, because the primal outputs of a kernel, and
+    /// those of a composite whose forward rule calls a kernel, must be known. All other calls are residualized, and so
+    /// are all calls while an eager context specializes a program with [`ReferencePlacement::Stage`].
+    ///
+    /// # Parameters
+    ///
+    ///   - `operation`: Operation of the enclosing family that holds this call.
+    ///   - `regions`: Regions of the call, i.e., the body of this kernel.
+    ///   - `context`: Context in which the call is partially evaluated.
+    ///   - `inputs`: Inputs of the call.
+    ///   - `output_types`: Output types of the call for the types of `inputs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `regions` is empty or if the call cannot be bound in the selected context.
+    pub fn fold_or_residualize_in_family<C: Context<Type = ArrayIrType>, O: Into<C::Operation>>(
+        &self,
+        operation: O,
+        regions: Vec<FlatProgram<C>>,
+        context: &PartialEvaluationContext<C>,
+        inputs: &[PartialEvaluationValue<C::Value>],
+        output_types: &[ArrayIrType],
+    ) -> Result<Vec<PartialEvaluationValue<C::Value>>, ProgramError> {
+        self.validate_region_count(regions.len())?;
+
+        // The effects of a verified body stay in the arrays of its own call, so a known call can also run ahead of
+        // ordered work that is already residual (e.g., the pushforward of an earlier kernel). The default rule orders
+        // all effects, so fold such a call here and leave every other reason for deferring it to that rule.
+        let effects = self.effects().summary().union(regions[0].entry_region_ref().effects());
+        let is_specialization =
+            context.reference_placement() == ReferencePlacement::Stage && context.parent().is_eager();
+        if KernelEffects::from(effects) == KernelEffects::Local
+            && context.can_fold_effects(EffectClasses::NONE)
+            && context.allow_effect_folding()
+            && context.allow_copy_folding()
+            && !is_specialization
+            && let Some(known) = inputs.iter().map(|input| input.as_known().cloned()).collect::<Option<Vec<_>>>()
+        {
+            let outputs = context.parent().bind(operation.into(), regions, &known)?;
+            let outputs = outputs.into_iter().map(|output| context.known_value(output)).collect();
+            return if inputs.iter().any(|input| input.declared_type().is_some()) {
+                PartialEvaluationValue::with_declared_output_types(outputs, output_types)
+            } else {
+                Ok(outputs)
+            };
+        }
+
+        context.fold_or_residualize(operation, regions, inputs, None)
+    }
+
     /// Validates the exact attached body against the type signature and boundary contract of this call. A
-    /// [`shard_map`](ryft_core::ShardMapOperation) anywhere in the attached region closure fails first with
-    /// [`KernelError::UnsupportedOperation`]. Each nested call is then checked against its actual input placements,
-    /// output atoms, and attached body before this call's own boundary is checked.
-    /// [`RegionRefKernelValidationExtension::validate_kernel_body`] also rejects consumption of any body input, as
-    /// required by [`Self::allows_reference_access_through_region_input`].
+    /// [`shard_map`](ryft_core::ShardMapOperation) or a composite whose rules can call kernels anywhere in the attached
+    /// region closure fails first with [`KernelError::UnsupportedOperation`]. Each nested call is then checked against
+    /// its actual input placements, output atoms, and attached body before this call's own boundary is checked.
+    /// [`RegionRefKernelValidationExtension::validate_kernel_body`] also rejects consumption of any body input,
+    /// as required by [`Self::allows_reference_access_through_region_input`].
     pub(crate) fn validate_body<Extension: KernelExtension>(
         &self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
@@ -943,8 +1000,13 @@ impl KernelCallOperation {
         // This structural restriction includes unselected branches and dormant transformation rules.
         if let Some((instruction, operation)) =
             region.instructions_in_closure().find_map(|(instruction_id, instruction)| {
-                matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::ShardMap(_)))
-                    .then(|| (instruction_id, instruction.operation().name()))
+                matches!(
+                    instruction.operation(),
+                    KernelOperation::Portable(ArrayIrOperation::ShardMap(_))
+                        | KernelOperation::Composite(_)
+                        | KernelOperation::CompositeTranspose(_)
+                )
+                .then(|| (instruction_id, instruction.operation().name()))
             })
         {
             return Err(KernelError::UnsupportedOperation { operation, instruction });
@@ -1402,12 +1464,14 @@ where
         let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
         let output_types = self.infer_output_types(&input_types, &driver.region_interfaces())?;
 
-        let residualize = || context.residualize(self.clone(), driver.region_programs(), inputs);
+        let fold_or_residualize = || {
+            self.fold_or_residualize_in_family(self.clone(), driver.region_programs(), context, inputs, &output_types)
+        };
 
-        // Specialization executes prefetch conversions and mapping arithmetic. Residualization reports any retained
-        // binding error and preserves the order of earlier staged effects. The body stays residual.
+        // Specialization executes prefetch conversions and mapping arithmetic. Otherwise, the call keeps its prefetch
+        // inputs, which reports any retained binding error and preserves the order of earlier staged effects.
         if self.prefetch_types.is_empty() || !context.can_fold_effects(self.mapping_program_effect_classes()) {
-            return residualize();
+            return fold_or_residualize();
         }
 
         // A single constant cannot represent values that vary across manual mesh axes, even when dropping the prefetch
@@ -1418,7 +1482,7 @@ where
             .filter_map(ShardableType::sharding)
             .any(|sharding| !sharding.varying_manual_axes().is_empty())
         {
-            return residualize();
+            return fold_or_residualize();
         }
 
         let values = inputs[remaining..]
@@ -1428,7 +1492,7 @@ where
                 _ => None,
             })
             .collect::<Option<Vec<_>>>();
-        let Some(values) = values else { return residualize() };
+        let Some(values) = values else { return fold_or_residualize() };
 
         // The original signature admits a sharding on a prefetch input. Bind the constant at its physical type.
         let values = values
@@ -1444,7 +1508,7 @@ where
             Err(error) if context.parent().is_eager() => return Err(ProgramError::custom(error)),
             Err(_) => {
                 // Under a staging parent, a failing assertion in an untaken branch must remain staged.
-                return residualize();
+                return fold_or_residualize();
             }
         };
 
@@ -1459,9 +1523,15 @@ where
             && specialized.validate_for_staging().is_ok()
         {
             let (operation, body, _) = specialized.into_parts();
-            context.residualize(operation, vec![body], &inputs[..remaining])
+            operation.fold_or_residualize_in_family(
+                operation.clone(),
+                vec![body],
+                context,
+                &inputs[..remaining],
+                &output_types,
+            )
         } else {
-            residualize()
+            fold_or_residualize()
         }
     }
 }
@@ -1918,13 +1988,14 @@ mod tests {
 
     use ryft_core::programs::serialization::MAXIMUM_SERIALIZED_RECORDS;
     use ryft_core::{
-        Add, AddOperation, AssertOperation, AssertionError, AtomId, AxisError, Condition, ConditionOperation,
+        Add, AddOperation, AssertOperation, AssertionError, AtomId, AxisError, COMPOSITE_OPERATION_NAME,
+        CompositeOperation, Condition, ConditionOperation, CustomRuleDefinition, CustomRuleRegistration,
         DIMENSION_DIV_OPERATION_NAME, DIMENSION_FROM_SCALAR_OPERATION_NAME, DimensionAddOperation, DimensionOperation,
         DimensionValue, Layout, Memory, MeshAxis, MeshAxisType, PartialEvaluationOutput, PartialTracer, PartialValue,
         PrintOperation, REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, ReferenceFreezeOperation,
         ReferenceRead, ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation, RegionId,
         SHARD_MAP_OPERATION_NAME, SerializedDimensionVariable, Shape, ShardMapBoundary, ShardMapOperation,
-        ShardingDimension, ShardingError, StagingContext, StridedLayout, TiledLayout, ZeroOperation,
+        ShardingDimension, ShardingError, StridedLayout, TiledLayout, Tracer, ZeroOperation,
     };
 
     use crate::authoring::{KernelContextExtension, MappingExpression, ParameterWindow};
@@ -4440,11 +4511,22 @@ mod tests {
         let result = unknown.interpret(&EagerContext::new(), std::slice::from_ref(&value));
         assert_eq!(result, Ok(vec![value]));
 
-        // A symbolic input is known to the outer trace but cannot supply a constant for prefetch specialization.
-        let staging = TracingContext::<TestValue, KernelOperation>::new();
-        let prefetch = staging.input(ArrayType::scalar(DataType::I32).into());
-        let symbolic = program.partially_evaluate_in_context(&staging, &[PartialValue::Known(prefetch)]).unwrap();
-        assert_eq!(symbolic.program().to_string(), unknown.program().to_string());
+        // A symbolic input is known to the outer trace, which thus contains the call. It cannot supply a constant for
+        // prefetch specialization.
+        let (_, outer) = TracingContext::<TestValue, KernelOperation>::trace(
+            |prefetch: Tracer<TracingContext<TestValue, KernelOperation>>| {
+                let context = prefetch.context().clone();
+                let symbolic = program.partially_evaluate_in_context(&context, &[PartialValue::Known(prefetch)])?;
+                assert!(symbolic.program().entry_region_ref().instructions().is_empty());
+                match symbolic.outputs() {
+                    [PartialEvaluationOutput::Known(output)] => Ok(output.clone()),
+                    outputs => panic!("unexpected outputs {outputs:?}"),
+                }
+            },
+            ArrayIrType::from(ArrayType::scalar(DataType::I32)),
+        )
+        .unwrap();
+        assert_eq!(outer.to_string(), unknown.program().to_string());
     }
 
     #[test]
@@ -5474,6 +5556,27 @@ mod tests {
                 operation: SHARD_MAP_OPERATION_NAME,
                 instruction: InstructionId::new(branch, 0),
             },
+        );
+    }
+
+    #[test]
+    fn test_kernel_definition_new_rejects_composites_with_kernel_rules() {
+        let scalar = ArrayType::scalar(DataType::I32);
+        let mut identity = TestBuilder::new();
+        let input = identity.add_input(scalar.into());
+        let identity: TestProgram = identity.build(vec![input], vec![Placeholder], vec![Placeholder]).unwrap();
+        let rules = CustomRuleRegistration::new(CustomRuleDefinition::<TestValue, KernelOperation>::new("identity"));
+        let mut builder = TestBuilder::new();
+        let region = builder.import_program(identity);
+        let value = builder.add_constant(TestValue::Array(Array::scalar(0i32).unwrap()));
+        let composite = CompositeOperation::new(rules.reference());
+        let output = builder.add_instruction(composite, vec![region], vec![value], None).unwrap()[0];
+        builder.add_instruction(PrintOperation::new("output"), vec![], vec![output], None).unwrap();
+        let body = builder.build(vec![], vec![], vec![]).unwrap();
+        let instruction = InstructionId::new(body.entry_region_ref().id(), 0);
+        assert_eq!(
+            KernelDefinition::new(KernelCallOperation::new(Grid::empty(), vec![]).unwrap(), body).unwrap_err(),
+            KernelError::UnsupportedOperation { operation: COMPOSITE_OPERATION_NAME, instruction },
         );
     }
 

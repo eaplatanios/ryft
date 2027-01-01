@@ -26,7 +26,7 @@ use super::execution::{Backend, DeviceRunner, Program, run, sample_digest};
 use super::page_kernel::{append_and_attend, page};
 use super::page_program;
 use super::qualification::{Sample, compare_attention};
-use super::readback::{BYTE_COUNT, Readback, readback};
+use super::readback::{BYTE_COUNT, Readback, dense_attention, readback};
 use super::traffic::{self, COHORTS, Consumption, Frame, StreamSink, types};
 
 /// One weight allocation per policy generation, shared across the warmed row masks.
@@ -390,6 +390,9 @@ fn commit(
 fn exercise(programs: &[Warm], frames: &[Frame], transfer: Transfer, validate: bool) -> (Times, Duration) {
     let paged = matches!(programs[0].inputs, Inputs::Paged(_));
 
+    // The catalog only replaces the weights. Check the reloaded layouts once for all masks before dispatch.
+    let dense = transfer == Transfer::Readback
+        && programs.iter().all(|warm| dense_attention(warm.program.last_output_layout()));
     let mut buffers = Buffers::new(&programs[0].inputs, transfer);
     let mut times = Times::default();
     let mut streams: [StreamSink; COHORTS] = std::array::from_fn(|_| StreamSink::default());
@@ -463,7 +466,7 @@ fn exercise(programs: &[Warm], frames: &[Frame], transfer: Transfer, validate: b
 
             if transfer == Transfer::Readback && !frame.canceled() {
                 let destination = buffers.as_mut().unwrap().output.take().unwrap();
-                Pending::Readback(call.then(|values| readback(values, destination)))
+                Pending::Readback(call.then(|values| readback(values, destination, dense)))
             } else {
                 Pending::Paged(call)
             }

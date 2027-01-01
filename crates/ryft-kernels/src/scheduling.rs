@@ -466,7 +466,9 @@ where
                 | KernelOperation::MaskedStore(_)
                 | KernelOperation::MaskedSwap(_)
                 | KernelOperation::MaskedAtomicAddUpdate(_)
-                | KernelOperation::WindowMask(_) => (1, false),
+                | KernelOperation::WindowMask(_)
+                | KernelOperation::Composite(_)
+                | KernelOperation::CompositeTranspose(_) => (1, false),
                 KernelOperation::Extension(_) if operation.is_exchange() => {
                     return Err(ProgramError::custom(KernelSchedulingError::Unsupported { reason: "exchange points" }));
                 }

@@ -581,8 +581,17 @@ impl KernelExtension for NoKernelExtension {
 ///
 /// Partial evaluation uses [`ArrayIrOperation::partially_evaluate_in_family`] for portable operations. Portable
 /// [`CallOperation`]s stay whole and share their callees, and staged parents clear their function meshes.
-/// [`KernelCallOperation`] specializes eligible scalar prefetch inputs. Target extensions and operations that require a
-/// kernel invocation remain residual, while direct memory accesses follow the active reference placement.
+/// [`KernelCallOperation`] specializes eligible scalar prefetch inputs and runs on the known side if all its inputs are
+/// known. Target extensions and operations that require a kernel invocation remain residual, while direct memory
+/// accesses follow the active reference placement.
+///
+/// Programs over this family without an extension can be differentiated in forward and reverse mode.
+/// [`Call`](Self::Call) derives new kernels from the body of its kernel (refer to
+/// [`differentiation`](crate::differentiation)). [`Composite`](Self::Composite) uses its own rules, which can call
+/// kernels, so it is the way to supply the gradient of a kernel. Composites in [`Portable`](Self::Portable) cannot be
+/// differentiated in such programs, because their rules only support array operations. A kernel body can contain
+/// neither [`Composite`](Self::Composite) nor [`CompositeTranspose`](Self::CompositeTranspose), and neither of them can
+/// be serialized.
 ///
 /// Outer reference discharge passes [`Call`](Self::Call) through with pure outer value inputs and its local body
 /// references intact, and rejects all other kernel operations outside their owning call.
@@ -633,10 +642,19 @@ pub enum KernelOperation<Extension: KernelExtension = NoKernelExtension> {
     WindowMask(WindowMaskOperation),
     #[ryft(partial_evaluation = Self::residualize_extension, batching_error = Self::requires_kernel_call)]
     Extension(Extension),
+    #[ryft(collective, composite, lockstep)]
+    Composite(CompositeOperation<ArrayIrValue<Array>, KernelOperation<Extension>>),
+    #[ryft(collective)]
+    CompositeTranspose(CompositeTransposeOperation<ArrayIrValue<Array>, KernelOperation<Extension>>),
 }
 
 impl KernelOperation<NoKernelExtension> {
     /// Returns this portable operation unchanged in a family with the specified [`KernelExtension`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if this operation is [`Self::Composite`] or [`Self::CompositeTranspose`], which
+    /// [`Self::map_extension`] cannot convert. A kernel body never contains them.
     #[inline]
     pub fn with_extension<Extension: KernelExtension>(self) -> KernelOperation<Extension> {
         self.map_extension(|extension| match extension {}).unwrap()
@@ -650,7 +668,8 @@ impl<Extension: KernelExtension> KernelOperation<Extension> {
     /// # Errors
     ///
     /// Returns the [`ProgramError`] produced by `map` when this operation is [`Self::Extension`] and the conversion
-    /// rejects its payload.
+    /// rejects its payload, or [`ProgramError::UnsupportedOperation`] when it is [`Self::Composite`] or
+    /// [`Self::CompositeTranspose`], because their rules are programs with the original extension.
     #[inline]
     pub fn map_extension<Other: KernelExtension>(
         self,
@@ -670,6 +689,11 @@ impl<Extension: KernelExtension> KernelOperation<Extension> {
             Self::MaskedAtomicAddUpdate(operation) => KernelOperation::MaskedAtomicAddUpdate(operation),
             Self::WindowMask(operation) => KernelOperation::WindowMask(operation),
             Self::Extension(operation) => KernelOperation::Extension(map(operation)?),
+            Self::Composite(_) | Self::CompositeTranspose(_) => {
+                return Err(ProgramError::UnsupportedOperation {
+                    message: format!("cannot convert the rules of `{}` to another kernel extension", self.name()),
+                });
+            }
         })
     }
 
@@ -909,6 +933,9 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
             Self::Extension(operation) => {
                 return Err(SerializationError::unsupported(format!("kernel extension `{}`", operation.name())));
             }
+            Self::Composite(_) | Self::CompositeTranspose(_) => {
+                return Err(SerializationError::unsupported(format!("`{}` with kernel rules", self.name())));
+            }
         })
     }
 
@@ -998,6 +1025,9 @@ impl<Extension: KernelExtension> SemanticKeyOperation<ArrayIrValue<Array>> for K
                     return Err(error);
                 }
                 KernelOperationKey::Extension(key)
+            }
+            Self::Composite(_) | Self::CompositeTranspose(_) => {
+                return Err(SerializationError::unsupported(format!("`{}` with kernel rules", self.name())));
             }
         })
     }
@@ -2061,6 +2091,19 @@ pub(crate) mod tests {
             let extended = operation.clone().with_extension::<TestExtension>();
             assert_eq!(extended.map_extension(|_| panic!("unexpected extension")), Ok(operation));
         }
+    }
+
+    #[test]
+    fn test_kernel_operation_map_extension_composite() {
+        let rules =
+            CustomRuleRegistration::new(CustomRuleDefinition::<ArrayIrValue<Array>, KernelOperation>::new("square"));
+        let composite = KernelOperation::from(CompositeOperation::new(rules.reference()));
+        assert_eq!(
+            composite.map_extension::<TestExtension>(|extension| match extension {}),
+            Err(ProgramError::UnsupportedOperation {
+                message: "cannot convert the rules of `composite` to another kernel extension".to_owned(),
+            }),
+        );
     }
 
     #[test]
@@ -3529,6 +3572,21 @@ pub(crate) mod tests {
         assert_eq!(
             extension.encode(&[], &mut SerializationEncoder::new()),
             Err(SerializationError::unsupported("kernel extension `hidden_key_extension`")),
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_encode_composite() {
+        let rules =
+            CustomRuleRegistration::new(CustomRuleDefinition::<ArrayIrValue<Array>, KernelOperation>::new("square"));
+        let composite = KernelOperation::from(CompositeOperation::new(rules.reference()));
+        assert_eq!(
+            composite.encode(&[], &mut SerializationEncoder::new()).map(|_| ()),
+            Err(SerializationError::unsupported("`composite` with kernel rules")),
+        );
+        assert_eq!(
+            composite.encode_operation_key(&[], &mut SemanticKeyEncoder::new()).map(|_| ()),
+            Err(SerializationError::unsupported("`composite` with kernel rules")),
         );
     }
 

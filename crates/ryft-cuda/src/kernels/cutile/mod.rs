@@ -893,7 +893,7 @@ impl CompiledKernel {
         arguments.extend((first..first + 4 * count).map(CudaKernelParameterBinding::Array));
         arguments.extend((first..first + tensor_maps.len()).map(CudaKernelParameterBinding::Array));
 
-        let mut abi = arguments.iter().copied().map(CudaKernelParameterBinding::r#type).collect::<Vec<_>>();
+        let mut abi = arguments.iter().map(|argument| argument.r#type()).collect::<Vec<_>>();
         if programs_per_shard.is_some() {
             abi.push(CudaKernelParameterType::Scalar(CudaScalarType::I32));
         }
@@ -924,6 +924,10 @@ impl CompiledKernel {
                 .map_err(|error| Error::Artifact { message: error.to_string() })?,
         )
         .and_then(|artifact| artifact.with_pointer_alignment(pointer_alignment))
+        .and_then(|artifact| match ptx.and_then(|binding| binding.artifact().cluster()) {
+            Some(cluster) => artifact.with_cluster(cluster),
+            None => Ok(artifact),
+        })
         .map_err(|error| Error::Artifact { message: error.to_string() })?;
 
         // Only automatic subdivision turns a single logical invocation into multiple physical blocks. Both compilation
@@ -1735,7 +1739,7 @@ pub(crate) mod tests {
         KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap()
     }
 
-    /// The tiled product with partial rows, columns and contraction tiles from the experimental kernel suite.
+    /// The tiled product with partial rows, columns and contraction tiles.
     pub(super) fn partial_matmul() -> KernelDefinition {
         #[kernel(crate = "ryft_kernels", requires = left.shape()[1] == right.shape()[0])]
         fn matmul(
@@ -2909,7 +2913,7 @@ pub(crate) mod tests {
         let schedule = KernelSchedule::new();
         let maps = [PtxTensorMap::new(2, [128, 64]), PtxTensorMap::new(1, [128, 64])];
         let artifact = ptx_artifact(PtxKernel::abi(&kernel, true, maps.len()).unwrap(), 4);
-        let artifact = artifact.with_pointer_alignment(64).unwrap();
+        let artifact = artifact.with_pointer_alignment(64).unwrap().with_cluster([2, 1, 1]).unwrap();
         // SAFETY: The fixture exercises manifest restoration without assembling or executing the entry.
         let binding = unsafe { PtxKernel::bind_peer(&peer, artifact.clone(), true, maps.to_vec()) }.unwrap();
         let options = Options::new().with_ptx(binding.clone());
@@ -2929,6 +2933,7 @@ pub(crate) mod tests {
         assert_eq!(compiled.programs_per_shard(), Some(4));
         assert_eq!(compiled.artifact().abi().parameters().len(), 23);
         assert_eq!(compiled.artifact().pointer_alignment(), 64);
+        assert_eq!(compiled.artifact().cluster(), Some([2, 1, 1]));
 
         // The ABI and the PTX bytes alone cannot identify the order or transfer shape of the maps.
         let smaller = PtxTensorMap::new(2, [32, 64]);

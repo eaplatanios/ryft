@@ -3,36 +3,35 @@
 //!
 //! In the full form of such a loop, one or two *projections* multiply invariant left-hand side inputs by tiles that
 //! change in every iteration. The kernel then turns each row of the projections into a row of the left-hand side input
-//! of the *update*, a product that accumulates into a running *sum*. The projections of one iteration do not depend on
+//! of the _update_, a product that accumulates into a running *sum*. The projections of one iteration do not depend on
 //! the update of the previous one, so the compiler gives each kind of work to its own warps and runs them concurrently:
 //!
-//!   - The **copy warp** stages the tiles of future iterations in a shared memory ring. Only its first thread, the copy
-//!     issuer, does any work.
+//!   - The **copy warp** stages the tiles of future iterations in a shared memory ring. Only its first thread,
+//!     the copy issuer, does any work.
 //!   - The **matrix warp** elects one thread to issue the projections and the update. The whole warp packs the
 //!     inputs of block-scaled products.
 //!   - Each **computation thread** owns one row. It reads its row of the projections, computes its row of
 //!     the update input and keeps any row state for the next iteration in registers.
 //!
-//! The sum and two alternating *intermediate slots* occupy disjoint tensor memory columns. Each slot holds
-//! the projections of one iteration until the computation threads overwrite them with the update input.
-//! The first projection keeps as much of its invariant input as fits in the remaining columns and reads
-//! the rest from shared memory. [`Pair`] describes these columns.
+//! The sum and two alternating *intermediate slots* occupy disjoint tensor memory columns. Each slot holds the
+//! projections of one iteration until the computation threads overwrite them with the update input. The first
+//! projection keeps as much of its invariant input as fits in the remaining columns and reads the rest from shared
+//! memory. [`Pair`] describes these columns.
 //!
 //! Usually 128 computation threads alternate between the two slots on successive iterations. With 256 rows,
-//! [two groups](Lowering::issue_paired_rows) of 128 threads each own a slot. Both groups reuse the same copies.
-//! When two projections fit in each slot, the matrix warp projects the next iteration for both groups before
-//! consuming either update. Otherwise, it alternates between groups so one can compute rows while the
-//! other issues products.
+//! [two groups](Lowering::issue_paired_rows) of 128 threads each own a slot. Both groups reuse the same copies. When
+//! two projections fit in each slot, the matrix warp projects the next iteration for both groups before consuming
+//! either update. Otherwise, it alternates between groups so one can compute rows while the other issues products.
 //!
-//! Two shorter forms use the same machinery. A loop without a projection computes the update input from staged tiles. A
-//! loop without an update carries row values or stores the transformed rows directly in global memory.
+//! Two shorter forms use the same machinery. A loop without a projection computes the update input from staged tiles.
+//! A loop without an update carries row values or stores the transformed rows directly in global memory.
 //!
 //! # Planning and Emission
 //!
 //! During planning, [`Plan::plan_product_pipeline`] looks for a [`ProductPipeline`] and replaces the ordinary storage
 //! of the kernel if it finds one. During emission, the entry region runs the instructions selected by
-//! [`ProductPipeline::setup`] and hands the rest of the kernel to [`Lowering::product_pipeline`]. Only immutable setup
-//! can move ahead of the loops. Other modules supply the parts of the pipeline:
+//! [`ProductPipeline::setup`] and hands the rest of the kernel to [`Lowering::product_pipeline`]. Only
+//! immutable setup can move ahead of the loops. Other modules supply the parts of the pipeline:
 //!
 //!   - [`Pair`] recognizes the products of a loop and assigns their tensor memory columns.
 //!   - [`Pipeline`] proves that every tile can run ahead and lays out one ring slot.
@@ -41,15 +40,15 @@
 //!   - [`ScaledProducts`] packs the inputs of block-scaled products.
 //!   - [`Initializer`] and [`Epilogue`] supply the values before the first loop and the stores after the last one.
 //!
-//! A kernel can chain several loops that update the same sum if each intermediate value has a single consumer. Each
-//! loop drains before the next loop takes ownership of its slots and barriers.
+//! A kernel can chain several loops that update the same sum if each intermediate value has a single consumer.
+//! Each loop drains before the next loop takes ownership of its slots and barriers.
 //!
 //! # Timeline
 //!
 //! The diagram shows the steady state with three ring slots. Time advances to the right and the widths are not to
 //! scale. In step `n` the matrix warp issues the projections of iteration `n` followed by the update of iteration
-//! `n-1`. The computation threads work on `rows n` while the tensor cores run `update n-1`. They then publish the input
-//! of `update n` while the tensor cores run `project n+1`.
+//! `n-1`. The computation threads work on `rows n` while the tensor cores run `update n-1`. They then publish the
+//! input of `update n` while the tensor cores run `project n+1`.
 //!
 //! ```text
 //!               step n                    step n+1                  step n+2
@@ -87,7 +86,8 @@
 //!
 //! **Drain.** The matrix warp runs one step more than the loop has iterations. That last step only issues the update of
 //! the last iteration, so it does not read past the input range. The computation warps wait for that update before they
-//! read the sum.
+//! read the sum. They also acquire any earlier release signals that no warp needed inside the loop. A later matrix
+//! operation can finish without proving delivery of the earlier signal to a different barrier.
 //!
 //! The other forms of the loop change the steps of the matrix warp as follows:
 //!
@@ -181,6 +181,8 @@
 //! the `Input` barrier of the first block, which expects the bytes of both. Only the first block issues products. Each
 //! commit signals the `Release` barriers of both blocks.
 
+mod paired;
+
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -192,6 +194,8 @@ use ryft_core::{
 };
 use ryft_kernels::{GridExecution, KernelExtension, KernelOperation, KernelParameterAccess, VerifiedKernel};
 use ryft_mlir::dialects::arith::{FloatingPointComparisonPredicate, IntegerComparisonPredicate};
+use ryft_mlir::dialects::nvvm::{CtaGroupKind, Tcgen05FenceKind, Tcgen05WaitKind};
+use ryft_mlir::dialects::vector::BitCastArguments;
 use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Operation, TypeRef, UnknownLocationRef, Value};
 
@@ -205,23 +209,27 @@ use crate::kernels::gpu::lowering::pipeline::{
     plan_product_loop, source_parameter,
 };
 use crate::kernels::gpu::lowering::placement::{Pair, slot};
+use crate::kernels::gpu::lowering::products::paired::Paired;
 use crate::kernels::gpu::lowering::rows::Rows;
 use crate::kernels::gpu::lowering::scaled::ScaledProducts;
 use crate::kernels::gpu::lowering::tiles::MatrixInput;
-use crate::kernels::gpu::lowering::tmem::{Accumulate, ProductInput, Tmem, TmemToken, input_slice};
+use crate::kernels::gpu::lowering::tmem::{Accumulate, ProductInput, Tmem, TmemToken, input_slice, matrix_descriptor};
 use crate::kernels::gpu::lowering::validation::{array_type, atom_use_counts, read_only, uniform_scalars};
 use crate::kernels::gpu::lowering::{
     Buffer, EntrySchedule, KernelValue, LoopLoad, Lowered, Lowering, Participants, Plan, Reference, ScalarView,
     SharedMemory, Storage, append,
 };
 use crate::kernels::gpu::operations::GpuExtension;
-use crate::kernels::gpu::scheduling::single_block::{self, Guard, RowInputs, SingleBlockOrder, SingleBlockStep};
+use crate::kernels::gpu::scheduling::single_block::{
+    Guard, PUBLISH, RowInputs, SingleBlockOrder, SingleBlockStep, arrivals, barrier_bytes, copies as copy_actions,
+};
 use crate::kernels::gpu::synchronization::{
     ProductAction, ProductBarrier, ProductRole, ProductSynchronization, StoreAction, SynchronizationEvent,
 };
 use crate::kernels::gpu::tmem::{Accumulation, TmemOperation};
 use crate::kernels::gpu::{
-    Error, Launch, LoopResources, MAXIMUM_COPY_GROUPS, Options, PAIRED_ROW_THREADS, SPECIALIZED_THREADS, tensor_issuer,
+    Error, Launch, LoopResources, MAXIMUM_COPY_GROUPS, Options, PAIRED_ROW_THREADS, RowReduction, SPECIALIZED_THREADS,
+    tensor_issuer,
 };
 
 /// The schedule of a whole kernel whose loops all run as product pipelines. It covers a chain of one or more loops that
@@ -271,7 +279,7 @@ impl ProductPipeline {
     ///   - **Entry Region:** It has no outputs and no ordered assertions, and all grid axes are parallel.
     ///   - **Products:** Every loop of the entry region has one or two projections, an update or both, as recognized by
     ///     [`MatrixPlan::pair`](crate::kernels::gpu::lowering::MatrixPlan::pair). A loop with block-scaled products
-    ///     must be the only loop. Two groups of 128 rows also require a single loop. They share a pair of
+    ///     must be the only loop. Two row groups or prefix publication also require a single loop. They share
     ///     staged matrices, start the sum at zero and load the invariant input from a complete parameter window.
     ///   - **Stored Parameters:** Nothing else in the entry region uses a parameter that the loop stores, and the loop
     ///     stores every read-write parameter.
@@ -366,8 +374,14 @@ impl ProductPipeline {
 
             let body = entry.with_id(instruction.regions()[1]).ok()?;
             plan.product_fallback = Some((id, "requires compatible projections, updates and tensor memory placement"));
-            let pair = plan.matrix.pair(kernel, id)?;
             let order = options.loop_schedule().single_block_order(id);
+            let publication = order.filter(|order| order.prefix().is_some());
+            let pair = if publication.is_some() {
+                plan.matrix.pair_with_order(kernel, id, publication)?
+            } else {
+                plan.matrix.pair(kernel, id)?
+            };
+
             let Some(pair) = pair.with_groups(minimum_groups, order) else {
                 let update = pair.update().unwrap_or(pair.leader());
                 plan.product_fallback =
@@ -376,11 +390,20 @@ impl ProductPipeline {
             };
 
             let layout = pair.layout();
-            if layout.rows() == 256 && (order.is_some() || !loops.is_empty()) {
-                plan.product_fallback = Some((id, "requires a single loop with the default order for 256 rows"));
+            let prefix = order.and_then(SingleBlockOrder::prefix);
+            if prefix.is_some() && (options.warp_layout().is_none() || !loops.is_empty()) {
+                plan.product_fallback = Some((id, "prefix publication needs one loop and an explicit warp layout"));
                 return None;
             }
+
+            if layout.rows() == 256 && ((order.is_some() && prefix.is_none()) || !loops.is_empty()) {
+                plan.product_fallback =
+                    Some((id, "requires one 256-row loop with the default order or prefix publication"));
+                return None;
+            }
+
             let leader = pair.leader();
+
             if let Some(first) = loops.first()
                 && (first.scaled.is_some() || pair.scale_layout().is_some())
             {
@@ -420,6 +443,10 @@ impl ProductPipeline {
                 .map(|tile| tile.source())
                 .collect::<Vec<_>>();
             let mut copies = plan_product_loop(kernel, id, stages, &starts, &swizzled)?;
+            if publication.is_some() && copies.stages() != stages {
+                plan.product_fallback = Some((id, "the requested input slots exceed the copy limit or the loop bound"));
+                return None;
+            }
 
             // Every block computes the complete projections, so a tile that a projection reads must keep its full
             // contraction. A tile that only the update reads can shrink to this block's output columns.
@@ -500,6 +527,7 @@ impl ProductPipeline {
                     _ if input == output => continue,
                     _ => return None,
                 };
+
                 if !matches!(array.static_shape()?.dimensions(), [rows] | [rows, 1] if *rows == layout.rows()) {
                     return None;
                 }
@@ -527,6 +555,7 @@ impl ProductPipeline {
             } else if invariant != Some(resident) || sum != previous || incoming != state {
                 return None;
             }
+
             if previous.iter().chain(&incoming).any(|input| uses[input.index()] != 1) {
                 return None;
             }
@@ -554,9 +583,10 @@ impl ProductPipeline {
                 .chain(row_inputs.iter().map(|(position, _)| body.input_ids()[*position]))
                 .collect::<Vec<_>>();
             let stored = copies.stores().iter().map(PipelineStore::value).collect::<Vec<_>>();
-            if layout.rows() == 256 && (!staged.is_empty() || !stored.is_empty()) {
+            if (prefix.is_some() || layout.rows() == 256) && (!staged.is_empty() || !stored.is_empty()) {
                 return None;
             }
+
             let rows = Rows::new(body, pair.width(), products, left, pair.scale(), &carries, &staged, &stored)?;
 
             // The source limit accounts for each instruction once. Separately bound the scalar work introduced by
@@ -575,6 +605,7 @@ impl ProductPipeline {
             sum = pair.sum().map(|position| instruction.outputs()[position]);
             state = carries.iter().map(|&position| instruction.outputs()[position]).collect();
             loops.push(ProductLoop {
+                paired: None,
                 id,
                 pair,
                 schedule,
@@ -582,36 +613,54 @@ impl ProductPipeline {
                 scaled,
                 copies,
                 shared_update,
+                reclaimed: None,
                 carries,
                 row_inputs,
                 rows,
             });
+
             plan.product_fallback = Some((leader, "requires compatible loops, initial values and final stores"));
         }
 
         let last = loops.last()?;
         let (input, additional, layout) = invariant?;
+        let publication = options.loop_schedule().single_block_order(last.id).filter(|order| order.prefix().is_some());
         let mut initialize = |atom| initialize(atom, layout.rows());
         let input = match input {
             Some(atom) => Some(initialize(atom)?),
             None => None,
         };
-        if layout.rows() == 256 {
-            input.as_ref()?.parameter()?;
+
+        if publication.is_some() || layout.rows() == 256 {
+            input.as_ref()?.projection()?;
         }
+
         let additional = match additional {
             Some(atom) => Some(initialize(atom)?.parameter()?),
             None => None,
         };
+
+        let initialize_with_update = publication.is_some_and(SingleBlockOrder::initialize_with_update);
+        if initialize_with_update && initial_sum.is_none() {
+            plan.product_fallback = Some((last.id, "the first update requires an initial zero sum"));
+            return None;
+        }
+
         let sum_initial = match initial_sum {
             Some(atom) => {
                 let mut initial = initialize(atom)?;
-                if layout.rows() == 256 && !initial.is_zero() {
+                if (publication.is_some() || layout.rows() == 256) && !initial.is_zero() {
+                    if initialize_with_update {
+                        plan.product_fallback = Some((last.id, "the first update requires an initial zero sum"));
+                    }
+
                     return None;
                 }
+
                 if layout.groups() > 1 {
                     initial.partition_sum(layout.channels())?;
                 }
+
                 Some(initial)
             }
             None => None,
@@ -661,6 +710,7 @@ impl ProductPipeline {
                     plan.product_fallback = Some((id, "requires single-element arrays during setup"));
                     return None;
                 }
+
                 available[output.index()] = true;
             }
         }
@@ -681,7 +731,95 @@ impl ProductPipeline {
             }
         }
 
+        if let Some(order) = publication {
+            let staged = if order.stage_invariant() {
+                plan.product_fallback = Some((
+                    last.id,
+                    "staging the invariant input requires complete read-only BF16 panels with 128 \
+                     logical rows per group",
+                ));
+
+                let source = ValueId::new(entry.id(), input.as_ref()?.projection()?);
+                Some(MatrixCopy::packed_input(kernel, source, layout.shared_suffix())?)
+            } else {
+                None
+            };
+
+            let seed = if order.seed_row_sum() {
+                if options.row_reduction() != RowReduction::Eight {
+                    plan.product_fallback =
+                        Some((last.id, "seeding a row sum requires row reassociation with RowReduction::Eight"));
+                    return None;
+                }
+
+                let body = entry.with_id(entry.instructions()[last.id.index()].regions()[1]).ok()?;
+                let Some(seed) = last.rows.sum_seed(body) else {
+                    plan.product_fallback =
+                        Some((last.id, "seeding requires one independent scalar addend and a single-use F32 row sum"));
+                    return None;
+                };
+
+                Some(seed)
+            } else {
+                None
+            };
+
+            plan.product_fallback = Some((
+                last.id,
+                "requires a BF16 paired projection, split update, independent input slots and normalized output",
+            ));
+
+            let paired = Paired::new(kernel, last, order, options.warp_layout()?, &epilogue, staged, seed)?;
+            matrices.extend(staged);
+            matrices.push(paired.matrix());
+            loops[0].paired = Some(paired);
+        }
+
         Some(Self { setup, input, additional, sum: sum_initial, initial, loops, matrices, epilogue })
+    }
+
+    /// A wide sum normally makes two blocks repeat the projections for disjoint output columns. Instead, split the rows
+    /// when both complete matrices are already staged, both invariants have parameter windows, and no row state needs
+    /// to be combined across the blocks.
+    fn can_partition_rows(&self) -> bool {
+        let [step] = self.loops.as_slice() else { return false };
+        let layout = step.pair.layout();
+        let channels = layout.channels();
+        let width = step.pair.width();
+        let contraction = layout.groups() * channels;
+        self.input.as_ref().and_then(Initializer::parameter).is_some()
+            && self.additional.is_some()
+            && self.sum.as_ref().is_some_and(Initializer::is_zero)
+            && self.initial.is_empty()
+            && self.epilogue.direct_matrix()
+            && step.pair.data_type() == DataType::BF16
+            && step.pair.scale().is_none()
+            // The update-first schedule needs two stages. Use at least two strips per projection to amortize the shared
+            // stores of the transposed update input.
+            && step.copies.stages() == 2
+            && width >= 32
+            && width.is_multiple_of(16)
+            && step.scaled.is_none()
+            && step.carries.is_empty()
+            && step.shared_update
+            && step.paired.is_none()
+            && step.copies.stores().is_empty()
+            && layout.groups() == 2
+            && layout.rows() == 128
+            && channels.is_multiple_of(64)
+            && layout.stride() == 2 * width
+            && layout.stride() <= 128
+            && layout.shared_suffix() > 0
+            && layout.invariant_columns() > 0
+            && layout.shared_suffix() + 2 * layout.invariant_columns() == contraction
+            && step.native.len() == 3
+            && step.native.iter().enumerate().all(|(i, (matrix, data_type))| {
+                let tile = matrix.layout();
+                *data_type == DataType::BF16
+                    && tile.swizzled()
+                    && tile.contiguous_columns() == (i == 2)
+                    && tile.contraction() == if i == 2 { width } else { contraction }
+            })
     }
 
     /// Returns whether the ordinary lowering must emit the entry instruction at `index` before the first loop. The
@@ -696,6 +834,18 @@ impl ProductPipeline {
         &self.matrices
     }
 
+    /// Only the staged path transfers the entire invariant operand in the input issuer. A second loop or an extra panel
+    /// would introduce readers outside the paired proof.
+    pub(super) fn can_progress_independently(&self) -> bool {
+        matches!(&self.loops[..], [step] if step.paired.as_ref().is_some_and(|plan| plan.stages_invariant())
+            && step.scaled.is_none() && self.additional.is_none())
+    }
+
+    /// Number of independently released output panels. The default shares one global completion.
+    pub(super) fn output_panel_releases(&self) -> Option<usize> {
+        self.loops.first()?.paired.as_ref()?.output_panel_releases()
+    }
+
     /// Returns the largest number of copy slots used by any loop in the chain.
     pub(super) fn stages(&self) -> usize {
         self.loops.iter().map(|step| step.copies.stages()).max().unwrap()
@@ -703,6 +853,10 @@ impl ProductPipeline {
 
     /// Describes issue order and output partitioning in loop order for the compiler report.
     pub(super) fn description(&self) -> String {
+        if let Some(paired) = &self.loops[0].paired {
+            return paired.description();
+        }
+
         let steps = self
             .loops
             .iter()
@@ -714,14 +868,47 @@ impl ProductPipeline {
                     } else {
                         "alternating projection and update"
                     };
-                    return format!("2 × 128 rows, {} channels, {order}", layout.channels());
+
+                    return format!("2 × 128 rows, {} channels, {}", layout.channels(), order);
                 }
+
                 let order = step.schedule.description();
+                if step.reclaimed.is_some() {
+                    return format!("2 × 64 rows, {} channels per block, {}", 2 * layout.channels(), order);
+                }
+
                 format!("{} × {} channels, {}", layout.groups(), layout.channels(), order)
             })
             .collect::<Vec<_>>();
+
         let warps = self.loops[0].pair.layout().rows() / 32;
-        format!("{warps} computation warps, 1 matrix warp, 1 copy warp, {}", steps.join(", "))
+        format!("{} computation warps, 1 matrix warp, 1 copy warp, {}", warps, steps.join(", "))
+    }
+
+    /// Describes the physical owners and barrier initialization in the order of the copy rings.
+    pub(super) fn participants(&self) -> String {
+        if let Some(paired) = &self.loops[0].paired {
+            return paired.participants();
+        }
+
+        let first = &self.loops[0];
+        let rows = first.pair.layout().rows();
+        let copy = rows + 32;
+        let matrix = if rows == 256 {
+            format!("one elected thread of warp {}", rows / 32)
+        } else if first.matrix_participants() == Participants::ProductWarp {
+            format!("thread {} with scale copies by the same thread and tile packing by warp {}", rows, rows / 32)
+        } else {
+            format!("thread {rows}")
+        };
+
+        let arrivals = self.loops.iter().map(|step| step.arrivals().collect::<Vec<_>>()).collect::<Vec<_>>();
+
+        format!(
+            "rows and accumulator readout by threads 0..{rows}, products by {matrix}, bulk tile \
+             copies by thread {copy}, arrivals for initial, inputs, projections, rows, releases \
+             and scales in slot order {arrivals:?}"
+        )
     }
 
     /// Reports the tensor memory layout shared by the chain and the byte range of each loop's barriers. Shared
@@ -731,22 +918,38 @@ impl ProductPipeline {
         let layout = pair.layout();
         let columns = layout.columns();
         let storage = if pair.scale_layout().is_some() { "scales" } else { "invariant input" };
-        let sum = 0..layout.sum_columns();
-        let slots = [0, 1].map(|slot| layout.intermediate(slot));
+        let sum = layout.sum_start()..layout.sum_start() + layout.sum_columns();
+        let slots = (0..layout.slots()).map(|slot| layout.intermediate(slot)).collect::<Vec<_>>();
         let input = layout.invariant()..layout.invariant() + layout.invariant_columns();
-        let input = if layout.shared_suffix() > 0 && input.is_empty() {
-            "invariant input in shared memory".to_owned()
-        } else {
-            format!("{storage} at {input:?}")
-        };
+        let input =
+            if let Some([invariant, output, handoffs]) = self.loops[0].paired.as_ref().and_then(|plan| plan.pins()) {
+                format!(
+                    "invariant input at shared byte {invariant}, staged output at byte {output}, row \
+                     handoffs at byte {handoffs}"
+                )
+            } else if let Some(range) = &self.loops[0].reclaimed {
+                let start = offset + range.start;
+                let stride = self.loops[0].copies.slot_bytes();
+                format!(
+                    "interleaved halves, packed update at shared byte {start} with stride {stride}, \
+                     invariant prefix at {input:?}"
+                )
+            } else if layout.shared_suffix() > 0 && input.is_empty() {
+                "invariant input in shared memory".to_owned()
+            } else {
+                format!("{storage} at {input:?}")
+            };
+
         let barriers = self
             .loops
             .iter()
             .map(|step| {
                 let bytes = step.barriers();
+                let offset = step.paired.as_ref().and_then(|plan| plan.pins()).map_or(offset, |pins| pins[2]);
                 offset + bytes.start..offset + bytes.end
             })
             .collect::<Vec<_>>();
+
         format!(
             "{columns} tensor columns, sum at {sum:?}, intermediate slots at {slots:?}, {input}, \
              copy ring at byte {offset}, completion bytes {barriers:?}",
@@ -763,7 +966,7 @@ impl ProductPipeline {
                 stages: step.copies.stages(),
                 matrix_groups: 0,
                 shared_bytes: step.bytes()
-                    + layout.shared_elements().iter().sum::<usize>() * (step.pair.data_type().bit_width() / 8),
+                    + step.shared_elements().iter().sum::<usize>() * (step.pair.data_type().bit_width() / 8),
                 columns: layout.columns(),
             };
             (step.pair.leader().region(), usage)
@@ -783,7 +986,9 @@ impl ProductPipeline {
     ///
     /// On entry, `storage` holds the arrays of the setup instructions. This function appends an entry for each physical
     /// [`slot`] that emission looks up by name. The copy ring and its barriers form one final byte buffer without an
-    /// entry in `storage`. All loops use this buffer in turn, so it has the size of the largest one. With `S` ring
+    /// entry in `storage`. When publication has explicit offsets, `slot(3)` holds the staged output and `slot(4)` the
+    /// row scalars and barriers. Only inputs then remain in the final buffer. All loops use this buffer in turn, so it
+    /// has the size of the largest one. With `S` ring
     /// slots the buffers are as follows, in declaration order. [`SharedMemory::with_pins`] places the most strictly
     /// aligned buffers first, so the copy ring can start at byte zero.
     ///
@@ -814,11 +1019,12 @@ impl ProductPipeline {
 
         // The packed inputs stay live across every rotation of the ring.
         let first = &self.loops[0];
-        for (index, elements) in first.pair.layout().shared_elements().into_iter().enumerate() {
+        for (index, elements) in first.shared_elements().into_iter().enumerate() {
             if elements != 0 {
                 let array = ArrayType::new_static(first.pair.data_type(), [elements]);
                 storage.push((slot(index + 1), array.clone()));
-                buffers.push((array, 256));
+                let staged = index == 1 && first.paired.as_ref().is_some_and(|plan| plan.stages_invariant());
+                buffers.push((array, if staged { MATRIX_ALIGNMENT } else { 256 }));
             }
         }
 
@@ -830,11 +1036,30 @@ impl ProductPipeline {
             16
         };
 
-        let bytes = self.loops.iter().map(ProductLoop::bytes).max().unwrap();
-        buffers.push((ArrayType::new_static(DataType::U8, [bytes]), alignment));
-        let ring = offset.map(|offset| (storage.len(), offset));
+        let mut pins = Vec::new();
+        let bytes = if let Some(plan) = &first.paired
+            && let Some([invariant, output, handoffs]) = plan.pins()
+        {
+            // The first projection's invariant always occupies the last buffer above.
+            debug_assert_eq!(storage.last().unwrap().0, slot(2));
+            pins.push((storage.len() - 1, invariant));
+            for (index, offset, size, alignment) in
+                [(3, output, plan.output_bytes(), MATRIX_ALIGNMENT), (4, handoffs, plan.barriers().end, 16)]
+            {
+                pins.push((storage.len(), offset));
+                let array = ArrayType::new_static(DataType::U8, [size]);
+                storage.push((slot(index), array.clone()));
+                buffers.push((array, alignment));
+            }
+            plan.ring_bytes()
+        } else {
+            self.loops.iter().map(ProductLoop::bytes).max().unwrap()
+        };
 
-        SharedMemory::with_pins(buffers, maximum, &[], ring.as_slice())
+        buffers.push((ArrayType::new_static(DataType::U8, [bytes]), alignment));
+        pins.extend(offset.map(|offset| (storage.len(), offset)));
+
+        SharedMemory::with_pins(buffers, maximum, &[], &pins)
     }
 }
 
@@ -845,6 +1070,9 @@ impl ProductPipeline {
 /// barrier arrays follow the ring. A single group of rows uses intermediate slot `i % 2`, independently of the
 /// ring depth. With two groups, each owns a slot and can alternate between its halves.
 struct ProductLoop {
+    /// Separate row correction and prefix publication for a single paired projection and update.
+    paired: Option<Paired>,
+
     /// Entry instruction that owns the condition and body regions.
     id: InstructionId,
 
@@ -868,6 +1096,10 @@ struct ProductLoop {
     /// whole tile.
     shared_update: bool,
 
+    /// Byte range of the packed update within a retired projection input. With this placement both channel halves
+    /// occupy the same columns, alternating every 16 tensor lanes.
+    reclaimed: Option<Range<usize>>,
+
     /// Loop state positions occupied by row scalars that change in each iteration, excluding the sum and counter.
     carries: Vec<usize>,
 
@@ -880,11 +1112,78 @@ struct ProductLoop {
 }
 
 impl ProductLoop {
-    /// Returns the range of completion barriers in bytes relative to the start of the copy ring.
+    /// One warp packs the block-scaled products or elects a single issuer for two groups of rows.
+    fn matrix_participants(&self) -> Participants {
+        if self.scaled.is_some() || self.pair.layout().rows() == 256 {
+            Participants::ProductWarp
+        } else {
+            Participants::TensorIssuer
+        }
+    }
+
+    /// Returns the number of additional barriers reserved for block scale transfers.
+    fn scale_barriers(&self) -> usize {
+        self.scaled.as_ref().map_or(0, |scaled| scaled.barriers().len())
+    }
+
+    /// Returns the arrival count for each barrier in physical order.
+    fn arrivals(&self) -> impl Iterator<Item = usize> {
+        if let Some(paired) = &self.paired {
+            return paired.arrivals().into_iter();
+        }
+        arrivals(self.copies.stages(), self.scale_barriers(), self.pair.layout().rows())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    /// Returns completion bytes relative to the handoff allocation, or to the copy ring if they share storage.
     fn barriers(&self) -> Range<usize> {
+        if let Some(paired) = &self.paired {
+            return paired.barriers();
+        }
         let copies = &self.copies;
-        let scales = self.scaled.as_ref().map_or(0, |scaled| scaled.barriers().len());
-        single_block::barrier_bytes(copies.stages(), copies.slot_bytes(), copies.payload_bytes(), scales)
+        barrier_bytes(copies.stages(), copies.slot_bytes(), copies.payload_bytes(), self.scale_barriers())
+    }
+
+    /// Interleaving splits both invariant windows across two blocks.
+    fn shared_elements(&self) -> [usize; 2] {
+        let elements = self.pair.layout().shared_elements();
+        if self.reclaimed.is_some() { elements.map(|count| count / 2) } else { elements }
+    }
+
+    /// A swizzled load cannot feed ordinary row arithmetic. Both projections commit together and the update is the sole
+    /// remaining matrix reader. Retire only a whole, private projection input that does not feed that reader. Pipeline
+    /// loads occupy consecutive disjoint ranges.
+    fn reclaim_projection(&self) -> Option<Range<usize>> {
+        let [(first, _), (second, _), (update, _)] = self.native.as_slice() else { return None };
+
+        let extent = |matrix: &MatrixInput| {
+            let source = matrix.layout().source();
+            let load = self.copies.loads().iter().find(|load| load.output() == source)?;
+            let offset = self.copies.load_offset(source)?;
+            if matrix.data() != offset || load.matrix()?.bytes() != load.bytes() {
+                return None;
+            }
+            Some(offset..offset.checked_add(load.bytes())?)
+        };
+
+        let live = extent(update)?;
+        let retired = match (extent(first)?, extent(second)?) {
+            (a, b) if a == live && b != live => b,
+            (a, b) if b == live && a != live => a,
+            _ => return None,
+        };
+        let packed = 64 * self.pair.width() * (self.pair.data_type().bit_width() / 8);
+
+        ProductSynchronization::reclaim(
+            retired,
+            live,
+            packed,
+            self.copies.slot_bytes(),
+            self.copies.payload_bytes(),
+            self.copies.stages(),
+            self.barriers().start,
+        )
     }
 
     /// Returns the size in bytes of the copy ring and the barrier arrays that follow it. For block-scaled products this
@@ -892,20 +1191,76 @@ impl ProductLoop {
     fn bytes(&self) -> usize {
         match &self.scaled {
             Some(scaled) => scaled.bytes(),
-            None => self.barriers().end,
+            None => {
+                let mut bytes = self.barriers().end;
+                if let Some(plan) = &self.paired
+                    && plan.pins().is_some()
+                {
+                    bytes += plan.ring_bytes() + plan.output_bytes();
+                }
+                bytes
+            }
         }
     }
 }
 
 impl Plan {
+    /// Fused addition is confined to final expressions evaluated by paired row owners.
+    pub(crate) fn can_fuse_log_add(&self) -> bool {
+        self.entry.pipeline().is_some_and(|pipeline| {
+            pipeline.loops.iter().any(|step| step.paired.is_some()) && pipeline.epilogue.can_fuse_log_add()
+        })
+    }
+
+    /// Only prefix publication retains the absolute column of every pair in a split row.
+    pub(crate) fn can_mix_exp2(&self) -> bool {
+        self.entry
+            .pipeline()
+            .is_some_and(|pipeline| pipeline.loops.iter().any(|step| step.paired.is_some() && step.rows.can_mix_exp2()))
+    }
+
+    /// Whether the selected dual pipeline can use a shift already expressed in base two.
+    pub(crate) fn has_base_two_shift(&self) -> bool {
+        self.entry.dual().is_some_and(|products| products.has_base_two_shift())
+    }
+
+    /// Reports only row computations selected by the verified pipeline.
+    pub(crate) fn can_fuse_differences(&self) -> bool {
+        self.entry.dual().is_some_and(|products| products.can_fuse_differences())
+            || self
+                .entry
+                .pipeline()
+                .is_some_and(|pipeline| pipeline.loops.iter().any(|step| step.rows.can_fuse_differences()))
+    }
+
+    /// Returns whether the selected pipeline computes a row reduction that can use independent accumulators.
+    pub(crate) fn can_reassociate_rows(&self, order: RowReduction) -> bool {
+        self.entry.pipeline().is_some_and(|pipeline| {
+            pipeline.loops.iter().any(|step| {
+                step.rows.can_reassociate()
+                    && match order {
+                        RowReduction::Ordered => false,
+                        RowReduction::Four => step.paired.is_none(),
+                        RowReduction::Eight => true,
+                    }
+            })
+        })
+    }
+
+    /// Whether the selected product pipeline explicitly normalizes by a reciprocal.
+    pub(crate) fn has_row_reciprocal(&self) -> bool {
+        self.entry.pipeline().is_some_and(|pipeline| pipeline.epilogue.has_row_reciprocal())
+    }
+
     /// Replaces the ordinary schedule with a product pipeline if the kernel qualifies. [`ProductPipeline::new`] lists
     /// the requirements, and [`Plan::pairs_products`] tells whether the replacement took place.
     ///
     /// The first attempt keeps the complete sum in one block, unless the sum is too wide for tensor memory. If the
     /// layout does not fit in shared memory, each further attempt doubles the number of blocks that own disjoint output
-    /// columns of the sum, as long as that can shrink a transfer or the suffix of the first invariant input. All blocks
-    /// repeat the projections. Two groups of 128 rows cannot partition their sum. They can instead free
-    /// shared memory by keeping the invariant input in tensor memory and using one projection per group.
+    /// columns of the sum, as long as that can shrink a transfer or the suffix of the first invariant input. Each block
+    /// repeats both projections unless two 64-row blocks can divide the rows instead. Two groups of 128 rows cannot
+    /// partition their sum. They can instead free shared memory by keeping the invariant input in tensor memory and
+    /// using one projection per group.
     ///
     /// On success, this function replaces the storage, the shared memory layout, the instruction scratch and the copy
     /// pipelines of the ordinary plan. It also records how each tile load runs ahead and multiplies the number of
@@ -969,8 +1324,8 @@ impl Plan {
                 }
             }
 
-            // A second projection per row group displaces the invariant input. If its shared copy
-            // does not fit beside the ring, keep the original tensor memory placement.
+            // A second projection per row group displaces the invariant input. If its shared copy does not fit beside
+            // the ring, keep the original tensor memory placement.
             if let Some(buffered) = pair.with_double_buffered_rows() {
                 let captures = storage.len();
                 products.loops[0].pair = buffered;
@@ -984,7 +1339,22 @@ impl Plan {
                 }
             }
 
-            match products.shared_memory(&mut storage, maximum, offset) {
+            let captures = storage.len();
+            let mut placement = products.shared_memory(&mut storage, maximum, offset);
+            if matches!(placement, Err(Error::SharedMemory { .. }))
+                && matches!(options.loop_schedule(), crate::kernels::gpu::scheduling::LoopSchedule::Auto)
+                && options.warp_layout().is_none()
+                && products.can_partition_rows()
+                && let Some(range) = products.loops[0].reclaim_projection()
+            {
+                // A smaller channel partition would repeat both projections in even more blocks. First try splitting
+                // their invariant rows with the same number of blocks.
+                storage.truncate(captures);
+                products.loops[0].reclaimed = Some(range);
+                placement = products.shared_memory(&mut storage, maximum, offset);
+            }
+
+            match placement {
                 Ok(layout) => break (products, layout),
                 Err(Error::SharedMemory { .. })
                     if !fixed
@@ -993,7 +1363,10 @@ impl Plan {
                 {
                     // Only a dedicated transfer or the shared suffix can shrink with the next partition.
                 }
-                Err(error) if offset.is_some() => {
+                Err(error)
+                    if offset.is_some()
+                        || products.loops[0].paired.as_ref().is_some_and(|plan| plan.pins().is_some()) =>
+                {
                     return Err(error.at_instruction(id, entry.instructions()[id.index()].provenance()));
                 }
                 Err(Error::SharedMemory { .. }) => {
@@ -1009,9 +1382,13 @@ impl Plan {
         };
 
         let layout = products.loops[0].pair.layout();
-        if layout.rows() == 256 {
+        if let Some(paired) = &products.loops[0].paired {
+            paired.validate()?;
+            self.apply_warp_layout(paired.layout());
+        } else if layout.rows() == 256 {
             self.launch.threads_per_block = PAIRED_ROW_THREADS;
         }
+
         if layout.groups() > 1 {
             self.parallel_count *= layout.groups();
             self.channel_groups = Some((layout.groups(), layout.channels()));
@@ -1351,21 +1728,19 @@ impl ProductRing {
                             KernelOperation::Portable(ArrayIrOperation::Array(inner)),
                             KernelOperation::Portable(ArrayIrOperation::Array(outer)),
                         ) => inner == outer,
-
-                        // A conversion traps outside its range, so the body must admit all values that can reach it.
                         (
                             KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(first)),
                             KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(second)),
                         ) => {
+                            // A conversion traps outside its range, so the body must admit all values that can reach it.
                             let data_type = array_type(body, inner.inputs()[0]).data_type();
                             let admitted = first.input_extent_range(data_type)?;
                             let possible = second.input_extent_range(data_type)?;
                             admitted.contains(possible.start()) && admitted.contains(possible.end())
                         }
-
-                        // Operations on dimensions with equal names differ only in the bounds and the identity of their
-                        // results. A constant is the only one without inputs.
                         (first, second) => {
+                            // Operations on dimensions with equal names differ only in the bounds and the identity of
+                            // their results. A constant is the only one without inputs.
                             is_dimension_arithmetic(first)
                                 && first.name() == second.name()
                                 && !inner.inputs().is_empty()
@@ -1569,6 +1944,53 @@ struct ProductRun<'o, 'c, 't> {
 }
 
 impl<'c, 't> Lowering<'c, 't> {
+    /// Returns a pinned product buffer as a native shared address.
+    fn pinned_product_address(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        index: usize,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let buffer = self.storage[&slot(index)].memref();
+        let address = append(block, memref::extract_aligned_pointer_as_index(buffer, self.location)?)?;
+        append(block, arith::index_castui(address, self.mlir_context.signless_integer_type(32), self.location)?)
+    }
+
+    /// Retains the allocation and every generation of the paired barriers through the final grid claim. The caller
+    /// joins all roles after initialization and before retiring the barriers.
+    pub(super) fn persistent_products(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        pipeline: &ProductPipeline,
+        release: Option<KernelValue<'c, 't>>,
+        drain: Option<KernelValue<'c, 't>>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let step = &pipeline.loops[0];
+        let columns = step.pair.layout().columns();
+        let origin = if step.paired.as_ref().unwrap().pins().is_some() {
+            self.pinned_product_address(block, 4)?
+        } else {
+            let ring = self.pipeline_barriers.unwrap();
+            let address = self.shared_address(block, ring)?;
+            append(block, arith::trunci(address, self.mlir_context.signless_integer_type(32), self.location)?)?
+        };
+        let barriers = self.add_offset(block, origin, step.barriers().start)?;
+        let tensor = if let Some(tensor) = release {
+            if let Some(visits) = drain {
+                self.with_participants(block, Participants::CopyIssuer, |this, body| {
+                    this.drain_paired_inputs(body, barriers, step.copies.stages(), visits)
+                })?;
+            }
+            self.tmem_release_columns(block, tensor, columns)?;
+            tensor
+        } else {
+            self.tmem_allocate_columns(block, self.storage[&slot(0)].memref(), columns)?
+        };
+        self.with_participants(block, Participants::CopyIssuer, |this, body| {
+            this.set_product_barriers(body, barriers, step.arrivals().enumerate(), release.is_none())
+        })?;
+        Ok(tensor)
+    }
+
     /// Emits all loops of `pipeline` and the final stores. Every thread of the block runs the emitted code, which then
     /// branches by role.
     ///
@@ -1608,25 +2030,46 @@ impl<'c, 't> Lowering<'c, 't> {
         let address = self.storage[&slot(0)].memref();
         let layout = pipeline.loops[0].pair.layout();
         let columns = layout.columns();
-        let tensor = self.tmem_allocate_columns(block, address, columns)?;
+        let tensor = match self.progress {
+            Some(progress) => progress.tensor(),
+            None => self.tmem_allocate_columns(block, address, columns)?,
+        };
         let ring = self.pipeline_barriers.unwrap();
         let shared = append(block, memref::extract_aligned_pointer_as_index(ring, location)?)?;
         let word = self.mlir_context.signless_integer_type(32);
         let shared = append(block, arith::index_castui(shared, word, location)?)?;
         let row_base = self.tmem_lane(block, tensor)?;
-        let suffix = if layout.shared_suffix() > 0 {
+        let staged = pipeline.loops[0].paired.as_ref().is_some_and(|plan| plan.stages_invariant());
+        let interleaved = pipeline.loops[0].reclaimed.is_some();
+        let suffix = if interleaved {
             let input = pipeline.input.as_ref().unwrap().parameter().unwrap();
             let source = values[input.index()].as_ref().unwrap().reference();
-            let starts = [self.index(block, 0)?, self.index(block, 2 * layout.invariant_columns())?];
-            let window = self.window(block, source, &starts, &[layout.rows(), layout.shared_suffix()])?;
-            Some(self.tmem_product_input(block, &window, self.storage[&slot(2)].memref())?)
+            Some(self.pack_invariant_rows(block, source, 2, layout.invariant_columns())?)
+        } else if !staged && layout.shared_suffix() > 0 {
+            let input = pipeline.input.as_ref().unwrap().projection().unwrap();
+            let source = values[input.index()].as_ref().unwrap().reference();
+            let suffix;
+            let window = if layout.invariant_columns() == 0 {
+                // A complete input can have several logical rows per physical row. Keep the original window and its
+                // strides intact until the shared copy maps each vector to a source row.
+                source
+            } else {
+                let starts = [self.index(block, 0)?, self.index(block, 2 * layout.invariant_columns())?];
+                suffix = self.window(block, source, &starts, &[layout.rows(), layout.shared_suffix()])?;
+                &suffix
+            };
+            Some(self.tmem_product_input(block, window, self.storage[&slot(2)].memref(), layout.shared_suffix())?)
         } else {
             None
         };
 
         let additional = if let Some(input) = pipeline.additional {
             let window = values[input.index()].as_ref().unwrap().reference();
-            Some(self.tmem_product_input(block, window, self.storage[&slot(1)].memref())?)
+            if interleaved {
+                Some(self.pack_invariant_rows(block, window, 1, 0)?)
+            } else {
+                Some(self.tmem_product_input(block, window, self.storage[&slot(1)].memref(), window.shape[1])?)
+            }
         } else {
             None
         };
@@ -1658,24 +2101,34 @@ impl<'c, 't> Lowering<'c, 't> {
                 let value = append(block, arith::maxsi(value, lower, location)?)?;
                 end = append(block, arith::minsi(value, end, location)?)?;
             }
+
             let upper = append(block, arith::index_castui(end, self.mlir_context.index_type(), location)?)?;
             let count = append(block, arith::subi(upper, start, location)?)?;
             let count = append(block, arith::index_castui(count, word, location)?)?;
-            let barriers = self.add_offset(block, shared, step.barriers().start)?;
+            let origin = if step.paired.as_ref().is_some_and(|plan| plan.pins().is_some()) {
+                self.pinned_product_address(block, 4)?
+            } else {
+                shared
+            };
+
+            let barriers = self.add_offset(block, origin, step.barriers().start)?;
             let synchronization = ProductSynchronization::new(step.id, copies.stages());
 
             // Check the issued projections and packed rows independently of the stride reserved by placement.
             let projections = pair.first().into_iter().chain(pair.additional()).count();
             let required = (projections * pair.width()).max(pair.width() / 2);
             let required = if pair.double_buffers_rows() { 2 * required } else { required };
+            let slots = (0..layout.slots())
+                .map(|slot| layout.intermediate(slot)..layout.intermediate(slot) + layout.stride())
+                .collect::<Vec<_>>();
             synchronization.validate_columns(
                 columns,
                 pair.first().filter(|_| layout.invariant_columns() > 0).map(|_| {
                     let width = layout.invariant_columns();
                     layout.invariant()..layout.invariant() + width
                 }),
-                [0, 1].map(|slot| layout.intermediate(slot)..layout.intermediate(slot) + layout.stride()),
-                pair.update().map(|_| 0..layout.sum_columns()),
+                slots,
+                pair.update().map(|_| layout.sum_start()..layout.sum_start() + layout.sum_columns()),
                 required,
             )?;
 
@@ -1692,12 +2145,26 @@ impl<'c, 't> Lowering<'c, 't> {
                 barriers,
                 synchronization,
             };
+
             if let Some(scaled) = &step.scaled {
                 self.with_participants(block, Participants::Compute, |this, body| {
                     this.pack_scaled_inputs(body, scaled, shared, values)
                 })?;
             }
-            self.product_barriers(block, &run, true)?;
+
+            if let Some(progress) = &mut self.progress {
+                progress.record_count(count)?;
+            } else {
+                self.product_barriers(block, &run, true)?;
+            }
+
+            if let Some(paired) = &step.paired {
+                self.paired_products(block, paired, &run, pipeline, body, values, upper)?;
+                if self.progress.is_none() {
+                    self.product_barriers(block, &run, false)?;
+                }
+                continue;
+            }
 
             self.issue_products(block, &mut run)?;
             state = self.compute_product_rows(block, layout.rows(), |this, block| {
@@ -1712,10 +2179,23 @@ impl<'c, 't> Lowering<'c, 't> {
                 } else {
                     (row_base, row_base)
                 };
-                if index == 0 {
-                    this.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
 
-                    if let Some(input) = &pipeline.input
+                if index == 0 {
+                    this.tmem_fence(block, Tcgen05FenceKind::After)?;
+
+                    if interleaved {
+                        // The upper lanes mirror the lower ones and never publish an update.
+                        let row = this.interleaved_row(block, layout.channels())?;
+                        let input = pipeline.input.as_ref().unwrap();
+                        this.initialize_matrix_row(block, input_base, layout.invariant(), input, row, values)?;
+
+                        // M64 writes only the first half of the lanes. Define the other half for warp-wide reads.
+                        let zero = this.integer(block, 32, 0)?;
+                        let zeros = this.broadcast_vector(block, zero, layout.stride())?;
+                        for slot in 0..2 {
+                            this.tmem_store_vector(block, input_base, layout.intermediate(slot), zeros)?;
+                        }
+                    } else if let Some(input) = &pipeline.input
                         && layout.invariant_columns() > 0
                     {
                         this.initialize_matrix(block, input_base, layout.invariant(), input, values)?;
@@ -1731,8 +2211,9 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
 
                 let mut inputs = Vec::new();
+                let row = if interleaved { this.interleaved_row(block, layout.channels())? } else { this.thread };
                 for (position, input) in &step.row_inputs {
-                    let scalar = this.initialize_row(block, input, values)?;
+                    let scalar = this.row_value(block, input, row, None, values)?;
                     inputs.push((body.input_ids()[*position], scalar));
                 }
 
@@ -1751,19 +2232,38 @@ impl<'c, 't> Lowering<'c, 't> {
                     let counter_type = body.atoms()[counter.index()].r#type().as_array_type().unwrap().data_type();
                     let counter_type = element_type(this.mlir_context, counter_type)?;
                     updated.push(append(block, arith::index_castui(upper, counter_type, location)?)?);
-                    this.store_outputs(block, sum_base, Some(layout.channels()), &pipeline.epilogue, &updated, values)?;
+                    if interleaved {
+                        this.store_interleaved_sum(block, sum_base, row, &pipeline.epilogue, values)?;
+                    } else {
+                        this.store_outputs(
+                            block,
+                            sum_base,
+                            Some(layout.channels()),
+                            &pipeline.epilogue,
+                            &updated,
+                            values,
+                        )?;
+                    }
                     updated.clear();
                 }
 
                 Ok(updated)
             })?;
 
-            run.synchronization.simulate()?;
+            if interleaved {
+                run.synchronization.validate_reclaimed_input(step.reclaim_projection())?;
+            } else {
+                run.synchronization.simulate()?;
+            }
 
             self.product_barriers(block, &run, false)?;
         }
 
-        self.tmem_release_columns(block, tensor, columns)
+        if self.progress.is_none() {
+            self.tmem_release_columns(block, tensor, columns)?;
+        }
+
+        Ok(())
     }
 
     /// Runs the operations built by `emit` on the computation threads and returns the values from `emit`. Each
@@ -1794,6 +2294,7 @@ impl<'c, 't> Lowering<'c, 't> {
             other.append_operation(scf::r#yield(&unused, location)?)?;
             Some(other.try_into()?)
         };
+
         let branch = block.append_operation(scf::r#if(predicate, &types, active.try_into()?, inactive, location)?)?;
         (0..types.len()).map(|index| Ok(branch.result(index)?.as_ref())).collect()
     }
@@ -1814,17 +2315,30 @@ impl<'c, 't> Lowering<'c, 't> {
         if !initialize {
             self.barrier(block)?;
         }
-        let stages = run.step.copies.stages();
+
+        let step = run.step;
+        if initialize && step.paired.is_none() {
+            let threads = self.synchronization[0].participants().get();
+            let start = tensor_issuer(threads);
+            let width = if step.matrix_participants() == Participants::ProductWarp { 32 } else { 1 };
+            run.synchronization.validate_participants(
+                threads,
+                start..start + width,
+                self.copy_issuer(),
+                step.pair.layout().rows(),
+                step.scaled.as_ref().map(|scaled| (scaled.barriers(), scaled.has_update())),
+                step.arrivals(),
+            )?;
+        }
         self.with_participants(block, Participants::CopyIssuer, |this, body| {
-            let scales = run.step.scaled.as_ref().map_or(0, |scaled| scaled.barriers().len());
-            let rows = run.step.pair.layout().rows();
-            let arrivals = single_block::arrivals(stages, scales, rows).enumerate();
-            this.set_product_barriers(body, run.barriers, arrivals, initialize)
+            this.set_product_barriers(body, run.barriers, step.arrivals().enumerate(), initialize)
         })?;
+
         if initialize {
             self.fence_async_shared(block)?;
             self.barrier(block)?;
         }
+
         Ok(())
     }
 
@@ -1928,7 +2442,7 @@ impl<'c, 't> Lowering<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         barrier: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
-        let group = self.mlir_context.nvvm_cta_group_kind_attribute(nvvm::CtaGroupKind::Cta1)?;
+        let group = self.mlir_context.nvvm_cta_group_kind_attribute(CtaGroupKind::Cta1)?;
         block.append_operation(nvvm::tcgen05_commit(
             &[barrier],
             &[],
@@ -2033,6 +2547,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let project = action == ProductAction::Project;
                 let base = self.add_offset(block, run.tensor, layout.intermediate(0))?;
                 let invariant = self.add_offset(block, run.tensor, layout.invariant())?;
+
                 let (iteration, tile, resident) = if layout.rows() == 128 {
                     let tile = self.product_slot(block, base, iteration, 2, layout.stride())?;
                     (iteration, tile, if project { invariant } else { run.tensor })
@@ -2056,10 +2571,13 @@ impl<'c, 't> Lowering<'c, 't> {
                     let sum = self.add_offset(block, run.tensor, group * layout.channels())?;
                     (iteration, tile, sum)
                 };
+
                 let slot = self.product_slot(block, run.shared, iteration, stages, copies.slot_bytes())?;
                 let (left, output, width) =
                     if project { (resident, tile, pair.width()) } else { (tile, resident, layout.channels()) };
-                self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
+
+                self.tmem_fence(block, Tcgen05FenceKind::After)?;
+
                 if let Some(scaled) = &run.step.scaled
                     && (project || scaled.has_update())
                 {
@@ -2077,14 +2595,51 @@ impl<'c, 't> Lowering<'c, 't> {
                         project,
                     );
                 }
+
                 let inputs = &run.step.native;
+                if let Some(range) = &run.step.reclaimed {
+                    if project {
+                        for index in run.step.schedule.projections() {
+                            let descriptor = [run.suffix.unwrap(), run.additional.unwrap()][index];
+                            let columns = layout.invariant_columns();
+                            let left = if index == 0 {
+                                let tensor = self.tmem_address(block, invariant, 0)?;
+                                ProductInput::Split { tensor, shared: descriptor, columns, rows: 64 }
+                            } else {
+                                ProductInput::Shared { descriptor, rows: 64 }
+                            };
+                            let (matrix, data_type) = inputs[index];
+                            let right = self.add_offset(block, slot, matrix.data())?;
+                            let dest = self.add_offset(block, tile, index * width)?;
+                            self.tmem_product(block, left, right, dest, matrix.layout(), width, [data_type; 2], false)?;
+                        }
+                    } else {
+                        let address = self.packed_update_slot(block, run, iteration)?;
+                        run.synchronization.packed_load(range.clone())?;
+                        let descriptor =
+                            self.tmem_descriptor_at(block, address, matrix_descriptor(pair.width() * 2, 32))?;
+                        let left = ProductInput::Shared { descriptor, rows: 64 };
+                        let (matrix, data_type) = inputs[2];
+                        let right = self.add_offset(block, slot, matrix.data())?;
+
+                        // The second product fills the other half of each warp's accumulator lanes.
+                        for half in 0..2 {
+                            let layout = matrix.layout().with_column_offset(half * width);
+                            let dest = self.add_offset(block, output, half * (16 << 16))?;
+                            self.tmem_product(block, left, right, dest, layout, width, [data_type; 2], true)?;
+                        }
+                    }
+
+                    return self.commit_product(block, pointer);
+                }
+
                 let issue = |block: &mut DetachedBlock<'c, 't>, index: usize, left, output| {
                     let (matrix, data_type) = inputs[index];
                     let layout = matrix.layout();
                     let mut right = self.add_offset(block, slot, matrix.data())?;
 
-                    // The update reads this block's output columns from a tile that the projections read in full. Each
-                    // complete swizzle group stores all rows consecutively, so these columns form one contiguous
+                    // The update reads this block's output columns from a tile that the projections read in full.
+                    // Each complete swizzle group stores all rows consecutively, so these columns form one contiguous
                     // interval. Shift only the update descriptor.
                     if !project && run.step.shared_update {
                         let bytes = self.index(block, layout.contraction() * data_type.bit_width() / 8)?;
@@ -2119,10 +2674,11 @@ impl<'c, 't> Lowering<'c, 't> {
                         ProductInput::Shared { descriptor, rows: 128 }
                     }
                     Some(shared) if project => {
-                        ProductInput::Split { tensor, shared, columns: layout.invariant_columns() }
+                        ProductInput::Split { tensor, shared, columns: layout.invariant_columns(), rows: 128 }
                     }
                     _ => ProductInput::Tensor(tensor),
                 };
+
                 let submit = |block: &mut DetachedBlock<'c, 't>| {
                     if project && pair.additional().is_some() {
                         for projection in run.step.schedule.projections() {
@@ -2142,6 +2698,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     // can complete its own slot earlier, but cannot release the input of the pending update.
                     if action == ProductAction::Multiply { Ok(()) } else { self.commit_product(block, pointer) }
                 };
+
                 if run.step.scaled.is_some() { self.when_product_issuer(block, submit) } else { submit(block) }
             }
             ProductAction::Release => {
@@ -2154,8 +2711,8 @@ impl<'c, 't> Lowering<'c, 't> {
             ProductAction::Initialize { .. } | ProductAction::Publish { .. } => {
                 // Every thread first completes its own tensor memory stores. The first thread of each warp then signals
                 // for the whole warp.
-                self.tmem_complete(block, nvvm::Tcgen05WaitKind::Store)?;
-                self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
+                self.tmem_complete(block, Tcgen05WaitKind::Store)?;
+                self.tmem_fence(block, Tcgen05FenceKind::Before)?;
                 let lanes = self.integer(block, 32, u64::from(u32::MAX))?;
                 block.append_operation(nvvm::bar_warp_sync(&[lanes], &[], &[], false, location)?)?;
                 let warp = self.index(block, 32)?;
@@ -2175,6 +2732,86 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.await_transfer(block, pointer, phase)
             }
         }
+    }
+
+    /// Convert the block's first channel to the first of its 64 rows.
+    fn first_interleaved_row(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        channels: usize,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let ratio = self.index(block, channels / 64)?;
+        append(block, arith::divui(self.first_channel.unwrap(), ratio, self.location)?)
+    }
+
+    fn pack_invariant_rows(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        source: &Reference<'c, 't>,
+        index: usize,
+        columns: usize,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let width = source.shape[1] - 2 * columns;
+        let starts = [self.first_interleaved_row(block, source.shape[1] / 2)?, self.index(block, 2 * columns)?];
+        let window = self.window(block, source, &starts, &[64, width])?;
+        self.tmem_product_input(block, &window, self.storage[&slot(index)].memref(), width)
+    }
+
+    /// A single-block 64-row multiply assigns warp w rows 16w through 16w+15.
+    fn interleaved_row(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        channels: usize,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let warp_size = self.index(block, 32)?;
+        let half = self.index(block, 16)?;
+        let warp = append(block, arith::divui(self.thread, warp_size, self.location)?)?;
+        let lane = append(block, arith::remui(self.thread, half, self.location)?)?;
+        let local = self.row_major_index(block, warp, half, lane)?;
+        let first = self.first_interleaved_row(block, channels)?;
+        append(block, arith::addi(first, local, self.location)?)
+    }
+
+    fn packed_update_slot(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        run: &ProductRun<'_, 'c, 't>,
+        iteration: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let base = self.add_offset(block, run.shared, run.step.reclaimed.as_ref().unwrap().start)?;
+        self.product_slot(block, base, iteration, run.step.copies.stages(), run.step.copies.slot_bytes())
+    }
+
+    /// Only lanes containing a projection write the corresponding row. Each writer orders all sectors before its warp
+    /// signals the ordinary row publication barrier.
+    fn stage_interleaved_rows(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        slot: KernelValue<'c, 't>,
+        row: KernelValue<'c, 't>,
+        left: KernelValue<'c, 't>,
+        width: usize,
+    ) -> Result<(), Error> {
+        let bit = self.index(block, 16)?;
+        let high = append(block, arith::andi(self.thread, bit, self.location)?)?;
+        let zero = self.index(block, 0)?;
+        let writes = append(block, arith::cmpi(high, zero, IntegerComparisonPredicate::Equal, self.location)?)?;
+        self.when(block, writes, |block| {
+            let rows = self.index(block, 64)?;
+            let local = append(block, arith::remui(row, rows, self.location)?)?;
+            let result_type = self.tmem_words(width / 2)?;
+            let args = vector::BitCastArguments { source: left, result_type };
+            let words = append(block, vector::bit_cast(args, self.location)?)?;
+            for first in (0..width).step_by(16) {
+                let column = self.index(block, first)?;
+                let offset = self.swizzled_index(block, local, column, width, 2, 32)?;
+                let offset = append(block, arith::addi(offset, offset, self.location)?)?;
+                let offset = append(block, arith::index_castui(offset, slot.r#type()?, self.location)?)?;
+                self.stage_slab(block, slot, offset, words, first / 2..first / 2 + 8)?;
+            }
+            Ok(())
+        })?;
+        self.fence_async_shared(block)
     }
 
     /// Converts a zero-based iteration to the value of the source loop's induction variable, as an MLIR index.
@@ -2232,7 +2869,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let copies = &run.step.copies;
         let transferred = copies.loads().iter().map(|load| load.bytes()).sum();
-        let [wait, copy] = single_block::copies(copies.total_bytes(), transferred);
+        let [wait, copy] = copy_actions(copies.total_bytes(), transferred);
         let stages = self.integer(block, 32, wait.distance(copies.stages()) as u64)?;
         let reuse = append(
             block,
@@ -2306,7 +2943,7 @@ impl<'c, 't> Lowering<'c, 't> {
             if pair.double_buffers_rows() { self.product_slot(block, tile, iteration, 2, pair.width())? } else { tile };
         let width = if run.row_group.is_some() { pair.width() } else { layout.stride() };
         let project = |block: &mut DetachedBlock<'c, 't>| {
-            self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
+            self.tmem_fence(block, Tcgen05FenceKind::After)?;
             self.tmem_load_vector(block, tile, 0, width)
         };
         if rows == RowInputs::Projected {
@@ -2350,7 +2987,8 @@ impl<'c, 't> Lowering<'c, 't> {
             offset += load.bytes();
         }
 
-        let values = self.compute_rows(block, body, &step.rows, inputs, |block| {
+        let row = if step.reclaimed.is_some() { self.interleaved_row(block, layout.channels())? } else { self.thread };
+        let values = self.compute_rows(block, body, &step.rows, row, inputs, |block| {
             if rows != RowInputs::Deferred {
                 return Ok(None);
             }
@@ -2367,14 +3005,14 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         let Some(left) = values.left() else {
-            self.product_event(block, run, single_block::PUBLISH, ordinal)?;
+            self.product_event(block, run, PUBLISH, ordinal)?;
             return Ok(values.into_updates());
         };
 
         // Only groups with a single projection per slot know that their projection completed the
         // previous update. Otherwise, acquire the release before reusing the packed input or sum.
         if run.row_group.is_none() || pair.double_buffers_rows() {
-            let wait = step.schedule.previous(values.factor().is_some());
+            let wait = step.schedule.previous(step.rows.rescales());
             let first = self.integer(block, 32, wait.distance(copies.stages()) as u64)?;
             let initialized = append(
                 block,
@@ -2382,7 +3020,7 @@ impl<'c, 't> Lowering<'c, 't> {
             )?;
             self.when(block, initialized, |body| {
                 self.product_event(body, run, wait, iteration)?;
-                self.tmem_fence(body, nvvm::Tcgen05FenceKind::After)
+                self.tmem_fence(body, Tcgen05FenceKind::After)
             })?;
         }
 
@@ -2415,20 +3053,22 @@ impl<'c, 't> Lowering<'c, 't> {
             })?;
         }
 
-        if let Some(scaled) = &step.scaled
+        if let Some(range) = &step.reclaimed {
+            let slot = self.packed_update_slot(block, run, iteration)?;
+            self.stage_interleaved_rows(block, slot, row, left, pair.width())?;
+            run.synchronization.packed_store(range.clone())?;
+        } else if let Some(scaled) = &step.scaled
             && scaled.has_update()
         {
             self.encode_product_row(block, scaled, run.shared, iteration, left)?;
         } else {
             let (_, data_type) = *step.native.last().unwrap();
             let words = self.tmem_words(pair.width() * data_type.bit_width() / 32)?;
-            let packed = append(
-                block,
-                vector::bit_cast(vector::BitCastArguments { source: left, result_type: words }, location)?,
-            )?;
+            let packed =
+                append(block, vector::bit_cast(BitCastArguments { source: left, result_type: words }, location)?)?;
             self.tmem_store_vector(block, tile, 0, packed)?;
         }
-        self.product_event(block, run, single_block::PUBLISH, ordinal)?;
+        self.product_event(block, run, PUBLISH, ordinal)?;
 
         Ok(values.into_updates())
     }
@@ -2450,20 +3090,38 @@ impl<'c, 't> Lowering<'c, 't> {
             return self.store(block, &window.buffer, index, value);
         }
         let result_type = self.tmem_words(width * data_type.bit_width() / 32)?;
-        let words =
-            append(block, vector::bit_cast(vector::BitCastArguments { source: value, result_type }, self.location)?)?;
+        let words = append(block, vector::bit_cast(BitCastArguments { source: value, result_type }, self.location)?)?;
         self.store_global_vector(block, window, index, words)
     }
 
-    /// Makes the computation threads wait for the update of the last iteration, so that they can read the sum or the
-    /// next loop can reuse its storage. An empty loop or a loop that only projects has no pending update.
+    /// Acquires the outstanding releases before reading the sum and invalidating the barriers. An empty loop or a loop
+    /// that only projects has no pending update.
     fn drain_products(&self, block: &mut DetachedBlock<'c, 't>, run: &mut ProductRun<'_, 'c, 't>) -> Result<(), Error> {
         let Some(drain) = run.step.schedule.drain() else { return Ok(()) };
+        // Separate projections order each group's accesses to the sum. Only the copy issuer acquires releases, one ring
+        // rotation later. Otherwise the row warps acquire releases one or two iterations behind.
+        let stages = run.step.copies.stages();
+        let pending = if run.row_group.is_some() && !run.step.pair.double_buffers_rows() {
+            stages
+        } else {
+            run.step.schedule.previous(run.step.rows.rescales()).distance(stages)
+        };
+
+        for distance in (2..=pending).rev() {
+            let wait = ProductAction::WaitForPrevious { distance };
+            let minimum = self.integer(block, 32, distance as u64)?;
+            let live = append(
+                block,
+                arith::cmpi(run.count, minimum, IntegerComparisonPredicate::UnsignedGreaterThanOrEqual, self.location)?,
+            )?;
+            self.when(block, live, |body| self.product_event(body, run, wait, run.count))?;
+        }
+
         let zero = self.integer(block, 32, 0)?;
         let non_empty =
             append(block, arith::cmpi(run.count, zero, IntegerComparisonPredicate::NotEqual, self.location)?)?;
         self.when(block, non_empty, |body| self.product_event(body, run, drain, run.count))?;
-        self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)
+        self.tmem_fence(block, Tcgen05FenceKind::After)
     }
 
     /// Emits the loops of the copy issuer and the matrix warp. The computation threads skip both loops.
@@ -2487,25 +3145,24 @@ impl<'c, 't> Lowering<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         run: &mut ProductRun<'_, 'c, 't>,
     ) -> Result<(), Error> {
-        self.with_participants(block, Participants::CopyIssuer, |this, block| {
+        self.with_input_issuer(block, |this, block| {
             this.product_iterations(block, run.count, &[], |this, block, iteration, _| {
                 this.copy_product_inputs(block, run, iteration)?;
                 Ok(Vec::new())
             })?;
-            Ok(())
+            this.claim_next_program(block)
         })?;
 
+        let participants = run.step.matrix_participants();
         if run.step.pair.layout().rows() == 256 {
             // Elect once so the assembler can keep matrix descriptors in uniform registers across the loop.
-            return self.with_participants(block, Participants::ProductWarp, |this, block| {
+            return self.with_participants(block, participants, |this, block| {
                 this.elected(block, |this, block| this.issue_paired_rows(block, run))
             });
         }
 
         let schedule = run.step.schedule;
         let count = run.count;
-        let participants =
-            if run.step.scaled.is_some() { Participants::ProductWarp } else { Participants::TensorIssuer };
         self.with_participants(block, participants, |this, block| {
             let zero = this.integer(block, 32, 0)?;
             let issues = schedule.issues();
@@ -2720,7 +3377,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.set_transaction_barriers(block, &[completion])?;
         self.record_pair_event(SynchronizationEvent::InitializeSignals)?;
         self.rendezvous(block)?;
-        self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
+        self.tmem_fence(block, Tcgen05FenceKind::After)?;
         let token = TmemToken::new(owner, completion);
 
         if self.deferred_store.is_some() {
@@ -2728,7 +3385,7 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         let [expected, transferred] = ring_bytes(ring, body, transfers, self.synchronization.len());
-        let [reuse, copy] = single_block::copies(expected, transferred);
+        let [reuse, copy] = copy_actions(expected, transferred);
 
         let mut synchronization = ProductSynchronization::new(product, stages);
         let count = self.integer(block, 32, range.len() as u64)?;
@@ -2816,7 +3473,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.with_participants(block, Participants::ProductWarp, |this, block| {
             this.product_iterations(block, count, &[], |this, block, iteration, _| {
                 this.await_product(block, barriers, &mut synchronization, ProductAction::WaitForInput, iteration)?;
-                this.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
+                this.tmem_fence(block, Tcgen05FenceKind::After)?;
 
                 this.elected(block, |this, block| {
                     synchronization.record_election(ProductRole::Product);
@@ -3115,6 +3772,7 @@ pub(super) fn is_dimension_arithmetic<Extension: KernelExtension>(operation: &Ke
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::iter::successors;
     use std::num::NonZeroUsize;
 
     use pretty_assertions::assert_eq;
@@ -3138,17 +3796,21 @@ pub(super) mod tests {
     use ryft_mlir::{Block, BlockArgumentRef, Context, Module, OperationResultRef, Region, Type};
 
     #[cfg(feature = "xla")]
+    use ryft_core::{f8e4m3fn, f8e8m0fnu};
+    #[cfg(feature = "xla")]
     use ryft_xla::KernelCompilerBinding;
 
     use crate::kernels::gpu::authoring::trace_event;
     use crate::kernels::gpu::lowering::tests::{
-        Site, assert_serializes, constant_offset, double_projection_definition, integer_constant, loop_id, producer,
-        scaled_projection_definition, thread_sites,
+        Site, assert_serializes, constant_offset, double_projection_definition, evaluate, integer_constant, loop_id,
+        producer, scaled_projection_definition, thread_sites,
     };
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
-    use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, ProductSchedule, Schedule, SharedOffset};
-    use crate::kernels::gpu::tests::{named_operations, operations, projection_definition};
-    use crate::kernels::gpu::{Compiler, GpuOperation, Mma, Target};
+    use crate::kernels::gpu::scheduling::{
+        LoopSchedule, LoopWork, ProductSchedule, Schedule, SharedOffset, TensorColumn, WarpLayout, WarpRole,
+    };
+    use crate::kernels::gpu::tests::{is_named, named_operations, operations, projection_definition};
+    use crate::kernels::gpu::{Compiler, Exponential, GpuOperation, Mma, Target};
 
     #[cfg(feature = "xla")]
     use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel};
@@ -4618,6 +5280,383 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn test_lowering_product_pipeline_reassociated_rows() {
+        /// Computes normalized rows for the single-block product pipeline.
+        #[kernel(crate = "ryft_kernels")]
+        fn normalize(
+            #[input(data_type = BF16, rank = 2)] queries: &Array,
+            #[input(data_type = BF16, rank = 2)] keys: &Array,
+            #[input(data_type = BF16, rank = 2)] values: &Array,
+            #[output(data_type = F32, shape = [256, 128])] output: &mut Array,
+        ) {
+            let query = queries.load();
+            let key_tiles = keys.tiles([128, 128]).pad(0.0);
+            let value_tiles = values.tiles([128, 128]).pad(0.0);
+            let mut total = zeros::<f32>([256, 128]);
+            for index in 0..4 {
+                let key = key_tiles.load([index as u32, 0u32]);
+                let value = value_tiles.load([index as u32, 0u32]);
+                let scores = query.dot::<f32>(key.transpose([1, 0]));
+                let scaled = scores * 0.5 + 1.0;
+                let weights = (scaled - scaled.max_keep_dims([1])).exp();
+                let normalized = weights / weights.sum_keep_dims([1]);
+                total += (normalized as bf16).dot::<f32>(value);
+            }
+            output.store(total);
+        }
+
+        let queries = ArrayType::new_static(BF16, [256, 128]);
+        let shared = ArrayType::new_static(BF16, [512, 128]);
+        let definition = normalize::definition(&queries, &shared, &shared).unwrap();
+        let kernel = definition.verify().unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let target = ring_target();
+        let context = Context::new();
+
+        let requested = options.clone().with_reassociated_rows(true);
+        let report = Compiler.report(&kernel, &target, &requested, &schedule);
+        report.require_applied("reassociated_rows").unwrap();
+        let default = Compiler.report(&kernel, &target, &options, &schedule);
+        assert_ne!(
+            Compiler.code_generation_key(&target, &requested, &report).unwrap(),
+            Compiler.code_generation_key(&target, &options, &default).unwrap(),
+        );
+        let module = Compiler.module(&context, &kernel, &target, &requested, &schedule).unwrap();
+        let _ = named_operations::<128>(&module, "math.exp");
+        assert_serializes(&module);
+
+        let fused = options.clone().with_exponential(Exponential::FusedDifferences);
+        assert_eq!(fused.exponential(), Exponential::FusedDifferences);
+        assert!(!fused.reassociated_rows());
+        assert_eq!(fused.clone().with_exponential(Exponential::Default), options);
+        let approx = options.clone().with_exponential(Exponential::Approximate);
+        assert_eq!(fused.clone().with_exponential(Exponential::Approximate), approx);
+        let report = Compiler.report(&kernel, &target, &fused, &schedule);
+        report.require_applied("fused_differences").unwrap();
+        report.require_applied("approximate_exp").unwrap();
+        let plain = Compiler.report(&kernel, &target, &approx, &schedule);
+        assert_ne!(
+            Compiler.code_generation_key(&target, &fused, &report).unwrap(),
+            Compiler.code_generation_key(&target, &approx, &plain).unwrap(),
+        );
+        let fused_module = Compiler.module(&context, &kernel, &target, &fused, &schedule).unwrap();
+        let exps = named_operations::<128>(&fused_module, "llvm.nvvm.ex2.approx.ftz");
+        let fmas = named_operations::<64>(&fused_module, "llvm.inline_asm");
+        for ([first, second], pair) in exps.as_chunks::<2>().0.iter().zip(fmas) {
+            for exp in [first, second] {
+                let extract = producer(exp.operand_value(0).unwrap());
+                let unpack = producer(extract.operand_value(0).unwrap());
+                assert_eq!(unpack.name().as_str(), Ok("llvm.bitcast"));
+                assert_eq!(producer(unpack.operand_value(0).unwrap()), pair);
+            }
+            assert_eq!(
+                pair.string_attribute("asm_string").unwrap().string().to_string(),
+                "fma.rn.f32x2 $0, $1, $2, $3;"
+            );
+            assert_eq!(pair.string_attribute("constraints").unwrap().string().to_string(), "=l,l,l,l");
+            let rhs = producer(pair.operand_value(2).unwrap());
+            assert_eq!(rhs.name().as_str(), Ok("llvm.bitcast"));
+            let neg = producer(rhs.operand_value(0).unwrap());
+            assert_eq!(neg.name().as_str(), Ok("arith.negf"));
+            let mul = producer(neg.operand_value(0).unwrap());
+            assert_eq!(mul.name().as_str(), Ok("arith.mulf"));
+            let factor = producer(pair.operand_value(1).unwrap());
+            assert_eq!(factor.name().as_str(), Ok("llvm.bitcast"));
+            assert_eq!(mul.operand_value(1).unwrap(), factor.operand_value(0).unwrap());
+        }
+        let paired = |name| {
+            operations(&fused_module)
+                .iter()
+                .filter(|op| {
+                    op.name().as_str() == Ok(name)
+                        && op.operand_value(0).unwrap().r#type().unwrap().to_string() == "vector<2xf32>"
+                })
+                .count()
+        };
+        assert_eq!(paired("arith.addf"), 64);
+        assert_eq!(paired("arith.mulf"), 128);
+        assert_serializes(&fused_module);
+
+        // Only the combination of both requests pairs the scaling multiplications. The exponentials stay scalar.
+        for (setting, paired) in [(options, false), (requested, true)] {
+            let setting = setting.with_exponential(Exponential::Approximate);
+            let module = Compiler.module(&context, &kernel, &target, &setting, &schedule).unwrap();
+            let exponents = named_operations::<128>(&module, "llvm.nvvm.ex2.approx.ftz");
+            for [first, second] in exponents.as_chunks::<2>().0 {
+                let left = producer(first.operand_value(0).unwrap());
+                let right = producer(second.operand_value(0).unwrap());
+                if paired {
+                    assert_eq!(left.name().as_str(), Ok("llvm.extractelement"));
+                    assert_eq!(right.name().as_str(), Ok("llvm.extractelement"));
+                    assert_eq!(left.operand_value(0).unwrap(), right.operand_value(0).unwrap());
+                    assert_eq!(producer(left.operand_value(0).unwrap()).name().as_str(), Ok("arith.mulf"));
+                } else {
+                    assert_eq!(left.name().as_str(), Ok("arith.mulf"));
+                    assert_eq!(right.name().as_str(), Ok("arith.mulf"));
+                }
+            }
+            assert_serializes(&module);
+        }
+    }
+
+    /// Normalize by a row sum, rounding either the complete quotient or a shared reciprocal.
+    #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+    fn normalize_by_sum<const MODE: usize>(
+        #[input(data_type = BF16, rank = 2)] left: &Array,
+        #[input(data_type = BF16, rank = 2)] right: &Array,
+        #[input(data_type = BF16, rank = 2)] values: &Array,
+        #[output(data_type = BF16, shape = [128, 128])] output: &mut Array,
+    ) {
+        let matrix = left.load();
+        let right_tiles = right.tiles([64, 64]).pad(0.0);
+        let value_tiles = values.tiles([64, 128]).pad(0.0);
+        let mut total = zeros::<f32>([128, 128]);
+        let mut scale = zeros::<f32>([128, 1]);
+        for index in 0..4 {
+            let tile = right_tiles.load([index as u32, 0u32]);
+            let value = value_tiles.load([index as u32, 0u32]);
+            let projected = matrix.dot::<f32>(tile.transpose([1, 0]));
+            let peak = projected.reduce_max_keep_dims([1]);
+            total = total * peak + (projected as bf16).dot::<f32>(value);
+            scale += projected.sum_keep_dims([1]);
+        }
+        #[specialize]
+        let result = if MODE == 0 { total / scale } else { total * (1.0f32 / scale) };
+        output.store(result as bf16);
+    }
+
+    #[test]
+    fn test_lowering_row_reduction() {
+        let [left, right, values] = types([(BF16, &[128, 64]), (BF16, &[256, 64]), (BF16, &[256, 128])]);
+        let plain = normalize_by_sum::definition::<0>(&left, &right, &values).unwrap();
+        let reciprocal = normalize_by_sum::definition::<1>(&left, &right, &values).unwrap();
+        let target = ring_target();
+        let context = Context::new();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let options = Options::default().with_mma(Mma::Tmem);
+        for (definition, explicit) in [(&plain, false), (&reciprocal, true)] {
+            let kernel = definition.verify().unwrap();
+            let mut keys = Vec::new();
+            for order in [RowReduction::Ordered, RowReduction::Four, RowReduction::Eight] {
+                let request = options.clone().with_row_reduction(order);
+                let report = Compiler.report(&kernel, &target, &request, &schedule);
+                if order != RowReduction::Ordered {
+                    report.require_applied("reassociated_rows").unwrap();
+                }
+                let key = Compiler.code_generation_key(&target, &request, &report).unwrap();
+                assert!(!keys.contains(&key));
+                keys.push(key.clone());
+
+                let rounded = request.clone().with_precise_reciprocal(true);
+                let report = Compiler.report(&kernel, &target, &rounded, &schedule);
+                assert_ne!(
+                    Compiler.configuration_key(&target, &request, &schedule).unwrap(),
+                    Compiler.configuration_key(&target, &rounded, &schedule).unwrap()
+                );
+                let rounded_key = Compiler.code_generation_key(&target, &rounded, &report).unwrap();
+                if explicit {
+                    report.require_applied("precise_reciprocal").unwrap();
+                    assert_ne!(rounded_key, key);
+                } else {
+                    assert!(matches!(report.settings()["precise_reciprocal"], KernelSetting::Ignored(_)));
+                    assert_eq!(rounded_key, key);
+                }
+                let original = Compiler.module(&context, &kernel, &target, &request, &schedule).unwrap();
+                let module = Compiler.module(&context, &kernel, &target, &rounded, &schedule).unwrap();
+                let intrinsic = "llvm.nvvm.div.rn.f";
+                assert!(!original.to_string().contains(intrinsic));
+                assert_eq!(module.to_string().matches(intrinsic).count(), usize::from(explicit));
+                if !explicit {
+                    assert_eq!(module.to_string(), original.to_string());
+                }
+                assert_serializes(&module);
+            }
+        }
+    }
+
+    #[test]
+    fn test_lowering_product_pipeline_published_rows() {
+        // A single group projects 64 columns. The update reads twice as many bytes from its staged tile, and its
+        // 128-column sum starts after the projection instead of before it.
+        /// Exercises the row schedule with the specified number of projection rows.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn normalized<const ROWS: usize>(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = BF16, rank = 2)] values: &Array,
+            #[output(data_type = BF16, shape = [ROWS, 128])] output: &mut Array,
+        ) {
+            let matrix = left.load();
+            let right_tiles = right.tiles([64, 64]).pad(0.0);
+            let value_tiles = values.tiles([64, 128]).pad(0.0);
+            let mut total = zeros::<f32>([ROWS, 128]);
+            let mut scale = zeros::<f32>([ROWS, 1]);
+            for index in 0..4 {
+                let tile = right_tiles.load([index as u32, 0u32]);
+                let value = value_tiles.load([index as u32, 0u32]);
+                let projected = matrix.dot::<f32>(tile.transpose([1, 0]));
+                let peak = projected.reduce_max_keep_dims([1]);
+                total = total * peak + (projected as bf16).dot::<f32>(value);
+                scale += peak;
+            }
+            output.store((total / scale) as bf16);
+        }
+        let [left, right, values] = types([(BF16, &[128, 64]), (BF16, &[256, 64]), (BF16, &[256, 128])]);
+        let definition = normalized::definition::<128>(&left, &right, &values).unwrap();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let body = work.entry().only_loop().unwrap().body();
+        let layout = WarpLayout::new(|roles| {
+            roles.assign(WarpRole::Correction, 0..4)?;
+            roles.assign(WarpRole::Rows, 4..8)?;
+            roles.assign(WarpRole::Store, 8..9)?;
+            roles.assign(WarpRole::Copy, 9..10)?;
+            roles.assign(WarpRole::Matrix, 10..11)
+        })
+        .unwrap();
+        let options = |output| {
+            let schedule = Schedule::single_block(&work, |pipeline| {
+                pipeline.update_at(&body.product(1)?, TensorColumn::new(64)?)?;
+                pipeline.project_at(&body.product(0)?, TensorColumn::new(0)?)?;
+                pipeline.publish_prefix(NonZeroUsize::new(32).unwrap())?;
+                pipeline.copy_ring_at(SharedOffset::new(0))?;
+                pipeline.shared_at(SharedOffset::new(65536), SharedOffset::new(output), SharedOffset::new(114688))
+            })
+            .unwrap();
+            Options::default().with_mma(Mma::Tmem).with_loop_schedule(schedule).with_warp_layout(layout.clone())
+        };
+        let target = ring_target();
+        let context = Context::new();
+        let settings = options(81920);
+        let schedule = |slots| KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(slots).unwrap());
+        let four = settings.clone().with_row_reduction(RowReduction::Four);
+        let report = Compiler.report(&kernel, &target, &four, &schedule(2));
+        assert!(matches!(report.settings()["reassociated_rows"], KernelSetting::Ignored(_)));
+        let ordinary = Compiler.module(&context, &kernel, &target, &settings, &schedule(2)).unwrap();
+        let ignored = Compiler.module(&context, &kernel, &target, &four, &schedule(2)).unwrap();
+        assert_eq!(ordinary.to_string(), ignored.to_string());
+
+        // Use a sum that supports seeding to isolate the incompatible accumulator count.
+        let fixture = normalize_by_sum::definition::<1>(&left, &right, &values).unwrap();
+        let explicit = fixture.verify().unwrap();
+        let sums = LoopWork::new(&explicit).unwrap();
+        let products = sums.entry().only_loop().unwrap().body();
+        let seeded = Schedule::single_block(&sums, |pipeline| {
+            pipeline.update(&products.product(1)?)?;
+            pipeline.project(&products.product(0)?)?;
+            pipeline.publish_prefix(NonZeroUsize::new(32).unwrap())?;
+            pipeline.seed_row_sum()
+        })
+        .unwrap();
+        let seeded = four.with_loop_schedule(seeded);
+        let error = Compiler.admit(&explicit, &target, &seeded, &schedule(2)).unwrap_err();
+        assert!(error.to_string().contains("RowReduction::Eight"), "{error}");
+        let allowed = seeded.with_reassociated_rows(true).with_precise_reciprocal(true);
+        let output = Compiler.module(&context, &explicit, &target, &allowed, &schedule(2)).unwrap();
+        assert!(output.to_string().contains("llvm.nvvm.div.rn.f"));
+        assert_serializes(&output);
+
+        for slots in [2, 4] {
+            let module = Compiler.module(&context, &kernel, &target, &settings, &schedule(slots)).unwrap();
+            let mut groups = product_groups(&module);
+            groups.retain(|issued| *issued != [0, 0]);
+            assert_eq!(groups, [[0, 4], [4, 0], [0, 4]]);
+            let count =
+                |name: &str| operations(&module).iter().filter(|op| op.name().as_str().unwrap() == name).count();
+            assert_eq!(count("nvvm.mbarrier.init"), 2 * slots + 7);
+            assert_eq!(count("nvvm.mbarrier.inval"), 2 * slots + 7);
+            assert_serializes(&module);
+        }
+        // In the larger launch the two row groups take different paths. The second keeps its initial allocation and
+        // still participates in every join and every grid visit.
+        let left = ArrayType::new_static(BF16, [256, 64]);
+        let double = normalized::definition::<256>(&left, &right, &values).unwrap();
+        for (definition, limits) in [(&definition, &[112, 192, 80][..]), (&double, &[112, 192, 128, 80][..])] {
+            let kernel = definition.verify().unwrap();
+            let order = if limits.len() == 3 {
+                let LoopSchedule::Explicit(order) = settings.loop_schedule() else { unreachable!() };
+                order.clone()
+            } else {
+                let work = LoopWork::new(&kernel).unwrap();
+                let body = work.entry().only_loop().unwrap().body();
+                Schedule::single_block(&work, |pipeline| {
+                    pipeline.update(&body.product(1)?)?;
+                    pipeline.project(&body.product(0)?)?;
+                    pipeline.publish_prefix(NonZeroUsize::new(32).unwrap())
+                })
+                .unwrap()
+            };
+            let order = order.with_dynamic_grid_after_inputs().unwrap();
+            let control = 4 * (limits.len() - 1);
+            let requested = WarpLayout::new(|roles| {
+                roles.assign(WarpRole::Correction, 0..4)?;
+                roles.assign(WarpRole::Rows, 4..control)?;
+                roles.assign(WarpRole::Store, control..control + 1)?;
+                roles.assign(WarpRole::Copy, control + 1..control + 2)?;
+                roles.assign(WarpRole::Matrix, control + 2..control + 3)?;
+                roles.assign(WarpRole::Reserve, control + 3..control + 4)?;
+                // SAFETY: This test inspects the module without launching it.
+                unsafe { roles.registers(limits) }
+            })
+            .unwrap();
+            let dynamic = settings.clone().with_warp_layout(requested).with_loop_schedule(order);
+            let module = Compiler.module(&context, &kernel, &target, &dynamic, &schedule(3)).unwrap();
+            assert!(module.verify().unwrap());
+            let [launch] = named_operations(&module, "gpu.launch");
+            let threads = (limits.len() * 128) as i64;
+            assert_eq!(integer_constant(launch.operand_value(4).unwrap()), threads);
+            let block = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+            let thread = block.argument(3).unwrap().as_ref();
+            let ops = operations(&module);
+            assert_eq!(ops.iter().filter(|op| is_named(op, "nvvm.setmaxregister")).count(), 3);
+            let visits = ops.iter().filter(|op| is_named(op, "scf.while")).collect::<Vec<_>>();
+            assert_eq!(visits.len(), limits.len());
+            let paths = visits.iter().map(|visit| visit.parent_block().unwrap().unwrap()).collect::<Vec<_>>();
+            for ((&limit, visit), path) in limits.iter().zip(visits).zip(&paths) {
+                let requests = path
+                    .operations()
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .take_while(|op| op != visit)
+                    .filter(|op| op.name().as_str() == Ok("nvvm.setmaxregister"))
+                    .map(|op| op.integer_attribute("regCount").unwrap().signless_value())
+                    .collect::<Vec<_>>();
+                assert_eq!(requests, if limit == 128 { vec![] } else { vec![i64::from(limit)] });
+            }
+            let mut joins = vec![0; paths.len()];
+            let mut issuers = Vec::new();
+            for op in ops {
+                assert!(!is_named(&op, "gpu.barrier"));
+                let claim = is_named(&op, "nvvm.clusterlaunchcontrol.try.cancel");
+                if !claim && !is_named(&op, "llvm.nvvm.barrier.cta.sync.count") {
+                    continue;
+                }
+                let group = successors(Some(op), |op| op.parent_operation().unwrap())
+                    .find_map(|ancestor| paths.iter().position(|&path| ancestor.parent_block().unwrap() == Some(path)))
+                    .unwrap();
+                if claim {
+                    let guard = op.parent_operation().unwrap().unwrap().operand_value(0).unwrap();
+                    issuers.extend(
+                        (group * 128..(group + 1) * 128).filter(|&id| evaluate(guard, vec![(thread, id)]) != 0),
+                    );
+                } else {
+                    assert_eq!(integer_constant(op.operand_value(0).unwrap()), 0);
+                    assert_eq!(integer_constant(op.operand_value(1).unwrap()), threads);
+                    joins[group] += 1;
+                }
+            }
+            assert_eq!(issuers, [(control + 1) * 32]);
+            assert!(joins[0] > 0 && joins.iter().all(|&count| count == joins[0]));
+            assert_serializes(&module);
+        }
+        // The fourth slot owns bytes 49152..65536. The invariant stays live through readout.
+        assert!(Compiler.module(&context, &kernel, &target, &options(49152), &schedule(4)).is_err());
+        assert!(Compiler.module(&context, &kernel, &target, &options(65536), &schedule(2)).is_err());
+        assert!(Compiler.module(&context, &kernel, &target, &settings, &schedule(5)).is_err());
+    }
+
+    #[test]
     fn test_lowering_product_pipeline_paired_rows() {
         let matrix = ArrayType::new_static(BF16, [256, 128]);
         let definition = paired_rows::definition::<64>(&matrix, &matrix, &matrix).unwrap();
@@ -4641,6 +5680,43 @@ pub(super) mod tests {
         let module = Compiler.module(&context, &kernel, &limited, &options, &schedule).unwrap();
         assert_eq!(product_groups(&module), [[8, 0], [8, 0], [12, 0], [4, 0], [8, 0]]);
         assert_serializes(&module);
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_product_pipeline_scaled_gpu() {
+        let definition = scaled_projection_definition::<0>();
+        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+            Compiler,
+            ring_target(),
+            Options::default()
+                .with_launch(Launch::new(192).unwrap())
+                .with_mma(Mma::Tmem)
+                .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SingleBlock)),
+            KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap()),
+            MosaicGpuCustomCallAdapter,
+            1,
+        )
+        .unwrap();
+
+        // The third iteration reuses the first copy slot. Give each tile a distinct power of two so stale scales in
+        // either product change the result, while every intermediate stays exact.
+        let tiles = |rows: usize, scales: &[f32]| {
+            let height = rows * scales.len();
+            let values = vec![f8e4m3fn::from_f32(1.0).unwrap(); height * 32];
+            let factors = scales.iter().flat_map(|&scale| vec![f8e8m0fnu::from_f32(scale).unwrap(); rows]).collect();
+            [Array::matrix(height, 32, values).unwrap(), Array::matrix(height, 1, factors).unwrap()]
+        };
+        let inputs = [tiles(128, &[1.0]), tiles(32, &[1.0, 2.0, 4.0]), tiles(256, &[2.0, 4.0, 8.0])].concat();
+        let actual = run_gpu_kernel(&gpu_session(), &definition, binding, &inputs);
+
+        // Each projection sums 32 scaled ones. Each update sums 32 copies of the encoded projection.
+        let expected = 32.0f32 * 32.0 * (1.0 * 2.0 + 2.0 * 4.0 + 4.0 * 8.0);
+        assert_eq!(actual.len(), 128 * 256 * 4);
+        for (index, &bytes) in actual.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(f32::from_ne_bytes(bytes), expected, "element {index}");
+        }
     }
 
     #[cfg(feature = "xla")]
@@ -4842,6 +5918,11 @@ pub(super) mod tests {
         let [allocation] = named_operations(&module, "nvvm.tcgen05.alloc");
         assert_eq!(integer_constant(allocation.operand_value(1).unwrap()), 512);
 
+        // The pipeline needs both projections but has no row reduction to reassociate.
+        let requested = options.clone().with_reassociated_rows(true);
+        let report = Compiler.report(&kernel, &target, &requested, &schedule);
+        assert!(matches!(report.settings()["reassociated_rows"], KernelSetting::Ignored(_)));
+
         // Charge the packed matrix once alongside three pairs of staged tiles and the transaction barriers.
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
         let (_, resources) = plan.entry.pipeline().unwrap().resources().next().unwrap();
@@ -4868,6 +5949,197 @@ pub(super) mod tests {
         columns.sort_unstable();
         assert!(columns.into_iter().eq(0..64));
         assert_serializes(&module);
+    }
+
+    fn reordered_projection() -> KernelDefinition<GpuOperation> {
+        /// Adds two 32-column projections and reuses the first projection's input tile to update the sum.
+        #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
+        fn project(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = BF16, rank = 2)] first: &Array,
+            #[input(data_type = BF16, rank = 2)] second: &Array,
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = BF16, shape = [128, 512])] output: &mut Array,
+        ) {
+            let input = left.load();
+            let additional = right.load();
+            let projections = first.tiles([32, 512]).pad(0.0);
+            let weights = second.tiles([32, 512]).pad(0.0);
+            let end = limit.load();
+
+            let mut sum = zeros::<f32>([128, 512]);
+            let mut index = 0u32;
+            #[bound(5)]
+            while index < end {
+                let weight = weights.load([index, 0u32]);
+                let matrix = projections.load([index, 0u32]);
+                let row = input.dot::<f32>(matrix.transpose([1, 0])) + additional.dot::<f32>(weight.transpose([1, 0]));
+                sum += (row as bf16).dot::<f32>(matrix);
+                index += 1u32;
+            }
+            output.store((sum * 0.5) as bf16);
+        }
+
+        let [left, right, limit] = types([(BF16, &[128, 512]), (BF16, &[160, 512]), (U32, &[])]);
+        project::definition(&left, &left, &right, &right, &limit).unwrap()
+    }
+
+    #[cfg(feature = "xla")]
+    /// A single nonzero in each invariant row selects one channel of each staged matrix.
+    /// This makes the two projections directly computable without a reference matmul.
+    fn check_interleaved_projection(device: bool) {
+        let definition = reordered_projection();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        assert_eq!(plan.entry.pipeline().unwrap().loops[0].reclaimed, Some(0..4096));
+
+        let session = device.then(gpu_session);
+        let left = |r: usize| (r * 37 + 1) % 512;
+        let right = |r: usize| (511 - r * 19 % 512) % 512;
+        let first = |k: usize, j: usize| ((k * 73 + j * 41 + k * j * 3) % 97 % 5) as i32 - 2;
+        let second = |k: usize, j: usize| ((k * 19 + j * 11 + k * j * 7) % 71 % 7) as i32 - 3;
+        let matrix = |rows: usize, element: &dyn Fn(usize, usize) -> i32| {
+            let values = (0..rows * 512).map(|i| bf16::from_f32(element(i / 512, i % 512) as f32)).collect();
+            Array::matrix(rows, 512, values).unwrap()
+        };
+        let inputs = [
+            matrix(128, &|r, j| i32::from(j == left(r))),
+            matrix(128, &|r, j| -2 * i32::from(j == right(r))),
+            matrix(160, &first),
+            matrix(160, &second),
+        ];
+        for count in [0usize, 1, 3, 5] {
+            let mut arguments = inputs.to_vec();
+            arguments.push(Array::scalar(count as u32).unwrap());
+            let actual = if let Some(session) = &session {
+                let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                    Compiler,
+                    target.clone(),
+                    options.clone(),
+                    schedule,
+                    MosaicGpuCustomCallAdapter,
+                    1,
+                )
+                .unwrap();
+                run_gpu_kernel(session, &definition, binding, &arguments)
+            } else {
+                definition.interpret(arguments, 1).unwrap().remove(0).storage_bytes().to_vec()
+            };
+            assert_eq!(actual.len(), 128 * 512 * 2);
+            for (i, &bytes) in actual.as_chunks::<2>().0.iter().enumerate() {
+                let (r, j) = (i / 512, i % 512);
+                let sum =
+                    (0..32 * count).map(|k| (first(k, left(r)) - 2 * second(k, right(r))) * first(k, j)).sum::<i32>();
+                let expected = bf16::from_f32(0.5 * sum as f32);
+                assert_eq!(u16::from_ne_bytes(bytes), expected.to_bits(), "count {count}, row {r}, column {j}");
+            }
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    fn test_interleaved_projection_reference() {
+        check_interleaved_projection(false);
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a Blackwell GPU and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_interleaved_projection_gpu() {
+        check_interleaved_projection(true);
+    }
+
+    #[test]
+    fn test_lowering_product_pipeline_reordered_inputs() {
+        let definition = reordered_projection();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
+        let schedule = |stages| KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
+        let context = Context::new();
+
+        let two = schedule(2);
+        let plan = Plan::new(&kernel, &target, &options, &two).unwrap();
+        assert_eq!(plan.entry.pipeline().unwrap().loops[0].reclaimed, Some(0..4096));
+        let module = Compiler.module(&context, &kernel, &target, &options, &two).unwrap();
+        assert_eq!(product_groups(&module), [[0, 4], [16, 48]]);
+        assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_lowering_product_pipeline_interleaved_prefix() {
+        /// Adds two 32-column projections and reuses the first projection's input tile to update the sum.
+        #[kernel(crate = "ryft_kernels")]
+        fn project(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = BF16, rank = 2)] first: &Array,
+            #[input(data_type = BF16, rank = 2)] second: &Array,
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = F32, shape = [128, 512])] output: &mut Array,
+        ) {
+            let input = left.load();
+            let additional = right.load();
+            let projections = first.tiles([32, 512]).pad(0.0);
+            let weights = second.tiles([32, 512]).pad(0.0);
+            let end = limit.load();
+
+            let mut sum = zeros::<f32>([128, 512]);
+            let mut index = 0u32;
+            #[bound(5)]
+            while index < end {
+                let matrix = projections.load([index, 0u32]);
+                let weight = weights.load([index, 0u32]);
+                let row = input.dot::<f32>(matrix.transpose([1, 0])) + additional.dot::<f32>(weight.transpose([1, 0]));
+                sum += (row as bf16).dot::<f32>(matrix);
+                index += 1u32;
+            }
+            output.store(sum);
+        }
+
+        let [left, right, limit] = types([(BF16, &[128, 512]), (BF16, &[160, 512]), (U32, &[])]);
+        let definition = project::definition(&left, &left, &right, &right, &limit).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
+        let schedule = |stages| KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
+        let context = Context::new();
+
+        let two = schedule(2);
+        let plan = Plan::new(&kernel, &target, &options, &two).unwrap();
+        let step = &plan.entry.pipeline().unwrap().loops[0];
+        assert_eq!(plan.parallel_count, 2);
+        assert_eq!(step.reclaimed, Some(32768..36864));
+        assert_eq!(step.shared_elements(), [32768, 16384]);
+        assert_eq!(step.pair.layout().invariant_columns(), 128);
+        assert_eq!(step.pair.layout().invariant(), 384);
+        let module = Compiler.module(&context, &kernel, &target, &options, &two).unwrap();
+        assert_eq!(product_groups(&module), [[0, 4], [16, 48]]);
+        assert_serializes(&module);
+
+        let short = schedule(2).with_maximum_scratch_bytes(plan.shared_memory.bytes - 1);
+        let fallback = Plan::new(&kernel, &target, &options, &short).unwrap();
+        assert!(fallback.entry.pipeline().is_none_or(|pipeline| pipeline.loops[0].reclaimed.is_none()));
+        assert!(fallback.shared_memory.bytes < plan.shared_memory.bytes);
+
+        // A column partition remains binding even when a row partition would fit.
+        let work = LoopWork::new(&kernel).unwrap();
+        let body = work.entry().only_loop().unwrap().body();
+        let pin = |groups| {
+            Schedule::single_block(&work, |pipeline| {
+                pipeline.partition(NonZeroUsize::new(groups).unwrap())?;
+                pipeline.project(&body.product(0)?)?;
+                pipeline.project(&body.product(1)?)?;
+                pipeline.update(&body.product(2)?)
+            })
+            .unwrap()
+        };
+        let pinned = options.with_loop_schedule(LoopSchedule::Explicit(pin(2)));
+        assert!(Plan::new(&kernel, &target, &pinned, &two).is_err());
     }
 
     #[test]

@@ -1,10 +1,10 @@
 //! XLA integration of CUDA artifacts, including custom call construction, payload reconstruction, and execution.
 //!
 //! [`CudaKernelCustomCallAdapter`] turns a ready [`CudaKernelArtifact`] into an XLA custom call. The versioned
-//! payload carries the raw cubin, fatbin, or PTX image separately from its JSON launch metadata and array and scalar
-//! Application Binary Interface (ABI). Their SHA-256 digest covers both fields. Metadata is limited to 1 MiB and images
-//! to 64 MiB. [`CudaKernelCustomCallAdapter::from_custom_call`] reconstructs and validates that payload before native
-//! loading. Construction and validation are available on hosts without CUDA. The optional `cutile` feature adds
+//! payload carries the raw cubin, fatbin, or PTX image separately from its JSON launch metadata and the Application
+//! Binary Interface (ABI) of its arguments. Their SHA-256 digest covers both fields. Metadata is limited to 1 MiB and
+//! images to 64 MiB. [`CudaKernelCustomCallAdapter::from_custom_call`] reconstructs and validates that payload before
+//! native loading. Construction and validation are available on hosts without CUDA. The optional `cutile` feature adds
 //! `CuTileCustomCallAdapter`, which uses the same CUDA payload and launch path. It also adds `CuTileBinding` for
 //! callers that already have a standalone cuTile image and want to execute it directly on resident XLA arrays.
 //!
@@ -113,12 +113,23 @@ impl From<Error> for XlaError {
     }
 }
 
-/// Adapts a ready [`CudaKernelArtifact`] to an XLA custom call with array pointers and static scalar arguments.
+/// Adapts a ready [`CudaKernelArtifact`] to an XLA custom call with array pointers, tensor maps and static scalar
+/// arguments.
 ///
-/// Every logical array must appear exactly once in the physical [`CudaKernelParameterBinding`]s. Read-only arrays are
+/// Every logical array must appear at least once in the physical [`CudaKernelParameterBinding`]s. Read-only arrays are
 /// custom call inputs and write-only arrays are outputs. Each read-write array contributes an input and an output that
 /// alias the same buffer. Static [`CudaScalarValue`](crate::CudaScalarValue) bindings expand the compiler-owned ABI
 /// without adding logical array parameters or a second launch path.
+///
+/// A kernel can take several tensor maps of one array, or a tensor map and the address of the same array. All of these
+/// arguments refer to the single buffer that XLA assigns to the array. The handler encodes each tensor map from the
+/// address of that buffer on every execution, because XLA can move buffers between executions. The layout of a tensor
+/// map must have the element type and rank of its array and stay inside the array.
+///
+/// Each custom call launches one artifact from the host on every execution. XLA cannot record the launch in a command
+/// buffer, and one custom call cannot contain several kernels. Kernels that depend on each other need one custom call
+/// each, which XLA orders by their arrays. Use [`CudaKernelGraph`](crate::CudaKernelGraph) outside of XLA to replay
+/// several launches with a single submission.
 ///
 /// Enable [`Self::with_assertions`] exactly when the verified kernel requires [`KernelEffects::OrderedAssertion`],
 /// including checks in window mappings. Kernels with [`KernelEffects::Local`] need no token. The adapter rejects
@@ -158,14 +169,14 @@ impl CudaKernelCustomCallAdapter {
     pub const ENVELOPE_VERSION: u32 = 1;
 
     /// Stable identifier of the CUDA payload schema for compiler adapters that delegate to this adapter. The current
-    /// contract includes the mandatory `snapshot_inputs` flag and optional `pointer_alignment`. The label predates both
-    /// fields and is part of persisted bindings. XLA versioned its executable cache when it added the flag. Change this
-    /// identifier for incompatible payload changes.
+    /// contract includes the mandatory `snapshot_inputs` flag and optional `pointer_alignment` and `cluster`. The label
+    /// predates these fields and is part of persisted bindings. XLA versioned its executable cache when it added the
+    /// flag. Change this identifier for incompatible payload changes.
     pub const PAYLOAD_SCHEMA: &'static str = "binary image and effective input and output layouts";
 
     /// Creates a mapping of pointer arguments for the registered `target_name`. Each entry in `parameter_order` is a
     /// zero-based index into [`KernelCallOperation::parameters`](ryft_kernels::KernelCallOperation::parameters). List
-    /// each logical array exactly once in the order the CUDA kernel expects its pointers.
+    /// each logical array at least once in the order the CUDA kernel expects its pointers.
     pub fn new(target_name: impl Into<String>, parameter_order: impl Into<Vec<usize>>) -> Self {
         Self::from_parameters(
             target_name,
@@ -173,8 +184,8 @@ impl CudaKernelCustomCallAdapter {
         )
     }
 
-    /// Creates a mapping of array and scalar arguments for an explicitly selected registered target. The adapter
-    /// validates the full logical signature and physical ABI when it builds the custom call.
+    /// Creates a mapping of array, tensor map and scalar arguments for an explicitly selected registered target.
+    /// The adapter validates the full logical signature and physical ABI when it builds the custom call.
     pub fn from_parameters(
         target_name: impl Into<String>,
         parameters: impl Into<Vec<CudaKernelParameterBinding>>,
@@ -410,7 +421,7 @@ impl CudaKernelCustomCallAdapter {
 
         let logical = kernel.definition().operation();
         let argument_bindings = self.argument_bindings(kernel)?;
-        let types = self.parameters.iter().copied().map(CudaKernelParameterBinding::r#type);
+        let types = self.parameters.iter().map(CudaKernelParameterBinding::r#type);
         if types.ne(output.abi().parameters().iter().copied()) {
             return Err(KernelCallError::Invalid {
                 message: "CUDA artifact ABI does not match the declared parameter mapping".to_owned(),
@@ -464,6 +475,7 @@ impl CudaKernelCustomCallAdapter {
                 Ok((buffer_type.to_string(), shape.dimensions().to_vec()))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        validate_tensor_maps(&self.parameters, &parameter_types)?;
 
         let launch = output.launch_dimensions();
         let input_count = input_layouts.len() + usize::from(self.assertions);
@@ -480,6 +492,7 @@ impl CudaKernelCustomCallAdapter {
             block: launch.block(),
             shared_memory_bytes: launch.dynamic_shared_memory_bytes(),
             pointer_alignment: (output.pointer_alignment() > 1).then_some(output.pointer_alignment()),
+            cluster: output.cluster(),
             parameters: self.parameters.clone(),
             row_major_layouts: self.row_major_layouts,
             assertions: self.assertions,
@@ -696,6 +709,10 @@ struct CudaEnvelope {
     /// Required device pointer alignment in bytes. Preserve the original wire format for unconstrained addresses.
     #[serde(skip_serializing_if = "Option::is_none")]
     pointer_alignment: Option<u64>,
+
+    /// Declared blocks per cluster. Preserve the original wire format for artifacts without a declaration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster: Option<[u32; 3]>,
 
     /// Physical argument sources, with array indices in logical declaration order.
     parameters: Vec<CudaKernelParameterBinding>,
@@ -928,6 +945,8 @@ impl CudaEnvelope {
         }
 
         validate_parameter_mapping(&self.parameters, self.parameter_types.len())?;
+        validate_tensor_maps(&self.parameters, &self.parameter_types)?;
+
         let format = match self.format.as_str() {
             "cubin" => CudaArtifactFormat::Cubin,
             "ptx" => CudaArtifactFormat::Ptx,
@@ -940,7 +959,7 @@ impl CudaEnvelope {
         let abi = CudaKernelAbi::new(
             self.abi_schema.clone(),
             self.abi_version,
-            self.parameters.iter().copied().map(CudaKernelParameterBinding::r#type).collect::<Vec<_>>(),
+            self.parameters.iter().map(CudaKernelParameterBinding::r#type).collect::<Vec<_>>(),
         )?;
         let launch = CudaKernelLaunchDimensions::new(self.grid, self.block, self.shared_memory_bytes)?;
         let artifact = CudaKernelArtifact::new(
@@ -952,8 +971,13 @@ impl CudaEnvelope {
             abi,
         )?;
 
-        match self.pointer_alignment {
-            Some(alignment) => Ok(artifact.with_pointer_alignment(alignment)?),
+        let artifact = match self.pointer_alignment {
+            Some(alignment) => artifact.with_pointer_alignment(alignment)?,
+            None => artifact,
+        };
+
+        match self.cluster {
+            Some(cluster) => Ok(artifact.with_cluster(cluster)?),
             None => Ok(artifact),
         }
     }
@@ -1150,30 +1174,29 @@ impl CudaCallSite {
         }
     }
 
-    /// Validates the invocation and packs the physical arguments in CUDA ABI order.
+    /// Validates the invocation and packs the physical arguments in CUDA ABI order. Tensor maps are encoded with
+    /// `launcher` in the current context.
     ///
     /// # Safety
     ///
     /// The frame must satisfy [`FfiBufferExtension::cuda_kernel_argument`] for each buffer passed to the launcher.
-    unsafe fn arguments<'o>(&self, frame: &FfiCallFrame<'o>) -> Result<Vec<CudaKernelArgument<'o>>, FfiError> {
+    unsafe fn arguments<'o>(
+        &self,
+        frame: &FfiCallFrame<'o>,
+        launcher: &CudaKernelLauncher,
+    ) -> Result<Vec<CudaKernelArgument<'o>>, FfiError> {
         let envelope = &self.envelope;
         envelope.validate_frame(frame)?;
 
-        // The decoded mapping names each logical parameter exactly once. Visiting physical slots therefore checks each
-        // array once, including both sides of each alias, without storing a second list of buffers.
-        let mut arguments = Vec::with_capacity(envelope.parameters.len());
+        // The physical arguments can name an array several times, and each occurrence could also be a tensor map that
+        // hides its address. Check every logical array once, including both sides of each alias, and derive all of its
+        // arguments from the checked address.
+        let mut arrays = Vec::with_capacity(envelope.argument_bindings.len());
 
-        for parameter in &envelope.parameters {
-            let logical = match *parameter {
-                CudaKernelParameterBinding::Array(index) => index,
-                CudaKernelParameterBinding::Scalar(value) => {
-                    arguments.push(CudaKernelArgument::Scalar(value));
-                    continue;
-                }
-            };
+        for (logical, binding) in envelope.argument_bindings.iter().enumerate() {
             let element_type = self.buffer_types[logical];
             let dimensions = &envelope.parameter_types[logical].1;
-            let buffer = match envelope.argument_bindings[logical] {
+            let buffer = match *binding {
                 CudaKernelBufferBinding::Input(input) => {
                     let FfiInput::Buffer { buffer } = frame.input(input)?;
                     buffer.validate_type_and_shape(element_type, dimensions, "CUDA")?;
@@ -1187,6 +1210,7 @@ impl CudaCallSite {
                 CudaKernelBufferBinding::ReadWrite { input, output } => {
                     let FfiInput::Buffer { buffer: input_buffer } = frame.input(input)?;
                     let FfiOutput::Buffer { buffer: output_buffer } = frame.output(output)?;
+
                     input_buffer.validate_type_and_shape(element_type, dimensions, "CUDA")?;
                     output_buffer.validate_type_and_shape(element_type, dimensions, "CUDA")?;
 
@@ -1197,15 +1221,27 @@ impl CudaCallSite {
                             "CUDA read-write kernel parameter buffer is not aliased in place",
                         ));
                     }
+
                     output_buffer
                 }
             };
 
             // SAFETY: The caller guarantees the allocation lifetime or confines this address to a mock invocation.
-            arguments.push(unsafe { buffer.cuda_kernel_argument() }?);
+            arrays.push(unsafe { buffer.cuda_kernel_argument() }?);
         }
 
-        Ok(arguments)
+        envelope
+            .parameters
+            .iter()
+            .map(|parameter| match parameter {
+                CudaKernelParameterBinding::Array(index) => Ok(arrays[*index]),
+                CudaKernelParameterBinding::Scalar(value) => Ok(CudaKernelArgument::Scalar(*value)),
+                CudaKernelParameterBinding::TensorMap { array, layout } => {
+                    let CudaKernelArgument::DevicePointer(pointer) = arrays[*array] else { unreachable!() };
+                    Ok(launcher.encode_tensor_map(pointer, layout)?.into())
+                }
+            })
+            .collect()
     }
 }
 
@@ -1305,28 +1341,45 @@ fn replicated_outputs(outputs: Vec<ArrayType>, sharding: Option<&Sharding>) -> R
         .collect()
 }
 
-/// Requires one physical pointer per logical parameter and valid storage bits for static scalar arguments.
+/// Requires at least one physical pointer or tensor map per logical parameter and valid storage bits for static scalar
+/// arguments. A parameter without any argument is an array that the kernel cannot access, which hides a mistake in the
+/// mapping.
 fn validate_parameter_mapping(
     parameters: &[CudaKernelParameterBinding],
     logical_count: usize,
 ) -> Result<(), KernelCallError> {
-    const INVALID_MAPPING: &str = "CUDA pointer mapping must name every logical parameter exactly once";
-
     let mut seen = vec![false; logical_count];
     for parameter in parameters {
-        match *parameter {
-            CudaKernelParameterBinding::Array(index) => {
-                if index >= seen.len() || seen[index] {
-                    return Err(KernelCallError::Invalid { message: INVALID_MAPPING.into() });
-                }
-                seen[index] = true;
+        match parameter {
+            CudaKernelParameterBinding::Array(index)
+            | CudaKernelParameterBinding::TensorMap { array: index, layout: _ } => {
+                *seen.get_mut(*index).ok_or_else(|| KernelCallError::Invalid {
+                    message: format!("CUDA parameter mapping names array {index}, but the kernel has {logical_count}"),
+                })? = true;
             }
             CudaKernelParameterBinding::Scalar(value) => value.validate()?,
         }
     }
 
     if seen.contains(&false) {
-        return Err(KernelCallError::Invalid { message: INVALID_MAPPING.into() });
+        return Err(KernelCallError::Invalid {
+            message: "CUDA parameter mapping must name every logical array at least once".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Requires every tensor map to stay inside its array. Call this after [`validate_parameter_mapping`], which checks the
+/// indices into `parameter_types`.
+fn validate_tensor_maps(
+    parameters: &[CudaKernelParameterBinding],
+    parameter_types: &[(String, Vec<usize>)],
+) -> Result<(), KernelCallError> {
+    for parameter in parameters {
+        if let CudaKernelParameterBinding::TensorMap { array, layout } = parameter {
+            let (element_type, shape) = &parameter_types[*array];
+            layout.validate_array(element_type, shape)?;
+        }
     }
     Ok(())
 }
@@ -1374,6 +1427,10 @@ fn instantiate_cuda_kernel(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
 }
 
 /// Launches a verified artifact on the invocation stream. Stateless plugins verify every byte on each execution.
+///
+/// XLA activates the CUDA context of its stream before it runs the operations of an executable on this thread, so
+/// tensor maps are encoded for the device of the launch. Encoding fails without a current context, and the launch
+/// rejects a stream that belongs to another one before enqueueing any work.
 fn launch_cuda_kernel<const STAGED: bool>(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
     let (context, data) = frame.session_runtime_data(CUDA_RUNTIME_TYPE_ID, "CUDA")?;
     let instantiated = if STAGED { CudaCallSite::instantiated(&context)? } else { None };
@@ -1386,16 +1443,16 @@ fn launch_cuda_kernel<const STAGED: bool>(frame: &FfiCallFrame<'_>) -> Result<()
         }
     };
 
+    // SAFETY: The invocation retains the launcher registered by `CudaKernelRuntime::prepare` through completion.
+    let launcher = unsafe { &*data.cast::<CudaKernelLauncher>() };
+
     // SAFETY: XLA supplies live device buffers and keeps them available to work enqueued on its invocation stream.
-    let arguments = unsafe { site.arguments(frame) }?;
+    let arguments = unsafe { site.arguments(frame, launcher) }?;
 
     // SAFETY: XLA owns buffer readiness, functional aliasing, and the invocation stream. The launcher checks context,
     // device, graph capture, and canonical launch limits, and session completion retains modules through all queued
     // work.
     let launch = unsafe { context.cuda_kernel_launch(arguments) }.map_err(FfiError::from)?;
-
-    // SAFETY: The invocation retains the launcher registered by `CudaKernelRuntime::prepare` through completion.
-    let launcher = unsafe { &*data.cast::<CudaKernelLauncher>() };
 
     // SAFETY: The installer vouches for the native code and capture exclusion. The verified buffers and aliases match
     // the artifact ABI, and XLA supplies ordering and lifetime on its stream.
@@ -1440,7 +1497,7 @@ pub(crate) mod tests {
 
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
-    use serde_json::Value as JsonValue;
+    use serde_json::{Value as JsonValue, json};
 
     #[cfg(feature = "cuda-13")]
     use tempfile::tempdir;
@@ -1467,6 +1524,8 @@ pub(crate) mod tests {
         Platform, ProgramLoweringExtension, RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeExtensions, Session, Type, Value,
     };
 
+    #[cfg(all(feature = "ptx", any(feature = "cuda-12", feature = "cuda-13")))]
+    use ryft_core::Reduce;
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     use ryft_core::{Add, CompilationCacheDomain, CompilationTracer, OneLike, ProjectedValue};
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
@@ -1485,10 +1544,16 @@ pub(crate) mod tests {
     use crate::launchers::tests::test_launcher_for_version;
     use crate::launches::tests::test_device_pointer;
     use crate::tests::{test_artifact, test_fatbin};
-    use crate::{CudaKernelParameterType, CudaScalarType, CudaScalarValue, CudaVersion};
+    use crate::{CudaKernelParameterType, CudaScalarType, CudaScalarValue, CudaTensorMapLayout, CudaVersion};
 
+    #[cfg(all(feature = "ptx", any(feature = "cuda-12", feature = "cuda-13")))]
+    use crate::kernels::ptx::{
+        Assembler, Axis, KernelSignature, Program, SpecialRegister, Target, WarpLayout, WarpReduction,
+    };
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-    use crate::CudaComputeCapability;
+    use crate::launchers::tests::TestContext;
+    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
+    use crate::{CudaComputeCapability, CudaKernelLaunch};
 
     use super::*;
 
@@ -1664,6 +1729,20 @@ pub(crate) mod tests {
             references[2].write(&references[1].read()?)
         })
         .unwrap()
+    }
+
+    /// Returns an identity kernel definition that reads and writes an `i32` matrix of shape `[8, 4]` in place.
+    fn matrix_definition() -> KernelDefinition {
+        let matrix = ArrayType::new_static(DataType::I32, [8, 4]);
+        let parameter = KernelParameter::whole_array(matrix, KernelParameterAccess::ReadWrite).unwrap();
+        let operation = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![parameter]).unwrap();
+        KernelDefinition::trace(operation, |(references, _)| references[0].write(&references[0].read()?)).unwrap()
+    }
+
+    /// Passes the matrix of [`matrix_definition`] as a tensor map with tiles of 4 rows and by its address.
+    fn matrix_bindings() -> [CudaKernelParameterBinding; 2] {
+        let layout = CudaTensorMapLayout::new(CudaScalarType::I32, [4, 8], [16], [4, 4]);
+        [CudaKernelParameterBinding::TensorMap { array: 0, layout }, CudaKernelParameterBinding::Array(0)]
     }
 
     /// Returns a ready PTX artifact fixture constructed from the platform runtime's public types.
@@ -2034,7 +2113,7 @@ pub(crate) mod tests {
         assert!(matches!(
             missing.custom_call(&verified, &artifact(parameter_types)),
             Err(KernelCallError::Invalid { message })
-                if message == "CUDA pointer mapping must name every logical parameter exactly once",
+                if message == "CUDA parameter mapping must name every logical array at least once",
         ));
 
         let invalid_padding = CudaKernelCustomCallAdapter::from_parameters(
@@ -2078,6 +2157,34 @@ pub(crate) mod tests {
         let roundtrip =
             KernelCustomCall::from_output(&verified, b"ready configuration", &decoded, &decoded_adapter).unwrap();
         assert_eq!(roundtrip.operation().to_string(), custom_call.operation().to_string());
+    }
+
+    #[test]
+    fn test_cuda_kernel_custom_call_adapter_from_custom_call_tensor_map_and_cluster() {
+        let definition = matrix_definition();
+        let verified = definition.verify().unwrap();
+        let artifact = artifact([CudaKernelParameterType::TensorMap, CudaKernelParameterType::DevicePointer])
+            .with_cluster([2, 1, 1])
+            .unwrap();
+        let adapter = CudaKernelCustomCallAdapter::from_parameters(CUDA_KERNEL_CUSTOM_CALL_TARGET, matrix_bindings());
+        let custom_call = KernelCustomCall::from_output(&verified, b"tensor map", &artifact, &adapter).unwrap();
+
+        // Both arguments share one custom call buffer, whose output aliases its input.
+        let operation = custom_call.operation();
+        assert_eq!(operation.input_output_aliases(), &[CustomCallInputOutputAlias::new(0, 0)]);
+        assert_eq!(
+            envelope(operation).argument_bindings,
+            vec![CudaKernelBufferBinding::ReadWrite { input: 0, output: 0 }],
+        );
+
+        let (decoded_adapter, decoded) = CudaKernelCustomCallAdapter::from_custom_call(&verified, operation).unwrap();
+        assert_eq!(decoded_adapter, adapter);
+        assert_eq!(decoded, artifact);
+        assert_eq!(decoded.cluster(), Some([2, 1, 1]));
+        assert_eq!(embedded_artifact(operation).cluster(), Some([2, 1, 1]));
+
+        let roundtrip = KernelCustomCall::from_output(&verified, b"tensor map", &decoded, &decoded_adapter).unwrap();
+        assert_eq!(roundtrip.operation().to_string(), operation.to_string());
     }
 
     #[test]
@@ -2613,7 +2720,7 @@ pub(crate) mod tests {
     #[test]
     fn test_cuda_kernel_custom_call_adapter_parameters() {
         let bindings = [CudaKernelParameterBinding::Array(0), CudaKernelParameterBinding::from(7i32)];
-        let adapter = CudaKernelCustomCallAdapter::from_parameters("ryft.test.custom", bindings);
+        let adapter = CudaKernelCustomCallAdapter::from_parameters("ryft.test.custom", &bindings);
         assert_eq!(adapter.parameters(), &bindings);
     }
 
@@ -2649,7 +2756,7 @@ pub(crate) mod tests {
         assert!(matches!(
             duplicate.argument_bindings(&verified),
             Err(KernelCallError::Invalid { message })
-                if message == "CUDA pointer mapping must name every logical parameter exactly once",
+                if message == "CUDA parameter mapping must name every logical array at least once",
         ));
     }
 
@@ -2877,7 +2984,7 @@ pub(crate) mod tests {
         assert!(matches!(
             invalid.custom_call(&verified, &pointer),
             Err(KernelCallError::Invalid { message })
-                if message == "CUDA pointer mapping must name every logical parameter exactly once",
+                if message == "CUDA parameter mapping names array 1, but the kernel has 1",
         ));
 
         let scalar = artifact([CudaKernelParameterType::Scalar(CudaScalarType::I32)]);
@@ -2886,6 +2993,22 @@ pub(crate) mod tests {
             adapter.custom_call(&verified, &scalar),
             Err(KernelCallError::Invalid { message })
                 if message == "CUDA artifact ABI does not match the declared parameter mapping",
+        ));
+
+        // A tensor map has to describe the array that it is bound to.
+        let map = artifact([CudaKernelParameterType::TensorMap]);
+        let layout = CudaTensorMapLayout::new(CudaScalarType::I32, [4], [], [4]);
+        let adapter = CudaKernelCustomCallAdapter::from_parameters(
+            "ryft.test.ready",
+            [CudaKernelParameterBinding::TensorMap { array: 0, layout }],
+        );
+        assert!(matches!(
+            adapter.custom_call(&verified, &map),
+            Err(KernelCallError::Platform(error)) if matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error::InvalidArgument { message, .. })
+                    if message == "a CUDA tensor map of rank 1 cannot describe an array of rank 0",
+            ),
         ));
     }
 
@@ -3207,6 +3330,257 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
+    #[test]
+    #[ignore = "requires `RYFT_TEST_EXECUTION_PLATFORM` and a CUDA device with compute capability 9.0 or newer"]
+    fn test_runtime_provider_cuda_kernel_execution_tensor_map_and_cluster() -> Result<(), XlaError> {
+        // Each of the two blocks in the cluster loads its half of the matrix through the tensor map. It then increments
+        // the half that its peer loaded and stores the result through the address of the same matrix.
+        let source = indoc! {b"
+            .version 8.0
+            .target sm_90
+            .address_size 64
+            .visible .entry increment_matrix(.param .align 64 .b8 map[128], .param .u64 matrix)
+            .reqnctapercluster 2 {
+                .shared .align 128 .b8 tile[64];
+                .shared .align 8 .b8 barrier[8];
+                .reg .u64 descriptor, source, target, offset, state;
+                .reg .u32 value, block, peer, row, column, count;
+                .reg .pred ready, more;
+                mov.u32 block, %cluster_ctarank;
+                xor.b32 peer, block, 1;
+                mov.b64 descriptor, map;
+                cvta.param.u64 descriptor, descriptor;
+                mbarrier.init.shared::cta.b64 [barrier], 1;
+                fence.proxy.async.shared::cta;
+                mbarrier.arrive.expect_tx.shared::cta.b64 state, [barrier], 64;
+                mul.lo.u32 row, block, 4;
+                mov.u32 column, 0;
+                cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes
+                    [tile], [descriptor, {column, row}], [barrier];
+            wait:
+                mbarrier.try_wait.parity.shared::cta.b64 ready, [barrier], 0;
+                @!ready bra wait;
+                barrier.cluster.arrive.release.aligned;
+                barrier.cluster.wait.acquire.aligned;
+                mov.u64 source, tile;
+                mapa.shared::cluster.u64 source, source, peer;
+                ld.param.u64 target, [matrix];
+                mul.wide.u32 offset, peer, 64;
+                add.u64 target, target, offset;
+                mov.u32 count, 0;
+            next:
+                ld.shared::cluster.u32 value, [source];
+                add.u32 value, value, 1;
+                st.global.u32 [target], value;
+                add.u64 source, source, 4;
+                add.u64 target, target, 4;
+                add.u32 count, count, 1;
+                setp.lt.u32 more, count, 16;
+                @more bra next;
+                barrier.cluster.arrive.release.aligned;
+                barrier.cluster.wait.acquire.aligned;
+                ret;
+            }
+        "};
+        let bindings = matrix_bindings();
+        let parameters = bindings.iter().map(CudaKernelParameterBinding::r#type).collect::<Vec<_>>();
+        let artifact = CudaKernelArtifact::new(
+            CudaArtifactFormat::Ptx,
+            source.to_vec(),
+            "increment_matrix",
+            "compute_90",
+            CudaKernelLaunchDimensions::from_1d(2, 1)?,
+            CudaKernelAbi::new("ryft.kernel.tensor_map", 1, parameters)?,
+        )?
+        .with_cluster([2, 1, 1])?;
+
+        let definition: KernelDefinition =
+            KernelDefinition::trace(matrix_definition().operation().clone(), |(references, _)| {
+                let value = references[0].read()?;
+                let value = ProjectedValue::new(value, ArrayType::new_static(DataType::I32, [8, 4]));
+                references[0].write(value.add(&value.one_like()?)?.value())
+            })
+            .unwrap();
+        let verified = definition.verify().unwrap();
+        let adapter = CudaKernelCustomCallAdapter::from_parameters(CUDA_KERNEL_CUSTOM_CALL_TARGET, bindings);
+
+        let (_, client) = cuda_client()?.unwrap();
+        let session = || {
+            // SAFETY: The sessions only execute the kernel above with buffers owned by PJRT and never capture graphs.
+            let provider = unsafe { runtime_provider() };
+            let extensions = RuntimeExtensions::new().with_provider(provider)?;
+            Session::builder().client(client).runtime_extensions(extensions).build()
+        };
+        let stage = |session: &Session, artifact: &CudaKernelArtifact| -> Result<_, XlaError> {
+            let call = adapter.custom_call(&verified, artifact)?;
+            let r#type = Type::Array(ArrayType::new_static(DataType::I32, [8, 4]));
+            StagedFunction::<Session, Type, Type>::stage(
+                move |_, _, input| Ok(CustomCall::custom_call(&call, [&input])?.remove(0)),
+                vec![],
+                r#type,
+                CompilationOptions::new(session.mesh([])?),
+            )
+            .unwrap()
+            .lower(session)
+        };
+
+        let producer = session()?;
+        let inputs = [0, 100].map(|offset| {
+            let values = std::array::from_fn::<_, 32, _>(|index| offset + index as i32);
+            CoreArray::from_elements(ArrayType::new_static(DataType::I32, [8, 4]), &values).unwrap()
+        });
+        let arguments = inputs
+            .iter()
+            .map(|input| {
+                let r#type = input.r#type().into_owned();
+                Array::from_host_buffer(&producer, r#type, None, None, input.storage_bytes()).map(Value::Array)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let expected = inputs.each_ref().map(|input| definition.interpret(vec![input.clone()], 1).unwrap().remove(0));
+
+        // All outputs stay alive together, so every execution has different buffers and needs its own tensor map.
+        let lowered = stage(&producer, &artifact)?;
+        let compiled = lowered.compile(&producer)?;
+        let bytes = producer.serialize_program(compiled.program())?.unwrap();
+        let consumer = session()?;
+        let restored = consumer.deserialize_program(lowered.lowered_program(), &bytes)?.unwrap();
+        let restored = compiled.executable().with_compiled_program(Arc::new(restored));
+        let outputs = arguments
+            .iter()
+            .map(|argument| compiled.executable().execute(&producer, argument.clone()))
+            .chain(arguments.iter().map(|argument| restored.execute(&consumer, argument.clone())))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (output, expected) in outputs.iter().zip(expected.iter().cycle()) {
+            assert_eq!(&output.as_array().unwrap().copy_to_host()?, expected);
+        }
+
+        // Submitting the artifact from the call directly has the same effect on the same values.
+        let call = adapter.custom_call(&verified, &artifact)?;
+        let (_, direct) = CudaKernelCustomCallAdapter::from_custom_call(&verified, &call)?;
+        let context = TestContext::new().unwrap();
+        let mut launcher = CudaKernelLauncher::new(CudaVersion::CUDA_12_0)?;
+        let matrix = context.allocate(&std::array::from_fn::<_, 32, _>(|index| index as u32));
+        let CudaKernelParameterBinding::TensorMap { layout, .. } = &adapter.parameters()[0] else { unreachable!() };
+        let map = launcher.encode_tensor_map(matrix, layout)?;
+        let launch = CudaKernelLaunch::new(context.stream(), [map.into(), matrix.into()]);
+        assert_eq!(unsafe { launcher.launch(&direct, &launch) }, Ok(()));
+        assert_eq!(context.read_array::<32>(matrix).map(|value| value as i32).to_vec(), expected[0].elements::<i32>()?);
+        assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
+        drop(context);
+
+        // A declaration that contradicts the image has to survive the custom call and fail the launch.
+        let mismatched = stage(&producer, &artifact.with_cluster([1; 3])?)?.compile(&producer)?;
+        let result = mismatched
+            .executable()
+            .execute(&producer, arguments[0].clone())
+            .and_then(|output| output.as_array().unwrap().block_until_ready());
+        assert!(
+            matches!(
+                result,
+                Err(XlaError::Pjrt(PjrtError::InvalidArgument { ref message, .. })) if message.contains(
+                    "CUDA kernel `increment_matrix` declares a cluster of [1, 1, 1] blocks, but its loaded function \
+                     requires [2, 1, 1]",
+                ),
+            ),
+            "{result:?}",
+        );
+        Ok(())
+    }
+
+    #[cfg(all(feature = "ptx", any(feature = "cuda-12", feature = "cuda-13")))]
+    #[test]
+    #[ignore = "requires `RYFT_TEST_EXECUTION_PLATFORM`, `ptxas` and two B200s"]
+    fn test_runtime_provider_cuda_kernel_execution_ptx_program() -> Result<(), XlaError> {
+        // Each block adds up one row with one warp. The grid therefore depends on the number of rows, and the program,
+        // which has one load for every 32 elements of a row, on the number of columns.
+        let sum_rows = |[rows, columns]: [usize; 2]| {
+            let mut signature = KernelSignature::new("sum_rows");
+            let matrix = signature.pointer::<i32>("matrix", 4);
+            let sums = signature.pointer::<i32>("sums", 4);
+            let program = Program::trace(&signature, &WarpLayout::uniform(1), |k| {
+                let row = k.special(SpecialRegister::BlockIndex(Axis::X));
+                let thread = k.special(SpecialRegister::WarpThreadIndex);
+                let elements = k.parameter(matrix).offset(row * columns as u32 + thread);
+                let chunks = (0..columns as u32 / 32).map(|chunk| elements.offset(chunk * 32).load());
+                let sum = chunks.reduce(|sum, chunk| sum + chunk).unwrap().reduce(WarpReduction::Add);
+                k.when(thread.equal(0), || k.parameter(sums).offset(row).store(sum));
+                Ok(())
+            });
+            let program = program.unwrap().verify(Target::Sm100a).unwrap();
+            let kernel = Assembler::from_env().assemble(&program, [rows as u32, 1, 1]).unwrap();
+
+            let matrix = ArrayType::new_static(DataType::I32, [rows, columns]);
+            let sums = ArrayType::new_static(DataType::I32, [rows]);
+            let parameters = vec![
+                KernelParameter::whole_array(matrix.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(sums, KernelParameterAccess::WriteOnly).unwrap(),
+            ];
+            let operation = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
+                let value = ProjectedValue::new(references[0].read()?, matrix.clone());
+                references[1].write(value.sum(&[1])?.value())
+            })
+            .unwrap();
+            let adapter = CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, [0, 1]);
+            let call = adapter.custom_call(&definition.verify().unwrap(), kernel.artifact()).unwrap();
+            (definition, call)
+        };
+        let shapes = [[3, 64], [5, 32]];
+        let kernels = shapes.map(sum_rows);
+
+        // Both devices share the session and therefore its launcher, which has to load each image into each context.
+        let (_, client) = cuda_client()?.unwrap();
+        // SAFETY: The session only executes the kernels above with buffers owned by PJRT and never captures graphs.
+        let provider = unsafe { runtime_provider() };
+        let extensions = RuntimeExtensions::new().with_provider(provider)?;
+        let session = Session::builder().client(client).runtime_extensions(extensions).build()?;
+
+        let mut results = Vec::new();
+        for (index, device) in client.addressable_devices()?.iter().take(2).enumerate() {
+            let mesh = DeviceMesh::new(LogicalMesh::new(vec![])?, vec![Device::from_pjrt(device)?])?;
+            let inputs = shapes.map(|shape| {
+                let values = (0..shape[0] * shape[1]).map(|element| (element * element + index) as i32);
+                let r#type = ArrayType::new_static(DataType::I32, shape);
+                CoreArray::from_elements(r#type, &values.collect::<Vec<_>>()).unwrap()
+            });
+
+            // One program calls the kernel for both shapes.
+            let calls = kernels.each_ref().map(|(_, call)| call.clone());
+            let compiled = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+                move |_, _, arguments| {
+                    let calls = calls.iter().zip(&arguments);
+                    let results = calls.map(|(call, argument)| CustomCall::custom_call(call, [argument]));
+                    Ok(results.collect::<Result<Vec<_>, _>>()?.concat())
+                },
+                vec![],
+                inputs.iter().map(|input| Type::Array(input.r#type().into_owned())).collect(),
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap()
+            .lower(&session)?
+            .compile(&session)?;
+            let arguments = inputs
+                .iter()
+                .map(|input| {
+                    let (r#type, bytes) = (input.r#type().into_owned(), input.storage_bytes());
+                    Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes).map(Value::Array)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let outputs = compiled.executable().execute(&session, arguments)?;
+            results.push((inputs, outputs));
+        }
+
+        assert_eq!(results.len(), 2);
+        for (inputs, outputs) in results {
+            for (((definition, _), input), output) in kernels.iter().zip(inputs).zip(outputs) {
+                let expected = definition.interpret(vec![input], 1).unwrap().remove(0);
+                assert_eq!(output.as_array().unwrap().copy_to_host()?, expected);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_cuda_envelope_decode_rejects_invalid_buffer_metadata() {
         let definition = definition();
@@ -3241,6 +3615,17 @@ pub(crate) mod tests {
             ),
         ));
 
+        assert_eq!(metadata.get("cluster"), None);
+        let mut invalid = metadata.clone();
+        invalid["cluster"] = json!([2, 0, 1]);
+        assert!(matches!(
+            decode(&invalid),
+            Err(KernelCallError::Platform(error)) if matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error::InvalidArgument { message, .. }) if message == "CUDA cluster dimensions must be non-zero",
+            ),
+        ));
+
         let mut extra = metadata.clone();
         extra["argument_bindings"][0]["ReadWrite"]["unexpected"] = true.into();
         assert!(matches!(decode(&extra), Err(KernelCallError::Payload(error)) if error.is_data()));
@@ -3253,6 +3638,51 @@ pub(crate) mod tests {
                     if message == format!("CUDA custom call adapter does not support `{name}` array buffers"),
             ));
         }
+    }
+
+    #[test]
+    fn test_cuda_envelope_decode_rejects_invalid_tensor_maps() {
+        let definition = matrix_definition();
+        let verified = definition.verify().unwrap();
+        let artifact = artifact([CudaKernelParameterType::TensorMap, CudaKernelParameterType::DevicePointer]);
+        let adapter = CudaKernelCustomCallAdapter::from_parameters(CUDA_KERNEL_CUSTOM_CALL_TARGET, matrix_bindings());
+        let operation = adapter.custom_call(&verified, &artifact).unwrap();
+        let metadata = serde_json::to_value(envelope(&operation)).unwrap();
+
+        let decode = |metadata: &JsonValue| {
+            let metadata = serde_json::to_vec(metadata).unwrap();
+            let digest = CudaEnvelope::digest(&metadata, artifact.bytes());
+            CudaEnvelope::decode(&metadata, artifact.bytes(), digest.as_bytes()).map(|site| site.artifact)
+        };
+        assert_eq!(decode(&metadata).unwrap(), artifact);
+
+        // A layout must be valid and stay inside the array that the same metadata declares.
+        for (field, value, expected) in [
+            (
+                "tile",
+                json!([3, 4]),
+                "the innermost dimension of a CUDA tensor map tile must span a multiple of 16 bytes, got 12",
+            ),
+            (
+                "element_type",
+                json!("F32"),
+                "a CUDA tensor map of `f32` elements cannot describe an array of `i32` elements",
+            ),
+            ("dimensions", json!([4, 9]), "a CUDA tensor map covers 144 bytes, exceeding the 128 bytes of its array"),
+            ("strides", json!([32]), "a CUDA tensor map covers 240 bytes, exceeding the 128 bytes of its array"),
+        ] {
+            let mut invalid = metadata.clone();
+            invalid["parameters"][0]["TensorMap"]["layout"][field] = value;
+            assert_eq!(decode(&invalid).unwrap_err().to_string(), expected);
+        }
+
+        let mut missing = metadata;
+        missing["parameters"][0]["TensorMap"]["array"] = 1.into();
+        assert!(matches!(
+            decode(&missing),
+            Err(KernelCallError::Invalid { message })
+                if message == "CUDA parameter mapping names array 1, but the kernel has 1",
+        ));
     }
 
     #[test]
@@ -3425,13 +3855,14 @@ pub(crate) mod tests {
         let mut outputs =
             [Some(scalar_buffer(XLA_FFI_DataType_S32, 0x10)), Some(scalar_buffer(XLA_FFI_DataType_S32, 0x30))];
 
+        let launcher = test_launcher_for_version(CudaVersion::CUDA_12_0);
         with_cuda_test_frame(&fields, &mut inputs, &mut outputs, |frame| {
             // A stateless invocation decodes the frame without an instantiation callback.
             let site = CudaCallSite::from_frame(frame).unwrap();
             assert_eq!(site.artifact, artifact);
 
             // SAFETY: The mock only compares opaque addresses and never submits the arguments to CUDA.
-            let arguments = unsafe { site.arguments(frame) };
+            let arguments = unsafe { site.arguments(frame, &launcher) };
             assert_eq!(
                 arguments,
                 Ok(vec![
@@ -3457,7 +3888,7 @@ pub(crate) mod tests {
                 let site = CudaCallSite::from_frame(frame).unwrap();
 
                 // SAFETY: The mock reads descriptor metadata without dereferencing or submitting its addresses.
-                let arguments = unsafe { site.arguments(frame) };
+                let arguments = unsafe { site.arguments(frame, &launcher) };
                 assert!(matches!(
                     arguments,
                     Err(FfiError::InvalidArgument { message, .. })
@@ -3465,6 +3896,57 @@ pub(crate) mod tests {
                 ));
             });
         }
+    }
+
+    #[test]
+    fn test_cuda_call_site_arguments_tensor_map() {
+        let definition = matrix_definition();
+        let verified = definition.verify().unwrap();
+        let bindings = matrix_bindings();
+        let CudaKernelParameterBinding::TensorMap { layout, .. } = &bindings[0] else { unreachable!() };
+        let call_site = |bindings: &[CudaKernelParameterBinding]| {
+            let artifact = artifact(bindings.iter().map(CudaKernelParameterBinding::r#type).collect::<Vec<_>>());
+            let operation = CudaKernelCustomCallAdapter::from_parameters(CUDA_KERNEL_CUSTOM_CALL_TARGET, bindings)
+                .custom_call(&verified, &artifact)
+                .unwrap();
+            let (envelope, artifact) = CudaEnvelope::from_operation(&operation).unwrap();
+            CudaCallSite { envelope, artifact, buffer_types: vec![FfiBufferType::I32] }
+        };
+        let site = call_site(&bindings);
+        let launcher = test_launcher_for_version(CudaVersion::CUDA_12_0);
+
+        let dimensions = [8i64, 4];
+        let buffer = |address| {
+            let mut buffer = scalar_buffer(XLA_FFI_DataType_S32, address);
+            buffer.rank = 2;
+            buffer.dimensions = dimensions.as_ptr();
+            Some(buffer)
+        };
+
+        // The instantiated call site encodes a new map when the buffers move.
+        for address in [0x100, 0x200] {
+            let pointer = test_device_pointer(address);
+            with_cuda_test_frame(&[], &mut [buffer(address)], &mut [buffer(address)], |frame| {
+                assert_eq!(
+                    // SAFETY: The mock only stores opaque addresses and never submits the arguments to CUDA.
+                    unsafe { site.arguments(frame, &launcher) },
+                    Ok(vec![launcher.encode_tensor_map(pointer, layout).unwrap().into(), pointer.into()]),
+                );
+            });
+        }
+
+        // The alias check covers an array that only a tensor map names.
+        let map_site = call_site(&bindings[..1]);
+        with_cuda_test_frame(&[], &mut [buffer(0x100)], &mut [buffer(0x200)], |frame| {
+            for site in [&site, &map_site] {
+                assert!(matches!(
+                    // SAFETY: The mock only compares opaque addresses.
+                    unsafe { site.arguments(frame, &launcher) },
+                    Err(FfiError::InvalidArgument { message, .. })
+                        if message == "CUDA read-write kernel parameter buffer is not aliased in place",
+                ));
+            }
+        });
     }
 
     #[test]
@@ -3482,7 +3964,8 @@ pub(crate) mod tests {
         assert!(matches!(
             runtime.validate(&foreign_mesh),
             Err(XlaError::KernelCall(KernelCallError::Invalid { message }))
-                if message == "kernel execution requires every mesh device to be addressable by the submitting client",
+                if message
+                    == "kernel execution requires the submitting client to address every mesh device of its process",
         ));
         Ok(())
     }

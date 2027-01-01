@@ -68,6 +68,12 @@ identifying equivalent schedules. The tuner keeps those requests separate. Of se
 keeps only the first, so requesting two ignored stages would cost no additional measurement. Listing exactly the same
 schedule twice is an error.
 
+For example, a Mosaic GPU kernel that copies a scalar has no rows to reduce. Requesting four partial sums with
+`Options::with_row_reduction` leaves its code generation key unchanged. A new scratch limit still changes the tuning
+key even if the copy fits both budgets. Keep the limit fixed when comparing [loop schedules][loop-schedules]. When
+comparing [arithmetic policies][arithmetic] for attention, check the output and gradients against your reference
+before timing each choice. A change in rounding can reach the pullback through the saved output.
+
 Computing cuTile's code generation key reads the installed `tileiras`, `ptxas` and `libnvvm` files without starting a
 compiler process. Without the toolkit, that query and construction of a live `KernelCompilerBinding` fail with an
 `Unavailable` error naming the missing file. That is why the first program stops at reporting settings and checking the
@@ -189,6 +195,10 @@ The default run also tries a live binding with a different cluster size. Expect
 run](../reference/platform-support.md#evidence) checked both the squares and this diagnostic using the original live
 binding for the successful load. It did not test rebuilding the binding from disk or running in a fresh process.
 
+The [Triton adapter tests](triton.md#reloading-a-compiled-kernel) exercise the receiving side in a new session with a
+compiler restored from its configuration. Both compilers require the original configuration key for deployment.
+Two schedules that share a timing trial can still need different bindings when loading their bundles.
+
 ## Choosing a Tile Size
 
 How many terms should a matrix product add to each output per iteration? A larger tile takes fewer iterations,
@@ -264,3 +274,6 @@ a fresh directory to measure again after changing the driver or other settings o
 - [Selecting a Warmed Program](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#selecting-a-warmed-program)
   chooses among several implementations of the same calculation at run time.
 - The [CUDA](cuda.md) chapter saves a cuTile artifact without XLA and launches it on a GPU.
+
+[arithmetic]: mosaic-gpu.md#choosing-the-arithmetic-for-attention
+[loop-schedules]: mosaic-gpu.md#choosing-a-loop-schedule

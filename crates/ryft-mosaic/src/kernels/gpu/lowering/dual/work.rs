@@ -49,6 +49,9 @@ pub(super) struct ProductLoop<'a> {
     /// Global parameter and transfer layout of the store that consumes `reduction`.
     destination: Reduction,
 
+    /// A reshape and transpose turn the tensor fragments into aligned, contiguous output groups.
+    contiguous: bool,
+
     /// Number of columns in each sum and in the reduction, which is 128, 256 or 512.
     channels: usize,
 
@@ -58,19 +61,6 @@ pub(super) struct ProductLoop<'a> {
     /// Number of block-scaled products among the five, which is zero, one or five. A single one is always the first
     /// projection.
     scaled: usize,
-}
-
-/// The position of a loop carry, the rows before quantization and the product added to the carry.
-#[derive(Copy, Clone)]
-struct Sum {
-    /// Index of the sum in the loop state, which applies to the inputs and the outputs of both the loop and its body.
-    position: usize,
-
-    /// Transformed matrix that the product reads on its left-hand side, before any block quantization.
-    rows: AtomId,
-
-    /// Product in the loop body that each iteration adds to the sum.
-    product: InstructionId,
 }
 
 impl<'a> ProductLoop<'a> {
@@ -167,7 +157,38 @@ impl<'a> ProductLoop<'a> {
 
         let unsupported = (store, "requires a product of transposed rows as the reduction input");
         let output = *instructions[store.index()].inputs().last().ok_or(unsupported)?;
-        let reduction = product(output).ok_or(unsupported)?;
+
+        // A two-block reduction can expose the exact layout of its tensor fragments as a permutation. An arbitrary
+        // transpose or reinterpretation would change the stored result.
+        let fragment_input = || {
+            let source = |atom| {
+                let instruction = &instructions[producers.get(atom)?];
+                let [input] = instruction.inputs() else { return None };
+                let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = instruction.operation() else {
+                    return None;
+                };
+                Some((*input, operation))
+            };
+
+            let (permuted, ArrayOperation::Reshape(_)) = source(output)? else { return None };
+            let (packed, ArrayOperation::Transpose(transpose)) = source(permuted)? else { return None };
+            let (input, ArrayOperation::Reshape(_)) = source(packed)? else { return None };
+            let parameter = &kernel.definition().operation().parameters()[destination.descriptor().0];
+            let shape = parameter.r#type().static_dimensions()?;
+            let axes = transpose.permutation().normalize(5).ok()?;
+
+            (split_products
+                && scaled == 0
+                && shape.get(1) == Some(&128)
+                && is_matrix(output, [128, 128])
+                && is_matrix(input, [128, 128])
+                && array(packed)?.static_dimensions()?.as_slice() == [2, 64, 2, 16, 4]
+                && axes == [0, 3, 2, 1, 4])
+            .then_some(input)
+        };
+
+        let contiguous = product(output).is_none();
+        let reduction = product(output).or_else(|| product(fragment_input()?)).ok_or(unsupported)?;
         let first = match product_axes(instructions[reduction.index()].operation()) {
             Some([1, 0]) => transpose_input(body, rows(reduction)?).ok_or(unsupported)?,
             Some([0, 0]) => rows(reduction)?,
@@ -193,6 +214,10 @@ impl<'a> ProductLoop<'a> {
             }
             _ => return Err(unsupported),
         };
+
+        if contiguous && height != 256 {
+            return Err((store, "contiguous tensor fragments require two full-height dense blocks"));
+        }
 
         // Place the sum that shares its rows with the reduction first, independent of instruction order.
         let unsupported = (id, "requires exactly two carried sums, one sharing its rows with the reduction");
@@ -263,6 +288,7 @@ impl<'a> ProductLoop<'a> {
             sums: [a, b],
             reduction,
             destination,
+            contiguous,
             channels,
             height,
             scaled,
@@ -309,6 +335,11 @@ impl<'a> ProductLoop<'a> {
         self.destination
     }
 
+    /// Whether each reduction writes an aligned group of consecutive output elements.
+    pub(super) fn contiguous(&self) -> bool {
+        self.contiguous
+    }
+
     /// Returns the number of columns in each sum and the reduction.
     pub(super) fn channels(&self) -> usize {
         self.channels
@@ -323,6 +354,19 @@ impl<'a> ProductLoop<'a> {
     pub(super) fn scaled(&self) -> usize {
         self.scaled
     }
+}
+
+/// The position of a loop carry, the rows before quantization and the product added to the carry.
+#[derive(Copy, Clone)]
+struct Sum {
+    /// Index of the sum in the loop state, which applies to the inputs and the outputs of both the loop and its body.
+    position: usize,
+
+    /// Transformed matrix that the product reads on its left-hand side, before any block quantization.
+    rows: AtomId,
+
+    /// Product in the loop body that each iteration adds to the sum.
+    product: InstructionId,
 }
 
 /// Returns the contracting axes of a product identified by the loop recognizer.

@@ -432,7 +432,12 @@ impl<'c, 't> Lowering<'c, 't> {
                         lowering.issue_tma(body, descriptor, &coordinates, destination, barrier, TmaLoad::Gather)?;
                     }
                 }
-                TmaWindow::Whole | TmaWindow::Rows(_) | TmaWindow::Swizzled(_) | TmaWindow::Interleaved(_) => {
+                TmaWindow::Whole
+                | TmaWindow::Rows(_)
+                | TmaWindow::Swizzled(_)
+                | TmaWindow::Interleaved(_)
+                | TmaWindow::Folded { .. }
+                | TmaWindow::PackedRows { .. } => {
                     unreachable!()
                 }
             }

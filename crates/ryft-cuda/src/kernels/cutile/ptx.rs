@@ -257,6 +257,12 @@ impl PtxKernel {
             }
         }
 
+        // Entries without a declaration keep the digests that existing manifests and tuning keys contain. The length
+        // distinguishes a cluster of 12 bytes from another tensor map of 16 bytes.
+        for dimension in self.artifact.cluster().into_iter().flatten() {
+            digest.update(dimension.to_le_bytes());
+        }
+
         hex::encode(digest.finalize())
     }
 
@@ -445,17 +451,21 @@ mod tests {
         let artifact = ptx_artifact(PtxKernel::abi(&kernel, false, 0).unwrap(), 1);
         let launch = artifact.launch_dimensions().with_dynamic_shared_memory_bytes(256);
         let aligned = artifact.clone().with_pointer_alignment(64).unwrap();
+        let clustered = artifact.clone().with_cluster([1; 3]).unwrap();
 
         // SAFETY: The fixtures are only hashed. The PTX image is never compiled or executed.
         let binding = unsafe { PtxKernel::bind(&kernel, artifact.clone()) }.unwrap();
         // SAFETY: Only the declared pointer alignment changes in this metadata fixture.
         let aligned = unsafe { PtxKernel::bind(&kernel, aligned) }.unwrap();
+        // SAFETY: Only the declared cluster changes in this metadata fixture.
+        let clustered = unsafe { PtxKernel::bind(&kernel, clustered) }.unwrap();
         // SAFETY: Only the declared launch dimensions change in this metadata fixture.
         let resized = unsafe { PtxKernel::bind(&kernel, artifact.with_launch_dimensions(launch)) }.unwrap();
         // SAFETY: The alternative body has the same ABI and is used only to check the digest.
         let rebound = unsafe { PtxKernel::bind(&other, artifact) }.unwrap();
         assert_eq!(binding.digest(), binding.clone().digest());
         assert_ne!(binding.digest(), aligned.digest());
+        assert_ne!(binding.digest(), clustered.digest());
         assert_ne!(binding.digest(), resized.digest());
         assert_ne!(binding.digest(), rebound.digest());
     }

@@ -9,7 +9,7 @@ use std::time::Instant;
 use ryft::cuda::kernels::cutile;
 use ryft::cuda::xla::{CuTileCustomCallAdapter, runtime_provider};
 use ryft::kernels::KernelSchedule;
-use ryft::mosaic::kernels::gpu;
+use ryft::mosaic::kernels::gpu::{Compiler, Exponential, Launch, Mma, Options, Target};
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 use ryft::pjrt::{Device, Value as PjrtValue};
 use ryft::xla::{CompilationOptions, KernelCompilerBinding, Platform, RuntimeExtensions, Session, Type, Value};
@@ -83,7 +83,7 @@ impl Case {
     fn binding(&self, device: &Device<'_>) -> Result<KernelCompilerBinding> {
         let schedule = KernelSchedule::new();
         if self.backend.is_mosaic() {
-            let mut target = gpu::Target::new(10, 0)?;
+            let mut target = Target::new(10, 0)?;
             if let Some(PjrtValue::I64(bytes)) = device.attributes()?.get("shared_memory_per_block_optin")
                 && *bytes > 0
             {
@@ -92,12 +92,12 @@ impl Case {
 
             let stages = if self.size == 256 { 3 } else { 2 };
             let binding = KernelCompilerBinding::new(
-                gpu::Compiler,
+                Compiler,
                 target.clone(),
-                gpu::Options::default()
-                    .with_launch(gpu::Launch::new(192)?)
-                    .with_mma(gpu::Mma::Tmem)
-                    .with_approximate_exp(true),
+                Options::default()
+                    .with_launch(Launch::new(192)?)
+                    .with_mma(Mma::Tmem)
+                    .with_exponential(Exponential::Approximate),
                 schedule.with_pipeline_stages(NonZeroUsize::new(stages).unwrap()),
                 MosaicGpuCustomCallAdapter,
                 1024,

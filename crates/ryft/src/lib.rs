@@ -17,9 +17,9 @@
 //! The `checkpoints` feature exposes `ryft::checkpoints`, which saves and restores training state with safetensors.
 //! With `xla`, you can save and restore device arrays directly. The `zarr` feature enables `checkpoints` and adds
 //! Zarr support. Enable `zstd` to compress Zarr chunks with Zstandard. The `object-store` feature exposes
-//! `ryft::ObjectStoreFileSystem`, which stores files and checkpoints in object stores such as S3. The `hugging-face`
-//! feature exposes `ryft::HuggingFaceFileSystem`, which reads and writes models and datasets on the Hugging Face Hub.
-//! Neither of them enables `checkpoints`.
+//! `ryft::ObjectStoreFileSystem`, which stores files and checkpoints in object stores such as S3. Enable `s3` to open
+//! `s3://` URLs with [`FileSystemPath::parse`]. The `hugging-face` feature exposes `ryft::HuggingFaceFileSystem`, which
+//! reads and writes models and datasets on the Hugging Face Hub. Enable `checkpoints` separately for checkpointing.
 //!
 //! The `datasets` feature exposes `ryft::datasets`, which shuffles, packs and loads training examples. It reads JSON
 //! Lines, Parquet and Arrow files. With `hugging-face`, it also opens datasets on the Hugging Face Hub by their names.
@@ -32,9 +32,10 @@
 //! features to use either launcher without XLA. The `xla` feature exposes `ryft::xla`, `ryft::mlir` and `ryft::pjrt`
 //! and adds the XLA adapters for the enabled launchers.
 //!
-//! The `cuda-12` and `cuda-13` features enable `cuda` and `xla` and select the corresponding CUDA PJRT plugin.
-//! The `rocm-10` feature enables `rocm` and `xla` and selects the ROCm PJRT plugin. The `cutile` feature enables
-//! `cuda` and `xla` and adds the cuTile compiler. The `mosaic` feature enables XLA and exposes `ryft::mosaic`,
+//! The `cuda-12` and `cuda-13` features enable `cuda` and `xla` and select the corresponding CUDA PJRT plugin. The
+//! `rocm-10` feature enables `rocm` and `xla` and selects the ROCm PJRT plugin. The `cutile` feature enables `cuda` and
+//! `xla` and adds the cuTile compiler. The `ptx` feature enables `cuda` and adds `ryft::cuda::kernels::ptx` for writing
+//! CUDA kernels in Rust, at the level of PTX instructions. The `mosaic` feature enables XLA and exposes `ryft::mosaic`,
 //! including builders for scheduling individual loops.
 //!
 //! The `triton` feature exposes `ryft::triton`. Enable `cuda`, `rocm` or both to select the artifact backends and

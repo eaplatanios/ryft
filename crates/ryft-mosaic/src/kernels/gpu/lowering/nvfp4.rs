@@ -409,11 +409,17 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::{Context, ValueRef};
 
+    #[cfg(feature = "xla")]
+    use ryft_core::{Array, f8e4m3fn};
+
     use crate::kernels::gpu::authoring::nvfp4_matmul;
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, producer};
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::tests::{dense_definition, operations};
     use crate::kernels::gpu::{Compiler, Options, Target};
+
+    #[cfg(feature = "xla")]
+    use crate::kernels::gpu::tests::{check_gpu_kernel, gpu_binding, gpu_session, is_trap, try_run_gpu_kernel};
 
     use super::*;
 
@@ -483,6 +489,53 @@ mod tests {
             output.write(&result[0])
         })
         .unwrap()
+    }
+
+    /// Returns inputs for a kernel from [`definition`] whose products and sums are exact in `F32`. Exchanging rows,
+    /// elements, scales or sparse selectors changes the result.
+    #[cfg(feature = "xla")]
+    fn inputs(operation: GpuOperation, rows: usize, columns: usize, packed_width: usize) -> Vec<Array> {
+        let (sparse, tensor_scale) = match operation {
+            GpuOperation::Nvfp4 { tensor_scale } => (false, tensor_scale),
+            GpuOperation::Nvfp4Sparse { tensor_scale } => (true, tensor_scale),
+            _ => unreachable!(),
+        };
+        let packed = |rows: usize, width: usize, seed: usize| {
+            let hash = |row: usize, byte: usize| {
+                let row = ((row * seed + 1) as u32).wrapping_mul(0x9e37_79b1);
+                ((row ^ ((byte + seed) as u32).wrapping_mul(0x85eb_ca77)) >> 13) as u8
+            };
+            let values = (0..rows * width).map(|index| hash(index / width, index % width)).collect();
+            Array::matrix(rows, width, values).unwrap()
+        };
+        let scales = |rows: usize, seed: usize, values: [f32; 4]| {
+            let width = packed_width / 8;
+            let scale = |index: usize| {
+                let (row, group) = (index / width, index % width);
+                f8e4m3fn::from_f32(values[(row * seed + row / 8 + group * seed + group / 4) % 4]).unwrap()
+            };
+            Array::matrix(rows, width, (0..rows * width).map(scale).collect()).unwrap()
+        };
+
+        let mut inputs = vec![
+            packed(rows, packed_width, 3),
+            packed(columns, if sparse { 2 * packed_width } else { packed_width }, 7),
+            scales(rows, 1, [0.5, -1.0, 2.0, -3.0]),
+            scales(columns, 3, [1.0, -0.5, 3.0, -2.0]),
+            Array::matrix(rows, columns, (0..rows * columns).map(|index| (index % 5) as f32 - 2.0).collect()).unwrap(),
+        ];
+        if sparse {
+            let width = packed_width / 2;
+            let selector = |index: usize| {
+                let (row, chunk) = (index / width, index % width);
+                [0x4u8, 0x8, 0x9, 0xc, 0xd, 0xe][(row + row / 8 + chunk) % 6]
+            };
+            inputs.push(Array::matrix(rows, width, (0..rows * width).map(selector).collect()).unwrap());
+        }
+        if tensor_scale {
+            inputs.push(Array::scalar(0.5f32).unwrap());
+        }
+        inputs
     }
 
     /// Checks that successive source bytes feed the register from the least significant bits upward.
@@ -754,5 +807,46 @@ mod tests {
             assert_eq!(addends, ["scf.for"; 4]);
             assert_serializes(&module);
         }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 12.0 or 12.1 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_nvfp4_gpu() {
+        let session = gpu_session();
+        let binding = gpu_binding(&session, Options::default(), KernelSchedule::default());
+        for (rows, columns, packed_width, tensor_scale) in
+            [(16, 8, 32, true), (32, 16, 64, true), (16, 8, 32, false), (32, 16, 64, false)]
+        {
+            for operation in [GpuOperation::Nvfp4 { tensor_scale }, GpuOperation::Nvfp4Sparse { tensor_scale }] {
+                let mut inputs = inputs(operation, rows, columns, packed_width);
+                let definition = definition(operation, rows, columns, packed_width);
+                check_gpu_kernel(&session, &definition, binding.clone(), &inputs, 0.0);
+
+                // The lowering folds the sign of each scale into the packed elements. A negative NaN must survive.
+                let mut scales = inputs[2].elements::<f8e4m3fn>().unwrap();
+                scales[0] = f8e4m3fn::from_bits(0xff);
+                inputs[2] = Array::matrix(rows, packed_width / 8, scales).unwrap();
+                check_gpu_kernel(&session, &definition, binding.clone(), &inputs, 0.0);
+            }
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "traps on a GPU with compute capability 12.0 or 12.1, so run it alone with PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_nvfp4_sparse_invalid_metadata_gpu() {
+        let operation = GpuOperation::Nvfp4Sparse { tensor_scale: true };
+        let mut inputs = inputs(operation, 16, 8, 32);
+        let definition = definition(operation, 16, 8, 32);
+
+        // Both selectors of the first group name the same pair.
+        let mut selectors = inputs[5].elements::<u8>().unwrap();
+        selectors[0] = 0x5;
+        inputs[5] = Array::matrix(16, 16, selectors).unwrap();
+
+        let session = gpu_session();
+        let binding = gpu_binding(&session, Options::default(), KernelSchedule::default());
+        assert!(is_trap(&try_run_gpu_kernel(&session, &definition, binding, &inputs).unwrap_err()));
     }
 }

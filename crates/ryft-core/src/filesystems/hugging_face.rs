@@ -20,8 +20,9 @@
 //!
 //! A revision is a branch, a tag or a commit. The first operation looks up its commit and lists all files of the
 //! repository at that commit. This takes one request per 1,000 files and directories. Later operations use the same
-//! commit until this file system or one of its clones publishes a change. Use [`HuggingFaceFileSystem::pinned`] to
-//! keep reading the same files across those changes. Create another file system to see changes by other clients.
+//! commit until this file system or one of its clones changes a file or finds a conflict in
+//! [`FileSystem::compare_and_swap`]. Use [`HuggingFaceFileSystem::pinned`] to keep reading the same files across those
+//! changes. Create another file system to see changes by other clients.
 //!
 //! [`HuggingFaceFileSystem::commit`] returns the commit. Record it if you want to read the same files again later.
 //!
@@ -49,9 +50,14 @@
 //! its clones read from it. The first operation then lists the files again.
 //!
 //! The Hub rejects a commit with [`FileSystemError::Conflict`] if someone else has changed the branch since the commit
-//! that the file system reads. Create another file system to continue from the updated branch.
-//! [`FileSystem::compare_and_swap`] has the same condition, so it fails after any other change to the branch. If the
-//! Hub does not answer a request for a commit, the file system checks whether the commit exists before it tries again.
+//! that the file system reads. Create another file system to continue from the updated branch. If the Hub does not
+//! answer a request for a commit, the file system checks whether the commit exists before it tries again.
+//!
+//! [`FileSystem::compare_and_swap`] only depends on the contents of its own file. After a conflict, the file
+//! system and its clones move to the latest commit of the branch, and the operation starts again. It only returns
+//! [`FileSystemError::Conflict`] if the file itself is different there, or after five attempts if the branch keeps
+//! changing. In both cases, reading the file returns its contents at the latest commit. A [`Publication`] that started
+//! before the move fails with a conflict, because it depends on all files of its commit.
 //!
 //! Call [`HuggingFaceFileSystem::with_pull_request`] to open a pull request instead of changing the branch. You cannot
 //! change files if the revision is a commit.
@@ -239,6 +245,37 @@ impl HuggingFaceFileSystem {
         Self::new("datasets", name.into())
     }
 
+    /// Opens the repository in a `location` that starts with `hf://`. Also returns the path within the repository.
+    pub(super) fn parse(location: &str) -> Result<(Self, PathBuf), FileSystemError> {
+        let parts = location.strip_prefix("hf://").unwrap_or(location).split('/').collect::<Vec<_>>();
+        let (kind, parts) = match parts.as_slice() {
+            ["datasets", parts @ ..] => ("datasets", parts),
+            parts => ("models", parts),
+        };
+
+        let invalid_location = || FileSystemError::InvalidArgument {
+            message: format!(
+                "`{location}` does not have the form `hf://owner/name@revision/path` or \
+                 `hf://datasets/owner/name@revision/path`, where each `/` in the revision is `%2F`",
+            ),
+        };
+
+        // The Hub also has spaces and buckets, which this file system does not support. The revision `refs` is only the
+        // beginning of a name such as `refs/pr/1`, whose other parts would become the path.
+        let [owner, name, path @ ..] = parts else { return Err(invalid_location()) };
+        let (name, revision) = name.split_once('@').unwrap_or((name, "main"));
+        if ["", "spaces", "buckets"].contains(owner) || name.is_empty() || ["", "refs"].contains(&revision) {
+            return Err(invalid_location());
+        }
+
+        let mut filesystem = Self::new(kind, format!("{owner}/{name}"))?.with_revision(revision.replace("%2F", "/"));
+        if env::var_os("HF_TOKEN").is_some_and(|token| !token.is_empty()) {
+            filesystem = filesystem.with_token_from_environment()?;
+        }
+
+        Ok((filesystem, path.iter().collect()))
+    }
+
     /// Creates a file system for the repository `name` of the given `kind`.
     fn new(kind: &'static str, name: String) -> Result<Self, FileSystemError> {
         let client = Self::client(READ_TIMEOUT)
@@ -416,6 +453,19 @@ impl HuggingFaceFileSystem {
         Ok(self.snapshot()?.files.keys().cloned().collect())
     }
 
+    /// Returns the Git hash of the file at `path`, which is one of [`Self::files`]. It identifies the contents of the
+    /// file, so it stays the same in later commits until the file changes. This does not download the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileSystemError::Io`] if the file does not exist or if the repository or the revision cannot be
+    /// accessed.
+    pub fn blob_id(&self, path: &str) -> Result<String, FileSystemError> {
+        let snapshot = self.snapshot()?;
+        let file = snapshot.files.get(path).ok_or_else(|| io_error(Path::new(path), "no such file"))?;
+        Ok(file.blob_id.clone())
+    }
+
     /// Returns the metadata at the start of the model or dataset card, or [`None`] if the repository has no metadata.
     /// Only define the fields of `T` that you need.
     ///
@@ -503,6 +553,20 @@ impl HuggingFaceFileSystem {
         }
     }
 
+    /// Continues from the latest commit of the branch. Returns whether it is not the given `commit`.
+    fn refresh(&self, commit: &str) -> Result<bool, FileSystemError> {
+        // Clones must not create a commit between the request and the update, which would then go back to an older one.
+        let _guard = self.commits.lock().unwrap_or_else(PoisonError::into_inner);
+        let latest = self.runtime.block_on(self.load_revision(&self.branch()))?.commit;
+        let is_new = latest != commit;
+        let mut head = self.head();
+        if head.commit.as_ref() != Some(&latest) {
+            head.commit = Some(latest);
+            head.snapshot = None;
+        }
+        Ok(is_new)
+    }
+
     /// Locks the state of the revision.
     fn head(&self) -> MutexGuard<'_, Head> {
         self.head.lock().unwrap_or_else(PoisonError::into_inner)
@@ -543,6 +607,9 @@ impl HuggingFaceFileSystem {
 
             /// Size in bytes.
             size: u64,
+
+            /// Hash that Git computes from the contents.
+            oid: String,
         }
 
         let Revision { commit, card } = self.load_revision(revision).await?;
@@ -553,7 +620,7 @@ impl HuggingFaceFileSystem {
         loop {
             let (headers, entries) = self.request::<Vec<Entry>>(&url, None).await?;
             let entries = entries.into_iter().filter(|entry| entry.kind == "file");
-            files.extend(entries.map(|entry| (entry.path, entry.size)));
+            files.extend(entries.map(|entry| (entry.path, SnapshotFile { size: entry.size, blob_id: entry.oid })));
             match next_page(&headers) {
                 Some(next) => url = url.join(next).map_err(|error| self.error(error))?,
                 None => break,
@@ -860,7 +927,7 @@ impl FileSystem for HuggingFaceFileSystem {
     fn list(&self, path: &Path, mode: ListingMode) -> Result<Vec<DirectoryEntry>, FileSystemError> {
         let name = child_names(path)?.join("/");
         let snapshot = self.snapshot()?;
-        let files = descendants(&snapshot.files, &name).map(|(path, size)| (path, *size));
+        let files = descendants(&snapshot.files, &name).map(|(path, file)| (path, file.size));
         list_files(path, mode, &name, files)
     }
 
@@ -930,15 +997,27 @@ impl FileSystem for HuggingFaceFileSystem {
         expected: Option<&[u8]>,
         replacement: &[u8],
     ) -> Result<(), FileSystemError> {
-        // The commit fails if a clone has created another one since this function read the file.
         let context = TransferContext::default();
-        let commit = HuggingFaceCommit::new(self, path)?;
-        let current = if commit.exists(path)? { Some(commit.read(path)?) } else { None };
-        if current.as_deref() != expected {
-            return Err(FileSystemError::Conflict { path: path.display().to_string() });
+        let mut attempt = 0;
+        loop {
+            let commit = HuggingFaceCommit::new(self, path)?;
+            let current = if commit.exists(path)? { Some(commit.read(path)?) } else { None };
+            let result = if current.as_deref() == expected {
+                commit.write(path, replacement, &context)?;
+                commit.publish(Some(&commit.base.commit), DEFAULT_COMMIT_MESSAGE, &context)
+            } else {
+                Err(FileSystemError::Conflict { path: path.display().to_string() })
+            };
+
+            // The branch can have moved since this file system loaded it, and the Hub then rejects the commit even if
+            // the changes are to other files. Compare the file again at the latest commit.
+            attempt += 1;
+            match result {
+                Err(FileSystemError::Conflict { .. })
+                    if self.refresh(&commit.base.commit)? && attempt < MAXIMUM_ATTEMPT_COUNT => {}
+                result => return result,
+            }
         }
-        commit.write(path, replacement, &context)?;
-        commit.publish(Some(&commit.base.commit), DEFAULT_COMMIT_MESSAGE, &context)
     }
 
     fn writer(&self, path: &Path, context: &TransferContext) -> Result<Box<dyn FileWriter>, FileSystemError> {
@@ -1489,7 +1568,7 @@ impl HuggingFaceCommitChanges {
         match self.files.get(name) {
             Some(HuggingFaceFileChange::Remove) => None,
             Some(change) => Some(change.size()),
-            None => self.base.files.get(name).copied(),
+            None => self.base.files.get(name).map(|file| file.size),
         }
     }
 
@@ -1502,7 +1581,7 @@ impl HuggingFaceCommitChanges {
     fn descendants(&self, name: &str) -> impl Iterator<Item = (&str, u64)> {
         let unchanged = descendants(&self.base.files, name)
             .filter(|(path, _)| !self.files.contains_key(*path))
-            .map(|(path, size)| (path, *size));
+            .map(|(path, file)| (path, file.size));
         let changed = descendants(&self.files, name).filter_map(|(path, change)| match change {
             HuggingFaceFileChange::Remove => None,
             change => Some((path, change.size())),
@@ -1797,8 +1876,8 @@ struct Snapshot {
     /// Metadata of the model or dataset card, if any.
     card: Option<Value>,
 
-    /// Size of each file by its path within the repository.
-    files: BTreeMap<String, u64>,
+    /// Files by their paths within the repository.
+    files: BTreeMap<String, SnapshotFile>,
 
     /// Addresses of the files that were read last. Reading from them does not need a redirect. They are often signed
     /// and expire after some time, so they must not appear in errors or debug output.
@@ -1810,13 +1889,22 @@ impl Snapshot {
     fn file(self: &Arc<Self>, path: &Path) -> Result<RemoteFile, FileSystemError> {
         let name = child_names(path)?.join("/");
         match self.files.get(&name) {
-            Some(&size) => Ok(RemoteFile { snapshot: Arc::clone(self), name, size }),
+            Some(file) => Ok(RemoteFile { snapshot: Arc::clone(self), name, size: file.size }),
             None => Err(io_error(path, "no such file")),
         }
     }
 }
 
-/// File in a [`Snapshot`].
+/// Metadata of a file in a [`Snapshot`].
+struct SnapshotFile {
+    /// Size in bytes.
+    size: u64,
+
+    /// Hash that Git computes from the contents.
+    blob_id: String,
+}
+
+/// File in a [`Snapshot`] to read.
 struct RemoteFile {
     /// Snapshot that contains the file.
     snapshot: Arc<Snapshot>,
@@ -1863,7 +1951,7 @@ fn io_error<M: ToString>(path: &Path, message: M) -> FileSystemError {
 }
 
 /// Returns whether `name` is the root or a directory that contains some of the `files`.
-fn is_directory(files: &BTreeMap<String, u64>, name: &str) -> bool {
+fn is_directory(files: &BTreeMap<String, SnapshotFile>, name: &str) -> bool {
     name.is_empty() || descendants(files, name).next().is_some()
 }
 
@@ -2251,7 +2339,8 @@ mod tests {
             let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
             if path == format!("/api/datasets/team/data/tree/{COMMIT}") {
                 let page = query.strip_prefix("cursor=").map_or(0, |page| page.parse::<usize>().unwrap());
-                let mut entries = vec![json!({ "type": "directory", "path": format!("directory-{page}"), "size": 0 })];
+                let directory = format!("directory-{page}");
+                let mut entries = vec![json!({ "type": "directory", "path": directory, "size": 0, "oid": "unused" })];
                 entries.extend(FILES.chunks(2).nth(page).unwrap().iter().map(
                     |(path, contents)| json!({ "type": "file", "path": path, "size": contents.len(), "oid": "unused" }),
                 ));
@@ -2295,6 +2384,40 @@ mod tests {
             "https://huggingface.co/api/models/openai/gpt-oss-20b/revision/main",
         );
         assert_eq!(filesystem.viewer().as_str(), "https://datasets-server.huggingface.co/");
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_parse() {
+        let check = |location, kind: &str, revision: &str, directory| {
+            let path = FileSystemPath::parse(location).unwrap();
+            let filesystem = format!("{:?}", path.filesystem());
+            assert_eq!(path.path(), Path::new(directory));
+            assert!(filesystem.contains(&format!("kind: \"{kind}\", name: \"a/b\", revision: \"{revision}\"")));
+        };
+        check("hf://a/b", "models", "main", "");
+        check("hf://a/b@v1/c/d", "models", "v1", "c/d");
+        check("hf://datasets/a/b/c", "datasets", "main", "c");
+        check("hf://datasets/a/b@refs%2Fpr%2F1/c", "datasets", "refs/pr/1", "c");
+
+        for location in [
+            "hf://a",
+            "hf://datasets/a",
+            "hf://a/@v1",
+            "hf://a/b@/c",
+            "hf:///b",
+            "hf://spaces/a/b",
+            "hf://a/b@refs/pr/1",
+        ] {
+            assert_eq!(
+                FileSystemPath::parse(location),
+                Err(FileSystemError::InvalidArgument {
+                    message: format!(
+                        "`{location}` does not have the form `hf://owner/name@revision/path` or \
+                         `hf://datasets/owner/name@revision/path`, where each `/` in the revision is `%2F`",
+                    ),
+                }),
+            );
+        }
     }
 
     #[test]
@@ -2511,6 +2634,20 @@ mod tests {
     fn test_hugging_face_file_system_files() {
         let (filesystem, _hub, _downloads) = test_hub(download);
         assert_eq!(filesystem.files(), Ok(FILES.map(|(path, _)| path.to_string()).to_vec()));
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_blob_id() {
+        let hub = TestRepository::new();
+        let filesystem = hub.filesystem();
+        let [first, second] = ["data/a.txt", "data/b.txt"].map(|path| filesystem.blob_id(path).unwrap());
+        assert_eq!(first, "2e65efe2a145dda7ee51d1741299f848e5bf752e");
+
+        // Only the hash of the changed file is different in the next commit.
+        assert_eq!(filesystem.write(Path::new("data/b.txt"), b"c", &TransferContext::default()), Ok(()));
+        assert_eq!(filesystem.blob_id("data/a.txt"), Ok(first));
+        assert_ne!(filesystem.blob_id("data/b.txt"), Ok(second));
+        assert_eq!(filesystem.blob_id("data"), Err(io_error(Path::new("data"), "no such file")));
     }
 
     #[test]
@@ -2910,9 +3047,37 @@ mod tests {
         assert_eq!(first.compare_and_swap(path, Some(b"1"), b"2"), Ok(()));
         assert_eq!(first.read(path), Ok(b"2".to_vec()));
 
-        // Another process only finds out from the Hub that the file exists by now.
-        assert_eq!(second.compare_and_swap(path, None, b"3"), conflict("team/model"));
+        // Another process only finds out from the Hub that the file exists by now. It can then read the file.
+        assert_eq!(second.compare_and_swap(path, None, b"3"), conflict("latest"));
+        assert_eq!(second.read(path), Ok(b"2".to_vec()));
         assert_eq!(hub.commits().len(), 3);
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_compare_and_swap_after_other_changes() {
+        let hub = TestRepository::new();
+        let (first, second) = (hub.filesystem(), hub.filesystem());
+        let (path, other_path) = (Path::new("latest"), Path::new("other"));
+        assert_eq!(second.commit(), Ok(hub.commit(0)));
+        assert_eq!(first.compare_and_swap(path, None, b"1"), Ok(()));
+
+        // Changes to other files are not a conflict, and the commit keeps them.
+        assert_eq!(second.compare_and_swap(other_path, None, b"2"), Ok(()));
+        assert_eq!(second.read(path), Ok(b"1".to_vec()));
+        assert_eq!(first.compare_and_swap(path, Some(b"1"), b"3"), Ok(()));
+        assert_eq!(first.read(other_path), Ok(b"2".to_vec()));
+
+        // The file can also have the expected contents only in a later commit.
+        assert_eq!(second.compare_and_swap(path, Some(b"3"), b"4"), Ok(()));
+        assert_eq!(hub.commits().len(), 5);
+
+        // The branch changes during every attempt.
+        hub.take_commit_requests();
+        hub.respond([const { TestResponse::Overtaken }; MAXIMUM_ATTEMPT_COUNT as usize]);
+        let error = FileSystemError::Conflict { path: "team/model".to_string() };
+        assert_eq!(second.compare_and_swap(path, Some(b"4"), b"5"), Err(error));
+        assert_eq!(hub.take_commit_requests().len(), 5);
+        assert_eq!(second.read(path), Ok(b"4".to_vec()));
     }
 
     #[test]

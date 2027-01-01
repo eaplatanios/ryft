@@ -14,7 +14,9 @@ use ryft::ArrayType;
 #[cfg(feature = "mosaic")]
 use ryft::kernels::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelDefinition, KernelError, KernelSchedule};
 #[cfg(feature = "mosaic")]
-use ryft::mosaic::kernels::gpu::{Compiler, GpuExtension, LoopSchedule, Mma, Options, ProductSchedule, Target};
+use ryft::mosaic::kernels::gpu::{
+    Compiler, Exponential, GpuExtension, LoopSchedule, Mma, Options, ProductSchedule, Target,
+};
 #[cfg(feature = "mosaic")]
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 #[cfg(feature = "mosaic")]
@@ -185,7 +187,7 @@ where
 pub(super) fn configuration() -> (Options, KernelSchedule) {
     let options = Options::default()
         .with_mma(Mma::Tmem)
-        .with_approximate_exp(true)
+        .with_exponential(Exponential::Approximate)
         .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
     let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
     (options, schedule)

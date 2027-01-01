@@ -12,8 +12,8 @@ Python, JAX or a GPU. Each phase has its own requirements:
 | Phase       | What happens                            | What it needs                                      |
 |-------------|-----------------------------------------|----------------------------------------------------|
 | Lowering    | Ryft builds a TTIR module               | The `triton` feature on any host                   |
-| Compilation | The native Triton compiler emits PTX    | A native archive that contains the compiler        |
-| Execution   | The CUDA launcher runs the PTX          | A supported GPU and the matching PJRT plugin       |
+| Compilation | Triton emits PTX or HSACO               | A native archive that contains the compiler        |
+| Execution   | CUDA or HIP launches the kernel         | A supported GPU and the matching PJRT plugin       |
 
 On Linux, enabling `triton` together with `cuda-13`, `cuda-12` or `rocm-10` selects a GPU archive that contains the
 compiler. The ROCm archive compiles only for AMD. With the default archive selection, omitting those plugin features or
@@ -158,6 +158,23 @@ the buffer ABI that it generated. An executable restored from bytes or a hand-wr
 requires you to install the CUDA runtime provider yourself, an `unsafe` step whose obligations the [`ryft-triton`
 README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#loading-a-compiled-kernel) describes.
 
+### Reloading a Compiled Kernel
+
+Save the bytes from `compiler.configuration_key(&target, &options, &schedule)?` beside the
+[serialized XLA bundle](tuning-and-ahead-of-time-bundles.md#saving-and-loading-a-bundle). In a new session, use
+[`Compiler::from_configuration`][restore] with those bytes and rebuild the binding with the same target, options and
+schedule. The restored compiler can check compatibility and serve cache hits. A miss that needs new code requires a
+live compiler.
+
+The [CUDA adapter tests][tests] reload a tiled sum and an `F16` matrix product, then run each twice on the same
+inputs. One dot product adds 1 to 2,048. An `F16` result would round down to 2,048, so checking for 2,049 also
+checks `F32` accumulation. Try the [execution tests][execution] on a supported GPU. They also check that a binding
+for a different architecture fails before launch.
+
+For AMD, enable `triton,rocm-10`, select `Platform::Rocm` and use `Target::Rocm` for the device architecture. The ROCm
+XLA adapter accepts only `F32` buffers. Its reload test therefore uses a masked vector sum. Compiling the HSACO for
+`gfx90a` or `gfx942` on a host checks the artifact. Execution of the reload test on AMD hardware remains unverified.
+
 ## Further Examples
 
 - The [`ryft-triton` README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md) compiles a
@@ -166,3 +183,7 @@ README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.
 - [Mosaic GPU](mosaic-gpu.md) compiles it for supported NVIDIA GPUs through the CUDA plugin.
 - [Tuning and Ahead-of-Time Bundles](tuning-and-ahead-of-time-bundles.md) compares schedules with cuTile and saves a
   compiled kernel for later use. Triton schedules are passed to the binding in the same way.
+
+[execution]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#gpu-execution
+[restore]: ../api/ryft_triton/kernels/compiler/struct.Compiler.html#method.from_configuration
+[tests]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/src/xla.rs

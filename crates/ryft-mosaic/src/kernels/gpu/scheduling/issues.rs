@@ -89,7 +89,7 @@ impl MatrixOrder {
     ) -> Result<Self, Error> {
         let choices = schedule.split_product_settings(step)?;
         let early = choices.publication() == RowPublication::Early;
-        let reduction = step.body().only_reduction()?.product()?;
+        let reduction = step.body().only_reduction()?.layout_product()?;
         let (channels, panels, wide) = split_products::dimensions(step, projections, &reduction)?;
         Self::new(step, |issuer| {
             for issue in split_products::issues(channels, panels, early, wide, choices.order()) {

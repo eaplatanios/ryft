@@ -612,7 +612,7 @@ impl Pair {
 #[derive(Default)]
 pub(super) struct Placement {
     /// Whether a single-block pipeline can dedicate a second warpgroup to the next 128 rows.
-    pub(super) paired_rows: bool,
+    paired_rows: bool,
 
     /// Managed products by instruction.
     products: HashMap<InstructionId, Product>,
@@ -641,6 +641,11 @@ pub(super) struct Placement {
 }
 
 impl Placement {
+    /// Allows a second warpgroup to own rows 128 through 255 when planning single-block products.
+    pub(super) fn allow_paired_rows(&mut self) {
+        self.paired_rows = true;
+    }
+
     /// Returns whether this instruction owns a compiler-managed tensor memory product.
     pub(super) fn contains(&self, id: InstructionId) -> bool {
         self.products.contains_key(&id)
@@ -1416,6 +1421,17 @@ impl MatrixPlan {
         kernel: &VerifiedKernel<'_, Extension>,
         id: InstructionId,
     ) -> Option<Pair> {
+        self.pair_with_order(kernel, id, None)
+    }
+
+    /// With prefix publication each row group owns a single projection slot throughout the loop and the entire
+    /// invariant is in shared memory.
+    pub(super) fn pair_with_order<Extension: GpuExtension>(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        id: InstructionId,
+        publication: Option<SingleBlockOrder>,
+    ) -> Option<Pair> {
         let program = kernel.definition().body();
         let instruction = program.instruction(id).ok()?;
         if self.placement.peak != 0
@@ -1443,7 +1459,11 @@ impl MatrixPlan {
             return None;
         }
         let scaled = projection.scales.is_some();
-        if projection.rows == 256
+        if publication.is_some() {
+            if scaled || projection.data_type != DataType::BF16 || products.len() != 2 {
+                return None;
+            }
+        } else if projection.rows == 256
             && (scaled
                 || projection.data_type != DataType::BF16
                 || products.len() != 2
@@ -1594,22 +1614,26 @@ impl MatrixPlan {
             .then(|| swizzle_columns(product.data_type))
         });
         let scales = scaled.then(|| ScaleLayout::new(scale_columns, if ordinary_update { 0 } else { channels }));
-        let layout = SingleBlockLayout::new(
-            products.len(),
-            projection.channels,
-            projection.contraction,
-            projection.data_type,
-            scales.map(ScaleLayout::columns),
-            channels,
-            swizzle,
-        )?;
-        let layout = if projection.rows == 256 {
-            if channels != 128 {
-                return None;
-            }
-            layout.with_paired_rows()?
+        let layout = if let Some(order) = publication {
+            SingleBlockLayout::published(projection.rows, projection.channels, projection.contraction, channels, order)?
         } else {
-            layout
+            let layout = SingleBlockLayout::new(
+                products.len(),
+                projection.channels,
+                projection.contraction,
+                projection.data_type,
+                scales.map(ScaleLayout::columns),
+                channels,
+                swizzle,
+            )?;
+            if projection.rows == 256 {
+                if channels != 128 {
+                    return None;
+                }
+                layout.with_paired_rows()?
+            } else {
+                layout
+            }
         };
         let pair = Pair {
             first: Some(first),
@@ -1854,9 +1878,10 @@ impl Plan {
                 )
             } else if pair.update() == Some(id) {
                 let mut description = format!(
-                    "{}, paired products, resident sum in tensor memory columns 0..{}",
+                    "{}, paired products, resident sum in tensor memory columns {}..{}",
                     instruction,
-                    layout.sum_columns()
+                    layout.sum_start(),
+                    layout.sum_start() + layout.sum_columns()
                 );
 
                 if layout.groups() > 1 {
@@ -1875,6 +1900,17 @@ impl Plan {
 
                 let offset = if pair.first() == Some(id) { 0 } else { pair.width() };
                 let first = layout.intermediate(0) + offset;
+                if layout.slots() == 1 {
+                    return format!(
+                        "{}, {}, {} channels in tensor memory columns {}..{}, input in shared memory",
+                        instruction,
+                        rows,
+                        pair.width(),
+                        first,
+                        first + pair.width(),
+                    );
+                }
+
                 let second = layout.intermediate(1) + offset;
                 let (order, columns) = if pair.double_buffers_rows() {
                     ("double buffered by row group in", layout.stride())
@@ -1883,11 +1919,13 @@ impl Plan {
                 } else {
                     ("alternating between", pair.width())
                 };
+
                 let mut description = format!(
-                    "{}, {}, {} channels {order} tensor memory columns {}..{} and {}..{}",
+                    "{}, {}, {} channels {} tensor memory columns {}..{} and {}..{}",
                     instruction,
                     rows,
                     pair.width(),
+                    order,
                     first,
                     first + columns,
                     second,

@@ -151,11 +151,13 @@
 //! To bind a [`KernelDefinition`] directly, use [`KernelCallContext::call_kernel`] or, for projected arrays,
 //! [`KernelCallContext::call_projected_kernel`]. Both support any extension family the context can represent.
 //!
-//! XLA forward mode, linearization and reverse mode derive new kernels automatically for eligible portable calls with
-//! separate inputs and outputs. The [`differentiation`] module describes these kernels. Supply an explicit derivative
-//! for a kernel that updates an input in place. The `ryft_xla::KernelStagingContext` functions
-//! `stage_kernel_with_jvp`, `stage_kernel_with_vjp`, `stage_kernel_with_rules`, and `stage_kernel_with_fallback`
-//! attach explicit derivative rules or a pure fallback program.
+//! Forward mode, linearization and reverse mode derive new kernels automatically for eligible portable calls with
+//! separate inputs and outputs, both in programs over [`KernelOperation`] and in those of `ryft-xla`. The
+//! [`differentiation`] module describes these kernels. Supply an explicit derivative for a kernel that updates an input
+//! in place. [`composite`](ryft_core::composite) attaches one in both kinds of programs. In programs of `ryft-xla`, the
+//! `ryft_xla::KernelStagingContext` functions `stage_kernel_with_jvp`, `stage_kernel_with_vjp`,
+//! `stage_kernel_with_rules`, and `stage_kernel_with_fallback` attach explicit derivative rules
+//! or a pure fallback program.
 //!
 //! This crate does not re-export the `#[kernel]` macro, which is `ryft_macros::kernel` and is also available as
 //! `ryft::kernel` through the facade. The code that it generates names this crate through the `ryft` facade path

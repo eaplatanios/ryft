@@ -130,10 +130,6 @@ impl<'c, 't> PeerMemory<'c, 't> {
         globals: &[KernelValue<'c, 't>],
         outputs: &[usize],
     ) -> Result<(), Error> {
-        if outputs.is_empty() {
-            return Ok(());
-        }
-
         let location = lowering.location;
         let owner = append(block, arith::index_castui(rank, lowering.mlir_context.index_type(), location)?)?;
         // The ordinary arguments omit the counter input. Its local memref follows all the ordinary outputs.
@@ -170,7 +166,7 @@ impl<'c, 't> PeerMemory<'c, 't> {
     }
 
     /// Returns the row of a buffer in the address table, which starts with the inputs and the counters.
-    fn slot(&self, access: &PeerAccess) -> usize {
+    pub(super) fn slot(&self, access: &PeerAccess) -> usize {
         match access.buffer() {
             PeerBuffer::Input(_) => self.parameters[access.parameter()],
             PeerBuffer::Output(index) => self.counters + 1 + index,
@@ -223,6 +219,7 @@ impl<'c, 't> PeerMemory<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         transfer: &PeerTransfer,
         share: Option<(KernelValue<'c, 't>, usize)>,
+        shard: Option<KernelValue<'c, 't>>,
     ) -> Result<(), Error> {
         let location = lowering.location;
         let source = transfer.source();
@@ -255,7 +252,15 @@ impl<'c, 't> PeerMemory<'c, 't> {
         // kernel body.
         let mut addresses = |access: &PeerAccess, multicast: bool| {
             let slot = self.slot(access);
-            let offset = lowering.integer(block, 64, access.bytes().start as u64)?;
+            // Only the window shared by all ranks moves with the executing rank. The local argument already belongs
+            // to this device and the verified shard starts at byte zero in that argument.
+            let offset = match shard {
+                Some(rank) if access.owners().count_ones() > 1 => {
+                    Self::rank_offset(lowering, block, rank, access.bytes().len())?
+                }
+                _ => lowering.integer(block, 64, access.bytes().start as u64)?,
+            };
+
             if multicast {
                 // One address per buffer follows all the rows of unicast addresses.
                 let index = lowering.index(block, HEADER_WORDS + self.buffers * self.ranks + slot)?;

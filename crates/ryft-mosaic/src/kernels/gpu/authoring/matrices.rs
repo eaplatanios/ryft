@@ -292,13 +292,14 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, ArraySliceAxis, ArrayType, Broadcast, Compare, Context, ConvertElementType, DimensionToScalar, Mul,
-        ReferenceView, Select, Sub,
+        Add, ArrayIrOperation, ArraySliceAxis, ArrayType, Broadcast, Compare, Context, ConvertElementType,
+        DimensionToScalar, Mul, ReferenceView, Select, Sub,
     };
     use ryft_kernels::MappingExpression::{Constant, GridCoordinate};
     use ryft_kernels::{
-        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelDefinition, KernelError,
-        KernelParameter, KernelParameterAccess, KernelSchedule, ParameterWindow, VerifiedKernel,
+        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelCompilerConfiguration,
+        KernelDefinition, KernelError, KernelParameter, KernelParameterAccess, KernelSchedule, ParameterWindow,
+        VerifiedKernel,
     };
     use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
     use ryft_mlir::{
@@ -1472,6 +1473,106 @@ mod tests {
             let output = run_gpu_kernel(&session, &definition, binding, &inputs);
             assert_eq!(output.len(), expected.len());
             assert_eq!(output.iter().zip(expected).position(|(actual, expected)| actual != expected), None);
+        }
+    }
+
+    #[test]
+    fn test_tutorial_matmul_fixed_workers() {
+        let context = MlirContext::new();
+        let options = Options::default().with_tma(true);
+        let definition = matmul(DataType::F16, [4096, 4096, 1600], [256, 256, 64], Order::Grid);
+        let kernel = definition.verify().unwrap();
+        let resident = KernelSchedule::new().with_persistent_workers(NonZeroUsize::new(37).unwrap());
+        let key = |options: &Options| {
+            let report = Compiler.report(&kernel, &target(), options, &resident);
+            Compiler.code_generation_key(&target(), options, &report).unwrap()
+        };
+        let pinned = options.clone().with_launch(launch(2, 192));
+        assert_eq!(key(&options), key(&pinned));
+        for options in [&options, &pinned] {
+            let module = Compiler.module(&context, &kernel, &target(), options, &resident).unwrap();
+            let [gpu] = named_operations(&module, "gpu.launch");
+            assert_eq!(constant(gpu.operand_value(1).unwrap()), 74);
+            let _: [_; 16] = named_operations(&module, "nvvm.mbarrier.init");
+            let _: [_; 3] = named_operations(&module, "nvvm.cluster.wait");
+        }
+
+        // Keep a pinned store warpgroup, a requested depth and a tighter scratch budget. With 129 or more
+        // workers some pairs lack a second visit. A limit of 256 leaves the entire grid unchanged.
+        let deferred = options.clone().with_launch(launch(2, 256));
+        let depth = resident.with_pipeline_stages(NonZeroUsize::new(6).unwrap());
+        let crowded = resident.with_persistent_workers(NonZeroUsize::new(129).unwrap());
+        let full = resident.with_persistent_workers(NonZeroUsize::new(256).unwrap());
+        let limited = resident.with_maximum_scratch_bytes(229560);
+        let cases =
+            [(&deferred, &resident), (&options, &depth), (&options, &crowded), (&options, &full), (&options, &limited)];
+        for (choice, schedule) in cases {
+            let module = Compiler.module(&context, &kernel, &target(), choice, schedule).unwrap();
+            let _: [_; 13] = named_operations(&module, "nvvm.mbarrier.init");
+        }
+    }
+
+    #[test]
+    fn test_tutorial_matmul_shared_issuers() {
+        let context = MlirContext::new();
+        let snake = Order::Snake { minor_axis: 1, width: 5 };
+        let resident = Traversal::Resident(37);
+        for (order, traversal) in [(Order::Grid, Traversal::Static), (snake, resident)] {
+            // The last rotation is partial, and the resident pairs do not all have the same number of visits.
+            let definition = matmul(DataType::F16, [4096, 4096, 1600], [256, 256, 64], order);
+            let kernel = definition.verify().unwrap();
+            let (options, schedule) = schedule(&kernel, launch(2, 128), traversal);
+            let module = Compiler.module(&context, &kernel, &target(), &options, &schedule).unwrap();
+            let [gpu] = named_operations(&module, "gpu.launch");
+            assert_eq!(
+                constant(gpu.operand_value(1).unwrap()),
+                if matches!(traversal, Traversal::Static) { 512 } else { 74 }
+            );
+            let _: [_; 3] = named_operations(&module, "nvvm.cluster.wait");
+            let key = |schedule: &KernelSchedule| {
+                let report = Compiler.report(&kernel, &target(), &options, schedule);
+                Compiler.code_generation_key(&target(), &options, &report).unwrap()
+            };
+            assert_ne!(key(&schedule), key(&schedule.with_pipeline_stages(NonZeroUsize::new(6).unwrap())));
+            let _: [_; 20] = named_operations(&module, "nvvm.mbarrier.init");
+            let _: [_; 3] = named_operations(&module, "nvvm.cp.async.bulk.wait_group");
+        }
+
+        // A loop-local hint has the same force as a launch-wide pipeline depth.
+        let definition = matmul(DataType::F16, [4096, 4096, 1600], [256, 256, 64], snake);
+        let body = definition
+            .body()
+            .map_operations(|operation| {
+                let mut operation = operation.clone();
+                if let KernelOperation::Portable(ArrayIrOperation::While(while_loop)) = &mut operation {
+                    *while_loop = (*while_loop).with_pipeline_stages(NonZeroUsize::new(6).unwrap());
+                }
+                Ok(operation)
+            })
+            .unwrap();
+        let hinted = KernelDefinition::new(definition.operation().clone(), body).unwrap();
+        let kernel = hinted.verify().unwrap();
+        let (options, hints) = schedule(&kernel, launch(2, 128), resident);
+        let module = Compiler.module(&context, &kernel, &target(), &options, &hints).unwrap();
+        let _: [_; 5] = named_operations(&module, "nvvm.cluster.wait");
+
+        // A pinned depth, a scratch limit that fits just the ordinary ring and a short contraction
+        // must all keep the original launch and its per-visit joins.
+        for (k, depth, limit) in [(1600, true, None), (1600, false, Some(229560)), (640, false, None)] {
+            let definition = matmul(DataType::F16, [4096, 4096, k], [256, 256, 64], snake);
+            let kernel = definition.verify().unwrap();
+            let (options, mut schedule) = schedule(&kernel, launch(2, 128), resident);
+            if depth {
+                schedule = schedule.with_pipeline_stages(NonZeroUsize::new(6).unwrap());
+            }
+            if let Some(bytes) = limit {
+                schedule = schedule.with_maximum_scratch_bytes(bytes);
+            }
+            let module = Compiler.module(&context, &kernel, &target(), &options, &schedule).unwrap();
+            let [gpu] = named_operations(&module, "gpu.launch");
+            assert_eq!(constant(gpu.operand_value(1).unwrap()), 74);
+            let _: [_; 5] = named_operations(&module, "nvvm.cluster.wait");
+            let _: [_; 3] = named_operations(&module, "nvvm.cp.async.bulk.wait_group");
         }
     }
 

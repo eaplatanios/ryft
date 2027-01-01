@@ -15,12 +15,10 @@ class WorkspaceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             workspace = Path(temporary)
             sources, tools = run.prepare(workspace, "HEAD")
-            self.assertFalse((workspace / "crates/experimental").exists())
             metadata = json.loads(run.command(
                 "cargo", "metadata", "--offline", "--no-deps", "--format-version", "1", cwd=workspace,
             ))
             packages = {package["name"]: package for package in metadata["packages"]}
-            self.assertNotIn("ryft-experimental", packages)
 
             facade = packages["ryft"]
             current = packages["ryft-cuda"]

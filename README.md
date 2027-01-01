@@ -194,7 +194,8 @@ save its state, run `cargo add ryft --features checkpoints,optimizers`.
 - **`zarr`** enables `checkpoints` and adds Zarr support. **`zstd`** enables `zarr` and adds optional Zstandard
   compression for individual chunks.
 - **`object-store`** exposes `ryft::ObjectStoreFileSystem` for S3, GCS, Azure Blob Storage and other object stores.
-  Enable `checkpoints` as well to save checkpoints there.
+  Enable `checkpoints` as well to save checkpoints there. **`s3`** enables `object-store` and lets
+  `ryft::FileSystemPath::parse` open URLs such as `s3://bucket/path`.
 - **`hugging-face`** exposes `ryft::HuggingFaceFileSystem` for models and datasets on the Hugging Face Hub. Enable
   `checkpoints` as well to load and export the weights of a model, or `datasets` to open a dataset by its name and to
   upload one.
@@ -204,6 +205,9 @@ save its state, run `cargo add ryft --features checkpoints,optimizers`.
 - **`rocm-10`** enables `rocm` and `xla` and selects the ROCm PJRT plugin.
 - **`tpu`, `neuron`, `metal` and `mps`** enable XLA and request the corresponding device plugins.
 - **`cutile`** enables `cuda` and `xla` and exposes the cuTile kernel compiler through `ryft::cuda::kernels::cutile`.
+- **`ptx`** enables `cuda` and exposes `ryft::cuda::kernels::ptx` for writing CUDA kernels in Rust, at the level of PTX
+  instructions. A kernel controls its warps, shared memory, bulk copies and tensor cores. Assembling it needs `ptxas`
+  from the CUDA toolkit.
 - **`mosaic`** enables XLA and exposes the Mosaic compiler through [`ryft::mosaic`][ryft-mosaic]. A kernel author can
   select loads and products in a verified loop and attach a schedule to that kernel.
 - **`triton`** exposes [`ryft::triton`][ryft-triton]. Enable `cuda`, `rocm` or both to select the artifact backends.
@@ -253,6 +257,10 @@ rules][xla-accelerators].
 - The [Hugging Face dataset example][datasets-hugging-face] packs math problems from the Hub into rows of a fixed length
   and reports how much padding that saves.
 - The [cuTile example][cutile-example] compares a kernel's host and GPU results.
+- The [PTX matrix product][ptx-product] accumulates a Gram matrix on B200. The [PTX attention example][ptx-attention]
+  computes grouped-query attention and its gradients on B200 and DGX Spark. Both can verify the program without a GPU.
+- The [batched product][mosaic-batched] and [guided attention][guided-attention] examples show how to schedule matrix
+  products and overlap them with data transfers in Mosaic GPU.
 - The [kernel rules example][kernel-rules] uses a projected composite to differentiate a native kernel in an XLA trace.
 - The [kernel selection example][kernel-selection] shows how Ryft selects an implementation on a CPU without a native
   kernel compiler.
@@ -278,6 +286,7 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [datasets-hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/datasets/hugging_face.rs
 [datasets-training]: https://docs.rs/crate/ryft/latest/source/examples/datasets/training.rs
 [guide]: https://platanios.ai/ryft/
+[guided-attention]: https://docs.rs/crate/ryft/latest/source/examples/kernels/guided_attention/main.rs
 [hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/hugging_face.rs
 [jax]: https://docs.jax.dev/en/latest/
 [kernel-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#example
@@ -292,11 +301,14 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [lib]: https://docs.rs/crate/ryft/latest/source/src/lib.rs
 [macros-parameters]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#parameters
 [mlp]: https://docs.rs/crate/ryft/latest/source/examples/models/mlp.rs
+[mosaic-batched]: https://docs.rs/crate/ryft/latest/source/examples/kernels/mosaic_batched.rs
 [optimizer-composition]: https://docs.rs/crate/ryft/latest/source/examples/optimizers/composition.rs
 [optimizer-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md#example
 [optimizers-lib]: https://docs.rs/crate/ryft-optimizers/latest/source/src/lib.rs
 [paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/main.rs
 [renderer-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-sequences/README.md#renderer-example
+[ptx-attention]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_attention/main.rs
+[ptx-product]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_matrix_product.rs
 [ryft-checkpoints]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [ryft-cuda]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md

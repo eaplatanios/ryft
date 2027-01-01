@@ -661,7 +661,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Divides two `F32` values and rounds the quotient to nearest. Mosaic lowers ordinary division to `div.full.f32`
     /// and reciprocals to `rcp.approx.f32`. An error of a single ulp can change the winning block scale, so this
     /// function requests round-to-nearest explicitly through `llvm.nvvm.div.rn.f`.
-    fn precise_divide(
+    pub(super) fn precise_divide(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         numerator: KernelValue<'c, 't>,

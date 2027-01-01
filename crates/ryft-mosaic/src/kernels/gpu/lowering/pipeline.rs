@@ -94,7 +94,9 @@
 //!     if tiles are aligned. Such a tile is filled with its constant padding.
 //!   - **Start:** Every coordinate has the form `scale * index + offset` with a known maximum, as described by
 //!     [`Start`]. The [`Index`] is the counter, its quotient or masked bits, an unchanged loop input or an entry of a
-//!     read-only [`IndexTable`]. An ordinary loop can follow one table and a product pipeline can follow several.
+//!     read-only [`IndexTable`]. A constant minus the counter or its quotient also qualifies when the largest possible
+//!     subtrahend is at most that constant. A loop can also visit tiles in reverse from its own bounded, invariant
+//!     limit. An ordinary loop can follow one table and a product pipeline can follow several.
 //!   - **Transfer:** The tile is contiguous and aligned for a bulk copy of a multiple of 16 bytes, or its rows are
 //!     aligned for transfers of 16, 8 or 4 bytes. A product pipeline requires a bulk copy or a [`MatrixCopy`] for every
 //!     tile.
@@ -112,6 +114,7 @@
 //! A product pipeline can eliminate checked scalar conversions only when the full input range is valid.
 
 use std::collections::HashMap;
+use std::mem::replace;
 use std::ops::Range;
 
 use ryft_core::{
@@ -125,17 +128,20 @@ use ryft_kernels::{
 };
 use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
+use ryft_mlir::dialects::nvvm::CtaGroupKind;
+use ryft_mlir::dialects::vector::BroadcastArguments;
 use ryft_mlir::dialects::{arith, llvm, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Type, Value};
 
 use crate::kernels::gpu::lowering::allocations::tmem_operation;
 use crate::kernels::gpu::lowering::memory::TmaLoad;
 use crate::kernels::gpu::lowering::module::TmaWindow;
-use crate::kernels::gpu::lowering::validation::{atom_use_counts, records_trace_event};
+use crate::kernels::gpu::lowering::validation::{atom_use_counts, is_complete_window, records_trace_event};
 use crate::kernels::gpu::lowering::{
     KernelValue, LoopLoad, Lowered, Lowering, Participants, Plan, Reference, append, arrays, shape,
 };
 use crate::kernels::gpu::operations::GpuExtension;
+use crate::kernels::gpu::scheduling::single_block::MATRIX_ROWS;
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::tmem::TmemOperation;
 use crate::kernels::gpu::{Error, Launch, MAXIMUM_COPY_GROUPS};
@@ -180,8 +186,15 @@ enum MatrixLayout {
     /// Swizzled groups of columns that alternate after every eight rows.
     Interleaved,
 
+    /// A physical row contains multiple logical rows. The transfer swizzles the same groups of columns as a contiguous
+    /// matrix, with the member index varying before the physical row.
+    Folded { members: usize, channels: usize },
+
     /// Dense rows, as in any other shared array.
     Rows,
+
+    /// One swizzled panel per logical row. Each physical row contains several members.
+    PackedRows { groups: usize, members: usize, channels: usize },
 }
 
 /// A matrix tile that a TMA copy transfers from a complete parameter into shared memory.
@@ -395,6 +408,69 @@ impl MatrixCopy {
         extents.iter().all(|extent| extent.is_multiple_of(columns)).then_some(matrix)
     }
 
+    /// Describes a panel of a read-only projection input whose physical rows pack one or more `BF16` rows.
+    pub(super) fn packed_input<Extension: KernelExtension>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        input: ValueId,
+        channels: usize,
+    ) -> Option<Self> {
+        let panel = Self::packed_rows(kernel, input, channels, KernelParameterAccess::ReadOnly)?;
+        (panel.data_type == DataType::BF16).then_some(panel)
+    }
+
+    /// Describes a panel of a write-only 16-bit output window.
+    pub(super) fn packed_output<Extension: KernelExtension>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        input: ValueId,
+        channels: usize,
+    ) -> Option<Self> {
+        Self::packed_rows(kernel, input, channels, KernelParameterAccess::WriteOnly)
+    }
+
+    /// Each group of 128 logical rows must start on a physical row boundary. The column origin must select the start
+    /// of a whole logical row, including at non-zero physical tile coordinates.
+    fn packed_rows<Extension: KernelExtension>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        input: ValueId,
+        channels: usize,
+        access: KernelParameterAccess,
+    ) -> Option<Self> {
+        let definition = kernel.definition();
+        let entry = definition.body().entry_region_ref();
+        let position = entry.input_ids().iter().position(|&id| input == ValueId::new(entry.id(), id))?;
+        let parameter = definition.operation().parameters().get(position)?;
+        let &[rows, columns] = parameter.mapping().block_shape() else { return None };
+        let array = parameter.r#type();
+        let shape = array.static_shape()?;
+        let &[height, pitch] = shape.dimensions() else { return None };
+        if !matches!(array.data_type(), DataType::BF16 | DataType::F16)
+            || !(MATRIX_COLUMNS..=512).contains(&channels)
+            || !channels.is_multiple_of(MATRIX_COLUMNS)
+            || !columns.is_multiple_of(channels)
+            || columns == 0
+            || height > i32::MAX as usize
+            || pitch > i32::MAX as usize
+            || !is_complete_window(kernel, position, access)
+        {
+            return None;
+        }
+
+        let members = columns / channels;
+        if !MATRIX_ROWS.is_multiple_of(members) {
+            return None;
+        }
+
+        let groups = [1, 2].into_iter().find(|groups| rows == groups * MATRIX_ROWS / members)?;
+        let matrix = Self::new(input, position, array.data_type(), &[MATRIX_ROWS, MATRIX_COLUMNS])?;
+        Some(Self { layout: MatrixLayout::PackedRows { groups, members, channels }, ..matrix })
+    }
+
+    /// Number of independently transferred groups in the original packed window.
+    pub(super) fn packed_groups(self) -> Option<usize> {
+        let MatrixLayout::PackedRows { groups, .. } = self.layout else { return None };
+        Some(groups)
+    }
+
     /// Returns the entry input that owns the descriptor.
     pub(super) fn input(self) -> ValueId {
         self.input
@@ -429,12 +505,47 @@ impl MatrixCopy {
         if self.aligned_rows { Self { layout: MatrixLayout::Interleaved, ..self } } else { self }
     }
 
+    /// Splits every physical row into equal consecutive logical rows. Both CTA partitions must start at a whole
+    /// physical row or a complete swizzle group. All channel slices keep the full logical pitch so the projection
+    /// and update can share the original global allocation.
+    fn folded(self, pitch: usize, shape: [usize; 2]) -> Option<Self> {
+        let [rows, channels] = shape;
+        if self.shape == shape {
+            return Some(self);
+        }
+
+        let [physical, columns] = self.shape;
+        if !matches!(self.layout, MatrixLayout::Swizzled)
+            || self.data_type != DataType::BF16
+            || physical == 0
+            || channels == 0
+            || !channels.is_multiple_of(2 * swizzle_columns(self.data_type))
+            || !columns.is_multiple_of(channels)
+            || pitch < columns
+            || !pitch.is_multiple_of(channels)
+            || pitch > i32::MAX as usize
+        {
+            return None;
+        }
+
+        let members = columns / channels;
+        if members < 2 || physical.checked_mul(members)? != rows || !physical.is_multiple_of(2) {
+            return None;
+        }
+
+        Some(Self { shape, layout: MatrixLayout::Folded { members, channels }, ..self })
+    }
+
     /// Returns the window of the tensor map, whose variant determines the layout in shared memory.
     pub(super) fn window(self) -> TmaWindow {
         match self.layout {
+            MatrixLayout::Folded { members, channels } => TmaWindow::Folded { shape: self.shape, members, channels },
             MatrixLayout::Swizzled => TmaWindow::Swizzled(self.shape),
             MatrixLayout::Interleaved => TmaWindow::Interleaved(self.shape),
             MatrixLayout::Rows => TmaWindow::Rows(self.shape),
+            MatrixLayout::PackedRows { members, channels, .. } => {
+                TmaWindow::PackedRows { rows: self.shape[0] / members, members, channels }
+            }
         }
     }
 
@@ -442,7 +553,10 @@ impl MatrixCopy {
     pub(super) fn group(self) -> usize {
         match self.layout {
             MatrixLayout::Rows => self.shape[1].min(256),
-            MatrixLayout::Swizzled | MatrixLayout::Interleaved => panel_columns(self.data_type, self.shape[1]),
+            MatrixLayout::PackedRows { .. } => self.shape[1],
+            MatrixLayout::Swizzled | MatrixLayout::Interleaved | MatrixLayout::Folded { .. } => {
+                panel_columns(self.data_type, self.shape[1])
+            }
         }
     }
 
@@ -589,6 +703,28 @@ impl Pipeline {
     /// Returns the tiles that every iteration of a product pipeline writes.
     pub(super) fn stores(&self) -> &[PipelineStore] {
         &self.stores
+    }
+
+    /// Retains the physical window and its addressing proof. Only the tensor map sees the logical shape of a reshaped
+    /// operand. The same load can supply both orientations of the product.
+    pub(super) fn fold_matrix<Extension: KernelExtension>(
+        &mut self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        output: ValueId,
+        shape: [usize; 2],
+    ) -> Option<()> {
+        let load = self.loads.iter_mut().find(|load| load.output == output)?;
+        let matrix = load.matrix?;
+        let pitch =
+            kernel.definition().operation().parameters()[matrix.parameter].r#type().static_shape()?.dimensions()[1];
+
+        let [_, column] = load.starts.as_slice() else { return None };
+        if !column.is_multiple_of(shape[1]) {
+            return None;
+        }
+
+        load.matrix = Some(matrix.folded(pitch, shape)?);
+        Some(())
     }
 
     /// Returns the loads to issue together for each iteration, in slot order.
@@ -957,6 +1093,30 @@ pub(super) fn capture_starts<Extension: KernelExtension>(
             starts[output.index()] = start(region, instruction, &starts, &[]).or_else(|| {
                 let maximum = match (region.atoms()[output.index()].r#type().as_ref(), instruction.operation()) {
                     (ArrayIrType::Dimension(dimension), _) => dimension.maximum_extent()?,
+                    // These expressions are evaluated outside the loop. Keep only a bound on the result, so the copy
+                    // issuer later reads the capture without reconstructing the grid arithmetic.
+                    (
+                        ArrayIrType::Array(array),
+                        KernelOperation::Portable(ArrayIrOperation::Array(
+                            operation @ (ArrayOperation::Sub(_) | ArrayOperation::Div(_)),
+                        )),
+                    ) if array.rank() == 0 && array.data_type() == DataType::U32 => {
+                        let [left, right] = instruction.inputs() else { return None };
+                        let left = starts[left.index()]?;
+                        let right = starts[right.index()]?;
+                        if matches!(operation, ArrayOperation::Sub(_)) {
+                            // In a reversed grid, the displacement of the coordinate can itself be one.
+                            let end = left.constant_value()?;
+
+                            if right.limit.is_some() || right.maximum > end {
+                                return None;
+                            }
+
+                            end.checked_sub(right.offset)?
+                        } else {
+                            left.maximum.checked_div(right.constant_value()?)?
+                        }
+                    }
                     (
                         ArrayIrType::Array(array),
                         KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Min(_))),
@@ -1271,6 +1431,16 @@ fn plan_copies<Extension: KernelExtension>(
 
         let [output] = current.outputs() else { continue };
         if let KernelOperation::Portable(operation) = current.operation() {
+            if let Some(position) = limit
+                && let ArrayIrOperation::Array(ArrayOperation::Sub(_)) = operation
+                && let [last, visit] = inputs
+                && *visit == body.input_ids()[counter]
+                && let Some(start) = reverse_start(kernel.definition(), body, position, *last, &starts)
+            {
+                starts[output.index()] = Some(start);
+                continue;
+            }
+
             if let Some((position, maximum, divisor)) = base
                 && let ArrayIrOperation::Array(ArrayOperation::Add(_)) = operation
                 && let [left, right] = inputs
@@ -1608,10 +1778,20 @@ impl<'c, 't> Lowering<'c, 't> {
         barrier: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
         let [top, left] = self.matrix_origin(block, source)?;
+        // Row offsets are expressed in logical matrix rows. The verifier has established that both ranks start at
+        // member zero. The origin itself is already a physical coordinate.
+        let row = if let MatrixLayout::Folded { members, .. } = matrix.layout {
+            let divisor = self.index(block, members)?;
+            append(block, arith::divui(row, divisor, self.location)?)?
+        } else {
+            row
+        };
+
         let row = append(block, arith::addi(top, row, self.location)?)?;
         let column = append(block, arith::addi(left, column, self.location)?)?;
         let destination = self.shared_pointer_at(block, destination)?;
-        let load = TmaLoad::Matrix(nvvm::CtaGroupKind::Cta2);
+        let load = TmaLoad::Matrix(CtaGroupKind::Cta2);
+
         self.copy_matrix(block, matrix, &[row, column], destination, barrier, load)
     }
 
@@ -1630,7 +1810,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         self.record_first_thread(SynchronizationEvent::ResetCompletionBarrier)?;
         self.with_participants(block, Participants::FirstThread, |lowering, body| {
-            lowering.transfer_matrices(body, copies, barrier, TmaLoad::Matrix(nvvm::CtaGroupKind::Cta1))?;
+            lowering.transfer_matrices(body, copies, barrier, TmaLoad::Matrix(CtaGroupKind::Cta1))?;
             body.append_operation(nvvm::mbarrier_inval(&[barrier], &[], &[], false, lowering.location)?)?;
             Ok(())
         })?;
@@ -1799,7 +1979,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         if load.channel_stride != 0 {
                             self.shift_channels(body, &mut starts, load.channel_stride)?;
                         }
-                        let mode = TmaLoad::Matrix(nvvm::CtaGroupKind::Cta1);
+                        let mode = TmaLoad::Matrix(CtaGroupKind::Cta1);
                         self.copy_matrix(body, matrix, &starts, destination, ready, mode)
                     }
                     None => {
@@ -1911,8 +2091,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let element = self.mlir_context.signless_integer_type(width);
         let dimensions = [VectorTypeDimension::Fixed(128 / width)];
         let result_type = self.mlir_context.vector_type(element, &dimensions, self.location)?.as_ref();
-        let value =
-            append(block, vector::broadcast(vector::BroadcastArguments { source, result_type }, self.location)?)?;
+        let value = append(block, vector::broadcast(BroadcastArguments { source, result_type }, self.location)?)?;
 
         let start = self.integer(block, 32, 0)?;
         let end = self.integer(block, 32, load.bytes() as u64)?;
@@ -2020,22 +2199,8 @@ impl<'c, 't> Lowering<'c, 't> {
             return self.index(block, start.offset);
         }
 
-        let (offset, base) = match start.index {
-            Index::Capture => unreachable!(),
-            Index::Input(position) => (None, Some(position)),
-            Index::Table(table, base) => (Some(rows[table]), base),
-            Index::Counter(1, base) => (Some(index), base),
-            Index::Counter(divisor, base) => {
-                let divisor = self.index(block, divisor)?;
-                (Some(append(block, arith::divui(index, divisor, self.location)?)?), base)
-            }
-            Index::Masked(mask, base) => {
-                let mask = self.index(block, mask)?;
-                (Some(append(block, arith::andi(index, mask, self.location)?)?), base)
-            }
-        };
-        let mut value = if let Some(position) = base {
-            let base = match carry(position) {
+        let captured = |block: &mut DetachedBlock<'c, 't>, position| -> Result<_, Error> {
+            Ok(match carry(position) {
                 Lowered::Dimension(extent) => *extent,
                 Lowered::Array(input) => {
                     let zero = self.index(block, 0)?;
@@ -2043,8 +2208,52 @@ impl<'c, 't> Lowering<'c, 't> {
                     append(block, arith::index_castui(scalar, self.mlir_context.index_type(), self.location)?)?
                 }
                 _ => unreachable!(),
-            };
-            if let Some(offset) = offset { append(block, arith::addi(base, offset, self.location)?)? } else { base }
+            })
+        };
+
+        let (offset, base) = match start.index {
+            Index::Capture => unreachable!(),
+            Index::Batched { divisor, base, batch, stride } => {
+                let batch = captured(block, batch)?;
+                let stride = self.index(block, stride)?;
+                let origin = append(block, arith::muli(batch, stride, self.location)?)?;
+                let divisor = self.index(block, divisor)?;
+                let step = append(block, arith::divui(index, divisor, self.location)?)?;
+                (Some(append(block, arith::addi(origin, step, self.location)?)?), Some(base))
+            }
+            Index::Input(position) => (None, Some(position)),
+            Index::Reverse(position) => (Some(index), Some(position)),
+            Index::Table(table, base) => (Some(rows[table]), base),
+            Index::Counter(1, base) => (Some(index), base),
+            Index::Counter(divisor, base) => {
+                let divisor = self.index(block, divisor)?;
+                (Some(append(block, arith::divui(index, divisor, self.location)?)?), base)
+            }
+            Index::Descending { last, divisor } => {
+                let last = self.index(block, last)?;
+                let divisor = self.index(block, divisor)?;
+                let step = append(block, arith::divui(index, divisor, self.location)?)?;
+                (Some(append(block, arith::subi(last, step, self.location)?)?), None)
+            }
+            Index::Masked(mask, base) => {
+                let mask = self.index(block, mask)?;
+                (Some(append(block, arith::andi(index, mask, self.location)?)?), base)
+            }
+        };
+
+        let mut value = if let Some(position) = base {
+            let base = captured(block, position)?;
+            if let Some(offset) = offset {
+                if matches!(start.index, Index::Reverse(_)) {
+                    let one = self.index(block, 1)?;
+                    let last = append(block, arith::subi(base, one, self.location)?)?;
+                    append(block, arith::subi(last, offset, self.location)?)?
+                } else {
+                    append(block, arith::addi(base, offset, self.location)?)?
+                }
+            } else {
+                base
+            }
         } else {
             offset.unwrap()
         };
@@ -2127,6 +2336,15 @@ enum Index {
     /// Future induction value divided by a positive stride, optionally added to an invariant input.
     Counter(usize, Option<usize>),
 
+    /// A bounded counter within a batch, shifted by a second captured input times a constant.
+    Batched { divisor: usize, base: usize, batch: usize, stride: usize },
+
+    /// The last tile number minus the quotient of the future induction value and a positive divisor.
+    Descending { last: usize, divisor: usize },
+
+    /// An unchanged exclusive limit minus one, then minus the future induction value.
+    Reverse(usize),
+
     /// Bits selected from the future induction value, optionally added to an invariant input.
     Masked(usize, Option<usize>),
 
@@ -2206,6 +2424,38 @@ impl Start {
         }
         Some(self)
     }
+}
+
+/// Recognizes `last - counter` when `last` is the invariant loop limit minus one.
+///
+/// The induction proof supplies the position of the actual limit and the caller checks the counter. Every issued copy
+/// has `counter < limit`, so neither subtraction can underflow, even when the limit can be zero. A trip budget can clip
+/// the loop before it reaches the limit, but cannot bound the first tile of this traversal. Its upper bound must come
+/// from the captured value.
+fn reverse_start<Extension: KernelExtension>(
+    definition: &KernelDefinition<Extension>,
+    body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    position: usize,
+    last: AtomId,
+    starts: &[Option<Start>],
+) -> Option<Start> {
+    let input = body.input_ids()[position];
+    if body.atoms()[input.index()].r#type().as_array_type().ok()?.data_type() != DataType::U32 {
+        return None;
+    }
+
+    let program = definition.body();
+    let producer = program.instruction(program.producer(ValueId::new(body.id(), last)).ok()??).ok()?;
+    let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Sub(_))) = producer.operation() else {
+        return None;
+    };
+
+    let [limit, one] = producer.inputs() else { return None };
+    if *limit != input || starts[one.index()]?.constant_value()? != 1 {
+        return None;
+    }
+
+    Some(Start::new(Index::Reverse(position), starts[input.index()]?.maximum.checked_sub(1)?))
 }
 
 /// Proves that adding an invariant base to the counter of a reducing loop stays below an exclusive end.
@@ -2389,6 +2639,24 @@ fn start<Extension: KernelExtension>(
         {
             starts[value.index()]?.capped(starts[limit.index()]?)?
         }
+        (ArrayIrOperation::Array(ArrayOperation::Sub(_)), [left, right])
+            if body.atoms()[output.index()].r#type().as_array_type().ok()?.data_type() == DataType::U32 =>
+        {
+            // Subtraction has to agree in `U32` and in the wider index type used by the copy warp. Check the entire
+            // range of future counters before applying any tile size or displacement.
+            let last = starts[left.index()]?.constant_value()?;
+            let Start { index: Index::Counter(divisor, None), scale: 1, offset: 0, maximum, limit: None } =
+                starts[right.index()]?
+            else {
+                return None;
+            };
+
+            if maximum > last {
+                return None;
+            }
+
+            Start::new(Index::Descending { last, divisor }, last)
+        }
         (ArrayIrOperation::Array(operation @ (ArrayOperation::Div(_) | ArrayOperation::And(_))), [left, right])
             if body.atoms()[output.index()].r#type().as_array_type().ok()?.data_type() == DataType::U32 =>
         {
@@ -2430,6 +2698,13 @@ fn start<Extension: KernelExtension>(
                                 if value.scale == 1 && constant.scale == 1 =>
                             {
                                 Index::Counter(stride, Some(base))
+                            }
+                            (Index::Input(batch), Index::Counter(divisor, Some(base))) if constant.scale == 1 => {
+                                let stride = replace(&mut value.scale, 1);
+                                Index::Batched { divisor, base, batch, stride }
+                            }
+                            (Index::Counter(divisor, Some(base)), Index::Input(batch)) if value.scale == 1 => {
+                                Index::Batched { divisor, base, batch, stride: constant.scale }
                             }
                             (Index::Input(base), Index::Masked(mask, None))
                             | (Index::Masked(mask, None), Index::Input(base))
@@ -2480,6 +2755,7 @@ fn start<Extension: KernelExtension>(
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
+    use std::rc::Rc;
 
     use pretty_assertions::assert_eq;
 
@@ -2496,8 +2772,10 @@ mod tests {
     use ryft_mlir::{Context, Operation, Type, Value};
 
     use crate::kernels::gpu::authoring::{tmem_matmul, trace_event};
-    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, loop_id, producer};
-    use crate::kernels::gpu::lowering::{Plan, module};
+    use crate::kernels::gpu::lowering::tests::{
+        assert_serializes, evaluate, integer_constant, loop_id, lowering, producer,
+    };
+    use crate::kernels::gpu::lowering::{Buffer, Plan, ScalarView, Storage, module};
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::tests::{named_operations, operations};
     use crate::kernels::gpu::{Compiler, Mma, Options, Target};
@@ -2609,6 +2887,22 @@ mod tests {
         assert_eq!(matrix.shape(), [128, 256]);
         assert_eq!(matrix.bytes(), 128 * 256 * 2);
 
+        // The changing operand can be partitioned by logical rows or by channels. Both panels charge one half of the
+        // physical tile, and share the same channel stride.
+        let source = matrix.panel([64, 256]);
+        let logical = source.folded(512, [128, 128]).unwrap();
+        assert_eq!(logical.bytes(), source.bytes());
+        for shape in [[64, 128], [128, 64]] {
+            let panel = logical.panel(shape);
+            assert_eq!(panel.group(), 64);
+            assert_eq!(2 * panel.bytes(), source.bytes());
+            assert_eq!(panel.window(), TmaWindow::Folded { shape, members: 2, channels: 128 });
+        }
+        assert!(source.folded(512, [64, 128]).is_none());
+        assert!(source.folded(512, [256, 64]).is_none());
+        assert!(source.folded(320, [128, 128]).is_none());
+        assert!(source.folded(128, [128, 128]).is_none());
+
         // Another program could write the window while the copy reads it.
         assert!(MatrixCopy::entry(&kernel, writable).is_none());
 
@@ -2685,6 +2979,38 @@ mod tests {
         let mut shared = [copies[0]; 2];
         MatrixCopy::share(&mut shared, [copies[0], copies[2]]);
         assert_eq!(shared.map(|copy| copy.interleave().window()), [TmaWindow::Interleaved([64, 128]), swizzled]);
+    }
+
+    #[test]
+    fn test_matrix_copy_packed_input() {
+        let read = KernelParameterAccess::ReadOnly;
+        let packed = |data_type, rows, pitch, access, channels| {
+            let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::parallel(2)]).unwrap();
+            let array = ArrayType::new_static(data_type, [rows, pitch]);
+            let window = ParameterWindow::BlockIndices {
+                block_shape: vec![64, 512],
+                boundary: BoundaryPolicy::Masked,
+                indices: vec![MappingExpression::GridCoordinate(0), MappingExpression::GridCoordinate(1)],
+            };
+            let call = KernelCallOperation::from_windows(grid, vec![(array, access, window)], vec![]).unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
+            let entry = definition.body().entry_region_ref();
+            let input = ValueId::new(entry.id(), entry.input_ids()[0]);
+            MatrixCopy::packed_input(&definition.verify().unwrap(), input, channels)
+        };
+        for (channels, groups) in [(128, 2), (256, 1)] {
+            let matrix = packed(DataType::BF16, 128, 1024, read, channels).unwrap();
+            assert_eq!(matrix.packed_groups(), Some(groups));
+            assert_eq!(matrix.bytes(), 16384);
+            assert_eq!(matrix.window(), TmaWindow::PackedRows { rows: 64 / groups, members: 512 / channels, channels });
+        }
+        assert!(packed(DataType::BF16, 127, 1024, read, 128).is_none());
+        assert!(packed(DataType::BF16, 128, 1025, read, 128).is_none());
+        assert!(packed(DataType::BF16, 128, 1024, KernelParameterAccess::ReadWrite, 128).is_none());
+        assert!(packed(DataType::F16, 128, 1024, read, 128).is_none());
+        for channels in [0, 64, 96, 512] {
+            assert!(packed(DataType::BF16, 128, 1024, read, channels).is_none());
+        }
     }
 
     #[test]
@@ -3615,6 +3941,170 @@ mod tests {
         ] {
             let kernel = definition.verify().unwrap();
             assert!(plan_reducing_loop(&kernel, loop_id(&definition), 1, &[]).is_none());
+        }
+    }
+
+    #[test]
+    fn test_plan_product_loop_reverse() {
+        /// Visits tiles in reverse order with a selectable division before index reversal.
+        #[kernel(crate = "ryft_kernels", grid(tile = 16))]
+        fn reverse<const EXTENT: usize, const DIVIDE_FIRST: usize>(
+            #[input(data_type = BF16, rank = 2)] source: &Array,
+            #[output(data_type = BF16, shape = [16, 128], block = [1, 128], index = [tile, 0])] total: &mut Array,
+        ) {
+            let rows = source.tiles([1, 128]).pad(0.0);
+            let reversed = scalar::<u32>(EXTENT) - (tile as u32 + 1u32);
+            #[specialize]
+            let count = if DIVIDE_FIRST == 1 { reversed / 2u32 + 1u32 } else { (reversed + 2u32) / 2u32 };
+            let mut visit = 0u32;
+            let mut sum = zeros::<bf16>([1, 128]);
+            #[bound(8)]
+            while visit < count {
+                let row = count - 1u32 - visit;
+                sum = sum + rows.load([row, 0u32]);
+                visit += 1u32;
+            }
+            total.store(sum);
+        }
+
+        let matrix = ArrayType::new_static(DataType::BF16, [8, 128]);
+        for definition in [reverse::definition::<16, 0>(&matrix), reverse::definition::<16, 1>(&matrix)] {
+            let definition = definition.unwrap();
+            let kernel = definition.verify().unwrap();
+            let id = loop_id(&definition);
+            let entry = definition.body().entry_region_ref();
+            let starts = capture_starts(entry, None);
+            let pipeline = plan_product_loop(&kernel, id, 3, &starts, &[]).unwrap();
+            let row = pipeline.loads()[0].starts[0];
+            let position = pipeline.limit().unwrap();
+            assert_eq!(row.index, Index::Reverse(position));
+            assert_eq!(row.maximum, 7);
+            assert!(pipeline.loads()[0].is_direct());
+
+            let context = Context::new();
+            let location = context.unknown_location();
+            let index = context.index_type();
+            let word = context.signless_integer_type(32);
+            let mut block = context.block(&[(index.as_ref(), location), (word.as_ref(), location)]);
+            let visit = block.argument(0).unwrap().as_ref();
+            let count = block.argument(1).unwrap().as_ref();
+            let lowering = lowering(&context, visit, visit);
+            let bound = Lowered::Array(Buffer {
+                owner: ValueId::new(id.region(), definition.body().instruction(id).unwrap().inputs()[position]),
+                storage: Storage::View(Rc::new(ScalarView::Uniform(count))),
+                r#type: ArrayType::scalar(DataType::U32),
+            });
+            let address = lowering
+                .pipeline_start(
+                    &mut block,
+                    &row,
+                    |p| {
+                        assert_eq!(p, position);
+                        &bound
+                    },
+                    visit,
+                    &[],
+                )
+                .unwrap();
+            for limit in 1..=8 {
+                for step in 0..limit {
+                    assert_eq!(evaluate(address, vec![(count, limit), (visit, step)]), limit - 1 - step);
+                }
+            }
+        }
+        // The last grid program would wrap before division. The trip budget cannot rescue that capture.
+        assert!(plan(&reverse::definition::<15, 1>(&matrix).unwrap()).is_none());
+    }
+
+    #[test]
+    fn test_plan_loop_reverse_limits() {
+        /// Exercises a descending loop with a configurable bound and input offset.
+        #[kernel(crate = "ryft_kernels")]
+        fn descend<const BOUNDED: usize, const OFFSET: usize, const OTHER: usize>(
+            #[input(data_type = F32, rank = 2)] source: &Array,
+            #[input(data_type = U32, rank = 0)] size: &Array,
+            #[output(data_type = F32, shape = [1, 128])] total: &mut Array,
+        ) {
+            let rows = source.tiles([1, 128]).pad(0.0);
+            let other = size.load().minimum(6u32);
+            #[specialize]
+            let count = if BOUNDED == 1 { size.load().minimum(7u32) } else { size.load() };
+            let mut visit = 0u32;
+            let mut sum = zeros::<f32>([1, 128]);
+            #[bound(3)]
+            while visit < count {
+                #[specialize]
+                let row = if OTHER == 1 { other - 1u32 - visit } else { count - scalar::<u32>(OFFSET) - visit };
+                sum = sum + rows.load([row, 0u32]);
+                visit += 1u32;
+            }
+            total.store(sum);
+        }
+
+        let matrix = ArrayType::new_static(DataType::F32, [7, 128]);
+        let count = ArrayType::scalar(DataType::U32);
+        let definition = descend::definition::<1, 1, 0>(&matrix, &count).unwrap();
+        let pipeline = plan(&definition).unwrap();
+        assert_eq!(pipeline.range(), 0..3);
+        assert_eq!(pipeline.loads()[0].starts[0].maximum, 6);
+
+        // An unbounded limit gives no maximum for the first tile. A larger decrement or a different capture can
+        // underflow even when the actual limit has an upper bound.
+        for definition in [
+            descend::definition::<0, 1, 0>(&matrix, &count),
+            descend::definition::<1, 2, 0>(&matrix, &count),
+            descend::definition::<1, 1, 1>(&matrix, &count),
+        ] {
+            assert!(plan(&definition.unwrap()).is_none());
+        }
+    }
+
+    #[test]
+    fn test_plan_reducing_loop_descending() {
+        // Two visits per row. The load and reduction use the same descending row and alternating columns.
+        /// Exercises the last tile and stride of a decreasing index expression.
+        #[kernel(crate = "ryft_kernels")]
+        fn descend<const LAST: usize, const DIVISOR: usize, const ORDERED: usize>(
+            #[input(data_type = F32, rank = 2)] source: &Array,
+            #[inout(data_type = F32, rank = 2)] destination: &mut Array,
+        ) {
+            let rows = source.tiles([1, 256]).pad(0.0);
+            let updates = destination.tiles([1, 256]);
+            let mut visit = 0u32;
+            #[bound(4)]
+            while visit < 4u32 {
+                let row = scalar::<u32>(LAST) - visit / scalar::<u32>(DIVISOR);
+                let column = visit & 1u32;
+                let values = rows.load([row, column]);
+                #[specialize]
+                if ORDERED == 1 {
+                    updates.atomic_accumulate([row, column], values);
+                } else {
+                    updates.reduce_sum([row, column], values);
+                }
+                visit += 1u32;
+            }
+        }
+
+        let matrix = ArrayType::new_static(DataType::F32, [2, 512]);
+        let larger = ArrayType::new_static(DataType::F32, [4, 512]);
+        let definition = descend::definition::<1, 2, 0>(&matrix, &matrix).unwrap();
+        let kernel = definition.verify().unwrap();
+        let plan = plan_reducing_loop(&kernel, loop_id(&definition), 2, &[]).unwrap();
+        assert_eq!(plan.loads()[0].starts, plan.stores()[0].starts);
+        let row = plan.loads()[0].starts[0];
+        assert_eq!(row.index, Index::Descending { last: 1, divisor: 2 });
+        assert_eq!(row.maximum, 1);
+
+        // Reject unsigned wrap, a clipped reduction, and ordered updates.
+        for definition in [
+            descend::definition::<0, 2, 0>(&matrix, &matrix).unwrap(),
+            descend::definition::<1, 1, 0>(&matrix, &matrix).unwrap(),
+            descend::definition::<3, 1, 0>(&larger, &matrix).unwrap(),
+            descend::definition::<1, 2, 1>(&matrix, &matrix).unwrap(),
+        ] {
+            let kernel = definition.verify().unwrap();
+            assert!(plan_reducing_loop(&kernel, loop_id(&definition), 2, &[]).is_none());
         }
     }
 

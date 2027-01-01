@@ -119,8 +119,11 @@ Start with [Installation](getting-started/installation.md) to set up a project f
   the multiplication and sum in the trace and see which instructions differentiation adds. [Arrays and Array IR
   Values](concepts/arrays-and-array-ir-values.md) explains what a program can carry. [Just-In-Time
   Compilation](compilation/just-in-time-compilation.md) shows which work the next call can reuse.
-- [The Kernel Language](kernels/kernel-language.md) writes a computation for one block of an array and checks on the
-  host how Ryft applies it across the whole array.
+- **Write a kernel.** Use [The Kernel Language](kernels/kernel-language.md) to describe one block of an array, then
+  [run and differentiate the program](kernels/using-kernels-in-programs.md) on the host. To see how a GPU overlaps
+  matrix products and data transfers, follow the
+  [attention schedule](kernels/mosaic-gpu.md#scheduling-attention-and-its-pullback)
+  or [write PTX in Rust](kernels/cuda.md#writing-ptx-in-rust).
 - [Sessions and Platforms](xla/sessions-and-platforms.md) shows which platform and devices a session selected and how
   to ask for a specific one.
 

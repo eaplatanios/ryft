@@ -13,8 +13,8 @@ use ryft_kernels::{GridExecution, KernelExtension, KernelOperation, VerifiedKern
 use crate::kernels::gpu::scheduling::groups::{GroupOrder, ProductGroups};
 use crate::kernels::gpu::scheduling::issues::MatrixOrder;
 use crate::kernels::gpu::scheduling::placement::{SharedOffset, SplitProductOffset, SplitProductPlacement};
-use crate::kernels::gpu::scheduling::single_block::{SingleBlockOrder, SingleBlockProducts};
-use crate::kernels::gpu::scheduling::split_products::{ProjectionCopyOrder, SplitProductOrder};
+use crate::kernels::gpu::scheduling::single_block::{ClaimProgress, SingleBlockOrder, SingleBlockProducts};
+use crate::kernels::gpu::scheduling::split_products::{FragmentJoin, ProjectionCopyOrder, SplitProductOrder};
 use crate::kernels::gpu::scheduling::wgmma::{WgmmaGroups, WgmmaOrder};
 use crate::kernels::gpu::scheduling::whole_products::WholeProductOrder;
 use crate::kernels::gpu::scheduling::work::{
@@ -118,7 +118,9 @@ impl Schedule {
     }
 
     /// Divides all five products between the two blocks and chooses when the second update can start. Use
-    /// [`SplitProductPlacement::default`] to keep the built-in locations or [`SplitProductPlacement::new`] to pin them.
+    /// [`SplitProductPlacement::default`] to keep the built-in locations. Pin tensor columns with
+    /// [`SplitProductPlacement::new`] for 128 projection rows or [`SplitProductPlacement::sharing_reduction`] for 256
+    /// projection rows.
     ///
     /// # Errors
     ///
@@ -139,7 +141,17 @@ impl Schedule {
                 verify: true,
                 order: None,
                 matrix_order: None,
+                row_fragments: None,
+                fragment_join: FragmentJoin::AfterEvaluation,
+                projection_mask: false,
+                release_by_warp: false,
                 slots: Vec::new(),
+                overlapped_stores: false,
+                initialize_with_updates: None,
+                row_releases: false,
+                row_copies: None,
+                first_copies: Vec::new(),
+                joint_copies: Vec::new(),
                 copy_orders: Vec::new(),
             }),
         ))
@@ -371,6 +383,82 @@ impl Schedule {
         Ok(self)
     }
 
+    /// Lets the copy issuer of a [single-block schedule](Self::single_block) claim another program after issuing the
+    /// current program's inputs. This keeps another block free to start that work while the copy issuer is still busy.
+    /// By default all threads read the response after the program drains. See [`Self::with_independent_progress`] to
+    /// let roles advance separately. Failure ends the loop. The initial launch covers the entire grid.
+    ///
+    /// # Errors
+    ///
+    /// Requires one entry loop in a single-block schedule. Admission requires a non-empty parallel grid, a target
+    /// supporting [dynamic grids](Self::with_dynamic_grid), one block per program and room for a 16-byte response and
+    /// an 8-byte barrier alongside all other shared allocations.
+    pub fn with_dynamic_grid_after_inputs(mut self) -> Result<Self, Error> {
+        let Assignment::SingleBlock(orders) = Arc::make_mut(&mut self.assignment) else {
+            return Err(Error::Invalid {
+                message: "claiming work after input issue requires a single-block schedule".into(),
+            });
+        };
+        if orders.len() != 1 {
+            return Err(Error::Invalid {
+                message: "claiming work after input issue requires exactly one entry loop".into(),
+            });
+        }
+        orders.values_mut().next().unwrap().enable_claims();
+        Ok(self)
+    }
+
+    /// Lets each warp role advance to the next program once its own work finishes. Roles read the same grid response
+    /// and acknowledge it before the copy issuer can replace it. The pipeline retains its tensor memory and barriers
+    /// across programs. Each producer must still wait for the previous consumers of its storage.
+    ///
+    /// # Errors
+    ///
+    /// Requires [`Self::with_dynamic_grid_after_inputs`] first. Admission requires a paired pipeline in one block with
+    /// staged invariant inputs and dedicated storage.
+    pub fn with_independent_progress(mut self) -> Result<Self, Error> {
+        let Some(progress) = self.claim_progress_mut() else {
+            return Err(Error::Invalid {
+                message: "independent progress requires a single-block grid claim after input issue".into(),
+            });
+        };
+        if *progress == ClaimProgress::Together {
+            *progress = ClaimProgress::Independent { continuous_inputs: false, output_panel_releases: false };
+        }
+        Ok(self)
+    }
+
+    /// Keeps the input ring live across successful grid claims. The copy issuer waits for each slot's previous
+    /// consumers before replacing it and drains the ring only when claims end.
+    ///
+    /// # Errors
+    ///
+    /// Requires [`Self::with_independent_progress`] first. Admission requires a single paired loop with staged
+    /// invariant inputs and dedicated storage for the ring.
+    pub fn with_continuous_inputs(mut self) -> Result<Self, Error> {
+        let Some(ClaimProgress::Independent { continuous_inputs, .. }) = self.claim_progress_mut() else {
+            return Err(Error::Invalid { message: "continuous inputs require independent progress".into() });
+        };
+        *continuous_inputs = true;
+        Ok(self)
+    }
+
+    /// Releases each shared output panel for the next program as soon as its transfer finishes reading that panel. The
+    /// store issuer waits for all global writes when grid claims end. The default waits for all writes of each program
+    /// before releasing its panels.
+    ///
+    /// # Errors
+    ///
+    /// Requires [`Self::with_independent_progress`] first. Admission requires disjoint write-only output windows and
+    /// one release barrier per panel.
+    pub fn with_output_panel_releases(mut self) -> Result<Self, Error> {
+        let Some(ClaimProgress::Independent { output_panel_releases, .. }) = self.claim_progress_mut() else {
+            return Err(Error::Invalid { message: "output panel releases require independent progress".into() });
+        };
+        *output_panel_releases = true;
+        Ok(self)
+    }
+
     /// Lets the next grid start while this one writes its results. Every thread waits for prior grids before reading
     /// inputs and signals before the selected tile store. A dependent grid can begin its own setup at that point, but
     /// it must still wait for this grid to finish before accessing its outputs.
@@ -517,6 +605,109 @@ impl Schedule {
         Ok(self)
     }
 
+    /// Processes each projection's rows in fragments of `columns` elements per thread. The row warps pack the second
+    /// projection in two stages. Each warp publishes its packed values before it stages the outgoing quadrant in shared
+    /// memory.
+    ///
+    /// # Errors
+    ///
+    /// Requires two distinct products of the selected loop, early publication, dependency verification and one choice
+    /// of 32 columns. Admission checks that the products are the dense `BF16` projections in order and that both
+    /// advance before the reduction with a join of the readers of all 256 rows.
+    pub fn with_row_fragments(mut self, projections: [&WorkProduct<'_>; 2], columns: usize) -> Result<Self, Error> {
+        let choices = Self::split_product_choices(&mut self.assignment, "row fragmentation")?;
+        if choices.row_fragments.is_some() {
+            return Err(Error::Invalid { message: "the schedule already specifies row fragments".into() });
+        }
+        if !choices.verify || choices.publication != RowPublication::Early || columns != 32 {
+            return Err(Error::Invalid {
+                message: "row fragments require verification, early publication and 32 columns per thread".into(),
+            });
+        }
+
+        for projection in projections {
+            let id = projection.instruction();
+            projection.work().validate_source(&self.source, id)?;
+            if projection.path() != [choices.instruction] {
+                return Err(projection.work().invalid(Some(id), "the projection belongs to a different loop".into()));
+            }
+        }
+
+        let ids = projections.map(|projection| projection.instruction());
+        if ids[0] == ids[1] {
+            return Err(Error::Invalid { message: "row fragments require two distinct projections".into() });
+        }
+
+        choices.row_fragments = Some((ids, columns));
+        Ok(self)
+    }
+
+    /// Joins readers immediately after each tensor load of the second projection. The row warps then read the
+    /// fragment's shared inputs and evaluate its expression before writing packed values. By default, the join follows
+    /// that evaluation. Both orders protect the shared inputs until publication.
+    ///
+    /// # Errors
+    ///
+    /// Call once after [`Self::with_row_fragments`]. Incompatible with [`Self::with_shared_fragment_join`].
+    pub fn with_fragment_read_joins(mut self) -> Result<Self, Error> {
+        let choices = Self::split_product_choices(&mut self.assignment, "fragment read joins")?;
+        if choices.row_fragments.is_none() {
+            return Err(Error::Invalid { message: "fragment read joins require row fragments".into() });
+        }
+        choices.set_fragment_join(FragmentJoin::BeforeEvaluation)?;
+        Ok(self)
+    }
+
+    /// Reads the low half of the second projection before the first publication join. That join orders the reads before
+    /// packed stores. The high half needs no additional join. Each warp releases both stores together.
+    ///
+    /// # Errors
+    ///
+    /// Call once after [`Self::with_row_fragments`]. Incompatible with [`Self::with_fragment_read_joins`].
+    pub fn with_shared_fragment_join(mut self) -> Result<Self, Error> {
+        let choices = Self::split_product_choices(&mut self.assignment, "a shared fragment join")?;
+        if choices.row_fragments.is_none() {
+            return Err(Error::Invalid { message: "a shared fragment join requires row fragments".into() });
+        }
+        choices.set_fragment_join(FragmentJoin::Shared)?;
+        Ok(self)
+    }
+
+    /// Moves the mask in `x - select(p, y, +inf)` to the projection, yielding `select(p, x, -inf) - y`.
+    ///
+    /// Calling this method asserts that the projection products and row shifts are finite even on masked lanes. The
+    /// shifts must remain finite after any scaling for the exponential. Otherwise moving the mask can introduce or
+    /// suppress a NaN.
+    ///
+    /// # Errors
+    ///
+    /// Call once for the first projection selected by [`Self::with_row_fragments`]. Admission checks that the
+    /// subtraction and its mask have the required dataflow.
+    pub fn with_projection_mask(mut self, projection: &WorkProduct<'_>) -> Result<Self, Error> {
+        let choices = self.first_fragmented_projection(projection, "a projection mask")?;
+        if choices.projection_mask {
+            return Err(Error::Invalid { message: "the schedule already specifies a projection mask".into() });
+        }
+        choices.projection_mask = true;
+        Ok(self)
+    }
+
+    /// Releases the upper columns of the first projection to the preceding reduction as soon as every warp has read its
+    /// fragments. Each warp signals independently after its two reads. All row warps still join before the first packed
+    /// store can overwrite another warp's source columns.
+    ///
+    /// # Errors
+    ///
+    /// Requires the first projection selected by [`Self::with_row_fragments`] and rejects a second request.
+    pub fn with_projection_read_release(mut self, projection: &WorkProduct<'_>) -> Result<Self, Error> {
+        let choices = self.first_fragmented_projection(projection, "a projection read release")?;
+        if choices.release_by_warp {
+            return Err(Error::Invalid { message: "the schedule already specifies a projection read release".into() });
+        }
+        choices.release_by_warp = true;
+        Ok(self)
+    }
+
     /// Binds the changing input of a split-product projection to a shared slot. The compiler can exchange two
     /// equal-sized slots. Any update reusing that storage moves with it. Split projections alternate slots, so `offset`
     /// selects the first iteration.
@@ -549,6 +740,150 @@ impl Schedule {
 
         choices.slots.insert(position, (id, offset));
 
+        Ok(self)
+    }
+
+    /// Stages each running sum after its last update while the reduction drains. Sums are stored in update issue order,
+    /// starting with sum one. Retirement still waits for both stores.
+    ///
+    /// # Errors
+    ///
+    /// Call once on a verified split-product schedule with [first-visit initialization](Self::initialize_with_updates).
+    /// Both sums must use terminal additions on dense 256-by-128 `BF16` products. The fixed input slots must be free
+    /// after the first final update. An explicit store order must agree with update order `[1, 0]`.
+    pub fn with_overlapped_stores(mut self) -> Result<Self, Error> {
+        let choices = Self::split_product_choices(&mut self.assignment, "an overlapped store request")?;
+        if !choices.verify {
+            return Err(Error::Invalid { message: "overlapped stores require dependency verification".into() });
+        }
+        if choices.overlapped_stores {
+            return Err(Error::Invalid { message: "the schedule already specifies overlapped stores".into() });
+        }
+        choices.overlapped_stores = true;
+        Ok(self)
+    }
+
+    /// Lets the first matrix visit initialize both zero sums instead of clearing them before the loop. Pass the two
+    /// updates in either order. Later visits accumulate as usual. An empty loop still returns zero for both sums.
+    ///
+    /// # Errors
+    ///
+    /// Requires a verified split-product schedule and both updates of its loop. Call once. Admission requires wide
+    /// dense `BF16` products that cover both zero-initialized destinations.
+    pub fn initialize_with_updates(mut self, updates: [&WorkProduct<'_>; 2]) -> Result<Self, Error> {
+        let choices = Self::split_product_choices(&mut self.assignment, "update initialization")?;
+        if !choices.verify {
+            return Err(Error::Invalid { message: "update initialization requires dependency verification".into() });
+        }
+        if choices.initialize_with_updates.is_some() {
+            return Err(Error::Invalid { message: "the schedule already specifies update initialization".into() });
+        }
+        for product in updates {
+            let id = product.instruction();
+            product.work().validate_source(&self.source, id)?;
+            if product.path() != [choices.instruction] {
+                return Err(product.work().invalid(Some(id), "the product belongs to a different loop".into()));
+            }
+        }
+        let body = updates[0].region();
+        let mut ids = updates.map(|product| product.instruction());
+        ids.sort_unstable();
+        let mut expected = body.updates().map(|update| update.product().instruction());
+        let pair = [expected.next(), expected.next()];
+        if ids[0] == ids[1] || !ids.iter().all(|id| pair.contains(&Some(*id))) || expected.next().is_some() {
+            return Err(Error::Invalid { message: "expected both running sums' updates".into() });
+        }
+        choices.initialize_with_updates = Some(Box::new(ids));
+        Ok(self)
+    }
+
+    /// Issues one row load after each projection transaction. Pass the two staged loads in the order their values are
+    /// first needed by the row publications. Each load has a separate completion so the first publication can proceed
+    /// while the second copy is in flight.
+    ///
+    /// # Errors
+    ///
+    /// Requires a verified split-product schedule with early publication and two distinct loads of its loop. Call once.
+    /// Admission checks both advancing `BF16` projections, publication in 32-column fragments and the first use of each
+    /// load, including predicate dependencies.
+    pub fn with_row_copies(mut self, loads: [&WorkLoad<'_>; 2]) -> Result<Self, Error> {
+        let choices = Self::split_product_choices(&mut self.assignment, "a row copy request")?;
+        if choices.row_copies.is_some() {
+            return Err(Error::Invalid { message: "the schedule already specifies row copies".into() });
+        }
+        if !choices.verify || choices.publication != RowPublication::Early {
+            return Err(Error::Invalid { message: "row copies require verification and early publication".into() });
+        }
+        for load in loads {
+            load.work().validate_source(&self.source, load.instruction())?;
+            if load.path() != [choices.instruction] {
+                return Err(load.invalid("the load belongs to a different loop"));
+            }
+        }
+        let ids = loads.map(|load| load.instruction());
+        if ids[0] == ids[1] {
+            return Err(loads[1].invalid("row copies require two distinct loads"));
+        }
+        choices.row_copies = Some(Box::new(ids));
+        Ok(self)
+    }
+
+    /// Gives each row copy a local release barrier. The copy warp waits for the corresponding publication join before
+    /// reusing the completion on the next visit.
+    ///
+    /// # Errors
+    ///
+    /// Requires [`Self::with_row_copies`] first. Admission checks the fragment joins, the last use of each input and
+    /// space for two additional barriers per block.
+    pub fn with_row_releases(mut self) -> Result<Self, Error> {
+        let choices = Self::split_product_choices(&mut self.assignment, "a row release request")?;
+        if choices.row_copies.is_none() {
+            return Err(Error::Invalid { message: "row releases require independent row copies".into() });
+        }
+        choices.row_releases = true;
+        Ok(self)
+    }
+
+    /// Stages an invariant input in the copy warp on the first iteration of a non-empty loop. A projection's left input
+    /// shares the completion of its changing input. A reduction's right input uses a separate completion made available
+    /// by a [joint copy](Self::with_joint_copy).
+    ///
+    /// # Errors
+    ///
+    /// Requires a verified split-product schedule. Call once per distinct product of its loop. Admission checks the
+    /// product's role, the invariant input and the available completions.
+    pub fn with_first_copy(mut self, product: &WorkProduct<'_>) -> Result<Self, Error> {
+        let choices = Self::split_product_choices(&mut self.assignment, "a first copy")?;
+        let id = choices.copy_product(&self.source, product)?;
+        let Err(position) = choices.first_copies.binary_search(&id) else {
+            return Err(product.work().invalid(Some(id), "the product already has a first copy".into()));
+        };
+        choices.first_copies.insert(position, id);
+        Ok(self)
+    }
+
+    /// Issues the changing inputs of a projection and an update together on every iteration. Both consumers wait for
+    /// the same completion. A [first copy](Self::with_first_copy) of the projection joins that transaction only on the
+    /// first iteration.
+    ///
+    /// # Errors
+    ///
+    /// Requires a verified split-product schedule and two distinct products of its loop. Each product can belong to
+    /// only one joint copy. Admission checks their roles, storage and dependencies.
+    pub fn with_joint_copy(mut self, projection: &WorkProduct<'_>, update: &WorkProduct<'_>) -> Result<Self, Error> {
+        let choices = Self::split_product_choices(&mut self.assignment, "a joint copy")?;
+        let first = choices.copy_product(&self.source, projection)?;
+        let second = choices.copy_product(&self.source, update)?;
+        if first == second {
+            return Err(update.work().invalid(Some(second), "a joint copy requires two distinct products".into()));
+        }
+        for id in [first, second] {
+            if choices.joint_copies.iter().any(|&(a, b)| id == a || id == b) {
+                return Err(projection.work().invalid(Some(id), "the product already belongs to a joint copy".into()));
+            }
+        }
+        let position = choices.joint_copies.partition_point(|&(id, _)| id < first);
+        choices.joint_copies.insert(position, (first, second));
         Ok(self)
     }
 
@@ -596,7 +931,8 @@ impl Schedule {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Invalid`] unless both orders have been supplied for this split-product schedule.
+    /// Requires both orders for this split-product schedule. Overlapped stores, update initialization, row fragments
+    /// and explicit row, first and joint copies always require verification.
     ///
     /// # Safety
     ///
@@ -605,6 +941,21 @@ impl Schedule {
     /// iterations and during the drain. A violation can deadlock the device or cause a data race.
     pub unsafe fn without_protocol_verification(mut self) -> Result<Self, Error> {
         let choices = Self::split_product_choices(&mut self.assignment, "an unverified protocol")?;
+        if choices.row_fragments.is_some() {
+            return Err(Error::Invalid { message: "row fragments require dependency verification".into() });
+        }
+        if choices.overlapped_stores {
+            return Err(Error::Invalid { message: "overlapped stores require dependency verification".into() });
+        }
+        if choices.initialize_with_updates.is_some() {
+            return Err(Error::Invalid { message: "update initialization requires dependency verification".into() });
+        }
+        if choices.row_copies.is_some() {
+            return Err(Error::Invalid { message: "row copies require dependency verification".into() });
+        }
+        if !choices.first_copies.is_empty() || !choices.joint_copies.is_empty() {
+            return Err(Error::Invalid { message: "first and joint copies require dependency verification".into() });
+        }
         if choices.order.is_none() || choices.matrix_order.is_none() {
             return Err(Error::Invalid {
                 message: "skipping verification requires explicit split-product and matrix orders".into(),
@@ -612,6 +963,32 @@ impl Schedule {
         }
         choices.verify = false;
         Ok(self)
+    }
+
+    /// Whether the copy issuer drains the ring only after the final claim.
+    pub(crate) fn continuous_inputs(&self) -> bool {
+        let Assignment::SingleBlock(orders) = self.assignment() else { return false };
+        orders.values().any(|order| {
+            matches!(order.claim_progress(), Some(ClaimProgress::Independent { continuous_inputs: true, .. }))
+        })
+    }
+
+    /// Whether the store issuer releases each panel independently of the global write.
+    pub(super) fn output_panel_releases(&self) -> bool {
+        let Assignment::SingleBlock(orders) = self.assignment() else { return false };
+        orders.values().any(|order| order.output_panel_releases())
+    }
+
+    /// Whether each warp role advances independently after a successful grid claim.
+    pub(crate) fn independent_progress(&self) -> bool {
+        let Assignment::SingleBlock(orders) = self.assignment() else { return false };
+        orders.values().any(|order| order.independent_progress())
+    }
+
+    /// Whether a single-copy-issuer branch must claim the next program after the loop's input transfers.
+    pub(crate) fn claims_after_inputs(&self) -> bool {
+        let Assignment::SingleBlock(orders) = self.assignment() else { return false };
+        orders.values().any(|order| order.claim_progress().is_some())
     }
 
     /// Returns the choices that the library orders must follow to keep the row, copy and matrix warps in sync.
@@ -650,41 +1027,6 @@ impl Schedule {
         }
     }
 
-    /// Opens the choices of an ordinary schedule. This borrows only the assignment, so that a builder can compare its
-    /// handles with the source digest at the same time.
-    fn ordinary_choices<'a>(
-        assignment: &'a mut Arc<Assignment>,
-        choice: &str,
-    ) -> Result<&'a mut OrdinaryChoices, Error> {
-        let Assignment::Ordinary(choices) = Arc::make_mut(assignment) else {
-            return Err(Error::Invalid { message: format!("a product schedule does not support {choice}") });
-        };
-        Ok(choices)
-    }
-
-    /// Opens the choices of a split-product schedule in the same way as [`Self::ordinary_choices`].
-    fn split_product_choices<'a>(
-        assignment: &'a mut Arc<Assignment>,
-        choice: &str,
-    ) -> Result<&'a mut SplitProductChoices, Error> {
-        let Assignment::SplitProducts(choices) = Arc::make_mut(assignment) else {
-            return Err(Error::Invalid { message: format!("{choice} requires a split-product schedule") });
-        };
-        Ok(choices)
-    }
-
-    /// Rejects stale plans before using an instruction or atom index. The digest covers types, the regions of each
-    /// instruction and their bindings.
-    fn validate_source<Extension: KernelExtension>(&self, kernel: &VerifiedKernel<'_, Extension>) -> Result<(), Error> {
-        if self.source != source_hash(kernel)? {
-            return Err(Error::Invalid {
-                message: "the loop schedule belongs to a different kernel or loop configuration".into(),
-            });
-        }
-
-        Ok(())
-    }
-
     /// Checks the requested roles and launch against the target and grid. Each selected copy must also have a unique
     /// path from the entry region because the emitter assigns storage to the region itself.
     pub(crate) fn validate<Extension: GpuExtension>(
@@ -697,6 +1039,14 @@ impl Schedule {
         let body = kernel.definition().body();
         let grid = kernel.definition().operation().grid();
         let empty = grid.parallel_count() == Some(0);
+        if self.claims_after_inputs() {
+            if empty || grid.axes().iter().any(|axis| axis.execution() == GridExecution::Sequential) {
+                return Err(Error::Invalid {
+                    message: "claiming work after input issue requires a non-empty grid of parallel axes".into(),
+                });
+            }
+            OrdinaryChoices::validate_dynamic_grid(target, launch)?;
+        }
         match self.assignment.as_ref() {
             Assignment::Ordinary(choices) => {
                 if choices.dynamic_grid {
@@ -820,6 +1170,65 @@ impl Schedule {
                 // whole-product schedules also checked its products, while admission checks the products of a
                 // split-product schedule.
             }
+        }
+
+        Ok(())
+    }
+
+    /// Only a single entry loop can claim work after issuing inputs.
+    fn claim_progress_mut(&mut self) -> Option<&mut ClaimProgress> {
+        let Assignment::SingleBlock(orders) = Arc::make_mut(&mut self.assignment) else { return None };
+        orders.values_mut().next()?.claim_progress_mut()
+    }
+
+    /// Validates the source and loop before comparing the local projection index.
+    fn first_fragmented_projection(
+        &mut self,
+        projection: &WorkProduct<'_>,
+        request: &str,
+    ) -> Result<&mut SplitProductChoices, Error> {
+        let choices = Self::split_product_choices(&mut self.assignment, request)?;
+        let id = projection.instruction();
+        projection.work().validate_source(&self.source, id)?;
+        let Some(([first, _], _)) = choices.row_fragments else {
+            return Err(Error::Invalid { message: format!("{request} requires row fragments") });
+        };
+        if projection.path() != [choices.instruction] || id != first {
+            return Err(projection.work().invalid(Some(id), "expected the first fragmented projection".into()));
+        }
+        Ok(choices)
+    }
+
+    /// Opens the choices of an ordinary schedule. This borrows only the assignment, so that a builder can compare its
+    /// handles with the source digest at the same time.
+    fn ordinary_choices<'a>(
+        assignment: &'a mut Arc<Assignment>,
+        choice: &str,
+    ) -> Result<&'a mut OrdinaryChoices, Error> {
+        let Assignment::Ordinary(choices) = Arc::make_mut(assignment) else {
+            return Err(Error::Invalid { message: format!("a product schedule does not support {choice}") });
+        };
+        Ok(choices)
+    }
+
+    /// Opens the choices of a split-product schedule in the same way as [`Self::ordinary_choices`].
+    fn split_product_choices<'a>(
+        assignment: &'a mut Arc<Assignment>,
+        choice: &str,
+    ) -> Result<&'a mut SplitProductChoices, Error> {
+        let Assignment::SplitProducts(choices) = Arc::make_mut(assignment) else {
+            return Err(Error::Invalid { message: format!("{choice} requires a split-product schedule") });
+        };
+        Ok(choices)
+    }
+
+    /// Rejects stale plans before using an instruction or atom index. The digest covers types, the regions of each
+    /// instruction and their bindings.
+    fn validate_source<Extension: KernelExtension>(&self, kernel: &VerifiedKernel<'_, Extension>) -> Result<(), Error> {
+        if self.source != source_hash(kernel)? {
+            return Err(Error::Invalid {
+                message: "the loop schedule belongs to a different kernel or loop configuration".into(),
+            });
         }
 
         Ok(())
@@ -1294,8 +1703,38 @@ pub(crate) struct SplitProductChoices {
     /// Actions of the matrix issuer, or [`None`] for the library order.
     matrix_order: Option<MatrixOrder>,
 
+    /// Projection instructions in publication order and the number of columns per thread in one fragment.
+    row_fragments: Option<([InstructionId; 2], usize)>,
+
+    /// Where the second projection's readers join before publication.
+    fragment_join: FragmentJoin,
+
+    /// Whether the first projection receives the mask before subtracting the row shift.
+    projection_mask: bool,
+
+    /// Whether each warp releases the first projection's upper columns independently.
+    release_by_warp: bool,
+
     /// Shared slots of the changing projection inputs in the first iteration, in instruction order.
     slots: Vec<(InstructionId, SplitProductOffset)>,
+
+    /// Whether to stage the sums while the reduction drains.
+    overlapped_stores: bool,
+
+    /// Products that initialize their destinations on the first visit, in instruction order.
+    initialize_with_updates: Option<Box<[InstructionId; 2]>>,
+
+    /// Whether each publication join releases its row copy independently.
+    row_releases: bool,
+
+    /// Row loads in first publication order, when each has its own completion.
+    row_copies: Option<Box<[InstructionId; 2]>>,
+
+    /// Products whose invariant inputs are staged on the first iteration, in instruction order.
+    first_copies: Vec<InstructionId>,
+
+    /// Products sharing a transfer completion, in projection instruction order.
+    joint_copies: Vec<(InstructionId, InstructionId)>,
 
     /// Order of the two copies in each panel of a projection, in instruction order.
     copy_orders: Vec<(InstructionId, ProjectionCopyOrder)>,
@@ -1327,14 +1766,90 @@ impl SplitProductChoices {
         self.matrix_order.as_ref()
     }
 
+    /// Returns the projections and fragment width for staged row publication.
+    pub(crate) fn row_fragments(&self) -> Option<([InstructionId; 2], usize)> {
+        self.row_fragments
+    }
+
+    /// Preserves an explicit join choice across subsequent requests.
+    fn set_fragment_join(&mut self, join: FragmentJoin) -> Result<(), Error> {
+        let message = match self.fragment_join {
+            FragmentJoin::AfterEvaluation => {
+                self.fragment_join = join;
+                return Ok(());
+            }
+            FragmentJoin::BeforeEvaluation => "the schedule already specifies fragment read joins",
+            FragmentJoin::Shared => "the schedule already specifies a shared fragment join",
+        };
+        Err(Error::Invalid { message: message.into() })
+    }
+
+    /// Returns the join that protects the second projection's readers.
+    pub(crate) fn fragment_join(&self) -> FragmentJoin {
+        self.fragment_join
+    }
+
+    /// Returns whether to mask the first projection instead of its shift.
+    pub(crate) fn projection_mask(&self) -> bool {
+        self.projection_mask
+    }
+
+    /// Returns whether each row warp releases its own projection reads.
+    pub(crate) fn release_by_warp(&self) -> bool {
+        self.release_by_warp
+    }
+
     /// Returns the shared slots of the changing projection inputs in the first iteration, in instruction order.
     pub(crate) fn slots(&self) -> &[(InstructionId, SplitProductOffset)] {
         &self.slots
     }
 
+    /// Returns whether to stage each sum after its final update.
+    pub(crate) fn overlapped_stores(&self) -> bool {
+        self.overlapped_stores
+    }
+
+    /// Returns the updates requested for first-visit initialization, in instruction order.
+    pub(crate) fn initialize_with_updates(&self) -> Option<[InstructionId; 2]> {
+        self.initialize_with_updates.as_deref().copied()
+    }
+
+    /// Whether the copy warp waits for separate local releases from the row warps.
+    pub(crate) fn row_releases(&self) -> bool {
+        self.row_releases
+    }
+
+    /// Returns the independently staged row loads in first publication order.
+    pub(crate) fn row_copies(&self) -> Option<[InstructionId; 2]> {
+        self.row_copies.as_deref().copied()
+    }
+
+    /// Returns the products that stage their invariant inputs on the first iteration.
+    pub(crate) fn first_copies(&self) -> &[InstructionId] {
+        &self.first_copies
+    }
+
+    /// Returns the projection and update pairs that share a completion on each iteration.
+    pub(crate) fn joint_copies(&self) -> &[(InstructionId, InstructionId)] {
+        &self.joint_copies
+    }
+
     /// Returns the order of the two copies in each panel of a projection, in instruction order.
     pub(crate) fn copy_orders(&self) -> &[(InstructionId, ProjectionCopyOrder)] {
         &self.copy_orders
+    }
+
+    /// Validates the handle before using its local instruction index to group transfers.
+    fn copy_product(&self, source: &[u8; 32], product: &WorkProduct<'_>) -> Result<InstructionId, Error> {
+        let id = product.instruction();
+        product.work().validate_source(source, id)?;
+        if product.path() != [self.instruction] {
+            return Err(product.work().invalid(Some(id), "the product belongs to a different loop".into()));
+        }
+        if !self.verify {
+            return Err(Error::Invalid { message: "first and joint copies require dependency verification".into() });
+        }
+        Ok(id)
     }
 }
 
@@ -2706,6 +3221,107 @@ mod tests {
     }
 
     #[test]
+    fn test_schedule_with_dynamic_grid_after_inputs() {
+        let work = projection_work();
+        let body = work.entry().only_loop().unwrap().body();
+        let order = Schedule::single_block(&work, |pipeline| {
+            pipeline.project(&body.product(0)?)?;
+            pipeline.update(&body.product(1)?)
+        })
+        .unwrap();
+        assert!(!order.claims_after_inputs());
+        let schedule = order.with_dynamic_grid_after_inputs().unwrap();
+        assert!(schedule.claims_after_inputs());
+        assert_eq!(schedule.clone().with_dynamic_grid_after_inputs().unwrap(), schedule);
+        assert_invalid(
+            Schedule::ordinary(&work).with_dynamic_grid_after_inputs(),
+            "claiming work after input issue requires a single-block schedule",
+        );
+    }
+
+    #[test]
+    fn test_schedule_with_independent_progress() {
+        let work = projection_work();
+        let body = work.entry().only_loop().unwrap().body();
+        let order = Schedule::single_block(&work, |pipeline| {
+            pipeline.project(&body.product(0)?)?;
+            pipeline.update(&body.product(1)?)
+        })
+        .unwrap();
+        let ordinary = Schedule::ordinary(&work);
+        for schedule in [ordinary.clone(), ordinary.with_dynamic_grid().unwrap(), order.clone()] {
+            assert_invalid(
+                schedule.with_independent_progress(),
+                "independent progress requires a single-block grid claim after input issue",
+            );
+        }
+
+        let together = order.with_dynamic_grid_after_inputs().unwrap();
+        let independent = together.clone().with_independent_progress().unwrap();
+        assert!(!together.independent_progress());
+        assert!(independent.claims_after_inputs());
+        assert!(LoopSchedule::from(independent.clone()).independent_progress());
+        assert_eq!(independent.clone().with_independent_progress().unwrap(), independent);
+        assert_eq!(independent.clone().with_dynamic_grid_after_inputs().unwrap(), independent);
+    }
+
+    #[test]
+    fn test_schedule_with_continuous_inputs() {
+        let work = projection_work();
+        let body = work.entry().only_loop().unwrap().body();
+        let order = Schedule::single_block(&work, |pipeline| {
+            pipeline.project(&body.product(0)?)?;
+            pipeline.update(&body.product(1)?)
+        })
+        .unwrap();
+        let together = order.with_dynamic_grid_after_inputs().unwrap();
+        let independent = together.clone().with_independent_progress().unwrap();
+        for schedule in [Schedule::ordinary(&work), together] {
+            assert_invalid(schedule.with_continuous_inputs(), "continuous inputs require independent progress");
+        }
+        let continuous = independent.clone().with_continuous_inputs().unwrap();
+        assert_ne!(independent, continuous);
+        assert!(!independent.continuous_inputs());
+        assert_eq!(continuous.clone().with_dynamic_grid_after_inputs().unwrap(), continuous);
+        assert_eq!(continuous.clone().with_independent_progress().unwrap(), continuous);
+        assert_eq!(continuous.clone().with_continuous_inputs().unwrap(), continuous);
+        let schedule = LoopSchedule::from(continuous);
+        assert!(schedule.independent_progress());
+        assert!(schedule.continuous_inputs());
+        assert_eq!(schedule.description(), "Explicit(Products(SingleBlock), independent progress, continuous inputs)");
+    }
+
+    #[test]
+    fn test_schedule_with_output_panel_releases() {
+        let work = projection_work();
+        let body = work.entry().only_loop().unwrap().body();
+        let order = Schedule::single_block(&work, |pipeline| {
+            pipeline.project(&body.product(0)?)?;
+            pipeline.update(&body.product(1)?)
+        })
+        .unwrap();
+        let together = order.clone().with_dynamic_grid_after_inputs().unwrap();
+        for schedule in [Schedule::ordinary(&work), order, together.clone()] {
+            assert_invalid(schedule.with_output_panel_releases(), "output panel releases require independent progress");
+        }
+
+        let independent = together.with_independent_progress().unwrap();
+        let panels = independent.clone().with_output_panel_releases().unwrap();
+        assert!(!independent.output_panel_releases());
+        assert!(panels.output_panel_releases());
+        assert!(!panels.continuous_inputs());
+        assert_eq!(panels.clone().with_output_panel_releases().unwrap(), panels);
+        assert_eq!(panels.clone().with_independent_progress().unwrap(), panels);
+        let both = panels.with_continuous_inputs().unwrap();
+        assert_eq!(independent.with_continuous_inputs().unwrap().with_output_panel_releases().unwrap(), both);
+        assert_eq!(both.clone().with_dynamic_grid_after_inputs().unwrap(), both);
+        assert_eq!(
+            LoopSchedule::from(both).description(),
+            "Explicit(Products(SingleBlock), independent progress, continuous inputs, output panel releases)",
+        );
+    }
+
+    #[test]
     fn test_schedule_with_dependent_launch() {
         let work = LoopWork::new(&sum_definition(192).verify().unwrap()).unwrap();
         let store = work.entry().store(0).unwrap();
@@ -3154,6 +3770,339 @@ mod tests {
     }
 
     #[test]
+    fn test_schedule_with_row_fragments() {
+        let work = LoopWork::new(&project::<0, 256>().verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let first = body.product(0).unwrap();
+        let second = body.product(1).unwrap();
+        let pair = [&first, &second];
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        let fragments = plan.clone().with_row_fragments(pair, 32).unwrap();
+        let requested = LoopSchedule::from(fragments.clone());
+
+        assert_eq!(
+            requested.split_product_choices().unwrap().row_fragments(),
+            Some(([first.instruction(), second.instruction()], 32)),
+        );
+        assert_invalid(fragments.clone().with_row_fragments(pair, 32), "the schedule already specifies row fragments");
+        assert_invalid(
+            plan.clone().with_row_fragments([&first, &first], 32),
+            "row fragments require two distinct projections",
+        );
+        let other = other_work();
+        let foreign = other.entry().only_loop().unwrap().body().product(0).unwrap();
+        assert_invalid_at(
+            plan.clone().with_row_fragments([&first, &foreign], 32),
+            foreign.instruction(),
+            "the instruction belongs to a different kernel",
+        );
+        assert_invalid(
+            Schedule::ordinary(&work).with_row_fragments(pair, 32),
+            "row fragmentation requires a split-product schedule",
+        );
+
+        let together =
+            Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
+        let required = "row fragments require verification, early publication and 32 columns per thread";
+        assert_invalid(together.with_row_fragments(pair, 32), required);
+        for width in [0, 16, 64] {
+            assert_invalid(plan.clone().with_row_fragments(pair, width), required);
+        }
+
+        let order = MatrixOrder::new(&step, |issuer| body.products().try_for_each(|p| issuer.product(&p, 0))).unwrap();
+        let both = plan
+            .with_matrix_order(order)
+            .unwrap()
+            .with_split_product_order(split_product_order(&step, RowPublication::Early))
+            .unwrap();
+        // SAFETY: The unchecked plan only tests validation. No kernel is launched.
+        let unchecked = unsafe { both.without_protocol_verification() }.unwrap();
+        assert_invalid(unchecked.with_row_fragments(pair, 32), required);
+        // SAFETY: This request must fail before it can be installed.
+        let disabled = unsafe { fragments.without_protocol_verification() };
+        assert_invalid(disabled, "row fragments require dependency verification");
+    }
+
+    #[test]
+    fn test_schedule_with_fragment_read_joins() {
+        let work = LoopWork::new(&project::<0, 256>().verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        assert_invalid(plan.clone().with_fragment_read_joins(), "fragment read joins require row fragments");
+        let fragments = plan.with_row_fragments([&body.product(0).unwrap(), &body.product(1).unwrap()], 32).unwrap();
+        assert_eq!(fragments.split_product_settings(&step).unwrap().fragment_join(), FragmentJoin::AfterEvaluation);
+        let joined = fragments.clone().with_fragment_read_joins().unwrap();
+        assert_eq!(joined.split_product_settings(&step).unwrap().fragment_join(), FragmentJoin::BeforeEvaluation);
+        let reads = "the schedule already specifies fragment read joins";
+        assert_invalid(joined.clone().with_fragment_read_joins(), reads);
+        assert_invalid(joined.with_shared_fragment_join(), reads);
+
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        assert_invalid(plan.with_shared_fragment_join(), "a shared fragment join requires row fragments");
+        let shared = fragments.with_shared_fragment_join().unwrap();
+        assert_eq!(shared.split_product_settings(&step).unwrap().fragment_join(), FragmentJoin::Shared);
+        let duplicate = "the schedule already specifies a shared fragment join";
+        assert_invalid(shared.clone().with_shared_fragment_join(), duplicate);
+        assert_invalid(shared.with_fragment_read_joins(), duplicate);
+    }
+
+    #[test]
+    fn test_schedule_with_projection_mask() {
+        let work = LoopWork::new(&project::<0, 256>().verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let first = body.product(0).unwrap();
+        let second = body.product(1).unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        assert_invalid(plan.clone().with_projection_mask(&first), "a projection mask requires row fragments");
+        assert_invalid(
+            Schedule::ordinary(&work).with_projection_mask(&first),
+            "a projection mask requires a split-product schedule",
+        );
+        let fragments = plan.with_row_fragments([&first, &second], 32).unwrap();
+        let other = other_work();
+        let foreign = other.entry().only_loop().unwrap().body().product(0).unwrap();
+        assert_invalid_at(
+            fragments.clone().with_projection_mask(&foreign),
+            foreign.instruction(),
+            "the instruction belongs to a different kernel",
+        );
+        assert_invalid_at(
+            fragments.clone().with_projection_mask(&second),
+            second.instruction(),
+            "expected the first fragmented projection",
+        );
+        let masked = fragments.clone().with_projection_mask(&first).unwrap();
+        assert!(!fragments.split_product_settings(&step).unwrap().projection_mask());
+        assert!(masked.split_product_settings(&step).unwrap().projection_mask());
+        assert_ne!(fragments, masked);
+        assert_invalid(masked.clone().with_projection_mask(&first), "the schedule already specifies a projection mask");
+        // SAFETY: The request must be rejected before construction of a kernel.
+        let disabled = unsafe { masked.without_protocol_verification() };
+        assert_invalid(disabled, "row fragments require dependency verification");
+    }
+
+    #[test]
+    fn test_schedule_with_projection_read_release() {
+        let work = LoopWork::new(&project::<0, 256>().verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let first = body.product(0).unwrap();
+        let second = body.product(1).unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        assert_invalid(
+            plan.clone().with_projection_read_release(&first),
+            "a projection read release requires row fragments",
+        );
+        assert_invalid(
+            Schedule::ordinary(&work).with_projection_read_release(&first),
+            "a projection read release requires a split-product schedule",
+        );
+        let fragments = plan.with_row_fragments([&first, &second], 32).unwrap();
+        let other = other_work();
+        let foreign = other.entry().only_loop().unwrap().body().product(0).unwrap();
+        assert_invalid_at(
+            fragments.clone().with_projection_read_release(&foreign),
+            foreign.instruction(),
+            "the instruction belongs to a different kernel",
+        );
+        assert_invalid_at(
+            fragments.clone().with_projection_read_release(&second),
+            second.instruction(),
+            "expected the first fragmented projection",
+        );
+        let independent = fragments.clone().with_projection_read_release(&first).unwrap();
+        assert!(!fragments.split_product_settings(&step).unwrap().release_by_warp());
+        assert!(independent.split_product_settings(&step).unwrap().release_by_warp());
+        assert_ne!(fragments, independent);
+        assert_invalid(
+            independent.clone().with_projection_read_release(&first),
+            "the schedule already specifies a projection read release",
+        );
+        // SAFETY: The request must be rejected before construction of a kernel.
+        let disabled = unsafe { independent.without_protocol_verification() };
+        assert_invalid(disabled, "row fragments require dependency verification");
+    }
+
+    #[test]
+    fn test_schedule_with_overlapped_stores() {
+        let work = LoopWork::new(&project::<0, 256>().verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        let overlap = plan.clone().with_overlapped_stores().unwrap();
+        assert!(!plan.split_product_settings(&step).unwrap().overlapped_stores());
+        assert!(overlap.split_product_settings(&step).unwrap().overlapped_stores());
+        assert_ne!(plan, overlap);
+        assert_invalid(overlap.with_overlapped_stores(), "the schedule already specifies overlapped stores");
+        assert_invalid(
+            Schedule::ordinary(&work).with_overlapped_stores(),
+            "an overlapped store request requires a split-product schedule",
+        );
+    }
+
+    #[test]
+    fn test_schedule_initialize_with_updates() {
+        let work = LoopWork::new(&project::<1, 256>().verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        // The kernel adds to the second sum first.
+        let first = body.update(1).unwrap().product();
+        let second = body.update(0).unwrap().product();
+        let projection = body.product(0).unwrap();
+        let reduction = body.only_reduction().unwrap().product().unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        assert_eq!(plan.split_product_settings(&step).unwrap().initialize_with_updates(), None);
+        for pair in [[&first, &first], [&projection, &second], [&first, &reduction]] {
+            assert_invalid(plan.clone().initialize_with_updates(pair), "expected both running sums' updates");
+        }
+        let other = LoopWork::new(&project::<0, 256>().verify().unwrap()).unwrap();
+        let foreign = other.entry().only_loop().unwrap().body().update(1).unwrap().product();
+        assert_invalid_at(
+            plan.clone().initialize_with_updates([&first, &foreign]),
+            foreign.instruction(),
+            "the instruction belongs to a different kernel",
+        );
+        let reversed = plan.clone().initialize_with_updates([&second, &first]).unwrap();
+        let initialized = plan.initialize_with_updates([&first, &second]).unwrap();
+        assert_eq!(initialized, reversed);
+        assert_eq!(
+            initialized.split_product_settings(&step).unwrap().initialize_with_updates(),
+            Some([second.instruction(), first.instruction()])
+        );
+        assert_invalid(
+            initialized.initialize_with_updates([&first, &second]),
+            "the schedule already specifies update initialization",
+        );
+    }
+
+    #[test]
+    fn test_schedule_with_row_copies() {
+        let work = projection_work();
+        let step = work.entry().only_loop().unwrap();
+        let first = step.body().load(0).unwrap();
+        let second = step.body().load(1).unwrap();
+        let loads = [&second, &first];
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        assert_eq!(plan.split_product_settings(&step).unwrap().row_copies(), None);
+        let copies = plan.clone().with_row_copies(loads).unwrap();
+        assert_eq!(
+            copies.split_product_settings(&step).unwrap().row_copies(),
+            Some([second.instruction(), first.instruction()])
+        );
+        assert_invalid(copies.with_row_copies(loads), "the schedule already specifies row copies");
+        assert_invalid_at(
+            plan.clone().with_row_copies([&first, &first]),
+            first.instruction(),
+            "row copies require two distinct loads",
+        );
+        let other = other_work();
+        let foreign = other.entry().only_loop().unwrap().body().load(1).unwrap();
+        for pair in [[&foreign, &first], [&first, &foreign]] {
+            assert_invalid_at(
+                plan.clone().with_row_copies(pair),
+                foreign.instruction(),
+                "the instruction belongs to a different kernel",
+            );
+        }
+        let together =
+            Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
+        assert_invalid(together.with_row_copies(loads), "row copies require verification and early publication");
+        assert_invalid(
+            Schedule::ordinary(&work).with_row_copies(loads),
+            "a row copy request requires a split-product schedule",
+        );
+    }
+
+    #[test]
+    fn test_schedule_with_row_releases() {
+        let work = projection_work();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        let copies = plan.clone().with_row_copies([&body.load(1).unwrap(), &body.load(0).unwrap()]).unwrap();
+        assert_invalid(plan.clone().with_row_releases(), "row releases require independent row copies");
+        let releases = copies.clone().with_row_releases().unwrap();
+        assert!(!copies.split_product_settings(&step).unwrap().row_releases());
+        assert!(releases.split_product_settings(&step).unwrap().row_releases());
+        assert_ne!(copies, releases);
+        assert_eq!(releases.clone().with_row_releases().unwrap(), releases);
+        assert_invalid(
+            // SAFETY: Validation rejects this request before any launch.
+            unsafe { releases.without_protocol_verification() },
+            "row copies require dependency verification",
+        );
+    }
+
+    #[test]
+    fn test_schedule_with_first_copy() {
+        let work = LoopWork::new(&project::<0, 256>().verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let first = body.product(0).unwrap();
+        let second = body.product(1).unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        let copies = plan.clone().with_first_copy(&second).unwrap().with_first_copy(&first).unwrap();
+        assert_eq!(
+            copies.split_product_settings(&step).unwrap().first_copies(),
+            &[first.instruction(), second.instruction()]
+        );
+        assert_invalid_at(copies.with_first_copy(&first), first.instruction(), "the product already has a first copy");
+        let other = other_work();
+        let foreign = other.entry().only_loop().unwrap().body().product(0).unwrap();
+        assert_invalid_at(
+            plan.with_first_copy(&foreign),
+            foreign.instruction(),
+            "the instruction belongs to a different kernel",
+        );
+        assert_invalid(
+            Schedule::ordinary(&work).with_first_copy(&first),
+            "a first copy requires a split-product schedule",
+        );
+    }
+
+    #[test]
+    fn test_schedule_with_joint_copy() {
+        let work = LoopWork::new(&project::<0, 256>().verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let first = body.product(0).unwrap();
+        let second = body.product(1).unwrap();
+        let mut updates = body.updates();
+        let left = updates.next().unwrap().product();
+        let right = updates.next().unwrap().product();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        let pair = plan.clone().with_first_copy(&second).unwrap().with_joint_copy(&second, &right).unwrap();
+        let copies = pair.clone().with_joint_copy(&first, &left).unwrap();
+        let choices = copies.split_product_settings(&step).unwrap();
+        assert_eq!(choices.first_copies(), &[second.instruction()]);
+        assert_eq!(
+            choices.joint_copies(),
+            &[(first.instruction(), left.instruction()), (second.instruction(), right.instruction())]
+        );
+        let duplicate = "the product already belongs to a joint copy";
+        assert_invalid_at(pair.clone().with_joint_copy(&second, &left), second.instruction(), duplicate);
+        assert_invalid_at(pair.with_joint_copy(&first, &right), right.instruction(), duplicate);
+        assert_invalid_at(
+            plan.clone().with_joint_copy(&first, &first),
+            first.instruction(),
+            "a joint copy requires two distinct products",
+        );
+        let other = other_work();
+        let foreign = other.entry().only_loop().unwrap().body().product(1).unwrap();
+        assert_invalid_at(
+            plan.with_joint_copy(&first, &foreign),
+            foreign.instruction(),
+            "the instruction belongs to a different kernel",
+        );
+        assert_invalid(
+            Schedule::ordinary(&work).with_joint_copy(&first, &left),
+            "a joint copy requires a split-product schedule",
+        );
+    }
+
+    #[test]
     fn test_schedule_with_projection_copy_order() {
         let work = projection_work();
         let step = work.entry().only_loop().unwrap();
@@ -3186,6 +4135,54 @@ mod tests {
         // SAFETY: No unchecked schedule in this test is launched.
         let incomplete = unsafe { schedule.with_split_product_order(order).unwrap().without_protocol_verification() };
         assert_invalid(incomplete, "skipping verification requires explicit split-product and matrix orders");
+    }
+
+    #[test]
+    fn test_schedule_without_protocol_verification_copies() {
+        let work = LoopWork::new(&project::<0, 256>().verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let projection = body.product(0).unwrap();
+        let update = body.updates().next().unwrap().product();
+        let order = MatrixOrder::new(&step, |issuer| body.products().try_for_each(|p| issuer.product(&p, 0))).unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default())
+            .unwrap()
+            .with_matrix_order(order)
+            .unwrap()
+            .with_split_product_order(split_product_order(&step, RowPublication::Early))
+            .unwrap();
+        let first = body.load(0).unwrap();
+        let second = body.load(1).unwrap();
+        let other = body.update(1).unwrap().product();
+        let overlap = plan.clone().with_overlapped_stores().unwrap();
+        let checked = "overlapped stores require dependency verification";
+        // SAFETY: Validation rejects this request before any launch.
+        assert_invalid(unsafe { overlap.without_protocol_verification() }, checked);
+        let initialized = plan.clone().initialize_with_updates([&update, &other]).unwrap();
+        let verification = "update initialization requires dependency verification";
+        // SAFETY: Validation rejects this request before any launch.
+        assert_invalid(unsafe { initialized.without_protocol_verification() }, verification);
+        let rows = plan.clone().with_row_copies([&first, &second]).unwrap();
+        // SAFETY: This request must fail before any launch.
+        assert_invalid(unsafe { rows.without_protocol_verification() }, "row copies require dependency verification");
+        let required = "first and joint copies require dependency verification";
+        for scheduled in [
+            plan.clone().with_first_copy(&projection).unwrap(),
+            plan.clone().with_joint_copy(&projection, &update).unwrap(),
+        ] {
+            // SAFETY: Validation rejects this request before any launch.
+            assert_invalid(unsafe { scheduled.without_protocol_verification() }, required);
+        }
+        // SAFETY: This test only validates requests and never launches the unchecked schedule.
+        let unchecked = unsafe { plan.without_protocol_verification() }.unwrap();
+        assert_invalid(
+            unchecked.clone().with_row_copies([&first, &second]),
+            "row copies require verification and early publication",
+        );
+        assert_invalid(unchecked.clone().with_overlapped_stores(), checked);
+        assert_invalid(unchecked.clone().initialize_with_updates([&update, &other]), verification);
+        assert_invalid(unchecked.clone().with_first_copy(&projection), required);
+        assert_invalid(unchecked.with_joint_copy(&projection, &update), required);
     }
 
     #[test]

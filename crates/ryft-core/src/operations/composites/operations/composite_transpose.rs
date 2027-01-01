@@ -4,6 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::LazyLock;
 
+use crate::arrays::{ArrayIrType, ArrayReferenceTransform};
 use crate::batching::{
     BatchAxis, BatchableOperation, BatchingContext, BatchingDriver, BatchingError, ProgramBatchingOutputAxesPolicy,
 };
@@ -31,9 +32,9 @@ use crate::parameters::{Parameter, Placeholder};
 use crate::partial::{PartialValue, PartiallyEvaluatableOperation};
 use crate::programs::{
     Effects, MaybeZero, Operation, OperationFormatter, OperationProvider, ProgramBuilder, ProgramError,
-    ReferenceDischargeContext, ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue,
-    ReferenceDischargeableOperation, RegionInterface, RegionSlot, Type, TypeError, TypeIdentityRenaming,
-    TypeRefinements, Typed, TypedProgram, Value,
+    ReferenceAccessDescriptor, ReferenceAccessOperation, ReferenceDischargeContext, ReferenceDischargeDriver,
+    ReferenceDischargePolicy, ReferenceDischargeValue, ReferenceDischargeableOperation, RegionInterface, RegionSlot,
+    Type, TypeError, TypeIdentityRenaming, TypeRefinements, Typed, TypedProgram, Value,
 };
 use crate::tracing::TracingContext;
 
@@ -599,6 +600,36 @@ impl<V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter, O, S: CustomRul
                     Ok(())
                 }
             }
+        })
+    }
+}
+
+impl<V: Value<Type = ArrayIrType>, O, S> ReferenceAccessOperation for CompositeTransposeOperation<V, O, S>
+where
+    CompositeTransposeOperation<V, O, S>: Operation<Type = ArrayIrType>,
+{
+    type Transform = ArrayReferenceTransform;
+
+    #[inline]
+    fn base_input_count(&self) -> usize {
+        0
+    }
+
+    #[inline]
+    fn reference_access_descriptor(
+        &self,
+        _input_index: usize,
+    ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
+        None
+    }
+
+    fn with_reference_access_transforms(
+        &self,
+        input_index: usize,
+        _transforms: Vec<ArrayReferenceTransform>,
+    ) -> Result<Self, ProgramError> {
+        Err(ProgramError::UnsupportedOperation {
+            message: format!("`{}` cannot replace the reference transforms at input {}", self.name(), input_index),
         })
     }
 }
@@ -1887,6 +1918,23 @@ mod tests {
             Ok(ArrayCompositeTranspose::new(definition.reference(), 1, vec![scalar_type], vec![relocated_type])),
         );
         assert_eq!(counters.counts(), (0, 0, 0));
+    }
+
+    #[test]
+    fn test_composite_transpose_reference_access() {
+        let operation =
+            CompositeTransposeOperation::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::from_backward_region(
+                0,
+                vec![],
+                vec![],
+            );
+        assert_eq!(operation.base_input_count(), 0);
+        assert_eq!(operation.reference_access_descriptor(0), None);
+        assert!(matches!(
+            operation.with_reference_access_transforms(0, vec![]),
+            Err(ProgramError::UnsupportedOperation { message })
+                if message == "`composite_transpose` cannot replace the reference transforms at input 0",
+        ));
     }
 
     #[test]

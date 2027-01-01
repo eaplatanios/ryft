@@ -17,9 +17,14 @@ use crate::differentiation::{
     TranspositionContext, TranspositionDriver,
 };
 use crate::operations::{
-    AddOperation, ConstantOperation, DimensionSizeOperation, DimensionToScalarOperation, DynamicBroadcastOperation,
-    GuardOperation, LinearCallOperation, Permutation, Reduce, ReduceOperation, ReductionKind,
-    ReferenceAddUpdateOperation, ReferenceReadOperation, ReferenceWriteOperation, ScatterOperation, Zero,
+    AddOperation, AssertOperation, CallOperation, CastOperation, CompareOperation, ConcatenateOperation,
+    ConditionOperation, ConstantOperation, CustomCallOperation, DimensionFromScalarOperation, DimensionSizeOperation,
+    DimensionToScalarOperation, DynamicBroadcastOperation, DynamicReshapeOperation, DynamicSliceOperation,
+    GuardOperation, LinearCallOperation, PadOperation, ParallelAllGatherOperation, ParallelAllToAllOperation,
+    ParallelRaggedAllToAllOperation, ParallelSumScatterOperation, Permutation, Reduce, ReduceOperation, ReductionKind,
+    ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation, ReferenceNewOperation,
+    ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, RematerializeOperation,
+    RngBitGeneratorOperation, ScanOperation, ScatterOperation, ShardMapOperation, WhileOperation, Zero,
     ZeroLikeOperation, ZeroOperation,
 };
 use crate::partial::PartialValue;
@@ -611,6 +616,279 @@ where
     }
 }
 
+impl<A, C> MemberDifferentiableOperation<C> for ArrayIrOperation<A>
+where
+    A: Value<Type = ArrayType>,
+    C: Context<Type = ArrayIrType, Operation: From<ArrayIrOperation<A>> + From<ZeroOperation<ArrayType>>>,
+    ArrayOperation<A>: Operation<Type = ArrayType> + MemberDifferentiableOperation<C>,
+    DimensionSizeOperation: DifferentiableOperation<C>,
+    DimensionFromScalarOperation: DifferentiableOperation<C>,
+    DimensionToScalarOperation: DifferentiableOperation<C>,
+    ReferenceNewOperation<ArrayType, ArrayIrType>: DifferentiableOperation<C>,
+    ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>: DifferentiableOperation<C>,
+    ReferenceWriteOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>: DifferentiableOperation<C>,
+    ReferenceSwapOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>: DifferentiableOperation<C>,
+    ReferenceAddUpdateOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>: DifferentiableOperation<C>,
+    ReferenceAtomicAddUpdateOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>: DifferentiableOperation<C>,
+    ReferenceFreezeOperation<ArrayType, ArrayIrType>: DifferentiableOperation<C>,
+    CompareOperation<ArrayIrType>: DifferentiableOperation<C>,
+    DynamicReshapeOperation: DifferentiableOperation<C>,
+    DynamicBroadcastOperation: DifferentiableOperation<C>,
+    PadOperation<ArrayIrType>: DifferentiableOperation<C>,
+    ConcatenateOperation<ArrayIrType>: DifferentiableOperation<C>,
+    DynamicSliceOperation<ArrayIrType>: DifferentiableOperation<C>,
+    ShardMapOperation: DifferentiableOperation<C>,
+    ConditionOperation<ArrayIrType>: DifferentiableOperation<C>,
+    WhileOperation<ArrayIrType>: DifferentiableOperation<C>,
+    ScanOperation<ArrayIrType>: DifferentiableOperation<C>,
+    RematerializeOperation<ArrayIrType>: DifferentiableOperation<C>,
+    LinearCallOperation<ArrayIrType>: DifferentiableOperation<C>,
+    CallOperation<ArrayIrType>: DifferentiableOperation<C>,
+    RngBitGeneratorOperation<ArrayIrType>: DifferentiableOperation<C>,
+    AssertOperation<ArrayIrType>: DifferentiableOperation<C>,
+    GuardOperation<ArrayIrType>: DifferentiableOperation<C>,
+    CastOperation<ArrayIrType>: DifferentiableOperation<C>,
+    ParallelAllGatherOperation: MemberDifferentiableOperation<C>,
+    ParallelSumScatterOperation: MemberDifferentiableOperation<C>,
+    ParallelAllToAllOperation: MemberDifferentiableOperation<C>,
+    ParallelRaggedAllToAllOperation: MemberDifferentiableOperation<C>,
+    CustomCallOperation: MemberDifferentiableOperation<C>,
+{
+    // Another operation family that embeds the array IR family (e.g., `KernelOperation` in `ryft-kernels`)
+    // differentiates its array IR operations with the following rules. Every attached region and every operation that
+    // the rules stage belong to the enclosing family. The derived `DifferentiableOperation` and `TransposableOperation`
+    // implementations of `ArrayIrOperation` cover programs that contain nothing else. Composites are rejected, because
+    // their rules are programs over the array IR or array families, so the enclosing family needs its own variants for
+    // composites.
+
+    fn jvp_in_parent<D: DifferentiationDriver<C>, P: DifferentiationPolicy<C>>(
+        &self,
+        context: &DifferentiationContext<C, P>,
+        driver: &D,
+        inputs: &[DifferentiationDual<C::Value>],
+    ) -> Result<Vec<DifferentiationDual<C::Value>>, DifferentiationError> {
+        match self {
+            Self::Zero(_) | Self::One(_) | Self::Iota(_) => context.jvp_structural_mixed_operation(
+                self.clone().into(),
+                inputs,
+                |context, primal_inputs, output_type| {
+                    context.stage_member_zero_tangent::<ArrayType>(primal_inputs, output_type)
+                },
+            ),
+            Self::Array(operation) => operation.jvp_in_parent(context, driver, inputs),
+            Self::Dimension(_) => context.jvp_structural_operation(self.clone().into(), inputs),
+            Self::DimensionSize(operation) => operation.jvp(context, driver, inputs),
+            Self::DimensionFromScalar(operation) => operation.jvp(context, driver, inputs),
+            Self::DimensionToScalar(operation) => operation.jvp(context, driver, inputs),
+            Self::ReferenceNew(operation) => operation.jvp(context, driver, inputs),
+            Self::ReferenceRead(operation) => operation.jvp(context, driver, inputs),
+            Self::ReferenceWrite(operation) => operation.jvp(context, driver, inputs),
+            Self::ReferenceSwap(operation) => operation.jvp(context, driver, inputs),
+            Self::ReferenceAddUpdate(operation) => operation.jvp(context, driver, inputs),
+            Self::ReferenceAtomicAddUpdate(operation) => operation.jvp(context, driver, inputs),
+            Self::ReferenceFreeze(operation) => operation.jvp(context, driver, inputs),
+            Self::Compare(operation) => operation.jvp(context, driver, inputs),
+            Self::Reshape(operation) => operation.jvp(context, driver, inputs),
+            Self::Broadcast(operation) => operation.jvp(context, driver, inputs),
+            Self::Pad(operation) => operation.jvp(context, driver, inputs),
+            Self::Concatenate(operation) => operation.jvp(context, driver, inputs),
+            Self::DynamicSlice(operation) => operation.jvp(context, driver, inputs),
+            Self::ShardMap(operation) => operation.jvp(context, driver, inputs),
+            Self::Condition(operation) => operation.jvp(context, driver, inputs),
+            Self::While(operation) => operation.jvp(context, driver, inputs),
+            Self::Scan(operation) => operation.jvp(context, driver, inputs),
+            Self::Rematerialize(operation) => operation.jvp(context, driver, inputs),
+            Self::LinearCall(operation) => operation.jvp(context, driver, inputs),
+            Self::Call(operation) => operation.jvp(context, driver, inputs),
+            Self::RngBitGenerator(operation) => operation.jvp(context, driver, inputs),
+            Self::Assert(operation) => operation.jvp(context, driver, inputs),
+            Self::Guard(operation) => operation.jvp(context, driver, inputs),
+            Self::Cast(operation) => operation.jvp(context, driver, inputs),
+            Self::ParallelAllGather(operation) => operation.jvp_in_parent(context, driver, inputs),
+            Self::ParallelSumScatter(operation) => operation.jvp_in_parent(context, driver, inputs),
+            Self::ParallelAllToAll(operation) => operation.jvp_in_parent(context, driver, inputs),
+            Self::ParallelRaggedAllToAll(operation) => operation.jvp_in_parent(context, driver, inputs),
+            Self::CustomCall(operation) => operation.jvp_in_parent(context, driver, inputs),
+            Self::Composite(_)
+            | Self::CompositeTranspose(_)
+            | Self::LiftedComposite(_)
+            | Self::LiftedCompositeTranspose(_) => Err(self.unsupported_composite_derivative()),
+        }
+    }
+
+    fn jvp_for_transpose_in_parent<D: DifferentiationDriver<C>, P: DifferentiationPolicy<C>>(
+        &self,
+        context: &DifferentiationContext<C, P>,
+        driver: &D,
+        inputs: &[DifferentiationDual<C::Value>],
+    ) -> Result<Vec<DifferentiationDual<C::Value>>, DifferentiationError> {
+        match self {
+            Self::Zero(_) | Self::One(_) | Self::Iota(_) => context.jvp_structural_mixed_operation(
+                self.clone().into(),
+                inputs,
+                |context, primal_inputs, output_type| {
+                    context.stage_member_zero_tangent::<ArrayType>(primal_inputs, output_type)
+                },
+            ),
+            Self::Array(operation) => operation.jvp_for_transpose_in_parent(context, driver, inputs),
+            Self::Dimension(_) => context.jvp_structural_operation(self.clone().into(), inputs),
+            Self::DimensionSize(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::DimensionFromScalar(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::DimensionToScalar(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::ReferenceNew(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::ReferenceRead(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::ReferenceWrite(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::ReferenceSwap(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::ReferenceAddUpdate(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::ReferenceAtomicAddUpdate(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::ReferenceFreeze(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::Compare(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::Reshape(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::Broadcast(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::Pad(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::Concatenate(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::DynamicSlice(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::ShardMap(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::Condition(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::While(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::Scan(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::Rematerialize(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::LinearCall(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::Call(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::RngBitGenerator(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::Assert(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::Guard(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::Cast(operation) => operation.jvp_for_transpose(context, driver, inputs),
+            Self::ParallelAllGather(operation) => operation.jvp_for_transpose_in_parent(context, driver, inputs),
+            Self::ParallelSumScatter(operation) => operation.jvp_for_transpose_in_parent(context, driver, inputs),
+            Self::ParallelAllToAll(operation) => operation.jvp_for_transpose_in_parent(context, driver, inputs),
+            Self::ParallelRaggedAllToAll(operation) => operation.jvp_for_transpose_in_parent(context, driver, inputs),
+            Self::CustomCall(operation) => operation.jvp_for_transpose_in_parent(context, driver, inputs),
+            Self::Composite(_)
+            | Self::CompositeTranspose(_)
+            | Self::LiftedComposite(_)
+            | Self::LiftedCompositeTranspose(_) => Err(self.unsupported_composite_derivative()),
+        }
+    }
+}
+
+impl<A, V, O> MemberTransposableOperation<V, O> for ArrayIrOperation<A>
+where
+    A: Value<Type = ArrayType>,
+    V: Value<Type = ArrayIrType> + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
+    O: Operation<Type = ArrayIrType>
+        + OperationProjection<ArrayType, Projected = ArrayOperation<A>>
+        + OperationProvider<ArrayIrType, AddOperation<ArrayIrType>, Operation = O>,
+    TracingContext<V, O>: StagingContext<Type = ArrayIrType, Constant = V, Operation = O>,
+    ArrayOperation<A>: MemberTransposableOperation<V, O>
+        + TransposableOperation<<V as ValueProjection<ArrayType>>::Projected, ArrayOperation<A>>,
+    DimensionSizeOperation: TransposableOperation<V, O>,
+    DimensionFromScalarOperation: TransposableOperation<V, O>,
+    DimensionToScalarOperation: TransposableOperation<V, O>,
+    ReferenceNewOperation<ArrayType, ArrayIrType>: TransposableOperation<V, O>,
+    ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>: TransposableOperation<V, O>,
+    ReferenceWriteOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>: TransposableOperation<V, O>,
+    ReferenceSwapOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>: TransposableOperation<V, O>,
+    ReferenceAddUpdateOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>: TransposableOperation<V, O>,
+    ReferenceAtomicAddUpdateOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>: TransposableOperation<V, O>,
+    ReferenceFreezeOperation<ArrayType, ArrayIrType>: TransposableOperation<V, O>,
+    CompareOperation<ArrayIrType>: TransposableOperation<V, O>,
+    DynamicReshapeOperation: TransposableOperation<V, O>,
+    DynamicBroadcastOperation: TransposableOperation<V, O>,
+    PadOperation<ArrayIrType>: TransposableOperation<V, O>,
+    ConcatenateOperation<ArrayIrType>: TransposableOperation<V, O>,
+    DynamicSliceOperation<ArrayIrType>: TransposableOperation<V, O>,
+    ShardMapOperation: TransposableOperation<V, O>,
+    ConditionOperation<ArrayIrType>: TransposableOperation<V, O>,
+    WhileOperation<ArrayIrType>: TransposableOperation<V, O>,
+    ScanOperation<ArrayIrType>: TransposableOperation<V, O>,
+    RematerializeOperation<ArrayIrType>: TransposableOperation<V, O>,
+    LinearCallOperation<ArrayIrType>: TransposableOperation<V, O>,
+    CallOperation<ArrayIrType>: TransposableOperation<V, O>,
+    RngBitGeneratorOperation<ArrayIrType>: TransposableOperation<V, O>,
+    AssertOperation<ArrayIrType>: TransposableOperation<V, O>,
+    GuardOperation<ArrayIrType>: TransposableOperation<V, O>,
+    CastOperation<ArrayIrType>: TransposableOperation<V, O>,
+{
+    fn transpose_in_parent<D: TranspositionDriver<V, O>>(
+        &self,
+        context: &mut TranspositionContext<V, O>,
+        driver: &D,
+        inputs: &[PartialValue<Tracer<TracingContext<V, O>>>],
+        outputs: &[MaybeZero<Tracer<TracingContext<V, O>>>],
+        accumulators: &[CotangentAccumulator],
+    ) -> Result<(), DifferentiationError> {
+        match self {
+            Self::Array(operation) => operation.transpose_in_parent(context, driver, inputs, outputs, accumulators),
+            Self::Dimension(_) => Ok(()),
+            Self::DimensionSize(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::DimensionFromScalar(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::DimensionToScalar(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::ReferenceNew(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::ReferenceRead(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::ReferenceWrite(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::ReferenceSwap(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::ReferenceAddUpdate(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::ReferenceAtomicAddUpdate(operation) => {
+                operation.transpose(context, driver, inputs, outputs, accumulators)
+            }
+            Self::ReferenceFreeze(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::Compare(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::Reshape(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::Broadcast(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::Pad(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::Concatenate(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::DynamicSlice(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::ShardMap(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::Condition(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::While(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::Scan(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::Rematerialize(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::LinearCall(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::Call(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::RngBitGenerator(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::Assert(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::Guard(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::Cast(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::Zero(operation) => context.transpose_mixed_operation(operation, inputs, outputs, accumulators),
+            Self::One(operation) => context.transpose_mixed_operation(operation, inputs, outputs, accumulators),
+            Self::Iota(operation) => context.transpose_mixed_operation(operation, inputs, outputs, accumulators),
+            Self::ParallelAllGather(operation) => {
+                context.transpose_mixed_operation(operation, inputs, outputs, accumulators)
+            }
+            Self::ParallelSumScatter(operation) => {
+                context.transpose_mixed_operation(operation, inputs, outputs, accumulators)
+            }
+            Self::ParallelAllToAll(operation) => {
+                context.transpose_mixed_operation(operation, inputs, outputs, accumulators)
+            }
+            Self::ParallelRaggedAllToAll(operation) => {
+                context.transpose_mixed_operation(operation, inputs, outputs, accumulators)
+            }
+            Self::CustomCall(operation) => context.transpose_mixed_operation(operation, inputs, outputs, accumulators),
+            Self::Composite(_)
+            | Self::CompositeTranspose(_)
+            | Self::LiftedComposite(_)
+            | Self::LiftedCompositeTranspose(_) => Err(self.unsupported_composite_derivative()),
+        }
+    }
+}
+
+impl<A: Value<Type = ArrayType>> ArrayIrOperation<A> {
+    /// Returns the error for the derivative of a composite in a program of an enclosing operation family.
+    fn unsupported_composite_derivative(&self) -> DifferentiationError {
+        ProgramError::UnsupportedOperation {
+            message: format!(
+                "cannot differentiate `{}` in a program that also contains operations other than array operations, \
+                 because the rules of `{}` only support array operations",
+                self.name(),
+                self.name(),
+            ),
+        }
+        .into()
+    }
+}
+
 impl<A: Value<Type = ArrayType>> ArrayOperation<A> {
     /// Applies the explicitly selected member [`DifferentiationRule`]. Structural zero output tangents stay structural,
     /// including those whose types name runtime extents, so a zero that nothing combines with a live tangent stages
@@ -891,7 +1169,8 @@ mod tests {
         TransposedProgramCotangent, differentiate_at,
     };
     use crate::operations::{
-        Add, ComplexOperation, Dot, DotDimensionNumbers, MulOperation, StopGradientOperation, TransposeOperation,
+        Add, ComplexOperation, CompositeOperation, CustomRuleDefinition, CustomRuleRegistration, Dot,
+        DotDimensionNumbers, MulOperation, StopGradientOperation, TransposeOperation,
     };
     use crate::parameters::Placeholder;
     use crate::programs::{EmptyRegionDriver, ReferenceType};
@@ -2123,6 +2402,82 @@ mod tests {
             )),
             Ok((primal, tangent)),
         );
+    }
+
+    #[test]
+    fn test_array_ir_operation_jvp_in_parent() {
+        // The array IR family is also an enclosing family of itself.
+        let context =
+            DifferentiationContext::fused(EagerContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new());
+        let vector = |values: Vec<f32>| ArrayIrValue::Array(Array::vector(values).unwrap());
+        let input =
+            |primal, tangent| DifferentiationDual::new(vector(primal), MaybeZero::Value(vector(tangent))).unwrap();
+        let inputs = [input(vec![2.0, 3.0], vec![1.0, 10.0]), input(vec![5.0, 7.0], vec![100.0, 1000.0])];
+        let multiply = ArrayIrOperation::Array(ArrayOperation::Mul(MulOperation::new()));
+        for output in [
+            multiply.jvp_in_parent(&context, &EmptyRegionDriver, &inputs).unwrap().remove(0),
+            multiply.jvp_for_transpose_in_parent(&context, &EmptyRegionDriver, &inputs).unwrap().remove(0),
+        ] {
+            assert_eq!(output.primal(), &vector(vec![10.0, 21.0]));
+            assert_eq!(output.tangent().as_value(), Some(&vector(vec![205.0, 3070.0])));
+        }
+
+        // A dimension has no tangent.
+        let size = ArrayIrOperation::DimensionSize(
+            DimensionSizeOperation::new(&ArrayType::new_static(DataType::F32, [2]), 0).unwrap(),
+        );
+        let output = size.jvp_in_parent(&context, &EmptyRegionDriver, &inputs[..1]).unwrap().remove(0);
+        assert!(output.tangent().as_value().is_none());
+    }
+
+    #[test]
+    fn test_array_ir_operation_jvp_in_parent_composite() {
+        let rules = CustomRuleRegistration::new(
+            CustomRuleDefinition::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new("square"),
+        );
+        let composite = ArrayIrOperation::Composite(CompositeOperation::new(rules.reference()));
+        let context =
+            DifferentiationContext::fused(EagerContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new());
+        let error = DifferentiationError::from(ProgramError::UnsupportedOperation {
+            message: "cannot differentiate `composite` in a program that also contains operations other than array \
+                      operations, because the rules of `composite` only support array operations"
+                .to_owned(),
+        });
+        assert_eq!(composite.jvp_in_parent(&context, &EmptyRegionDriver, &[]).map(|_| ()), Err(error.clone()));
+        assert_eq!(
+            composite.jvp_for_transpose_in_parent(&context, &EmptyRegionDriver, &[]).map(|_| ()),
+            Err(error.clone()),
+        );
+
+        let parent = TracingContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let mut context = TranspositionContext::new(parent);
+        assert_eq!(composite.transpose_in_parent(&mut context, &EmptyRegionDriver, &[], &[], &[]), Err(error));
+    }
+
+    #[test]
+    fn test_array_ir_operation_transpose_in_parent() {
+        let (_, program) = TracingContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::trace(
+            |(factor, cotangent)| {
+                let mut context = TranspositionContext::new(factor.context().clone());
+                let inputs = [PartialValue::Known(factor), PartialValue::Unknown(cotangent.r#type().into_owned())];
+                let accumulators = context.cotangent_accumulators(&inputs, &[])?;
+                ArrayIrOperation::<Array>::Array(ArrayOperation::Mul(MulOperation::new())).transpose_in_parent(
+                    &mut context,
+                    &EmptyRegionDriver,
+                    &inputs,
+                    &[MaybeZero::Value(cotangent)],
+                    &accumulators,
+                )?;
+                Ok(context.take_cotangents(&accumulators[1..])?[0].as_value().unwrap().clone())
+            },
+            (
+                ArrayIrType::Array(ArrayType::scalar(DataType::F32)),
+                ArrayIrType::Array(ArrayType::scalar(DataType::F32)),
+            ),
+        )
+        .unwrap();
+        let scalar = |value: f32| ArrayIrValue::Array(Array::scalar(value).unwrap());
+        assert_eq!(program.interpret((scalar(3.0), scalar(5.0))), Ok(scalar(15.0)));
     }
 
     #[test]

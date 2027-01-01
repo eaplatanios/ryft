@@ -462,8 +462,9 @@ mod tests {
                             commits[commit.parse::<usize>().unwrap()][path].clone()
                         } else if let Some(commit) = path.strip_prefix("/api/models/team/model/tree/") {
                             let files = commits[commit.parse::<usize>().unwrap()].iter();
-                            let files =
-                                files.map(|(path, bytes)| json!({ "type": "file", "path": path, "size": bytes.len() }));
+                            let files = files.map(|(path, bytes)| {
+                                json!({ "type": "file", "path": path, "size": bytes.len(), "oid": "unused" })
+                            });
                             json!(files.collect::<Vec<_>>()).to_string().into_bytes()
                         } else if path.ends_with("/preupload/main") {
                             let mut request = serde_json::from_slice::<Value>(&body).unwrap();

@@ -8,6 +8,7 @@ use glob::{MatchOptions, Pattern};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use ryft_core::{FileSystemError, FileSystemPath, HuggingFaceFileSystem};
 
@@ -177,7 +178,7 @@ impl<T: DeserializeOwned> HuggingFaceDataset<T> {
         let repository = repository.pinned()?;
         let files = options.split_files(&repository)?;
         let HuggingFaceOptions { configuration, split, mut file_options, allow_partial_conversion } = options;
-        let mut key = format!("{}@{}/{configuration}/{split}", repository.name(), repository.commit()?);
+        let name = format!("{}/{}/{}", repository.name(), configuration, split);
 
         let has_extension = |extensions: &[&str]| {
             files.iter().all(|file| {
@@ -187,16 +188,22 @@ impl<T: DeserializeOwned> HuggingFaceDataset<T> {
         };
 
         let open_json_lines = has_extension(&["jsonl", "ndjson"]);
-        let paths = if open_json_lines || has_extension(&["parquet"]) {
-            join_files(repository, files)
+        let (repository, files) = if open_json_lines || has_extension(&["parquet"]) {
+            (repository, files)
         } else {
             let conversion = repository.parquet_conversion()?;
             let files = conversion.files()?;
             let files =
                 find_converted_files(conversion.name(), files, &configuration, &split, allow_partial_conversion)?;
-            key.push_str(&format!("/parquet@{}", conversion.commit()?));
-            join_files(conversion, files)
+            (conversion, files)
         };
+
+        let mut digest = Sha256::new();
+        for file in &files {
+            digest.update(repository.blob_id(file)?);
+        }
+        let key = format!("{}@{}", name, hex::encode(digest.finalize()));
+        let paths = join_files(repository, files);
 
         file_options.key = Some(key.clone());
         let examples = if open_json_lines {
@@ -209,7 +216,13 @@ impl<T: DeserializeOwned> HuggingFaceDataset<T> {
     }
 
     /// Returns a string that identifies the examples of this dataset. It contains the names of the repository, the
-    /// configuration and the split, and the hash of each commit that the dataset reads.
+    /// configuration and the split, and a hash of the contents of the files that the dataset reads. The key therefore
+    /// stays the same if a commit only changes other files.
+    ///
+    /// This allows you to store [statistics](crate::ExampleStatistics) for this key in the same branch as the examples.
+    /// Use a hidden directory such as `.statistics`, because the patterns of a split can match files in other ones. If
+    /// the dataset needs a [conversion](Self#formats), use another branch or repository. Otherwise, the dataset cannot
+    /// be opened after the new commit until the Hub has converted it.
     pub fn key(&self) -> &str {
         &self.key
     }
@@ -667,6 +680,7 @@ pub(super) mod tests {
     use parquet::arrow::ArrowWriter;
     use pretty_assertions::assert_eq;
 
+    use crate::ExampleStatistics;
     use crate::files::tests::collect;
 
     use super::*;
@@ -714,6 +728,18 @@ pub(super) mod tests {
         writer.into_inner().unwrap()
     }
 
+    /// Returns the entry for a file in a listing by the Hub. The hash is not the one that Git computes.
+    fn listing_entry(path: &str, contents: &[u8]) -> Value {
+        let blob_id = hex::encode(Sha256::digest(contents));
+        json!({ "type": "file", "path": path, "size": contents.len(), "oid": blob_id })
+    }
+
+    /// Returns the key of a dataset with the given `name` that reads files with the given `contents`.
+    fn key(name: &str, contents: &[&[u8]]) -> String {
+        let blob_ids = contents.iter().map(|contents| hex::encode(Sha256::digest(contents))).collect::<String>();
+        format!("{name}@{}", hex::encode(Sha256::digest(blob_ids)))
+    }
+
     /// Returns a file system for the dataset `team/data` and the server that hosts it. The commit `original` has
     /// the given `card` and `files`. The commit `converted` has the files that the Hub converted to Parquet.
     pub(crate) fn start_repository(
@@ -729,8 +755,7 @@ pub(super) mod tests {
             let commit_info = json!({ "sha": commit, "cardData": card }).to_string().into_bytes();
             responses.insert(format!("/api/datasets/team/data/revision/{revision}"), commit_info);
 
-            let entries =
-                files.iter().map(|(path, bytes)| json!({ "type": "file", "path": path, "size": bytes.len() }));
+            let entries = files.iter().map(|(path, bytes)| listing_entry(path, bytes));
             let listing = json!(entries.collect::<Vec<_>>()).to_string().into_bytes();
             responses.insert(format!("/api/datasets/team/data/tree/{commit}"), listing);
             for (path, bytes) in files {
@@ -738,7 +763,7 @@ pub(super) mod tests {
             }
         }
 
-        // Another commit replaces the files of the original one.
+        // Another commit adds or replaces files of the original one.
         let commit = |responses: &mut HashMap<String, Vec<u8>>, body: &[u8]| {
             let listing = "/api/datasets/team/data/tree/original";
             let mut entries = serde_json::from_slice::<Vec<Value>>(&responses[listing]).unwrap();
@@ -748,8 +773,14 @@ pub(super) mod tests {
                 entries.retain(|entry| entry["path"] != path);
                 if line["key"] == "file" {
                     let contents = STANDARD.decode(line["value"]["content"].as_str().unwrap()).unwrap();
-                    entries.push(json!({ "type": "file", "path": path, "size": contents.len() }));
+                    entries.push(listing_entry(path, &contents));
                     responses.insert(format!("/datasets/team/data/resolve/published/{path}"), contents);
+                }
+            }
+            for path in entries.iter().map(|entry| entry["path"].as_str().unwrap()) {
+                if let Some(contents) = responses.get(&format!("/datasets/team/data/resolve/original/{path}")).cloned()
+                {
+                    responses.entry(format!("/datasets/team/data/resolve/published/{path}")).or_insert(contents);
                 }
             }
             for (path, value) in [("revision", json!({ "sha": "published" })), ("tree", json!(entries))] {
@@ -850,14 +881,40 @@ pub(super) mod tests {
         assert_eq!(path.read(), Ok(b"3\n4\n".to_vec()));
         assert_eq!(paths[0].read(), Ok(b"1\n2\n".to_vec()));
         assert_eq!(collect(&dataset), [1, 2]);
-        assert_eq!(dataset.key(), "team/data@original/default/train");
+        assert_eq!(dataset.key(), key("team/data/default/train", &[b"1\n2\n"]));
+    }
+
+    #[test]
+    fn test_hugging_face_dataset_key() {
+        let files = vec![("0.jsonl", b"1\n".to_vec()), ("1.jsonl", b"2\n".to_vec())];
+        let (repository, _server) = start_repository(Value::Null, files, Vec::new());
+        let open = || {
+            let options = HuggingFaceOptions::new("default", "train");
+            HuggingFaceDataset::<u32>::open(repository.clone(), options).unwrap()
+        };
+        let dataset = open();
+        assert_eq!(dataset.key(), key("team/data/default/train", &[b"1\n", b"2\n"]));
+
+        // Statistics can be in the same branch as the examples. The split contains all files that are not hidden, so a
+        // new file in a hidden directory does not change the key.
+        let commit = repository.commit().unwrap();
+        let path = FileSystemPath::new(Arc::new(repository.clone()), ".statistics/lengths.jsonl");
+        let compute = |value: u32| Ok(value + 1);
+        let statistics = ExampleStatistics::load_or_compute(&path, dataset.key(), &dataset, None, compute).unwrap();
+        assert_eq!(*statistics, [2, 3]);
+        assert_ne!(repository.commit(), Ok(commit));
+        assert_eq!(open().key(), dataset.key());
+        let load = |_| -> Result<u32, DatasetError> { unreachable!() };
+        let statistics = ExampleStatistics::load_or_compute(&path, open().key(), &open(), None, load).unwrap();
+        assert_eq!(*statistics, [2, 3]);
     }
 
     #[test]
     fn test_hugging_face_dataset_open_json_lines() {
         let card = json!({ "configs": [{ "config_name": "main", "data_files": "*.JSONL" }] });
         let lines = b"{\"text\": \"a\"}\n{\"text\": \"b\"}\n".to_vec();
-        let files = vec![("0.JSONL", lines), ("1.JSONL", b"{\"text\": \"c\"}".to_vec())];
+        let last_line = b"{\"text\": \"c\"}";
+        let files = vec![("0.JSONL", lines.clone()), ("1.JSONL", last_line.to_vec())];
         let (repository, server) = start_repository(card, files, Vec::new());
         let directory = tempfile::tempdir().unwrap();
         let index_path = directory.path().join("index.json");
@@ -865,7 +922,7 @@ pub(super) mod tests {
         let options = HuggingFaceOptions::new("main", "train").with_file_options(file_options);
         let dataset = HuggingFaceDataset::<Example>::open(repository.clone(), options.clone()).unwrap();
         assert_eq!(collect(&dataset), ["a", "b", "c"].map(example));
-        assert_eq!(dataset.key(), "team/data@original/main/train");
+        assert_eq!(dataset.key(), key("team/data/main/train", &[&lines, last_line]));
         assert_eq!(*dataset.block_lengths(), [1, 1, 1]);
 
         // The index file replaces the search for lines.
@@ -917,7 +974,7 @@ pub(super) mod tests {
         let options = HuggingFaceOptions::new("default", "validation");
         let dataset = HuggingFaceDataset::<Example>::open(repository.clone(), options).unwrap();
         assert_eq!(collect(&dataset), ["a", "b"].map(example));
-        assert_eq!(dataset.key(), "team/data@original/default/validation/parquet@converted");
+        assert_eq!(dataset.key(), key("team/data/default/validation", &[&parquet_file(&["a"]), &parquet_file(&["b"])]));
 
         // A partial conversion has to be accepted explicitly.
         let options = HuggingFaceOptions::new("default", "test");

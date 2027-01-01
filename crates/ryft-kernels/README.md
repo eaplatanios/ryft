@@ -860,6 +860,11 @@ Each rank then needs one `Run` for every part of the body, with the usual steps 
 these steps completely fill the received outputs before the body reads them. Such a kernel runs natively on two to eight
 devices through a `PeerKernelBinding`. XLA collectives cannot run inside a body, so `stage_peer_protocol` rejects it.
 
+The devices can belong to several processes if each GPU can map the others' memory directly, for example over NVLink
+within one machine. With Mosaic GPU, both `bind_peers` and `bind_multimem_peers` then require collective memory for
+the outputs and synchronization counters. A rank can access another rank's outputs only. To share an input, first
+publish it in an output or use XLA collectives between kernel calls.
+
 When a kernel has a single exchange point, it can publish and receive the same peer output. Each rank first writes the
 next rank's buffer. The protocol must order those writes before that rank resumes. From then on each rank can read its
 own buffer, which contains the tile from the preceding rank. This requires a verified protocol and excludes transfer
@@ -1047,11 +1052,17 @@ to host arrays or in an XLA context. The differentiated kernel can also accumula
 axis, such as a tiled matrix product, if the steps after the first one only add to the output. The
 [differentiation module][differentiation] explains how cotangents add up and lists the supported kernels.
 
-Forward mode, linearization and reverse mode in XLA derive these kernels automatically. The guide has a
-[complete gradient and a table of the supported kernels][kernel-gradients]. Specialize scalar prefetch values first.
-Supply a rule for an `inout` parameter, which aliases an input and an output, and for operations that only one kernel
-compiler defines. To override the derivative, wrap the call in a [projected composite][rules] or attach a rule or pure
-fallback with [`ryft::xla::KernelStagingContext`][xla-staging].
+To differentiate a whole function on the host, trace it with `TracingContext<ArrayIrValue<Array>, KernelOperation>`
+without an extension. For example, when you sum the squares, reverse mode supplies a weight of 1 for each square and the
+first sample, `-2`, receives a gradient of `-4`. Taking the mean of the five squares changes the weight to `0.2` and
+the gradient to `-0.8`. Forward mode, linearization and reverse mode derive kernels automatically both on the host and
+in XLA. The guide has a [complete gradient and a table of the supported kernels][kernel-gradients].
+
+Specialize scalar prefetch values first. Supply a rule for an `inout` parameter, which aliases an input and an output,
+and for operations that only one kernel compiler defines. Use `composite` around a call to let the derivative rules
+call kernels themselves. On the host these composites belong in the enclosing program and cannot be serialized. In
+XLA you can also use a [projected composite][rules] or attach a rule or pure fallback with
+[`ryft::xla::KernelStagingContext`][xla-staging].
 
 ## Loops and Pipelines
 
@@ -1384,7 +1395,8 @@ independent calculation after the launch completes.
   last live page. Compare both with `cargo test -p ryft --no-default-features --example kernels_paged_decode`.
 - The [attention gradients example][attention-gradients] inlines a tile's pullback in a loop over queries. Run
   `cargo run -p ryft --no-default-features --example kernels_attention_gradients` to see how the forward and
-  backward kernels can divide up the work differently.
+  backward kernels can divide up the work differently. Append `-- --normalized` to reconstruct probabilities from
+  log-sum-exp in the backward pass. Both versions compute the same quotient in the forward pass.
 - The [prompt tree attention example][prompt-tree-attention] computes attention and all three input gradients for
   prompts with a shared prefix. Run `cargo run -p ryft --no-default-features --example kernels_prompt_tree_attention`
   to check the kernels against an independent calculation that follows each token's parent chain. Append `-- --mixed`

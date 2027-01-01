@@ -164,7 +164,7 @@ Batching rewrites this call to use a second parallel grid axis with one point pe
 holds one row, `[1, 5]` for the samples and `[1, 2]` for the squares, and the body reads and writes row 0 of its block.
 The `reduce` that follows now averages over axis 1, which leaves one average power per signal.
 
-The host cannot run the batched program, but it can run the batched definition.
+The XLA program still needs a kernel compiler. To check the tiles on the host, run the batched definition directly.
 [`KernelDefinition::batched`](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.batched) applies the same
 rewrite to the definition. The first argument is the number of batch items, and the slice gives the position of the
 batch axis for each parameter, the output included. The batched definition is verified again, with a budget of six
@@ -254,13 +254,42 @@ compiles the derived kernel. The changed program passed its assertion on the DGX
   `Ok(differentiate_in_parent_at(samples).gradient(|x| average_power(&x))?)`.
 - Set `expected` to `Array::vector(vec![-0.8f32, 0.4, 1.2, -1.6, 2.0])?`.
 
-You only need [`pullback`](../api/ryft_kernels/compilation/struct.VerifiedKernel.html#method.pullback) to inspect a
-derived kernel, to run it on the host or to choose its compiler. Its first list selects inputs of the kernel and its
-second list selects outputs.
+Use [`pullback`](../api/ryft_kernels/compilation/struct.VerifiedKernel.html#method.pullback) to inspect a derived
+kernel, run it in isolation or choose its compiler. Its first list selects inputs of the kernel and its second list
+selects outputs.
 
 Matrix products of `F32` arrays in ordinary XLA programs may use `TensorFloat-32` on a GPU.
 If you compare the gradient of a kernel with such a program, request the `Highest`
 [precision](../operations/dot-products-and-einsum.md#varying-the-precision) there.
+
+### Differentiating the Whole Program on the Host
+
+The example above supplies the weight $1/5$ by hand when it runs the pullback. To check the derivative of the mean as
+well, trace the whole computation with `TracingContext<ArrayIrValue<Array>, KernelOperation>`. Use
+[`ryft::kernels::KernelOperation`](../api/ryft_kernels/operations/enum.KernelOperation.html) without an extension. This
+operation family supports both array operations and portable kernel calls. You can disable the default features of
+`ryft` for this computation.
+
+1. Use [`TracingContext::trace`](../api/ryft/struct.TracingContext.html#method.trace) with the input type
+   `ArrayIrType::Array(signal)`. Inside the closure, apply [`differentiate_at`](../api/ryft/fn.differentiate_at.html)
+   to the input tracer and call `gradient` on the function that computes the mean of the squares.
+2. In that function, call the square kernel with [`KernelCallContext::call_kernel`][call-kernel] on the tracer's domain.
+   Pass the definition and a slice containing the tracer. Project the single output to an array with `into_projected()`
+   to take the mean, then lift the scalar back to an array IR value with `from_projected`.
+3. Run [`Program::interpret`](../api/ryft/struct.Program.html#method.interpret) with the samples wrapped in
+   `ArrayIrValue::Array`. The result should match all five entries of the printed gradient. Replace the mean by a sum
+   and the first gradient changes from $-0.8$ to $-4$ because the weight of each square is now 1.
+
+For forward mode, trace the original computation and call `jvp()` on its flat program. Pass the samples followed by
+their tangents. One kernel computes both the squares and their tangents. With a direction of all ones, the two means
+are $11$ and $2(-2 + 1 + 3 - 4 + 5)/5 = 1.2$.
+
+During linearization Ryft separates the primal call from the computation that needs a tangent. When all the inputs of
+a local kernel are known, partial evaluation can run it immediately on the host or record it in an outer trace. This
+also lets a [custom forward rule](../differentiation/custom-derivatives.md#calling-kernels-from-a-rule) save the output
+for its backward rule. Specializing a program in an eager context keeps the call in the residual program.
+
+[call-kernel]: ../api/ryft_kernels/authoring/trait.KernelCallContext.html#tymethod.call_kernel
 
 ### Reusing Forward Outputs
 
@@ -409,8 +438,9 @@ sum while keeping the score cotangent in `F32`. Leave out `cotangent` when small
 - **Rematerialization:** A kernel call inside [`rematerialize`](../differentiation/rematerialization.md) supports `jvp`
   and reverse mode, but not `linearize`. If the call is in a `scan`, reverse mode only works if you rematerialize the
   body of the `scan` instead of the whole loop.
-- **Large Grids:** If Ryft can only verify a kernel by checking every grid point (e.g., for a copy in reverse order), it
-  does not differentiate a grid with more than 10,000 points. Attach a rule.
+- **Large Grids:** If Ryft must check every grid point to verify a mapping, it cannot differentiate a kernel with more
+  than 10,000 grid points. Try a [mapping with provable bounds](kernel-language.md#sharing-a-read-only-tile) or attach
+  a rule.
 - **Layouts:** Create tangents without an explicit layout, because `jvp` and `linearize` reject one.
 
 ## Derivative Rules and Pure Fallbacks

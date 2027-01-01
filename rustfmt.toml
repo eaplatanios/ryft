@@ -1,6 +1,7 @@
 # Refer to the official documentation for information
 # on the available options: https://rust-lang.github.io/rustfmt.
 
+edition = "2024"
 max_width = 120
 chain_width = 100
 use_small_heuristics = "Max"

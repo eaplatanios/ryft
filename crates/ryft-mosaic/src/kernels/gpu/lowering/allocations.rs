@@ -980,10 +980,14 @@ pub(super) fn plan_tensor_memory<Extension: GpuExtension>(
                         scratch.push((id, vec![ArrayType::new_static(right.data_type(), [count])]));
                     }
                 } else {
-                    let inputs = [0, 1].map(|index| array_type(region, inputs[index]));
-                    let [left, right] = tmem::requirements(inputs, launch.blocks_per_program() as usize)?;
-                    let transports = if matrix.tiles.contains_key(&id) { vec![left] } else { vec![left, right] };
-                    scratch.push((id, transports));
+                    let arrays = [0, 1].map(|index| array_type(region, inputs[index]));
+                    let [left, right] = tmem::requirements(arrays, launch.blocks_per_program() as usize)?;
+
+                    // A complete pair consumes the four immutable snapshots directly. There is no pack.
+                    if !matrix.uses_cells(ValueId::new(region.id(), inputs[1])) {
+                        let transports = if matrix.tiles.contains_key(&id) { vec![left] } else { vec![left, right] };
+                        scratch.push((id, transports));
+                    }
                 }
                 storage.push((result, ArrayType::scalar(DataType::U64)));
                 pending = Some(result);

@@ -211,8 +211,10 @@ These were not run for this chapter.
 - **Object storage.** The run directory can be any
   [`FileSystem`](../api/ryft_core/filesystems/trait.FileSystem.html). With the `object-store` feature,
   [`ObjectStoreFileSystem`](../api/ryft_core/filesystems/objects/struct.ObjectStoreFileSystem.html) writes to S3, GCS,
-  Azure Blob Storage and other stores. A local save becomes visible by renaming a temporary directory, and an object
-  store save becomes visible when Ryft writes a commit file last.
+  Azure Blob Storage and other stores. With the `s3` feature,
+  [`FileSystemPath::parse`](../api/ryft_core/filesystems/struct.FileSystemPath.html#method.parse) opens URLs such as
+  `s3://bucket/runs`. A local save becomes visible by renaming a temporary directory, and an object store save becomes
+  visible when Ryft writes a commit file last.
 - **Hugging Face Hub.** With the `hugging-face` feature,
   [`HuggingFaceFileSystem`](../api/ryft_core/filesystems/hugging_face/struct.HuggingFaceFileSystem.html) reads the
   safetensors files of a model repository on demand. It can also write files, with one commit per save. Object stores

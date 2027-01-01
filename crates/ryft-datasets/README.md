@@ -231,8 +231,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 `HuggingFaceOptions::new` takes the names of a configuration and a split, both listed on the dataset page. Opening this
 Parquet dataset reads file metadata. Reading an example downloads the block that contains it. Without a revision, the
-file system reads the latest commit on `main`. The key includes the commit, so a loader with this key rejects a saved
-position from another revision.
+file system reads the latest commit on `main`. The key identifies the repository, configuration, split and contents of
+the files that the split reads. A commit that only updates the dataset card leaves the key unchanged. If the examples
+change, the loader rejects the saved position.
 
 The dataset reads Parquet and uncompressed JSON Lines files directly. For other formats, it needs a Parquet conversion
 on the Hub that matches the requested commit. If the Hub converted only the beginning of a split, you must opt in with

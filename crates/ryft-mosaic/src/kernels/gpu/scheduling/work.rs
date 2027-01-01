@@ -728,6 +728,28 @@ impl<'o> WorkStore<'o> {
             self.work().invalid(Some(self.instruction()), "tile store does not receive a direct product".into())
         })
     }
+
+    /// Finds the product before any changes of tile layout. The product scheduler still has to verify the complete
+    /// transformation and its destination during admission.
+    pub(super) fn layout_product(&self) -> Result<WorkProduct<'o>, Error> {
+        let mut value = self.input();
+        while let Some(producer) = value.producer() {
+            let instruction = &value.region.body().instructions()[producer.index()];
+            if !matches!(
+                instruction.operation(),
+                KernelOperation::Portable(ArrayIrOperation::Array(
+                    ArrayOperation::Reshape(_) | ArrayOperation::Transpose(_)
+                ))
+            ) {
+                break;
+            }
+            value = value.region.value(instruction.inputs()[0]);
+        }
+        value.product().ok_or_else(|| {
+            self.work()
+                .invalid(Some(self.instruction()), "expected a product followed only by tile layout changes".into())
+        })
+    }
 }
 
 /// One value in a particular use of a region. The [left](WorkProduct::lhs) and [right](WorkProduct::rhs) inputs of a

@@ -191,9 +191,9 @@ during launch and cleanup, including session teardown.
 processors `gfx90a` and `gfx942`. Compute capability `11.0` requires the CUDA 13 archive and plugin. The HIP launcher
 can also load prebuilt `gfx908` images, but the compiler rejects that target before native lowering.
 
-The GPU adapter checks distinguish IR verification, native compilation and execution against numerical
-references. The table summarizes earlier results, including inspection of `gfx908` code objects. See [Verification and
-Examples](#verification-and-examples) for the commands and their hardware requirements.
+The table separates compiler checks from execution on hardware. It summarizes earlier results, including inspection of
+`gfx908` code objects. See [Verification and Examples](#verification-and-examples) for the commands and their hardware
+requirements.
 
 | Target                            | Earlier compiler checks         | Hardware checks                   |
 |-----------------------------------|---------------------------------|-----------------------------------|
@@ -370,9 +370,9 @@ it ignores comments and whitespace between Rust tokens. Changes to literal conte
 change the digest. The configuration contains no executable hash or subprocess protocol.
 
 Triton accepts one to eight pipeline stages and defaults to two. It rejects an explicit buffering depth and ignores
-`KernelSchedule::with_producer_warps`, which requests dedicated copy warps. To compare schedules, try one and three
-stages alongside the default. Use `Options::default().with_warp_count(8)?` with the default schedule to request eight
-warps per program instead of four.
+`KernelSchedule::with_producer_warps`, which requests dedicated copy warps. When comparing schedules, try one and three
+stages alongside the default. Also try `Options::default().with_warp_count(8)?` with the default schedule to request
+eight warps per program instead of four.
 
 When `VerifiedKernel::loop_bounds` proves the trip count, the compiler emits `scf.for` and leaves the pipeline depth
 to the kernel schedule. Use `#[pipeline(stages = 3)]` next to `#[bound(64)]` to set `tt.num_stages` on a single loop.
@@ -415,7 +415,8 @@ can serve a kernel cache hit, but a miss requires a compiler that can build the 
 
 ## Verification and Examples
 
-Run the following commands from the root of a Ryft checkout.
+Run the following commands from the root of a Ryft checkout. The device tests write their kernels with `#[kernel]` and
+compare the outputs with the host interpreter or with independently computed values.
 
 ### Host Checks
 
@@ -452,15 +453,34 @@ RYFT_RUN_TRITON_COMPILER_TESTS=1 timeout 600 cargo test -p ryft-triton --lib --f
   test_lower_accelerated_dot
 ```
 
+The following test compiles a vector addition for `gfx90a` and `gfx942` and a matrix product for `gfx942`. It validates
+each HSACO artifact with `ryft-rocm` and checks how much dynamic shared memory it needs.
+
+```sh
+RYFT_RUN_TRITON_COMPILER_TESTS=1 timeout 600 cargo test -p ryft-triton --lib --features cuda-13,rocm -- \
+  test_compiler_compile_native_rocm
+```
+
 ### GPU Execution
 
-The adapter tests execute the array operations from the native compilation test on values such as signed zeros, NaNs,
-infinities, rounding ties and out-of-range shift amounts, and compare the results with the host interpreter. They passed
-on a B200.
+On a CUDA 13 machine with a compatible GPU and native archive, run the adapter tests. They cover partial tiles, `F16`
+products, masked atomic additions and dynamic updates. They also execute the array operations from the native
+compilation test on values such as signed zeros, NaNs, infinities, rounding ties and out-of-range shift amounts. The
+reload test serializes compiled kernels and executes them in a new session whose compiler carries only the recorded
+configuration. It also rejects a binding for another architecture. All of these tests passed on the DGX Spark, and the
+array operations also passed on a B200.
 
 ```sh
 RYFT_RUN_TRITON_COMPILER_TESTS=1 RYFT_TEST_EXECUTION_PLATFORM=cuda-13 timeout 600 cargo test -p ryft-triton --lib \
   --features cuda-13 -- test_triton_custom_call_adapter_executes --nocapture --test-threads=1
+```
+
+The [ROCm XLA adapter][rocm-adapter] accepts only `F32` buffers, so the AMD test reloads and executes a masked addition
+of two `F32` vectors. It has not run on AMD hardware yet.
+
+```sh
+XLA_FLAGS=--xla_gpu_enable_command_buffer= timeout 600 cargo test -p ryft-triton --lib --features rocm-10 -- \
+  test_triton_custom_call_adapter_executes_reloaded_kernels_rocm --ignored --nocapture
 ```
 
 [cuda-adapter]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#xla-integration

@@ -154,6 +154,21 @@ Reach for reverse mode rules when only the backward computation is natural to wr
 system instead of differentiating through the steps of a solver. Prefer `with_jvp` when the function has a tangent you
 can write, because that one rule covers every mode.
 
+### Calling Kernels From a Rule
+
+Suppose a kernel squares each sample in place. Ryft cannot derive a pullback for an `inout` parameter. Wrap the call
+in `composite` and use `with_vjp`. The forward rule can call the kernel and return the squares together with the
+original samples as its residual. The backward rule multiplies the weight on each square by twice the original sample.
+Saving only the squares would lose the sign. For a weight of 1, both $-2$ and $2$ give a square of 4, but their
+gradients are $-4$ and $4$.
+
+Both rules can call kernels in a [host program][host-kernels] over `KernelOperation` without an extension. Build the
+composite in the program that calls the kernel. Ryft rejects `KernelOperation::Composite` and
+`KernelOperation::CompositeTranspose` inside a kernel body and cannot serialize either instruction. A composite carried
+by `KernelOperation::Portable` only has array rules and cannot be differentiated in this program.
+
+[host-kernels]: ../kernels/using-kernels-in-programs.md#differentiating-the-whole-program-on-the-host
+
 ### Forward Mode Needs a JVP Rule
 
 A composite with only reverse mode rules rejects forward mode differentiation through an active input. Automatically
