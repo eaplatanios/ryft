@@ -473,9 +473,11 @@ decoded block scale and the global scale, where the portable recipe divides by b
 matrix to `bf16`. A first kernel reads each tile of 128 × 128 elements once through a tensor map and writes the maxima
 of the tile and of its transform. The second packs both orientations with tensor core products of the transform, using
 512 threads and most of the shared memory of a multiprocessor. The recipe contracts with cuBLASLt like the native
-recipe. It requires whole matrices whose dimensions are multiples of 128 and returns an error otherwise. It does not
-round stochastically yet. Weights keep the nearest tile codes of the other recipes. For the library's weight bytes, use
-the [Transformer Engine quantizer](#nvfp4-quantization-with-transformer-engine).
+recipe. It requires whole matrices whose dimensions are multiples of 128 and returns an error otherwise. For stochastic
+rounding, the two words of the state supply the seed and offset of the library's Philox generator, as for the
+Transformer Engine quantizer, and each block of 16 elements reads one Philox output at the position where the
+library draws it. Weights keep the nearest tile codes of the other recipes. For the library's weight bytes,
+use the [Transformer Engine quantizer](#nvfp4-quantization-with-transformer-engine).
 
 The local weight encoder writes both orientations of each square tile and keeps a single scale per tile. With
 `parallel_block_scaled_dot`, devices agree on the global maximum before packing their local tiles. They gather

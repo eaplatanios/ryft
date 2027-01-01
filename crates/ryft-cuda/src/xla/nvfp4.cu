@@ -760,11 +760,56 @@ __device__ __forceinline__ void initialize_combined_scales(
     scales.factors[side][code] = fminf(largest, __frcp_rn(__fmul_rn(decoded, __frcp_rn(encoding))));
 }
 
-// Encodes one block of 16 values of orientation `Side` to the nearest codes. Returns the packed
-// codes with the first value in the low bits and stores the block scale.
-template <unsigned Side>
+// Returns one output block of the Philox-4x32 generator with ten rounds, as defined by Salmon et al.
+// (2011). Each round multiplies the even counter words by two constants, mixes the 64-bit products
+// with the odd words and the key, and then advances the key by two more constants.
+__device__ __forceinline__ uint4 philox(uint2 key, uint4 counter) {
+    #pragma unroll
+    for (unsigned round = 0; round < 10; ++round) {
+        const Counter even = Counter(counter.x) * 0xd2511f53u;
+        const Counter odd = Counter(counter.z) * 0xcd9e8d57u;
+        counter = make_uint4(
+            unsigned(odd >> 32) ^ counter.y ^ key.x, unsigned(odd), unsigned(even >> 32) ^ counter.w ^ key.y,
+            unsigned(even));
+        key.x += 0x9e3779b9u;
+        key.y += 0xbb67ae85u;
+    }
+    return counter;
+}
+
+// Random state of the stochastic combined-scale packer, whose blocks of 16 elements each read one
+// Philox output block.
+struct CombinedDraws {
+    uint2 key;
+    Counter offset;
+    unsigned rows;
+    unsigned columns;
+};
+
+// Philox counter of the block of 16 elements that starts at `row` and `column` of the original
+// matrix, along its rows or, with `Transposed`, along its columns. The counter places these blocks
+// where the library's packer draws them. Its low half is the offset plus the index of the block
+// among the blocks of one launch thread, and its high half identifies that thread. Launch threads
+// are numbered by tile, at 512 per tile, over strips of up to eight tiles of 128 rows. The row
+// numbering of a tile starts one tile later than the column numbering.
+template <bool Transposed>
+__device__ __forceinline__ uint4 draw_counter(const CombinedDraws& draws, unsigned row, unsigned column) {
+    const unsigned strip = row / 1024 * (draws.columns / 128) + column / 128;
+    const unsigned tile = strip * min(draws.rows / 128, 8u) + row / 128 % 8 + (Transposed ? 0 : 1);
+    const unsigned thread = Transposed ? 128 + column % 128 : 256 + 2 * (row % 128) + column / 64 % 2;
+    const unsigned index = Transposed ? row / 16 % 8 : column / 16 % 4;
+    const Counter low = draws.offset + index;
+    const Counter high = Counter(tile) * 512 + thread + (low < draws.offset ? 1 : 0);
+    return make_uint4(unsigned(low), unsigned(low >> 32), unsigned(high), unsigned(high >> 32));
+}
+
+// Encodes one block of 16 values of orientation `Side` to codes, the nearest ones or, with
+// `Random`, stochastically rounded ones whose four words of randomness come from the Philox block
+// at `counter`. Returns the packed codes with the first value in the low bits and stores the block
+// scale.
+template <unsigned Side, bool Random>
 __device__ __forceinline__ Counter encode_combined(
-    const float (&values)[16], const CombinedScales& scales, Byte& code
+    const float (&values)[16], const CombinedScales& scales, Byte& code, uint2 key, uint4 counter
 ) {
     float peak = 0.0f;
     #pragma unroll
@@ -774,12 +819,16 @@ __device__ __forceinline__ Counter encode_combined(
     code = Byte(pair);
 
     const float factor = scales.factors[Side][pair & 255];
+    uint4 bits = {};
+    if constexpr (Random) bits = philox(key, counter);
+    const unsigned words[] = {bits.x, bits.y, bits.z, bits.w};
     Counter packed = 0;
     #pragma unroll
     for (unsigned i = 0; i < 4; ++i) {
         const float2 a = __fmul2_rn({values[4 * i], values[4 * i + 1]}, {factor, factor});
         const float2 b = __fmul2_rn({values[4 * i + 2], values[4 * i + 3]}, {factor, factor});
-        packed |= Counter(nearest({a.x, a.y, b.x, b.y})) << (16 * i);
+        const unsigned codes = Random ? stochastic(a.x, a.y, b.x, b.y, words[i]) : nearest({a.x, a.y, b.x, b.y});
+        packed |= Counter(codes) << (16 * i);
     }
     return packed;
 }
@@ -883,9 +932,10 @@ __device__ __forceinline__ void transform_tile(CombinedPairShared& shared, unsig
 // Packs the transformed columns of tile `tile` from tensor memory. Thread `t` of 128 reads the
 // transform of column `t` and stores it as a row of the transpose. The four warps are the last four
 // of the block, so each reads the 32 tensor memory rows that its position in a warpgroup selects.
+template <bool Random>
 __device__ __forceinline__ void pack_transformed_tile(
-    CombinedPairShared& shared, unsigned tile, unsigned row, unsigned column, unsigned rows, Byte* elements,
-    Byte* scales
+    CombinedPairShared& shared, unsigned tile, unsigned row, unsigned column, const CombinedDraws& draws,
+    Byte* elements, Byte* scales
 ) {
     const unsigned t = threadIdx.x - 384;
     wait_barrier(&shared.transformed[tile]);
@@ -905,9 +955,11 @@ __device__ __forceinline__ void pack_transformed_tile(
                 values[2 * i] = __uint_as_float(pair << 16);
                 values[2 * i + 1] = __uint_as_float(pair & 0xffff0000u);
             }
-            words[block] = encode_combined<1>(values, shared.scales, codes[block]);
+            const unsigned token = row + 64 * half + 16 * block;
+            const uint4 counter = Random ? draw_counter<true>(draws, token, column + t) : uint4{};
+            words[block] = encode_combined<1, Random>(values, shared.scales, codes[block], draws.key, counter);
         }
-        store_sector(words, codes, column + t, row + 64 * half, rows, elements, scales);
+        store_sector(words, codes, column + t, row + 64 * half, draws.rows, elements, scales);
     }
     if (tile < 4) {
         asm volatile("tcgen05.fence::before_thread_sync;\n"
@@ -918,9 +970,10 @@ __device__ __forceinline__ void pack_transformed_tile(
 
 // Packs the rows of tile `tile` from shared memory. Thread `t` of 256 packs 64 columns of row
 // `t % 128`, in the half `t / 128`.
+template <bool Random>
 __device__ __forceinline__ void pack_row_tile(
-    CombinedPairShared& shared, unsigned tile, unsigned row, unsigned column, unsigned columns, Byte* elements,
-    Byte* scales
+    CombinedPairShared& shared, unsigned tile, unsigned row, unsigned column, const CombinedDraws& draws,
+    Byte* elements, Byte* scales
 ) {
     const unsigned t = threadIdx.x - 128;
     const unsigned r = t % 128, half = t / 128;
@@ -947,9 +1000,81 @@ __device__ __forceinline__ void pack_row_tile(
                 values[8 * i + j] = __uint_as_float((pairs[j / 2] >> (16 * (j % 2))) << 16);
             }
         }
-        words[block] = encode_combined<0>(values, shared.scales, codes[block]);
+        const uint4 counter = Random ? draw_counter<false>(draws, row + r, column + 64 * half + 16 * block) : uint4{};
+        words[block] = encode_combined<0, Random>(values, shared.scales, codes[block], draws.key, counter);
     }
-    store_sector(words, codes, row + r, column + 64 * half, columns, elements, scales);
+    store_sector(words, codes, row + r, column + 64 * half, draws.columns, elements, scales);
+}
+
+// Packs both orientations of one strip of up to eight tiles, as the combined-scale entry points
+// below describe. With `Random`, `state` holds the seed and the offset of the Philox generator.
+template <bool Random>
+__device__ __forceinline__ void pair_combined(
+    const TensorMap& map, const float* original_maximum, const float* transformed_maximum, const Counter* state,
+    Byte* elements, Byte* scales, Byte* transposed_elements, Byte* transposed_scales, unsigned rows, unsigned columns
+) {
+    extern __shared__ __align__(1024) unsigned char storage[];
+    CombinedPairShared& shared = *reinterpret_cast<CombinedPairShared*>(storage);
+    const unsigned t = threadIdx.x;
+    if (t < 32) {
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;\n"
+                     "tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;"
+                     :: "r"(shared_address(&shared.tensor_memory)) : "memory");
+    }
+
+    // The basis holds the coefficients of the transform in the 32-byte swizzle of the product.
+    if (t < 128) {
+        const unsigned j = t / 8, k = 2 * (t % 8);
+        reinterpret_cast<unsigned*>(shared.basis + 2 * j + ((k / 8) ^ (j / 4 % 2)))[k / 2 % 4] =
+            hadamard_coefficients(k, j);
+    }
+    if (t < 8) {
+        initialize_barrier(&shared.arrived[t]);
+        initialize_barrier(&shared.transformed[t]);
+    }
+    if (t < 4) initialize_barrier(&shared.released[t]);
+    if (t == 0) initialize_barrier(&shared.first_rows_read);
+    initialize_combined_scales(shared.scales, t, *original_maximum, *transformed_maximum);
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    __syncthreads();
+
+    CombinedDraws draws = {{}, 0, rows, columns};
+    if constexpr (Random) draws = {{unsigned(state[0]), unsigned(state[0] >> 32)}, state[1], rows, columns};
+    const unsigned first_row = 1024 * blockIdx.y, column = 128 * blockIdx.x;
+    const unsigned tiles = min(8u, (rows - first_row) / 128);
+    // The first warpgroup only issues instructions and gives registers to the packers, which need
+    // at least the 128 registers that the compiler assumes.
+    if (t < 128) {
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 32;" ::: "memory");
+        if (t == 0) {
+            #pragma unroll 1
+            for (unsigned i = 0; i < tiles; ++i) fetch_tile(&map, shared, i, first_row + 128 * i, column);
+        }
+        if (t == 32) {
+            #pragma unroll 1
+            for (unsigned i = 0; i < tiles; ++i) transform_tile(shared, i);
+        }
+    } else if (t < 384) {
+        asm volatile("setmaxnreg.inc.sync.aligned.u32 144;" ::: "memory");
+        #pragma unroll 1
+        for (unsigned i = 0; i < tiles; ++i) {
+            pack_row_tile<Random>(shared, i, first_row + 128 * i, column, draws, elements, scales);
+        }
+    } else {
+        asm volatile("setmaxnreg.inc.sync.aligned.u32 176;" ::: "memory");
+        #pragma unroll 1
+        for (unsigned i = 0; i < tiles; ++i) {
+            pack_transformed_tile<Random>(
+                shared, i, first_row + 128 * i, column, draws, transposed_elements, transposed_scales);
+        }
+        asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+    }
+    __syncthreads();
+    if (t < 32) {
+        asm volatile("tcgen05.fence::after_thread_sync;\n"
+                     "tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;"
+                     :: "r"(shared.tensor_memory) : "memory");
+    }
 }
 
 } // namespace
@@ -1132,63 +1257,19 @@ extern "C" __global__ void __launch_bounds__(512, 1) ryft_nvfp4_pair_combined(
     Byte* elements, Byte* scales, Byte* transposed_elements, Byte* transposed_scales, unsigned rows,
     unsigned columns
 ) {
-    extern __shared__ __align__(1024) unsigned char storage[];
-    CombinedPairShared& shared = *reinterpret_cast<CombinedPairShared*>(storage);
-    const unsigned t = threadIdx.x;
-    if (t < 32) {
-        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;\n"
-                     "tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;"
-                     :: "r"(shared_address(&shared.tensor_memory)) : "memory");
-    }
+    pair_combined<false>(
+        map, original_maximum, transformed_maximum, nullptr, elements, scales, transposed_elements,
+        transposed_scales, rows, columns);
+}
 
-    // The basis holds the coefficients of the transform in the 32-byte swizzle of the product.
-    if (t < 128) {
-        const unsigned j = t / 8, k = 2 * (t % 8);
-        reinterpret_cast<unsigned*>(shared.basis + 2 * j + ((k / 8) ^ (j / 4 % 2)))[k / 2 % 4] =
-            hadamard_coefficients(k, j);
-    }
-    if (t < 8) {
-        initialize_barrier(&shared.arrived[t]);
-        initialize_barrier(&shared.transformed[t]);
-    }
-    if (t < 4) initialize_barrier(&shared.released[t]);
-    if (t == 0) initialize_barrier(&shared.first_rows_read);
-    initialize_combined_scales(shared.scales, t, *original_maximum, *transformed_maximum);
-    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-    __syncthreads();
-
-    const unsigned first_row = 1024 * blockIdx.y, column = 128 * blockIdx.x;
-    const unsigned tiles = min(8u, (rows - first_row) / 128);
-    // The first warpgroup only issues instructions and gives registers to the packers, which need
-    // at least the 128 registers that the compiler assumes.
-    if (t < 128) {
-        asm volatile("setmaxnreg.dec.sync.aligned.u32 32;" ::: "memory");
-        if (t == 0) {
-            #pragma unroll 1
-            for (unsigned i = 0; i < tiles; ++i) fetch_tile(&map, shared, i, first_row + 128 * i, column);
-        }
-        if (t == 32) {
-            #pragma unroll 1
-            for (unsigned i = 0; i < tiles; ++i) transform_tile(shared, i);
-        }
-    } else if (t < 384) {
-        asm volatile("setmaxnreg.inc.sync.aligned.u32 144;" ::: "memory");
-        #pragma unroll 1
-        for (unsigned i = 0; i < tiles; ++i) {
-            pack_row_tile(shared, i, first_row + 128 * i, column, columns, elements, scales);
-        }
-    } else {
-        asm volatile("setmaxnreg.inc.sync.aligned.u32 176;" ::: "memory");
-        #pragma unroll 1
-        for (unsigned i = 0; i < tiles; ++i) {
-            pack_transformed_tile(shared, i, first_row + 128 * i, column, rows, transposed_elements, transposed_scales);
-        }
-        asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
-    }
-    __syncthreads();
-    if (t < 32) {
-        asm volatile("tcgen05.fence::after_thread_sync;\n"
-                     "tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;"
-                     :: "r"(shared.tensor_memory) : "memory");
-    }
+// Launch like ryft_nvfp4_pair_combined. The two words of `state` are the seed and the offset of the
+// Philox generator, and both orientations round stochastically with its draws.
+extern "C" __global__ void __launch_bounds__(512, 1) ryft_nvfp4_pair_combined_stochastic(
+    const __grid_constant__ TensorMap map, const float* original_maximum, const float* transformed_maximum,
+    const Counter* state, Byte* elements, Byte* scales, Byte* transposed_elements, Byte* transposed_scales,
+    unsigned rows, unsigned columns
+) {
+    pair_combined<true>(
+        map, original_maximum, transformed_maximum, state, elements, scales, transposed_elements,
+        transposed_scales, rows, columns);
 }

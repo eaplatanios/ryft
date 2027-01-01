@@ -3,9 +3,10 @@
 use ryft_core::{
     Abs, Add, And, ArrayType, BlockGlobalScale, BlockQuantize, BlockQuantizedValue, BlockQuantizer, BlockScaleFormat,
     BlockScaleRule, BlockScaledDotConfiguration, Broadcast, Compare, ComparisonDirection, Concatenate,
-    ConvertElementType, CustomCall, CustomCallOperation, DataType, Div, DotDimensionNumbers, Fill, Maximum, Minimum,
-    Mul, Pad, ProgramError, ProjectedValue, RandomAlgorithm, RandomState, Reduce, ReductionKind, ReferenceRead,
-    ReferenceWrite, Reshape, Select, Sharding, Transpose, TypeError, Typed, Value, ValueProjection,
+    ConvertElementType, CustomCall, CustomCallOperation, DataType, Div, DotDimensionNumbers, Fill, Iota, Maximum,
+    Minimum, Mul, Pad, ProgramError, ProjectedValue, RandomAlgorithm, RandomState, Reduce, ReductionKind,
+    ReferenceRead, ReferenceWrite, Reshape, Select, Sharding, Shift, Slice, Transpose, TypeError, Typed, Value,
+    ValueProjection, Xor,
 };
 use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelTracer};
 
@@ -107,11 +108,12 @@ pub enum Nvfp4Recipe {
     /// this recipe.
     Native,
 
-    /// The arithmetic of the NVFP4 recipe of NVIDIA Transformer Engine 2.22 for a `bf16` activation packed together
-    /// with its Hadamard transform. [`BlockQuantizer::quantize_with_hadamard`] then produces the codes, block scales
-    /// and global scales of that library with Ryft's own kernels, without loading the library, for finite inputs. A
-    /// NaN element gives other codes than the library, which propagates it. The recipe differs from the other recipes
-    /// in its scale arithmetic.
+    /// The arithmetic of the NVFP4 recipe of NVIDIA Transformer Engine 2.22 for a `bf16` matrix packed together with
+    /// its Hadamard transform, such as an activation or, with stochastic rounding, a cotangent.
+    /// [`BlockQuantizer::quantize_with_hadamard`] then produces the codes, block scales and global scales of that
+    /// library with Ryft's own kernels, without loading the library, for finite inputs. A NaN element gives other
+    /// codes than the library, which propagates it. The recipe differs from the other recipes in its scale arithmetic
+    /// and in its random draws.
     ///
     ///   - The global encoding factor is `2688 / maximum`, at most the largest `f32` and 1 when the maximum or the
     ///     factor is zero. The block scale is the block maximum times the factor times the `f32` nearest to 1/6,
@@ -124,13 +126,16 @@ pub enum Nvfp4Recipe {
     ///     every product toward zero to 25 bits below the leading bit of the largest one, add the truncated products
     ///     exactly and round the sum to `f32` toward zero. The portable definition of the recipe follows this
     ///     behavior, which was measured for `tcgen05.mma` and `mma.sync` on compute capability 10.0.
+    ///   - Stochastic rounding reads the two words of a `ThreeFry` state as the seed and the offset of the library's
+    ///     Philox-4x32 generator, and both orientations share this state. Each block of 16 elements reads the four
+    ///     words of one Philox output, at the position where the library draws them. Equal states replay equal codes.
     ///
     /// Both orientations store their block scales in the order of the matrix product, and the recipe contracts the
     /// packed operands with cuBLASLt like [`Self::Native`]. The quantizer returns each global scale as
     /// [`BlockScaleFormat::current_scale`] of the measured maximum, as `TransformerEngineQuantizer` does. The recipe
     /// requires whole `bf16` matrices whose rows and columns are multiples of 128 and returns an error for every other
-    /// request of [`BlockQuantizer::quantize_with_hadamard`]. It does not yet round stochastically, so a request with
-    /// a random state also returns an error.
+    /// request of [`BlockQuantizer::quantize_with_hadamard`]. Like [`Self::Native`], it rounds stochastically only
+    /// together with the transform.
     ///
     /// Weights and any other matrix that is not packed together with its transform keep the nearest codes of the
     /// other recipes, for example the square tiles of weights. `TransformerEngineQuantizer` remains the way to
@@ -190,12 +195,12 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
         let scalar = ArrayType::scalar(DataType::F32);
 
         if self.recipe == Nvfp4Recipe::TransformerEngine {
-            // TODO(eaplatanios): Remove the state condition once the recipe rounds stochastically.
-            let packs = (format == BlockScaleFormat::nvfp4() && state.is_none())
+            let mut types = vec![ty.clone(), scalar.clone(), scalar.clone()];
+            types.extend(state.map(|state| state.value().r#type().into_owned()));
+            let packs = (format == BlockScaleFormat::nvfp4())
                 .then(|| {
                     let maxima = Pack::new(vec![ty.clone()], Layout::TileMaxima, self.recipe)?;
-                    let pack =
-                        Pack::new(vec![ty.clone(), scalar.clone(), scalar.clone()], Layout::TiledPair, self.recipe)?;
+                    let pack = Pack::new(types, Layout::TiledPair, self.recipe)?;
                     Ok::<_, ProgramError>(maxima.zip(pack))
                 })
                 .transpose()?
@@ -203,7 +208,7 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
             let Some((maxima, pack)) = packs else {
                 return Err(TypeError::invalid(
                     "`Nvfp4Recipe::TransformerEngine` requires `nvfp4` blocks, a replicated `bf16` matrix whose rows \
-                     and columns are multiples of 128, and no random state",
+                     and columns are multiples of 128, and a `ThreeFry` state if any",
                 )
                 .into());
             };
@@ -211,8 +216,9 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
             let [original, transformed] = maxima.launch(&self.ptx, &[input])?;
             let maximum = original.reduce(&[0, 1], ReductionKind::Max)?;
             let transformed_maximum = transformed.reduce(&[0, 1], ReductionKind::Max)?;
-            let [bytes, scales, transposed, transposed_scales] =
-                pack.launch(&self.ptx, &[input, &maximum, &transformed_maximum])?;
+            let mut inputs = vec![input, &maximum, &transformed_maximum];
+            inputs.extend(state.map(RandomState::value));
+            let [bytes, scales, transposed, transposed_scales] = pack.launch(&self.ptx, &inputs)?;
             return Ok(Some([
                 BlockQuantizedValue::new(pack.elements(&bytes, false)?, pack.scales(&scales, false)?)
                     .with_global_scale(format.current_scale(&maximum)?),
@@ -220,6 +226,7 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
                     .with_global_scale(format.current_scale(&transformed_maximum)?),
             ]));
         }
+
         let mut types = vec![ty.clone(), scalar.clone(), scalar];
 
         if let Some(state) = state {
@@ -423,8 +430,10 @@ impl Layout {
 
             if self == Self::TiledPair && recipe == Nvfp4Recipe::TransformerEngine {
                 let transformed = rounded_transform(&input)?;
+                let state = stochastic.then(|| read(types.len() - 1)).transpose()?;
                 for (index, (value, axis)) in [(&input, 2), (&transformed, 1)].into_iter().enumerate() {
-                    let (elements, scales) = encode_combined(value, &read(1 + index)?, axis)?;
+                    let bits = state.as_ref().map(|state| combined_draws(state, rows, columns, axis)).transpose()?;
+                    let (elements, scales) = encode_combined(value, &read(1 + index)?, axis, bits.as_ref())?;
 
                     // The transformed matrix is stored transposed.
                     let (elements, scales, rows, columns) = if index == 0 {
@@ -432,7 +441,9 @@ impl Layout {
                     } else {
                         (elements.transpose([0, 2, 1])?, scales.transpose([0, 2, 1])?, columns, rows)
                     };
+
                     let bytes = elements.reshape([1, rows, columns / 2, 2])?.bitcast_element_type(DataType::U8)?;
+
                     outputs[2 * index].write(&bytes.into_value())?;
                     outputs[2 * index + 1].write(&stored(&scales)?.into_value())?;
                 }
@@ -643,6 +654,7 @@ impl Pack {
             (Layout::TiledPair, false, _) => "ryft_nvfp4_pair_tiled",
             (Layout::TileMaxima, false, _) => "ryft_nvfp4_tile_maxima",
             (Layout::TiledPair, true, Nvfp4Recipe::Native) => "ryft_nvfp4_pair_stochastic_native_tiled",
+            (Layout::TiledPair, true, Nvfp4Recipe::TransformerEngine) => "ryft_nvfp4_pair_combined_stochastic",
             _ => return Ok(None),
         };
 
@@ -767,8 +779,6 @@ fn round_natively(
     let domain = value.domain();
     let ty = value.r#type().into_owned();
     let shape = ty.static_dimensions().unwrap();
-    let bits_type = bits.r#type().into_owned();
-    let word = |constant: u32| domain.fill(&bits_type, f64::from(constant));
 
     // Repeat each value for the consecutive elements along `axis` that share it.
     let expand = |values: &ProjectedValue<ArrayType, KernelTracer>, count: usize| {
@@ -787,6 +797,21 @@ fn round_natively(
     let reciprocal = domain.fill(&ty, 1.0f64)?.div(&product)?;
     let finite = reciprocal.compare(&domain.fill(&ty, f64::INFINITY)?, ComparisonDirection::LessThan)?;
     let scaled = finite.select(&value.mul(&reciprocal)?, &value.div(&product)?)?;
+    round_with_samples(&scaled, bits, axis)
+}
+
+/// Traces the conversion instruction for stochastic rounding, with saturation, of the scaled `f32` matrix `scaled` in
+/// `[1, rows, columns]` order. Every word of `bits` serves four consecutive elements along `axis`.
+fn round_with_samples(
+    scaled: &ProjectedValue<ArrayType, KernelTracer>,
+    bits: &ProjectedValue<ArrayType, KernelTracer>,
+    axis: usize,
+) -> Result<ProjectedValue<ArrayType, KernelTracer>, ProgramError> {
+    let domain = scaled.domain();
+    let ty = scaled.r#type().into_owned();
+    let shape = ty.static_dimensions().unwrap();
+    let bits_type = bits.r#type().into_owned();
+    let word = |constant: u32| domain.fill(&bits_type, f64::from(constant));
 
     // Codes below 2 are 0.5 apart, codes below 4 are 1 apart and the remaining codes are 2 apart.
     let magnitude = scaled.abs()?.minimum(&domain.fill(&ty, 6.0f64)?)?;
@@ -891,14 +916,16 @@ fn tensor_core_transform(
     away.select(&finite.select(&smaller, &nearest)?, &nearest)
 }
 
-/// Traces the nearest rounding of [`Nvfp4Recipe::TransformerEngine`] for one orientation of a matrix. `value` is the
-/// `f32` matrix in `[1, rows, columns]` order, whose blocks of 16 elements run along `axis`, and `maximum` is the
-/// maximum magnitude of the matrix. Returns the codes and the block scales. Every step is a single rounded `f32`
-/// operation, as in the kernel.
+/// Traces the rounding of [`Nvfp4Recipe::TransformerEngine`] for one orientation of a matrix. `value` is the `f32`
+/// matrix in `[1, rows, columns]` order, whose blocks of 16 elements run along `axis`, and `maximum` is the maximum
+/// magnitude of the matrix. Without `bits` the codes are the nearest ones. Otherwise, they round stochastically, and
+/// every word of `bits` serves four consecutive elements along `axis`. Returns the codes and the block scales. Every
+/// step is a single rounded `f32` operation, as in the kernel.
 fn encode_combined(
     value: &ProjectedValue<ArrayType, KernelTracer>,
     maximum: &ProjectedValue<ArrayType, KernelTracer>,
     axis: usize,
+    bits: Option<&ProjectedValue<ArrayType, KernelTracer>>,
 ) -> Result<(ProjectedValue<ArrayType, KernelTracer>, ProjectedValue<ArrayType, KernelTracer>), ProgramError> {
     let domain = value.domain();
     let shape = value.r#type().static_dimensions().unwrap();
@@ -937,12 +964,124 @@ fn encode_combined(
     expanded.insert(axis + 1, 1);
     let factors = factors.reshape(expanded)?.broadcast_to(blocked)?.reshape(shape.clone())?;
     let ty = value.r#type().into_owned();
-    let codes = value
-        .mul(&factors)?
-        .maximum(&domain.fill(&ty, -6.0f64)?)?
-        .minimum(&domain.fill(&ty, 6.0f64)?)?
-        .convert_element_type(DataType::F4E2M1FN)?;
+    let scaled = value.mul(&factors)?;
+    let codes = match bits {
+        Some(bits) => round_with_samples(&scaled, bits, axis)?,
+        None => scaled
+            .maximum(&domain.fill(&ty, -6.0f64)?)?
+            .minimum(&domain.fill(&ty, 6.0f64)?)?
+            .convert_element_type(DataType::F4E2M1FN)?,
+    };
     Ok((codes, scales))
+}
+
+/// Traces the random words of the stochastic rounding of [`Nvfp4Recipe::TransformerEngine`] for one orientation of a
+/// matrix of `rows` and `columns`, whose blocks of 16 elements run along `axis`. The two words of `state` are the seed
+/// and the offset of the Philox generator. Returns one `u32` word per four elements along `axis`,
+/// as [`round_with_samples`] reads them. Each block reads the four words of the Philox output
+/// whose counter the kernel's `draw_counter` describes.
+fn combined_draws(
+    state: &ProjectedValue<ArrayType, KernelTracer>,
+    rows: usize,
+    columns: usize,
+    axis: usize,
+) -> Result<ProjectedValue<ArrayType, KernelTracer>, ProgramError> {
+    let domain = state.domain();
+    let transposed = axis == 1;
+    let mut blocks = [1, rows, columns];
+    blocks[axis] /= 16;
+    let wide = ArrayType::new_static(DataType::U64, blocks);
+    let constant = |value: u64| domain.fill(&wide, value as f64);
+    let word = |index: usize| state.slice(&[index], &[index + 1], &[1])?.reshape([1, 1, 1])?.broadcast_to(blocks);
+
+    // The coordinates of the first element of each block. Every divisor and modulus is a power of two, so the
+    // remainders are masks.
+    let mut row = domain.iota(&wide, 1)?;
+    let mut column = domain.iota(&wide, 2)?;
+    if transposed {
+        row = row.mul(&constant(16)?)?;
+    } else {
+        column = column.mul(&constant(16)?)?;
+    }
+
+    let part = |value: &ProjectedValue<ArrayType, KernelTracer>, divisor: u64, modulus: u64| {
+        value.div(&constant(divisor)?)?.and(&constant(modulus - 1)?)
+    };
+
+    let strip = row
+        .div(&constant(1024)?)?
+        .mul(&constant((columns / 128) as u64)?)?
+        .add(&column.div(&constant(128)?)?)?;
+    let tile = strip
+        .mul(&constant((rows / 128).min(8) as u64)?)?
+        .add(&part(&row, 128, 8)?)?
+        .add(&constant(u64::from(!transposed))?)?;
+
+    let (thread, index) = if transposed {
+        (constant(128)?.add(&part(&column, 1, 128)?)?, part(&row, 16, 8)?)
+    } else {
+        let thread = constant(256)?.add(&part(&row, 1, 128)?.mul(&constant(2)?)?)?.add(&part(&column, 64, 2)?)?;
+        (thread, part(&column, 16, 4)?)
+    };
+
+    let offset = word(1)?;
+    let low = offset.add(&index)?;
+    let carry = low.compare(&offset, ComparisonDirection::LessThan)?.select(&constant(1)?, &constant(0)?)?;
+    let high = tile.mul(&constant(512)?)?.add(&thread)?.add(&carry)?;
+
+    // Split the 64-bit halves of the counter and the seed into the `u32` words of the generator.
+    let halves = |value: &ProjectedValue<ArrayType, KernelTracer>| {
+        let low = value.and(&constant(u64::from(u32::MAX))?)?.convert_element_type(DataType::U32)?;
+        let high = value.shift_right_logical(&constant(32)?)?.convert_element_type(DataType::U32)?;
+        Ok::<_, ProgramError>([low, high])
+    };
+
+    let [first, second] = halves(&low)?;
+    let [third, fourth] = halves(&high)?;
+    let words = philox([first, second, third, fourth], halves(&word(0)?)?)?;
+
+    // The four words of a block serve its four groups of four elements in order.
+    let mut dimensions = blocks.to_vec();
+    dimensions.insert(axis + 1, 1);
+    let words = words.iter().map(|word| word.reshape(dimensions.clone())).collect::<Result<Vec<_>, _>>()?;
+
+    let mut shape = [1, rows, columns];
+    shape[axis] /= 4;
+
+    ProjectedValue::concatenate(&words, axis + 1)?.reshape(shape)
+}
+
+/// Traces ten rounds of the Philox-4x32 generator, as defined by Salmon et al. (2011), for every element of the `u32`
+/// arrays `counter`, with the two key words `key` of the same shape. Returns the four output words.
+fn philox(
+    counter: [ProjectedValue<ArrayType, KernelTracer>; 4],
+    key: [ProjectedValue<ArrayType, KernelTracer>; 2],
+) -> Result<[ProjectedValue<ArrayType, KernelTracer>; 4], ProgramError> {
+    let domain = counter[0].domain();
+    let narrow = counter[0].r#type().into_owned();
+    let wide = ArrayType::new_static(DataType::U64, narrow.static_dimensions().unwrap());
+    let word = |value: u32| domain.fill(&narrow, f64::from(value));
+
+    // Returns the high and the low word of the 64-bit product of `value` and `multiplier`.
+    let multiply = |value: &ProjectedValue<ArrayType, KernelTracer>, multiplier: u32| {
+        let product = value.convert_element_type(DataType::U64)?.mul(&domain.fill(&wide, f64::from(multiplier))?)?;
+        let high = product.shift_right_logical(&domain.fill(&wide, 32.0f64)?)?.convert_element_type(DataType::U32)?;
+        let low = product.and(&domain.fill(&wide, f64::from(u32::MAX))?)?.convert_element_type(DataType::U32)?;
+        Ok::<_, ProgramError>((high, low))
+    };
+
+    let [mut first, mut second, mut third, mut fourth] = counter;
+    let [mut left, mut right] = key;
+    for _ in 0..10 {
+        let (even_high, even_low) = multiply(&first, 0xd251_1f53)?;
+        let (odd_high, odd_low) = multiply(&third, 0xcd9e_8d57)?;
+        (first, second, third, fourth) =
+            (odd_high.xor(&second)?.xor(&left)?, odd_low, even_high.xor(&fourth)?.xor(&right)?, even_low);
+        left = left.add(&word(0x9e37_79b9)?)?;
+        right = right.add(&word(0xbb67_ae85)?)?;
+    }
+
+    Ok([first, second, third, fourth])
 }
 
 #[cfg(test)]
@@ -1195,7 +1334,7 @@ mod tests {
 
     #[test]
     fn test_nvfp4_quantizer_with_transformer_engine_recipe() {
-        // Only complete tiles of `bf16` matrices without a random state have entry points.
+        // Only complete tiles of `bf16` matrices have entry points.
         let recipe = Nvfp4Recipe::TransformerEngine;
         let matrix = ArrayType::new_static(DataType::BF16, [1, 128, 128]);
         let scalar = ArrayType::scalar(DataType::F32);
@@ -1206,7 +1345,9 @@ mod tests {
         assert_eq!(pack.symbol, "ryft_nvfp4_pair_combined");
         let mut stochastic = types;
         stochastic.push(RandomAlgorithm::ThreeFry.state_type());
-        assert!(Pack::new(stochastic, Layout::TiledPair, recipe).unwrap().is_none());
+        let stochastic = Pack::new(stochastic, Layout::TiledPair, recipe).unwrap().unwrap();
+        assert_eq!(stochastic.symbol, "ryft_nvfp4_pair_combined_stochastic");
+        assert_eq!(stochastic.parameters.len(), 10);
         let partial = ArrayType::new_static(DataType::BF16, [1, 128, 144]);
         assert!(Pack::new(vec![partial.clone()], Layout::TileMaxima, recipe).unwrap().is_none());
         assert!(Pack::new(vec![partial, scalar.clone(), scalar], Layout::TiledPair, recipe).unwrap().is_none());
@@ -1243,6 +1384,46 @@ mod tests {
 
         // The scale of the last block of row 127 is at the end of its tile of 128 rows and four blocks.
         assert_eq!(scales[1023], 0x7e);
+    }
+
+    #[test]
+    fn test_philox() {
+        // The known-answer vectors of the Philox-4x32 generator with ten rounds, one per column: the four counter
+        // words, then the two key words.
+        let input = ArrayType::new_static(DataType::U32, [6, 3]);
+        let output = ArrayType::new_static(DataType::U32, [4, 3]);
+        let parameters = vec![
+            KernelParameter::whole_array(input.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap(),
+        ];
+        let operation = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
+        let definition = KernelDefinition::trace(operation, |(references, _)| {
+            let words: ProjectedValue<ArrayType, KernelTracer> =
+                ValueProjection::<ArrayType>::into_projected(references[0].read()?)?;
+            let row = |index: usize| words.slice(&[index, 0], &[index + 1, 3], &[1, 1]);
+            let counter = [row(0)?, row(1)?, row(2)?, row(3)?];
+            let outputs = philox(counter, [row(4)?, row(5)?])?;
+            references[1].write(&ProjectedValue::concatenate(&outputs, 0)?.into_value())
+        })
+        .unwrap();
+        #[rustfmt::skip]
+        let words = [
+            0, u32::MAX, 0x243f_6a88,
+            0, u32::MAX, 0x85a3_08d3,
+            0, u32::MAX, 0x1319_8a2e,
+            0, u32::MAX, 0x0370_7344,
+            0, u32::MAX, 0xa409_3822,
+            0, u32::MAX, 0x299f_31d0,
+        ];
+        let outputs = definition.interpret(vec![Array::from_elements(input, &words).unwrap()], 1).unwrap();
+        #[rustfmt::skip]
+        let expected = [
+            0x6627_e8d5, 0x408f_276d, 0xd16c_fe09,
+            0xe169_c58d, 0x41c8_3b0e, 0x94fd_cceb,
+            0xbc57_ac4c, 0xa20b_c7c6, 0x5001_e420,
+            0x9b00_dbd8, 0x6d54_51fd, 0x2412_6ea1,
+        ];
+        assert_eq!(outputs[0].elements::<u32>().unwrap(), expected);
     }
 
     #[test]
@@ -1377,11 +1558,11 @@ mod tests {
                     let (state, philox) = (RandomState::new(state), RandomState::new(philox));
                     let [original, _] = quantizer.quantize_with_hadamard(&matrix, format, None)?.unwrap();
 
-                    // The recipe returns an error for every request that it cannot serve instead of using another
-                    // recipe: a random state, a width that is not a multiple of 128, a partitioned matrix and another
-                    // block format.
+                    // With a `ThreeFry` state the recipe rounds stochastically. It returns an error for every request
+                    // that it cannot serve instead of using another recipe: another random state, a width that is not
+                    // a multiple of 128, a partitioned matrix and another block format.
+                    assert!(quantizer.quantize_with_hadamard(&matrix, format, Some(&state))?.is_some());
                     for (input, format, state) in [
-                        (&matrix, format, Some(&state)),
                         (&matrix, format, Some(&philox)),
                         (&partial, format, None),
                         (&partitioned, format, None),
@@ -1391,7 +1572,7 @@ mod tests {
                             quantizer.quantize_with_hadamard(input, format, state).map(|_| ()),
                             Err(TypeError::invalid(
                                 "`Nvfp4Recipe::TransformerEngine` requires `nvfp4` blocks, a replicated `bf16` matrix \
-                                 whose rows and columns are multiples of 128, and no random state",
+                                 whose rows and columns are multiples of 128, and a `ThreeFry` state if any",
                             )
                             .into()),
                         );
@@ -1601,8 +1782,18 @@ mod tests {
             let partials = maxima.definition.interpret(vec![input.clone()], 1).unwrap();
             let inputs = vec![input, maximum(&partials[0]), maximum(&partials[1])];
             let scalar = ArrayType::scalar(DataType::F32);
-            let pack = Pack::new(vec![matrix, scalar.clone(), scalar], Layout::TiledPair, recipe).unwrap().unwrap();
-            check_pack_launch(&session, &pack.definition, pack.custom_call(&ptx).unwrap(), inputs)?;
+            let mut types = vec![matrix, scalar.clone(), scalar];
+            let pack = Pack::new(types.clone(), Layout::TiledPair, recipe).unwrap().unwrap();
+            check_pack_launch(&session, &pack.definition, pack.custom_call(&ptx).unwrap(), inputs.clone())?;
+
+            // An offset that is not a multiple of four, and one whose counters carry into the high half.
+            types.push(RandomAlgorithm::ThreeFry.state_type());
+            let pack = Pack::new(types, Layout::TiledPair, recipe).unwrap().unwrap();
+            for words in [[0x0123_4567_89ab_cdefu64, 7], [0xfedc_ba98_7654_3210, u64::MAX - 5]] {
+                let mut inputs = inputs.clone();
+                inputs.push(Array::from_elements(RandomAlgorithm::ThreeFry.state_type(), &words).unwrap());
+                check_pack_launch(&session, &pack.definition, pack.custom_call(&ptx).unwrap(), inputs)?;
+            }
         }
         Ok(())
     }
@@ -1623,7 +1814,9 @@ mod tests {
         let session = Session::builder().client(client).runtime_extensions(extensions).build()?;
 
         // Pseudorandom values whose transformed sums are not all exact and values whose exponents spread over up to 40
-        // binades, at the widths of the benchmark.
+        // binades, at the widths of the benchmark, rounded to the nearest codes and stochastically with two states.
+        // The second state's counters carry into the high half.
+        let state_type = RandomAlgorithm::ThreeFry.state_type();
         for (rows, columns) in [(1152, 5376), (1152, 21504)] {
             let mut state = 0x2545_f491u32;
             let values = (0..rows * columns)
@@ -1646,10 +1839,13 @@ mod tests {
                         let format = BlockScaleFormat::nvfp4();
                         let ours = Nvfp4Quantizer::new(ptx.clone()).with_recipe(Nvfp4Recipe::TransformerEngine);
                         let library = TransformerEngineQuantizer::new();
+                        let state = RandomState::new(arguments[1].clone());
                         let mut outputs = Vec::new();
                         for values in [
                             ours.quantize_with_hadamard(&arguments[0], format, None)?.unwrap(),
                             library.quantize_with_hadamard(&arguments[0], format, None)?.unwrap(),
+                            ours.quantize_with_hadamard(&arguments[0], format, Some(&state))?.unwrap(),
+                            library.quantize_with_hadamard(&arguments[0], format, Some(&state))?.unwrap(),
                         ] {
                             for value in values {
                                 let shape = value.elements.r#type().static_dimensions().unwrap();
@@ -1664,20 +1860,27 @@ mod tests {
                     Ok(function.call(arguments)?.into_iter().map(|output| output.into_value()).collect())
                 },
                 vec![],
-                vec![Type::from(matrix.clone())],
+                vec![Type::from(matrix.clone()), Type::from(state_type.clone())],
                 CompilationOptions::new(session.mesh([])?),
             )
             .unwrap();
             let executable = staged.lower(&session)?.compile(&session)?.into_executable();
             let spread = spread_input(rows, columns);
             for input in [&uniform, &spread] {
-                let argument = XlaArray::from_host_buffer(&session, matrix.clone(), None, None, input.storage_bytes())?;
-                let outputs = executable
-                    .execute(&session, vec![XlaValue::Array(argument)])?
-                    .iter()
-                    .map(|output| output.as_array().unwrap().copy_to_host())
-                    .collect::<Result<Vec<_>, _>>()?;
-                assert_eq!(outputs[..6], outputs[6..]);
+                for words in [[0x0123_4567_89ab_cdefu64, 7], [0xfedc_ba98_7654_3210, u64::MAX - 5]] {
+                    let state = Array::from_elements(state_type.clone(), &words)?;
+                    let argument =
+                        XlaArray::from_host_buffer(&session, matrix.clone(), None, None, input.storage_bytes())?;
+                    let state =
+                        XlaArray::from_host_buffer(&session, state_type.clone(), None, None, state.storage_bytes())?;
+                    let outputs = executable
+                        .execute(&session, vec![XlaValue::Array(argument), XlaValue::Array(state)])?
+                        .iter()
+                        .map(|output| output.as_array().unwrap().copy_to_host())
+                        .collect::<Result<Vec<_>, _>>()?;
+                    assert_eq!(outputs[..6], outputs[6..12]);
+                    assert_eq!(outputs[12..18], outputs[18..]);
+                }
             }
         }
         Ok(())

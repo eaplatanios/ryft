@@ -13,9 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added `xla::Nvfp4Recipe::TransformerEngine`, which packs a `bf16` activation together with its Hadamard transform into
   the codes, block scales and global scales of NVIDIA Transformer Engine 2.22 with Ryft's own kernels, without loading
   the library. A tile maxima kernel reads the input once through tensor maps, and a paired packer computes the transform
-  with tensor core products and stores 32 bytes per instruction. The recipe contracts with cuBLASLt and returns an error
-  for requests that it cannot serve, including stochastic rounding for now. Weights keep the tile codes of the other
-  recipes.
+  with tensor core products and stores 32 bytes per instruction. Stochastic rounding reads the state as the seed and
+  offset of the library's Philox generator. The recipe contracts with cuBLASLt and returns an error for requests that
+  it cannot serve. Weights keep the tile codes of the other recipes.
 
 ### Changed
 
