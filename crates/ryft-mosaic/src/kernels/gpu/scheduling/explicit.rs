@@ -1045,7 +1045,7 @@ impl Schedule {
                     message: "claiming work after input issue requires a non-empty grid of parallel axes".into(),
                 });
             }
-            OrdinaryChoices::validate_dynamic_grid(target, launch)?;
+            target.validate_dynamic_grid(launch)?;
         }
         match self.assignment.as_ref() {
             Assignment::Ordinary(choices) => {
@@ -1056,7 +1056,7 @@ impl Schedule {
                         });
                     }
 
-                    OrdinaryChoices::validate_dynamic_grid(target, launch)?;
+                    target.validate_dynamic_grid(launch)?;
                 }
 
                 if let Some(required) = choices.launch
@@ -1094,21 +1094,13 @@ impl Schedule {
                         });
                     }
 
-                    if !matches!(target.compute_capability(), (9..=12, 0) | (10, 1))
-                        || target.ptx_version().is_some_and(|version| version < (8, 0))
-                    {
-                        return Err(Error::Invalid {
-                            message:
-                                "register limits require an architecture supporting `setmaxnreg` and PTX 8.0 or later"
-                                    .into(),
-                        });
-                    }
+                    target.validate_register_redistribution()?;
                 }
 
                 if let Some(id) = choices.launch_store
                     && (empty
                         || grid.axes().iter().any(|axis| axis.execution() != GridExecution::Parallel)
-                        || target.ptx_version().is_some_and(|version| version < (7, 8)))
+                        || !target.supports_dependent_launch())
                 {
                     let instruction = body.instruction(id)?;
                     return Err(Error::Unsupported {
@@ -1586,34 +1578,6 @@ pub(crate) struct OrdinaryChoices {
 }
 
 impl OrdinaryChoices {
-    /// Checks whether the target can claim another cluster's work and distribute its coordinates to all blocks.
-    pub(crate) fn validate_dynamic_grid(target: &Target, launch: Launch) -> Result<(), Error> {
-        if target.compute_capability() < (10, 0) || target.ptx_version().is_some_and(|version| version < (8, 6)) {
-            return Err(Error::Invalid {
-                message: "a dynamic grid requires SM 100 or later and PTX 8.6 or later".into(),
-            });
-        }
-
-        // Multicast was architecture-specific in PTX 8.6. PTX 8.8 added family targets and PTX 9.0
-        // renamed SM 101 to SM 110.
-        if launch.blocks_per_cluster() > 1 {
-            let multicast = match target.compute_capability() {
-                (10, 0) | (10, 1) | (12, 0) => true,
-                (10, 3) | (12, 1) => target.ptx_version().is_none_or(|version| version >= (8, 8)),
-                (10, 7) => target.ptx_version().is_none_or(|version| version >= (9, 4)),
-                (11, 0) => target.ptx_version().is_none_or(|version| version >= (9, 0)),
-                _ => false,
-            };
-            if !multicast {
-                return Err(Error::Invalid {
-                    message: "a clustered dynamic grid requires cluster launch control multicast".into(),
-                });
-            }
-        }
-
-        Ok(())
-    }
-
     /// Returns whether the caller left all choices except grid scheduling to the ordinary planner.
     pub(crate) fn only_grid(&self) -> bool {
         self == &Self { dynamic_grid: self.dynamic_grid, ..Self::default() }
@@ -1888,7 +1852,7 @@ struct CopyLoop {
 }
 
 /// Describes the blocks per cluster and threads per block of a launch and whether each block runs its own program.
-fn describe_launch(launch: Launch) -> String {
+pub(crate) fn describe_launch(launch: Launch) -> String {
     let blocks = match launch.blocks_per_cluster() {
         1 => "one block".to_owned(),
         2 => "two blocks".to_owned(),
@@ -3109,7 +3073,7 @@ mod tests {
             "the warpgroup product already has a commit order",
         );
 
-        let other = LoopWork::new(&warp_mma_definition().verify().unwrap()).unwrap();
+        let other = LoopWork::new(&warp_mma_definition([DataType::BF16; 2]).verify().unwrap()).unwrap();
         let warp = other.entry().product(0).unwrap();
         assert_invalid_at(
             separate.clone().with_wgmma(&warp, |_| unreachable!()),
@@ -3420,10 +3384,11 @@ mod tests {
                 options.clone().with_launch(Launch::new(192).unwrap()),
                 "register limits require a non-empty grid with one block of 256 threads per cluster",
             ),
+            (target.with_ptx_version(7, 8), options.clone(), "register limits require PTX 8.0 or later"),
             (
-                target.with_ptx_version(7, 8),
-                options,
-                "register limits require an architecture supporting `setmaxnreg` and PTX 8.0 or later",
+                Target::new(12, 1).unwrap().with_ptx_version(7, 8),
+                options.clone(),
+                "register limits require `setmaxnreg`, which needs compute capability 9.0, 10.0, 10.1, 11.0 or 12.0",
             ),
         ] {
             assert!(matches!(

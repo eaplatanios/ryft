@@ -1104,7 +1104,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.publish_paired(block, events, Signal::Divisor, 0)?;
         state.push(append(block, arith::index_castui(upper, counter_type, self.location)?)?);
         let rows = self.final_rows(block, &pipeline.epilogue, &state)?;
-        self.store_statistics(block, &pipeline.epilogue, &rows, values, None)
+        self.store_statistics(block, &pipeline.epilogue, self.thread, &rows, values, None)
     }
 
     /// Correction owns both sums while the corresponding update is pending. All threads of a warp enter each tensor

@@ -780,7 +780,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Loads the input element that a broadcast copies to the output element at `coordinates`. `output_axes` names the
     /// output axis of each input axis in order. Unit input axes always read their only element, so they stretch to any
     /// output extent.
-    fn broadcast(
+    pub(super) fn broadcast(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         input: &Buffer<'c, 't>,

@@ -74,7 +74,7 @@ pub(super) fn validate_tmem_product<Extension: KernelExtension>(
 ) -> Result<(), Error> {
     let operation = access.operation();
     let right = array_type(region, inputs[1]);
-    tmem::admit_product(target, right.data_type())?;
+    target.validate_tmem_product(right.data_type())?;
     if operation.block_scaled() && right.data_type() == DataType::U8 {
         let scales = region.atoms()[inputs[2].index()].r#type();
         let scales = scales.referent().unwrap();
@@ -90,7 +90,7 @@ pub(super) fn validate_tmem_product<Extension: KernelExtension>(
             let positions = access
                 .slice(index)
                 .map_or_else(|| sparse_shape(metadata).unwrap()[1], |slice| usize::from(slice.columns()));
-            let individual = target.compute_capability() == (10, 7);
+            let individual = target.has_extended_tmem();
             let required = if individual { 2 * bytes } else { bytes };
             if positions != required {
                 return Err(Error::Unsupported {
@@ -105,7 +105,7 @@ pub(super) fn validate_tmem_product<Extension: KernelExtension>(
         }
 
         let long = bytes / blocks == if operation.sparse() { 32 } else { 16 };
-        if target.compute_capability() != (10, 7)
+        if !target.has_extended_tmem()
             && (scales.data_type() == DataType::F8E5M3FNU || scales.data_type() == DataType::F8E4M3FN && long)
         {
             return Err(Error::Unsupported {
@@ -295,7 +295,7 @@ pub(super) fn plan_tensor_allocations<Extension: GpuExtension>(
         }
     }
 
-    if target.compute_capability() == (10, 7) && target.ptx_version().is_some_and(|version| version >= (9, 4)) {
+    if target.supports_early_tmem_release() {
         matrix.row_scales = row_scales(kernel, launch, &aliases);
     }
 
@@ -347,7 +347,7 @@ pub(super) fn plan_tensor_allocations<Extension: GpuExtension>(
                 // Only an exclusive allocation can address the final 64 columns. Managed products reserve
                 // their columns for the entire launch, even outside the region that issues the product.
                 if !input && columns > 512 {
-                    if target.compute_capability() != (10, 7) || halved {
+                    if !target.has_extended_tmem() || halved {
                         return Err(unsupported(
                             id,
                             "exclusive tensor memory requires compute capability 10.7 and 128 rows per block",

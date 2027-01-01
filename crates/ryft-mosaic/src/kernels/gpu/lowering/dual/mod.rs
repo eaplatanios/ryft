@@ -1041,6 +1041,24 @@ impl DualProducts {
         )
     }
 
+    /// Describes the threads that have each role in a block.
+    pub(super) fn participants(&self) -> String {
+        if let Sources::WholeProducts { .. } = &self.sources {
+            return format!(
+                "copies and products by thread 0 of each block, rows and reduction by threads \
+                 0..{WHOLE_PRODUCT_THREADS} of the first block, sums by threads 0..{WHOLE_PRODUCT_THREADS} of its peer"
+            );
+        }
+
+        let roles = self.roles();
+        let copies = if self.has_copy_warp() {
+            format!("copies by thread {}", 32 * roles.copy_warp())
+        } else {
+            "no bulk copies".to_owned()
+        };
+        format!("{}, {copies}", roles.participants())
+    }
+
     /// Describes the panel widths, issuing roles and dependencies that control overlap within each iteration.
     pub(super) fn description(&self) -> String {
         let width = self.channels.min(256);
@@ -1899,6 +1917,17 @@ mod tests {
         // Ordinary tensor memory lowering cannot use this launch. Keep the split schedule's resource diagnostic.
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         assert!(matches!(report.settings()["maximum_scratch_bytes"], KernelSetting::Rejected { .. }));
+        assert!(matches!(
+            &report.settings()["blocker[maximum_scratch_bytes]"],
+            KernelSetting::Rejected { requested, .. } if requested == "0 bytes",
+        ));
+
+        // The fallback explains the ordinary launch, since `loop_schedule` already has the error of the split schedule.
+        assert!(matches!(
+            &report.settings()["schedule_fallback"],
+            KernelSetting::Ignored(reason)
+                if reason.starts_with("two blocks of 448 threads: ") && !reason.contains("SplitProducts"),
+        ));
         assert!(matches!(
             Plan::new(&kernel, &target, &options, &schedule),
             Err(Error::SharedMemory { maximum: 0, .. })

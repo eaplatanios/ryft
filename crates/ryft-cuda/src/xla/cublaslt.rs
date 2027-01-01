@@ -89,6 +89,9 @@ const DESCRIPTOR_POINTER_MODE: i32 = 2;
 /// `CUBLASLT_MATMUL_DESC_TRANSA`.
 const DESCRIPTOR_TRANSPOSE_A: i32 = 3;
 
+/// `CUBLASLT_MATMUL_DESC_TRANSB`.
+const DESCRIPTOR_TRANSPOSE_B: i32 = 4;
+
 /// `CUBLASLT_MATMUL_DESC_A_SCALE_POINTER`.
 const DESCRIPTOR_A_SCALE_POINTER: i32 = 17;
 
@@ -539,6 +542,10 @@ pub(super) fn is_whole_device_array(ty: &ArrayType) -> bool {
 /// inputs have `f8e4m3fn` elements with one `f8e8m0fnu` scale per 32 contracted elements, a contracted extent that is a
 /// multiple of 128 and no global scales. The result must have a multiple of eight columns for `bf16` or four columns
 /// for `f32`.
+///
+/// An MXFP8 operand can also contract its middle dimension, as `[1, K, M]` with scales `[1, K / 32, M]`. cuBLASLt then
+/// reads the elements in that order, which requires a multiple of 16 for `M`. The call records the orientations as the
+/// `ryft.mxfp8.columns` attribute and passes no global factors for MXFP8.
 pub(super) fn scaled_matmul(
     lhs: &BlockQuantizedValue<Tracer>,
     rhs: &BlockQuantizedValue<Tracer>,
@@ -547,8 +554,8 @@ pub(super) fn scaled_matmul(
     data_type: DataType,
 ) -> Result<Option<Tracer>, ProgramError> {
     if accumulation_type != DataType::F32
-        || dimensions.lhs_contracting_dimensions() != [2]
-        || dimensions.rhs_contracting_dimensions() != [2]
+        || !matches!(dimensions.lhs_contracting_dimensions(), [1] | [2])
+        || !matches!(dimensions.rhs_contracting_dimensions(), [1] | [2])
         || dimensions.lhs_batching_dimensions() != [0]
         || dimensions.rhs_batching_dimensions() != [0]
     {
@@ -572,17 +579,19 @@ pub(super) fn scaled_matmul(
     }
 
     let shape = |value: &Tracer| value.r#type().static_dimensions().unwrap_or_default();
-    let Some([m, n, k]) = product_shape(&shape(&lhs.elements), &shape(&rhs.elements), block_size, data_type) else {
+    let columns = [dimensions.lhs_contracting_dimensions()[0] == 1, dimensions.rhs_contracting_dimensions()[0] == 1];
+    let Some([m, n, k]) = oriented_shape(&shape(&lhs.elements), &shape(&rhs.elements), block_size, data_type, columns)
+    else {
         return Ok(None);
     };
 
-    let quantized = |side: &BlockQuantizedValue<Tracer>, rows: usize| {
+    let quantized = |side: &BlockQuantizedValue<Tracer>, rows: usize, column: bool| {
         side.elements.r#type().data_type() == element_type
             && side.scales.r#type().data_type() == scale_type
-            && shape(&side.scales) == [1, rows, k / block_size]
+            && shape(&side.scales) == if column { [1, k / block_size, rows] } else { [1, rows, k / block_size] }
     };
-    if !quantized(lhs, m)
-        || !quantized(rhs, n)
+    if !quantized(lhs, m, columns[0])
+        || !quantized(rhs, n, columns[1])
         || !global_scales
             .into_iter()
             .flatten()
@@ -611,12 +620,46 @@ pub(super) fn scaled_matmul(
     let zero = alpha.domain().fill(&alpha.r#type(), 0.0f64)?;
     let factors = Tracer::concatenate(&[alpha, zero], 0)?;
 
-    let (lhs_scales, rhs_scales) = (tile_scales(&lhs.scales)?, tile_scales(&rhs.scales)?);
+    let scales = |side: &BlockQuantizedValue<Tracer>, column| {
+        if column { tile_scales(&side.scales.transpose([0, 2, 1])?) } else { tile_scales(&side.scales) }
+    };
+    let (lhs_scales, rhs_scales) = (scales(lhs, columns[0])?, scales(rhs, columns[1])?);
     let operation = CustomCallOperation::new(SCALED_MATMUL_CUSTOM_CALL_TARGET, vec![output_type])
         .with_runtime_requirements([RuntimeRequirement::builtin(CUDA_KERNEL_CUSTOM_CALL_TARGET)])
         .map_err(ProgramError::custom)?;
+    let operation = if columns == [false; 2] {
+        operation
+    } else {
+        operation.with_attribute("ryft.mxfp8.columns", columns.map(u8::from).to_vec())
+    };
     let inputs = [&lhs.elements, &rhs.elements, &lhs_scales, &rhs_scales, &factors];
-    Ok(Tracer::custom_call(&operation, inputs)?.pop())
+    Ok(Tracer::custom_call(&operation, inputs.into_iter().take(if block_size == 32 { 4 } else { 5 }))?.pop())
+}
+
+/// Returns `[M, N, K]` like [`product_shape`] for MXFP8 operands whose contracted dimension is the middle one where
+/// `columns` says so. A column-blocked operand must also have rows of 16 bytes, which cuBLASLt requires for its
+/// leading dimension.
+fn oriented_shape<E: Copy + TryInto<usize>>(
+    lhs: &[E],
+    rhs: &[E],
+    block_size: usize,
+    data_type: DataType,
+    columns: [bool; 2],
+) -> Option<[usize; 3]> {
+    if columns != [false; 2] && block_size != 32 {
+        return None;
+    }
+    let side = |shape: &[E], col| {
+        let &[batch, x, y] = shape else { return None };
+        Some(if col { [batch, y, x] } else { [batch, x, y] })
+    };
+    let [m, n, k] = product_shape(&side(lhs, columns[0])?, &side(rhs, columns[1])?, block_size, data_type)?;
+    if (columns[0] && !m.is_multiple_of(MATRIX_ALIGNMENT_BYTES))
+        || (columns[1] && !n.is_multiple_of(MATRIX_ALIGNMENT_BYTES))
+    {
+        return None;
+    }
+    Some([m, n, k])
 }
 
 /// Returns `[M, N, K]` when the two input shapes and the result type admit a product of matrices whose blocks hold
@@ -688,8 +731,8 @@ fn input<'o>(
 
 /// Enqueues the product of a [`SCALED_MATMUL_CUSTOM_CALL_TARGET`] call on the invocation's stream.
 fn execute_scaled_matmul(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
-    if frame.input_count() != 5 || frame.output_count() != 1 {
-        return Err(FfiError::invalid_argument("cuBLASLt product requires five inputs and one output"));
+    if !matches!(frame.input_count(), 4 | 5) || frame.output_count() != 1 {
+        return Err(FfiError::invalid_argument("cuBLASLt product requires four or five inputs and one output"));
     }
 
     let FfiInput::Buffer { buffer: lhs } = frame.input(0)?;
@@ -705,7 +748,19 @@ fn execute_scaled_matmul(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
         FfiBufferType::F32 => (DataType::F32, DATA_TYPE_32F),
         _ => return Err(FfiError::invalid_argument("cuBLASLt product requires a `bf16` or `f32` result")),
     };
-    let Some([m, n, k]) = product_shape(lhs.dimensions(), rhs.dimensions(), block_size, data_type) else {
+    let mut columns = None;
+    for index in 0..frame.attribute_count() {
+        if frame.attribute_name(index)? == "ryft.mxfp8.columns" {
+            let Some(&[x @ 0..=1, y @ 0..=1]) = frame.attribute(index)?.bytes() else {
+                return Err(FfiError::invalid_argument("invalid MXFP8 orientations"));
+            };
+            if block_size != 32 || columns.replace([x == 1, y == 1]).is_some() {
+                return Err(FfiError::invalid_argument("unexpected MXFP8 orientations"));
+            }
+        }
+    }
+    let columns = columns.unwrap_or([false; 2]);
+    let Some([m, n, k]) = oriented_shape(lhs.dimensions(), rhs.dimensions(), block_size, data_type, columns) else {
         return Err(FfiError::invalid_argument(format!(
             "cuBLASLt product requires non-empty `[1, M, K]` and `[1, N, K]` inputs, a multiple of {} contracted \
              elements and a multiple of 16 bytes per output row",
@@ -713,19 +768,30 @@ fn execute_scaled_matmul(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
         )));
     };
 
-    rhs.validate_type_and_shape(lhs.element_type(), &[1, n, k], "cuBLASLt")?;
+    let rhs_shape = if columns[1] { [1, k, n] } else { [1, n, k] };
+    rhs.validate_type_and_shape(lhs.element_type(), &rhs_shape, "cuBLASLt")?;
 
     // The scales of either block size fill the tiles of an NVFP4 matrix with as many blocks.
     let scale_columns = k / block_size * 16;
     let lhs_scales = input(frame, 2, scale_type, &[tiled_scale_count(m, scale_columns)])?;
     let rhs_scales = input(frame, 3, scale_type, &[tiled_scale_count(n, scale_columns)])?;
-    let factors = input(frame, 4, FfiBufferType::F32, &[2])?;
+    // An MXFP8 product has no global scales. cuBLASLt then reads `alpha = 1` and `beta = 0` from this host buffer
+    // during the call, which is why the descriptor keeps the host pointer mode for it.
+    let mut host_factors = [1f32, 0.0];
+    let factors = if frame.input_count() == 5 {
+        // SAFETY: Only the address is read. XLA keeps the allocation live through the work on its stream.
+        unsafe { input(frame, 4, FfiBufferType::F32, &[2])?.data() }
+    } else if block_size == 32 {
+        host_factors.as_mut_ptr().cast::<c_void>()
+    } else {
+        return Err(FfiError::invalid_argument("missing global factors"));
+    };
 
     output.validate_type_and_shape(output.element_type(), &[1, m, n], "cuBLASLt")?;
 
     // SAFETY: Only the addresses are read. XLA keeps the allocations live through the work on its stream.
-    let (lhs, rhs, lhs_scales, rhs_scales, factors, output) =
-        unsafe { (lhs.data(), rhs.data(), lhs_scales.data(), rhs_scales.data(), factors.data(), output.data()) };
+    let (lhs, rhs, lhs_scales, rhs_scales, output) =
+        unsafe { (lhs.data(), rhs.data(), lhs_scales.data(), rhs_scales.data(), output.data()) };
     let alignments = alignment_preferences(lhs, rhs, [lhs_scales, rhs_scales], factors, output)?;
     let (context, data) = frame.session_runtime_data(CUBLASLT_RUNTIME_TYPE_ID, "cuBLASLt")?;
 
@@ -763,8 +829,15 @@ fn execute_scaled_matmul(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
         )?;
         let integer = size_of::<i32>();
         let (transpose, pointer_mode) = (OPERATION_TRANSPOSE, POINTER_MODE_DEVICE);
-        set(product.descriptor, DESCRIPTOR_TRANSPOSE_A, (&raw const transpose).cast(), integer)?;
-        set(product.descriptor, DESCRIPTOR_POINTER_MODE, (&raw const pointer_mode).cast(), integer)?;
+        if !columns[1] {
+            set(product.descriptor, DESCRIPTOR_TRANSPOSE_A, (&raw const transpose).cast(), integer)?;
+        }
+        if columns[0] {
+            set(product.descriptor, DESCRIPTOR_TRANSPOSE_B, (&raw const transpose).cast(), integer)?;
+        }
+        if frame.input_count() == 5 {
+            set(product.descriptor, DESCRIPTOR_POINTER_MODE, (&raw const pointer_mode).cast(), integer)?;
+        }
         set(product.descriptor, DESCRIPTOR_A_SCALE_MODE, (&raw const scale_mode).cast(), integer)?;
         set(product.descriptor, DESCRIPTOR_B_SCALE_MODE, (&raw const scale_mode).cast(), integer)?;
         let pointer = size_of::<*mut c_void>();
@@ -772,7 +845,9 @@ fn execute_scaled_matmul(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
         set(product.descriptor, DESCRIPTOR_B_SCALE_POINTER, (&raw const lhs_scales).cast(), pointer)?;
 
         let (m, n, k) = (m as u64, n as u64, k as u64);
-        let layouts = [(element_type, k, n), (element_type, k, m), (output_type, n, m)];
+        let a = if columns[1] { (element_type, n, k) } else { (element_type, k, n) };
+        let b = if columns[0] { (element_type, m, k) } else { (element_type, k, m) };
+        let layouts = [a, b, (output_type, n, m)];
         for (layout, (data_type, rows, columns)) in product.layouts.iter_mut().zip(layouts) {
             api.check(
                 (api.layout_create)(layout, data_type, rows, columns, rows as i64),
@@ -1183,6 +1258,26 @@ mod tests {
         // Four blocks of 32 elements fill a tile of 128 contracted elements.
         assert_eq!(product_shape(&lhs, &[1, 256, 64], 32, DataType::F32), None);
         assert_eq!(product_shape(&[1i64, 130, 128], &[1, 256, 128], 32, DataType::F32), Some([130, 256, 128]));
+    }
+
+    #[test]
+    fn test_oriented_shape() {
+        let (rows, columns) = ([1i64, 144, 128], [1i64, 128, 144]);
+        assert_eq!(oriented_shape(&rows, &rows, 32, DataType::F32, [false; 2]), Some([144, 144, 128]));
+        assert_eq!(oriented_shape(&columns, &rows, 32, DataType::F32, [true, false]), Some([144, 144, 128]));
+        assert_eq!(oriented_shape(&rows, &columns, 32, DataType::F32, [false, true]), Some([144, 144, 128]));
+        assert_eq!(oriented_shape(&columns, &columns, 32, DataType::F32, [true; 2]), Some([144, 144, 128]));
+
+        // A column-blocked operand contracts its middle dimension, whose rows cuBLASLt reads at 16-byte alignment.
+        assert_eq!(oriented_shape(&rows, &rows, 32, DataType::F32, [true, false]), None);
+        assert_eq!(oriented_shape(&[1i64, 128, 136], &rows, 32, DataType::F32, [true, false]), None);
+
+        // NVFP4 operands contract only their last dimension.
+        assert_eq!(oriented_shape(&[1i64, 64, 144], &[1, 144, 64], 16, DataType::F32, [true, false]), None);
+        assert_eq!(
+            oriented_shape(&[1i64, 144, 64], &[1, 144, 64], 16, DataType::F32, [false; 2]),
+            Some([144, 144, 64])
+        );
     }
 
     #[test]

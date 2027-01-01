@@ -624,8 +624,7 @@ mod tests {
         assert!(matches!(
             *source,
             Error::Unsupported { operation: "mosaic_gpu.nvfp4", reason }
-                if reason == "native block scaled warp MMA requires compute capability 12.0 or 12.1 and exactly 32 \
-                              threads per block",
+                if reason == "native block scaled warp MMA requires compute capability 12.0 or 12.1",
         ));
     }
 

@@ -440,7 +440,10 @@ mod tests {
     use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 
     use crate::kernels::gpu::lowering::module::build;
-    use crate::kernels::gpu::lowering::tests::{assert_serializes, evaluate, integer_constant, lowering, producer};
+    use crate::kernels::gpu::lowering::tests::{
+        assert_serializes, evaluate, integer_constant, lowering, producer, synchronization,
+    };
+    use crate::kernels::gpu::scheduling::roles::{AccumulatorStorage, ProductRoles};
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule, WarpLayout};
     use crate::kernels::gpu::tests::{named_operations, operations, projection_definition};
     use crate::kernels::gpu::{Compiler, Launch, Mma, Options, Target};
@@ -625,6 +628,8 @@ mod tests {
             let module =
                 build(&context, &target, launch, "claim", &[], &storage, &[], [17, 1, 1], |block, _, shared, _| {
                     let mut lowering = lowering(&context, block.argument(3)?.as_ref(), block.argument(9)?.as_ref());
+                    let roles = ProductRoles::shared(AccumulatorStorage::TensorMemory, launch.threads_per_block());
+                    lowering.synchronization = vec![synchronization(roles.with_layout(&layout))];
                     lowering.warp_layout = Some(layout);
                     let initial = block.argument(0)?.as_ref();
                     lowering.dynamic_grid(block, launch, initial, shared[0], true, |this, program, _| {

@@ -45,18 +45,19 @@ use std::ops::Range;
 
 use ryft_core::{
     Accuracy, ArrayIrOperation, ArrayIrValue, ArrayMemberType, ArrayOperation, AtomId, DataType, DivOperation,
-    InstructionId, Typed, ValueId,
+    InstructionId, ReferenceAccessMode, Typed, ValueId,
 };
 use ryft_kernels::{KernelExtension, KernelOperation, KernelParameter, KernelParameterAccess, VerifiedKernel};
 use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::vector::{BitCastArguments, BroadcastArguments};
 use ryft_mlir::dialects::{arith, llvm, math, vector};
-use ryft_mlir::{DetachedBlock, Type, Value};
+use ryft_mlir::{Block, DetachedBlock, Type, Value};
 
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::arrays::{element_bits, one_bits, splat};
 use crate::kernels::gpu::lowering::memory::contiguous_tile_bytes;
+use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::pipeline::{array_literal, capture_starts};
 use crate::kernels::gpu::lowering::rows::tile_elements;
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, Reference, append};
@@ -223,6 +224,25 @@ impl Initializer {
     /// Returns the indices of the entry instructions that this initializer replaces. The caller must not emit them.
     pub(super) fn instructions(&self) -> impl Iterator<Item = usize> {
         self.instructions.iter().copied()
+    }
+
+    /// Returns whether [`Lowering::pack_cells`] can copy this matrix in groups of eight elements. The first parameter
+    /// of the function is the kernel that contains the matrix.
+    pub(super) fn has_aligned_cells<Extension: KernelExtension>(&self, kernel: &VerifiedKernel<'_, Extension>) -> bool {
+        match self.source {
+            Source::Parameter(input) => self.width > 1 && aligned_rows(kernel, input),
+            Source::Grouped(_) | Source::Tile(_) => true,
+            Source::Literal(_) | Source::Scalar(_) => false,
+        }
+    }
+
+    /// Returns whether [`Lowering::initialize_fragment`] can supply pairs of columns of this matrix.
+    pub(super) fn has_fragments<Extension: KernelExtension>(&self, kernel: &VerifiedKernel<'_, Extension>) -> bool {
+        match self.source {
+            Source::Parameter(input) => aligned_rows(kernel, input),
+            Source::Literal(_) | Source::Scalar(_) => true,
+            Source::Grouped(_) | Source::Tile(_) => false,
+        }
     }
 
     /// Narrows a matrix to its first `width` elements per row, which is the part that the block can hold in tensor
@@ -602,7 +622,7 @@ impl Epilogue {
             match operation {
                 ArrayIrOperation::Array(ArrayOperation::Div(_)) if arithmetic && normalization.is_none() => {
                     let factor = entry.atoms()[inputs[1].index()].r#type();
-                    if !matches!(factor.as_array_type().ok()?.static_shape()?.dimensions(), [128 | 256, 1]) {
+                    if !matches!(factor.as_array_type().ok()?.static_shape()?.dimensions(), [64 | 128 | 256, 1]) {
                         return None;
                     }
                     normalization = Some(Normalization { divisor: positions[inputs[1].index()]?, reciprocal: false });
@@ -632,7 +652,7 @@ impl Epilogue {
                             || array.data_type() != DataType::F32
                             || splat(one)? != one_bits(DataType::F32)
                             || row.data_type() != DataType::F32
-                            || !matches!(row.static_shape()?.dimensions(), [128 | 256, 1])
+                            || !matches!(row.static_shape()?.dimensions(), [64 | 128 | 256, 1])
                             || !matches!(
                                 product.operation(),
                                 KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Mul(_)))
@@ -648,7 +668,7 @@ impl Epilogue {
                     }
                     if numerator != entry.atoms()[inputs[1].index()].r#type()
                         || array.data_type() != DataType::F32
-                        || !matches!(array.static_shape()?.dimensions(), [128 | 256] | [128 | 256, 1])
+                        || !matches!(array.static_shape()?.dimensions(), [64 | 128 | 256] | [64 | 128 | 256, 1])
                     {
                         return None;
                     }
@@ -661,7 +681,7 @@ impl Epilogue {
                     let ty = entry.atoms()[inputs[0].index()].r#type();
                     let array = ty.as_array_type().ok()?;
                     if array.data_type() != DataType::F32
-                        || !matches!(array.static_shape()?.dimensions(), [128 | 256] | [128 | 256, 1])
+                        || !matches!(array.static_shape()?.dimensions(), [64 | 128 | 256] | [64 | 128 | 256, 1])
                     {
                         return None;
                     }
@@ -742,6 +762,12 @@ impl Epilogue {
     /// Returns the indices of the entry instructions that the final stores replace. The caller must not emit them.
     pub(super) fn instructions(&self) -> impl Iterator<Item = usize> {
         self.instructions.clone()
+    }
+
+    /// Returns whether [`Lowering::store_fragment`] can write the matrix in aligned pairs of columns, if there is one.
+    pub(super) fn has_fragments<Extension: KernelExtension>(&self, kernel: &VerifiedKernel<'_, Extension>) -> bool {
+        // A reshape already requires a contiguous tile or aligned groups of rows.
+        self.reshaped_width.is_some() || self.output.is_none_or(|output| aligned_rows(kernel, output))
     }
 
     /// Returns the output reference and divisor for an update followed by a normalized matrix store. The divisor must
@@ -878,20 +904,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let location = self.location;
         let window = values[tile.reference.index()].as_ref().unwrap().reference();
-        let mut offset = window.offset;
-        let mut valid = self.integer(block, 1, 1)?;
-        for (axis, start) in tile.starts.iter().enumerate() {
-            if tile.block[axis] != 1 {
-                continue;
-            }
-            let Some(Lowered::Dimension(start)) = values[start.index()] else { unreachable!() };
-            let extent = self.index(block, window.shape[axis])?;
-            let inside =
-                append(block, arith::cmpi(start, extent, IntegerComparisonPredicate::UnsignedLessThan, location)?)?;
-            valid = append(block, arith::andi(valid, inside, location)?)?;
-            let stride = self.index(block, window.strides[axis])?;
-            offset = self.row_major_index(block, start, stride, offset)?;
-        }
+        let (offset, valid) = self.tile_origin(block, tile, values)?;
 
         // Redirect a tile outside of the parameter to its first element, which is always readable.
         let zero = self.index(block, 0)?;
@@ -922,6 +935,264 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         Ok(())
+    }
+
+    /// Returns the flat index of the first element of a tile in its parameter and whether the tile lies inside of it.
+    /// The index is only meaningful for a tile inside of the parameter.
+    fn tile_origin(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        tile: &TileSource,
+        values: &[Option<Lowered<'c, 't>>],
+    ) -> Result<(KernelValue<'c, 't>, KernelValue<'c, 't>), Error> {
+        let location = self.location;
+        let window = values[tile.reference.index()].as_ref().unwrap().reference();
+        let mut offset = window.offset;
+        let mut valid = self.integer(block, 1, 1)?;
+        for (axis, start) in tile.starts.iter().enumerate() {
+            if tile.block[axis] != 1 {
+                continue;
+            }
+            let Some(Lowered::Dimension(start)) = values[start.index()] else { unreachable!() };
+            let extent = self.index(block, window.shape[axis])?;
+            let inside =
+                append(block, arith::cmpi(start, extent, IntegerComparisonPredicate::UnsignedLessThan, location)?)?;
+            valid = append(block, arith::andi(valid, inside, location)?)?;
+            let stride = self.index(block, window.strides[axis])?;
+            offset = self.row_major_index(block, start, stride, offset)?;
+        }
+
+        Ok((offset, valid))
+    }
+
+    /// Packs an invariant left-hand side input into unswizzled cells of eight rows and eight columns, which a WGMMA
+    /// product reads through [`TileLayout::row_cells`](crate::kernels::gpu::lowering::tiles::TileLayout::row_cells).
+    ///
+    /// Thread `t` copies row `t % rows`. Threads that share a row divide its cells, so thread `t` starts at cell
+    /// `t / rows` and skips `threads / rows` cells at a time. The caller publishes the cells to the asynchronous proxy.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Block that exactly `threads` threads run.
+    ///   - `initial`: Matrix that satisfies [`Initializer::has_aligned_cells`].
+    ///   - `rows`: Number of rows of the matrix.
+    ///   - `threads`: Number of participating threads, which is a multiple of `rows`.
+    ///   - `destination`: 32-bit shared memory byte address of the first cell.
+    ///   - `values`: Entry values indexed by atom.
+    pub(super) fn pack_cells(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        initial: &Initializer,
+        rows: usize,
+        threads: usize,
+        destination: KernelValue<'c, 't>,
+        values: &[Option<Lowered<'c, 't>>],
+    ) -> Result<(), Error> {
+        debug_assert!(threads.is_multiple_of(rows) && (initial.width / 8).is_multiple_of(threads / rows));
+        let location = self.location;
+        let word = self.mlir_context.signless_integer_type(32);
+        let height = self.index(block, rows)?;
+        let row = append(block, arith::remui(self.thread, height, location)?)?;
+        let share = append(block, arith::divui(self.thread, height, location)?)?;
+        let step = threads / rows;
+        let cells = initial.width / 8;
+
+        // The cells of eight rows are contiguous, and each of their rows holds 16 bytes.
+        let eight = self.index(block, 8)?;
+        let strip = append(block, arith::divui(row, eight, location)?)?;
+        let within = append(block, arith::remui(row, eight, location)?)?;
+        let sixteen = self.index(block, 16)?;
+        let cell_bytes = self.index(block, 128)?;
+        let strip_bytes = self.index(block, cells * 128)?;
+        let offset = append(block, arith::muli(strip, strip_bytes, location)?)?;
+        let offset = self.row_major_index(block, within, sixteen, offset)?;
+        let offset = self.row_major_index(block, share, cell_bytes, offset)?;
+        let offset = append(block, arith::index_castui(offset, word, location)?)?;
+        let destination = append(block, arith::addi(destination, offset, location)?)?;
+
+        let (input, start, tile) = match &initial.source {
+            Source::Tile(tile) => {
+                let (origin, valid) = self.tile_origin(block, tile, values)?;
+                let stride = self.index(block, tile.row_stride)?;
+                (tile.reference, self.row_major_index(block, row, stride, origin)?, Some((tile, valid)))
+            }
+            Source::Grouped(input) | Source::Parameter(input) => {
+                let window = values[input.index()].as_ref().unwrap().reference();
+                let start = if matches!(initial.source, Source::Grouped(_)) {
+                    self.reshaped_row(block, window, row, initial.width)?
+                } else {
+                    let stride = self.index(block, window.strides[0])?;
+                    self.row_major_index(block, row, stride, window.offset)?
+                };
+                (*input, self.row_major_index(block, share, eight, start)?, None)
+            }
+            Source::Literal(_) | Source::Scalar(_) => unreachable!("planning requires a matrix in global memory"),
+        };
+        let window = values[input.index()].as_ref().unwrap().reference();
+
+        for first in (0..cells).step_by(step) {
+            let words = if let Some((tile, valid)) = tile {
+                // The groups of a tile can have any order, so each thread selects its own.
+                let mut group = self.index(block, tile.groups[first])?;
+                for other in 1..step {
+                    let position = self.index(block, other)?;
+                    let owner = arith::cmpi(share, position, IntegerComparisonPredicate::Equal, location)?;
+                    let owner = append(block, owner)?;
+                    let source = self.index(block, tile.groups[first + other])?;
+                    group = append(block, arith::select(owner, source, group, location)?)?;
+                }
+
+                // Redirect a tile outside of the parameter to its first element, which is always readable.
+                let zero = self.index(block, 0)?;
+                let element = append(block, arith::addi(start, group, location)?)?;
+                let element = append(block, arith::select(valid, element, zero, location)?)?;
+                let words = self.load_global_vector(block, window, element, 4)?;
+                let padding = self.integer(block, 32, tile.padding | tile.padding << 16)?;
+                let padding = self.broadcast_vector(block, padding, 4)?;
+                append(block, arith::select(valid, words, padding, location)?)?
+            } else {
+                let column = self.index(block, 8 * first)?;
+                let element = append(block, arith::addi(start, column, location)?)?;
+                self.load_global_vector(block, window, element, 4)?
+            };
+
+            let address = self.add_offset(block, destination, 128 * first)?;
+            let pointer = self.shared_pointer_at(block, address)?;
+            block.append_operation(llvm::store(words, pointer, Some(16), false, location)?)?;
+        }
+
+        Ok(())
+    }
+
+    /// Returns the initial elements of one row of a sum that the calling thread owns. These are `columns / 4` elements
+    /// in adjacent pairs, where each pair starts eight columns after the previous one.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Block that only the computation threads run.
+    ///   - `initial`: `F32` matrix that satisfies [`Initializer::has_fragments`].
+    ///   - `row`: Row of the matrix.
+    ///   - `column`: First column that the thread owns.
+    ///   - `values`: Entry values indexed by atom.
+    pub(super) fn initialize_fragment(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        initial: &Initializer,
+        row: KernelValue<'c, 't>,
+        column: KernelValue<'c, 't>,
+        values: &[Option<Lowered<'c, 't>>],
+    ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
+        let Some(input) = initial.parameter() else {
+            return Ok(vec![self.row_value(block, initial, row, None, values)?; initial.width / 4]);
+        };
+
+        let window = values[input.index()].as_ref().unwrap().reference();
+        let stride = self.index(block, window.strides[0])?;
+        let start = self.row_major_index(block, row, stride, window.offset)?;
+        let start = append(block, arith::addi(start, column, self.location)?)?;
+        (0..initial.width / 4)
+            .map(|position| {
+                let offset = self.index(block, position / 2 * 8 + position % 2)?;
+                let index = append(block, arith::addi(start, offset, self.location)?)?;
+                self.load(block, &window.buffer, index)
+            })
+            .collect()
+    }
+
+    /// Writes the elements of one matrix row that the calling thread owns in the registers of a WGMMA product, after
+    /// the same steps as [`Self::store_outputs`]. Does nothing for an epilogue without a matrix.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Block that only the computation threads run.
+    ///   - `outputs`: Stores that satisfy [`Epilogue::has_fragments`].
+    ///   - `row`: Row of the matrix.
+    ///   - `column`: First column that the thread owns.
+    ///   - `fragment`: Owned elements of the final sum. Each pair starts eight columns after the previous one.
+    ///   - `rows`: Row state from [`Self::final_rows`].
+    ///   - `values`: Entry values indexed by atom.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn store_fragment(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        outputs: &Epilogue,
+        row: KernelValue<'c, 't>,
+        column: KernelValue<'c, 't>,
+        fragment: &[KernelValue<'c, 't>],
+        rows: &[KernelValue<'c, 't>],
+        values: &[Option<Lowered<'c, 't>>],
+    ) -> Result<(), Error> {
+        let Some(output) = outputs.output else { return Ok(()) };
+        let window = values[output.index()].as_ref().unwrap().reference();
+        let data_type = window.buffer.r#type.data_type();
+        let (_, start) = self.output_row(block, outputs, window, row)?;
+        let start = append(block, arith::addi(start, column, self.location)?)?;
+        let factor = outputs
+            .normalization
+            .map(|op| op.factor(self, block, rows[op.divisor], 2).map(|value| (op, value)))
+            .transpose()?;
+        let multiplier = outputs
+            .multiplier
+            .map(|bits| {
+                let value = self.literal(block, DataType::F32, bits)?;
+                self.broadcast_vector(block, value, 2)
+            })
+            .transpose()?;
+
+        for (position, pair) in fragment.as_chunks::<2>().0.iter().enumerate() {
+            let mut pair = self.register_vector(block, pair, DataType::F32)?;
+            if let Some((op, value)) = factor {
+                pair = op.apply(self, block, pair, value)?;
+            }
+            if let Some(multiplier) = multiplier {
+                pair = append(block, arith::mulf(pair, multiplier, self.location)?)?;
+            }
+            if data_type != DataType::F32 {
+                let element = element_type(self.mlir_context, data_type)?;
+                let dimensions = [VectorTypeDimension::Fixed(2)];
+                let target = self.mlir_context.vector_type(element, &dimensions, self.location)?;
+                pair = append(block, arith::truncf(pair, target, self.location)?)?;
+            }
+
+            let offset = self.index(block, 8 * position)?;
+            let index = append(block, arith::addi(start, offset, self.location)?)?;
+            self.store_global_pair(block, window, index, pair)?;
+        }
+
+        Ok(())
+    }
+
+    /// Writes two adjacent elements to global memory, starting at element `index` of the output allocation. The caller
+    /// must have proven the natural alignment of the pair.
+    pub(super) fn store_global_pair(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        destination: &Reference<'c, 't>,
+        index: KernelValue<'c, 't>,
+        pair: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        self.record_access(&destination.buffer, ReferenceAccessMode::Write);
+        let bytes = destination.buffer.r#type.data_type().bit_width() / 8;
+        let pointer = self.element_pointer(block, destination.buffer.memref(), index, bytes, 1)?;
+        block.append_operation(llvm::store(pair, pointer, Some(2 * bytes as i64), false, self.location)?)?;
+        Ok(())
+    }
+
+    /// Returns the number of matrix columns that an [`Epilogue`] writes per row and the flat index of the first element
+    /// of `row` in the parameter's array.
+    fn output_row(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        outputs: &Epilogue,
+        window: &Reference<'c, 't>,
+        row: KernelValue<'c, 't>,
+    ) -> Result<(usize, KernelValue<'c, 't>), Error> {
+        if let Some(width) = outputs.reshaped_width {
+            Ok((width, self.reshaped_row(block, window, row, width)?))
+        } else {
+            let stride = self.index(block, window.strides[0])?;
+            Ok((window.shape[1], self.row_major_index(block, row, stride, window.offset)?))
+        }
     }
 
     /// Returns the calling computation thread's scalar of an initial row value. The thread index selects the row. The
@@ -1043,12 +1314,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         if let Some(output) = outputs.output {
             let window = values[output.index()].as_ref().unwrap().reference();
-            let (channels, start) = if let Some(width) = outputs.reshaped_width {
-                (width, self.reshaped_row(block, window, self.thread, width)?)
-            } else {
-                let stride = self.index(block, window.strides[0])?;
-                (window.shape[1], self.row_major_index(block, self.thread, stride, window.offset)?)
-            };
+            let (channels, start) = self.output_row(block, outputs, window, self.thread)?;
             let start = match first_channel {
                 Some(first) => append(block, arith::addi(start, first, self.location)?)?,
                 None => start,
@@ -1057,7 +1323,7 @@ impl<'c, 't> Lowering<'c, 't> {
             self.store_output_row(block, lane, window, start, local_channels.unwrap_or(channels), outputs, &rows)?;
         }
 
-        self.store_statistics(block, outputs, &rows, values, first_channel)
+        self.store_statistics(block, outputs, self.thread, &rows, values, first_channel)
     }
 
     /// Evaluates final elementwise expressions on their owning lanes. Always retain the natural logarithm for its other
@@ -1101,11 +1367,13 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(rows)
     }
 
-    /// Stores the row results independently of the group that owns the matrix epilogue.
+    /// Stores the row results of `row` independently of the group that owns the matrix epilogue. The caller must run
+    /// this code in one thread per row. The thread with row zero also stores the results that all rows share.
     pub(super) fn store_statistics(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         outputs: &Epilogue,
+        row: KernelValue<'c, 't>,
         rows: &[KernelValue<'c, 't>],
         values: &[Option<Lowered<'c, 't>>],
         first_channel: Option<KernelValue<'c, 't>>,
@@ -1117,27 +1385,25 @@ impl<'c, 't> Lowering<'c, 't> {
         // Every block that shares the sum computes identical row values. Only the block that owns the first output
         // columns may store them.
         let statistics = |body: &mut DetachedBlock<'c, 't>| {
-            for &(destination, position, transpose) in &outputs.statistics {
+            for &(destination, result, transpose) in &outputs.statistics {
                 let window = values[destination.index()].as_ref().unwrap().reference();
                 if window.shape.iter().all(|&extent| extent == 1) {
                     let zero = self.index(body, 0)?;
-                    let first = append(
-                        body,
-                        arith::cmpi(self.thread, zero, IntegerComparisonPredicate::Equal, self.location)?,
-                    )?;
-                    self.when(body, first, |body| self.store(body, &window.buffer, window.offset, rows[position]))?;
+                    let first =
+                        append(body, arith::cmpi(row, zero, IntegerComparisonPredicate::Equal, self.location)?)?;
+                    self.when(body, first, |body| self.store(body, &window.buffer, window.offset, rows[result]))?;
                 } else {
                     let element = if transpose {
                         let members = self.index(body, window.shape[0])?;
-                        let column = append(body, arith::divui(self.thread, members, self.location)?)?;
-                        let row = append(body, arith::remui(self.thread, members, self.location)?)?;
+                        let column = append(body, arith::divui(row, members, self.location)?)?;
+                        let position = append(body, arith::remui(row, members, self.location)?)?;
                         let width = self.index(body, window.shape[1])?;
-                        self.row_major_index(body, row, width, column)?
+                        self.row_major_index(body, position, width, column)?
                     } else {
-                        self.thread
+                        row
                     };
                     let (index, _) = self.address(body, window, element)?;
-                    self.store(body, &window.buffer, index, rows[position])?;
+                    self.store(body, &window.buffer, index, rows[result])?;
                 }
             }
             Ok(())
@@ -1294,6 +1560,18 @@ fn grouped_rows(parameter: &KernelParameter, width: usize) -> Option<()> {
         && width.checked_mul(bits)?.is_multiple_of(128)
         && stride.checked_mul(bits)?.is_multiple_of(128))
     .then_some(())
+}
+
+/// Returns whether every row of a parameter window starts at a multiple of 16 bytes. The window must already be
+/// complete.
+fn aligned_rows<Extension: KernelExtension>(kernel: &VerifiedKernel<'_, Extension>, reference: AtomId) -> bool {
+    let definition = kernel.definition();
+    let index = definition.body().input_ids().iter().position(|&input| input == reference).unwrap();
+    let array = definition.operation().parameters()[index].r#type();
+    array.static_shape().is_some_and(|shape| {
+        let &[_, columns] = shape.dimensions() else { return false };
+        (columns * array.data_type().bit_width()).is_multiple_of(128)
+    })
 }
 
 /// Returns the parameter behind the entry input `reference` if generated code can access its window without masking.

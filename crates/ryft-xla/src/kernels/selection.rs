@@ -1899,6 +1899,16 @@ mod tests {
             fixture.prepare(&tuner, vec![], &mut catalog),
             Err(KernelTuningError::Invalid { message: "contract artifact limit exceeded".into() }),
         );
+
+        // The limits can exclude every implementation, including the reference. No slower program replaces the catalog.
+        fixture.options = fixture.options.with_artifact_limit(u64::MAX).with_latency_limit(Duration::ZERO);
+        let excluded = KernelRegion::unsupported("excluded", "no kernel compiler");
+        assert_eq!(
+            fixture.prepare(&tuner, vec![excluded], &mut catalog),
+            Err(KernelTuningError::Invalid {
+                message: "no qualified implementation satisfies the deployment limits".into(),
+            }),
+        );
         assert_eq!(catalog.generation(), 1);
     }
 

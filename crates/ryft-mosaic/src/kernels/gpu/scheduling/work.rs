@@ -1379,7 +1379,9 @@ mod tests {
 
     #[test]
     fn test_work_product_lhs_after_accumulator() {
-        for definition in [warp_mma_definition(), wgmma_accumulate_definition(64, [DataType::BF16; 2])] {
+        for definition in
+            [warp_mma_definition([DataType::BF16; 2]), wgmma_accumulate_definition(64, [DataType::BF16; 2])]
+        {
             let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
             let product = work.entry().product(0).unwrap();
             let inputs = product.inputs().collect::<Vec<_>>();

@@ -42,13 +42,27 @@
 //!
 //! The report lists the matrix family and accumulator storage for each product under `accumulator[region,instruction]`.
 //! A single-block product pipeline also reports the issuing threads, row owners and barrier counts under
-//! `product_participants`. Each `shared_buffer[index]` gives the byte range, alignment and allocation scope. Use
-//! `shared_bytes` for the peak per block. Adding the individual sizes would count reused storage more than once and
-//! omit alignment gaps.
+//! `product_participants`. `thread_roles` describes the threads of a block for every schedule.
+//!
+//! Each `shared_buffer[index]` gives the byte range, alignment and allocation scope. `shared_scope[scope]` gives the
+//! bytes of all buffers with the same lifetime and the range that they occupy. Use `shared_bytes` for the peak per
+//! block. Adding the individual sizes would count reused storage more than once and omit alignment gaps.
+//!
+//! If the compiler rejects a kernel, `loop_schedule` has the error that admission returns. Every `blocker[constraint]`
+//! names a constraint that rejects the kernel, such as `blocker[compute_capability]` and `blocker[shared_memory]`.
+//! The compiler first looks for relaxed constraints that admit the kernel, e.g., without a launch pin or for a compute
+//! capability with the missing instructions. It then restores one constraint at a time. Those that reject the kernel
+//! again are the blockers, each with its own error. If no relaxed request admits the kernel, `blocker[kernel]` has the
+//! first error and the report does not separate the constraints. For several alternatives, e.g., a larger block or
+//! another GPU, the report prefers to keep the compute capability.
+//!
+//! Every native product instruction that the target lacks is marked as rejected, as is every other instruction that the
+//! compiler cannot lower on its own. The remaining native instructions of a rejected kernel have no setting.
 //!
 //! To compare native implementations, pass the [admitted options](Compiler::native_options) for a portable dot to the
 //! tuner. With the `xla` feature, `Target::try_from(&facts)` uses the common compute capability and the smallest shared
-//! memory limit among the devices of the call.
+//! memory limit among the devices of the call. `Compiler::native_regions` then proposes every matrix family for one or
+//! more tile variants of a kernel, and the tuner reports why it rejected a proposal.
 //!
 //! # Execution Model
 //!
@@ -106,9 +120,9 @@
 //!
 //! # Native Instruction Selection
 //!
-//! [`Options::with_mma`] selects [`Mma::Warp`] for smaller `BF16` products, [`Mma::Tmem`] for products using tensor
-//! memory or [`Mma::Wgmma`] for compatible dot and scaled dot operations on Hopper. Scaled dot on WGMMA requires
-//! `BF16` matrices and scales so packing can preserve the canonical `BF16` multiplication rounding. Explicit
+//! [`Options::with_mma`] selects [`Mma::Warp`] for smaller `F16` and `BF16` products, [`Mma::Tmem`] for products using
+//! tensor memory or [`Mma::Wgmma`] for compatible dot and scaled dot operations on Hopper. Scaled dot on WGMMA
+//! requires `BF16` matrices and scales so packing can preserve the canonical `BF16` multiplication rounding. Explicit
 //! [`GpuOperation`] values retain their own numerical and storage contracts through tracing and executable caching.
 //! For example, [warp matrix multiplication](GpuOperation::WarpMma) starts from an explicit `F32` accumulator. Explicit
 //! [warpgroup products](GpuOperation::Wgmma) also accept mixed `F8E4M3FN` and `F8E5M2` inputs. They share two more
@@ -126,8 +140,8 @@
 //!
 //!   | Family           | Compute Capability           | Threads per Block       | Requirements                      |
 //!   | ---------------- | ---------------------------- | ----------------------- | --------------------------------- |
-//!   | `BF16` Warp MMA  | 9.x through 12.x             | Multiple of 32          | `BF16` inputs, `F32` accumulator  |
-//!   | WGMMA            | 9.0                          | 128                     | `F16`/`BF16`, explicit `FP8`/`I8` |
+//!   | 16-Bit Warp MMA  | 9.x through 12.x             | Multiple of 32          | `F16`/`BF16`, `F32` accumulator   |
+//!   | WGMMA            | 9.0                          | 128, 160, 288           | `F16`/`BF16`, explicit `FP8`/`I8` |
 //!   | `NVFP4` Warp MMA | 12.0, 12.1                   | 32                      | Packed `E2M1`, `E4M3` scales      |
 //!   | Tensor Memory    | 10.0, 10.1, 10.3, 10.7, 11.0 | 128, 192, 256, 320, 448 | Depends on the schedule           |
 //!
@@ -143,6 +157,15 @@
 //! the previous result while the first warpgroup computes the next one. A loop with two projections, two sums and one
 //! tile reduction can use 448 threads per block to split each product across the cluster and give the reduction its
 //! own four warps.
+//!
+//! On Hopper, a kernel whose only loop has the form of a product pipeline can keep its running sum in registers. One
+//! group of 128 threads computes 64 rows and two groups compute 128 rows. One more warp copies the tiles of later
+//! iterations, which gives 160 or 288 threads. [`LoopSchedule::Auto`] selects this schedule for [`Mma::Wgmma`] with two
+//! or more pipeline stages if no launch is pinned or if the pinned launch is the one it needs. The report then has
+//! `wgmma` under `product_pipeline`. Otherwise, the same entry names the first unmet requirement. With 288 threads,
+//! each thread has at most 168 registers, so wide products of 128 rows can spill and run one after another. The report
+//! does not show this, because the compiler does not run `ptxas`. Prefer 64 rows. This schedule has only been compiled,
+//! not run on a device.
 //!
 //! In a block or a cluster of two blocks with 192 threads each, the three groups of warps can run through
 //! the programs on their own, so the products and copies of one program overlap the stores of the preceding one.
@@ -406,6 +429,7 @@
 //! its own rows and all right scales. Use separate allocations for the two scale arrays. The compiler checks the
 //! communication events recorded during lowering through [`synchronization`].
 
+use std::collections::BTreeMap;
 use std::convert::identity;
 use std::num::NonZeroUsize;
 
@@ -419,14 +443,15 @@ use ryft_core::{
 };
 use ryft_kernels::{
     KERNEL_ANALYSIS_SHA256, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelCompilerReport,
-    KernelError, KernelExtension, KernelInitializationError, KernelInstructionLocation, KernelOperation,
-    KernelSchedule, KernelSetting, VerifiedKernel,
+    KernelDefinition, KernelError, KernelExtension, KernelInitializationError, KernelInstructionLocation,
+    KernelOperation, KernelSchedule, KernelSetting, VerifiedKernel,
 };
 use ryft_macros::sources_sha256;
 use ryft_mlir::{Context, Error as MlirError, Module};
 use ryft_xla_sys::mlir::dialects::mosaic::gpu::{MOSAIC_GPU_RESOURCE_SCHEMA_VERSION, MOSAIC_GPU_SERDE_VERSION};
 use ryft_xla_sys::{JAX_COMMIT, XLA_COMMIT};
 
+use crate::kernels::gpu::lowering::report::report_blockers;
 use crate::kernels::gpu::lowering::validation::OrdinaryLaunch;
 use crate::kernels::gpu::lowering::{LoweredKernel, Plan};
 use crate::kernels::gpu::scheduling::WarpLayout;
@@ -434,7 +459,6 @@ use crate::kernels::gpu::scheduling::explicit::ordered;
 use crate::kernels::gpu::synchronization::SynchronizationError;
 
 pub mod authoring;
-mod interpretation;
 pub mod lowering;
 pub mod native;
 pub mod operations;
@@ -442,6 +466,8 @@ pub mod quantization;
 pub mod scheduling;
 pub mod synchronization;
 pub mod tmem;
+
+mod interpretation;
 
 pub use authoring::{
     ExplicitKernel, MatrixRef, TmemAccumulator, nvfp4_matmul, tmem_matmul, tmem_matmul_sum, tmem_scaled_matmul,
@@ -548,6 +574,17 @@ impl Error {
 ///
 /// The execution integration must match this architecture and validate the declared resource capacity against every
 /// selected device. Compiler payloads include the architecture so native hash caches cannot cross device targets.
+///
+/// Three separate layers decide whether a kernel can run.
+///
+///   - The compute capability determines the instructions and the largest shared memory allocation of the hardware.
+///   - The pinned compiler and the declared PTX ISA version determine which of these instructions the toolchain can
+///     emit. Some instructions need a declared version, because the compiler has an equivalent without them.
+///   - The CUDA runtime and the selected devices have their own limits. A target does not contain them. XLA checks them
+///     against the target before it registers a kernel.
+///
+/// The compiler also has automatic schedules that were only measured on compute capability 10.0. Other targets can
+/// support their instructions, but do not select them on their own.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Target {
     /// Exact CUDA compute capability.
@@ -607,7 +644,11 @@ impl Target {
 
     /// Sets the shared memory limit per block. A zero limit admits only kernels requiring no shared storage.
     ///
-    /// The compiler packs shared buffers into one dynamic allocation, including any padding needed for alignment.
+    /// The compiler packs shared buffers into one dynamic allocation, including any padding needed for alignment. It
+    /// reduces a larger declaration to 227 KiB on compute capabilities 9.0 and 10.0 and to 99 KiB on 12.0 and 12.1. The
+    /// limit of 12.1 was measured on a GB10. The others come from NVIDIA's documentation. The compiler knows no limit
+    /// for compute capabilities 10.1, 10.3, 10.7 and 11.0, so it relies on the declaration.
+    ///
     /// XLA checks the declared limit against every selected device's opt-in capacity before execution. Devices without
     /// a reported capacity retain the 48 KiB limit.
     ///
@@ -653,11 +694,15 @@ impl Target {
         self.maximum_shared_memory_bytes
     }
 
-    /// Limits the allocation to what the architecture and the selected devices both allow. An oversized declaration
-    /// still has to pass device admission before execution.
+    /// Returns the declared limit, reduced to the opt-in capacity of the compute capability if that is known. An
+    /// oversized declaration still has to pass device admission before execution.
+    ///
+    /// The 99 KiB of 12.1 were read from a GB10. The capacities of 9.0, 10.0 and 12.0 come from the documentation of
+    /// NVIDIA and were not read from a device. Nothing reduces the declaration on 10.1, 10.3, 10.7 and 11.0.
     fn shared_memory_capacity(&self) -> usize {
         let hardware = match self.compute_capability {
-            (10, 0) => 227 * 1024,
+            (9, 0) | (10, 0) => 227 * 1024,
+            (12, 0) | (12, 1) => 99 * 1024,
             _ => usize::MAX,
         };
         self.maximum_shared_memory_bytes.min(hardware)
@@ -691,6 +736,9 @@ impl Target {
         }
     }
 
+    // Methods that start with `has` describe the GPU alone. Methods that start with `supports` also check the declared
+    // toolchain, or only the toolchain if every compute capability since 9.0 has the instruction.
+
     /// Whether the toolchain can issue `cp.async.bulk`, including tensor transfers and reductions.
     fn supports_bulk_copies(&self) -> bool {
         self.ptx_version().is_none_or(|version| version >= (8, 0))
@@ -700,6 +748,72 @@ impl Target {
     /// the shared memory of a block. Both need PTX 8.6, which is also the first version with compute capability 10.0.
     fn supports_one_sided_fences(&self) -> bool {
         self.compute_capability() >= (10, 0) || self.ptx_version().is_some_and(|version| version >= (8, 6))
+    }
+
+    /// Whether the GPU can move registers between the warps of a running block with `setmaxnreg`.
+    /// [`Self::validate_register_redistribution`] also checks the declared toolchain.
+    fn has_register_redistribution(&self) -> bool {
+        matches!(self.compute_capability(), (9..=12, 0) | (10, 1))
+    }
+
+    /// Whether the toolchain can launch a dependent grid before the current one finishes.
+    fn supports_dependent_launch(&self) -> bool {
+        self.ptx_version().is_none_or(|version| version >= (7, 8))
+    }
+
+    /// Whether a global atomic `F32` addition can preserve subnormal inputs and results in hardware. An undeclared PTX
+    /// version selects the equivalent compare-and-swap loop.
+    fn supports_atomic_f32_add(&self) -> bool {
+        self.compute_capability() >= (9, 0) && self.ptx_version().is_some_and(|version| version >= (9, 4))
+    }
+
+    /// Whether the GPU has tensor memory. [`Self::validate_tmem`] also checks the declared toolchain version.
+    fn has_tmem(&self) -> bool {
+        matches!(self.compute_capability(), (10, 0) | (10, 1) | (10, 3) | (10, 7) | (11, 0))
+    }
+
+    /// Whether the GPU has the tensor memory extensions of compute capability 10.7. They include exclusive allocations
+    /// of more than 512 columns, block scales in `F8E5M3FNU`, `F8E4M3FN` scales for 32 elements each and sparse
+    /// selectors for individual `FP4` elements.
+    fn has_extended_tmem(&self) -> bool {
+        self.compute_capability() == (10, 7)
+    }
+
+    /// Whether the tensor cores can announce that they finished reading a left input before they finish the product.
+    /// This also enables left scales stored by row. An undeclared PTX version leaves both disabled.
+    fn supports_early_tmem_release(&self) -> bool {
+        self.has_extended_tmem() && self.ptx_version().is_some_and(|version| version >= (9, 4))
+    }
+
+    /// Whether the GPU has `tcgen05.ld.red`, which compute capability 10.0 lacks.
+    fn has_tmem_load_reduce(&self) -> bool {
+        self.has_tmem() && self.compute_capability() != (10, 0)
+    }
+
+    /// Whether the toolchain can issue `tcgen05.ld.red` for this GPU. PTX 9.0 renamed capability 10.1 to 11.0, so each
+    /// name covers its own versions. An undeclared version selects an ordinary load followed by a reduction.
+    fn supports_tmem_load_reduce(&self) -> bool {
+        self.has_tmem_load_reduce()
+            && self.ptx_version().is_some_and(|version| match self.compute_capability() {
+                (10, 1) => version == (8, 8),
+                (10, 7) => version >= (9, 4),
+                (11, 0) => version >= (9, 0),
+                _ => version >= (8, 8),
+            })
+    }
+
+    /// Whether automatic planning can select the product streams and partitioned copies that were only measured on
+    /// compute capability 10.0. This is not a limit of the hardware or the toolchain, and a launch pin can
+    /// still select a product stream elsewhere.
+    fn selects_measured_schedules(&self) -> bool {
+        self.compute_capability() == (10, 0)
+    }
+
+    /// Whether automatic planning can keep the results of `mma.sync` products in registers while a separate warp copies
+    /// the next tiles. The instructions exist on all targets, but the schedule was only designed for the shared memory
+    /// of compute capabilities 12.0 and 12.1, which do not have warpgroup or tensor memory products.
+    fn selects_fragment_schedule(&self) -> bool {
+        matches!(self.compute_capability(), (12, 0) | (12, 1))
     }
 
     /// Returns the first PTX version with tensor memory instructions for this target. PTX 9.0 renamed SM 101 to
@@ -738,8 +852,12 @@ impl Target {
             None => Error::Invalid { message: reason.into() },
         };
 
-        if self.compute_capability() != (9, 0) || launch.threads_per_block() != 128 {
-            return Err(unsupported("`wgmma` requires compute capability `9.0` and exactly 128 threads per block"));
+        if self.compute_capability() != (9, 0) {
+            return Err(unsupported("`wgmma` requires compute capability `9.0`"));
+        }
+
+        if launch.threads_per_block() != 128 {
+            return Err(unsupported("`wgmma` requires exactly 128 threads per block"));
         }
 
         if self.ptx_version().is_some_and(|version| version < (8, 0)) {
@@ -748,6 +866,137 @@ impl Target {
 
         if schedule.pipeline_stages().is_some_and(|stages| stages.get() > WGMMA_MAXIMUM_STAGES) {
             return Err(Error::Invalid { message: format!("`wgmma` stages must be in [1, {WGMMA_MAXIMUM_STAGES}]") });
+        }
+
+        Ok(())
+    }
+
+    /// Checks the target and the block size of a native `NVFP4` warp product. `operation` names the product.
+    fn validate_nvfp4(&self, launch: Launch, operation: &'static str) -> Result<(), Error> {
+        // The block-scaled instruction debuted with SM 120. The SM 121 target name followed in PTX 8.8.
+        let minimum = match self.compute_capability() {
+            (12, 0) => (8, 7),
+            (12, 1) => (8, 8),
+            _ => {
+                let reason = "native block scaled warp MMA requires compute capability 12.0 or 12.1".to_owned();
+                return Err(Error::Unsupported { operation, reason });
+            }
+        };
+
+        if launch.threads_per_block() != 32 {
+            let reason = "native block scaled warp MMA requires exactly 32 threads per block".to_owned();
+            return Err(Error::Unsupported { operation, reason });
+        }
+
+        self.require_ptx(operation, "native block scaled warp MMA on this target", minimum)
+    }
+
+    /// Checks that the target can assemble the pinned NVVM tensor memory instructions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] if the architecture or PTX version lacks the required instructions.
+    fn validate_tmem(&self) -> Result<(), Error> {
+        let Some(minimum) = self.minimum_tmem_ptx() else {
+            return Err(Error::Unsupported {
+                operation: "mosaic_gpu.tmem",
+                reason: "`tcgen05` requires compute capability 10.0, 10.1, 10.3, 10.7, or 11.0 in the pinned compiler"
+                    .to_owned(),
+            });
+        };
+
+        self.require_ptx("mosaic_gpu.tmem", "`tcgen05` on this target", minimum)
+    }
+
+    /// Checks the target and the participants in an ordinary tensor memory operation.
+    ///
+    /// The four computation warps need 128 threads. A single block or a cluster of two can add a matrix warp
+    /// and a copy warp for a total of 192 threads per block. In the cluster, the kernel must then qualify as a
+    /// product stream. A single block can also run without one. The two-block product schedules assign their own roles
+    /// and check the target with [`Self::validate_tmem`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] if the target lacks tensor memory or the launch has an incompatible block size.
+    fn validate_tmem_launch(&self, launch: Launch) -> Result<(), Error> {
+        self.validate_tmem()?;
+
+        if !matches!(launch.threads_per_block(), 128 | SPECIALIZED_THREADS) {
+            return Err(Error::Unsupported {
+                operation: "mosaic_gpu.tmem",
+                reason: "`tcgen05` requires 128 or 192 threads per block".to_owned(),
+            });
+        }
+
+        if launch.threads_per_block() != 128 && launch.blocks_per_cluster() > 2 {
+            return Err(Error::Unsupported {
+                operation: "mosaic_gpu.tmem",
+                reason: "`tcgen05` requires 128 threads per block in a cluster of more than two blocks".to_owned(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Checks the product kind after [`Self::validate_tmem`]. The `i8` kind of dense and sparse products is
+    /// architecture-specific even though every target can copy and load packed bytes.
+    fn validate_tmem_product(&self, data_type: DataType) -> Result<(), Error> {
+        if data_type == DataType::I8 && !matches!(self.compute_capability(), (10, 0) | (10, 1) | (11, 0)) {
+            return Err(Error::Unsupported {
+                operation: "mosaic_gpu.tmem",
+                reason: "`tcgen05.mma` with `i8` inputs requires compute capability 10.0, 10.1, or 11.0".to_owned(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Checks that the target can apply the register limits of a schedule with `setmaxnreg`.
+    fn validate_register_redistribution(&self) -> Result<(), Error> {
+        if !self.has_register_redistribution() {
+            return Err(Error::Invalid {
+                message: "register limits require `setmaxnreg`, which needs compute capability 9.0, 10.0, 10.1, 11.0 \
+                          or 12.0"
+                    .into(),
+            });
+        }
+
+        if self.ptx_version().is_some_and(|version| version < (8, 0)) {
+            return Err(Error::Invalid { message: "register limits require PTX 8.0 or later".into() });
+        }
+
+        Ok(())
+    }
+
+    /// Checks whether the target can claim another cluster's work and distribute its coordinates to all blocks.
+    fn validate_dynamic_grid(&self, launch: Launch) -> Result<(), Error> {
+        if self.compute_capability() < (10, 0) {
+            return Err(Error::Invalid { message: "a dynamic grid requires compute capability 10.0 or later".into() });
+        }
+
+        if self.ptx_version().is_some_and(|version| version < (8, 6)) {
+            return Err(Error::Invalid { message: "a dynamic grid requires PTX 8.6 or later".into() });
+        }
+
+        // Multicast was architecture-specific in PTX 8.6. PTX 8.8 added family targets and PTX 9.0
+        // renamed SM 101 to SM 110.
+        if launch.blocks_per_cluster() > 1 {
+            let (major, minor) = match self.compute_capability() {
+                (10, 0) | (10, 1) | (12, 0) => (8, 6),
+                (10, 3) | (12, 1) => (8, 8),
+                (10, 7) => (9, 4),
+                (11, 0) => (9, 0),
+                _ => {
+                    return Err(Error::Invalid {
+                        message: "a clustered dynamic grid requires cluster launch control multicast".into(),
+                    });
+                }
+            };
+            if self.ptx_version().is_some_and(|version| version < (major, minor)) {
+                return Err(Error::Invalid {
+                    message: format!("a clustered dynamic grid on this target requires PTX {major}.{minor} or later"),
+                });
+            }
         }
 
         Ok(())
@@ -889,16 +1138,26 @@ impl Launch {
 /// Native matrix instructions selected for kernel products.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Mma {
-    /// Warp matrix multiplication of `BF16` matrices with default precision and explicit `F32` accumulation.
-    /// Either axis of each matrix can contract.
-    /// Each warp computes 16 rows and 8 columns at a time. The row count can be 1 through 16 or a larger multiple
-    /// of 16. The contraction must be a positive multiple of 16, the column count a positive multiple of 8 and the
-    /// block a whole number of warps. For an ordinary portable product, [automatic scheduling](LoopSchedule::Auto)
-    /// tries one warp per output fragment of the largest product, up to 16 warps per block. It can fall back
-    /// to one warp when the wider block would prevent another instruction or a required pipeline.
+    /// Warp matrix multiplication of two `F16` or two `BF16` matrices with default precision and explicit `F32`
+    /// accumulation. Either axis of each matrix can contract. Each warp computes 16 rows and 8 columns at a time. The
+    /// row count can be 1 through 16 or a larger multiple of 16. The contraction must be a positive multiple of 16, the
+    /// column count a positive multiple of 8 and the block a whole number of warps. For an ordinary portable product,
+    /// [automatic scheduling](LoopSchedule::Auto) tries one warp per output fragment of the largest product, up to 16
+    /// warps per block. It can fall back to one warp when the wider block would prevent another instruction or a
+    /// required pipeline.
+    ///
+    /// On compute capabilities 12.0 and 12.1, automatic scheduling can also keep all products of a loop with at least
+    /// two [pipeline stages](KernelSchedule::with_pipeline_stages) in registers while an additional warp copies the
+    /// tiles of the next iterations. Products of 16 to 256 rows qualify if the loop only combines elements that the
+    /// same thread owns and reduces complete rows. Any other loop keeps the lowering above. The `product_order` setting
+    /// of the report describes the warps.
     Warp,
 
-    /// Hopper warpgroup matrix multiplication with explicit `F32` accumulation.
+    /// Hopper warpgroup matrix multiplication with explicit `F32` accumulation. Either axis of each matrix can
+    /// contract. One instruction computes 64 rows, so a product with a larger multiple of 64 rows takes several
+    /// sequences of instructions. Each sequence starts from new registers and stores its rows before the next one.
+    /// In a loop with two or more pipeline stages, the compiler can instead keep the running sum in registers across
+    /// iterations.
     Wgmma,
 
     /// Tensor memory for `F16` or `BF16` matrix multiplication with default precision and explicit `F32` accumulation.
@@ -1021,7 +1280,8 @@ pub enum RowReduction {
     Ordered,
 
     /// Accumulate columns of equal index modulo four in ascending order. Combine neighboring accumulators, then
-    /// combine the two results. Requires complete rows. Prefix publication uses a separate fragment reduction.
+    /// combine the two results. Requires complete rows. Prefix publication uses a separate fragment reduction, and a
+    /// product pipeline with sums in registers keeps the source order.
     Four,
 
     /// Use eight partial accumulators. This also allows a [prefix](scheduling::SingleBlockProducts::publish_prefix)
@@ -1112,8 +1372,8 @@ impl Options {
     }
 
     /// Selects a native matrix implementation for portable dot operations. The selected instructions use native
-    /// accumulation order and rounding. A tensor memory product can accumulate directly into an exclusive loop sum.
-    /// Only WGMMA supports portable scaled dot operations. Explicit [`GpuOperation`] instructions retain their own
+    /// accumulation order and rounding. A tensor memory or WGMMA product can accumulate directly into an exclusive loop
+    /// sum. Only WGMMA supports portable scaled dot operations. Explicit [`GpuOperation`] instructions retain their own
     /// contracts.
     pub fn with_mma(mut self, mma: Mma) -> Self {
         self.mma = Some(mma);
@@ -1507,7 +1767,20 @@ impl Compiler {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Vec<Options> {
-        let entry = kernel.definition().body().entry_region_ref();
+        self.matrix_options(kernel.definition(), options)
+            .into_iter()
+            .filter(|candidate| self.admit(kernel, target, candidate, schedule).is_ok())
+            .collect()
+    }
+
+    /// Returns `options` once for each matrix family that it permits, without checking admission. The result is empty
+    /// if the kernel has no portable product.
+    pub(crate) fn matrix_options<Extension: GpuExtension>(
+        &self,
+        definition: &KernelDefinition<Extension>,
+        options: &Options,
+    ) -> Vec<Options> {
+        let entry = definition.body().entry_region_ref();
         if !entry.instructions_in_closure().any(|(_, instruction)| {
             matches!(
                 instruction.operation(),
@@ -1523,7 +1796,6 @@ impl Compiler {
             .into_iter()
             .filter(|&family| options.mma().is_none_or(|pinned| pinned == family))
             .map(|family| options.clone().with_mma(family))
-            .filter(|candidate| self.admit(kernel, target, candidate, schedule).is_ok())
             .collect()
     }
 
@@ -1591,6 +1863,17 @@ impl Compiler {
         schedule: &KernelSchedule,
     ) -> Result<Module<'c, 't>, Error> {
         lowering::module(mlir_context, kernel, target, options, schedule).map(LoweredKernel::into_module)
+    }
+
+    /// Plans the kernel in the order that the schedule requests.
+    fn plan<Extension: GpuExtension>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> Result<Plan, Error> {
+        ordered(kernel, options, |ordered, options, _| Plan::new(ordered, target, options, schedule))
+            .unwrap_or_else(|| Plan::new(kernel, target, options, schedule))
     }
 
     /// Reports the same plan used by admission and emission. A rejected order refers to the submitted
@@ -1690,6 +1973,15 @@ impl Compiler {
             effective = effective.without_pipeline_stages();
         }
 
+        // Planning stops at the first instruction that it cannot lower. Mark the others too.
+        let mut rejections = BTreeMap::new();
+        if let Some(error) = failure {
+            rejections = Plan::rejected_instructions(kernel, target, options);
+            if let Error::Instruction { location, source } = error {
+                rejections.insert(location.instruction(), source.to_string());
+            }
+        }
+
         let mut uses_mma = false;
         let mut uses_tma = plan.as_ref().is_ok_and(|plan| plan.streams_products() || options.packed_store().is_some());
         let mut uses_approximate_exp = false;
@@ -1700,13 +1992,8 @@ impl Compiler {
         // used to plan the instruction, including any moved row producers.
         let mut report = KernelCompilerReport::new(*schedule, effective).with_dense_body(submitted, |id, operation| {
             let id = position(id);
-            if let Some(Error::Instruction { location, source }) = failure
-                && location.instruction() == id
-            {
-                return Some(KernelSetting::Rejected {
-                    requested: operation.name().into(),
-                    reason: source.to_string(),
-                });
+            if let Some(reason) = rejections.remove(&id) {
+                return Some(KernelSetting::Rejected { requested: operation.name().into(), reason });
             }
 
             if let Some(error) = &invalid_mma
@@ -1851,6 +2138,11 @@ impl Compiler {
                         native_calls += block.calls().len();
                     }
 
+                    // A rejected kernel applies none of its native instructions.
+                    if failure.is_some() {
+                        return None;
+                    }
+
                     let name = extension.name().into();
                     if let GpuOperation::Tmem(access) = &native {
                         let instruction = body.instruction(id).ok()?;
@@ -1962,7 +2254,13 @@ impl Compiler {
                 ),
             Err(error) => {
                 let requested = options.loop_schedule().description();
-                report.with_setting("loop_schedule", KernelSetting::Rejected { requested, reason: error.to_string() })
+                let skipped = Plan::skipped_candidates(kernel, target, options, schedule);
+                if !skipped.is_empty() {
+                    report = report.with_setting("schedule_fallback", KernelSetting::Ignored(skipped.join("; ")));
+                }
+
+                report_blockers(kernel, target, options, schedule, error, report)
+                    .with_setting("loop_schedule", KernelSetting::Rejected { requested, reason: error.to_string() })
             }
         };
 
@@ -2218,7 +2516,9 @@ impl KernelCompilerConfiguration for Compiler {
                 || name.starts_with("precision[")
                 || name.starts_with("accumulator[")
                 || name.starts_with("shared_buffer[")
+                || name.starts_with("shared_scope[")
                 || name == "shared_bytes"
+                || name == "thread_roles"
                 || name == "product_participants"
                 || matches!(
                     name.as_str(),
@@ -2288,15 +2588,7 @@ impl<Extension: GpuExtension> KernelCompiler<Extension> for Compiler {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<(), KernelCompilationError<Error>> {
-        if let Some(plan) =
-            ordered(kernel, options, |ordered, options, _| Plan::new(ordered, target, options, schedule))
-        {
-            plan?;
-            return Ok(());
-        }
-
-        Plan::new(kernel, target, options, schedule)?;
-
+        Self::plan(kernel, target, options, schedule)?;
         Ok(())
     }
 
@@ -2411,8 +2703,11 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("lowering/mod.rs"),
     include_str!("lowering/allocations.rs"),
     include_str!("lowering/arrays.rs"),
+    include_str!("lowering/claims.rs"),
     include_str!("lowering/dimensions.rs"),
     include_str!("lowering/dual/mod.rs"),
+    include_str!("lowering/dual/accumulation.rs"),
+    include_str!("lowering/dual/contiguous.rs"),
     include_str!("lowering/dual/split_products/mod.rs"),
     include_str!("lowering/dual/split_products/barriers.rs"),
     include_str!("lowering/dual/split_products/protocol.rs"),
@@ -2420,11 +2715,14 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("lowering/dual/scaled.rs"),
     include_str!("lowering/dual/work.rs"),
     include_str!("lowering/epilogue.rs"),
+    include_str!("lowering/fragments.rs"),
     include_str!("lowering/memory.rs"),
     include_str!("lowering/mma.rs"),
     include_str!("lowering/module.rs"),
     include_str!("lowering/nvfp4.rs"),
+    include_str!("lowering/packed_store.rs"),
     include_str!("lowering/packing.rs"),
+    include_str!("lowering/paired_ring.rs"),
     include_str!("lowering/pairs.rs"),
     include_str!("lowering/peers/mod.rs"),
     include_str!("lowering/peers/transfers.rs"),
@@ -2433,6 +2731,7 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("lowering/products/mod.rs"),
     include_str!("lowering/products/paired.rs"),
     include_str!("lowering/quantization.rs"),
+    include_str!("lowering/registers.rs"),
     include_str!("lowering/report.rs"),
     include_str!("lowering/rows.rs"),
     include_str!("lowering/scaled.rs"),
@@ -2451,6 +2750,8 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("scheduling/groups.rs"),
     include_str!("scheduling/whole_products.rs"),
     include_str!("scheduling/issues.rs"),
+    include_str!("scheduling/program.rs"),
+    include_str!("scheduling/roles.rs"),
     include_str!("scheduling/single_block.rs"),
     include_str!("scheduling/placement.rs"),
     include_str!("scheduling/wgmma.rs"),
@@ -2473,15 +2774,6 @@ struct LoopResources {
 
     /// Physical columns of tensor memory live in the body.
     columns: usize,
-}
-
-/// Returns the first thread of the warp that issues tensor memory products in the first block of a cluster.
-/// In a specialized block the last two warps issue products and copies, respectively.
-fn tensor_issuer(participants: u32) -> u32 {
-    match participants {
-        SPECIALIZED_THREADS | PAIRED_ROW_THREADS => participants - 2 * 32,
-        _ => 0,
-    }
 }
 
 /// A compiler assignment follows the semantic key, but its output must also match the loop settings.
@@ -2640,8 +2932,10 @@ fn issues_copy_group<Extension: KernelExtension>(kernel: &VerifiedKernel<'_, Ext
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::fmt::Debug;
+    use std::fs::read_dir;
+    use std::path::Path;
     use std::slice::from_ref;
 
     #[cfg(feature = "xla")]
@@ -2656,12 +2950,12 @@ pub(crate) mod tests {
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
-        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter,
+        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelParameter,
         KernelParameterAccess, MappingExpression, ParameterWindow,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_version;
-    use ryft_mlir::{Operation, OperationRef, WalkOrder, WalkResult};
+    use ryft_mlir::{Operation, OperationRef, OperationResultRef, Value, WalkOrder, WalkResult};
 
     #[cfg(feature = "xla")]
     use ryft_core::{CompilationTracer, MeshAxis, MeshAxisType, Reshape, StagedFunction};
@@ -2694,15 +2988,21 @@ pub(crate) mod tests {
         Session::builder().plugin(load_plugin(&path).unwrap()).client_options(options).build().unwrap()
     }
 
-    /// Returns a compiler binding for the first GPU of `session`.
+    /// Returns the target of the first GPU of `session` with the default shared memory.
     #[cfg(feature = "xla")]
-    pub(crate) fn gpu_binding(session: &Session, options: Options, schedule: KernelSchedule) -> KernelCompilerBinding {
+    pub(crate) fn gpu_target(session: &Session) -> Target {
         let device = session.client().addressable_devices().unwrap().remove(0);
         let PjrtValue::String(capability) = device.attribute("compute_capability").unwrap() else { panic!() };
         let (major, minor) = capability.split_once('.').unwrap();
+        Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap()
+    }
+
+    /// Returns a compiler binding for the first GPU of `session`.
+    #[cfg(feature = "xla")]
+    pub(crate) fn gpu_binding(session: &Session, options: Options, schedule: KernelSchedule) -> KernelCompilerBinding {
         KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
             Compiler,
-            Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap(),
+            gpu_target(session),
             options,
             schedule,
             MosaicGpuCustomCallAdapter,
@@ -2957,6 +3257,14 @@ pub(crate) mod tests {
             Ok(())
         })
         .unwrap()
+    }
+
+    /// Returns the dynamic shared memory per block that the launch of `module` requests.
+    fn requested_shared_memory(module: &Module<'_, '_>) -> usize {
+        let [launch] = named_operations(module, "gpu.launch");
+        let size = launch.operand_value(launch.operand_count() - 1).unwrap();
+        let constant = size.cast::<OperationResultRef>().unwrap().operation().unwrap();
+        constant.integer_attribute("value").unwrap().signless_value() as usize
     }
 
     /// Stages a product with both inputs loaded before allocating the tensor memory accumulator.
@@ -3266,8 +3574,8 @@ pub(crate) mod tests {
     }
 
     /// Stages a warp product with an initial accumulator.
-    pub(crate) fn warp_mma_definition() -> KernelDefinition<GpuOperation> {
-        KernelDefinition::trace(accumulator_call(32, [DataType::BF16; 2], DataType::F32), |(references, _)| {
+    pub(crate) fn warp_mma_definition(data_types: [DataType; 2]) -> KernelDefinition<GpuOperation> {
+        KernelDefinition::trace(accumulator_call(32, data_types, DataType::F32), |(references, _)| {
             let inputs = [references[0].read()?, references[1].read()?, references[2].read()?];
             let operation = KernelOperation::Extension(GpuOperation::WarpMma);
             let result = references[0].context().bind(operation, vec![], &inputs)?;
@@ -3470,7 +3778,7 @@ pub(crate) mod tests {
         assert!(matches!(
             result,
             Err(KernelCompilationError::Compiler(Error::Invalid { message }))
-                if message == "`wgmma` requires compute capability `9.0` and exactly 128 threads per block",
+                if message == "`wgmma` requires compute capability `9.0`",
         ));
     }
 
@@ -3516,6 +3824,171 @@ pub(crate) mod tests {
             Target::new(9, 0).unwrap().with_maximum_shared_memory_bytes(i32::MAX as usize + 1),
             Err(Error::Invalid { message }) if message == "shared memory capacity exceeds the native byte count range",
         ));
+    }
+
+    #[test]
+    fn test_target_validate_tmem_launch() {
+        let launch = Launch::new(128).unwrap();
+        for (major, minor) in [(10, 0), (10, 1), (10, 3), (10, 7), (11, 0)] {
+            Target::new(major, minor).unwrap().validate_tmem_launch(launch).unwrap();
+        }
+        for (major, minor) in [(9, 0), (10, 2), (10, 4), (10, 6), (10, 8), (12, 0), (12, 1)] {
+            assert!(matches!(
+                Target::new(major, minor).unwrap().validate_tmem_launch(launch),
+                Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason })
+                    if reason == "`tcgen05` requires compute capability 10.0, 10.1, 10.3, 10.7, or 11.0 in the pinned \
+                                  compiler",
+            ));
+        }
+
+        let target = Target::new(10, 0).unwrap();
+        let specialized = Launch::new(192).unwrap();
+        target.validate_tmem_launch(specialized).unwrap();
+        target.validate_tmem_launch(specialized.with_blocks_per_cluster(2).unwrap()).unwrap();
+        for launch in [Launch::new(32).unwrap(), Launch::new(448).unwrap().with_blocks_per_cluster(2).unwrap()] {
+            assert!(matches!(
+                target.validate_tmem_launch(launch),
+                Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason })
+                    if reason == "`tcgen05` requires 128 or 192 threads per block",
+            ));
+        }
+        for blocks in [4, 8] {
+            assert!(matches!(
+                target.validate_tmem_launch(specialized.with_blocks_per_cluster(blocks).unwrap()),
+                Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason })
+                    if reason == "`tcgen05` requires 128 threads per block in a cluster of more than two blocks",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_target_validate_tmem_ptx_version() {
+        let launch = Launch::new(128).unwrap();
+        for (capability, minimum, older) in [
+            ((10, 0), (8, 6), (8, 5)),
+            ((10, 1), (8, 6), (8, 5)),
+            ((10, 3), (8, 8), (8, 7)),
+            ((10, 7), (9, 4), (9, 3)),
+            ((11, 0), (9, 0), (8, 8)),
+        ] {
+            let target = Target::new(capability.0, capability.1).unwrap();
+            let (major, minor) = minimum;
+            target.clone().with_ptx_version(major, minor).validate_tmem_launch(launch).unwrap();
+            assert!(matches!(
+                target.with_ptx_version(older.0, older.1).validate_tmem_launch(launch),
+                Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason })
+                    if reason == format!("`tcgen05` on this target requires PTX {major}.{minor} or later"),
+            ));
+        }
+    }
+
+    #[test]
+    fn test_target_validate_tmem_product() {
+        for (major, minor, integer) in [(10, 0, true), (10, 1, true), (10, 3, false), (10, 7, false), (11, 0, true)] {
+            let target = Target::new(major, minor).unwrap();
+            target.validate_tmem_product(DataType::BF16).unwrap();
+            assert_eq!(target.validate_tmem_product(DataType::I8).is_ok(), integer);
+        }
+    }
+
+    #[test]
+    fn test_target_validate_nvfp4() {
+        let launch = Launch::new(32).unwrap();
+        let wide = Launch::new(64).unwrap();
+        for (target, launch, expected) in [
+            (Target::new(12, 0).unwrap().with_ptx_version(8, 7), launch, None),
+            (Target::new(12, 1).unwrap().with_ptx_version(8, 8), launch, None),
+            (
+                Target::new(12, 1).unwrap().with_ptx_version(8, 7),
+                launch,
+                Some("native block scaled warp MMA on this target requires PTX 8.8 or later"),
+            ),
+            (
+                Target::new(12, 0).unwrap(),
+                wide,
+                Some("native block scaled warp MMA requires exactly 32 threads per block"),
+            ),
+            (
+                Target::new(10, 0).unwrap(),
+                wide,
+                Some("native block scaled warp MMA requires compute capability 12.0 or 12.1"),
+            ),
+        ] {
+            let error = target.validate_nvfp4(launch, "mosaic_gpu.nvfp4").err();
+            assert_eq!(
+                error.map(|error| error.to_string()),
+                expected.map(|reason| format!("Mosaic GPU cannot lower `mosaic_gpu.nvfp4`: {reason}")),
+            );
+        }
+    }
+
+    #[test]
+    fn test_target_selects_fragment_schedule() {
+        let selected = |major, minor| Target::new(major, minor).unwrap().selects_fragment_schedule();
+        assert!(selected(12, 0) && selected(12, 1));
+        assert!([(9, 0), (10, 0), (10, 3), (11, 0)].into_iter().all(|(major, minor)| !selected(major, minor)));
+    }
+
+    #[test]
+    fn test_target_supports_optional_instructions() {
+        // Each row lists atomic `F32` addition, an early release of left inputs, `tcgen05.ld.red` and `setmaxnreg`.
+        for (capability, version, expected) in [
+            ((9, 0), (9, 3), [false, false, false, true]),
+            ((9, 0), (9, 4), [true, false, false, true]),
+            ((10, 0), (9, 4), [true, false, false, true]),
+            ((10, 1), (8, 8), [false, false, true, true]),
+            ((10, 1), (9, 0), [false, false, false, true]),
+            ((10, 3), (8, 8), [false, false, true, false]),
+            ((10, 7), (9, 3), [false, false, false, false]),
+            ((10, 7), (9, 4), [true, true, true, false]),
+            ((11, 0), (9, 0), [false, false, true, true]),
+            ((12, 0), (7, 9), [false, false, false, false]),
+            ((12, 1), (9, 4), [true, false, false, false]),
+        ] {
+            let target = Target::new(capability.0, capability.1).unwrap();
+            let declared = target.clone().with_ptx_version(version.0, version.1);
+            let supported = [
+                declared.supports_atomic_f32_add(),
+                declared.supports_early_tmem_release(),
+                declared.supports_tmem_load_reduce(),
+                declared.validate_register_redistribution().is_ok(),
+            ];
+            assert_eq!(supported, expected, "{capability:?} with PTX {version:?}");
+
+            // The first three have an equivalent, so they need a declared version.
+            assert!(!target.supports_atomic_f32_add());
+            assert!(!target.supports_early_tmem_release());
+            assert!(!target.supports_tmem_load_reduce());
+        }
+
+        let target = Target::new(9, 0).unwrap();
+        assert!(target.supports_dependent_launch());
+        assert!(target.clone().with_ptx_version(7, 8).supports_dependent_launch());
+        assert!(!target.with_ptx_version(7, 7).supports_dependent_launch());
+    }
+
+    #[test]
+    fn test_target_shared_memory_capacity() {
+        for (major, minor, kibibytes) in [
+            (9, 0, 227),
+            (10, 0, 227),
+            (10, 1, 1024),
+            (10, 3, 1024),
+            (10, 7, 1024),
+            (11, 0, 1024),
+            (12, 0, 99),
+            (12, 1, 99),
+        ] {
+            let target = Target::new(major, minor).unwrap();
+            assert_eq!(target.shared_memory_capacity(), DEFAULT_SHARED_MEMORY_BYTES);
+
+            // The targets without a known hardware limit keep the declared one.
+            let target = target.with_maximum_shared_memory_bytes(1024 * 1024).unwrap();
+            assert_eq!(target.shared_memory_capacity(), kibibytes * 1024);
+
+            let schedule = KernelSchedule::new().with_maximum_scratch_bytes(16);
+            assert_eq!(target.shared_memory_limit(&schedule), 16);
+        }
     }
 
     #[test]
@@ -3926,6 +4399,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_lowering_sha256_sources() {
+        /// Adds the paths of all Rust files below `folder` relative to `root`.
+        fn collect(root: &Path, folder: &Path, files: &mut BTreeSet<String>) {
+            for entry in read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect(root, &path, files);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    files.insert(path.strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/"));
+                }
+            }
+        }
+
+        // The host interpretation of the operations affects neither admission nor generated code.
+        let excluded = ["interpretation.rs"];
+
+        let source = include_str!("mod.rs");
+        let (_, list) = source.split_once("const LOWERING_SHA256: &str = sources_sha256!(").unwrap();
+        let (list, _) = list.split_once(");\n").unwrap();
+        let included =
+            list.lines().filter_map(|line| line.trim().strip_prefix("include_str!(\"")?.strip_suffix("\"),"));
+        let listed = included.chain(excluded).map(str::to_owned).collect::<BTreeSet<_>>();
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/kernels/gpu");
+        let mut files = BTreeSet::new();
+        collect(&root, &root, &mut files);
+
+        // A new file belongs in the digest unless it can never change a compiled kernel.
+        assert_eq!(files, listed);
+    }
+
+    #[test]
     fn test_compiler_code_generation_key() {
         let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let kernel = definition.verify().unwrap();
@@ -4268,7 +4773,7 @@ pub(crate) mod tests {
             let mut settings = report.settings().clone();
             settings.remove("maximum_scratch_bytes");
             let peak = settings.remove("shared_bytes").unwrap();
-            settings.retain(|name, _| !name.starts_with("shared_buffer["));
+            settings.retain(|name, _| !name.starts_with("shared_buffer[") && !name.starts_with("shared_scope["));
             (settings, String::from_utf8(key).unwrap(), peak)
         });
 
@@ -4320,7 +4825,7 @@ pub(crate) mod tests {
             let mut settings = report.settings().clone();
             settings.remove("maximum_scratch_bytes");
             let peak = settings.remove("shared_bytes").unwrap();
-            settings.retain(|name, _| !name.starts_with("shared_buffer["));
+            settings.retain(|name, _| !name.starts_with("shared_buffer[") && !name.starts_with("shared_scope["));
             (settings, String::from_utf8(key).unwrap(), peak)
         });
 
@@ -4388,8 +4893,7 @@ pub(crate) mod tests {
 
         let wgmma = options.with_mma(Mma::Wgmma);
         let report = Compiler.report(&kernel, &target, &wgmma, &schedule);
-        let reason = "invalid Mosaic GPU configuration: `wgmma` requires compute capability `9.0` and exactly 128 \
-                      threads per block";
+        let reason = "invalid Mosaic GPU configuration: `wgmma` requires compute capability `9.0`";
         assert_eq!(
             report.settings()["mma"],
             KernelSetting::Rejected { requested: "WGMMA".into(), reason: reason.into() },
@@ -4398,6 +4902,225 @@ pub(crate) mod tests {
             report.settings()["pipeline_stages"],
             KernelSetting::Rejected { requested: "3".into(), reason: reason.into() },
         );
+    }
+
+    #[test]
+    fn test_compiler_report_capabilities() {
+        /// Overlaps the copies of several tiles with their products.
+        #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
+        fn product<const ROWS: usize>(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [ROWS, 64])] output: &mut Array,
+        ) {
+            let rows = left.tiles([ROWS, 32]).pad(0.0);
+            let columns = right.tiles([32, 64]).pad(0.0);
+            let mut total = zeros::<f32>([ROWS, 64]);
+            for index in 0..8 {
+                total += rows.load([0u32, index as u32]).dot::<f32>(columns.load([index as u32, 0u32]));
+            }
+            output.store(total);
+        }
+
+        let [narrow, wide] = [64, 128].map(|rows| ArrayType::new_static(DataType::BF16, [rows, 256]));
+        let right = ArrayType::new_static(DataType::BF16, [256, 64]);
+        let narrow = product::definition::<64>(&narrow, &right).unwrap();
+        let wide = product::definition::<128>(&wide, &right).unwrap();
+        let nvfp4 = dense_definition();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+
+        // The capacities of 9.0, 10.0, 12.0 and 12.1 are those of the hardware. The others use the default limit. The
+        // PTX versions are those of CUDA 12.9 and CUDA 13.4 that know the target.
+        let mut keys = HashMap::new();
+        for (capability, kibibytes, versions, mma, accumulator) in [
+            ((9, 0), 227, &[(8, 8), (9, 4)][..], Mma::Wgmma, "WGMMA in registers"),
+            ((10, 0), 227, &[(8, 8), (9, 4)], Mma::Tmem, "tcgen05 in tensor memory"),
+            ((10, 1), 48, &[(8, 8)], Mma::Tmem, "tcgen05 in tensor memory"),
+            ((10, 3), 48, &[(8, 8), (9, 4)], Mma::Tmem, "tcgen05 in tensor memory"),
+            ((10, 7), 48, &[(9, 4)], Mma::Tmem, "tcgen05 in tensor memory"),
+            ((11, 0), 48, &[(9, 4)], Mma::Tmem, "tcgen05 in tensor memory"),
+            ((12, 0), 99, &[(8, 8), (9, 4)], Mma::Warp, "mma.sync in registers"),
+            ((12, 1), 99, &[(8, 8), (9, 4)], Mma::Warp, "mma.sync in registers"),
+        ] {
+            // A WGMMA product has 64 rows.
+            let product = if mma == Mma::Wgmma { &narrow } else { &wide };
+            let mut kernels = vec![(product, Options::default().with_mma(mma))];
+            if mma == Mma::Warp {
+                kernels.push((&nvfp4, Options::default()));
+            }
+
+            for (index, (definition, options)) in kernels.into_iter().enumerate() {
+                for &(major, minor) in versions {
+                    let target = Target::new(capability.0, capability.1)
+                        .unwrap()
+                        .with_ptx_version(major, minor)
+                        .with_maximum_shared_memory_bytes(kibibytes * 1024)
+                        .unwrap();
+                    let kernel = definition.verify().unwrap();
+                    let report = Compiler.report(&kernel, &target, &options, &schedule);
+                    let compiled = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+                    let settings = report.settings();
+                    assert_eq!(
+                        settings["shared_bytes"],
+                        KernelSetting::Applied(compiled.shared_memory_bytes().to_string()),
+                    );
+                    assert!(compiled.shared_memory_bytes() <= target.shared_memory_capacity());
+
+                    // The module requests the same allocation from the CUDA runtime.
+                    let context = Context::new();
+                    let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+                    assert_eq!(requested_shared_memory(&module), compiled.shared_memory_bytes());
+                    assert!(matches!(settings["thread_roles"], KernelSetting::Applied(_)));
+                    assert!(!settings.keys().any(|name| name.starts_with("blocker[")));
+
+                    // The largest end of any lifetime is the peak of the allocation.
+                    let end = settings
+                        .iter()
+                        .filter(|(name, _)| name.starts_with("shared_scope["))
+                        .map(|(_, setting)| {
+                            let KernelSetting::Applied(setting) = setting else { panic!("expected a lifetime") };
+                            setting.rsplit_once("..").unwrap().1.parse::<usize>().unwrap()
+                        })
+                        .max();
+                    assert_eq!(end.unwrap_or(0), compiled.shared_memory_bytes());
+
+                    if index == 0 {
+                        let accumulators = settings
+                            .iter()
+                            .filter(|(name, _)| name.starts_with("accumulator["))
+                            .map(|(_, setting)| setting)
+                            .collect::<Vec<_>>();
+                        assert_eq!(accumulators, [&KernelSetting::Applied(accumulator.into())]);
+                    }
+
+                    // Every capability and toolchain has its own entries in the compiler caches.
+                    let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
+                    assert_eq!(keys.insert(key, (capability, major, minor, index)), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_compiler_report_reused_storage() {
+        /// Adds two tiles per iteration in two successive loops, whose copy rings can use the same bytes.
+        #[kernel(crate = "ryft_kernels")]
+        fn sum(
+            #[input(data_type = F32, rank = 1)] source: &Array,
+            #[output(data_type = F32, shape = [4])] output: &mut Array,
+        ) {
+            let tiles = source.tiles([4]).pad(0.0);
+            let mut total = zeros::<f32>([4]);
+            #[unroll]
+            for _window in 0..2 {
+                for index in 0..3 {
+                    total += tiles.load([index]) + tiles.load([index + 1]);
+                }
+            }
+            output.store(total);
+        }
+
+        let definition = sum::definition(&ArrayType::new_static(DataType::F32, [16])).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        let scopes = report
+            .settings()
+            .iter()
+            .filter(|(name, _)| name.starts_with("shared_scope[") && *name != "shared_scope[fixed]")
+            .map(|(_, setting)| {
+                let KernelSetting::Applied(setting) = setting else { panic!("expected a lifetime") };
+                let (bytes, range) = setting.split_once(" bytes in ").unwrap();
+                let (start, end) = range.split_once("..").unwrap();
+                [bytes, start, end].map(|value| value.parse::<usize>().unwrap())
+            })
+            .collect::<Vec<_>>();
+
+        // Both lifetimes have the same range, so their sum exceeds the allocation of the module.
+        let [first, second] = scopes[..] else { panic!("expected two lifetimes, got {scopes:?}") };
+        assert_eq!(first, second);
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let requested = requested_shared_memory(&module);
+        assert_eq!(report.settings()["shared_bytes"], KernelSetting::Applied(requested.to_string()));
+        assert_eq!(first[2].max(second[2]), requested);
+        assert!(first[0] + second[0] > requested);
+    }
+
+    #[test]
+    fn test_compiler_report_rejected_products() {
+        let rejected = |report: &KernelCompilerReport| {
+            let instructions = report.settings().iter().filter(|(name, _)| name.starts_with("instruction["));
+            instructions
+                .map(|(_, setting)| match setting {
+                    KernelSetting::Rejected { requested, .. } => requested.clone(),
+                    setting => panic!("unexpected setting {setting:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Every tensor memory instruction is missing on a GB10, not only the allocation that planning visits first.
+        let definition = tmem_definition();
+        let kernel = definition.verify().unwrap();
+        let schedule = KernelSchedule::new();
+        let options = Options::default();
+        let report = Compiler.report(&kernel, &Target::new(12, 1).unwrap(), &options, &schedule);
+        let requested = rejected(&report);
+        assert_eq!(requested.len(), 6);
+        assert!(requested.iter().all(|name| name.starts_with("mosaic_gpu.tmem")));
+
+        // A block size rejects the product as a whole. The other instructions are not applied either.
+        let narrow = options.clone().with_launch(Launch::new(64).unwrap());
+        let report = Compiler.report(&kernel, &Target::new(10, 0).unwrap(), &narrow, &schedule);
+        assert_eq!(rejected(&report).len(), 1);
+
+        // Both portable products need the missing matrix family.
+        let definition = projection_definition::<1, 32, 1>(32, 32);
+        let kernel = definition.verify().unwrap();
+        for (major, minor, mma) in [(9, 0, Mma::Tmem), (12, 0, Mma::Tmem), (10, 0, Mma::Wgmma)] {
+            let target = Target::new(major, minor).unwrap();
+            let report = Compiler.report(&kernel, &target, &options.clone().with_mma(mma), &schedule);
+            let products = report
+                .settings()
+                .iter()
+                .filter(|(name, setting)| {
+                    name.starts_with("instruction[") && matches!(setting, KernelSetting::Rejected { .. })
+                })
+                .count();
+            assert_eq!(products, 2);
+        }
+    }
+
+    #[test]
+    fn test_compiler_report_rejected_instructions() {
+        /// Adds to two arrays whose element type has no atomic tile addition.
+        #[kernel(crate = "ryft_kernels")]
+        fn updates(
+            #[input(data_type = BF16, rank = 2)] update: &Array,
+            #[inout(data_type = BF16, rank = 2)] first: &mut Array,
+            #[inout(data_type = BF16, rank = 2)] second: &mut Array,
+        ) {
+            let value = update.load();
+            let first_tiles = first.tiles([2, 2]);
+            let second_tiles = second.tiles([2, 2]);
+            first_tiles.atomic_accumulate([0u32, 0u32], value);
+            second_tiles.atomic_accumulate([0u32, 0u32], value);
+        }
+
+        let array = ArrayType::new_static(DataType::BF16, [2, 2]);
+        let definition = updates::definition(&array, &array, &array).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let report = Compiler.report(&kernel, &target, &Options::default(), &KernelSchedule::new());
+        let rejected = report
+            .settings()
+            .iter()
+            .filter(|(_, setting)| matches!(setting, KernelSetting::Rejected { .. }))
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(rejected, ["blocker[kernel]", "instruction[1]", "instruction[2]", "loop_schedule"]);
     }
 
     #[test]
@@ -4489,7 +5212,7 @@ pub(crate) mod tests {
         let options = Options::default().with_launch(Launch::new(128).unwrap());
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let report = Compiler.report(&kernel, &target, &options, &schedule);
-        let reason = "`wgmma` requires compute capability `9.0` and exactly 128 threads per block";
+        let reason = "`wgmma` requires compute capability `9.0`";
         assert_eq!(report.settings().get("mma"), None);
         assert_eq!(
             report.settings()["instruction[2]"],

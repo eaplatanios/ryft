@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Changed
+
+- `xla::Mxfp8Quantizer` packs a `bf16` matrix whose dimensions are multiples of 128 in blocks of 128 × 128 that
+  write their scales in the tiled order of cuBLASLt. Both encodings now keep the input order, and cuBLASLt reads a
+  column-blocked operand in that order, so a product of two packed inputs neither transposes elements nor rearranges
+  scales. A `bf16` product that requests `bf16` accumulation over complete tiles of 128 × 128, like the forward
+  product, now also uses cuBLASLt and accumulates in `f32`.
+
 ## [0.0.3] - 2027-01-01
 
 ### Added

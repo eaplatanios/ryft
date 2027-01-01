@@ -57,13 +57,16 @@
 //! load any other completed allocation. The four computation warps load their own selections. A CTA barrier orders
 //! those reads before an overwrite or release. Lowering emits the proxy, load and store fences.
 //!
-//! With 128 threads, thread zero issues tensor memory products. In a specialized CTA of 192 or 320 threads, thread
-//! 128 or 256 issues them and the last warp copies the next tiles. If a warp elects its issuer, these threads
-//! represent the elected one in the replay. Each tile stays reserved until its producer waits and the CTA publishes the
-//! copy. Reuse also requires a barrier after the last reader, including a product that reads the tile directly. With
-//! 256 threads the first 128 run the product ring. The second warpgroup reads the preceding result from one half of the
-//! allocation while the next product writes to the other half. CTA replay checks the logical load, which precedes the
-//! next product. A separate replay of the deferred store checks when the physical load reads each half.
+//! `ProductRoles` in `scheduling::roles` names the threads that compute, issue products, hold their sums and copy
+//! tiles. Emission reads the same roles to select these threads. With 128 threads, thread zero issues tensor memory
+//! products. In a specialized CTA of 192 or 320 threads, thread 128 or 256 issues them and the last warp copies the
+//! next tiles. If a warp elects its issuer, these threads represent the elected one in the replay. The 128 threads that
+//! hold the sum of a WGMMA product issue it together, even if the CTA also has a copy warp. Each tile stays reserved
+//! until its producer waits and the CTA publishes the copy. Reuse also requires a barrier after the last reader,
+//! including a product that reads the tile directly. With 256 threads the first 128 run the product ring. The second
+//! warpgroup reads the preceding result from one half of the allocation while the next product writes to the other
+//! half. CTA replay checks the logical load, which precedes the next product. A separate replay of the deferred store
+//! checks when the physical load reads each half.
 //!
 //! The compiler's private pipeline for dependent products uses per-slot publication between warps. Replay checks
 //! physical column ranges and the generation of each handoff for every possible tail of the copy ring.
@@ -88,10 +91,8 @@ use ryft_core::{
     ProgramError, ReferenceAccessMode, ValueId,
 };
 
-use crate::kernels::gpu::{
-    DEFERRED_STORE_THREADS, MAXIMUM_COPY_GROUPS, PAIRED_ROW_THREADS, SPECIALIZED_THREADS, TmemSlice,
-    WGMMA_MAXIMUM_STAGES, tensor_issuer,
-};
+use crate::kernels::gpu::scheduling::roles::{AccumulatorStorage, ProductRoles};
+use crate::kernels::gpu::{MAXIMUM_COPY_GROUPS, TmemSlice, WGMMA_MAXIMUM_STAGES};
 
 /// Maximum cost of a communication replay or of the finite prefixes used to prove a collective loop.
 pub(super) const MAXIMUM_EVENTS: usize = 65_536;
@@ -636,8 +637,8 @@ pub struct CtaSynchronization {
     /// Canonical types of all global and shared transport buffers.
     storage: HashMap<ValueId, ArrayType>,
 
-    /// Whether dedicated warps issue tensor memory products and asynchronous copies.
-    specialized: bool,
+    /// Threads that compute, issue products and copy tiles.
+    roles: ProductRoles,
 
     /// Whether the CTAs of a cluster run separate programs and share nothing except multicast copies.
     independent: bool,
@@ -679,7 +680,7 @@ impl CtaSynchronization {
         Ok(Self {
             participants,
             storage,
-            specialized: false,
+            roles: ProductRoles::shared(AccumulatorStorage::TensorMemory, participants.get()),
             independent: false,
             tensor_slices: HashMap::new(),
             records: vec![],
@@ -694,14 +695,10 @@ impl CtaSynchronization {
         self.tensor_slices.insert(instruction, slice);
     }
 
-    /// Assigns separate warps to products and copies before recording events. Ordinary kernels can use the same CTA
-    /// size and distribute copies over all threads.
-    pub(super) fn with_specialized_warps(mut self, specialized: bool) -> Self {
-        debug_assert!(
-            !specialized
-                || matches!(self.participants.get(), SPECIALIZED_THREADS | DEFERRED_STORE_THREADS | PAIRED_ROW_THREADS)
-        );
-        self.specialized = specialized;
+    /// Replaces the default [`ProductRoles::shared`] before recording events. The roles must cover the same CTA.
+    pub(super) fn with_roles(mut self, roles: ProductRoles) -> Self {
+        debug_assert_eq!(roles.threads(), self.participants.get());
+        self.roles = roles;
         self
     }
 
@@ -717,6 +714,26 @@ impl CtaSynchronization {
     #[inline]
     pub fn participants(&self) -> NonZeroU32 {
         self.participants
+    }
+
+    /// Returns the threads that compute, issue products and copy tiles.
+    pub(super) fn roles(&self) -> &ProductRoles {
+        &self.roles
+    }
+
+    /// Checks that every thread of the CTA reaches a block barrier that only the `active` threads execute.
+    ///
+    /// The replay records a block barrier for all threads. If a role reaches one that the other threads skip, the GPU
+    /// waits forever, so the emission has to call this function for each native barrier.
+    pub(super) fn validate_block_barrier(
+        &self,
+        instruction: InstructionId,
+        active: &Range<u32>,
+    ) -> Result<(), SynchronizationError> {
+        if active.start == 0 && active.end >= self.participants.get() {
+            return Ok(());
+        }
+        Err(SynchronizationError::Barrier { instruction, reason: "requires every thread of the block to reach it" })
     }
 
     /// Returns whether any thread has communicated since the last CTA barrier.
@@ -804,22 +821,24 @@ impl CtaSynchronization {
         self.record_threads(thread as usize..thread as usize + 1, instruction, event)
     }
 
-    /// Records the same event in every participating thread. Commit, wait, barrier, tensor memory store and WGMMA
-    /// events consume one budget unit per warp. Ordinary accesses cost one unit per thread because replay checks each
-    /// reader independently against the live reservations and access history.
+    /// Records the same event in every participating thread. Ordinary accesses, tensor memory stores and WGMMA events
+    /// only involve the computation threads. Commit, wait, barrier, tensor memory store and WGMMA events consume one
+    /// budget unit per warp. Ordinary accesses cost one unit per thread because replay checks each reader independently
+    /// against the live reservations and access history.
     pub(super) fn record_uniform(
         &mut self,
         instruction: InstructionId,
         event: SynchronizationEvent,
     ) -> Result<(), SynchronizationError> {
-        let count = if self.specialized
-            && matches!(event, SynchronizationEvent::Access { .. } | SynchronizationEvent::StoreTensorMemory { .. })
+        let threads = if event.is_wgmma()
+            || matches!(event, SynchronizationEvent::Access { .. } | SynchronizationEvent::StoreTensorMemory { .. })
         {
-            128
+            let computation = self.roles.computation();
+            computation.start as usize..computation.end as usize
         } else {
-            self.events.len()
+            0..self.events.len()
         };
-        self.record_threads(0..count, instruction, event)
+        self.record_threads(threads, instruction, event)
     }
 
     /// Replays the recorded events in deterministic rounds and returns the thread and instruction of each event.
@@ -932,7 +951,7 @@ impl CtaSynchronization {
             if let Some((instruction, event)) = self.event(0, states[0].positions[0])
                 && let Some((value, participants)) = event.tensor_collective()
                 && states.iter().zip(ctas).all(|(state, synchronization)| {
-                    state.is_uniform(synchronization, *instruction, event, participants)
+                    state.is_uniform(synchronization, *instruction, event, 0..participants)
                 })
             {
                 // Each CTA can hold all rows of an allocation that a cluster copy writes, i.e., of scales. The copy
@@ -1089,7 +1108,14 @@ impl CtaSynchronization {
         };
 
         let participants = self.participants.get();
-        let supports_tensor_memory = participants == 128 || self.specialized;
+        let computation = self.roles.computation();
+        let computes = computation.start as usize <= threads.start && threads.end <= computation.end as usize;
+
+        // A block of one warpgroup can hold the sums of either family. Larger blocks only hold those of their roles.
+        let supports = |accumulator| participants == 128 || self.roles.accumulator() == accumulator;
+        let supports_tensor_memory =
+            (participants == 128 || self.roles.limits_computation()) && supports(AccumulatorStorage::TensorMemory);
+        let supports_wgmma = computes && computation.len() == 128 && supports(AccumulatorStorage::Registers);
         let last_thread = threads.end as u32 - 1;
         let mut accesses = vec![];
         match &event {
@@ -1104,7 +1130,7 @@ impl CtaSynchronization {
                     reason: "requires between one and eight outstanding copy groups",
                 });
             }
-            event if event.is_wgmma() && participants != 128 => {
+            event if event.is_wgmma() && !supports_wgmma => {
                 return Err(SynchronizationError::Wgmma {
                     instruction,
                     reason: "requires exactly one complete 128-thread warpgroup",
@@ -1132,7 +1158,7 @@ impl CtaSynchronization {
             | SynchronizationEvent::ReleaseTensorMemory { value }
             | SynchronizationEvent::StoreTensorMemory { value }
             | SynchronizationEvent::LoadTensorMemory { value, .. } => {
-                if !supports_tensor_memory || last_thread >= 128 {
+                if !supports_tensor_memory || !computes {
                     return Err(SynchronizationError::TensorMemory {
                         value: *value,
                         instruction,
@@ -1173,7 +1199,7 @@ impl CtaSynchronization {
             | SynchronizationEvent::CommitTensorMemoryCluster { token }
             | SynchronizationEvent::WaitTensorMemory { token }
             | SynchronizationEvent::PackTensorInput { token, .. }
-                if !supports_tensor_memory || threads.len() != 1 || last_thread != tensor_issuer(participants) =>
+                if !supports_tensor_memory || threads != self.issuers() =>
             {
                 return Err(SynchronizationError::TensorMemory {
                     value: *token,
@@ -1245,7 +1271,7 @@ impl CtaSynchronization {
                     return Err(SynchronizationError::AccessMode { mode: *mode });
                 }
 
-                if self.specialized && last_thread >= 128 {
+                if !computes {
                     return Err(SynchronizationError::Copy {
                         instruction,
                         reason: "ordinary tile accesses require a computation warp",
@@ -1255,7 +1281,10 @@ impl CtaSynchronization {
                 accesses.push(self.resolve_access(*value, transform, *mode == ReferenceAccessMode::Write)?);
             }
             SynchronizationEvent::AsyncCopy { source, destination } => {
-                if self.specialized && threads.start < 160 {
+                let copies = self.roles.copies();
+                if self.roles.limits_computation()
+                    && (threads.start < copies.start as usize || threads.end > copies.end as usize)
+                {
                     return Err(SynchronizationError::Copy {
                         instruction,
                         reason: "asynchronous copies require the last warp of a specialized CTA",
@@ -1638,6 +1667,12 @@ impl CtaSynchronization {
             .any(|event| matches!(event, SynchronizationEvent::InitializeSignals))
     }
 
+    /// Returns the indices of the threads that issue, commit and wait for a tensor memory operation.
+    fn issuers(&self) -> Range<usize> {
+        let issuers = self.roles.issuers();
+        issuers.start as usize..issuers.end as usize
+    }
+
     /// Looks up the operation at the given thread's current position.
     fn event(&self, thread: usize, position: usize) -> Option<&(InstructionId, SynchronizationEvent)> {
         self.events[thread].get(position).map(|index| &self.records[*index].operation)
@@ -1986,7 +2021,7 @@ impl<'o> CtaState<'o> {
                 SynchronizationEvent::WaitTensorMemory { token } => {
                     // A peer or another thread may reach its wait before the elected thread has issued or committed
                     // the operation.
-                    let elected = thread == tensor_issuer(count as u32) as usize;
+                    let elected = synchronization.issuers().contains(&thread);
                     let Some(operation) = tensor_operations.get_mut(token) else {
                         if clustered || !elected {
                             continue;
@@ -2276,7 +2311,7 @@ impl<'o> CtaState<'o> {
         if !clustered
             && let Some((instruction, event)) = synchronization.event(0, self.positions[0])
             && let Some((value, participants)) = event.tensor_collective()
-            && self.is_uniform(synchronization, *instruction, event, participants)
+            && self.is_uniform(synchronization, *instruction, event, 0..participants)
         {
             self.tensor_collective(value, *instruction, event)?;
             for (thread, position) in self.positions.iter_mut().enumerate().take(participants) {
@@ -2564,10 +2599,13 @@ impl<'o> CtaState<'o> {
 
     /// Executes a warpgroup instruction only when the full warpgroup agrees on its inputs.
     fn step_wgmma(&mut self, synchronization: &'o CtaSynchronization) -> Result<bool, SynchronizationError> {
-        let count = self.positions.len();
-        if let Some(&(instruction, ref event)) = synchronization.event(0, self.positions[0])
+        // The registers of these threads hold the accumulator, so only they issue the product and wait for it.
+        let computation = synchronization.roles.computation();
+        let computation = computation.start as usize..computation.end as usize;
+        let first = computation.start;
+        if let Some(&(instruction, ref event)) = synchronization.event(first, self.positions[first])
             && event.is_wgmma()
-            && self.is_uniform(synchronization, instruction, event, count)
+            && self.is_uniform(synchronization, instruction, event, computation.clone())
         {
             match event {
                 SynchronizationEvent::AsyncProxyFence => self.proxy_fenced = true,
@@ -2600,7 +2638,7 @@ impl<'o> CtaState<'o> {
                         });
                     }
 
-                    let record = &synchronization.records[synchronization.events[0][self.positions[0]]];
+                    let record = &synchronization.records[synchronization.events[first][self.positions[first]]];
                     let [left, right, destination] = record.accesses.as_slice() else { unreachable!() };
                     if left.overlaps(destination) || right.overlaps(destination) {
                         return Err(SynchronizationError::Wgmma {
@@ -2622,10 +2660,9 @@ impl<'o> CtaState<'o> {
 
                         for (barrier, state) in self.transactions.iter() {
                             if !state.invalidated
-                                && self
-                                    .acquired
-                                    .get(&(*barrier, state.generation))
-                                    .is_none_or(|observers| !observers.iter().all(|observed| *observed))
+                                && self.acquired.get(&(*barrier, state.generation)).is_none_or(|observers| {
+                                    !observers[computation.clone()].iter().all(|observed| *observed)
+                                })
                                 && state.copies.iter().any(|copy| access.conflicts_with(copy))
                             {
                                 return Err(SynchronizationError::Wgmma {
@@ -2664,11 +2701,9 @@ impl<'o> CtaState<'o> {
                     }
 
                     self.history.extend(
-                        record
-                            .accesses
-                            .iter()
-                            .cloned()
-                            .map(|access| (0, instruction, access, Some(Completion::Wgmma(self.wgmma_group)))),
+                        record.accesses.iter().cloned().map(|access| {
+                            (first as u32, instruction, access, Some(Completion::Wgmma(self.wgmma_group)))
+                        }),
                     );
 
                     self.wgmma_uncommitted.push(PendingWgmma { instruction, sources: [left, right], destination });
@@ -2695,8 +2730,8 @@ impl<'o> CtaState<'o> {
                 _ => unreachable!(),
             }
 
-            for (thread, position) in self.positions.iter_mut().enumerate() {
-                *position += 1;
+            for thread in computation {
+                self.positions[thread] += 1;
                 self.trace.push((thread as u32, instruction));
             }
 
@@ -2712,9 +2747,9 @@ impl<'o> CtaState<'o> {
         synchronization: &CtaSynchronization,
         instruction: InstructionId,
         event: &SynchronizationEvent,
-        participants: usize,
+        mut participants: Range<usize>,
     ) -> bool {
-        (0..participants).all(|thread| {
+        participants.all(|thread| {
             synchronization.event(thread, self.positions[thread]).is_some_and(|(other_instruction, other)| {
                 instruction == *other_instruction
                     && match (event, other) {
@@ -3239,14 +3274,6 @@ impl ProductBarrier {
             Self::Release => 5 + stages,
         }
     }
-
-    /// Each computation warp publishes its rows once. Only one thread issues copies and one issues products.
-    pub(super) const fn arrivals(self) -> usize {
-        match self {
-            Self::Initial | Self::Rows => 4,
-            Self::Input | Self::Projection | Self::Release => 1,
-        }
-    }
 }
 
 /// One synchronization site in the copy issuer, matrix issuer or computation warps, in their respective program orders.
@@ -3412,6 +3439,9 @@ pub(super) struct ProductSynchronization {
     /// Number of slots in the input ring. The intermediate tiles always alternate between two slots.
     stages: usize,
 
+    /// Owners of the copies, products and rows, which determine the arrivals at every barrier.
+    roles: ProductRoles,
+
     /// Waits and transfers in the order emitted for the copy issuer.
     copies: Vec<ProductAction>,
 
@@ -3430,11 +3460,12 @@ pub(super) struct ProductSynchronization {
 }
 
 impl ProductSynchronization {
-    /// Starts an empty record for one loop with `stages` input slots.
-    pub(super) fn new(instruction: InstructionId, stages: usize) -> Self {
+    /// Starts an empty record for one loop with `stages` input slots in a block with the given `roles`.
+    pub(super) fn new(instruction: InstructionId, stages: usize, roles: ProductRoles) -> Self {
         Self {
             instruction,
             stages,
+            roles,
             packed_store: None,
             packed_load: None,
             copies: Vec::new(),
@@ -3450,23 +3481,30 @@ impl ProductSynchronization {
         self.stages
     }
 
-    /// Checks the physical block before replaying the waits and publications of a single-block pipeline. The initial
-    /// signal joins all row warps. Each row slot has only one group of four warps. Every other slot, including a scale
-    /// transfer, has one issuer.
+    /// Checks the physical block before replaying the waits and publications of a single-block pipeline. The roles must
+    /// separate the warps that serve the given `rows`, and every barrier must expect one arrival from each of its
+    /// owners. A scale transfer has one issuer.
+    ///
+    /// # Parameters
+    ///
+    ///   - `threads`: Number of threads in the emitted block.
+    ///   - `matrix`: Number of threads in the matrix warp that execute the emitted products.
+    ///   - `rows`: Number of computation threads that the placement of the products requires.
+    ///   - `scales`: Barriers of the scale transfers and whether the update has one, for block-scaled products.
+    ///   - `arrivals`: Arrival count of each emitted barrier in physical order.
     pub(super) fn validate_participants(
         &self,
         threads: u32,
-        matrix: Range<u32>,
-        copy: u32,
+        matrix: u32,
         rows: usize,
         scales: Option<(Range<usize>, bool)>,
         arrivals: impl Iterator<Item = usize>,
     ) -> Result<(), SynchronizationError> {
         let width = if rows == 256 || scales.is_some() { 32 } else { 1 };
         if !matches!(rows, 128 | 256)
-            || threads as usize != rows + 64
-            || matrix != (threads - 64..threads - 64 + width)
-            || copy != threads - 32
+            || self.roles != ProductRoles::separate(AccumulatorStorage::TensorMemory, rows as u32)
+            || self.roles.threads() != threads
+            || matrix != width
         {
             return Err(SynchronizationError::Barrier {
                 instruction: self.instruction,
@@ -3474,11 +3512,11 @@ impl ProductSynchronization {
             });
         }
 
-        let mut count = ProductBarrier::count(self.stages);
+        let mut transfers = 0;
         if let Some((slots, update)) = scales {
-            let first = count;
-            count += 1 + usize::from(update);
-            if rows != 128 || self.stages != 2 || slots != (first..count) {
+            let first = ProductBarrier::count(self.stages);
+            transfers = 1 + usize::from(update);
+            if rows != 128 || self.stages != 2 || slots != (first..first + transfers) {
                 return Err(SynchronizationError::Barrier {
                     instruction: self.instruction,
                     reason: "requires separate scale transfers after two input slots and their barriers",
@@ -3486,12 +3524,57 @@ impl ProductSynchronization {
             }
         }
 
-        let start = ProductBarrier::Rows.offset(self.stages);
-        let row_slots = start..start + ProductBarrier::Rows.slots(self.stages);
-        let expected = (0..count).map(|slot| match slot {
-            0 => rows / 32,
-            _ if row_slots.contains(&slot) => ProductBarrier::Rows.arrivals(),
-            _ => 1,
+        // Emission addresses the barriers by these offsets. Derive the owners of each slot from them and not from the
+        // emitted order or the arrivals of the roles, which this check has to verify.
+        let barriers = [
+            (ProductBarrier::Initial, rows / 32),
+            (ProductBarrier::Input, 1),
+            (ProductBarrier::Projection, 1),
+            (ProductBarrier::Rows, 128 / 32),
+            (ProductBarrier::Release, 1),
+        ];
+        let mut expected = vec![1; ProductBarrier::count(self.stages) + transfers];
+        for (barrier, owners) in barriers {
+            let first = barrier.offset(self.stages);
+            expected[first..first + barrier.slots(self.stages)].fill(owners);
+        }
+        if !arrivals.eq(expected) {
+            return Err(SynchronizationError::Barrier {
+                instruction: self.instruction,
+                reason: "requires an arrival from each owner of every product barrier",
+            });
+        }
+        Ok(())
+    }
+
+    /// Checks the block of a ring whose products keep their sums in registers. The first `warps` warps compute, and the
+    /// next one copies. The copy issuer arrives at every input barrier and each computation warp at every release
+    /// barrier.
+    ///
+    /// # Parameters
+    ///
+    ///   - `threads`: Number of threads in the emitted block.
+    ///   - `warps`: Number of computation warps that the layout of the products requires.
+    ///   - `arrivals`: Slot and arrival count of each emitted barrier.
+    pub(super) fn validate_register_participants(
+        &self,
+        threads: u32,
+        warps: usize,
+        arrivals: impl Iterator<Item = (usize, usize)>,
+    ) -> Result<(), SynchronizationError> {
+        if self.roles != ProductRoles::separate(AccumulatorStorage::Registers, 32 * warps as u32)
+            || self.roles.threads() != threads
+        {
+            return Err(SynchronizationError::Barrier {
+                instruction: self.instruction,
+                reason: "requires a separate copy warp after the computation warps",
+            });
+        }
+
+        // As in `Self::validate_participants`, derive the owners without the arrivals of the roles.
+        let expected = [(ProductBarrier::Input, 1), (ProductBarrier::Release, warps)];
+        let expected = expected.into_iter().flat_map(|(barrier, owners)| {
+            (0..barrier.slots(self.stages)).map(move |slot| (barrier.offset(self.stages) + slot, owners))
         });
         if !arrivals.eq(expected) {
             return Err(SynchronizationError::Barrier {
@@ -3704,7 +3787,7 @@ impl ProductSynchronization {
             return self.simulate_explicit(copy, early);
         }
 
-        if self.rows.first() == Some(&ProductAction::Initialize { warps: 8 }) {
+        if self.roles.arrivals(ProductBarrier::Initial) == 8 {
             return self.simulate_paired_rows(copy);
         }
 
@@ -3780,7 +3863,8 @@ impl ProductSynchronization {
             });
         };
 
-        if initial_warps != initialize.barrier().arrivals() || warps != publish.barrier().arrivals() {
+        if initial_warps != self.roles.arrivals(initialize.barrier()) || warps != self.roles.arrivals(publish.barrier())
+        {
             return Err(SynchronizationError::Barrier {
                 instruction,
                 reason: "requires publication by all four warps",
@@ -4677,6 +4761,8 @@ mod tests {
 
     use ryft_core::{AtomId, DataType, Layout, RegionId, StridedLayout};
 
+    use crate::kernels::gpu::scheduling::{WarpLayout, WarpRole};
+
     use super::StoreAction::{
         BeginDrain, BeginProgram, BeginUpdates, Defer, EndUpdates, Join, JoinPair, Load, Multiply, Release, Wait,
     };
@@ -4696,6 +4782,11 @@ mod tests {
     /// Selects an exact byte interval in the fixture's byte buffers.
     fn transform(start: usize, size: usize) -> ArrayReferenceTransform {
         ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(start, size, 1)] }
+    }
+
+    /// Returns the roles of a block with `rows` computation threads, a matrix warp and a copy warp.
+    fn specialized_roles(rows: u32) -> ProductRoles {
+        ProductRoles::separate(AccumulatorStorage::TensorMemory, rows)
     }
 
     /// Declares both byte buffers and auxiliary scratch for an independent copy.
@@ -4820,7 +4911,7 @@ mod tests {
 
     /// Records an issue, commit and wait by the elected thread followed by CTA publication.
     fn tensor_completion(synchronization: &mut CtaSynchronization, start: usize, token: ValueId, accumulate: bool) {
-        let issuer = tensor_issuer(synchronization.participants().get());
+        let issuer = synchronization.roles().issuers().start;
         synchronization
             .record(
                 issuer,
@@ -4861,7 +4952,7 @@ mod tests {
     ) -> CtaSynchronization {
         let mut result = CtaSynchronization::new(original.participants(), original.storage.clone())
             .unwrap()
-            .with_specialized_warps(original.specialized);
+            .with_roles(original.roles.clone());
         for (thread, events) in original.events.iter().enumerate() {
             for index in events {
                 let (instruction, event) = &original.records[*index].operation;
@@ -4917,6 +5008,21 @@ mod tests {
     #[test]
     fn test_cta_synchronization_participants() {
         assert_eq!(fixture(128).participants(), NonZeroU32::new(128).unwrap());
+    }
+
+    #[test]
+    fn test_cta_synchronization_validate_block_barrier() {
+        let synchronization = fixture(160);
+        assert_eq!(synchronization.validate_block_barrier(instruction(1), &(0..160)), Ok(()));
+        for active in [0..128, 128..160, 0..1] {
+            assert_eq!(
+                synchronization.validate_block_barrier(instruction(1), &active),
+                Err(SynchronizationError::Barrier {
+                    instruction: instruction(1),
+                    reason: "requires every thread of the block to reach it",
+                }),
+            );
+        }
     }
 
     #[test]
@@ -5174,7 +5280,7 @@ mod tests {
         assert_eq!(fixture(192).record(159, instruction(0), copy.clone()), Ok(()));
 
         // With specialization the issue warp no longer copies tiles or stores results.
-        let mut synchronization = fixture(192).with_specialized_warps(true);
+        let mut synchronization = fixture(192).with_roles(specialized_roles(128));
         assert_eq!(
             synchronization.record(159, instruction(0), copy),
             Err(SynchronizationError::Copy {
@@ -5219,10 +5325,68 @@ mod tests {
 
         // A second group of row warps moves the matrix warp past both groups.
         for (threads, issuer) in [(192, 128), (320, 256)] {
-            let mut synchronization = fixture(threads).with_specialized_warps(true);
+            let mut synchronization = fixture(threads).with_roles(specialized_roles(issuer));
             let wait = SynchronizationEvent::WaitTensorMemory { token: value(4) };
             assert_eq!(synchronization.record(issuer, instruction(3), wait), Ok(()));
         }
+    }
+
+    #[test]
+    fn test_cta_synchronization_record_copy_warp() {
+        // Ring copies of a product with a deferred store come from the last warp of the first warpgroup.
+        let copy = SynchronizationEvent::AsyncCopy {
+            source: (value(0), transform(0, 16)),
+            destination: (value(1), transform(0, 16)),
+        };
+        let deferred = ProductRoles::shared(AccumulatorStorage::TensorMemory, 128).with_store_warpgroup();
+        let hopper = ProductRoles::separate(AccumulatorStorage::Registers, 128);
+        let warps = ProductRoles::separate(AccumulatorStorage::Registers, 64);
+        for (roles, copies) in [(deferred, 96..128), (hopper, 128..160), (warps, 64..96)] {
+            // The producers that lowering selects must satisfy the check for every count.
+            let mut synchronization = fixture(roles.threads()).with_roles(roles.clone());
+            for count in [32, 64, roles.threads()] {
+                let producers = roles.copy_threads(count);
+                assert_eq!(producers, copies);
+                let producers = producers.start as usize..producers.end as usize;
+                assert_eq!(synchronization.record_threads(producers, instruction(0), copy.clone()), Ok(()));
+            }
+
+            for thread in [copies.start - 1, copies.end].into_iter().filter(|&thread| thread < roles.threads()) {
+                assert_eq!(
+                    synchronization.record(thread, instruction(1), copy.clone()),
+                    Err(SynchronizationError::Copy {
+                        instruction: instruction(1),
+                        reason: "asynchronous copies require the last warp of a specialized CTA",
+                    }),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_cta_synchronization_record_accumulator_storage() {
+        // A block larger than one warpgroup holds the sums of one family only.
+        let deferred = ProductRoles::shared(AccumulatorStorage::TensorMemory, 128).with_store_warpgroup();
+        for roles in [specialized_roles(128), specialized_roles(256), deferred] {
+            let mut synchronization = fixture(roles.threads()).with_roles(roles);
+            assert_eq!(
+                synchronization.record_threads(0..128, instruction(0), SynchronizationEvent::WgmmaCommit),
+                Err(SynchronizationError::Wgmma {
+                    instruction: instruction(0),
+                    reason: "requires exactly one complete 128-thread warpgroup",
+                }),
+            );
+        }
+
+        let mut synchronization = fixture(160).with_roles(ProductRoles::separate(AccumulatorStorage::Registers, 128));
+        assert_eq!(
+            synchronization.record(0, instruction(0), SynchronizationEvent::StoreTensorMemory { value: value(3) }),
+            Err(SynchronizationError::TensorMemory {
+                value: value(3),
+                instruction: instruction(0),
+                reason: "requires a computation warp in a 128-thread or specialized CTA",
+            }),
+        );
     }
 
     #[test]
@@ -5596,7 +5760,7 @@ mod tests {
     #[test]
     fn test_cta_synchronization_simulate_specialized_tile_reuse() {
         let mut synchronization = with_storage(192, [(value(2), ArrayType::new_static(DataType::F32, [128, 8]))])
-            .with_specialized_warps(true);
+            .with_roles(specialized_roles(128));
 
         for thread in 0..32 {
             synchronization
@@ -6271,6 +6435,75 @@ mod tests {
                 reason: "reaches a CTA barrier before matrix groups are waited",
             }),
         );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_wgmma_copy_warp() {
+        // The copy warp owns the transaction barrier. The 128 threads that hold the sum wait for the tile and issue the
+        // product, which the copy warp never does.
+        let record = |waits: bool, issuing: Range<usize>| {
+            let accumulator = ArrayType::new_static(DataType::U8, [16]);
+            let roles = ProductRoles::separate(AccumulatorStorage::Registers, 128);
+            let copies = roles.copy_issuer();
+            let mut synchronization = with_storage(160, [(value(2), accumulator)]).with_roles(roles);
+            let barrier = value(5);
+            let initialize = SynchronizationEvent::InitializeBarrier { barrier, arrival_count: 1 };
+            let expect = SynchronizationEvent::ArriveExpectTransaction { barrier, bytes: 16 };
+            let copy = SynchronizationEvent::TmaCopy {
+                barrier,
+                source: (value(0), transform(0, 16)),
+                destination: (value(1), transform(0, 16)),
+            };
+            let wait = SynchronizationEvent::WaitBarrier { barrier, generation: 0 };
+            let invalidate = SynchronizationEvent::InvalidateBarrier { barrier };
+            synchronization.record_uniform(instruction(0), SynchronizationEvent::AsyncProxyFence)?;
+            synchronization.record(copies, instruction(1), initialize)?;
+            synchronization.record_uniform(instruction(2), SynchronizationEvent::Barrier { site: 2 })?;
+            synchronization.record(copies, instruction(3), expect)?;
+            synchronization.record(copies, instruction(4), copy)?;
+            if waits {
+                synchronization.record_threads(0..128, instruction(5), wait)?;
+            }
+            synchronization.record_uniform(instruction(6), SynchronizationEvent::Barrier { site: 6 })?;
+            synchronization
+                .record_uniform(instruction(7), SynchronizationEvent::WgmmaFence { accumulator: value(2) })?;
+            synchronization.record_threads(issuing, instruction(8), matrix_issue())?;
+            synchronization.record_uniform(instruction(9), SynchronizationEvent::WgmmaCommit)?;
+            synchronization.record_uniform(instruction(10), SynchronizationEvent::WgmmaWait { remaining: 0 })?;
+            synchronization.record_uniform(instruction(11), SynchronizationEvent::Barrier { site: 11 })?;
+            synchronization.record(copies, instruction(12), invalidate)?;
+            synchronization.simulate().map(|trace| trace.len())
+        };
+
+        // Six events of each computation thread, three barriers of the block and four events of the copy warp.
+        assert_eq!(record(true, 0..128), Ok(6 * 128 + 3 * 160 + 4));
+
+        // A barrier of the block does not replace the wait for the tile.
+        assert_eq!(
+            record(false, 0..128),
+            Err(SynchronizationError::Wgmma {
+                instruction: instruction(8),
+                reason: "matrix issue accesses an unpublished transaction",
+            }),
+        );
+
+        // A product needs all threads that hold the sum and no others.
+        assert_eq!(
+            record(true, 0..96),
+            Err(SynchronizationError::Wgmma {
+                instruction: instruction(8),
+                reason: "deadlocks on non-uniform collective participation",
+            }),
+        );
+        for issuing in [0..160, 128..160] {
+            assert_eq!(
+                record(true, issuing),
+                Err(SynchronizationError::Wgmma {
+                    instruction: instruction(8),
+                    reason: "requires exactly one complete 128-thread warpgroup",
+                }),
+            );
+        }
     }
 
     #[test]
@@ -8422,40 +8655,99 @@ mod tests {
     }
 
     #[test]
+    fn test_product_synchronization_validate_register_participants() {
+        let roles = ProductRoles::separate(AccumulatorStorage::Registers, 128);
+        let pipeline = ProductSynchronization::new(instruction(1), 2, roles);
+
+        // Each of the two slots has an input barrier and a release barrier.
+        let offsets = [ProductBarrier::Input, ProductBarrier::Release].map(|barrier| barrier.offset(2));
+        let arrivals = |input, release| {
+            offsets
+                .into_iter()
+                .zip([input, release])
+                .flat_map(|(first, count)| [(first, count), (first + 1, count)])
+        };
+        assert_eq!(pipeline.validate_register_participants(160, 4, arrivals(1, 4)), Ok(()));
+        let error = |reason| Err(SynchronizationError::Barrier { instruction: instruction(1), reason });
+        let arrivals_error = error("requires an arrival from each owner of every product barrier");
+        for (input, release) in [(2, 4), (1, 3), (1, 5), (4, 1)] {
+            assert_eq!(pipeline.validate_register_participants(160, 4, arrivals(input, release)), arrivals_error);
+        }
+        assert_eq!(pipeline.validate_register_participants(160, 4, [].into_iter()), arrivals_error);
+
+        // The block must have the computation warps of the layout and one more.
+        let roles_error = error("requires a separate copy warp after the computation warps");
+        assert_eq!(pipeline.validate_register_participants(128, 4, arrivals(1, 4)), roles_error);
+        assert_eq!(pipeline.validate_register_participants(160, 2, arrivals(1, 2)), roles_error);
+        let shared = ProductRoles::shared(AccumulatorStorage::Registers, 160);
+        let shared = ProductSynchronization::new(instruction(1), 2, shared);
+        assert_eq!(shared.validate_register_participants(160, 4, arrivals(1, 4)), roles_error);
+    }
+
+    #[test]
     fn test_product_synchronization_validate_participants() {
-        let pipeline = ProductSynchronization::new(instruction(1), 2);
-        let check = |matrix, copy, scales, counts: &[usize]| {
-            pipeline.validate_participants(192, matrix, copy, 128, scales, counts.iter().copied())
+        let mut pipeline = ProductSynchronization::new(instruction(1), 2, specialized_roles(128));
+        let check = |pipeline: &ProductSynchronization, matrix, scales, counts: &[usize]| {
+            pipeline.validate_participants(192, matrix, 128, scales, counts.iter().copied())
         };
 
         // Initial, two inputs, two projections, two sets of rows, two releases and two scale copies.
         let mut counts = [4, 1, 1, 1, 1, 4, 4, 1, 1, 1, 1];
         let scaled = || Some((9..11, true));
-        assert_eq!(check(128..129, 160, None, &counts[..9]), Ok(()));
-        assert_eq!(check(128..160, 160, scaled(), &counts), Ok(()));
-        assert_eq!(check(128..160, 160, Some((9..10, false)), &counts[..10]), Ok(()));
-        assert!(check(128..160, 160, None, &counts[..9]).is_err());
-        assert!(check(128..129, 160, scaled(), &counts).is_err());
-        assert!(check(128..160, 128, scaled(), &counts).is_err());
-        assert!(check(128..160, 160, Some((8..10, true)), &counts).is_err());
-        assert!(check(128..160, 160, Some((9..12, true)), &counts).is_err());
-        assert!(check(128..160, 160, scaled(), &counts[..10]).is_err());
+        assert_eq!(check(&pipeline, 1, None, &counts[..9]), Ok(()));
+        assert_eq!(check(&pipeline, 32, scaled(), &counts), Ok(()));
+        assert_eq!(check(&pipeline, 32, Some((9..10, false)), &counts[..10]), Ok(()));
+        assert!(check(&pipeline, 32, None, &counts[..9]).is_err());
+        assert!(check(&pipeline, 1, scaled(), &counts).is_err());
+        assert!(check(&pipeline, 32, Some((8..10, true)), &counts).is_err());
+        assert!(check(&pipeline, 32, Some((9..12, true)), &counts).is_err());
+        assert!(check(&pipeline, 32, scaled(), &counts[..10]).is_err());
         for slot in 0..counts.len() {
             counts[slot] += 1;
-            assert!(check(128..160, 160, scaled(), &counts).is_err());
+            assert!(check(&pipeline, 32, scaled(), &counts).is_err());
             counts[slot] -= 1;
         }
 
-        let paired = |threads, counts: &[usize]| {
-            pipeline.validate_participants(threads, 256..288, 288, 256, None, counts.iter().copied())
-        };
+        // Counts of the right groups in the wrong order would make the projections wait for four warps.
+        let mut exchanged = counts;
+        exchanged[3..7].rotate_left(2);
+        let arrivals_error = Err(SynchronizationError::Barrier {
+            instruction: instruction(1),
+            reason: "requires an arrival from each owner of every product barrier",
+        });
+        assert_eq!(check(&pipeline, 1, None, &exchanged[..9]), arrivals_error);
+        assert_eq!(check(&pipeline, 32, scaled(), &exchanged), arrivals_error);
+
+        // The warps that serve the rows must be separate and in the expected order.
+        let swapped = WarpLayout::new(|roles| {
+            roles.assign(WarpRole::Rows, 0..4)?;
+            roles.assign(WarpRole::Copy, 4..5)?;
+            roles.assign(WarpRole::Matrix, 5..6)
+        });
+        for roles in [
+            ProductRoles::shared(AccumulatorStorage::TensorMemory, 192),
+            specialized_roles(128).with_layout(&swapped.unwrap()),
+        ] {
+            pipeline.roles = roles;
+            assert_eq!(
+                check(&pipeline, 1, None, &counts[..9]),
+                Err(SynchronizationError::Barrier {
+                    instruction: instruction(1),
+                    reason: "requires separate matrix and copy warps after the computation warps",
+                }),
+            );
+        }
+
+        pipeline.roles = specialized_roles(256);
+        let paired =
+            |threads, counts: &[usize]| pipeline.validate_participants(threads, 32, 256, None, counts.iter().copied());
         assert!(paired(320, &counts[..9]).is_err());
         counts[0] = 8;
         assert_eq!(paired(320, &counts[..9]), Ok(()));
         assert!(paired(192, &counts[..9]).is_err());
-        let three = ProductSynchronization::new(instruction(1), 3);
+        let three = ProductSynchronization::new(instruction(1), 3, specialized_roles(128));
         let arrivals = [4, 1, 1, 1, 1, 1, 4, 4, 1, 1, 1, 1].into_iter();
-        assert!(three.validate_participants(192, 128..160, 160, 128, Some((11..12, false)), arrivals).is_err());
+        assert!(three.validate_participants(192, 32, 128, Some((11..12, false)), arrivals).is_err());
     }
 
     #[test]
@@ -8473,7 +8765,7 @@ mod tests {
         assert_eq!(reserve(0..4096, 4096..8192, 2048, 8192, 8200, 24584), None);
         assert_eq!(reserve(0..4096, 4096..8192, usize::MAX, 8192, 8192, 24576), None);
 
-        let mut sync = ProductSynchronization::new(instruction(1), 3);
+        let mut sync = ProductSynchronization::new(instruction(1), 3, specialized_roles(128));
         for action in [
             ProductAction::WaitForReuse,
             ProductAction::Copy { expected: 8192, transferred: 8192 },
@@ -8521,7 +8813,7 @@ mod tests {
 
     #[test]
     fn test_product_synchronization_validate_columns() {
-        let pipeline = ProductSynchronization::new(instruction(1), 2);
+        let pipeline = ProductSynchronization::new(instruction(1), 2, specialized_roles(128));
         let sum = Some(128..256);
         assert_eq!(pipeline.validate_columns(256, Some(0..64), [64..96, 96..128], sum.clone(), 32), Ok(()));
 
@@ -8546,7 +8838,7 @@ mod tests {
 
     #[test]
     fn test_product_synchronization_simulate() {
-        let mut pipeline = ProductSynchronization::new(instruction(1), 3);
+        let mut pipeline = ProductSynchronization::new(instruction(1), 3, specialized_roles(128));
         for action in [
             ProductAction::WaitForReuse,
             ProductAction::Copy { expected: 128, transferred: 128 },
@@ -8605,7 +8897,7 @@ mod tests {
     fn test_product_synchronization_simulate_single_product() {
         let copies = [ProductAction::WaitForReuse, ProductAction::Copy { expected: 128, transferred: 128 }];
         let run = |stages, actions: &[ProductAction]| {
-            let mut pipeline = ProductSynchronization::new(instruction(1), stages);
+            let mut pipeline = ProductSynchronization::new(instruction(1), stages, specialized_roles(128));
             for &action in copies.iter().chain(actions) {
                 pipeline.record(action);
             }
@@ -8662,7 +8954,7 @@ mod tests {
 
     #[test]
     fn test_product_synchronization_simulate_paired_rows() {
-        let mut pipeline = ProductSynchronization::new(instruction(1), 3);
+        let mut pipeline = ProductSynchronization::new(instruction(1), 3, specialized_roles(256));
         for action in [
             ProductAction::WaitForReuse,
             ProductAction::Copy { expected: 128, transferred: 128 },
@@ -8731,7 +9023,7 @@ mod tests {
         let accumulate = ProductAction::Accumulate;
         let drain = ProductAction::Drain;
         let run = |stages, actions: &[ProductAction]| {
-            let mut ring = ProductSynchronization::new(instruction(1), stages);
+            let mut ring = ProductSynchronization::new(instruction(1), stages, specialized_roles(128));
             for &action in actions {
                 ring.record(action);
                 ring.record_election(ProductRole::Copy);
@@ -8746,7 +9038,7 @@ mod tests {
         // signals or invalidates the barriers. The actions are in the order of emission, so an election of the product
         // warp follows the last wait of the copy warp.
         for missing in [reuse, drain, input] {
-            let mut ring = ProductSynchronization::new(instruction(1), 2);
+            let mut ring = ProductSynchronization::new(instruction(1), 2, specialized_roles(128));
             for action in [reuse, copy, drain, input, accumulate] {
                 ring.record(action);
                 if action.is_wait() && action != missing {
@@ -8760,7 +9052,7 @@ mod tests {
         }
 
         // An election of one warp does not hold the threads of the other one.
-        let mut ring = ProductSynchronization::new(instruction(1), 2);
+        let mut ring = ProductSynchronization::new(instruction(1), 2, specialized_roles(128));
         ring.record(reuse);
         ring.record_election(ProductRole::Product);
         for action in [copy, drain, input] {
@@ -8818,7 +9110,7 @@ mod tests {
         let drain_left = ProductAction::DrainLeft;
         let drain = ProductAction::Drain;
         let run = |stages, copies: &[ProductAction], products: &[ProductAction], drains: &[ProductAction]| {
-            let mut ring = ProductSynchronization::new(instruction(1), stages);
+            let mut ring = ProductSynchronization::new(instruction(1), stages, specialized_roles(128));
             for &action in [copies, products, drains].into_iter().flatten() {
                 ring.record(action);
                 ring.record_election(ProductRole::Copy);
@@ -8835,7 +9127,7 @@ mod tests {
 
         // The copy warp waits again before it refills the right input, which takes a second election.
         for missing in [left, reuse, input, drain] {
-            let mut ring = ProductSynchronization::new(instruction(1), 2);
+            let mut ring = ProductSynchronization::new(instruction(1), 2, specialized_roles(128));
             for action in copies.into_iter().chain(drains).chain(products) {
                 ring.record(action);
                 if action.is_wait() && ![missing, drain_left].contains(&action) {
