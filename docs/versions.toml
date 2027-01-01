@@ -10,5 +10,5 @@
 # sha256 = "<SHA-256 digest of ryft-guide-v<version>.tar.gz>"
 
 [[versions]]
-version = "0.0.5"
-sha256 = "019e9381e52d4c0a5e5b06eb0512ffa640bcb01cc6b94d648080c7f86abe5f08"
+version = "0.0.6"
+sha256 = "773d3133b8773997c790ac931c34bdc9a9a636835a25dbc145ec86907f27d9ca"
