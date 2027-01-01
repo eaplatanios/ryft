@@ -141,7 +141,7 @@ executes no kernel. That example checks the kernel separately with the host inte
 
 ## Evidence
 
-The Mac runs used commit `b56865788`. The DGX Spark runs used four commits, `34340a913` for the first runs, then
+The Mac runs used commit `b56865788`. Checks S1–S8 on DGX Spark used `34340a913` for the first runs, then
 `2daf8f07d` and `b56865788`, and `702f45c11` for the last runs, among them the second run of `session-platform` in S2.
 Those runs took place on 2026-12-19 (UTC) and used XLA revision `81e0dbf11b26`. S9 used commit
 `2a413e018` and XLA revision `4bc010d082a2` on 2026-12-31 (UTC). Every run had uncommitted changes in the working tree,
@@ -210,6 +210,10 @@ The following sources document limitations and CI coverage for combinations with
 | A6 | The [kernel compilers](../kernels/using-kernels-in-programs.md#compiling-the-call) target GPUs. The CPU can interpret a kernel on host arrays and trace a call for XLA, but Ryft supplies no compiler targeting XLA CPU. |
 | C1 | The CI workflow [`docs.yaml`](https://github.com/eaplatanios/ryft/blob/main/.github/workflows/docs.yaml) invokes `check host` and `check xla-cpu` on `ubuntu-latest` for each pull request and push to `main`. The jobs run the `run` cases and verify expected failures. They type-check `check-only` cases. For cases that need a special environment, they skip execution and type-check only those that allow it. This page has no recorded result of either job. |
 | C2 | When it is dispatched by hand, [`build_ryft_xla_sys.yaml`](https://github.com/eaplatanios/ryft/blob/main/.github/workflows/build_ryft_xla_sys.yaml) runs the `ryft-pjrt` library tests against the published Windows archive. This page has no recorded result of it. |
+
+The manual [GPU probes](https://github.com/eaplatanios/ryft/blob/main/.github/workflows/gpu_probes.yaml) run selected
+Mosaic GPU tests on an H100 with CUDA 12 and CUDA 13. The CUDA 13 job also exercises cuTile. Both jobs run Compute
+Sanitizer and compare the reported leaks with a control that loads the same plugin.
 
 The native build workflow also builds every published archive and plugin and runs Rust tests against them. Its GPU
 jobs test the Triton compiler in each GPU archive and leave execution on GPU hardware untested. The [conformance

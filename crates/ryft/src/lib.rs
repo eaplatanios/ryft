@@ -17,9 +17,9 @@
 //! The `checkpoints` feature exposes `ryft::checkpoints`, which saves and restores training state with safetensors.
 //! With `xla`, you can save and restore device arrays directly. The `zarr` feature enables `checkpoints` and adds
 //! Zarr support. Enable `zstd` to compress Zarr chunks with Zstandard. The `object-store` feature exposes
-//! `ryft::ObjectStoreFileSystem`, which stores files and checkpoints in object stores such as S3. The `hugging-face`
-//! feature exposes `ryft::HuggingFaceFileSystem`, which reads and writes models and datasets on the Hugging Face Hub.
-//! Neither of them enables `checkpoints`.
+//! `ryft::ObjectStoreFileSystem`, which stores files and checkpoints in object stores such as S3. Enable `s3` to open
+//! `s3://` URLs with [`FileSystemPath::parse`]. The `hugging-face` feature exposes `ryft::HuggingFaceFileSystem`, which
+//! reads and writes models and datasets on the Hugging Face Hub. Enable `checkpoints` separately for checkpointing.
 //!
 //! The `datasets` feature exposes `ryft::datasets`, which shuffles, packs and loads training examples. It reads JSON
 //! Lines, Parquet and Arrow files. With `hugging-face`, it also opens datasets on the Hugging Face Hub by their names.

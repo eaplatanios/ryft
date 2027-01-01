@@ -164,6 +164,16 @@ session keeps its placement comparison enabled.
 Each process should print `total = [10.0]`. The local sums are 3 and 7, so their sum is 10 on both GPUs. The GPU example
 type-checked with `xla` alone. A build with `cuda-13` and a run on two GPUs remain unverified.
 
+### Running Native Kernels
+
+A program can include native kernels when its mesh spans processes. Values created through an array's `domain()`,
+such as an optimizer's step counter, use the mesh of the array even if the session has no default mesh.
+
+For a kernel that reads or writes another device's memory directly, the devices must be able to map each other's
+memory. Across processes, a peer can access only the other device's outputs. See [Exchanging Data Across
+Processes](../kernels/mosaic-gpu.md#exchanging-data-across-processes) for the Mosaic GPU requirements. When the
+devices cannot map each other's memory, use collectives to exchange the data.
+
 ## Further Examples
 
 - [Manual Parallelism with `shard_map`](manual-parallelism-with-shard-map.md) explains manual axes and collectives
