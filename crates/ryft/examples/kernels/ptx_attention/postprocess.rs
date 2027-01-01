@@ -20,7 +20,11 @@
 //! With [`Mask::Lengths`](super::workload::Mask::Lengths), a tile without tokens becomes zero without a look at its
 //! accumulator.
 //!
-//! There are three differences. The score scale of this example is one, so [`FlashAttention`] does not multiply by it.
+//! The picture shows the order of [`TileOrder::Block`]. On DGX Spark, the backward kernel computes the cotangents of
+//! the keys and values completely, so only the kernel for the queries runs there, with another order of the tile.
+//!
+//! There are three differences from FlashAttention-4. The score scale of this example is one, so [`FlashAttention`]
+//! does not multiply by it.
 //! The query kernel omits a second barrier and a fence for asynchronous copies, because both of its accesses to shared
 //! memory are ordinary loads and stores. A warp barrier follows the loads of a row to keep them together.
 
@@ -31,7 +35,7 @@ use ryft::cuda::kernels::ptx::{
 };
 use ryft::cuda::{CudaKernelArgument, CudaTensorMapSwizzle};
 
-use super::workload::{Array, Arrays, CHANNELS, TILE_ROWS, TILE_VALUES, Workload};
+use super::workload::{Array, Arrays, CHANNELS, ProductMemory, TILE_ROWS, TILE_VALUES, Workload};
 
 /// Number of threads that share one row while they write the array. Each of them holds eight consecutive values.
 const ROW_THREADS: u32 = 16;
@@ -90,8 +94,9 @@ impl ConversionFormulas for FlashAttention {
 
 /// Order of the values in an accumulation tile of 128 rows and 128 columns.
 ///
-/// The backward kernel adds fragments of tensor memory to a tile without rearranging them. Four consecutive columns of
-/// one row are always adjacent, and the same columns of the next row follow them.
+/// The backward kernel adds the results of the matrix products to a tile without rearranging them. Four values of one
+/// row are always adjacent, and the same columns of the next row follow them. On B200, the four columns are
+/// consecutive.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum TileOrder {
     /// One block accumulates all 128 rows. Column group `c / 4` starts at value `512 * (c / 4)`.
@@ -100,12 +105,20 @@ pub(super) enum TileOrder {
     /// Each block of a cluster accumulates 64 rows, which fill one half of the tile. Within a half, the groups of the
     /// first 64 columns alternate with those of the last 64 columns.
     Pair,
+
+    /// The warps of a block add their results of `mma.sync` as they are, to 64 rows at a time. Every thread holds two
+    /// neighboring columns of the rows `r` and `r + 8`, and each of these four values goes to its own 256 values.
+    Fragment,
 }
 
 impl TileOrder {
     /// Returns the order of the tiles of an accumulator.
-    pub(super) fn new(accumulator: Array) -> Self {
-        if accumulator == Array::QueryAccumulator { Self::Pair } else { Self::Block }
+    pub(super) fn new(workload: &Workload, accumulator: Array) -> Self {
+        match (accumulator, workload.product_memory()) {
+            (Array::QueryAccumulator, ProductMemory::TensorMemory) => Self::Pair,
+            (Array::QueryAccumulator, ProductMemory::Registers) => Self::Fragment,
+            _ => Self::Block,
+        }
     }
 
     /// Returns the part of the offset of a value that depends on its row.
@@ -113,6 +126,9 @@ impl TileOrder {
         match self {
             Self::Block => row * 4,
             Self::Pair => (row / 64) * (TILE_VALUES / 2) + (row % 64) * 4,
+            Self::Fragment => {
+                (row / 64) * (TILE_VALUES / 2) + (row / 8 % 2) * 512 + (row / 16 % 4) * 32 + (row % 8) * 4
+            }
         }
     }
 
@@ -121,6 +137,23 @@ impl TileOrder {
         match self {
             Self::Block => column / 4 * 512 + column % 4,
             Self::Pair => column / 64 * 256 + column % 64 / 4 * 512 + column % 4,
+            Self::Fragment => column / 64 * 128 + column % 64 / 8 * 1024 + column % 2 * 256 + column % 8 / 2,
+        }
+    }
+
+    /// Returns the first column of vector `index` of a row. A row consists of 32 vectors with four adjacent values.
+    const fn vector_column(self, index: u32) -> u32 {
+        match self {
+            Self::Block | Self::Pair => index * 4,
+            Self::Fragment => index / 2 * 8 + index % 2,
+        }
+    }
+
+    /// Returns the vector that contains the column, and its position in the vector.
+    const fn vector_position(self, column: u32) -> [u32; 2] {
+        match self {
+            Self::Block | Self::Pair => [column / 4, column % 4],
+            Self::Fragment => [column / 8 * 2 + column % 2, column % 8 / 2],
         }
     }
 }
@@ -131,9 +164,9 @@ pub(super) fn schedule(
     [accumulator, cotangent]: [Array; 2],
     formulas: &impl ConversionFormulas,
 ) -> Result<Program, Error> {
-    let order = TileOrder::new(accumulator);
+    let order = TileOrder::new(workload, accumulator);
     let mut signature = KernelSignature::new(match order {
-        TileOrder::Pair => "attention_postprocess_query",
+        TileOrder::Pair | TileOrder::Fragment => "attention_postprocess_query",
         TileOrder::Block => "attention_postprocess_key_value",
     });
 
@@ -156,7 +189,7 @@ pub(super) fn schedule(
         let source = k.parameter(accumulator).offset(start);
         let load = || {
             from_fn::<_, { CHANNELS as usize / 4 }, _>(|index| {
-                source.offset(order.column_offset(index as u32 * 4)).load_vector::<4>()
+                source.offset(order.column_offset(order.vector_column(index as u32))).load_vector::<4>()
             })
         };
 
@@ -168,8 +201,12 @@ pub(super) fn schedule(
         // Without it, `ptxas` mixes loads and conversions to save registers, and each thread waits for memory after a
         // few loads.
         k.warp_barrier();
-        let row = row.map(|sums| {
-            let [first, second, third, fourth] = sums.map(|sum| formulas.cotangent(sum));
+        let row = from_fn::<_, { CHANNELS as usize / 4 }, _>(|index| {
+            let [first, second, third, fourth] = from_fn(|offset| {
+                let [vector, position] = order.vector_position((index * 4 + offset) as u32);
+                formulas.cotangent(row[vector as usize][position as usize])
+            });
+
             [first.round_pair(second, Rounding::NearestEven), third.round_pair(fourth, Rounding::NearestEven)]
         });
 
@@ -208,6 +245,8 @@ pub(super) fn schedule(
 
 #[cfg(test)]
 mod tests {
+    use ryft::cuda::kernels::ptx::Target;
+
     use crate::graph::Kernel;
     use crate::tests::{float_bytes, launch};
 
@@ -219,6 +258,7 @@ mod tests {
         let (halves, groups, panels, rows) = match order {
             TileOrder::Block => (1, 32, 1, 128),
             TileOrder::Pair => (2, 16, 2, 64),
+            TileOrder::Fragment => return fragment_positions(),
         };
         let mut positions = Vec::new();
         for half in 0..halves {
@@ -231,6 +271,19 @@ mod tests {
                     }
                 }
             }
+        }
+        positions
+    }
+
+    /// Like [`positions`] for [`TileOrder::Fragment`]. The outermost loops select the instruction and the register of
+    /// a value, and the inner ones its warp and its thread.
+    fn fragment_positions() -> Vec<(u32, u32)> {
+        let mut positions = Vec::new();
+        for index in 0..TILE_VALUES {
+            let digit = |weight: u32, extent: u32| index / weight % extent;
+            let row = digit(8192, 2) * 64 + digit(32, 4) * 16 + digit(512, 2) * 8 + digit(4, 8);
+            let column = digit(128, 2) * 64 + digit(1024, 8) * 8 + digit(1, 4) * 2 + digit(256, 2);
+            positions.push((row, column));
         }
         positions
     }
@@ -288,12 +341,23 @@ mod tests {
     // Every value of a tile has its own offset, which is the sum of the offsets of its row and its column.
     #[test]
     fn test_tile_order_row_offset() {
-        for order in [TileOrder::Block, TileOrder::Pair] {
+        for order in [TileOrder::Block, TileOrder::Pair, TileOrder::Fragment] {
             let offsets = positions(order).into_iter().map(|(row, column)| {
                 let offset: u32 = order.row_offset(row);
                 offset + order.column_offset(column)
             });
             assert!(offsets.eq(0..TILE_VALUES), "{order:?}");
+        }
+    }
+
+    #[test]
+    fn test_tile_order_vector_position() {
+        for order in [TileOrder::Block, TileOrder::Pair, TileOrder::Fragment] {
+            for column in 0..CHANNELS {
+                let [vector, position] = order.vector_position(column);
+                let start = order.column_offset(order.vector_column(vector));
+                assert_eq!(start + position, order.column_offset(column), "{order:?}, column {column}");
+            }
         }
     }
 
@@ -307,6 +371,16 @@ mod tests {
                 let kernel = Kernel::PostprocessQuery;
                 check_program(workload, kernel, query_arguments, arrays, TileOrder::Pair, pack_factor);
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a DGX Spark and `ptxas`"]
+    fn test_query_program_registers_on_device() {
+        for (tokens, heads) in [(64, 1), (192, 2), (2048, 8), (8192, 8)] {
+            let workload = Workload::for_target(Target::Sm121, tokens, 4 * heads, heads, 128).unwrap();
+            let kernel = Kernel::PostprocessQuery;
+            check_program(workload, kernel, query_arguments, QUERY_ARRAYS, TileOrder::Fragment, 4);
         }
     }
 

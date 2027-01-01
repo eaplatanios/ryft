@@ -140,7 +140,7 @@ use ryft::cuda::kernels::ptx::{
 };
 use ryft::cuda::{CudaKernelArgument, CudaKernelLauncher, CudaTensorMapSwizzle};
 
-use super::workload::{Array, Arrays, CHANNELS, HEADS_PER_GROUP, TILE_ROWS, TILE_VALUES, Workload};
+use super::workload::{Array, Arrays, CHANNELS, HEADS_PER_GROUP, TILE_ROWS, TILE_VALUES, Tiles, Workload};
 
 /// Parts of a work tile that take turns on the tensor cores.
 pub(super) const STAGES: usize = 2;
@@ -175,9 +175,9 @@ const POWER_COEFFICIENTS: [f32; 4] = [0.077_119_09, 0.227_564_4, 0.695_146_14, 1
 
 /// Elementwise and row-wise expressions of the forward pass. The schedule decides which thread evaluates them and when.
 pub(super) trait ForwardFormulas {
-    /// Returns how many of the 128 keys of a block the row may attend to, counted from the first one. Zero or less
-    /// means none and 128 or more means all of them. The schedule only asks for the first key block that a work tile
-    /// visits.
+    /// Returns how many keys of a block the row may attend to, counted from the first one. Zero or less means none, and
+    /// the number of keys in the block or more means all of them. The schedule only asks for the first key block that
+    /// a work tile visits.
     fn visible_keys<'k>(&self, position: RowPosition<'k>) -> Value<'k, i32>;
 
     /// Chooses the shift of the exponents for a block of keys. `previous` is the reference that the last block
@@ -185,10 +185,14 @@ pub(super) trait ForwardFormulas {
     /// of earlier blocks can be missing if they did not change the shift.
     fn shift<'k>(&self, previous: Option<Value<'k, f32>>, maximum: Value<'k, f32>) -> RowShift<'k>;
 
-    /// Returns the probabilities of columns `column` and `column + 1` before normalization, unrounded. A hidden score
-    /// is negative infinity.
-    fn probability<'k>(&self, column: u32, scores: Value<'k, Pair<f32>>, shift: Value<'k, f32>)
-    -> Value<'k, Pair<f32>>;
+    /// Returns the probabilities of two neighboring columns before normalization, unrounded. A hidden score is negative
+    /// infinity. `is_emulated` tells whether the schedule prefers ordinary arithmetic to the unit for exponentials.
+    fn probability<'k>(
+        &self,
+        is_emulated: bool,
+        scores: Value<'k, Pair<f32>>,
+        shift: Value<'k, f32>,
+    ) -> Value<'k, Pair<f32>>;
 
     /// Returns whether the sums of earlier blocks have to be multiplied by `factor`.
     fn needs_correction<'k>(&self, factor: Value<'k, f32>) -> Predicate<'k>;
@@ -210,15 +214,19 @@ pub(super) struct RowPosition<'k> {
     /// Position of the work tile along the tokens.
     tile: Value<'k, u32>,
 
-    /// Row in the work tile, which is less than 256. Row `r` belongs to token `r / 4` of the tile and to query head
-    /// `r % 4` of the group.
+    /// Row in the work tile. Row `r` belongs to token `r / 4` of the tile and to query head `r % 4` of the group.
     row: Value<'k, u32>,
 
-    /// Block of 128 keys.
+    /// Block of keys.
     key_block: Value<'k, u32>,
 }
 
 impl<'k> RowPosition<'k> {
+    /// Creates a [`RowPosition`]. The [`Tiles`] of the workload define the extents of both kinds of tiles.
+    pub(super) fn new(tile: Value<'k, u32>, row: Value<'k, u32>, key_block: Value<'k, u32>) -> Self {
+        Self { tile, row, key_block }
+    }
+
     /// Returns the position of the work tile along the tokens.
     pub(super) fn tile(&self) -> Value<'k, u32> {
         self.tile
@@ -229,7 +237,7 @@ impl<'k> RowPosition<'k> {
         self.row
     }
 
-    /// Returns the block of 128 keys.
+    /// Returns the block of keys.
     pub(super) fn key_block(&self) -> Value<'k, u32> {
         self.key_block
     }
@@ -254,14 +262,27 @@ impl<'k> RowShift<'k> {
     pub(super) fn new(reference: Value<'k, f32>, shift: Value<'k, f32>, factor: Option<Value<'k, f32>>) -> Self {
         Self { reference, shift, factor }
     }
+
+    /// Returns the score that the exponents are relative to.
+    pub(super) fn reference(&self) -> Value<'k, f32> {
+        self.reference
+    }
+
+    /// Returns the finite shift for [`ForwardFormulas::probability`].
+    pub(super) fn shift(&self) -> Value<'k, f32> {
+        self.shift
+    }
+
+    /// Returns the factor for the sums of earlier blocks, or [`None`] in the first block.
+    pub(super) fn factor(&self) -> Option<Value<'k, f32>> {
+        self.factor
+    }
 }
 
-/// Returns two to the power of `exponents` for columns `column` and `column + 1`, emulated in some of the columns.
-///
-/// The choice balances the units of the hardware. It belongs to the schedule, so all formulas for the probabilities
-/// share this function.
-pub(super) fn power_of_two<'k>(column: u32, exponents: Value<'k, Pair<f32>>) -> Value<'k, Pair<f32>> {
-    if is_emulated(column) {
+/// Returns two to the power of `exponents`. The emulation balances the units of the hardware, so the schedule decides
+/// where it is used, and all formulas for the probabilities share this function.
+pub(super) fn power_of_two<'k>(is_emulated: bool, exponents: Value<'k, Pair<f32>>) -> Value<'k, Pair<f32>> {
+    if is_emulated {
         return emulated_exp2(exponents);
     }
 
@@ -271,17 +292,25 @@ pub(super) fn power_of_two<'k>(column: u32, exponents: Value<'k, Pair<f32>>) -> 
 
 /// Formulas of FlashAttention-4.
 #[derive(Copy, Clone, Debug)]
-pub(super) struct FlashAttention;
+pub(super) struct FlashAttention {
+    /// Extents of the tiles of the schedule.
+    tiles: Tiles,
+}
 
 impl FlashAttention {
     /// Increase of the maximum in base two up to which the old shift remains in use. Probabilities can then reach 2⁸
     /// before normalization, but most blocks of keys need no correction of the output.
     const MAXIMUM_INCREASE: f32 = 8.0;
+
+    /// Creates the formulas for the schedule of a workload.
+    pub(super) fn new(workload: &Workload) -> Self {
+        Self { tiles: workload.tiles() }
+    }
 }
 
 impl ForwardFormulas for FlashAttention {
     fn visible_keys<'k>(&self, position: RowPosition<'k>) -> Value<'k, i32> {
-        visible_keys(position.tile, position.row, position.key_block).reinterpret()
+        visible_keys(self.tiles, position.tile, position.row, position.key_block).reinterpret()
     }
 
     fn shift<'k>(&self, previous: Option<Value<'k, f32>>, maximum: Value<'k, f32>) -> RowShift<'k> {
@@ -302,12 +331,12 @@ impl ForwardFormulas for FlashAttention {
 
     fn probability<'k>(
         &self,
-        column: u32,
+        is_emulated: bool,
         scores: Value<'k, Pair<f32>>,
         shift: Value<'k, f32>,
     ) -> Value<'k, Pair<f32>> {
         let shift = -(shift * LOG2_E);
-        power_of_two(column, scores.mul_add(Pair::new(LOG2_E, LOG2_E), shift.pair(shift)))
+        power_of_two(is_emulated, scores.mul_add(Pair::new(LOG2_E, LOG2_E), shift.pair(shift)))
     }
 
     fn needs_correction<'k>(&self, factor: Value<'k, f32>) -> Predicate<'k> {
@@ -438,7 +467,7 @@ pub(super) fn sequence_visible_keys<I: Coordinate>(length: I, key_blocks: I) -> 
 
 /// Traces the kernel with the formulas of FlashAttention-4.
 pub(super) fn program(workload: &Workload) -> Result<Program, Error> {
-    schedule(workload, &FlashAttention)
+    schedule(workload, &FlashAttention::new(workload))
 }
 
 /// Traces the schedule with the given elementwise formulas.
@@ -994,7 +1023,9 @@ impl<'k> Block<'k> {
 
         let pairs = scores.as_chunks::<2>().0.iter().enumerate();
         let probabilities = pairs
-            .map(|(index, [first, second])| formulas.probability(2 * index as u32, first.pair(*second), shift.shift))
+            .map(|(index, [first, second])| {
+                formulas.probability(is_emulated(2 * index as u32), first.pair(*second), shift.shift)
+            })
             .collect::<Vec<_>>();
         self.publish(stage, &probabilities);
 
@@ -1268,8 +1299,8 @@ fn panel_layout(contracted: Dimension) -> SharedMatrixLayout {
 
 /// Returns the number of keys from the start of a block up to the token of a row, including that token. The row must
 /// not come before the block.
-fn visible_keys<I: Coordinate>(tile: I, row: I, key_block: I) -> I {
-    tile * TILE_TOKENS + row / HEADS_PER_GROUP + 1 - key_block * TILE_ROWS
+fn visible_keys<I: Coordinate>(tiles: Tiles, tile: I, row: I, key_block: I) -> I {
+    tile * tiles.forward_tokens() + row / HEADS_PER_GROUP + 1 - key_block * tiles.forward_keys()
 }
 
 /// Returns the maximum of a row of scores and of `previous`. Four partial results shorten the chain of dependent
@@ -1316,7 +1347,7 @@ fn round<'k>(pair: Value<'k, Pair<f32>>) -> Value<'k, Pair<BF16>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashSet;
 
     use ryft::cuda::kernels::ptx::Target;
@@ -1324,6 +1355,7 @@ mod tests {
     use crate::benchmark::synthetic;
     use crate::graph::Kernel;
     use crate::tests::launch;
+    use crate::workload::ProductMemory;
 
     use super::*;
 
@@ -1379,7 +1411,7 @@ mod tests {
             for row in 0..256 {
                 let token = 64 * tile + row / 4;
                 assert_eq!(token / 128, last);
-                assert_eq!(visible_keys(tile, row, last), token - 128 * last + 1);
+                assert_eq!(visible_keys(ProductMemory::TensorMemory.tiles(), tile, row, last), token - 128 * last + 1);
             }
         }
     }
@@ -1440,18 +1472,30 @@ mod tests {
     /// Changes the queries and the keys of a test.
     type Edit = fn(&mut [[u8; 2]], &mut [[u8; 2]]);
 
+    /// Edit that changes nothing.
+    pub(crate) const UNCHANGED: Edit = |_, _| ();
+
+    /// Edit that makes the queries and therefore the scores larger, so that more rows change their shift. Adding to the
+    /// exponent field of `BF16`, which starts at bit 7, multiplies by a power of two.
+    pub(crate) const LARGER: Edit = |queries, _| {
+        for query in queries {
+            *query = (u16::from_le_bytes(*query) + (2 << 7)).to_le_bytes();
+        }
+    };
+
     /// Rows with special behavior among those that [`check_program`] has compared.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    struct SpecialRows {
+    pub(crate) struct SpecialRows {
         /// Rows that change their shift after the first block of keys.
-        shifted: usize,
+        pub(crate) shifted: usize,
 
         /// Rows whose sum is NaN.
-        undefined: usize,
+        pub(crate) undefined: usize,
     }
 
     /// Compares every `step`-th row with attention in `f64`, for reproducible inputs that `edit` has changed.
-    fn check_program(workload: Workload, step: usize, edit: Edit) -> SpecialRows {
+    /// The workload selects the schedule.
+    pub(crate) fn check_program(workload: Workload, step: usize, edit: Edit) -> SpecialRows {
         let mut queries = synthetic(workload.size_bytes(Array::Query) / 2, 1);
         let mut keys = synthetic(workload.size_bytes(Array::Key) / 2, 2);
         let values = synthetic(workload.size_bytes(Array::Value) / 2, 3);
@@ -1459,7 +1503,15 @@ mod tests {
 
         let inputs = [(Array::Query, queries.clone()), (Array::Key, keys.clone()), (Array::Value, values.clone())];
         let results = [Array::Output, Array::LogNormalizer];
-        let [outputs, normalizers] = launch(workload, Kernel::Forward, arguments, &inputs, results).unwrap();
+        let kernel = Kernel::Forward;
+        let results = launch(
+            workload,
+            kernel,
+            |workload, launcher, arrays| kernel.arguments(workload, launcher, arrays),
+            &inputs,
+            results,
+        );
+        let [outputs, normalizers] = results.unwrap();
 
         let (tokens, heads) = (workload.tokens() as usize, workload.query_heads() as usize);
         let key_value_heads = workload.key_value_heads() as usize;
@@ -1484,8 +1536,8 @@ mod tests {
             let sum = scores.iter().map(|score| (score - maximum).exp()).sum::<f64>();
 
             // The kernel visits the blocks of keys from the last one to the first.
-            let maxima =
-                scores.chunks(128).rev().map(|scores| scores.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+            let blocks = scores.chunks(workload.tiles().forward_keys() as usize).rev();
+            let maxima = blocks.map(|scores| scores.iter().copied().fold(f64::NEG_INFINITY, f64::max));
             let maxima = maxima.collect::<Vec<_>>();
             let increase = f64::from(FlashAttention::MAXIMUM_INCREASE * LN_2);
             rows.shifted += usize::from(maxima[1..].iter().any(|maximum| *maximum > maxima[0] + increase));
@@ -1531,18 +1583,9 @@ mod tests {
     #[test]
     #[ignore = "requires a B200 GPU and `ptxas`"]
     fn test_program_on_device() {
-        let unchanged: Edit = |_, _| ();
-
-        // Larger queries lead to larger scores, so that more rows change their shift. Adding to the exponent field of
-        // `BF16`, which starts at bit 7, multiplies by a power of two.
-        let larger: Edit = |queries, _| {
-            for query in queries {
-                *query = (u16::from_le_bytes(*query) + (2 << 7)).to_le_bytes();
-            }
-        };
         for (tokens, key_value_heads) in [(256, 1), (256, 8), (768, 2), (1024, 1)] {
             let workload = Workload::new(tokens, 4 * key_value_heads, key_value_heads, 128).unwrap();
-            for edit in [unchanged, larger] {
+            for edit in [UNCHANGED, LARGER] {
                 let rows = check_program(workload, 1, edit);
                 assert!(rows.shifted > 0, "no row changes its shift for {workload:?}");
                 assert_eq!(rows.undefined, 0);
@@ -1552,14 +1595,17 @@ mod tests {
         // Two sections of 32 key/value heads. The number of query heads and the step have no common divisor.
         let workload = Workload::new(2048, 256, 64, 128).unwrap();
         assert_eq!(workload.forward_section_heads(), 32);
-        assert!(check_program(workload, 61, unchanged).shifted > 0);
+        assert!(check_program(workload, 61, UNCHANGED).shifted > 0);
     }
 
     #[test]
     #[ignore = "requires a B200 GPU and `ptxas`"]
     fn test_program_on_device_with_special_scores() {
-        let workload = Workload::new(512, 4, 1, 128).unwrap();
+        check_special_scores(Workload::new(512, 4, 1, 128).unwrap());
+    }
 
+    /// Checks equal, hidden and undefined scores for a workload with 512 tokens and one key/value head.
+    pub(crate) fn check_special_scores(workload: Workload) {
         // All keys are equal, so all scores of a row are equal too.
         let rows = check_program(workload, 1, |_, keys| {
             let (first, others) = keys.split_at_mut(128);

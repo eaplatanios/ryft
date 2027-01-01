@@ -2,12 +2,14 @@
 //!
 //! A comparison sets these environment variables:
 //!
-//! | Variable   | Meaning                                                                                     |
-//! | ---------- | ------------------------------------------------------------------------------------------- |
-//! | `CASE`     | Folder named `m<query heads for each key/value head>-c<channels>-h<query heads>-<tokens>`   |
-//! | `CALLS`    | Number of measured replays, 48 by default                                                   |
-//! | `WARM_UP`  | Seconds of additional replays before the measured ones, zero by default                     |
-//! | `FORMULAS` | `handwritten` (default), `explicit` or `derived`, also with `+polynomial`, see [`Formulas`] |
+//! | Variable   | Meaning                                                                                   |
+//! | ---------- | ----------------------------------------------------------------------------------------- |
+//! | `CASE`     | Folder named `m<query heads for each key/value head>-c<channels>-h<query heads>-<tokens>` |
+//! | `CALLS`    | Number of measured replays, 48 by default                                                 |
+//! | `WARM_UP`  | Seconds of additional replays before the measured ones, zero by default                   |
+//! | `FORMULAS` | `handwritten` (default), `explicit` or `derived`, see [`Formulas`]                        |
+//!
+//! The kernels are those for the first visible GPU, which is a B200 or a DGX Spark.
 //!
 //! The folder contains the queries, keys, values and output cotangents in `q.bin`, `k.bin`, `v.bin` and `dy.bin`.
 //! They are little-endian `BF16` arrays with one row for each token, head and channel. The run adds the first and the
@@ -38,7 +40,7 @@
 //! and start the binary under Nsight Systems, which records the start and the end of each kernel:
 //!
 //! ```bash
-//! CASE=inputs/m4-c128-h32-8192 CALLS=48 WARM_UP=1 FORMULAS=derived+polynomial CUDA_VISIBLE_DEVICES=0 \
+//! CASE=inputs/m4-c128-h32-8192 CALLS=48 WARM_UP=1 FORMULAS=derived CUDA_VISIBLE_DEVICES=0 \
 //!     nsys profile --trace=cuda --cuda-graph-trace=node --export=sqlite --output=attention \
 //!     target/release/examples/kernels_ptx_attention
 //! ```
@@ -82,7 +84,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use ryft::cuda::kernels::ptx::Assembler;
+use ryft::cuda::kernels::ptx::{Assembler, Target};
 use ryft::cuda::{CudaKernelLauncher, CudaVersion};
 use sha2::{Digest, Sha256};
 
@@ -171,7 +173,7 @@ pub(super) fn run_synthetic(
 /// Runs the pass on the inputs in the folder `case`. Prints the origin of the formulas, the SHA-256 digest of each
 /// image, the setup times, the duration of each measured replay in milliseconds and the SHA-256 digest of each
 /// complete output, and writes the sampled heads. A line that starts with `ZERO` states the bytes that each block of
-/// the zero kernel clears.
+/// the zero kernel clears, if the workload has this kernel.
 ///
 /// # Errors
 ///
@@ -183,7 +185,7 @@ pub(super) fn run_case(
     assembler: &Assembler,
     protocol: Protocol,
 ) -> Result<(), Box<dyn Error>> {
-    let workload = parse_case(case)?;
+    let workload = parse_case(device.target()?, case)?;
     let mut files = INPUTS.to_vec();
     if let Mask::Lengths { .. } = workload.mask() {
         files.push((Array::Length, "lengths"));
@@ -212,7 +214,9 @@ pub(super) fn run_case(
 
     let (times, outputs) = replay(device, workload, assembler, protocol, &inputs)?;
     println!("HOST {times:?}");
-    println!("ZERO {ZERO_KERNEL} {ZERO_BLOCK_BYTES}");
+    if Kernel::all(&workload).contains(&Kernel::Zero) {
+        println!("ZERO {ZERO_KERNEL} {ZERO_BLOCK_BYTES}");
+    }
 
     for ((array, name), bytes) in OUTPUTS.into_iter().zip(outputs) {
         let digest = Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
@@ -238,7 +242,7 @@ fn replay(
 ) -> Result<(Vec<f64>, Vec<Vec<u8>>), Box<dyn Error>> {
     let milliseconds = |start: Instant| start.elapsed().as_secs_f64() * 1e3;
     let start = Instant::now();
-    for kernel in Kernel::ALL {
+    for kernel in Kernel::all(&workload) {
         kernel.verify(&workload, protocol.formulas)?.emit(None)?;
     }
 
@@ -249,16 +253,16 @@ fn replay(
     let compile = milliseconds(start);
     println!("FORMULAS {}", protocol.formulas);
 
-    for kernel in Kernel::ALL {
-        println!("KERNEL {:?} {}", kernel, kernels.image(kernel).digest());
+    for (kernel, image) in kernels.images() {
+        println!("KERNEL {:?} {}", kernel, image.digest());
     }
 
     let mut launcher = CudaKernelLauncher::new(CudaVersion::CUDA_13_0)?;
     let start = Instant::now();
-    for kernel in Kernel::ALL {
+    for (_, image) in kernels.images() {
         // SAFETY: The images come from verified programs. The device keeps its context current on this thread and
         // outlives the launcher, and nothing captures its stream.
-        unsafe { launcher.preload(kernels.image(kernel).artifact(), device.stream())? };
+        unsafe { launcher.preload(image.artifact(), device.stream())? };
     }
 
     let load = milliseconds(start);
@@ -301,12 +305,12 @@ fn replay(
     Ok((times, outputs.into_iter().collect::<Result<_, _>>()?))
 }
 
-/// Reads the shape in the name of the folder `case`.
+/// Reads the shape in the name of the folder `case` for a workload on the GPU `target`.
 ///
 /// # Errors
 ///
 /// Returns an error if the name has another form or describes a shape that the kernels do not support.
-fn parse_case(case: &Path) -> Result<Workload, Box<dyn Error>> {
+fn parse_case(target: Target, case: &Path) -> Result<Workload, Box<dyn Error>> {
     let name = case.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     let numbers = |name: &str, prefixes: &[&str]| {
         let parts = name.split('-').zip(prefixes);
@@ -317,7 +321,7 @@ fn parse_case(case: &Path) -> Result<Workload, Box<dyn Error>> {
     let numbers = numbers(name, &["m", "c", "h", ""]).or_else(|| numbers(name, &["s", "m", "c", "h", ""]));
     match numbers.as_deref() {
         Some(&[ref sequences @ .., members, channels, heads, tokens]) if members != 0 => {
-            let workload = Workload::new(tokens, heads, heads / members, channels)?;
+            let workload = Workload::for_target(target, tokens, heads, heads / members, channels)?;
             sequences.first().map_or(Ok(workload), |sequences| workload.with_lengths(*sequences))
         }
         _ => Err(format!("`{name}` does not have the form `m4-c128-h32-2048` or `s4-m4-c128-h32-2048`").into()),
@@ -381,17 +385,17 @@ mod tests {
     #[test]
     fn test_parse_case() {
         assert_eq!(
-            parse_case(Path::new("/inputs/m4-c128-h32-8192")).unwrap(),
+            parse_case(Target::Sm100a, Path::new("/inputs/m4-c128-h32-8192")).unwrap(),
             Workload::new(8192, 32, 8, 128).unwrap(),
         );
         assert_eq!(
-            parse_case(Path::new("s4-m4-c128-h32-8192")).unwrap(),
+            parse_case(Target::Sm100a, Path::new("s4-m4-c128-h32-8192")).unwrap(),
             Workload::new(8192, 32, 8, 128).unwrap().with_lengths(4).unwrap(),
         );
         for name in ["m4-c128-h32", "4-m4-c128-h32-2048", "m0-c128-h32-2048", "m4-c128-h32-2048-1", "m4-h32-c128-2048"]
         {
             let expected = format!("`{name}` does not have the form `m4-c128-h32-2048` or `s4-m4-c128-h32-2048`");
-            assert_eq!(parse_case(Path::new(name)).unwrap_err().to_string(), expected);
+            assert_eq!(parse_case(Target::Sm100a, Path::new(name)).unwrap_err().to_string(), expected);
         }
     }
 
@@ -412,18 +416,18 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a B200 GPU and `ptxas`"]
+    #[ignore = "requires a B200 GPU or a DGX Spark and `ptxas`"]
     fn test_run_case_on_device() {
         let directory = tempfile::tempdir().unwrap();
         let case = directory.path().join("m4-c128-h32-256");
         fs::create_dir(&case).unwrap();
-        let workload = parse_case(&case).unwrap();
+        let device = Device::new().unwrap();
+        let workload = parse_case(device.target().unwrap(), &case).unwrap();
         for (array, name) in INPUTS {
             let bytes = synthetic(workload.size_bytes(array) / 2, 0);
             fs::write(case.join(format!("{name}.bin")), bytes).unwrap();
         }
 
-        let device = Device::new().unwrap();
         let protocol = Protocol { calls: 2, warm_up: Duration::ZERO, formulas: "derived".parse().unwrap() };
         run_case(&device, &case, &Assembler::from_env(), protocol).unwrap();
         for (name, heads) in [("o", 8), ("dq", 8), ("dk", 2), ("dv", 2)] {

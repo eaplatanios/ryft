@@ -160,7 +160,7 @@ use ryft::cuda::kernels::ptx::{
 use ryft::cuda::{CudaKernelArgument, CudaKernelLauncher, CudaTensorMapSwizzle};
 
 use super::postprocess::TileOrder;
-use super::workload::{Array, Arrays, CHANNELS, Mask, TILE_ROWS, TILE_VALUES, Workload};
+use super::workload::{Array, Arrays, CHANNELS, Mask, TILE_ROWS, TILE_VALUES, Tiles, Workload};
 
 /// Key rows of one cluster.
 pub(super) const CLUSTER_KEYS: u32 = 2 * TILE_ROWS;
@@ -194,7 +194,7 @@ const SLOT_VALUES: u32 = TILE_ROWS * SLOT_CHANNELS;
 
 /// Traces the kernel with the formulas of FlashAttention-4.
 pub(super) fn program(workload: &Workload) -> Result<Program, Error> {
-    schedule(workload, &FlashAttention { pack_factor: workload.pack_factor() })
+    schedule(workload, &FlashAttention::new(workload))
 }
 
 /// Returns the launch arguments of [`program`].
@@ -292,15 +292,16 @@ pub(super) fn schedule(workload: &Workload, formulas: &impl BackwardFormulas) ->
 
 /// Elementwise expressions of the backward pass. The schedule decides which thread evaluates them and when.
 pub(super) trait BackwardFormulas {
-    /// Returns the first of the 128 packed query rows of a tile that may attend to the key row. Zero or less means all
-    /// of them and 128 or more means none. The schedule only asks in visits below [`masked_visits`].
+    /// Returns the first of the packed query rows of a tile that may attend to the key row. Zero or less means all of
+    /// them, and the number of rows in the tile or more means none. The schedule only asks in the [`masked_visits`].
     fn first_visible_row<'k>(&self, position: ScorePosition<'k>) -> Value<'k, i32>;
 
-    /// Returns the probabilities of two neighboring query rows, unrounded. A hidden score is negative infinity.
+    /// Returns two probabilities, unrounded. A hidden score is negative infinity. The schedule decides whether the
+    /// pair belongs to two query rows or to two keys of one row, and passes the normalizer of each element.
     fn probability<'k>(&self, scores: Value<'k, Pair<f32>>, normalizers: Value<'k, Pair<f32>>) -> Value<'k, Pair<f32>>;
 
-    /// Returns the cotangents of the scores of two neighboring query rows, unrounded. `products` holds the values
-    /// times the output cotangents.
+    /// Returns the cotangents of two scores, unrounded. `products` holds the values times the output cotangents.
+    /// The pairs are those of [`Self::probability`].
     fn score_cotangent<'k>(
         &self,
         probabilities: Value<'k, Pair<f32>>,
@@ -312,18 +313,23 @@ pub(super) trait BackwardFormulas {
 /// Position of a row of scores in the problem.
 #[derive(Copy, Clone, Debug)]
 pub(super) struct ScorePosition<'k> {
-    /// Tile of 256 keys, i.e. the first coordinate of the cluster.
+    /// Tile of the keys that a cluster or block owns, i.e. its first coordinate.
     key_tile: Value<'k, u32>,
 
     /// Key row in its tile.
     key_row: Value<'k, u32>,
 
-    /// Tile of 128 packed query rows.
+    /// Tile of packed query rows.
     query_tile: Value<'k, u32>,
 }
 
 impl<'k> ScorePosition<'k> {
-    /// Returns the tile of 256 keys.
+    /// Creates a [`ScorePosition`]. The [`Tiles`] of the workload define the extents of both kinds of tiles.
+    pub(super) fn new(key_tile: Value<'k, u32>, key_row: Value<'k, u32>, query_tile: Value<'k, u32>) -> Self {
+        Self { key_tile, key_row, query_tile }
+    }
+
+    /// Returns the tile of keys.
     pub(super) fn key_tile(&self) -> Value<'k, u32> {
         self.key_tile
     }
@@ -344,12 +350,22 @@ impl<'k> ScorePosition<'k> {
 pub(super) struct FlashAttention {
     /// Query heads that share one row axis.
     pack_factor: u32,
+
+    /// Extents of the tiles of the schedule.
+    tiles: Tiles,
+}
+
+impl FlashAttention {
+    /// Creates the formulas for the schedule of a workload.
+    pub(super) fn new(workload: &Workload) -> Self {
+        Self { pack_factor: workload.pack_factor(), tiles: workload.tiles() }
+    }
 }
 
 impl BackwardFormulas for FlashAttention {
     fn first_visible_row<'k>(&self, position: ScorePosition<'k>) -> Value<'k, i32> {
-        let key = position.key_tile * CLUSTER_KEYS + position.key_row;
-        (key * self.pack_factor - position.query_tile * TILE_ROWS).reinterpret()
+        let key = position.key_tile * self.tiles.backward_keys() + position.key_row;
+        (key * self.pack_factor - position.query_tile * self.tiles.backward_rows()).reinterpret()
     }
 
     fn probability<'k>(&self, scores: Value<'k, Pair<f32>>, normalizers: Value<'k, Pair<f32>>) -> Value<'k, Pair<f32>> {
@@ -479,14 +495,16 @@ impl Product {
     }
 }
 
-/// Returns how many tiles of query rows the keys of one cluster span. The first visits of a cluster cover them, and
-/// only these contain both visible and hidden keys.
+/// Returns how many tiles of query rows the keys of one cluster or block span. Only the visits of these tiles contain
+/// both visible and hidden keys. They are the first ones on B200 and the last ones on DGX Spark.
 pub(super) fn masked_visits(workload: &Workload) -> u32 {
-    CLUSTER_KEYS * workload.pack_factor() / TILE_ROWS
+    let tiles = workload.tiles();
+    tiles.backward_keys() * workload.pack_factor() / tiles.backward_rows()
 }
 
-/// Returns the tile of query rows of a visit. With a causal mask, the first one starts at the token of the first key of
-/// the cluster, because earlier query rows attend to none of its keys. Otherwise it is the first tile of the sequence.
+/// Returns the tile of query rows of a visit on B200. [`backward_registers`](super::backward_registers) has another
+/// order. With a causal mask, the first one starts at the token of the first key of the cluster, because earlier query
+/// rows attend to none of its keys. Otherwise it is the first tile of the sequence.
 pub(super) fn query_tile<I: Coordinate>(workload: &Workload, cluster: I, visit: I) -> I {
     match workload.mask() {
         Mask::Causal => cluster * masked_visits(workload) + visit,
@@ -505,7 +523,7 @@ pub(super) fn visits<I: Coordinate>(workload: &Workload, cluster: I) -> I
 where
     u32: Sub<I, Output = I>,
 {
-    (workload.tokens() / CLUSTER_KEYS - cluster) * masked_visits(workload)
+    (workload.tokens() / workload.tiles().backward_keys() - cluster) * masked_visits(workload)
 }
 
 /// Returns the first key of a block.
@@ -521,17 +539,18 @@ pub(super) fn key_value_head<I: Coordinate>(workload: &Workload, row_head: I) ->
 /// Returns the token of the first query row for which a block computes the query cotangent. Rank zero gives the start
 /// of the tile.
 pub(super) fn query_token<I: Coordinate>(workload: &Workload, query_tile: I, rank: I) -> I {
-    query_tile * (TILE_ROWS / workload.pack_factor()) + rank * (BLOCK_QUERIES / workload.pack_factor())
+    let rows = workload.tiles().backward_rows();
+    query_tile * (rows / workload.pack_factor()) + rank * (rows / 2 / workload.pack_factor())
 }
 
 /// Returns the first row of a tile of query rows in the normalizers and row sums.
 pub(super) fn statistics_row<I: Coordinate>(workload: &Workload, row_head: I, query_tile: I) -> I {
-    row_head * workload.rows() + query_tile * TILE_ROWS
+    row_head * workload.rows() + query_tile * workload.tiles().backward_rows()
 }
 
-/// Returns the tile of the query accumulator that a tile of query rows adds to.
+/// Returns the tile of the query accumulator that a tile of query rows adds to. Both have the same number of rows.
 pub(super) fn query_accumulator_tile<I: Coordinate>(workload: &Workload, row_head: I, query_tile: I) -> I {
-    row_head * (workload.rows() / TILE_ROWS) + query_tile
+    row_head * (workload.rows() / workload.tiles().backward_rows()) + query_tile
 }
 
 /// Returns the tile of the key and value accumulators that a block adds to.
@@ -1657,7 +1676,7 @@ fn round<'k>(values: [Value<'k, Pair<f32>>; 16]) -> [Value<'k, Pair<BF16>>; 16] 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashSet;
 
     use ryft::cuda::kernels::ptx::Target;
@@ -1665,7 +1684,7 @@ mod tests {
     use crate::benchmark::synthetic;
     use crate::graph::Kernel;
     use crate::tests::{float_bytes, launch, widen};
-    use crate::workload::HEADS_PER_GROUP;
+    use crate::workload::{HEADS_PER_GROUP, ProductMemory};
 
     use super::*;
 
@@ -1685,8 +1704,9 @@ mod tests {
         head / pack * tokens * pack + token * pack + head % pack
     }
 
-    /// Launches the kernel and returns the accumulators of the queries, keys and values with the axes of the inputs.
-    /// The inputs are the queries, keys, values and output cotangents.
+    /// Launches the kernel and returns its sums for the queries, keys and values with the axes of the inputs.
+    /// The inputs are the queries, keys, values and output cotangents. On DGX Spark, the sums for the keys and values
+    /// are `BF16`.
     fn accumulate(
         workload: Workload,
         inputs: [Vec<u8>; 4],
@@ -1694,20 +1714,37 @@ mod tests {
         row_sums: &[f32],
     ) -> [(Array, Vec<f32>); 3] {
         let arrays = [Array::Query, Array::Key, Array::Value, Array::OutputCotangent];
-        let results = [Array::QueryAccumulator, Array::KeyAccumulator, Array::ValueAccumulator];
+        let results = match workload.product_memory() {
+            ProductMemory::TensorMemory => [Array::QueryAccumulator, Array::KeyAccumulator, Array::ValueAccumulator],
+            ProductMemory::Registers => [Array::QueryAccumulator, Array::KeyCotangent, Array::ValueCotangent],
+        };
         let mut inputs = arrays.into_iter().zip(inputs).collect::<Vec<_>>();
         inputs.push((Array::RowNormalizer, float_bytes(normalizers)));
         inputs.push((Array::RowSum, float_bytes(row_sums)));
-        inputs.extend(results.map(|array| (array, vec![0; workload.size_bytes(array)])));
-        let accumulators = launch(workload, Kernel::Backward, arguments, &inputs, results).unwrap();
+        let accumulators = results.into_iter().filter(|array| !is_rounded(*array));
+        inputs.extend(accumulators.map(|array| (array, vec![0; workload.size_bytes(array)])));
+
+        let kernel = Kernel::Backward;
+        let accumulators = launch(
+            workload,
+            kernel,
+            |workload, launcher, arrays| kernel.arguments(workload, launcher, arrays),
+            &inputs,
+            results,
+        )
+        .unwrap();
 
         let tokens = workload.tokens() as usize;
         let layouts = [
-            (TileOrder::Pair, workload.query_heads() as usize, workload.pack_factor() as usize),
+            (TileOrder::new(&workload, results[0]), workload.query_heads() as usize, workload.pack_factor() as usize),
             (TileOrder::Block, workload.key_value_heads() as usize, 1),
             (TileOrder::Block, workload.key_value_heads() as usize, 1),
         ];
         from_fn(|index| {
+            if is_rounded(results[index]) {
+                return (results[index], widen(&accumulators[index]).into_iter().map(|value| value as f32).collect());
+            }
+
             let (order, heads, pack) = layouts[index];
             let accumulator = accumulators[index].as_chunks::<4>().0;
             let values = (0..tokens * heads * 128).map(|position| {
@@ -1721,8 +1758,13 @@ mod tests {
         })
     }
 
-    /// Compares every value of the accumulators with the cotangents in `f64`.
-    fn check_program(workload: Workload) {
+    /// Returns whether the kernel rounds the sums in this array to `BF16`.
+    fn is_rounded(array: Array) -> bool {
+        matches!(array, Array::KeyCotangent | Array::ValueCotangent)
+    }
+
+    /// Compares every value of the accumulators with the cotangents in `f64`. The workload selects the schedule.
+    pub(crate) fn check_program(workload: Workload) {
         let (tokens, heads) = (workload.tokens() as usize, workload.query_heads() as usize);
         let key_value_heads = workload.key_value_heads() as usize;
         let arrays = [Array::Query, Array::Key, Array::Value, Array::OutputCotangent];
@@ -1781,19 +1823,27 @@ mod tests {
 
         let accumulators = accumulate(workload, inputs, &normalizers, &row_sums);
         for ((array, actual), expected) in accumulators.iter().zip(&expected) {
+            let rounding = if is_rounded(*array) { 2f64.powi(-8) } else { 0.0 };
             for (position, (actual, [expected, bound])) in actual.iter().zip(expected).enumerate() {
+                let bound = bound + rounding * (expected.abs() + bound);
                 assert!(
-                    (f64::from(*actual) - expected).abs() <= *bound,
+                    (f64::from(*actual) - expected).abs() <= bound,
                     "{actual} is not {expected} within {bound} at position {position} of `{array:?}` for {workload:?}",
                 );
             }
         }
     }
 
+    /// Rounds to the nearest `BF16` value and to the even one of two equally near values.
+    fn round(value: f32) -> f32 {
+        let bits = value.to_bits();
+        f32::from_bits((bits + 0x7fff + (bits >> 16 & 1)) & 0xffff_0000)
+    }
+
     /// Compares the bits of the accumulators for inputs without any rounding, so that the order of the additions does
     /// not matter. The queries only have even channels and the keys odd ones, so all scores are zero. If `hides_keys`
     /// is true, every 37th key has a score of negative infinity instead.
-    fn check_exact_program(workload: Workload, hides_keys: bool) {
+    pub(crate) fn check_exact_program(workload: Workload, hides_keys: bool) {
         let (tokens, heads) = (workload.tokens() as usize, workload.query_heads() as usize);
         let key_value_heads = workload.key_value_heads() as usize;
 
@@ -1846,7 +1896,8 @@ mod tests {
                 if hides_keys && *array == Array::QueryAccumulator && position.is_multiple_of(128) {
                     continue;
                 }
-                let is_equal = actual.to_bits() == (*expected as f32).to_bits();
+                let expected = if is_rounded(*array) { round(*expected as f32) } else { *expected as f32 };
+                let is_equal = actual.to_bits() == expected.to_bits();
                 assert!(is_equal, "{actual} is not {expected} at position {position} of `{array:?}` for {workload:?}");
             }
         }

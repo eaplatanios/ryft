@@ -30,7 +30,7 @@ impl ConversionBindings {
         let pack_factor = workload.shape(cotangent)[1] / row_heads;
         let access = KernelParameterAccess::ReadWrite;
         bind_length(&mut flow, workload)?;
-        validate_signature(&flow, workload, &[row_heads, tiles], &parameters, 1, access)?;
+        validate_signature(&flow, workload, &[row_heads, tiles], &parameters, 1, |_| access)?;
 
         // The rounding is a part of the schedule. The formula covers everything between the last change of layout and
         // the rounding, so a factor has to follow all changes of layout before the rounding.
@@ -63,7 +63,7 @@ impl ConversionBindings {
         flow.finish()?;
 
         // The layout can also change after the rounding. Packed rows are consecutive in the window of the result.
-        let tile_order = TileOrder::new(accumulator);
+        let tile_order = TileOrder::new(workload, accumulator);
         let is_ordered = |(index, position): (u32, u32)| {
             let (row, column) = (index / CHANNELS, index % CHANNELS);
             order[position as usize] == tile_order.row_offset(row) + tile_order.column_offset(column)
@@ -105,6 +105,7 @@ impl ConversionFormulas for ConversionBindings {
 
 #[cfg(test)]
 mod tests {
+    use ryft::cuda::kernels::ptx::Target;
     use ryft::{ArrayType, DataType, kernel};
 
     use super::super::super::definitions;
@@ -154,6 +155,40 @@ mod tests {
         cotangents.store(rounded);
     }
 
+    /// Definition of the conversion after products in registers. It is correct if `DEFECT` is zero, and otherwise
+    /// exchanges two of the digits of a position.
+    #[kernel(grid(row_head = cotangents.shape()[1] / 512, tile = cotangents.shape()[0] / 32))]
+    fn altered_fragments<const DEFECT: usize>(
+        #[input(
+            data_type = F32,
+            rank = 2,
+            block = [128, 128],
+            index = [row_head * (cotangents.shape()[0] / 32) + tile, 0],
+        )]
+        sums: &Array,
+        #[inout(data_type = BF16, rank = 2, block = [32, 512], index = [tile, row_head])] cotangents: &mut Array,
+    ) {
+        let digits = sums.load().reshape([2, 8, 2, 2, 2, 4, 8, 4]);
+        #[specialize]
+        let rows = if DEFECT == 1 {
+            digits.transpose([2, 5, 0, 6, 4, 1, 7, 3])
+        } else if DEFECT == 2 {
+            digits.transpose([0, 5, 2, 6, 3, 1, 7, 4])
+        } else {
+            digits.transpose([0, 5, 2, 6, 4, 1, 7, 3])
+        };
+        cotangents.store(rows.reshape([32, 512]) as bf16);
+    }
+
+    /// Matches [`altered_fragments`] against the schedule.
+    fn bind_fragments<const DEFECT: usize>() -> std::result::Result<ConversionBindings, (String, String)> {
+        let workload = Workload::for_target(Target::Sm121, 192, 8, 2, 128).unwrap();
+        let sums = ArrayType::new_static(DataType::F32, [192 * 8, 128]);
+        let cotangents = ArrayType::new_static(DataType::BF16, [192, 8 * 128]);
+        let definition = altered_fragments::definition::<DEFECT>(&sums, &cotangents).unwrap();
+        ConversionBindings::new(definition.verify().unwrap(), &workload, QUERY_ARRAYS).map_err(describe)
+    }
+
     /// Matches [`altered_conversion`] against the schedule.
     fn bind<const DEFECT: usize, const ROW_HEADS: usize>() -> std::result::Result<ConversionBindings, (String, String)>
     {
@@ -178,6 +213,13 @@ mod tests {
 
         // A factor only changes the formula, so the kernel has to change with it.
         assert_eq!(bind::<3, 0>().unwrap().cotangent.identity(), None);
+
+        // The accumulator has another order after products in registers.
+        assert_eq!(bind_fragments::<0>().unwrap(), expected);
+        let order = "the rows and channels of the tiles of QueryAccumulator";
+        for result in [bind_fragments::<1>(), bind_fragments::<2>()] {
+            assert_eq!(result, Err(("conversion".to_string(), order.to_string())));
+        }
 
         let error = ConversionBindings::new(definition.verify().unwrap(), &workload, KEY_ARRAYS).unwrap_err();
         assert_eq!(describe(error), ("grid".to_string(), "the extents [2, 4]".to_string()));

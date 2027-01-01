@@ -22,7 +22,8 @@
 //! which [`CudaKernelGraph`](ryft::cuda::CudaKernelGraph) does not offer.
 //!
 //! FlashAttention-4 clears the key and value accumulators with two `memset` commands. A graph of Ryft records only
-//! kernels, so [`zero_program`] clears both of them instead.
+//! kernels, so [`zero_program`] clears both of them instead. DGX Spark has no such accumulators and only needs the
+//! preprocess kernel, which is the same there.
 
 use std::array::from_fn;
 use std::f32::consts::LOG2_E;
@@ -240,6 +241,8 @@ fn zero_tile<'k>(k: KernelBuilder<'k>, tile: Pointer<'k, Global, f32>) {
 
 #[cfg(test)]
 mod tests {
+    use ryft::cuda::kernels::ptx::Target;
+
     use crate::benchmark::synthetic;
     use crate::graph::Kernel;
     use crate::tests::{float_bytes, launch};
@@ -327,6 +330,14 @@ mod tests {
             check_program(workload.with_pack_factor(3 - workload.pack_factor()).unwrap());
         }
         check_program(Workload::new(256, 4, 1, 128).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires a DGX Spark and `ptxas`"]
+    fn test_program_registers_on_device() {
+        for (tokens, heads) in [(64, 1), (192, 2), (2048, 8), (8192, 8), (128, 64)] {
+            check_program(Workload::for_target(Target::Sm121, tokens, 4 * heads, heads, 128).unwrap());
+        }
     }
 
     #[test]

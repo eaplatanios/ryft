@@ -44,7 +44,9 @@
 //! # Roles
 //!
 //! One warp loads chunks of 32 samples into a ring of slots, one warp issues products, and four warps move finished
-//! results to G. Transaction barriers connect them:
+//! results to G. The picture shows the transaction barriers that connect them. A transaction barrier counts: it
+//! completes after a given number of arrivals and bytes, and threads, copies and matrix products can all arrive. A named
+//! barrier only joins warps. Use it when all of them have to be at the same point.
 //!
 //! ```text
 //!   Load                      Matrix                                Accumulate
@@ -684,7 +686,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     let device = match Device::new() {
-        Ok(device) => device,
+        Ok(device) if device.target()? == Target::Sm100a => device,
+        Ok(_) => {
+            println!("The kernel did not run because it needs a B200");
+            return Ok(());
+        }
         Err(error) if error.is::<NoDevice>() => {
             println!("The kernel did not run because {error}");
             return Ok(());

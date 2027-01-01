@@ -232,15 +232,16 @@ impl Elementwise {
         Some(Self { expression: (**exponent).clone(), ..self.clone() })
     }
 
-    /// Returns `b` if this formula is a fused `x * log2(e) + b`, where `x` is the source at position `source` and `b`
-    /// does not depend on it. The [exponent](Self::exponent) of `exp(x - y)` has this form.
+    /// Returns `a` and `b` if this formula is a fused `x * a + b`, where `x` is the source at position `source`,
+    /// `a` is a constant and `b` does not depend on `x`. The [exponent](Self::exponent) of `exp(x - y)` has this form.
     ///
     /// If the other sources have one element for each row, a schedule can compute `b` once for a row in `f32` and pack
     /// it into pairs afterwards. The assembler can then use one register for both elements of a pair.
-    pub fn offset(&self, source: usize) -> Option<Self> {
+    pub fn slope_and_offset(&self, source: usize) -> Option<(f32, Self)> {
         let Expression::MultiplyAdd(first, second, third) = &self.expression else { return None };
-        let is_scaled = **first == Expression::Input(source) && **second == Expression::Constant(LOG2_E);
-        (is_scaled && !third.depends(source)).then(|| Self { expression: (**third).clone(), ..self.clone() })
+        let Expression::Constant(slope) = **second else { return None };
+        let is_line = **first == Expression::Input(source) && !third.depends(source);
+        is_line.then(|| (slope, Self { expression: (**third).clone(), ..self.clone() }))
     }
 
     /// Records the formula for the elements in `inputs`, which has the order of the sources and is not empty.
@@ -304,7 +305,7 @@ impl Expression {
         match (self, other) {
             (Self::Constant(first), Self::Constant(second)) => Self::Constant(first + second),
             (Self::Constant(value), other) | (other, Self::Constant(value))
-                if value.is_infinite() && other.is_input() =>
+                if value.is_infinite() && other.is_finite() =>
             {
                 Self::Constant(value)
             }
@@ -330,8 +331,8 @@ impl Expression {
     fn subtract(self, other: Self) -> Self {
         match (self, other) {
             (Self::Constant(first), Self::Constant(second)) => Self::Constant(first - second),
-            (Self::Constant(value), other) if value.is_infinite() && other.is_input() => Self::Constant(value),
-            (other, Self::Constant(value)) if value.is_infinite() && other.is_input() => Self::Constant(-value),
+            (Self::Constant(value), other) if value.is_infinite() && other.is_finite() => Self::Constant(value),
+            (other, Self::Constant(value)) if value.is_infinite() && other.is_finite() => Self::Constant(-value),
             (Self::Input(first), Self::Input(second)) if first == second => Self::Constant(0.0),
             (first, second) => Self::Subtract(Box::new(first), Box::new(second)),
         }
@@ -353,7 +354,10 @@ impl Expression {
                 let second = second.scale(LOG2_E).negate();
                 match *first {
                     Self::Constant(first) => Self::Constant(first * LOG2_E).add(second),
-                    first => Self::MultiplyAdd(Box::new(first), Box::new(Self::Constant(LOG2_E)), Box::new(second)),
+                    first => match first.scale(LOG2_E) {
+                        Self::Multiply(first, factor) => Self::MultiplyAdd(first, factor, Box::new(second)),
+                        first => first.add(second),
+                    },
                 }
             }
             value => value.scale(LOG2_E),
@@ -378,9 +382,20 @@ impl Expression {
         }
     }
 
-    /// Returns whether this is an input or its negation, which are finite.
-    fn is_input(&self) -> bool {
-        matches!(self.without_sign(), (Self::Input(_), _))
+    /// Returns whether this is an input, its negation or its product with a constant up to one, which are finite.
+    /// The product of an input with a larger constant can overflow. Its difference from an infinity is then not always
+    /// this infinity, so [`Self::add`] and [`Self::subtract`] must not simplify it.
+    fn is_finite(&self) -> bool {
+        match self.without_sign().0 {
+            Self::Input(_) => true,
+            Self::Multiply(first, second) => match (&**first, &**second) {
+                (value, Self::Constant(factor)) | (Self::Constant(factor), value) => {
+                    factor.abs() <= 1.0 && value.is_finite()
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// Returns the number without its outer negation, and whether it has one.
@@ -960,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn test_elementwise_offset() {
+    fn test_elementwise_slope_and_offset() {
         let exponential = |arithmetic: ElementwiseArithmetic| {
             let exponential = |body: &mut Body| {
                 let difference = body.apply(SubOperation::new(), &[body.inputs[0], body.inputs[1]]);
@@ -975,12 +990,30 @@ mod tests {
             let product = body.apply(MulOperation::new(), &[body.inputs[1], factor]);
             body.apply(NegOperation::new(), &[product])
         };
-        let actual = exponent.offset(0).unwrap();
+        let (slope, actual) = exponent.slope_and_offset(0).unwrap();
+        assert_eq!(slope, LOG2_E);
         assert_eq!(actual.expression, extract(offset, true, base_two).unwrap().expression);
 
         // The second source is in the offset, and the last formula rounds the difference first.
-        assert_eq!(exponent.offset(1), None);
-        assert_eq!(exponential(base_two).offset(0), None);
+        assert_eq!(exponent.slope_and_offset(1), None);
+        assert_eq!(exponential(base_two).slope_and_offset(0), None);
+
+        // A scale of the scores goes into the slope, and a hidden score has a probability of zero.
+        let scaled = |body: &mut Body, normalizer| {
+            let scale = body.number(0.125);
+            let score = body.apply(MulOperation::new(), &[body.inputs[0], scale]);
+            let difference = body.apply(SubOperation::new(), &[score, normalizer]);
+            body.apply(ExpOperation::new(), &[difference])
+        };
+        let arithmetic = base_two.with_fused_sums();
+        let visible = extract(|body: &mut Body| scaled(body, body.inputs[1]), true, arithmetic).unwrap();
+        let (slope, _) = visible.exponent().unwrap().slope_and_offset(0).unwrap();
+        assert_eq!(slope, 0.125 * LOG2_E);
+        let hidden = |body: &mut Body| {
+            let infinity = body.number(f32::INFINITY);
+            scaled(body, infinity)
+        };
+        assert_eq!(extract(hidden, true, arithmetic).unwrap().expression, Expression::Constant(0.0));
     }
 
     #[test]

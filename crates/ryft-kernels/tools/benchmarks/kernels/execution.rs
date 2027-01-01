@@ -252,15 +252,16 @@ impl Program {
         self.reload_duration
     }
 
-    /// Return the final result's physical layout only when the executable exposes exactly the public outputs.
+    /// Resolve the last public result through the executable's boundary mapping. A forwarded result can have
+    /// no slot at all, and hidden outputs can follow the last public slot.
     pub(super) fn last_output_layout(&self) -> Option<protos::Layout> {
         let compiled = self.executable.compiled_program();
+        let invocation = compiled.invocation();
+        let last = invocation.output_count().checked_sub(1)?;
+        let &slot = invocation.boundary_mapping().output_mapping().get(last)?;
         let executable = compiled.executable().executable().ok()?;
         let layouts = executable.output_layouts().ok()?;
-        if layouts.len() != compiled.invocation().output_count() {
-            return None;
-        }
-        layouts.last()?.proto().ok()
+        layouts.get(slot?)?.proto().ok()
     }
 
     /// Temporary device storage reported for the whole executable.

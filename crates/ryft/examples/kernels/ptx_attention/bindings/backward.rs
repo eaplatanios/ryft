@@ -4,14 +4,15 @@ use ryft::cuda::kernels::ptx::{Elementwise, ElementwiseArithmetic, ElementwiseSo
 use ryft::kernels::{KernelOperation, KernelParameterAccess, VerifiedKernel};
 use ryft::{ArrayOperation, ComparisonDirection, DataType, InstructionId, ValueId};
 
-use super::super::backward::{self, BackwardFormulas, CLUSTER_KEYS, Dimension, Operand, Product, ScorePosition};
+use super::super::backward::{self, BackwardFormulas, Dimension, Operand, Product, ScorePosition};
+use super::super::backward_registers;
 use super::super::dataflow::{Affine, Dataflow, Result, mismatch, one};
-use super::super::definitions::BACKWARD_PARAMETERS;
+use super::super::definitions::{BACKWARD_PARAMETERS, DIRECT_BACKWARD_PARAMETERS};
 use super::super::postprocess::TileOrder;
-use super::super::workload::{self, Array, CHANNELS, HEADS_PER_GROUP, TILE_ROWS, TILE_VALUES, Workload};
+use super::super::workload::{self, Array, CHANNELS, HEADS_PER_GROUP, ProductMemory, TILE_ROWS, TILE_VALUES, Workload};
 use super::{
     MATRIX_AXES, Window, bind_length, compared, comparison, cover, in_front_of_length, is_product, matrix_windows,
-    sampled_visits, validate_product, validate_signature, validate_window,
+    sampled_visits, validate_product, validate_signature, validate_window, written,
 };
 
 /// Number of matrices that the products of a visit read.
@@ -34,7 +35,8 @@ pub(crate) struct BackwardBindings {
 }
 
 impl BackwardBindings {
-    /// Matches a definition with the parameters [`BACKWARD_PARAMETERS`] against the schedule of a workload.
+    /// Matches a definition against the schedule of a workload. Its parameters are [`BACKWARD_PARAMETERS`] for products
+    /// in tensor memory and [`DIRECT_BACKWARD_PARAMETERS`] for products in registers.
     ///
     /// For [`workload::Mask::Lengths`], the schedule omits each cluster without tokens. All of its keys are hidden, so
     /// the definition only adds products with a probability of zero there.
@@ -44,13 +46,23 @@ impl BackwardBindings {
     /// Returns an error that names the first part of the definition that the schedule does not implement.
     pub(crate) fn new(kernel: VerifiedKernel<'_>, workload: &Workload) -> Result<Self> {
         let mut flow = Dataflow::new(kernel)?;
-        let subgroups = HEADS_PER_GROUP / workload.pack_factor();
-        let grid = [workload.key_value_heads(), subgroups, workload.tokens() / CLUSTER_KEYS];
-        let access = KernelParameterAccess::ReadWrite;
+        let parameters = parameters(workload);
+        let clusters = workload.tokens() / workload.tiles().backward_keys();
+        let grid = match workload.product_memory() {
+            ProductMemory::TensorMemory => {
+                vec![workload.key_value_heads(), HEADS_PER_GROUP / workload.pack_factor(), clusters]
+            }
+            ProductMemory::Registers => vec![workload.key_value_heads(), clusters],
+        };
+
         bind_length(&mut flow, workload)?;
-        validate_signature(&flow, workload, &grid, &BACKWARD_PARAMETERS, 6, access)?;
-        let (updates, mut windows) = updates(&mut flow)?;
-        let (products, operands) = products(&mut flow, updates)?;
+        validate_signature(&flow, workload, &grid, parameters, 6, |array| match array {
+            Array::KeyCotangent | Array::ValueCotangent => KernelParameterAccess::WriteOnly,
+            _ => KernelParameterAccess::ReadWrite,
+        })?;
+
+        let (updates, mut windows) = updates(&mut flow, workload)?;
+        let (products, operands) = products(&mut flow, workload, updates)?;
 
         // Both roundings happen where the schedule stores a matrix. The score cotangent uses the exact probability.
         let probability = flow.rounded(operands[Operand::Probability as usize])?;
@@ -68,10 +80,11 @@ impl BackwardBindings {
 
         let comparison =
             flow.find(flow.body(), "mask", |operation, _| matches!(operation, ArrayOperation::Compare(_)))?;
+        let (keys, rows) = (workload.tiles().backward_keys(), workload.tiles().backward_rows());
         let boundary = match workload.mask() {
             workload::Mask::Causal => Boundary::Row(Mask::new(&mut flow, comparison, workload)?),
             workload::Mask::Lengths { .. } => {
-                Boundary::Length(in_front_of_length(&mut flow, comparison, &[0], [CLUSTER_KEYS, TILE_ROWS])?)
+                Boundary::Length(in_front_of_length(&mut flow, comparison, &[0], [keys, rows])?)
             }
         };
 
@@ -87,11 +100,11 @@ impl BackwardBindings {
             }
         };
 
-        windows.push(Window::new(&mut flow, normalizer, [1, TILE_ROWS], Array::RowNormalizer, &BACKWARD_PARAMETERS)?);
-        windows.push(Window::new(&mut flow, row_sum, [1, TILE_ROWS], Array::RowSum, &BACKWARD_PARAMETERS)?);
+        windows.push(Window::new(&mut flow, normalizer, [1, rows], Array::RowNormalizer, parameters)?);
+        windows.push(Window::new(&mut flow, row_sum, [1, rows], Array::RowSum, parameters)?);
 
         // Row `r` of a packed block already is token `r / pack_factor` of query head `r % pack_factor`.
-        let packed = Some([TILE_ROWS / workload.pack_factor(), CHANNELS * workload.pack_factor()]);
+        let packed = Some([rows / workload.pack_factor(), CHANNELS * workload.pack_factor()]);
         let matrices = [
             (Array::Query, operands[Operand::Query as usize], packed),
             (Array::OutputCotangent, operands[Operand::OutputCotangent as usize], packed),
@@ -99,7 +112,7 @@ impl BackwardBindings {
             (Array::Value, operands[Operand::Value as usize], None),
         ];
 
-        windows.extend(matrix_windows(&mut flow, &BACKWARD_PARAMETERS, &matrices)?);
+        windows.extend(matrix_windows(&mut flow, parameters, &matrices)?);
 
         flow.finish()?;
         validate_points(&flow, workload, visits, &windows, &boundary)?;
@@ -148,6 +161,22 @@ enum Boundary {
     Length(Affine),
 }
 
+/// Returns the parameters of the definition that a workload needs.
+fn parameters(workload: &Workload) -> &'static [Array] {
+    match workload.product_memory() {
+        ProductMemory::TensorMemory => &BACKWARD_PARAMETERS,
+        ProductMemory::Registers => &DIRECT_BACKWARD_PARAMETERS,
+    }
+}
+
+/// Returns the tile of query rows of a visit in the schedule of a workload. It is a linear function.
+fn query_tile(workload: &Workload, cluster: u32, visit: u32) -> u32 {
+    match workload.product_memory() {
+        ProductMemory::TensorMemory => backward::query_tile(workload, cluster, visit),
+        ProductMemory::Registers => backward_registers::query_tile(workload, visit),
+    }
+}
+
 /// Boundary between hidden and visible query rows as a function of the [`ScorePosition`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct Mask {
@@ -176,28 +205,32 @@ impl Mask {
         };
 
         flow.claim(id)?;
-        let shape = [CLUSTER_KEYS, TILE_ROWS];
+        let shape = [workload.tiles().backward_keys(), workload.tiles().backward_rows()];
         let (keys, queries) = (compared(flow, id, 0, &[0], shape)?, compared(flow, id, 1, &[1], shape)?);
 
-        // The visit is the distance of the query tile from the first one of the cluster.
-        let first_tile = Affine::constant(offset) + keys - queries.without(Affine::ELEMENT);
-        let (tile, visit) = (first_tile.coefficient(Affine::VISIT - 1), first_tile.coefficient(Affine::VISIT));
+        // The definition counts visits, and the schedule knows the query tile of each one. The cluster is the last
+        // coordinate of the grid.
+        let boundary = Affine::constant(offset) + keys - queries.without(Affine::ELEMENT);
+        let cluster = flow.grid().len() - 1;
+        let [start, next_cluster, next_visit] =
+            [(0, 0), (1, 0), (0, 1)].map(|(cluster, visit)| i64::from(query_tile(workload, cluster, visit)));
+        let query_tile = -boundary.coefficient(Affine::VISIT) * (next_visit - start);
         let this = Self {
-            key_tile: tile - visit * i64::from(backward::masked_visits(workload)),
-            key_row: first_tile.coefficient(Affine::ELEMENT),
-            query_tile: -visit,
-            offset: first_tile.at(&[0; Affine::VARIABLES]),
+            key_tile: boundary.coefficient(cluster) + query_tile * (next_cluster - start),
+            key_row: boundary.coefficient(Affine::ELEMENT),
+            query_tile,
+            offset: boundary.at(&[0; Affine::VARIABLES]) + query_tile * start,
         };
 
         let rows = [this.key_tile, this.key_row, this.query_tile];
         if queries.coefficient(Affine::ELEMENT) != 1
-            || [0, 1].iter().any(|head| first_tile.coefficient(*head) != 0)
+            || (0..cluster).any(|head| boundary.coefficient(head) != 0)
             || rows.iter().any(|rows| *rows <= 0)
             || this.key_tile % this.key_row != 0
         {
             return Err(flow.unsupported(id, "a boundary that only depends on the key and the query row"));
         }
-        Ok((this, first_tile))
+        Ok((this, boundary))
     }
 
     /// Returns the first visible row.
@@ -207,40 +240,26 @@ impl Mask {
     }
 }
 
-/// Follows the three accumulations of a backward definition from their stores to the products. Returns the products
-/// for the cotangents of the queries, keys and values, and the windows of the accumulators.
-fn updates(flow: &mut Dataflow) -> Result<([InstructionId; 3], Vec<Window>)> {
+/// Follows the three results of a backward definition from their stores to the products. Returns the products for the
+/// cotangents of the queries, keys and values, and the windows of the accumulators.
+fn updates(flow: &mut Dataflow, workload: &Workload) -> Result<([InstructionId; 3], Vec<Window>)> {
     let is_update =
         |operation: &KernelOperation| matches!(operation, KernelOperation::TileStore(store) if store.is_reduction());
 
     // The query cotangent leaves the loop in every visit. The other two leave it after the last one.
     let query_store = one(flow.instructions(flow.body(), is_update), "store of the query cotangent")?;
+    if workload.product_memory() == ProductMemory::Registers {
+        return direct_updates(flow, workload, query_store);
+    }
+
     let stores = flow.instructions(flow.entry(), is_update);
     let [first_store, second_store] = stores[..] else {
         return Err(mismatch("entry region", "one store for each of the key and value cotangents"));
     };
 
-    let mut follow = |store: InstructionId, order: TileOrder| {
-        let (value, positions) = flow.arrangement(flow.input(store, 3))?;
-        validate_order(&positions, order).ok_or_else(|| {
-            flow.unsupported(store, "a product with channels in its columns, in the order of the tile")
-        })?;
-
-        let value = match flow.carry(value) {
-            Some(carry) => flow.accumulated(carry)?,
-            None => value,
-        };
-
-        let product = flow.producer(value).ok_or_else(|| flow.unsupported(store, "a matrix product"))?;
-        if product.region() != flow.body() || !is_product(flow, product) {
-            return Err(flow.unsupported(product, "a matrix product of the visit"));
-        }
-
-        Ok(product)
-    };
-
-    let query = follow(query_store, TileOrder::Pair)?;
-    let (first, second) = (follow(first_store, TileOrder::Block)?, follow(second_store, TileOrder::Block)?);
+    let query = accumulated_product(flow, workload, query_store, Array::QueryAccumulator)?;
+    let first = accumulated_product(flow, workload, first_store, Array::KeyAccumulator)?;
+    let second = accumulated_product(flow, workload, second_store, Array::ValueAccumulator)?;
 
     // The query and the key cotangent multiply the same score cotangents.
     let first_is_key = flow.input(first, 0) == flow.input(query, 0);
@@ -250,19 +269,80 @@ fn updates(flow: &mut Dataflow) -> Result<([InstructionId; 3], Vec<Window>)> {
         ((second, second_store), (first, first_store))
     };
 
+    let (keys, rows) = (workload.tiles().backward_keys(), workload.tiles().backward_rows());
     let windows = vec![
-        Window::new(flow, query_store, [TILE_ROWS, CHANNELS], Array::QueryAccumulator, &BACKWARD_PARAMETERS)?,
-        Window::new(flow, key_store, [CLUSTER_KEYS, CHANNELS], Array::KeyAccumulator, &BACKWARD_PARAMETERS)?,
-        Window::new(flow, value_store, [CLUSTER_KEYS, CHANNELS], Array::ValueAccumulator, &BACKWARD_PARAMETERS)?,
+        Window::new(flow, query_store, [rows, CHANNELS], Array::QueryAccumulator, &BACKWARD_PARAMETERS)?,
+        Window::new(flow, key_store, [keys, CHANNELS], Array::KeyAccumulator, &BACKWARD_PARAMETERS)?,
+        Window::new(flow, value_store, [keys, CHANNELS], Array::ValueAccumulator, &BACKWARD_PARAMETERS)?,
     ];
 
     Ok(([query, key, value], windows))
+}
+
+/// Like [`updates`] for a block that owns all contributions to its keys and values. It rounds their sums and stores
+/// them to the complete windows of two outputs. The verifier has shown that these windows do not overlap, so every key
+/// has one owner.
+fn direct_updates(
+    flow: &mut Dataflow,
+    workload: &Workload,
+    query_store: InstructionId,
+) -> Result<([InstructionId; 3], Vec<Window>)> {
+    let query = accumulated_product(flow, workload, query_store, Array::QueryAccumulator)?;
+    let mut direct = |array: Array| {
+        let (value, order) = written(flow, &DIRECT_BACKWARD_PARAMETERS, array)?;
+        if !order.is_sorted() {
+            return Err(mismatch("cotangent", format!("the rows and channels of {array:?} in their order")));
+        }
+
+        let sums = flow.rounded(value)?;
+        let carry = flow.carry(sums);
+        let carry = carry.ok_or_else(|| mismatch("cotangent", format!("the sums of all visits for {array:?}")))?;
+        let value = flow.accumulated(carry)?;
+        visit_product(flow, value)
+    };
+
+    let (key, value) = (direct(Array::KeyCotangent)?, direct(Array::ValueCotangent)?);
+    let block = [workload.tiles().backward_rows(), CHANNELS];
+    let window = Window::new(flow, query_store, block, Array::QueryAccumulator, &DIRECT_BACKWARD_PARAMETERS)?;
+    Ok(([query, key, value], vec![window]))
+}
+
+/// Follows the update of an accumulator from its store to the product of a visit. The values have to be in the order
+/// of the tiles of the accumulator.
+fn accumulated_product(
+    flow: &mut Dataflow,
+    workload: &Workload,
+    store: InstructionId,
+    accumulator: Array,
+) -> Result<InstructionId> {
+    let (value, positions) = flow.arrangement(flow.input(store, 3))?;
+    validate_order(&positions, TileOrder::new(workload, accumulator))
+        .ok_or_else(|| flow.unsupported(store, "a product with channels in its columns, in the order of the tile"))?;
+
+    let value = match flow.carry(value) {
+        Some(carry) => flow.accumulated(carry)?,
+        None => value,
+    };
+
+    let product = flow.producer(value).ok_or_else(|| flow.unsupported(store, "a matrix product"))?;
+    visit_product(flow, value).map_err(|_| flow.unsupported(product, "a matrix product of the visit"))
+}
+
+/// Returns the product of a visit that computes a value.
+fn visit_product(flow: &Dataflow, value: ValueId) -> Result<InstructionId> {
+    let product = flow.producer(value).ok_or_else(|| mismatch("cotangent", "a matrix product"))?;
+    if product.region() != flow.body() || !is_product(flow, product) {
+        return Err(flow.unsupported(product, "a matrix product of the visit"));
+    }
+
+    Ok(product)
 }
 
 /// Assigns the products of a visit to the ones of the schedule, starting from the result of [`updates`]. Returns the
 /// products in the order of [`Product::ALL`] and their matrices in the order of [`Operand`].
 fn products(
     flow: &mut Dataflow,
+    workload: &Workload,
     [query, key, value]: [InstructionId; 3],
 ) -> Result<([InstructionId; Product::ALL.len()], [ValueId; OPERANDS])> {
     let candidates = flow.instructions(flow.body(), |_| true).into_iter().filter(|id| is_product(flow, *id));
@@ -278,7 +358,13 @@ fn products(
     let mut operands = [None; OPERANDS];
     for (product, id) in Product::ALL.into_iter().zip(products) {
         let (left, right, contracted) = product.operands();
-        let shapes = [left, right].map(|operand| operand.dimensions().map(Dimension::extent));
+        let shapes = [left, right].map(|operand| {
+            operand.dimensions().map(|dimension| match dimension {
+                Dimension::Channels => CHANNELS,
+                Dimension::Keys => workload.tiles().backward_keys(),
+                Dimension::Queries => workload.tiles().backward_rows(),
+            })
+        });
         let axes = [left, right].map(|operand| usize::from(operand.dimensions()[0] != contracted));
         validate_product(flow, id, shapes, axes)?;
         flow.claim(id)?;
@@ -316,22 +402,30 @@ fn validate_points(
 ) -> Result<()> {
     let index = |value: u32| i64::from(value);
     let subgroups = HEADS_PER_GROUP / workload.pack_factor();
-    for cluster in 0..workload.tokens() / CLUSTER_KEYS {
+    let (keys, rows) = (workload.tiles().backward_keys(), workload.tiles().backward_rows());
+    for cluster in 0..workload.tokens() / keys {
         for row_head in 0..workload.row_heads() {
             let mut point = [0; Affine::VARIABLES];
-            point[..3].copy_from_slice(&[row_head / subgroups, row_head % subgroups, cluster].map(index));
-            let head = backward::key_value_head(workload, row_head);
-            let start = [backward::key_token(cluster, 0), head * CHANNELS];
+            let coordinates = match workload.product_memory() {
+                ProductMemory::TensorMemory => &[row_head / subgroups, row_head % subgroups, cluster][..],
+                ProductMemory::Registers => &[row_head, cluster],
+            };
 
-            for (parameter, array) in BACKWARD_PARAMETERS.into_iter().enumerate() {
-                let tile = matches!(array, Array::Key | Array::Value).then_some((start, [CLUSTER_KEYS, CHANNELS]));
-                validate_window(flow, workload, parameter, array, &point[..3], tile)?;
+            for (variable, coordinate) in point.iter_mut().zip(coordinates) {
+                *variable = index(*coordinate);
             }
 
-            // Each block adds to its own tile, so both tiles of a cluster have to be neighbors.
+            let start = [cluster * keys, backward::key_value_head(workload, row_head) * CHANNELS];
+            for (parameter, array) in parameters(workload).iter().enumerate() {
+                let is_owned = matches!(array, Array::Key | Array::Value | Array::KeyCotangent | Array::ValueCotangent);
+                let tile = is_owned.then_some((start, [keys, CHANNELS]));
+                validate_window(flow, workload, parameter, *array, &point[..coordinates.len()], tile)?;
+            }
+
+            // Each block of a cluster adds to its own tile, so both tiles have to be neighbors.
             let tiles = [0, 1].map(|rank| backward::key_accumulator_tile(workload, cluster, row_head, rank));
-            if tiles[1] != tiles[0] + 1 {
-                return Err(mismatch("window", "neighboring tiles for the blocks of a cluster"));
+            if workload.product_memory() == ProductMemory::TensorMemory && tiles[1] != tiles[0] + 1 {
+                return Err(mismatch("window", "neighboring tiles of a cluster"));
             }
 
             let samples = match boundary {
@@ -348,7 +442,7 @@ fn validate_points(
                     return Err(mismatch("loop", "the visits of the cluster"));
                 }
 
-                let query_tile = backward::query_tile(workload, cluster, visit);
+                let query_tile = query_tile(workload, cluster, visit);
                 for window in windows {
                     let start = match window.array {
                         Array::Query | Array::OutputCotangent => {
@@ -359,7 +453,7 @@ fn validate_points(
                             backward::statistics_row(workload, row_head, query_tile)
                         }
                         Array::QueryAccumulator => {
-                            backward::query_accumulator_tile(workload, row_head, query_tile) * TILE_VALUES
+                            backward::query_accumulator_tile(workload, row_head, query_tile) * rows * CHANNELS
                         }
                         _ => tiles[0] * TILE_VALUES,
                     };
@@ -382,17 +476,24 @@ fn validate_points(
                     }
                 };
 
-                // The schedule does not evaluate the mask after the first visits. The boundary is linear in the key.
-                for key_row in [0, CLUSTER_KEYS - 1] {
+                // The schedule only evaluates the mask in the visits to the tokens of the keys, which are the first or
+                // the last ones. The boundary is linear in the key.
+                let masked_visits = backward::masked_visits(workload);
+                let is_masked = match workload.product_memory() {
+                    ProductMemory::TensorMemory => visit < masked_visits,
+                    ProductMemory::Registers => visit + masked_visits >= count,
+                };
+
+                for key_row in [0, keys - 1] {
                     point[Affine::ELEMENT] = index(key_row);
                     let first = boundary.at(&point);
-                    let visible = visit < backward::masked_visits(workload) || first <= 0;
+                    let visible = is_masked || first <= 0;
                     if first != mask.at(cluster, key_row, query_tile) || !visible {
-                        return Err(mismatch("mask", "visible keys after the first visits"));
+                        return Err(mismatch("mask", "visible keys in the other visits"));
                     }
 
                     // The schedule also subtracts the position of a row in the tile.
-                    if first.abs() > i64::from(i32::MAX) - index(TILE_ROWS) {
+                    if first.abs() > i64::from(i32::MAX) - index(rows) {
                         return Err(mismatch("mask", "a first visible row that fits into `i32`"));
                     }
                 }
@@ -453,10 +554,50 @@ fn score_cotangent_formula(flow: &mut Dataflow, sources: [ValueId; 3], cotangent
 #[cfg(test)]
 mod tests {
     use ryft::cuda::kernels::ptx::Target;
-    use ryft::{ArrayType, kernel};
+    use ryft::{
+        ArrayIrType, ArrayIrValue, ArrayType, CapturePlacementContext, NamedAxes, ProgramError, StagingContext, Typed,
+        ValueProjection, kernel,
+    };
 
+    use super::super::super::definitions::{self, Derivation, Tile};
     use super::super::{describe, matrix};
     use super::*;
+
+    /// Probabilities of scaled scores and their sum for each query row.
+    #[kernel]
+    fn scaled_probabilities(
+        #[input(data_type = F32, rank = 2)] scores: &Array,
+        #[input(data_type = F32, rank = 2)] normalizers: &Array,
+        #[output(data_type = F32, shape = [scores.shape()[0], scores.shape()[1]])] probability: &mut Array,
+        #[output(data_type = F32, shape = [1, scores.shape()[1]])] mass: &mut Array,
+    ) {
+        let weight = (scores.load() * 0.125f32 - normalizers.load()).exp();
+        probability.store(weight);
+        mass.store(weight.sum_keep_dims([0]));
+    }
+
+    /// Inlines the pullback of [`scaled_probabilities`] and returns the cotangent of the scores.
+    fn scaled_score_cotangent<C>(
+        scores: &Tile<C>,
+        normalizers: &Tile<C>,
+        probability: &Tile<C>,
+        probability_cotangent: &Tile<C>,
+        mass_cotangent: &Tile<C>,
+    ) -> std::result::Result<Tile<C>, ProgramError>
+    where
+        C: StagingContext<Type = ArrayIrType, Constant = ArrayIrValue<ryft::Array>, Operation = KernelOperation>
+            + NamedAxes
+            + CapturePlacementContext,
+    {
+        let definition = scaled_probabilities::definition(&scores.r#type(), &normalizers.r#type());
+        let definition = definition.map_err(ProgramError::custom)?;
+        let verified = definition.verify().map_err(ProgramError::custom)?;
+        let pullback = verified.pullback_with_saved_outputs(&[0], &[0, 1], &[0]).map_err(ProgramError::custom)?;
+        let inputs = [scores, normalizers, probability, probability_cotangent, mass_cotangent];
+        let inputs = inputs.map(|tile| tile.value().clone());
+        let outputs = pullback.inline_for_accumulation(scores.value().context(), &inputs)?;
+        Ok(outputs.into_iter().next().unwrap().into_projected()?)
+    }
 
     /// Backward definition for two interleaved query heads. It is correct if all three constants are zero. Any other
     /// `DEFECT` selects one change that the schedule does not implement, or that has to change its formulas.
@@ -552,7 +693,9 @@ mod tests {
 
             let product = key.dot::<f32>(query, contracting = ([1], [1]));
             let hidden = 1.0f32 / 0.0f32;
-            let probability = (product - select(mask, normalizer * 0.6931472f32, hidden)).exp();
+            let offset = select(mask, normalizer * 0.6931472f32, hidden);
+            #[specialize]
+            let probability = if DEFECT >= 21 { (product * 0.125f32 - offset).exp() } else { (product - offset).exp() };
             let rounded = probability as bf16;
             #[specialize]
             let probability_cotangent = if DEFECT == 6 {
@@ -565,6 +708,10 @@ mod tests {
                 (probability * (probability_cotangent - total_cotangent)) as bf16
             } else if DEFECT == 8 {
                 ((rounded as f32) * (probability_cotangent + total_cotangent)) as bf16
+            } else if DEFECT == 21 {
+                (0.125f32 * (probability * (probability_cotangent + total_cotangent))) as bf16
+            } else if DEFECT == 22 {
+                scaled_score_cotangent(product, offset, probability, probability_cotangent, total_cotangent) as bf16
             } else {
                 (probability * (probability_cotangent + total_cotangent)) as bf16
             };
@@ -611,6 +758,121 @@ mod tests {
         key_updates.reduce_sum([offset, 0u32], key_stripes);
         let value_stripes = value_sum.reshape([2, 128, 32, 4]).transpose([0, 2, 1, 3]).reshape([256, 128]);
         value_updates.reduce_sum([offset, 0u32], value_stripes);
+    }
+
+    /// Like [`altered_backward`] for a block that owns all contributions to its keys and values. `MOVED` moves the
+    /// window of the key cotangents by a number of tiles.
+    #[kernel(grid(group = keys.shape()[1] / 128, tile = keys.shape()[0] / 64))]
+    fn altered_direct<const DEFECT: usize, const MOVED: usize>(
+        #[input(data_type = BF16, rank = 2)] queries: &Array,
+        #[input(data_type = BF16, rank = 2, block = [64, 128], index = [tile, group])] keys: &Array,
+        #[input(data_type = BF16, rank = 2, block = [64, 128], index = [tile, group])] values: &Array,
+        #[input(data_type = F32, rank = 2)] normalizers: &Array,
+        #[input(data_type = BF16, rank = 2)] cotangents: &Array,
+        #[input(data_type = F32, rank = 2)] total_cotangents: &Array,
+        #[inout(data_type = F32, rank = 2)] query_cotangents: &mut Array,
+        #[output(
+            data_type = BF16,
+            shape = [keys.shape()[0], keys.shape()[1]],
+            block = [64, 128],
+            index = [(tile + MOVED) % 8, group],
+        )]
+        key_cotangents: &mut Array,
+        #[output(
+            data_type = BF16,
+            shape = [keys.shape()[0], keys.shape()[1]],
+            block = [64, 128],
+            index = [tile, group],
+        )]
+        value_cotangents: &mut Array,
+    ) {
+        let key = keys.load();
+        let value = values.load();
+        let query_tiles = queries.tiles([16, 512]).pad(0.0);
+        let cotangent_tiles = cotangents.tiles([16, 512]).pad(0.0);
+        let normalizer_tiles = normalizers.tiles([1, 64]).pad(0.0);
+        let total_cotangent_tiles = total_cotangents.tiles([1, 64]).pad(0.0);
+        let query_updates = query_cotangents.tiles([64, 128]);
+
+        // A key tile only contributes to query rows from its first token on.
+        let key_tile = tile as u32;
+        let tiles = scalar::<u32>(queries.shape()[0] / 16);
+        let count = tiles - key_tile * 4u32;
+
+        #[specialize]
+        let mut key_sum = if DEFECT == 1 { full::<f32>([64, 128], 1.0) } else { zeros::<f32>([64, 128]) };
+        let mut value_sum = zeros::<f32>([64, 128]);
+        let mut visit = 0u32;
+        #[bound(queries.shape()[0] / 16)]
+        while visit < count {
+            #[specialize]
+            let query_tile = if DEFECT == 2 { key_tile * 4u32 + visit } else { tiles - 1u32 - visit };
+            let query = query_tiles.load([query_tile, group]).reshape([64, 128]);
+            let normalizer = normalizer_tiles.load([group, query_tile]) * 0.6931472f32;
+            let cotangent = cotangent_tiles.load([query_tile, group]).reshape([64, 128]);
+            let total_cotangent = total_cotangent_tiles.load([group, query_tile]);
+
+            // The first of the four interleaved rows of a key token is visible to all rows from there on.
+            let rows = (iota::<u32>(64) + key_tile * 64u32) * 4u32;
+            let columns = iota::<u32>(64) + query_tile * 64u32;
+            let key_rows = rows.broadcast([64, 64], [0]);
+            let query_rows = columns.broadcast([64, 64], [1]);
+            #[specialize]
+            let mask = if DEFECT == 3 { key_rows < query_rows } else { key_rows <= query_rows };
+
+            let hidden = 1.0f32 / 0.0f32;
+            let product = key.dot::<f32>(query, contracting = ([1], [1]));
+            let probability = (product - select(mask, normalizer, hidden)).exp();
+            let probability_cotangent = value.dot::<f32>(cotangent, contracting = ([1], [1]));
+            let score_cotangent = (probability * (probability_cotangent + total_cotangent)) as bf16;
+            let value_update = (probability as bf16).dot::<f32>(cotangent);
+            #[specialize]
+            if DEFECT == 4 {
+                value_sum = value_update;
+            } else {
+                value_sum += value_update;
+            }
+            key_sum += score_cotangent.dot::<f32>(query);
+            let query_cotangent = score_cotangent.dot::<f32>(key, contracting = ([0], [0]));
+
+            #[specialize]
+            let fragments = if DEFECT == 5 {
+                query_cotangent.reshape([64, 2, 16, 4]).transpose([2, 1, 0, 3]).reshape([64, 128])
+            } else {
+                let digits = query_cotangent.reshape([4, 2, 8, 2, 8, 4, 2]);
+                digits.transpose([4, 1, 6, 3, 0, 2, 5]).reshape([64, 128])
+            };
+            query_updates.reduce_sum([(group as u32) * tiles + query_tile, 0u32], fragments);
+            visit += 1u32;
+        }
+
+        #[specialize]
+        if DEFECT == 6 {
+            key_cotangents.store((key_sum * 2.0f32) as bf16);
+            value_cotangents.store(value_sum as bf16);
+        } else if DEFECT == 7 {
+            key_cotangents.store(value_sum as bf16);
+            value_cotangents.store(key_sum as bf16);
+        } else if DEFECT == 8 {
+            key_cotangents.store(key_sum.reshape([2, 32, 128]).transpose([1, 0, 2]).reshape([64, 128]) as bf16);
+            value_cotangents.store(value_sum as bf16);
+        } else {
+            key_cotangents.store(key_sum as bf16);
+            value_cotangents.store(value_sum as bf16);
+        }
+    }
+
+    /// Matches [`altered_direct`] against the schedule for products in registers.
+    fn bind_direct<const DEFECT: usize, const MOVED: usize>() -> std::result::Result<BackwardBindings, (String, String)>
+    {
+        let workload = Workload::for_target(Target::Sm121, 512, 8, 2, 128).unwrap();
+        let types = DIRECT_BACKWARD_PARAMETERS.map(|array| {
+            let is_float = matches!(array, Array::RowNormalizer | Array::RowSum | Array::QueryAccumulator);
+            ArrayType::new_static(if is_float { DataType::F32 } else { DataType::BF16 }, matrix(&workload, array))
+        });
+        let [q, k, v, n, d, s, dq, _, _] = &types;
+        let definition = altered_direct::definition::<DEFECT, MOVED>(q, k, v, n, d, s, dq).unwrap();
+        BackwardBindings::new(definition.verify().unwrap(), &workload).map_err(describe)
     }
 
     /// Matches [`altered_backward`] with unchanged windows against the schedule.
@@ -679,19 +941,70 @@ mod tests {
         let changed = bind::<7>().unwrap();
         assert_ne!(changed.score_cotangent, expected.score_cotangent);
         assert_eq!(BackwardBindings { score_cotangent: expected.score_cotangent.clone(), ..changed }, expected);
+
+        // A scale of the scores changes both formulas. Its derived cotangent is the written one.
+        let scaled = bind::<21>().unwrap();
+        assert_ne!(scaled.probability, expected.probability);
+        assert_ne!(scaled.score_cotangent, expected.score_cotangent);
+        assert_eq!(bind::<22>().unwrap(), scaled);
+    }
+
+    #[test]
+    fn test_backward_bindings_new_direct() {
+        // Both sources of the cotangents have to give the same formulas for every shape.
+        for (tokens, heads) in [(64, 1), (192, 2), (512, 8), (2048, 8), (8192, 8), (32768, 8)] {
+            let workload = Workload::for_target(Target::Sm121, tokens, 4 * heads, heads, 128).unwrap();
+            let [explicit, derived] = [Derivation::Explicit, Derivation::Derived].map(|derivation| {
+                let definition = definitions::backward(&workload, derivation).unwrap();
+                BackwardBindings::new(definition.verify().unwrap(), &workload).map_err(describe).unwrap()
+            });
+            assert_eq!(explicit, derived, "{tokens} tokens");
+        }
+
+        let expected = bind_direct::<0, 0>().unwrap();
+        for (name, result, operation, capability) in [
+            ("keys start at one", bind_direct::<1, 0>(), "while", "sums that start at zero"),
+            (
+                "visits upward",
+                bind_direct::<2, 0>(),
+                "compare",
+                "a boundary that only depends on the key and the query row",
+            ),
+            ("values of the last visit", bind_direct::<4, 0>(), "while", "sums that grow once per visit"),
+            (
+                "order of B200",
+                bind_direct::<5, 0>(),
+                "tile_store",
+                "a product with channels in its columns, in the order of the tile",
+            ),
+            ("keys doubled", bind_direct::<6, 0>(), "cotangent", "the sums of all visits for KeyCotangent"),
+            ("keys and values swapped", bind_direct::<7, 0>(), "product of the keys and queries", "a match"),
+            ("key rows permuted", bind_direct::<8, 0>(), "cotangent", "the sums of all visits for KeyCotangent"),
+            ("key window moved", bind_direct::<0, 1>(), "window", "the rows of the tile in KeyCotangent"),
+        ] {
+            assert_eq!(result, Err((operation.to_string(), capability.to_string())), "{name}");
+        }
+
+        // The comparison only changes a formula, so the kernel has to change with it.
+        let mask = expected.mask.map(|mask| Mask { offset: 1, ..mask });
+        assert_eq!(bind_direct::<3, 0>().unwrap(), BackwardBindings { mask, ..expected });
     }
 
     // Changed formulas have to reach the instructions.
     #[test]
     fn test_backward_bindings_schedule() {
         let workload = Workload::new(512, 8, 2, 128).unwrap();
-        let instructions = [bind::<0>(), bind::<4>(), bind::<7>()].map(|bindings| {
+        let instructions = [bind::<0>(), bind::<4>(), bind::<7>(), bind::<22>()].map(|bindings| {
             let program = backward::schedule(&workload, &bindings.unwrap()).unwrap();
             program.verify(Target::Sm100a).unwrap().emit(None).unwrap().text().to_string()
         });
-        let [correct, exclusive, subtracted] = &instructions;
+        let [correct, exclusive, subtracted, scaled] = &instructions;
         assert_eq!(correct.matches("add.rn.f32x2").count(), subtracted.matches("sub.rn.f32x2").count());
         assert_eq!(subtracted.matches("add.rn.f32x2").count(), 0);
         assert_ne!(correct, exclusive);
+
+        // Only the cotangent needs another product. One thread records 64 pairs of query rows.
+        let products = [correct, scaled].map(|ptx| ptx.matches("mul.rn.f32x2").count());
+        assert_eq!(products[1], products[0] + 64);
     }
 }

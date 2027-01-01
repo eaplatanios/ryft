@@ -1,4 +1,5 @@
-//! Compute grouped-query attention and its pullback on B200 with kernels written at the level of PTX instructions.
+//! Compute grouped-query attention and its pullback on B200 and DGX Spark with kernels written at the level of PTX
+//! instructions.
 //!
 //! Start with the example `kernels_ptx_matrix_product` in `ptx_matrix_product.rs`, which introduces the language with
 //! one short kernel.
@@ -25,12 +26,26 @@
 //! runs. The program is then checked, converted to PTX and assembled by `ptxas`. Each module names the files and
 //! functions that it translates and the differences. The license of the original is in `LICENSE-FLASH-ATTENTION-4`.
 //!
+//! The two GPUs need different schedules for the products, because only B200 has **tensor memory**. There, one warp
+//! starts the products of a whole block, and other warps fetch the results. On DGX Spark, every warp multiplies with
+//! its own registers:
+//!
+//! | Module               | GPU       | Products Go To    | Needs These Helper Kernels                      |
+//! | -------------------- | --------- | ----------------- | ----------------------------------------------- |
+//! | `forward`            | B200      | Tensor memory     |                                                 |
+//! | `backward`           | B200      | Tensor memory     | `preprocess`, `zero`, `postprocess` for all     |
+//! | `forward_registers`  | DGX Spark | Registers         |                                                 |
+//! | `backward_registers` | DGX Spark | Registers         | `preprocess`, `postprocess` for dQ              |
+//!
+//! Both pairs have the same formulas, so the derived gradients work on both GPUs. If you only want to understand one
+//! pair, take the one for DGX Spark. Its schedules are shorter, because all warps do the same work.
+//!
 //! # The Pass
 //!
 //! For queries Q, keys K and values V, the forward pass computes `O = softmax(QKᵀ)V` over the visible keys of each row
 //! and saves the logarithm of each row's normalizer. The backward pass receives dO, recomputes the probabilities from
 //! Q, K and the normalizer, and adds the contributions of each tile to `F32` accumulators. Smaller kernels prepare
-//! these accumulators and convert them. One CUDA graph contains all launches:
+//! these accumulators and convert them. One CUDA graph contains all launches. This is the one for B200:
 //!
 //! ```text
 //!   Q, K, V                      dO                    Q, K, V, dO
@@ -45,11 +60,13 @@
 //!                           └────────────┘            └──────────┘
 //! ```
 //!
+//! On DGX Spark, `backward` stores dK and dV itself. The graph then has neither `zero` nor the last two kernels.
+//!
 //! The kernels have two masks. With the causal one, each token attends to itself and to earlier tokens. The other one
 //! serves a batch of [sequences with padding](#sequences-with-padding), in which every token attends to all tokens of
-//! its sequence.
+//! its sequence. Only the kernels for B200 have it.
 //!
-//! - `workload` owns the shapes, grids and tensor maps, and rejects unsupported problems.
+//! - `workload` owns the shapes, grids and tensor maps, selects the schedules, and rejects unsupported problems.
 //! - `preprocess` prepares the statistics of each row and clears the accumulators. It is a good first kernel to read.
 //! - `postprocess` converts the accumulators and shows how threads exchange values through shared memory.
 //! - `definitions` states the pass as portable kernels. The gradients can come from automatic differentiation.
@@ -101,17 +118,25 @@
 //! ```
 //!
 //! The program traces and checks every kernel for three sequence lengths and prints its resources, which needs neither
-//! a GPU nor the CUDA toolkit. With a B200 and `ptxas` it then assembles the kernels for the shortest length and
-//! replays the graph on synthetic inputs. Set `RYFT_PTXAS` to select an assembler, and `FORMULAS=derived` to take the
-//! formulas from the portable definitions with derived gradients. Their exponentials are slower than the ones of the
-//! default, unless you add the approximation of FlashAttention-4 with `FORMULAS=derived+polynomial`.
-//! `compiler` describes the other choices, and `benchmark` describes runs on given inputs, which is also the way to run
-//! sequences with padding. `PTX=<folder>` writes the PTX of all kernels, which the next section reads.
+//! a GPU nor the CUDA toolkit. With a supported GPU and `ptxas` it then assembles the kernels for the shortest length
+//! and replays the graph on synthetic inputs. These variables change a run:
+//!
+//! | Variable     | Meaning                                                                                      |
+//! | ------------ | -------------------------------------------------------------------------------------------- |
+//! | `TARGET`     | `sm_100a` for B200 or `sm_121` for DGX Spark. The default is the GPU, or B200 without one    |
+//! | `FORMULAS`   | `derived` takes the formulas from the portable definitions with derived gradients            |
+//! | `RYFT_PTXAS` | Path of the assembler                                                                        |
+//! | `PTX`        | Folder for the PTX of all kernels, which the next section reads                              |
+//!
+//! `compiler` describes the other choices of `FORMULAS`, and `benchmark` describes runs on given inputs, which is also
+//! the way to run sequences with padding.
 //!
 //! # From Rust to the Machine Code
 //!
 //! Every recorded instruction becomes one or a few lines of PTX, and `ptxas` turns these into machine instructions.
 //! This section follows the product of queries and keys in `forward`, from the call to the warps that wait for it.
+//! In `forward_registers` the same product is `RegisterMatrix::add_product`, which becomes `mma.sync` and `HMMA`.
+//! Its result is in registers after the instruction, so nothing waits.
 //!
 //! | Rust                                                    | PTX                                              | Machine Code            |
 //! | ------------------------------------------------------- | ------------------------------------------------ | ----------------------- |
@@ -157,6 +182,7 @@
 //! capture and the launch of the graph are `unsafe`. `graph` states what their caller promises.
 
 mod backward;
+mod backward_registers;
 mod benchmark;
 mod bindings;
 mod compiler;
@@ -165,6 +191,7 @@ mod definitions;
 #[path = "../ptx_device.rs"]
 mod device;
 mod forward;
+mod forward_registers;
 mod graph;
 mod postprocess;
 mod preprocess;
@@ -176,7 +203,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use ryft::cuda::kernels::ptx::{Assembler, VerifiedProgram};
+use ryft::cuda::kernels::ptx::{Assembler, Target, VerifiedProgram};
 
 use benchmark::Protocol;
 use device::{Device, NoDevice};
@@ -200,13 +227,26 @@ fn run() -> Result<(), Box<dyn Error>> {
         return benchmark::run_case(&Device::new()?, &case, &Assembler::from_env(), protocol);
     }
 
-    let workloads = [2048, 8192, 32768].map(|tokens| Workload::new(tokens, 32, 8, 128));
+    let device = match Device::new() {
+        Ok(device) => Ok(device),
+        Err(error) if error.is::<NoDevice>() => Err(error),
+        Err(error) => return Err(error),
+    };
+
+    let target = match (env::var_os("TARGET"), &device) {
+        (Some(name), _) => parse_target(&name.to_string_lossy())?,
+        (None, Ok(device)) => device.target()?,
+        (None, Err(_)) => Target::Sm100a,
+    };
+
+    let workloads = [2048, 8192, 32768].map(|tokens| Workload::for_target(target, tokens, 32, 8, 128));
     let workloads = workloads.into_iter().collect::<Result<Vec<_>, _>>()?;
     let folder = env::var_os("PTX").map(PathBuf::from);
 
     for workload in &workloads {
-        println!("{} tokens, query heads for each row head: {}", workload.tokens(), workload.pack_factor());
-        for kernel in Kernel::ALL {
+        let (tokens, pack_factor) = (workload.tokens(), workload.pack_factor());
+        println!("{tokens} tokens for {target}, query heads for each row head: {pack_factor}");
+        for kernel in Kernel::all(workload).iter().copied() {
             let program = kernel.verify(workload, protocol.formulas())?;
             print_resources(kernel, workload, &program)?;
             if let Some(folder) = &folder {
@@ -215,14 +255,30 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    match Device::new() {
-        Ok(device) => benchmark::run_synthetic(&device, workloads[0], &Assembler::from_env(), protocol),
-        Err(error) if error.is::<NoDevice>() => {
+    match device {
+        Ok(device) if device.target()? == target => {
+            benchmark::run_synthetic(&device, workloads[0], &Assembler::from_env(), protocol)
+        }
+        Ok(_) => {
+            println!("The graph did not run because the kernels are for another GPU");
+            Ok(())
+        }
+        Err(error) => {
             println!("The graph did not run because {error}");
             Ok(())
         }
-        Err(error) => Err(error),
     }
+}
+
+/// Returns the target with the given name in PTX.
+///
+/// # Errors
+///
+/// Returns an error if the example has no kernels for the target.
+fn parse_target(name: &str) -> Result<Target, String> {
+    let targets = [Target::Sm100a, Target::Sm121];
+    let error = || format!("`TARGET` must be `sm_100a` or `sm_121`, got `{name}`");
+    targets.into_iter().find(|target| target.name() == name).ok_or_else(error)
 }
 
 /// Prints what the launch of a checked kernel provides.
@@ -276,6 +332,13 @@ mod tests {
     pub(super) fn widen(bytes: &[u8]) -> Vec<f64> {
         let values = bytes.as_chunks::<2>().0.iter();
         values.map(|[low, high]| f64::from(f32::from_le_bytes([0, 0, *low, *high]))).collect()
+    }
+
+    #[test]
+    fn test_parse_target() {
+        assert_eq!(parse_target("sm_100a"), Ok(Target::Sm100a));
+        assert_eq!(parse_target("sm_121"), Ok(Target::Sm121));
+        assert_eq!(parse_target("sm_90a").unwrap_err(), "`TARGET` must be `sm_100a` or `sm_121`, got `sm_90a`");
     }
 
     /// Launches one kernel and returns `results`. They start with a pattern that no kernel writes, so values that the

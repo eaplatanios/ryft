@@ -4,7 +4,6 @@ use ryft::cuda::kernels::ptx::{BF16, Elementwise, ElementwiseArithmetic, Element
 use ryft::kernels::{KernelParameterAccess, VerifiedKernel};
 use ryft::{ArrayOperation, ReductionKind, ValueId};
 
-use super::super::backward;
 use super::super::dataflow::{Affine, Dataflow, Result, mismatch, one};
 use super::super::definitions::STATISTICS_PARAMETERS;
 use super::super::preprocess::RowFormulas;
@@ -37,7 +36,7 @@ impl StatisticsBindings {
         let grid = [workload.row_heads(), workload.rows() / TILE_ROWS];
         let access = KernelParameterAccess::WriteOnly;
         bind_length(&mut flow, workload)?;
-        validate_signature(&flow, workload, &grid, &STATISTICS_PARAMETERS, 3, access)?;
+        validate_signature(&flow, workload, &grid, &STATISTICS_PARAMETERS, 3, |_| access)?;
         let mut statistic = |array| {
             let (value, order) = written(&mut flow, &STATISTICS_PARAMETERS, array)?;
             if !order.is_sorted() {
@@ -97,9 +96,9 @@ impl StatisticsBindings {
                 let coordinates = [row_head, tile].map(i64::from);
                 let mut point = [0; Affine::VARIABLES];
                 point[..2].copy_from_slice(&coordinates);
-                let (token, row) = (backward::query_token(workload, tile, 0), tile * TILE_ROWS);
                 let pack_factor = workload.pack_factor();
                 let (head, tokens) = (row_head * pack_factor, TILE_ROWS / pack_factor);
+                let (token, row) = (tile * tokens, tile * TILE_ROWS);
 
                 if [first_tokens, positions].into_iter().flatten().any(|tokens| tokens.at(&point) != i64::from(token)) {
                     return Err(mismatch("mask", "the positions of the queries in the sequence"));

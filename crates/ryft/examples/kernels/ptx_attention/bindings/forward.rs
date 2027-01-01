@@ -1,7 +1,6 @@
 //! Bindings of the forward pass.
 
 use std::collections::BTreeSet;
-use std::f32::consts::LOG2_E;
 
 use ryft::cuda::kernels::ptx::{
     Elementwise, ElementwiseArithmetic, ElementwiseSource, Pair, Predicate, Subnormals, Value,
@@ -12,7 +11,8 @@ use ryft::{ArrayOperation, ComparisonDirection, DataType, InstructionId, MaxOper
 use super::super::dataflow::{Affine, Dataflow, Result, mismatch, one};
 use super::super::definitions::FORWARD_PARAMETERS;
 use super::super::forward::{self, ForwardFormulas, RowPosition, RowShift};
-use super::super::workload::{Array, CHANNELS, HEADS_PER_GROUP, Mask, TILE_ROWS, Workload};
+use super::super::forward_registers;
+use super::super::workload::{Array, CHANNELS, HEADS_PER_GROUP, Mask, ProductMemory, TILE_ROWS, Tiles, Workload};
 use super::{
     MATRIX_AXES, Window, bind_length, compared, comparison, cover, in_front_of_length, is_product, is_source,
     matrix_windows, reduced, sampled_visits, validate_product, validate_signature, validate_window, without_padding,
@@ -21,9 +21,6 @@ use super::{
 
 /// Axes of a source with one column, whose elements belong to the rows of the result.
 const QUERY_AXES: [Option<usize>; 2] = [Some(0), None];
-
-/// Rows of scores of a work tile, which the schedule splits into stages.
-const ROWS: u32 = TILE_ROWS * forward::STAGES as u32;
 
 /// Formulas and mask of a forward definition whose other parts match the schedule of the PTX kernel.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +33,9 @@ pub(crate) struct ForwardBindings {
 
     /// Term that turns a score in base two into the exponent of its probability, from the shift of its row.
     offset: Elementwise,
+
+    /// Factor from a score to the exponent of its probability.
+    slope: f32,
 
     /// Logarithm of the sum of exponentials from the last shift and the sum of the probabilities.
     log_normalizer: Elementwise,
@@ -64,15 +64,16 @@ impl ForwardBindings {
     /// Returns an error that names the first part of the definition that the schedule does not implement.
     pub(crate) fn new(kernel: VerifiedKernel<'_>, workload: &Workload, exponentials: Exponentials) -> Result<Self> {
         let mut flow = Dataflow::new(kernel)?;
+        let tiles = workload.tiles();
         let is_causal = workload.mask() == Mask::Causal;
         let grid = match workload.mask() {
-            Mask::Causal => vec![workload.key_value_heads(), workload.tokens() / TILE_ROWS, 2],
-            Mask::Lengths { .. } => vec![workload.key_value_heads(), workload.tokens() / forward::TILE_TOKENS],
+            Mask::Causal => vec![workload.key_value_heads(), workload.tokens() / tiles.forward_keys(), 2],
+            Mask::Lengths { .. } => vec![workload.key_value_heads(), workload.tokens() / tiles.forward_tokens()],
         };
 
         let access = KernelParameterAccess::WriteOnly;
         bind_length(&mut flow, workload)?;
-        validate_signature(&flow, workload, &grid, &FORWARD_PARAMETERS, 3, access)?;
+        validate_signature(&flow, workload, &grid, &FORWARD_PARAMETERS, 3, |_| access)?;
         let (entry, body) = (flow.entry(), flow.body());
 
         // The output needs the final sums, the logarithm needs the final shift, and both need the final row sum.
@@ -95,7 +96,7 @@ impl ForwardBindings {
         }
 
         let is_log_order = |(index, row): (u32, &u32)| {
-            let (head, token) = (index / forward::TILE_TOKENS, index % forward::TILE_TOKENS);
+            let (head, token) = (index / tiles.forward_tokens(), index % tiles.forward_tokens());
             *row == token * HEADS_PER_GROUP + head
         };
 
@@ -131,7 +132,7 @@ impl ForwardBindings {
             matches!(operation, ArrayOperation::Dot(_)) && id != product
         })?;
 
-        let matrices = products(&mut flow, score, product)?;
+        let matrices = products(&mut flow, tiles, score, product)?;
 
         // The mask compares integers. The other comparison decides whether the shift stays the same.
         let compares = |flow: &Dataflow, subject, data_type| {
@@ -149,9 +150,9 @@ impl ForwardBindings {
         };
 
         let boundary = match workload.mask() {
-            Mask::Causal => Boundary::Row(Visibility::new(&mut flow, mask)?),
+            Mask::Causal => Boundary::Row(Visibility::new(&mut flow, tiles, mask)?),
             Mask::Lengths { .. } => {
-                let keys = in_front_of_length(&mut flow, mask, &[1], [ROWS, TILE_ROWS])?;
+                let keys = in_front_of_length(&mut flow, mask, &[1], [tiles.forward_rows(), tiles.forward_keys()])?;
                 Boundary::Length { keys, tokens }
             }
         };
@@ -170,7 +171,7 @@ impl ForwardBindings {
         let others = [0, 1].map(|position| flow.input(maximum, position));
         let others = others.into_iter().filter(|input| *input != previous);
         let highest = one(others, "maximum of the scores")?;
-        let statistic = Some((DataType::F32, vec![ROWS as usize, 1]));
+        let statistic = Some((DataType::F32, vec![tiles.forward_rows() as usize, 1]));
         if [previous, highest].iter().any(|value| flow.shape(*value) != statistic) {
             return Err(flow.unsupported(maximum, "one `F32` number for each query row"));
         }
@@ -213,8 +214,9 @@ impl ForwardBindings {
             return Err(mismatch("probability", "zero for hidden keys, and the shift of the query row"));
         }
 
-        let offset = visible.exponent().and_then(|exponent| exponent.offset(0));
-        let offset = offset.ok_or_else(|| mismatch("probability", "the exponential of a score plus an offset"))?;
+        let exponent = visible.exponent().and_then(|exponent| exponent.slope_and_offset(0));
+        let (slope, offset) =
+            exponent.ok_or_else(|| mismatch("probability", "the exponential of a score plus an offset"))?;
         cover(&mut flow, &[&visible, &hidden]);
 
         // The reciprocal is computed once for each row.
@@ -249,7 +251,7 @@ impl ForwardBindings {
             Boundary::Length { .. } => None,
         };
 
-        Ok(Self { visibility, shifts, offset, exponentials, log_normalizer, row_scale, output: normalized })
+        Ok(Self { visibility, shifts, offset, slope, exponentials, log_normalizer, row_scale, output: normalized })
     }
 }
 
@@ -276,20 +278,20 @@ impl ForwardFormulas for ForwardBindings {
 
     fn probability<'k>(
         &self,
-        column: u32,
+        is_emulated: bool,
         scores: Value<'k, Pair<f32>>,
         shift: Value<'k, f32>,
     ) -> Value<'k, Pair<f32>> {
         // The offset is the same for the whole row, so both elements of a pair can use one register. It does not
         // depend on the scores, which are the first input.
         let offset = self.offset.evaluate(&[shift; 2]);
-        let exponents = scores.mul_add(Pair::new(LOG2_E, LOG2_E), offset.pair(offset));
+        let exponents = scores.mul_add(Pair::new(self.slope, self.slope), offset.pair(offset));
         match self.exponentials {
             Exponentials::Hardware => {
                 let [first, second] = exponents.unpack();
                 first.exp2(Subnormals::Flush).pair(second.exp2(Subnormals::Flush))
             }
-            Exponentials::Polynomial => forward::power_of_two(column, exponents),
+            Exponentials::Polynomial => forward::power_of_two(is_emulated, exponents),
         }
     }
 
@@ -310,12 +312,12 @@ impl ForwardFormulas for ForwardBindings {
     }
 }
 
-/// Implementation of the exponentials of the forward pass. The definition contains an exponential in every case, so
-/// the caller has to choose an approximation explicitly.
+/// Implementation of the exponentials of the forward pass. The definition contains an exponential in every case, and
+/// the caller chooses how the kernel computes it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Exponentials {
-    /// Hardware approximation in every column. The hardware has few units for it, so the forward pass takes 12 to 14%
-    /// longer for 32,768 tokens than with [`Self::Polynomial`].
+    /// Hardware approximation in every column. The hardware has few units for it, so the forward pass takes 8 to 14%
+    /// longer than with [`Self::Polynomial`].
     Hardware,
 
     /// Cubic polynomial in 16 of 128 columns and the hardware approximation in the others, like FlashAttention-4.
@@ -426,13 +428,13 @@ struct Visibility {
 impl Visibility {
     /// Matches a comparison of keys with query rows, and covers it. The second result is the distance of the first
     /// query row from the first key, as a function of the grid and the visit.
-    fn new(flow: &mut Dataflow, mask: InstructionId) -> Result<(Self, Affine)> {
+    fn new(flow: &mut Dataflow, tiles: Tiles, mask: InstructionId) -> Result<(Self, Affine)> {
         if comparison(flow, mask) != Some(ComparisonDirection::LessThanOrEqual) {
             return Err(flow.unsupported(mask, "keys that are visible from their own query rows on"));
         }
 
         flow.claim(mask)?;
-        let shape = [ROWS, TILE_ROWS];
+        let shape = [tiles.forward_rows(), tiles.forward_keys()];
         let (keys, rows) = (compared(flow, mask, 0, &[1], shape)?, compared(flow, mask, 1, &[0], shape)?);
 
         // The grid splits the work tile into a pair and a half, and the blocks of keys start with the one of the pair.
@@ -458,24 +460,25 @@ impl Visibility {
 /// probabilities.
 fn products(
     flow: &mut Dataflow,
+    tiles: Tiles,
     score: InstructionId,
     output: InstructionId,
 ) -> Result<Vec<(Array, ValueId, Option<[u32; 2]>)>> {
     let mut matrices = Vec::new();
     for (kind, id) in [(forward::Product::Score, score), (forward::Product::Output, output)] {
         let (left, right, contracted) = kind.operands();
-        let axes = match contracted {
-            forward::Dimension::Channels => [1, 1],
-            forward::Dimension::Keys => [1, 0],
+        let (axes, columns) = match contracted {
+            forward::Dimension::Channels => ([1, 1], CHANNELS),
+            forward::Dimension::Keys => ([1, 0], tiles.forward_keys()),
         };
 
-        validate_product(flow, id, [[ROWS, CHANNELS], [TILE_ROWS, CHANNELS]], axes)?;
+        validate_product(flow, id, [[tiles.forward_rows(), columns], [tiles.forward_keys(), CHANNELS]], axes)?;
         flow.claim(id)?;
         for (position, operand) in [left, right].into_iter().enumerate() {
             let (array, block) = match operand {
                 forward::Operand::Query => (Array::Query, None),
-                forward::Operand::Key => (Array::Key, Some([TILE_ROWS, CHANNELS])),
-                forward::Operand::Value => (Array::Value, Some([TILE_ROWS, CHANNELS])),
+                forward::Operand::Key => (Array::Key, Some([tiles.forward_keys(), CHANNELS])),
+                forward::Operand::Value => (Array::Value, Some([tiles.forward_keys(), CHANNELS])),
                 forward::Operand::Probability => continue,
             };
 
@@ -495,10 +498,26 @@ fn validate_work_tiles(
     windows: &[Window],
     boundary: &Boundary,
 ) -> Result<()> {
+    let (tiles, columns) = (workload.tiles(), workload.forward_grid()[0]);
     let mut points = BTreeSet::new();
     for block in 0..workload.forward_grid().into_iter().product() {
-        let work_tile = forward::work_tile(workload, block);
-        let (tile, head) = (work_tile.tile(), work_tile.key_value_head());
+        let (tile, head) = match workload.product_memory() {
+            ProductMemory::TensorMemory => {
+                let work_tile = forward::work_tile(workload, block);
+
+                // The second stage continues with the rows after the first one.
+                let [token, next_token] = [0, 1].map(|stage| forward::first_token(work_tile.tile(), stage));
+                if token != work_tile.tile() * tiles.forward_tokens()
+                    || (next_token - token) * forward::STAGES as u32 != tiles.forward_tokens()
+                {
+                    return Err(mismatch("window", "consecutive stages"));
+                }
+
+                (work_tile.tile(), work_tile.key_value_head())
+            }
+            ProductMemory::Registers => (forward_registers::work_tile(workload, block % columns), block / columns),
+        };
+
         let coordinates = match boundary {
             Boundary::Row(_) => [head, tile / 2, tile % 2],
             Boundary::Length { .. } => [head, tile, 0],
@@ -510,21 +529,17 @@ fn validate_work_tiles(
             return Err(mismatch("grid", "one block for each work tile"));
         }
 
-        // The second stage continues with the rows after the first one.
-        let [token, next_token] = [0, 1].map(|stage| forward::first_token(tile, stage));
-        if (next_token - token) * HEADS_PER_GROUP != TILE_ROWS {
-            return Err(mismatch("window", "consecutive stages"));
-        }
+        let token = tile * tiles.forward_tokens();
 
         for (parameter, array) in FORWARD_PARAMETERS.into_iter().enumerate() {
             let tile = match array {
                 Array::Key | Array::Value => None,
                 Array::LogNormalizer => {
-                    Some(([head * HEADS_PER_GROUP, token], [HEADS_PER_GROUP, forward::TILE_TOKENS]))
+                    Some(([head * HEADS_PER_GROUP, token], [HEADS_PER_GROUP, tiles.forward_tokens()]))
                 }
                 _ => {
                     let channels = HEADS_PER_GROUP * CHANNELS;
-                    Some(([token, head * channels], [forward::TILE_TOKENS, channels]))
+                    Some(([token, head * channels], [tiles.forward_tokens(), channels]))
                 }
             };
 
@@ -547,7 +562,7 @@ fn validate_work_tiles(
             }
 
             let key_block = count - 1 - visit;
-            let start = i64::from((key_block * TILE_ROWS * workload.key_value_heads() + head) * CHANNELS);
+            let start = i64::from((key_block * tiles.forward_keys() * workload.key_value_heads() + head) * CHANNELS);
             let is_inside = |window: &Window| window.column.at(&point) <= window.last_column;
             if windows.iter().any(|window| window.start.at(&point) != start || !is_inside(window)) {
                 return Err(mismatch("window", "the block of keys and values of the visit"));
@@ -571,20 +586,20 @@ fn validate_work_tiles(
 
             // The first row sees a key in the first visit, and every row sees all keys afterwards.
             let distance = distance.at(&point);
-            let rows = if visit == 0 { 0 } else { visibility.key * i64::from(TILE_ROWS - 1) };
+            let rows = if visit == 0 { 0 } else { visibility.key * i64::from(tiles.forward_keys() - 1) };
             let expected = i64::from(tile) * visibility.tile - i64::from(key_block) * visibility.key_block;
             if distance != expected || distance < rows {
                 return Err(mismatch("mask", "visible keys after the first visit"));
             }
 
             // The number of visible keys is one more than the position of the last one.
-            if distance / visibility.key + i64::from(ROWS) > i64::from(i32::MAX) {
+            if distance / visibility.key + i64::from(tiles.forward_rows()) > i64::from(i32::MAX) {
                 return Err(mismatch("mask", "a number of visible keys that fits into `i32`"));
             }
         }
     }
 
-    if points.len() != (workload.tokens() / forward::TILE_TOKENS * workload.key_value_heads()) as usize {
+    if points.len() != (workload.tokens() / tiles.forward_tokens() * workload.key_value_heads()) as usize {
         return Err(mismatch("grid", "one block for each work tile"));
     }
 
@@ -687,11 +702,13 @@ mod tests {
             let maximum = shift.maximum(candidate);
             #[specialize]
             let threshold = if DEFECT == 7 { -4.0f32 / 1.0f32 } else { -8.0f32 / 1.0f32 };
-            let next = select((shift - maximum) * 1.442695f32 >= threshold, shift, maximum);
             #[specialize]
-            let factor = if DEFECT == 8 { (next - shift).exp() } else { (shift - next).exp() };
+            let scale = if DEFECT == 23 { 0.125f32 / 1.0f32 } else { 1.0f32 / 1.0f32 };
+            let next = select((shift - maximum) * scale * 1.442695f32 >= threshold, shift, maximum);
             #[specialize]
-            let weight = if DEFECT == 9 { (scores - maximum).exp() } else { (scores - next).exp() };
+            let factor = if DEFECT == 8 { (next - shift).exp() } else { ((shift - next) * scale).exp() };
+            #[specialize]
+            let weight = if DEFECT == 9 { (scores - maximum).exp() } else { (scores * scale - next * scale).exp() };
             let rounded = weight as bf16;
             #[specialize]
             let addend = if DEFECT == 10 { rounded as f32 } else { weight };
@@ -708,7 +725,13 @@ mod tests {
         }
 
         #[specialize]
-        let logarithm = if DEFECT == 12 { shift - total.log() } else { shift + total.log() };
+        let logarithm = if DEFECT == 12 {
+            shift - total.log()
+        } else if DEFECT == 23 {
+            shift * 0.125f32 + total.log()
+        } else {
+            shift + total.log()
+        };
         let transposed = logarithm.reshape([64, 4]).transpose([1, 0]);
         #[specialize]
         let stored = if DEFECT == 22 { transposed * 2.0f32 } else { transposed };
@@ -784,20 +807,23 @@ mod tests {
             assert_eq!(result, Err((operation.to_string(), capability.to_string())), "{name}");
         }
 
-        // These two only change a formula, so the kernel has to change with them.
+        // These only change formulas, so the kernel has to change with them.
         let changed = bind::<7>().unwrap();
         let shifts = ShiftFormulas { threshold: -4.0, ..expected.shifts.clone() };
         assert_eq!(changed, ForwardBindings { shifts, ..expected.clone() });
         let changed = bind::<12>().unwrap();
         assert_ne!(changed.log_normalizer, expected.log_normalizer);
         assert_eq!(ForwardBindings { log_normalizer: expected.log_normalizer.clone(), ..changed }, expected);
+        assert_eq!(bind::<23>().unwrap().slope, 0.125 * expected.slope);
     }
 
     // Changed formulas have to reach the instructions.
     #[test]
     fn test_forward_bindings_schedule() {
         let workload = Workload::new(512, 8, 2, 128).unwrap();
-        for (bindings, threshold) in [(bind::<0>(), "0fc1000000"), (bind::<7>(), "0fc0800000")] {
+        for (bindings, threshold) in
+            [(bind::<0>(), "0fc1000000"), (bind::<7>(), "0fc0800000"), (bind::<23>(), "0fc1000000")]
+        {
             let program = forward::schedule(&workload, &bindings.unwrap()).unwrap();
             let program = program.verify(Target::Sm100a).unwrap().emit(None).unwrap();
             let comparisons = program.text().lines().filter(|line| line.contains("setp.ge.f32"));

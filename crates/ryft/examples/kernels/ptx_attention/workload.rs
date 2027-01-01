@@ -14,6 +14,9 @@
 //! are short. A section holds as many heads as have keys and values that fit into the L2 cache together. The backward
 //! pass can interleave the rows of neighboring query heads, which reads the shared keys and values less often.
 //!
+//! The [`Target`] selects the kind of schedules through [`ProductMemory`]. On DGX Spark, the choices are the same for
+//! all lengths. `forward_registers` and `backward_registers` explain them.
+//!
 //! # Several Sequences
 //!
 //! With [`Mask::Lengths`], a workload has several sequences. They share the first axis of each array, so an array still
@@ -30,7 +33,9 @@
 
 use std::error::Error;
 
-use ryft::cuda::kernels::ptx::{Coordinate, KernelBuilder, KernelSignature, PointerParameter, Predicate, Value};
+use ryft::cuda::kernels::ptx::{
+    Coordinate, KernelBuilder, KernelSignature, PointerParameter, Predicate, Target, Value,
+};
 use ryft::cuda::{
     CudaDevicePointer, CudaKernelArgument, CudaScalarType, CudaTensorMapL2Promotion, CudaTensorMapLayout,
     CudaTensorMapSwizzle,
@@ -47,9 +52,6 @@ pub(super) const TILE_ROWS: u32 = 128;
 
 /// Values of one accumulation tile.
 pub(super) const TILE_VALUES: u32 = TILE_ROWS * CHANNELS;
-
-/// Tokens that one cluster of two backward blocks covers along the keys.
-const CLUSTER_TOKENS: u32 = 2 * TILE_ROWS;
 
 /// L2 cache that the keys and values of one forward section may occupy, in bytes.
 const SECTION_BYTES: u32 = 50 << 20;
@@ -80,6 +82,84 @@ pub(super) enum Mask {
     },
 }
 
+/// Kind of memory that holds the sums of matrix products. It decides which schedules the forward and the backward
+/// kernel use, because the two kinds need different roles, tiles and loads.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum ProductMemory {
+    /// Tensor memory, which one warp fills with asynchronous products for the whole block. B200 has it.
+    TensorMemory,
+
+    /// Registers of the threads, which every warp fills with its own products. DGX Spark only has these.
+    Registers,
+}
+
+impl ProductMemory {
+    /// Returns the memory for the matrix products of a GPU.
+    // TODO(eaplatanios): Add schedules for Hopper. It has registers too, but more shared memory and loads in clusters.
+    // TODO(eaplatanios): Add schedules for Ampere and Ada, which have registers but neither bulk copies nor mbarriers.
+    // TODO(eaplatanios): Select `TensorMemory` for B300, Rubin and Jetson Thor, and check their shared memory first.
+    const fn new(target: Target) -> Self {
+        match target {
+            Target::Sm100a => Self::TensorMemory,
+            Target::Sm121 => Self::Registers,
+        }
+    }
+
+    /// Returns the extents of the tiles.
+    pub(super) const fn tiles(self) -> Tiles {
+        match self {
+            Self::TensorMemory => {
+                Tiles { forward_rows: 256, forward_keys: 128, backward_rows: TILE_ROWS, backward_keys: 256 }
+            }
+            Self::Registers => Tiles { forward_rows: 128, forward_keys: 64, backward_rows: 64, backward_keys: 64 },
+        }
+    }
+}
+
+/// Extents of the tiles on which the forward and the backward kernel work. A forward tile and the one next to it start
+/// at the same block of keys.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct Tiles {
+    /// Packed query rows of a forward block. They interleave the [`HEADS_PER_GROUP`] query heads of a group.
+    forward_rows: u32,
+
+    /// Keys of a visit in the forward pass.
+    forward_keys: u32,
+
+    /// Packed query rows of a visit in the backward pass.
+    backward_rows: u32,
+
+    /// Keys that a backward cluster or block owns.
+    backward_keys: u32,
+}
+
+impl Tiles {
+    /// Returns the query rows of a forward block.
+    pub(super) const fn forward_rows(self) -> u32 {
+        self.forward_rows
+    }
+
+    /// Returns the tokens of a forward block.
+    pub(super) const fn forward_tokens(self) -> u32 {
+        self.forward_rows / HEADS_PER_GROUP
+    }
+
+    /// Returns the keys of a visit in the forward pass.
+    pub(super) const fn forward_keys(self) -> u32 {
+        self.forward_keys
+    }
+
+    /// Returns the query rows of a visit in the backward pass.
+    pub(super) const fn backward_rows(self) -> u32 {
+        self.backward_rows
+    }
+
+    /// Returns the keys that a backward cluster or block owns.
+    pub(super) const fn backward_keys(self) -> u32 {
+        self.backward_keys
+    }
+}
+
 /// Shape of a grouped-query attention problem, together with the choices that partition it.
 ///
 /// Both passes work on whole tiles. The constructor rejects lengths that would leave a partial tile, so the kernels
@@ -97,15 +177,36 @@ pub(super) struct Workload {
 
     /// Keys that each query row attends to.
     mask: Mask,
+
+    /// GPU for which the kernels are made. It decides the schedules.
+    target: Target,
 }
 
 impl Workload {
-    /// Creates a workload with a causal mask and the backward packing that FlashAttention-4 selects for its length.
+    /// Creates a workload for B200 with a causal mask and the backward packing that FlashAttention-4 selects for its
+    /// length.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::for_target`].
+    #[cfg(test)]
+    pub(super) fn new(
+        tokens: u32,
+        query_heads: u32,
+        key_value_heads: u32,
+        channels: u32,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::for_target(Target::Sm100a, tokens, query_heads, key_value_heads, channels)
+    }
+
+    /// Creates a workload for a GPU. On DGX Spark, the backward pass always interleaves all query heads of a group, so
+    /// that one block owns the cotangents of its keys and values.
     ///
     /// # Errors
     ///
     /// Returns an error for a shape that the kernels do not support.
-    pub(super) fn new(
+    pub(super) fn for_target(
+        target: Target,
         tokens: u32,
         query_heads: u32,
         key_value_heads: u32,
@@ -123,8 +224,10 @@ impl Workload {
             .into());
         }
 
-        if tokens == 0 || !tokens.is_multiple_of(CLUSTER_TOKENS) {
-            return Err(format!("the number of tokens must be a multiple of {CLUSTER_TOKENS}, got {tokens}").into());
+        let product_memory = ProductMemory::new(target);
+        let block_tokens = product_memory.tiles().backward_keys();
+        if tokens == 0 || !tokens.is_multiple_of(block_tokens) {
+            return Err(format!("the number of tokens must be a multiple of {block_tokens}, got {tokens}").into());
         }
 
         // The kernels index the elements of an array with 32-bit integers.
@@ -132,8 +235,18 @@ impl Workload {
             return Err(format!("{tokens} tokens with {query_heads} query heads exceed 32-bit indices").into());
         }
 
-        let pack_factor = if tokens <= 8192 { 2 } else { 1 };
-        Ok(Self { tokens, key_value_heads, pack_factor, mask: Mask::Causal })
+        let pack_factor = match product_memory {
+            ProductMemory::TensorMemory if tokens <= 8192 => 2,
+            ProductMemory::TensorMemory => 1,
+            ProductMemory::Registers => HEADS_PER_GROUP,
+        };
+
+        let workload = Self { tokens, key_value_heads, pack_factor, mask: Mask::Causal, target };
+        if workload.row_heads() > MAXIMUM_GRID_HEADS {
+            return Err(format!("{query_heads} query heads exceed {MAXIMUM_GRID_HEADS} blocks in one axis").into());
+        }
+
+        Ok(workload)
     }
 
     /// Replaces the mask with [`Mask::Lengths`] and selects how many query heads the backward pass interleaves.
@@ -144,9 +257,15 @@ impl Workload {
     ///
     /// # Errors
     ///
-    /// Returns an error if the arrays or grids of `sequences` sequences are too large for the kernels, or if there is
-    /// no sequence.
+    /// Returns an error if the arrays or grids of `sequences` sequences are too large for the kernels, if there is no
+    /// sequence, or on DGX Spark, whose kernels only have a causal mask.
     pub(super) fn with_lengths(self, sequences: u32) -> Result<Self, Box<dyn Error>> {
+        // TODO(eaplatanios): The schedules for DGX Spark need no other roles for lengths. A visit then masks the last
+        //  block of keys of the sequence, and the pack factor has to stay four.
+        if self.product_memory() == ProductMemory::Registers {
+            return Err(format!("the kernels for `{}` only have a causal mask", self.target).into());
+        }
+
         if sequences == 0 {
             return Err("the kernels need at least one sequence".into());
         }
@@ -194,8 +313,8 @@ impl Workload {
         [HEADS_PER_GROUP, 2, 1].into_iter().min_by_key(time).unwrap()
     }
 
-    /// Selects how many query heads share one row axis in the backward pass, so tests cover both layouts at each
-    /// length.
+    /// Selects how many query heads share one row axis in the backward pass on B200, so tests cover both layouts at
+    /// each length.
     ///
     /// # Errors
     ///
@@ -251,6 +370,21 @@ impl Workload {
         self.pack_factor
     }
 
+    /// Returns the GPU for which the kernels are made.
+    pub(super) fn target(&self) -> Target {
+        self.target
+    }
+
+    /// Returns the memory of the matrix products.
+    pub(super) fn product_memory(&self) -> ProductMemory {
+        ProductMemory::new(self.target)
+    }
+
+    /// Returns the extents of the tiles of the forward and the backward pass.
+    pub(super) fn tiles(&self) -> Tiles {
+        self.product_memory().tiles()
+    }
+
     /// Returns the number of row axes of a sequence in the backward pass.
     pub(super) fn row_heads(&self) -> u32 {
         self.query_heads() / self.pack_factor
@@ -269,15 +403,20 @@ impl Workload {
         self.key_value_heads.min(1 << heads.ilog2())
     }
 
-    /// Returns the forward grid, which has one block for each 64 tokens of a group of query heads.
+    /// Returns the forward grid, which has one block for each tile of a group of query heads.
     pub(super) fn forward_grid(&self) -> [u32; 3] {
-        [self.tokens / 64, self.sequences() * self.key_value_heads, 1]
+        [self.tokens / self.tiles().forward_tokens(), self.sequences() * self.key_value_heads, 1]
     }
 
-    /// Returns the backward grid. Two consecutive blocks along the first axis form a cluster, which owns 256 keys of
-    /// one row head.
+    /// Returns the backward grid. On B200, two consecutive blocks along the first axis form a cluster, which owns 256
+    /// keys of one row head. On DGX Spark, each block owns 64 keys.
     pub(super) fn backward_grid(&self) -> [u32; 3] {
-        [self.tokens / TILE_ROWS, self.sequences() * self.row_heads(), 1]
+        let blocks = match self.product_memory() {
+            ProductMemory::TensorMemory => 2,
+            ProductMemory::Registers => 1,
+        };
+
+        [self.tokens / self.tiles().backward_keys() * blocks, self.sequences() * self.row_heads(), 1]
     }
 
     /// Returns the grid with one block for each tile of 128 query rows.
@@ -391,6 +530,16 @@ impl Workload {
         position
     }
 
+    /// Returns whether a kernel uses the array. On DGX Spark, the cotangents of the keys and values need no
+    /// accumulator.
+    pub(super) fn uses(&self, array: Array) -> bool {
+        match array {
+            Array::KeyAccumulator | Array::ValueAccumulator => self.product_memory() == ProductMemory::TensorMemory,
+            Array::Length => self.mask != Mask::Causal,
+            _ => true,
+        }
+    }
+
     /// Returns the size of an array in bytes.
     pub(super) fn size_bytes(&self, array: Array) -> usize {
         self.shape(array).into_iter().map(|extent| extent as usize).product::<usize>() * array.element_bytes()
@@ -424,7 +573,7 @@ pub(super) enum Array {
     /// Sum over the channels of the output times its cotangent for each row of the backward pass.
     RowSum,
 
-    /// `F32` sums of the query cotangent in tiles of 128 rows.
+    /// `F32` sums of the query cotangent in tiles of 128 rows on B200, and of 64 rows on DGX Spark.
     QueryAccumulator,
 
     /// `F32` sums of the key cotangent in tiles of 128 tokens.
@@ -488,30 +637,34 @@ impl Array {
     }
 }
 
-/// Device allocation of every [`Array`].
+/// Device allocations of the arrays that a workload [uses](Workload::uses).
 #[derive(Copy, Clone, Debug)]
 pub(super) struct Arrays<'o> {
-    /// Start of each allocation in the order of [`Array::ALL`].
-    pointers: [CudaDevicePointer<'o>; Array::ALL.len()],
+    /// Start of each allocation in the order of [`Array::ALL`], or [`None`] if no kernel uses the array.
+    pointers: [Option<CudaDevicePointer<'o>>; Array::ALL.len()],
 }
 
 impl<'o> Arrays<'o> {
-    /// Allocates every array with `allocate`, which receives the size in bytes.
+    /// Allocates the arrays with `allocate`, which receives the size in bytes.
     pub(super) fn new<E>(
         workload: &Workload,
         mut allocate: impl FnMut(usize) -> Result<CudaDevicePointer<'o>, E>,
     ) -> Result<Self, E> {
-        let mut pointers = [allocate(workload.size_bytes(Array::ALL[0]))?; Array::ALL.len()];
-        for (pointer, array) in pointers.iter_mut().zip(Array::ALL).skip(1) {
-            *pointer = allocate(workload.size_bytes(array))?;
+        let mut pointers = [None; Array::ALL.len()];
+        for (pointer, array) in pointers.iter_mut().zip(Array::ALL).filter(|(_, array)| workload.uses(*array)) {
+            *pointer = Some(allocate(workload.size_bytes(array))?);
         }
 
         Ok(Self { pointers })
     }
 
     /// Returns the start of an array.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the workload does not use the array.
     pub(super) fn get(&self, array: Array) -> CudaDevicePointer<'o> {
-        self.pointers[array as usize]
+        self.pointers[array as usize].unwrap()
     }
 }
 
@@ -541,8 +694,8 @@ mod tests {
     #[test]
     fn test_workload_new() {
         for (tokens, pack_factor) in [(2048, 2), (8192, 2), (32768, 1)] {
-            let expected = Workload { tokens, key_value_heads: 8, pack_factor, mask: Mask::Causal };
-            assert_eq!(workload(tokens), expected);
+            let (mask, target) = (Mask::Causal, Target::Sm100a);
+            assert_eq!(workload(tokens), Workload { tokens, key_value_heads: 8, pack_factor, mask, target });
         }
 
         for ((tokens, query_heads, key_value_heads, channels), expected) in [
@@ -567,9 +720,30 @@ mod tests {
     }
 
     #[test]
+    fn test_workload_for_target() {
+        // Products in registers need smaller tiles, so they support more numbers of tokens.
+        let new = |tokens| Workload::for_target(Target::Sm121, tokens, 32, 8, 128);
+        for (tokens, forward_grid) in [(64, [2, 8, 1]), (192, [6, 8, 1]), (2048, [64, 8, 1]), (32768, [1024, 8, 1])] {
+            let workload = new(tokens).unwrap();
+            assert_eq!((workload.pack_factor(), workload.row_heads(), workload.rows()), (4, 8, 4 * tokens));
+            assert_eq!(workload.forward_grid(), forward_grid);
+            assert_eq!(workload.backward_grid(), [tokens / 64, 8, 1]);
+        }
+
+        for tokens in [0, 32, 2080] {
+            let message = format!("the number of tokens must be a multiple of 64, got {tokens}");
+            assert_eq!(new(tokens).unwrap_err().to_string(), message);
+        }
+
+        // The elements of these arrays still have 32-bit indices, but each key/value head needs a row of the grid.
+        let new = |key_value_heads| Workload::for_target(Target::Sm121, 64, 4 * key_value_heads, key_value_heads, 128);
+        assert_eq!(new(32768).unwrap().backward_grid(), [1, 32768, 1]);
+        assert_eq!(new(65536).unwrap_err().to_string(), "262144 query heads exceed 65535 blocks in one axis");
+    }
+
+    #[test]
     fn test_workload_with_lengths() {
-        let expected =
-            Workload { tokens: 2048, key_value_heads: 8, pack_factor: 4, mask: Mask::Lengths { sequences: 3 } };
+        let expected = Workload { pack_factor: 4, mask: Mask::Lengths { sequences: 3 }, ..workload(2048) };
         assert_eq!(workload(2048).with_lengths(3).unwrap(), expected);
 
         // These are the largest numbers of sequences for both limits.
@@ -577,6 +751,11 @@ mod tests {
         Workload::new(256, 1024, 256, 128).unwrap().with_lengths(63).unwrap();
         for (workload, sequences, expected) in [
             (workload(2048), 0, "the kernels need at least one sequence"),
+            (
+                Workload::for_target(Target::Sm121, 2048, 32, 8, 128).unwrap(),
+                2,
+                "the kernels for `sm_121` only have a causal mask",
+            ),
             (workload(32768), 32, "32 sequences of 32768 tokens with 32 query heads exceed 32-bit indices"),
             (
                 Workload::new(256, 1024, 256, 128).unwrap(),
@@ -750,6 +929,16 @@ mod tests {
         assert_eq!(workload.position(Array::Query, [3, 2]), 3 * 32 + 2);
         assert_eq!(workload.position(Array::Query, [3, 2, 1]), (3 * 32 + 2) * 128 + 1);
         assert_eq!(workload.position(Array::LogNormalizer, [3, 2]), 3 * 2048 + 2);
+    }
+
+    #[test]
+    fn test_workload_uses() {
+        let unused =
+            |workload: Workload| Array::ALL.into_iter().filter(|array| !workload.uses(*array)).collect::<Vec<_>>();
+        assert_eq!(unused(workload(2048)), [Array::Length]);
+        assert_eq!(unused(workload(2048).with_lengths(1).unwrap()), []);
+        let registers = Workload::for_target(Target::Sm121, 2048, 32, 8, 128).unwrap();
+        assert_eq!(unused(registers), [Array::KeyAccumulator, Array::ValueAccumulator, Array::Length]);
     }
 
     #[test]

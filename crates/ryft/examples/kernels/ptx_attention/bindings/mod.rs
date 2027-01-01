@@ -12,7 +12,8 @@
 //! The bindings start at the stores of the definition and follow the data. They do not use the names or the order of
 //! instructions. A missing or ambiguous match, a different index and an instruction without a role in the schedule are
 //! errors. So is every attribute of an operation, a parameter or a type that the bindings do not interpret, unless it
-//! has its default value. Nothing falls back to the handwritten formulas.
+//! has its default value. Only the forms of [`definitions`](super::definitions) are accepted, so another way to write
+//! the same formula is an error as well. Nothing falls back to the handwritten formulas.
 //!
 //! For a workload with [`Mask::Lengths`], a definition describes one sequence and has its length as the last parameter.
 //! The schedule contains the comparisons with this length and the values for padding, so the bindings compare them with
@@ -34,10 +35,9 @@
 //!
 //! The results may round differently from the definition. Exponentials and logarithms use base two and share a
 //! rounding with sums (see [`ElementwiseArithmetic`]), the reciprocal of a row sum is approximate, and sums over a row
-//! or over several products use the order of the PTX kernel.
-//! A polynomial replaces some of the exponentials only if the caller asks for it (see [`Exponentials`]).
-//! The normalizers, the probabilities and all products must be finite, since a hidden score only then has a
-//! probability of zero.
+//! or over several products use the order of the PTX kernel. The caller chooses whether a polynomial replaces some of
+//! the exponentials (see [`Exponentials`]). The normalizers, the probabilities and all products must be finite, since a
+//! hidden score only then has a probability of zero.
 
 mod backward;
 mod conversion;
@@ -344,14 +344,14 @@ fn matrix(workload: &Workload, array: Array) -> [usize; 2] {
 }
 
 /// Checks that the grid and the parameters of a definition have the extents and types of a workload. The definition
-/// reads the first `inputs` parameters, and has the given access to the others.
+/// reads the first `inputs` parameters, and `access` returns its access to the others.
 fn validate_signature(
     flow: &Dataflow,
     workload: &Workload,
     grid: &[u32],
     parameters: &[Array],
     inputs: usize,
-    access: KernelParameterAccess,
+    access: impl Fn(Array) -> KernelParameterAccess,
 ) -> Result<()> {
     if !flow.grid().into_iter().eq(grid.iter().map(|extent| *extent as usize)) {
         return Err(mismatch("grid", format!("the extents {grid:?}")));
@@ -369,7 +369,7 @@ fn validate_signature(
             return Err(mismatch("parameters", format!("the type {type} of {array:?}")));
         }
 
-        let access = if index < inputs { KernelParameterAccess::ReadOnly } else { access };
+        let access = if index < inputs { KernelParameterAccess::ReadOnly } else { access(*array) };
         if parameter.access() != access {
             return Err(mismatch("parameters", format!("the access {access} to {array:?}")));
         }
@@ -509,7 +509,7 @@ mod tests {
         let definition = definitions::statistics(&workload, Derivation::Explicit).unwrap();
         let flow = Dataflow::new(definition.verify().unwrap()).unwrap();
         let validate = |grid: &[u32], parameters: &[Array], inputs, access| {
-            validate_signature(&flow, &workload, grid, parameters, inputs, access).map_err(describe)
+            validate_signature(&flow, &workload, grid, parameters, inputs, |_| access).map_err(describe)
         };
         let (read, write) = (KernelParameterAccess::ReadOnly, KernelParameterAccess::WriteOnly);
         assert_eq!(validate(&[4, 8], &STATISTICS_PARAMETERS, 3, write), Ok(()));

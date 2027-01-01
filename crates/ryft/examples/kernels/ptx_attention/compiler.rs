@@ -12,8 +12,13 @@
 //! definition to an image. It rejects a definition that the selected schedule does not implement, and no other formulas
 //! take its place. The handwritten formulas have no definition, so each of their kernels is an ordinary [`Program`].
 //!
-//! With the suffix `+polynomial`, a definition uses the approximation of FlashAttention-4 for 16 of 128 exponentials
-//! of the forward pass (see [`Exponentials::Polynomial`]).
+//! All of them approximate 16 of 128 exponentials of the forward pass on B200 like FlashAttention-4, so they differ
+//! only in the formulas. With the suffix `+exact`, a definition uses the instruction of the hardware for every
+//! exponential, which makes the forward kernel 8 to 14% slower (see [`Exponentials::Hardware`]). On DGX Spark,
+//! FlashAttention-4 approximates none of them. Neither does the schedule here, so the suffix changes nothing there.
+//!
+//! The [target](Workload::target) of the workload selects the schedule. Both forms of a definition exist for B200 and
+//! for DGX Spark, and both GPUs share the forward functions that get differentiated.
 //!
 //! Every kernel with arithmetic has a definition. The one that clears the accumulators of the keys and values has none
 //! and is the same [`Program`] for every value of `FORMULAS`. The kernel of the row statistics also clears the
@@ -45,11 +50,11 @@ use super::dataflow::{Result, mismatch};
 use super::definitions::{self, Derivation};
 use super::graph::Kernel;
 use super::postprocess::{self, KEY_ARRAYS, QUERY_ARRAYS};
-use super::workload::Workload;
-use super::{backward, forward, preprocess};
+use super::workload::{ProductMemory, Workload};
+use super::{backward, backward_registers, forward, forward_registers, preprocess};
 
-/// Suffix of the names of [`Formulas`] with [`Exponentials::Polynomial`].
-const POLYNOMIAL_SUFFIX: &str = "+polynomial";
+/// Suffix of the names of [`Formulas`] with [`Exponentials::Hardware`].
+const EXACT_SUFFIX: &str = "+exact";
 
 /// Hexadecimal SHA-256 digest of the production Rust tokens that turn a definition into a [`Program`]. The definitions
 /// themselves are only here because they fix the order of the parameters.
@@ -66,6 +71,8 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("forward.rs"),
     include_str!("preprocess.rs"),
     include_str!("backward.rs"),
+    include_str!("forward_registers.rs"),
+    include_str!("backward_registers.rs"),
     include_str!("postprocess.rs"),
     include_str!("workload.rs"),
     include_str!("graph.rs"),
@@ -125,8 +132,8 @@ impl Display for Formulas {
         })?;
 
         match exponentials {
-            Exponentials::Hardware => Ok(()),
-            Exponentials::Polynomial => formatter.write_str(POLYNOMIAL_SUFFIX),
+            Exponentials::Hardware => formatter.write_str(EXACT_SUFFIX),
+            Exponentials::Polynomial => Ok(()),
         }
     }
 }
@@ -135,9 +142,9 @@ impl FromStr for Formulas {
     type Err = Box<dyn Error>;
 
     fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
-        let (origin, exponentials) = match name.strip_suffix(POLYNOMIAL_SUFFIX) {
-            Some(origin) => (origin, Exponentials::Polynomial),
-            None => (name, Exponentials::Hardware),
+        let (origin, exponentials) = match name.strip_suffix(EXACT_SUFFIX) {
+            Some(origin) => (origin, Exponentials::Hardware),
+            None => (name, Exponentials::Polynomial),
         };
 
         let derivation = match origin {
@@ -145,7 +152,7 @@ impl FromStr for Formulas {
             "explicit" => Derivation::Explicit,
             "derived" => Derivation::Derived,
             _ => {
-                let names = "`handwritten`, or `explicit` or `derived` with an optional suffix `+polynomial`";
+                let names = "`handwritten`, or `explicit` or `derived` with an optional suffix `+exact`";
                 return Err(format!("`FORMULAS` must be {names}, got `{name}`").into());
             }
         };
@@ -182,10 +189,20 @@ impl Options {
         let (workload, sequence) = (&self.workload, &self.workload.single_sequence());
         let program: std::result::Result<Program, ptx::Error> = match self.kernel {
             Kernel::Forward => {
-                forward::schedule(workload, &ForwardBindings::new(definition, sequence, self.exponentials)?)
+                let bindings = ForwardBindings::new(definition, sequence, self.exponentials)?;
+                match workload.product_memory() {
+                    ProductMemory::TensorMemory => forward::schedule(workload, &bindings),
+                    ProductMemory::Registers => forward_registers::schedule(workload, &bindings),
+                }
             }
             Kernel::Preprocess => preprocess::schedule(workload, &StatisticsBindings::new(definition, sequence)?),
-            Kernel::Backward => backward::schedule(workload, &BackwardBindings::new(definition, sequence)?),
+            Kernel::Backward => {
+                let bindings = BackwardBindings::new(definition, sequence)?;
+                match workload.product_memory() {
+                    ProductMemory::TensorMemory => backward::schedule(workload, &bindings),
+                    ProductMemory::Registers => backward_registers::schedule(workload, &bindings),
+                }
+            }
             Kernel::PostprocessQuery | Kernel::PostprocessKeyValue => {
                 let is_query = self.kernel == Kernel::PostprocessQuery;
                 let arrays = if is_query { QUERY_ARRAYS } else { KEY_ARRAYS };
@@ -303,7 +320,7 @@ mod tests {
         for kernel in [Kernel::Preprocess, Kernel::Backward] {
             assert_ne!(key("explicit", kernel), key("derived", kernel));
         }
-        assert_eq!(key("explicit", Kernel::Forward), key("derived+polynomial", Kernel::Forward));
+        assert_eq!(key("explicit", Kernel::Forward), key("derived+exact", Kernel::Forward));
     }
 
     #[test]
@@ -311,18 +328,18 @@ mod tests {
         assert_eq!("handwritten".parse::<Formulas>().unwrap(), Formulas::Handwritten);
         let (derivation, exponentials) = (Derivation::Derived, Exponentials::Polynomial);
         let formulas = Formulas::Definitions { derivation, exponentials };
-        assert_eq!("derived+polynomial".parse::<Formulas>().unwrap(), formulas);
-        for name in ["handwritten", "explicit", "derived", "explicit+polynomial", "derived+polynomial"] {
+        assert_eq!("derived".parse::<Formulas>().unwrap(), formulas);
+        for name in ["handwritten", "explicit", "derived", "explicit+exact", "derived+exact"] {
             assert_eq!(name.parse::<Formulas>().unwrap().to_string(), name);
         }
 
-        // The handwritten formulas always contain the polynomial.
-        for name in ["automatic", "handwritten+polynomial"] {
+        // The polynomial has no suffix, and the handwritten formulas always contain it.
+        for name in ["automatic", "derived+polynomial", "handwritten+exact"] {
             assert_eq!(
                 name.parse::<Formulas>().unwrap_err().to_string(),
                 format!(
                     "`FORMULAS` must be `handwritten`, or `explicit` or `derived` with an optional suffix \
-                    `+polynomial`, got `{name}`",
+                    `+exact`, got `{name}`",
                 ),
             );
         }
@@ -331,13 +348,19 @@ mod tests {
     #[test]
     fn test_options_lower() {
         // The bindings accept the definitions for every kind of workload that the PTX kernels support.
-        for (tokens, heads, pack_factor) in [(256, 2, 1), (512, 1, 2), (768, 2, 1), (768, 8, 2), (1024, 4, 1)] {
-            let workload = Workload::new(tokens, 4 * heads, heads, 128).unwrap().with_pack_factor(pack_factor).unwrap();
-            for formulas in ["explicit", "derived", "derived+polynomial"].map(|name| name.parse::<Formulas>().unwrap())
-            {
-                for kernel in Kernel::ALL.into_iter().filter(|kernel| *kernel != Kernel::Zero) {
+        let workloads = [(256, 2, 1), (512, 1, 2), (768, 2, 1), (768, 8, 2), (1024, 4, 1)];
+        let workloads = workloads.map(|(tokens, heads, pack_factor)| {
+            Workload::new(tokens, 4 * heads, heads, 128).unwrap().with_pack_factor(pack_factor).unwrap()
+        });
+        let registers = [(64, 1), (192, 2), (768, 8)];
+        let registers = registers
+            .map(|(tokens, heads)| Workload::for_target(Target::Sm121, tokens, 4 * heads, heads, 128).unwrap());
+
+        for workload in workloads.into_iter().chain(registers) {
+            for formulas in ["explicit", "derived", "derived+exact"].map(|name| name.parse::<Formulas>().unwrap()) {
+                for kernel in Kernel::all(&workload).iter().copied().filter(|kernel| *kernel != Kernel::Zero) {
                     let (definition, options) = formulas.definition(kernel, &workload).unwrap().unwrap();
-                    let result = options.lower(definition.verify().unwrap(), Target::Sm100a);
+                    let result = options.lower(definition.verify().unwrap(), workload.target());
                     assert!(result.is_ok(), "{:?}, {}, {:?}", workload, formulas, result.err());
                 }
             }
@@ -351,7 +374,7 @@ mod tests {
             let workload = Workload::new(tokens, 4 * heads, heads, 128).unwrap().with_lengths(sequences).unwrap();
             let workload = workload.with_pack_factor(pack_factor).unwrap();
             for formulas in ["explicit", "derived"].map(|name| name.parse::<Formulas>().unwrap()) {
-                for kernel in Kernel::ALL.into_iter().filter(|kernel| *kernel != Kernel::Zero) {
+                for kernel in Kernel::all(&workload).iter().copied().filter(|kernel| *kernel != Kernel::Zero) {
                     let (definition, options) = formulas.definition(kernel, &workload).unwrap().unwrap();
                     let result = options.lower(definition.verify().unwrap(), Target::Sm100a);
                     assert!(result.is_ok(), "{:?}, {:?}, {}, {:?}", kernel, workload, formulas, result.err());
@@ -371,8 +394,11 @@ mod tests {
         // The verifier rejects a grid with more than 10,000 points unless it recognizes the tiling of each array.
         // These grids have 16,384 points, and the stride of the row heads in the accumulator depends on the number of
         // tokens.
-        for (tokens, heads, pack_factor) in [(8192, 64, 2), (32768, 16, 1), (65536, 8, 1)] {
-            let workload = Workload::new(tokens, 4 * heads, heads, 128).unwrap().with_pack_factor(pack_factor).unwrap();
+        let workloads = [(8192, 64, 2), (32768, 16, 1), (65536, 8, 1)].map(|(tokens, heads, pack_factor)| {
+            Workload::new(tokens, 4 * heads, heads, 128).unwrap().with_pack_factor(pack_factor).unwrap()
+        });
+        let registers = Workload::for_target(Target::Sm121, 8192, 256, 64, 128).unwrap();
+        for workload in workloads.into_iter().chain([registers]) {
             let [handwritten, derived] =
                 ["handwritten", "derived"].map(|formulas| ptx(Kernel::PostprocessQuery, &workload, formulas));
             assert!(handwritten == derived, "the kernels for {workload:?} differ");
@@ -380,11 +406,28 @@ mod tests {
     }
 
     #[test]
+    fn test_options_lower_registers() {
+        let workload = Workload::for_target(Target::Sm121, 2048, 32, 8, 128).unwrap();
+
+        // A thread computes 32 of the 16 x 64 probabilities of its warp, and one factor for each of its two rows.
+        // The schedule approximates none of them, so the suffix does not matter.
+        let [default, exact] = ["derived", "derived+exact"].map(|formulas| ptx(Kernel::Forward, &workload, formulas));
+        assert_eq!(default, exact);
+        assert_eq!(exact.matches("ex2.approx.ftz.f32").count(), 32 + 2);
+
+        // Differentiation finds the same products and formulas as the handwritten cotangents.
+        for kernel in [Kernel::Preprocess, Kernel::Backward] {
+            let [explicit, derived] = ["explicit", "derived"].map(|formulas| ptx(kernel, &workload, formulas));
+            assert_eq!(explicit, derived);
+        }
+    }
+
+    #[test]
     fn test_options_lower_forward() {
         for tokens in [256, 2048, 8192, 32768] {
             let workload = Workload::new(tokens, 32, 8, 128).unwrap();
-            let [handwritten, hardware, polynomial] = ["handwritten", "derived", "derived+polynomial"]
-                .map(|formulas| ptx(Kernel::Forward, &workload, formulas));
+            let [handwritten, hardware, polynomial] =
+                ["handwritten", "derived+exact", "derived"].map(|formulas| ptx(Kernel::Forward, &workload, formulas));
 
             // Both softmax programs have 128 exponentials for a row, and the factor of the sums needs one more.
             let count =
@@ -409,13 +452,18 @@ mod tests {
             // The derived cotangents simplify to the explicit ones, so the same instructions come out.
             assert!(explicit == derived, "the kernels for {tokens} tokens differ");
 
-            // FlashAttention-4 subtracts the sum of a row, while the definitions add the negated sum. One thread
-            // records 64 pairs of query rows.
-            let changes = handwritten.lines().zip(derived.lines()).filter(|(first, second)| first != second);
-            let changes = changes.collect::<Vec<_>>();
-            assert_eq!(handwritten.lines().count(), derived.lines().count());
-            assert_eq!(changes.len(), 64);
-            assert!(changes.iter().all(|(first, second)| first.replace("sub.rn.f32x2", "add.rn.f32x2") == *second));
+            // FlashAttention-4 subtracts the sum of a row, while the definitions add the negated sum. The factors of a
+            // product can also have another order.
+            let handwritten = handwritten.replace("sub.rn.f32x2", "add.rn.f32x2");
+            let [handwritten, derived] = [&handwritten, &derived].map(|ptx| {
+                let instructions = ptx.lines().map(|line| {
+                    let mut words = line.split([' ', ',', ';']).collect::<Vec<_>>();
+                    words.sort_unstable();
+                    words
+                });
+                instructions.collect::<Vec<_>>()
+            });
+            assert!(handwritten == derived, "the instructions for {tokens} tokens differ");
         }
     }
 
@@ -446,7 +494,7 @@ mod tests {
     #[test]
     fn test_compiler_report() {
         let workload = Workload::new(256, 32, 8, 128).unwrap();
-        let formulas = "derived+polynomial".parse::<Formulas>().unwrap();
+        let formulas = "derived".parse::<Formulas>().unwrap();
         let (definition, options) = formulas.definition(Kernel::Forward, &workload).unwrap().unwrap();
         let assembler = Assembler::new("/missing/ptxas");
         let schedule = KernelSchedule::new().with_maximum_scratch_bytes(0);
@@ -501,15 +549,15 @@ mod tests {
             (String::from_utf8(key).unwrap(), image.digest().to_string())
         };
 
-        let (key, image) = compile(256, "derived+polynomial", Kernel::Forward);
+        let (key, image) = compile(256, "derived", Kernel::Forward);
         let version = assembler.identity().unwrap().version();
         let digests = [LOWERING_SHA256, KERNEL_ANALYSIS_SHA256, PTX_LANGUAGE_SHA256];
         let settings = ["sm_100a", "kernel: Forward", "tokens: 256", "exponentials: Polynomial", version];
         for part in digests.into_iter().chain(settings) {
             assert!(key.contains(part), "`{key}` does not contain `{part}`");
         }
-        assert_eq!(compile(256, "explicit+polynomial", Kernel::Forward), (key.clone(), image.clone()));
-        for (tokens, formulas) in [(256, "derived"), (512, "derived+polynomial")] {
+        assert_eq!(compile(256, "explicit", Kernel::Forward), (key.clone(), image.clone()));
+        for (tokens, formulas) in [(256, "derived+exact"), (512, "derived")] {
             let (other_key, other_image) = compile(tokens, formulas, Kernel::Forward);
             assert_ne!(other_key, key);
             assert_ne!(other_image, image);

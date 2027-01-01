@@ -12,13 +12,18 @@ use std::ptr::null_mut;
 
 use libloading::Library;
 
-use ryft::cuda::{CudaDevicePointer, CudaStream};
+use ryft::cuda::kernels::ptx::Target;
+use ryft::cuda::{CudaComputeCapability, CudaDevicePointer, CudaStream};
 
 /// Shared library of the driver.
 const DRIVER: &str = if cfg!(windows) { "nvcuda.dll" } else { "libcuda.so.1" };
 
 /// Status `CUDA_ERROR_NO_DEVICE` of the driver.
 const ERROR_NO_DEVICE: i32 = 100;
+
+/// Device attributes `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR` and `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR`
+/// of the driver.
+const COMPUTE_CAPABILITY_ATTRIBUTES: [i32; 2] = [75, 76];
 
 /// Error of [`Device::new`] on a machine without a CUDA driver or without a visible GPU.
 #[derive(Debug)]
@@ -56,6 +61,9 @@ pub(super) struct Device {
     /// Stream that orders the launches.
     stream: *mut c_void,
 
+    /// Version of the architecture.
+    compute_capability: CudaComputeCapability,
+
     /// Address and size in bytes of every allocation.
     allocations: RefCell<HashMap<usize, usize>>,
 }
@@ -71,8 +79,13 @@ impl Device {
     pub(super) fn new() -> Result<Self, Box<dyn Error>> {
         // SAFETY: The initializers of the CUDA driver have no preconditions.
         let library = unsafe { Library::new(DRIVER) }.map_err(NoDevice::Driver)?;
-        let mut device =
-            Self { library, context: null_mut(), stream: null_mut(), allocations: RefCell::new(HashMap::new()) };
+        let mut device = Self {
+            library,
+            context: null_mut(),
+            stream: null_mut(),
+            compute_capability: CudaComputeCapability::new(1, 0)?,
+            allocations: RefCell::new(HashMap::new()),
+        };
 
         // SAFETY: The function types follow the declarations of the CUDA driver API. All outputs live throughout the
         // calls, and each call receives the results of the previous ones.
@@ -94,6 +107,15 @@ impl Device {
             let get = device.function::<unsafe extern "C" fn(*mut i32, i32) -> i32>(c"cuDeviceGet")?;
             check(get(&mut ordinal, 0), "cuDeviceGet")?;
 
+            let get = device.function::<unsafe extern "C" fn(*mut i32, i32, i32) -> i32>(c"cuDeviceGetAttribute")?;
+            let mut revisions = [0; 2];
+            for (revision, attribute) in revisions.iter_mut().zip(COMPUTE_CAPABILITY_ATTRIBUTES) {
+                check(get(revision, attribute, ordinal), "cuDeviceGetAttribute")?;
+            }
+
+            let [major, minor] = revisions.map(|revision| revision as u32);
+            device.compute_capability = CudaComputeCapability::new(major, minor)?;
+
             let create =
                 device.function::<unsafe extern "C" fn(*mut *mut c_void, u32, i32) -> i32>(c"cuCtxCreate_v2")?;
             check(create(&mut device.context, 0, ordinal), "cuCtxCreate_v2")?;
@@ -103,6 +125,16 @@ impl Device {
         }
 
         Ok(device)
+    }
+
+    /// Returns the target for kernels that run on the GPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the PTX language has no target for the GPU.
+    pub(super) fn target(&self) -> Result<Target, Box<dyn Error>> {
+        let error = || format!("no kernels for GPUs with compute capability {}", self.compute_capability).into();
+        Target::for_device(self.compute_capability).ok_or_else(error)
     }
 
     /// Returns the stream of all launches.

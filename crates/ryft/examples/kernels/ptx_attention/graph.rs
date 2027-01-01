@@ -1,16 +1,20 @@
 //! Kernels of the complete pass and the order in which one graph launches them.
+//!
+//! [`Kernel::all`] depends on the GPU of the workload. DGX Spark needs neither the kernel that clears the accumulators
+//! of the keys and values nor the one that converts them.
 
 use std::error::Error;
 
-use ryft::cuda::kernels::ptx::{AssembledKernel, Assembler, Program, Target, VerifiedProgram};
+use ryft::cuda::kernels::ptx::{AssembledKernel, Assembler, Program, VerifiedProgram};
 use ryft::cuda::{CudaKernelArgument, CudaKernelGraph, CudaKernelLaunch, CudaKernelLauncher, CudaStream, CudaVersion};
 use ryft::kernels::KernelSchedule;
 
 use super::compiler::{Compiler, Formulas};
-use super::workload::{Arrays, Workload};
-use super::{backward, forward, postprocess, preprocess};
+use super::workload::{Arrays, ProductMemory, Workload};
+use super::{backward, backward_registers, forward, forward_registers, postprocess, preprocess};
 
-/// Kernel with its own image. The graph launches [`Self::PostprocessKeyValue`] twice.
+/// Kernel with its own image. [`Kernel::all`] tells which of them a workload needs. The graph launches
+/// [`Self::PostprocessKeyValue`] twice.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Kernel {
     /// Computes the output and the normalizers.
@@ -33,17 +37,23 @@ pub(super) enum Kernel {
 }
 
 impl Kernel {
-    /// All kernels in the order of their first launch.
-    pub(super) const ALL: [Self; 6] = [
-        Self::Forward,
-        Self::Zero,
-        Self::Preprocess,
-        Self::Backward,
-        Self::PostprocessQuery,
-        Self::PostprocessKeyValue,
-    ];
+    /// Returns the kernels of a workload in the order of their first launch. On DGX Spark, the backward kernel computes
+    /// the cotangents of the keys and values without accumulators, so nothing has to clear or convert these.
+    pub(super) fn all(workload: &Workload) -> &'static [Self] {
+        match workload.product_memory() {
+            ProductMemory::TensorMemory => &[
+                Self::Forward,
+                Self::Zero,
+                Self::Preprocess,
+                Self::Backward,
+                Self::PostprocessQuery,
+                Self::PostprocessKeyValue,
+            ],
+            ProductMemory::Registers => &[Self::Forward, Self::Preprocess, Self::Backward, Self::PostprocessQuery],
+        }
+    }
 
-    /// Traces the kernel for one workload and checks it for B200. This needs no assembler.
+    /// Traces the kernel for one workload and checks it for the GPU of the workload. This needs no assembler.
     ///
     /// # Errors
     ///
@@ -51,8 +61,8 @@ impl Kernel {
     /// selects.
     pub(super) fn verify(self, workload: &Workload, formulas: Formulas) -> Result<VerifiedProgram, Box<dyn Error>> {
         match formulas.definition(self, workload)? {
-            Some((definition, options)) => Ok(options.lower(definition.verify()?, Target::Sm100a)?),
-            None => Ok(self.program(workload)?.verify(Target::Sm100a)?),
+            Some((definition, options)) => Ok(options.lower(definition.verify()?, workload.target())?),
+            None => Ok(self.program(workload)?.verify(workload.target())?),
         }
     }
 
@@ -70,10 +80,10 @@ impl Kernel {
         match formulas.definition(self, workload)? {
             Some((definition, options)) => {
                 let (compiler, schedule) = (Compiler::new(assembler), KernelSchedule::new());
-                Ok(definition.verify()?.compile(&compiler, &Target::Sm100a, &options, &schedule)?)
+                Ok(definition.verify()?.compile(&compiler, &workload.target(), &options, &schedule)?)
             }
             None => {
-                let program = self.program(workload)?.verify(Target::Sm100a)?;
+                let program = self.program(workload)?.verify(workload.target())?;
                 Ok(assembler.assemble(&program, self.grid(workload))?)
             }
         }
@@ -89,32 +99,53 @@ impl Kernel {
         }
     }
 
-    /// Returns the launches of the complete pass with their arguments. FlashAttention-4 uses the same order.
-    fn sequence<'o>(
+    /// Returns the arguments of each launch of the kernel. Only [`Self::PostprocessKeyValue`] has two launches.
+    fn launches<'o>(
+        self,
         workload: &Workload,
         launcher: &CudaKernelLauncher,
         arrays: &Arrays<'o>,
-    ) -> Result<Vec<(Self, Vec<CudaKernelArgument<'o>>)>, ryft::cuda::Error> {
-        Ok(vec![
-            (Self::Forward, forward::arguments(workload, launcher, arrays)?),
-            (Self::Zero, preprocess::zero_arguments(workload, arrays)),
-            (Self::Preprocess, preprocess::arguments(workload, arrays)),
-            (Self::Backward, backward::arguments(workload, launcher, arrays)?),
-            (Self::PostprocessQuery, postprocess::query_arguments(workload, arrays)),
-            (Self::PostprocessKeyValue, postprocess::key_arguments(workload, arrays)),
-            (Self::PostprocessKeyValue, postprocess::value_arguments(workload, arrays)),
-        ])
+    ) -> Result<Vec<Vec<CudaKernelArgument<'o>>>, ryft::cuda::Error> {
+        Ok(match (self, workload.product_memory()) {
+            (Self::Forward, ProductMemory::TensorMemory) => vec![forward::arguments(workload, launcher, arrays)?],
+            (Self::Forward, ProductMemory::Registers) => {
+                vec![forward_registers::arguments(workload, launcher, arrays)?]
+            }
+            (Self::Zero, _) => vec![preprocess::zero_arguments(workload, arrays)],
+            (Self::Preprocess, _) => vec![preprocess::arguments(workload, arrays)],
+            (Self::Backward, ProductMemory::TensorMemory) => vec![backward::arguments(workload, launcher, arrays)?],
+            (Self::Backward, ProductMemory::Registers) => {
+                vec![backward_registers::arguments(workload, launcher, arrays)?]
+            }
+            (Self::PostprocessQuery, _) => vec![postprocess::query_arguments(workload, arrays)],
+            (Self::PostprocessKeyValue, _) => {
+                vec![postprocess::key_arguments(workload, arrays), postprocess::value_arguments(workload, arrays)]
+            }
+        })
+    }
+
+    /// Returns the arguments of the first launch of the kernel.
+    #[cfg(test)]
+    pub(super) fn arguments<'o>(
+        self,
+        workload: &Workload,
+        launcher: &CudaKernelLauncher,
+        arrays: &Arrays<'o>,
+    ) -> Result<Vec<CudaKernelArgument<'o>>, ryft::cuda::Error> {
+        Ok(self.launches(workload, launcher, arrays)?.swap_remove(0))
     }
 
     /// Traces the kernel that is written directly with [`ryft::cuda::kernels::ptx`].
     fn program(self, workload: &Workload) -> Result<Program, ryft::cuda::kernels::ptx::Error> {
-        match self {
-            Self::Forward => forward::program(workload),
-            Self::Zero => preprocess::zero_program(workload),
-            Self::Preprocess => preprocess::program(workload),
-            Self::Backward => backward::program(workload),
-            Self::PostprocessQuery => postprocess::query_program(workload),
-            Self::PostprocessKeyValue => postprocess::key_value_program(workload),
+        match (self, workload.product_memory()) {
+            (Self::Forward, ProductMemory::TensorMemory) => forward::program(workload),
+            (Self::Forward, ProductMemory::Registers) => forward_registers::program(workload),
+            (Self::Zero, _) => preprocess::zero_program(workload),
+            (Self::Preprocess, _) => preprocess::program(workload),
+            (Self::Backward, ProductMemory::TensorMemory) => backward::program(workload),
+            (Self::Backward, ProductMemory::Registers) => backward_registers::program(workload),
+            (Self::PostprocessQuery, _) => postprocess::query_program(workload),
+            (Self::PostprocessKeyValue, _) => postprocess::key_value_program(workload),
         }
     }
 }
@@ -124,7 +155,7 @@ pub(super) struct Kernels {
     /// Workload whose shapes the images contain.
     workload: Workload,
 
-    /// Images in the order of [`Kernel::ALL`].
+    /// Images in the order of [`Kernel::all`].
     images: Vec<AssembledKernel>,
 }
 
@@ -139,19 +170,19 @@ impl Kernels {
         formulas: Formulas,
         assembler: &Assembler,
     ) -> Result<Self, Box<dyn Error>> {
-        let images = Kernel::ALL
-            .into_iter()
+        let images = Kernel::all(&workload)
+            .iter()
             .map(|kernel| kernel.assemble(&workload, formulas, assembler))
             .collect::<Result<_, _>>()?;
         Ok(Self { workload, images })
     }
 
-    /// Returns the image of a kernel.
-    pub(super) fn image(&self, kernel: Kernel) -> &AssembledKernel {
-        &self.images[kernel as usize]
+    /// Returns the kernels with their images in the order of their first launch.
+    pub(super) fn images(&self) -> impl Iterator<Item = (Kernel, &AssembledKernel)> {
+        Kernel::all(&self.workload).iter().copied().zip(&self.images)
     }
 
-    /// Records the complete pass on `arrays` in one graph.
+    /// Records the complete pass on `arrays` in one graph. FlashAttention-4 uses the same order.
     ///
     /// # Safety
     ///
@@ -163,10 +194,13 @@ impl Kernels {
         arrays: &Arrays<'o>,
     ) -> Result<CudaKernelGraph<'o>, Box<dyn Error>> {
         let launcher = CudaKernelLauncher::new(CudaVersion::CUDA_13_0)?;
-        let launches = Kernel::sequence(&self.workload, &launcher, arrays)?
-            .into_iter()
-            .map(|(kernel, arguments)| (self.image(kernel).artifact(), CudaKernelLaunch::new(stream, arguments)))
-            .collect::<Vec<_>>();
+        let mut launches = Vec::new();
+        for (kernel, image) in self.images() {
+            for arguments in kernel.launches(&self.workload, &launcher, arrays)? {
+                launches.push((image.artifact(), CudaKernelLaunch::new(stream, arguments)));
+            }
+        }
+
         let launches = launches.iter().map(|(artifact, launch)| (*artifact, launch)).collect::<Vec<_>>();
 
         // SAFETY: The images come from verified programs. The caller guarantees the rest.
@@ -177,6 +211,8 @@ impl Kernels {
 #[cfg(test)]
 mod tests {
     use std::array::from_fn;
+
+    use ryft::cuda::kernels::ptx::Target;
 
     use super::super::benchmark::synthetic;
     use super::super::device::Device;
@@ -240,8 +276,8 @@ mod tests {
         results
     }
 
-    /// Runs the complete pass once on new arrays and returns their contents in the order of [`Array::ALL`]. Checks that
-    /// no kernel changes an input or writes behind an array.
+    /// Runs the complete pass once on new arrays and returns their contents in the order of [`Array::ALL`]. An array
+    /// that no kernel uses is empty. Checks that no kernel changes an input or writes behind an array.
     fn run(device: &Device, kernels: &Kernels, inputs: &[(Array, Vec<u8>)]) -> Vec<Vec<u8>> {
         const GUARD_BYTES: usize = 4096;
         // As `F32`, four of these bytes are 3.4e38. A kernel that reads values which nothing has written, such as an
@@ -249,7 +285,7 @@ mod tests {
         const PATTERN: u8 = 0x7f;
         let workload = &kernels.workload;
         let arrays = Arrays::new(workload, |size_bytes| device.allocate(size_bytes + GUARD_BYTES)).unwrap();
-        for array in Array::ALL {
+        for array in Array::ALL.into_iter().filter(|array| workload.uses(*array)) {
             device.write(arrays.get(array), &vec![PATTERN; workload.size_bytes(array) + GUARD_BYTES]).unwrap();
         }
         for (array, bytes) in inputs {
@@ -266,6 +302,10 @@ mod tests {
         }
 
         let contents = Array::ALL.map(|array| {
+            if !workload.uses(array) {
+                return Vec::new();
+            }
+
             let size_bytes = workload.size_bytes(array);
             let mut bytes = device.read(arrays.get(array), size_bytes + GUARD_BYTES).unwrap();
             let guard = bytes.split_off(size_bytes);
@@ -369,18 +409,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_kernel_all() {
-        // `Kernels::image` uses the declaration order as its index.
-        assert_eq!(Kernel::ALL.map(|kernel| kernel as usize), from_fn(|index| index));
-    }
-
     // FlashAttention-4 launched its kernels with the same resources.
     #[test]
     fn test_kernel_verify() {
         for tokens in [2048, 8192, 32768] {
             let workload = Workload::new(tokens, 32, 8, 128).unwrap();
-            let resources = Kernel::ALL.map(|kernel| {
+            let resources = Kernel::all(&workload).iter().map(|kernel| {
                 let program = kernel.verify(&workload, Formulas::Handwritten).unwrap();
                 let resources = program.resources();
                 assert_eq!(resources.local_bytes(), 0);
@@ -388,7 +422,7 @@ mod tests {
                 (name, resources.blocks_per_cluster(), resources.threads(), resources.shared_bytes())
             });
             assert_eq!(
-                resources,
+                resources.collect::<Vec<_>>(),
                 [
                     ("attention_forward".to_string(), 1, 512, 232448),
                     ("attention_zero".to_string(), 1, 256, 0),
@@ -402,25 +436,68 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_verify_registers() {
+        for tokens in [64, 2048, 8192, 32768] {
+            let workload = Workload::for_target(Target::Sm121, tokens, 32, 8, 128).unwrap();
+            let resources = Kernel::all(&workload).iter().map(|kernel| {
+                let program = kernel.verify(&workload, Formulas::Handwritten).unwrap();
+                let resources = program.resources();
+                assert_eq!((resources.blocks_per_cluster(), resources.local_bytes()), (1, 0));
+                (program.signature().name().to_string(), resources.threads(), resources.shared_bytes())
+            });
+            assert_eq!(
+                resources.collect::<Vec<_>>(),
+                [
+                    ("attention_forward".to_string(), 256, 99328),
+                    ("attention_preprocess".to_string(), 256, 0),
+                    ("attention_backward".to_string(), 256, 99328),
+                    ("attention_postprocess_query".to_string(), 128, 32768),
+                ],
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires a B200 GPU and `ptxas`"]
     fn test_kernels_capture_on_device() {
         let device = Device::new().unwrap();
-        for (pack_factor, formulas) in [(1, "handwritten"), (2, "handwritten"), (1, "derived"), (2, "derived")] {
+        for (pack_factor, formulas) in [(1, "handwritten"), (2, "handwritten"), (1, "derived"), (2, "derived+exact")] {
             let workload = Workload::new(512, 8, 2, CHANNELS).unwrap().with_pack_factor(pack_factor).unwrap();
-            let kernels = Kernels::assemble(workload, formulas.parse().unwrap(), &Assembler::from_env()).unwrap();
-            let inputs = INPUTS.map(|array| (array, synthetic(workload.size_bytes(array) / 2, array as u32)));
-            let contents = run(&device, &kernels, &inputs);
-            let expected = attention(&workload, &[512], &inputs.map(|(_, bytes)| widen(&bytes)));
-            for (array, expected) in OUTPUTS.into_iter().zip(expected) {
-                let actual = widen(&contents[array as usize]);
-                let difference = actual.iter().zip(&expected).map(|(actual, expected)| (actual - expected).powi(2));
-                let magnitude = expected.iter().map(|expected| expected.powi(2)).sum::<f64>();
-                let error = (difference.sum::<f64>() / magnitude).sqrt();
-                assert!(
-                    error < 0.01,
-                    "`{array:?}` has a relative error of {error} with {formulas} formulas and packing {pack_factor}",
-                );
+            check_graph(&device, workload, formulas);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a DGX Spark and `ptxas`"]
+    fn test_kernels_capture_registers_on_device() {
+        let device = Device::new().unwrap();
+        for formulas in ["handwritten", "derived"] {
+            for (tokens, heads) in [(64, 1), (192, 2), (512, 2), (768, 8), (1024, 1), (128, 64)] {
+                let workload = Workload::for_target(Target::Sm121, tokens, 4 * heads, heads, CHANNELS).unwrap();
+                check_graph(&device, workload, formulas);
             }
+        }
+    }
+
+    /// Runs the complete pass and compares its results with attention in `f64`.
+    fn check_graph(device: &Device, workload: Workload, formulas: &str) {
+        let kernels = Kernels::assemble(workload, formulas.parse().unwrap(), &Assembler::from_env()).unwrap();
+        for (kernel, image) in kernels.images() {
+            assert_eq!((image.usage().spill_store_bytes(), image.usage().spill_load_bytes()), (0, 0), "{kernel:?}");
+        }
+
+        let inputs = INPUTS.map(|array| (array, synthetic(workload.size_bytes(array) / 2, array as u32)));
+        let contents = run(device, &kernels, &inputs);
+        let expected = attention(&workload, &[workload.tokens()], &inputs.map(|(_, bytes)| widen(&bytes)));
+        for (array, expected) in OUTPUTS.into_iter().zip(expected) {
+            let actual = widen(&contents[array as usize]);
+            let difference = actual.iter().zip(&expected).map(|(actual, expected)| (actual - expected).powi(2));
+            let magnitude = expected.iter().map(|expected| expected.powi(2)).sum::<f64>();
+            let error = (difference.sum::<f64>() / magnitude).sqrt();
+            assert!(
+                error < 0.01,
+                "`{array:?}` has a relative error of {error} with {formulas} formulas for {workload:?}",
+            );
         }
     }
 
