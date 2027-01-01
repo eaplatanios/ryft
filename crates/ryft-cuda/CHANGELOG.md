@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.3] - 2027-01-01
+
 ### Added
 
 - Added the `ptx` feature and `kernels::ptx` for writing CUDA kernels in Rust, at the level of PTX instructions.

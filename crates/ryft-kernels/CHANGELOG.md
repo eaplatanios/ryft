@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.4] - 2027-01-01
+
 ### Added
 
 - Programs over `KernelOperation` without an extension now support forward and reverse mode differentiation, so the

@@ -1,6 +1,6 @@
 [package]
 name = "ryft-datasets"
-version = "0.0.1"
+version = "0.0.2"
 readme = "README.md"
 documentation = "https://docs.rs/ryft-datasets"
 description = "Datasets for training models in Ryft."

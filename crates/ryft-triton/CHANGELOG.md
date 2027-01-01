@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.3] - 2027-01-01
+
+### Changed
+
+- Extended the XLA adapter tests to check reloaded kernels on CUDA and ROCm.
+
 ## [0.0.2] - 2026-12-30
 
 ### Added

@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.4] - 2027-01-01
+
 ### Added
 
 - `DiskCache::with_key_file` now sets the key that authenticates cached executables and kernels, in place of

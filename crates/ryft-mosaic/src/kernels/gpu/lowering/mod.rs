@@ -264,6 +264,7 @@ use crate::kernels::gpu::lowering::dual::DualProducts;
 use crate::kernels::gpu::lowering::memory::{BulkStore, CopyRole, CopyToken, TmaCopyPlan};
 use crate::kernels::gpu::lowering::module::{TmaWindow, build, element_type, register_limit};
 use crate::kernels::gpu::lowering::packed_store::PackedStore;
+#[cfg(feature = "xla")]
 use crate::kernels::gpu::lowering::peers::PeerSteps;
 use crate::kernels::gpu::lowering::pipeline::{MatrixCopy, Pipeline, PipelineLoad};
 use crate::kernels::gpu::lowering::placement::{Placement, ProductOutput, Products};
